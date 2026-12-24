@@ -1,3 +1,4 @@
+import { publicGroupSession } from "../group-dispatch.ts";
 // NexAgent `nex memory` and `nex kb` Core RPC service.
 // Bridges device-forwarded `cli.memory.call` and `cli.kb.call` RPCs from live
 // NexBot-launched CLI/MCP sessions to `UnifiedMemoryService` and `WikiKnowledgeService`.
@@ -11,7 +12,8 @@ import { shanghaiDate } from "../../../shared/cli-timeline.ts";
 import { cliKey, type CliSessionKey, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { LibraryCover } from "../../../shared/memory-library.ts";
 import type { MemoryModule } from "../memory.ts";
-import { Matters, matterBook, projectOf, REFERENCE, RELEASE_NOTE } from "../matters.ts";
+import { DAILY, followAlias, matterBook, namedProject, projectResolver } from "../matter-projects.ts";
+import { Matters, REFERENCE, RELEASE_NOTE, type MatterScope } from "../matters.ts";
 import { now, type CoreStore } from "../store.ts";
 import {
   normalizeProjectKey,
@@ -155,13 +157,22 @@ export class CliMemoryKbService {
     this.confirmWaiters.clear();
   }
 
+  /** Null for a session whose folder does not name a project. */
   private sessionProjectKey(deviceId: string, ref: CliSessionRef): string | null {
-    const key = cliKey(deviceId, ref);
-    const row = this.store.get("SELECT cwd FROM cli_agent_sessions WHERE key=?", key);
-    if (!row?.cwd) return null;
-    const inferred = projectOf(row.cwd);
-    if (!inferred || inferred === "未知项目") return null;
-    return normalizeProjectKey(inferred, { fromPath: true });
+    const row = this.store.get("SELECT cwd,repo_root FROM cli_agent_sessions WHERE key=?", cliKey(deviceId, ref));
+    return row?.cwd ? projectResolver(this.store)(row.cwd, row.repo_root, deviceId) : null;
+  }
+
+  /** Where unified memory find searches: everywhere with the session's project first, or in the one project that was named. */
+  private matterScope(deviceId: string, ref: CliSessionRef, args: Record<string, unknown>): MatterScope | undefined {
+    if (args.kind || args.includeKb) return;
+    const all = args.all === true || args.project === "all", named = typeof args.project === "string" && !["", "auto", "all"].includes(args.project.trim());
+    const key = all ? null : this.resolveProjectArg(deviceId, ref, args.project, false);
+    // `--project workspace` asks for what belongs to no project, and a project without pages only has single memories.
+    if (named && !(key && matterBook(this.store, key))) return;
+    if (args.projectOnly === true && !key) return;
+    const projectOnly = args.projectOnly === true;
+    return { key, others: !named && !projectOnly, projectOnly };
   }
 
   private resolveProjectArg(deviceId: string, ref: CliSessionRef, rawProject: unknown, allFlag: boolean): string | null {
@@ -170,7 +181,8 @@ export class CliMemoryKbService {
       const trimmed = rawProject.trim();
       if (!trimmed || trimmed === "auto") return this.sessionProjectKey(deviceId, ref);
       if (trimmed === "all" || trimmed === "global" || trimmed === "workspace") return null;
-      return normalizeProjectKey(trimmed);
+      const key = normalizeProjectKey(trimmed), named = namedProject(this.store, trimmed);
+      return named?.exists ? named.key : key && followAlias(this.store, key);
     }
     return this.sessionProjectKey(deviceId, ref);
   }
@@ -201,25 +213,84 @@ export class CliMemoryKbService {
     });
   }
 
+  private explainNonNoteTarget(memId: string, rawId: string, command: "update" | "delete" | "forget"): string {
+    const isUpdate = command === "update";
+    const note = this.store.get(
+      "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+      memId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (note) {
+      if (note.scope === "bot") {
+        return isUpdate
+          ? "这是助手私有笔记，不能通过 CLI 修改，请到 NexBot 里处理"
+          : "这是助手私有笔记，不能通过 CLI 删除，请到 NexBot 里删除";
+      }
+      if (note.status !== "active") {
+        if (isUpdate) return "该记忆已失效或已删除，无法直接更新";
+        return command === "forget" ? "该记忆已彻底遗忘" : "该记忆已删除";
+      }
+    }
+    const doc = this.store.get(
+      `SELECT d.scope FROM memory_documents d LEFT JOIN kb_books b ON b.id=d.book_id
+       WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status='active'
+         AND (d.id=? OR d.page_slug IN (?,?) OR (b.slug IS NOT NULL AND b.slug || '/' || d.page_slug IN (?,?)))
+       LIMIT 1`,
+      this.store.workspace,
+      this.store.owner,
+      memId,
+      memId,
+      rawId,
+      memId,
+      rawId,
+    );
+    if (doc) {
+      if (doc.scope === "bot") {
+        return isUpdate
+          ? "这是助手的私人记忆文档，不能通过 CLI 修改，请到 NexBot 里处理"
+          : "这是助手的私人记忆文档，不能通过 CLI 删除，请到 NexBot 里删除";
+      }
+      return isUpdate
+        ? "这是事项页或知识库页面，请用 nex kb update <知识库> [页标识] 修改"
+        : "这是事项页或知识库页面，请用 nex kb delete <知识库> [页标识] 删除";
+    }
+    const autoMem = this.store.get(
+      `SELECT 1 AS ok FROM assistant_memories m JOIN bots b ON b.id=m.bot_id
+       WHERE m.id=? AND b.workspace_id=? AND b.owner_user_id=? AND m.status='active'
+       LIMIT 1`,
+      memId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (autoMem) {
+      return isUpdate
+        ? "这是助手的自动记忆，不能通过 CLI 修改；请用 nex memory save --text <内容> 新记一条，或到 NexBot 里处理"
+        : "这是助手的自动记忆，不能通过 CLI 删除，请到 NexBot 里删除";
+    }
+    return "记忆不存在";
+  }
+
   private handleMemory: MemoryCallHandler = async (deviceId, ref, command, args) => {
     const sessionKey = cliKey(deviceId, ref);
+    if (publicGroupSession(this.store, sessionKey)) return { ok: false, error: "含外部 Bot 的群协作不能访问私人记忆和知识库" };
     const actor = `cli-session:${sessionKey}`;
 
     try {
       switch (command) {
         case "recall": {
           const query = typeof args.query === "string" ? args.query.trim() : "";
-          if (!query) return { ok: false, error: "用法: nex memory recall <查询词>" };
+          if (!query) return { ok: false, error: "用法: nex find <问题>" };
           const allScopes = args.all === true || args.project === "all";
           const projectKey = this.resolveProjectArg(deviceId, ref, args.project, allScopes);
           const kindRaw = typeof args.kind === "string" ? args.kind.trim() : undefined;
           const kinds = kindRaw && WORKSPACE_MEMORY_KINDS.includes(kindRaw as WorkspaceMemoryKind)
             ? [kindRaw as WorkspaceMemoryKind]
             : undefined;
-          const limit = asStrictInt(args.limit, "limit") ?? 8;
-          if (projectKey && !kindRaw && !allScopes && !args.includeKb && matterBook(this.store, projectKey)) {
-            return await new Matters(this.store, sessionKey, this.hub, this.memory.retrieval).find(query, projectKey, limit, args.projectOnly === true);
-          }
+          const requestedLimit = asStrictInt(args.limit, "limit");
+          const scope = this.matterScope(deviceId, ref, args);
+          if (scope) return await new Matters(this.store, sessionKey, this.hub, this.memory.retrieval, this.memory.personal).find(query, scope, requestedLimit);
+          const limit = requestedLimit ?? 8;
           const result = await this.memory.unified.recall(query, {
             projectKey,
             projectOnly: args.projectOnly === true,
@@ -327,16 +398,32 @@ export class CliMemoryKbService {
 
         case "show": {
           const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
-          if (!memId) return { ok: false, error: "用法: nex memory show <id>" };
-          const project = this.resolveProjectArg(deviceId, ref, args.project, args.all === true);
-          const matters = project && !args.kind && !args.includeKb && matterBook(this.store, project)
-            ? new Matters(this.store, sessionKey, this.hub, this.memory.retrieval) : undefined;
+          if (!memId) return { ok: false, error: "用法: nex find --open <标识>" };
+          const all = args.all === true || args.project === "all";
+          const named = typeof args.project === "string" && !["", "auto", "all"].includes(args.project.trim());
+          const showKey = all ? null : this.resolveProjectArg(deviceId, ref, args.project, false);
+          const scope: MatterScope = { key: showKey, others: !named && args.projectOnly !== true, projectOnly: args.projectOnly === true };
+          const matters = new Matters(this.store, sessionKey, this.hub, this.memory.retrieval, this.memory.personal);
           const started = now();
-          if (matters && project && !this.store.get("SELECT 1 FROM workspace_memories WHERE id=?", memId)) {
-            return memId.startsWith("cli:") ? await matters.source(memId, project) : matters.open(memId, project);
+          if (memId.startsWith("cli:") || memId.startsWith("message:")) {
+            return await matters.source(memId, scope);
           }
-          const detail = this.memory.unified.get(memId, { excludeBotScope: true });
-          if (matters && project) matters.record(project, "open", memId, [detail.id], started);
+          const stripped = memId.startsWith("memory:") ? memId.slice("memory:".length) : memId;
+          const noteRow = this.store.get(
+            "SELECT id, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+            stripped,
+            this.store.workspace,
+            this.store.owner,
+          );
+          if (!noteRow) {
+            return matters.open(memId, scope);
+          }
+          if (noteRow.scope === "bot") {
+            matters.record(scope.key, "open", memId, [], started);
+            return { ok: false, error: "这条记忆不能在这里看，请到 NexBot 里查看" };
+          }
+          const detail = this.memory.unified.get(stripped, { excludeBotScope: true });
+          matters.record(scope.key, "open", memId, [detail.id], started);
           const cappedVersions = capVersionsByBytes(detail.versions);
           const cappedSupersedes = capArray(detail.supersedesIds, MAX_LINK_ARRAY);
           const lines = [
@@ -347,9 +434,9 @@ export class CliMemoryKbService {
             ...(detail.supersedesIds.length ? [`取代旧记忆: ${detail.supersedesIds.slice(0, 20).join(", ")}`] : []),
             `标题: ${detail.title}`,
             "---",
-            ...(matters ? [REFERENCE] : []),
+            REFERENCE,
             detail.content,
-            ...(matters ? [RELEASE_NOTE] : []),
+            RELEASE_NOTE,
           ];
           return {
             ok: true,
@@ -376,7 +463,7 @@ export class CliMemoryKbService {
                 : typeof args.text === "string"
                   ? args.text
                   : "";
-          if (!content.trim()) return { ok: false, error: "用法: nex memory create --text <内容> 或 --file <路径>" };
+          if (!content.trim()) return { ok: false, error: "用法: nex memory save --text <内容> 或 --file <路径>" };
           const scopeRaw = typeof args.scope === "string" ? args.scope.trim() : undefined;
           if (scopeRaw === "bot") return { ok: false, error: "CLI 暂不支持 --scope bot，请使用 workspace 或 project" };
           const rawProjectArg = typeof args.project === "string" ? args.project.trim() : "";
@@ -396,18 +483,21 @@ export class CliMemoryKbService {
           ) {
             return { ok: false, error: `参数冲突：--scope workspace 不能与 --project ${rawProjectArg} 同时使用` };
           }
-          const explicitWorkspace =
+          let explicitWorkspace =
             scopeRaw === "workspace" || rawProjectLower === "workspace" || rawProjectLower === "global";
           let projectKey: string | null = null;
           if (!explicitWorkspace) {
             if (rawProjectArg && rawProjectLower !== "auto") {
-              projectKey = normalizeProjectKey(rawProjectArg);
+              projectKey = this.resolveProjectArg(deviceId, ref, rawProjectArg, false);
               if (!projectKey) return { ok: false, error: `无效的项目标识「${rawProjectArg}」` };
             } else {
               projectKey = this.sessionProjectKey(deviceId, ref);
             }
-            // Never silently expand a project/auto write into global workspace memory when project detection fails.
-            if (!projectKey) {
+            if (projectKey === DAILY) {
+              explicitWorkspace = true;
+              projectKey = null;
+            } else if (!projectKey) {
+              // Never silently expand a project/auto write into global workspace memory when project detection fails.
               return { ok: false, error: "无法从当前会话目录识别项目标识，请显式指定 --project <项目名> 或 --scope workspace" };
             }
           }
@@ -445,8 +535,18 @@ export class CliMemoryKbService {
         }
 
         case "update": {
-          const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
-          if (!memId) return { ok: false, error: "用法: nex memory update <id> --text <新内容> [--supersede]" };
+          const rawId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
+          const memId = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
+          if (!memId) return { ok: false, error: "用法: nex memory save <标识> --text <新内容> [--supersede]" };
+          const noteRow = this.store.get(
+            "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+            memId,
+            this.store.workspace,
+            this.store.owner,
+          );
+          if (!noteRow || noteRow.scope === "bot" || noteRow.status !== "active") {
+            return { ok: false, error: this.explainNonNoteTarget(memId, rawId, "update") };
+          }
           const content =
             typeof args.content === "string"
               ? args.content
@@ -495,10 +595,19 @@ export class CliMemoryKbService {
         }
 
         case "delete": {
-          const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
-          if (!memId) return { ok: false, error: "用法: nex memory delete <id> [--version <v>]" };
+          const rawId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
+          const memId = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
+          if (!memId) return { ok: false, error: "用法: nex memory delete <标识> [--purge] [--version <v>]" };
+          const noteRow = this.store.get(
+            "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+            memId,
+            this.store.workspace,
+            this.store.owner,
+          );
+          if (!noteRow || noteRow.scope === "bot" || noteRow.status === "deleted") {
+            return { ok: false, error: this.explainNonNoteTarget(memId, rawId, "delete") };
+          }
           const preview = this.memory.unified.get(memId, { excludeBotScope: true });
-          if (preview.status === "deleted") return { ok: false, error: "该记忆已删除" };
           const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
           if (expectedVersion !== undefined && expectedVersion !== preview.version) {
             return { ok: false, error: `记忆版本已变化（当前 v${preview.version}）` };
@@ -522,10 +631,19 @@ export class CliMemoryKbService {
         }
 
         case "forget": {
-          const memId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
-          if (!memId) return { ok: false, error: "用法: nex memory forget <id> [--version <v>]" };
+          const rawId = typeof args.id === "string" ? args.id.trim() : typeof args.memoryId === "string" ? args.memoryId.trim() : "";
+          const memId = rawId.startsWith("memory:") ? rawId.slice("memory:".length) : rawId;
+          if (!memId) return { ok: false, error: "用法: nex memory delete <标识> --purge [--version <v>]" };
+          const noteRow = this.store.get(
+            "SELECT status, scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=?",
+            memId,
+            this.store.workspace,
+            this.store.owner,
+          );
+          if (!noteRow || noteRow.scope === "bot" || noteRow.status === "deleted") {
+            return { ok: false, error: this.explainNonNoteTarget(memId, rawId, "forget") };
+          }
           const preview = this.memory.unified.get(memId, { excludeBotScope: true });
-          if (preview.status === "deleted") return { ok: false, error: "该记忆已彻底遗忘" };
           const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
           if (expectedVersion !== undefined && expectedVersion !== preview.version) {
             return { ok: false, error: `记忆版本已变化（当前 v${preview.version}）` };
@@ -588,6 +706,7 @@ export class CliMemoryKbService {
 
   private handleKb: KbCallHandler = async (deviceId, ref, command, args) => {
     const sessionKey = cliKey(deviceId, ref);
+    if (publicGroupSession(this.store, sessionKey)) return { ok: false, error: "含外部 Bot 的群协作不能访问私人记忆和知识库" };
     const actor = `cli-session:${sessionKey}`;
 
     try {

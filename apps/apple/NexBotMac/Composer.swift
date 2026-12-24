@@ -22,7 +22,7 @@ struct Composer: View {
 
     private var agentUI: AgentUI { AgentUI.shared }
     private var botID: String { conversation.botID }
-    private var botName: String { bot?.name ?? "Agent" }
+    private var botName: String { bot?.name ?? "助手" }
     private var quote: QuoteDraft? { agentUI.quotes[botID] }
     private var pastedCards: [PastedTextCard] { agentUI.pastedTextCards[botID] ?? [] }
     private var notes: [CliNote] { agentUI.notes[botID] ?? [] }
@@ -125,6 +125,27 @@ struct Composer: View {
                                 .popover(isPresented: modelMenuOpen, arrowEdge: .bottom) { modelMenu }
                         }
                         Spacer(minLength: 8)
+                        Button {
+                            if conversation.replyJob != nil {
+                                menuError = "回复后台任务时不能附带文件"
+                                return
+                            }
+                            menuError = nil
+                            FilePanels.pickImages { urls in
+                                guard !urls.isEmpty else { return }
+                                Task { await conversation.addFiles(urls) }
+                            }
+                        } label: {
+                            Image(systemName: "photo")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 32, height: 32)
+                                .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                        }
+                        .buttonStyle(TonePressStyle(.icon))
+                        .disabled(controlsDisabled || conversation.isUploadingAttachments)
+                        .help("选择图片")
+                        .accessibilityLabel("选择图片")
                         if bot?.isExternalBot != true {
                             ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
                         }
@@ -179,7 +200,7 @@ struct Composer: View {
                         .padding(.leading, 5).allowsHitTesting(false)
                 }
             }
-            .accessibilityLabel("发送给 Agent 的消息")
+            .accessibilityLabel("发送给助手的消息")
     }
 
     /// ＋ opens 添加 / 指令.
@@ -377,7 +398,7 @@ struct Composer: View {
                         AgentAvatar(appearance: workspace.appearance(peer), size: 28)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("@\(peer.name)").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.foreground)
-                            Text(peer.instructions.isEmpty ? "同伴 Agent" : peer.instructions).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
+                            Text(peer.instructions.isEmpty ? "同伴助手" : peer.instructions).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
                         }
                         Spacer(minLength: 0)
                     }
@@ -393,7 +414,7 @@ struct Composer: View {
         .toneGlideContainer(fill: Theme.wash, cornerRadius: 8, clearsOnExit: false)
         .padding(6)
         .glass(RoundedRectangle(cornerRadius: 16, style: .continuous), strong: true)
-        .accessibilityLabel("提及同伴 Agent")
+        .accessibilityLabel("提及同伴助手")
     }
 
     /// The text after a trailing `@` that starts the draft or follows whitespace (`/(?:^|\s)@([^\s@]*)$/`).

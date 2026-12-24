@@ -108,7 +108,7 @@ struct ExternalBotSheet: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Theme.foreground)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 30, height: 30).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("返回")
@@ -124,7 +124,7 @@ struct ExternalBotSheet: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(Theme.muted)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 30, height: 30).hitSlop()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭")
@@ -375,65 +375,80 @@ struct ExternalBotDeviceMenu<MenuLabel: View>: View {
         return "\(bot?.name ?? "外部 Bot") · \(signalStatusText)"
     }
 
-    var body: some View {
-        Menu {
-            Section(headerTitle) {
-                if let deviceID {
-                    if online {
-                        Button {
-                            Task { await performSleep(deviceID) }
-                        } label: {
-                            Label(busy ? "正在休眠…" : "休眠设备", systemImage: "moon")
-                        }
-                        .disabled(busy || !connected)
-                    } else {
-                        Button {
-                            Task { await performWake(deviceID) }
-                        } label: {
-                            Label(busy ? "唤醒中…" : (wakeFailed ? "重新唤醒" : "唤醒设备"), systemImage: "power")
-                        }
-                        .disabled(busy || !connected)
-                    }
-                    if let onOpenDevices {
-                        Button {
-                            onOpenDevices()
-                        } label: {
-                            Label("查看设备", systemImage: "desktopcomputer")
-                        }
-                    }
-                } else if bot?.externalPlatform != nil {
+    @ViewBuilder private var menuItems: some View {
+        Section(headerTitle) {
+            if let deviceID {
+                if online {
                     Button {
-                        showRebind = true
+                        Task { await performSleep(deviceID) }
                     } label: {
-                        Label("重新配对", systemImage: "arrow.clockwise")
+                        Label(busy ? "正在休眠…" : "休眠设备", systemImage: "moon")
+                    }
+                    .disabled(busy || !connected)
+                } else {
+                    Button {
+                        Task { await performWake(deviceID) }
+                    } label: {
+                        Label(busy ? "唤醒中…" : (wakeFailed ? "重新唤醒" : "唤醒设备"), systemImage: "power")
+                    }
+                    .disabled(busy || !connected)
+                }
+                if let onOpenDevices {
+                    Button {
+                        onOpenDevices()
+                    } label: {
+                        Label("查看设备", systemImage: "desktopcomputer")
                     }
                 }
-            }
-            if let onEditAvatar {
-                Divider()
+            } else if bot?.externalPlatform != nil {
                 Button {
-                    onEditAvatar()
+                    showRebind = true
                 } label: {
-                    Label("更换头像", systemImage: "photo")
+                    Label("重新配对", systemImage: "arrow.clockwise")
                 }
-                .disabled(busy)
             }
-            if let message = errorText ?? bot?.externalWakeNotice {
-                Divider()
-                Text(message)
+        }
+        if let onEditAvatar {
+            Divider()
+            Button {
+                onEditAvatar()
+            } label: {
+                Label("更换头像", systemImage: "photo")
             }
-        } label: {
-            label()
+            .disabled(busy)
         }
-        .menuStyle(.borderlessButton)
-        #if os(macOS)
-        .menuIndicator(.hidden)
-        #endif
-        .fixedSize()
-        .accessibilityLabel(deviceID != nil ? "\(bot?.name ?? "Grok Bot") 设备操作" : "\(bot?.name ?? "Muse") 连接状态")
-        .onChange(of: online) { _, isOnline in
-            if isOnline { errorText = nil }
+        if let message = errorText ?? bot?.externalWakeNotice {
+            Divider()
+            Text(message)
         }
+    }
+
+    var body: some View {
+        // Render `label()` outside SwiftUI `Menu`: on macOS `.menuStyle(.borderlessButton)` bridges to
+        // AppKit `NSPopUpButton`, which extracts raw raster `NSImage` assets from the label and drops
+        // `.resizable()` / `.frame()` / `.clipShape()`, blowing up external bot avatars to their raw PNG size.
+        label()
+            .accessibilityHidden(true)
+            .overlay {
+                GeometryReader { geo in
+                    Menu {
+                        menuItems
+                    } label: {
+                        Color.clear
+                            .frame(width: max(1, geo.size.width), height: max(1, geo.size.height))
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    #if os(macOS)
+                    .menuIndicator(.hidden)
+                    #endif
+                    .fixedSize()
+                    .accessibilityLabel(deviceID != nil ? "\(bot?.name ?? "Grok Bot") 设备操作" : "\(bot?.name ?? "外部 Bot") 连接状态")
+                }
+            }
+            .onChange(of: online) { _, isOnline in
+                if isOnline { errorText = nil }
+            }
         .sheet(isPresented: $showRebind) {
             ExternalBotSheet(workspace: workspace, initialPlatform: bot?.externalPlatform, rebindBotID: botID) { _ in }
         }

@@ -1981,7 +1981,7 @@ export class DeviceGateway {
     deviceId: string,
     options?: { expectedCredentialId?: string; expectedDeviceToken?: string; selfRevoke?: boolean },
   ): { revoked: boolean; reason?: "not_found" | "already_revoked" | "credential_mismatch" | "proof_required" } {
-    if (deviceId === this.hostDeviceId) throw new Error("主设备无需撤销配对；可在 Agent 工具权限中限制能力");
+    if (deviceId === this.hostDeviceId) throw new Error("主设备无需撤销配对；可在助手的工具权限中限制能力");
     const conditional = Boolean(
       options &&
       (options.selfRevoke === true ||

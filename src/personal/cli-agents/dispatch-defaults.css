@@ -67,7 +67,7 @@
   border-radius: 999px;
   background: var(--trough, var(--card));
   color: var(--secondary-foreground);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .dd-entry-action {
   display: inline-flex;
@@ -121,7 +121,7 @@
   white-space: nowrap;
 }
 .dd-inherit-sub {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .dd-jump {
@@ -207,7 +207,7 @@
   color: var(--foreground);
 }
 .dd-sec-hint {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .dd-sec-sub {
@@ -226,7 +226,7 @@
   gap: 5px;
 }
 .dd-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--muted-foreground);
 }
@@ -258,7 +258,7 @@
   font-weight: 600;
 }
 .dd-missing-tag {
-  font-size: 10px;
+  font-size: 12px;
   color: #b45309;
 }
 .dd-model-row {
@@ -298,7 +298,7 @@
   border-radius: 7px;
   background: transparent;
   color: var(--muted-foreground);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;

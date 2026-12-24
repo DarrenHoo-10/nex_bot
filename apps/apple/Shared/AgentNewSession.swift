@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import NexClientKit
 
 // 新建会话 as a page, not a sheet: Hero mark + message box with three tabs in a row above it (the folder, the CLI,
@@ -372,7 +373,8 @@ struct AgentNewSessionPage: View {
     #endif
     @State private var deviceId = ""
     @State private var engine: CliEngine = .claude
-    @State private var accountByKey: [String: String] = [:]
+    /// The account last picked for each computer and CLI.
+    @State private var accountByKey = savedCliAccounts()
     @State private var managingAccounts = false
     @State private var managingAuthAccountId: String? = nil
     @State private var dir: AgentDirChoice?
@@ -440,6 +442,11 @@ struct AgentNewSessionPage: View {
     @State private var files: [CliFileUpload] = []
     @State private var imageError = ""
     #if os(iOS)
+    @State private var showPhotoTray = false
+    #else
+    @State private var showImageImporter = false
+    #endif
+    #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     #endif
     #if os(iOS)
@@ -482,6 +489,7 @@ struct AgentNewSessionPage: View {
     }
     private var accountError: String? {
         guard accountUnauth, let acc = activeAccount else { return nil }
+        if acc.api != nil { return "\(agentName(engine))「\(acc.name)」\(acc.statusDetail ?? "配置不可用")" }
         let suffix = acc.status == .unauth ? "未登录" : acc.status == .missing ? "目录缺失" : "配置冲突"
         return "\(agentName(engine))「\(acc.name)」\(suffix)"
     }
@@ -918,7 +926,7 @@ struct AgentNewSessionPage: View {
                         Button(probing ? "正在检测…" : "重新检测") { Task { await reprobe() } }
                             .font(.caption).buttonStyle(.bordered).controlSize(.small).disabled(probing)
                     } else if accountUnauth, let acc = activeAccount, supportsAccounts {
-                        Button("前往登录") {
+                        Button(acc.api != nil ? "编辑配置" : "前往登录") {
                             managingAuthAccountId = acc.id
                             managingAccounts = true
                         }
@@ -1179,7 +1187,7 @@ struct AgentNewSessionPage: View {
     }
 
     private var accountStatusColor: Color? {
-        activeAccount.flatMap { cliAccountStatusLabel($0.status)?.color }
+        activeAccount.flatMap { cliAccountStatusLabel($0)?.color }
     }
 
     private var desktopBranchLabel: String {
@@ -1251,6 +1259,8 @@ struct AgentNewSessionPage: View {
                     chosenModel = ""; chosenModelFromUser = false; effort = ""; probeError = ""
                 }
                 accountByKey["\(deviceId)\n\(engine.rawValue)"] = acc.id
+                // The default is not a pick: a later change of default should reach the next form too.
+                saveCliAccount(acc.isDefault ? nil : acc.id, deviceId: deviceId, engine: engine)
                 picker = nil
             },
             onManageAccounts: {
@@ -1521,7 +1531,7 @@ struct AgentNewSessionPage: View {
                             Image(systemName: restricted ? "exclamationmark.shield" : "checkmark.shield")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(restricted ? Theme.approval : Theme.nexAgentMuted)
-                                .frame(width: 24, height: 22)
+                                .frame(width: 24, height: 22).hitSlop()
                                 .background(
                                     restricted ? Theme.approvalSoft : (picker == .permissions ? Theme.nexAgentInk.opacity(0.07) : Color.clear),
                                     in: btnShape
@@ -1859,13 +1869,13 @@ struct AgentNewSessionPage: View {
                             editingNamedText = item.name
                         } label: {
                             Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                                .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain).help("重命名")
 
                         Button { Task { await removeNamed(item) } } label: {
                             Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                                .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain).help("移除记录（不删目录）").disabled(worktreeBusy)
                     }
@@ -2120,6 +2130,7 @@ struct AgentNewSessionPage: View {
         let capRadius: CGFloat = 18
         #endif
         return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             if usesIntegratedTopCap {
                 desktopContextCap
                     .padding(.horizontal, 12)
@@ -2311,6 +2322,37 @@ struct AgentNewSessionPage: View {
                     .accessibilityValue(!canChoose ? modelPickerNote : (effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))"))
                     #endif
                     Spacer(minLength: 0)
+                    Button {
+                        #if os(iOS)
+                        picker = nil
+                        if !showPhotoTray { focused = false }
+                        withAnimation(.easeOut(duration: 0.16)) { showPhotoTray.toggle() }
+                        #else
+                        showImageImporter = true
+                        #endif
+                    } label: {
+                        #if os(iOS)
+                        Image(systemName: "photo")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(showPhotoTray ? Theme.brand : Theme.nexAgentMuted)
+                            .frame(width: 34, height: 34).hitSlop()
+                            .background(
+                                showPhotoTray ? Theme.brand.opacity(0.12) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                        #else
+                        Image(systemName: "photo")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .frame(width: 32, height: 32)
+                            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                        #endif
+                    }
+                    .chatPress(.icon)
+                    .disabled(blocker != nil)
+                    .help("选择图片")
+                    .accessibilityLabel("选择图片")
                     if let client {
                         DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start,
                                         onInsert: markProgrammaticMessageInsert) { imageError = $0 }
@@ -2331,6 +2373,49 @@ struct AgentNewSessionPage: View {
             .padding(14)
         }
         .messageComposerSurface(focused: focused, dictation: dictation)
+        #if os(iOS)
+        .onChange(of: focused) { _, isFocused in
+            if isFocused { showPhotoTray = false }
+        }
+        #else
+        .fileImporter(
+            isPresented: $showImageImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .failure(let cause):
+                imageError = cause.localizedDescription
+            case .success(let urls):
+                AgentComposerAdd.importImages(urls, to: &images, error: &imageError)
+            }
+        }
+        #endif
+        #if os(iOS)
+        if showPhotoTray {
+            InlinePhotoTray(
+                maxCount: max(0, ChatAttachment.maxCount - images.count),
+                disabled: blocker != nil,
+                onSend: { picked in
+                    var added = false
+                    for photo in picked {
+                        guard images.count < ChatAttachment.maxCount else {
+                            imageError = "最多添加 5 张图片"
+                            break
+                        }
+                        images.append(.init(name: photo.name, data: photo.data))
+                        added = true
+                    }
+                    if added && canStart { start() }
+                },
+                onError: { imageError = $0 },
+                onClose: { showPhotoTray = false }
+            )
+            .padding(.top, 6)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+        #endif
+        }
     }
 
     private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(activeCatalog.models, id: id) }
@@ -2725,7 +2810,7 @@ struct AgentMacModelPopover: View {
                         HStack(spacing: 6) {
                             Image(systemName: "key")
                                 .font(.system(size: 12, weight: .medium))
-                            Text("管理账号…")
+                            Text("管理账号与 API…")
                                 .font(Theme.font(12.5, weight: .medium))
                             Spacer(minLength: 0)
                         }
@@ -3101,7 +3186,7 @@ struct AgentComposerModelOptions: View {
                         HStack(spacing: 7) {
                             Image(systemName: "key")
                                 .font(.system(size: 12.5, weight: .medium))
-                            Text("管理账号…")
+                            Text("管理账号与 API…")
                                 .font(Theme.font(13, weight: .medium))
                             Spacer(minLength: 0)
                         }
@@ -3525,7 +3610,7 @@ struct AgentDirectoryBrowser: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentMuted)
-                            .frame(width: 28, height: 28)
+                            .frame(width: 28, height: 28).hitSlop()
                             .background(Theme.nexAgentInset, in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -3564,7 +3649,7 @@ struct AgentDirectoryBrowser: View {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(current.isEmpty ? Theme.nexAgentMuted.opacity(0.45) : Theme.nexAgentInk)
-                            .frame(width: 28, height: 28)
+                            .frame(width: 28, height: 28).hitSlop()
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain).disabled(current.isEmpty).accessibilityLabel("上一级")
@@ -3754,7 +3839,7 @@ struct AgentDirectoryBrowser: View {
                     .font(.system(size: 13))
                     .foregroundStyle(icon.accent ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                     #if os(iOS)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 32, height: 32).hitSlop()
                     #else
                     .frame(width: 28, height: 28)
                     #endif
@@ -3771,7 +3856,7 @@ struct AgentDirectoryBrowser: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(row.name).font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                         if recent, let parent = CliPaths.parent(row.path) {
-                            Text(parent).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).truncationMode(.middle)
+                            Text(parent).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).truncationMode(.middle)
                         }
                     }
                     Spacer(minLength: 4)

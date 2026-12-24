@@ -127,6 +127,7 @@ targets:
     sources:
       - path: ../NexBotMac/ApprovalCard.swift
       - path: ../NexBotMac/MacPlushLoop.swift
+      - path: ../NexBotMac/MacAgentLoops.swift
       - path: ../NexBotMac/ChatModelMenu.swift
       - path: ../NexBotMac/ComputerPreviewMacModel.swift
       - path: ../NexBotMac/ComputerPreviewMacViewer.swift
@@ -148,6 +149,7 @@ targets:
       - path: ../NexBotiOS/Support.swift
       - path: ../NexBotiOS/ComputerPreviewModel.swift
       - path: ../NexBotiOS/ComputerPreviewViewer.swift
+      - path: ../NexBotiOS/InlinePhotoTray.swift
       - path: ../NexBotiOS/ToneSupport.swift
     settings:
       base:

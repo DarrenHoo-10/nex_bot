@@ -6,6 +6,7 @@ import NexClientKit
 struct ConversationSearchRows: View {
     let workspace: WorkspaceStore
     let open: (ConversationMatch) -> Void
+    @Environment(GroupSearch.self) private var groupSearch
     @State private var search: ConversationSearch
 
     init(workspace: WorkspaceStore, query: String, open: @escaping (ConversationMatch) -> Void) {
@@ -14,6 +15,7 @@ struct ConversationSearchRows: View {
     }
 
     var body: some View {
+        let status = groupSearch.status(for: search, sync: workspace.sync)
         Group {
             ForEach(search.results) { match in
                 Button { open(match) } label: { row(match) }
@@ -21,10 +23,10 @@ struct ConversationSearchRows: View {
                     .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)).plainRow()
                     .accessibilityLabel("\(match.botName)：\(SearchExcerpt.plain(match.snippet, query: search.query))")
             }
-            if search.isLoading {
+            if status.isLoading {
                 HStack(spacing: 8) { ProgressView().controlSize(.small); Text("正在搜索…").font(.footnote).foregroundStyle(Theme.muted) }
                     .frame(maxWidth: .infinity).padding(.vertical, 20).plainRow()
-            } else if search.isEmpty {
+            } else if status.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.subheadline.weight(.medium))
@@ -41,15 +43,18 @@ struct ConversationSearchRows: View {
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 28).plainRow()
             }
-            if let error = search.error {
+            if let error = status.error {
                 VStack(spacing: 8) {
                     Text(error).font(.footnote).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
-                    Button("重试") { Task { await search.retry() } }.font(.footnote).foregroundStyle(Theme.brand)
+                    Button { groupSearch.retry(search) } label: {
+                        Text("重试").font(.footnote).foregroundStyle(Theme.brand).chatHitTarget()
+                    }
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 28).plainRow()
-            } else if search.hasMore && !search.isLoading {
+            }
+            if search.error == nil && search.hasMore && !search.isLoading {
                 Button { Task { await search.loadMore() } } label: {
-                    Text("加载更多结果").font(.footnote).foregroundStyle(Theme.brand).frame(maxWidth: .infinity).padding(.vertical, 10)
+                    Text("加载更多结果").font(.footnote).foregroundStyle(Theme.brand).frame(maxWidth: .infinity).chatHitTarget()
                 }
                 .iosTonePress(.button).plainRow()
             }
@@ -67,7 +72,7 @@ struct ConversationSearchRows: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(match.botName).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 4)
-                if let at = match.createdAt { Text(TimeFormat.formatTime(at)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted) }
+                if let at = match.createdAt { Text(TimeFormat.formatTime(at)).font(.caption.monospacedDigit()).foregroundStyle(Theme.muted) }
             }
             Text(highlightedSnippet(match.snippet, query: search.query))
                 .font(.footnote)

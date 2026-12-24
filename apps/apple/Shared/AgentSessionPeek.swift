@@ -661,7 +661,7 @@ struct AgentSessionPeekSheet: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)

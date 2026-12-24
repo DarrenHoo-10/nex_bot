@@ -7,8 +7,8 @@ plugins {
     kotlin("plugin.serialization")
 }
 
-val appVersionName = "0.2.113"
-val appVersionCode = 313
+val appVersionName = "0.2.114"
+val appVersionCode = 314
 
 val buildWorkspaceUi by tasks.registering(Exec::class) {
     workingDir(rootProject.projectDir.parentFile)
@@ -67,6 +67,8 @@ android {
         compose = true
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/workspaceAssets").get().asFile)
+    // Native notifications need stable filenames independent of Vite's asset hashes.
+    sourceSets["main"].assets.srcDir(rootProject.file("../src/personal/assets/external-bots"))
 
     testOptions {
         unitTests {

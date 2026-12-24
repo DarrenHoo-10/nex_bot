@@ -139,7 +139,7 @@ export function modelStatusBanner(status: ModelStatus): ModelStatusBanner | null
       return { message: `还差一步：为「${provider}」选择默认模型。`, actionLabel: "选择模型" };
     case "no_provider":
     default:
-      return { message: "连接模型后，Agent 就能开始工作。", actionLabel: "选择模型" };
+      return { message: "连接模型后，助手就能开始工作。", actionLabel: "选择模型" };
   }
 }
 export interface State {
@@ -182,6 +182,24 @@ export interface LocalDeviceState { available: boolean; name?: string; status?: 
   /** Agent sessions of this computer (desktop client only). */
   cliAgents?: { available: boolean; enabled: boolean; hc: "starting" | "ready" | "error"; engines: Array<{ engine: "claude" | "codex"; version: string | null }> } }
 export interface ClientUpdateState { status: "idle" | "checking" | "current" | "downloading" | "ready" | "error" | "unsupported"; current?: string; version?: string; progress?: number; error?: string }
+export interface NativePhotoItem {
+  id: string;
+  name: string;
+  mime: string;
+  width: number;
+  height: number;
+  size: number;
+  thumbUrl: string;
+}
+export interface NativeEncodedPhoto {
+  name: string;
+  mime: string;
+  base64: string;
+}
+export interface NativeRecentPhotosResult {
+  permission: "granted" | "limited" | "denied";
+  items: NativePhotoItem[];
+}
 type Bridge = {
   cancelCliRequest?(id: string): void;
   platform?: "android" | "win32";
@@ -198,6 +216,11 @@ type Bridge = {
   notificationState?(): Promise<{ enabled: boolean; permission: boolean; explicit?: boolean }>;
   openNotificationSettings?(): Promise<unknown>;
   ensureMicrophone?(): Promise<string>;
+  recentPhotos?(requestPermission?: boolean): Promise<NativeRecentPhotosResult>;
+  openPhotoSettings?(): Promise<unknown>;
+  readPhotos?(ids: string[], original: boolean): Promise<NativeEncodedPhoto[]>;
+  pickGalleryPhotos?(maxCount: number, original: boolean): Promise<NativeEncodedPhoto[]>;
+  takePhoto?(original: boolean): Promise<NativeEncodedPhoto[]>;
   phoneState?(): Promise<{ status: string; count: number; review: boolean }>;
   phoneSettings?(): Promise<void>;
   deviceState?(): Promise<LocalDeviceState>;
@@ -304,9 +327,9 @@ export async function listModels(settings: { provider: string; endpoint: string;
   if (!result) throw new Error(httpErrorText(502));
   return result;
 }
-export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, method: "POST" | "PUT" = "POST"): Promise<T> {
+export async function api<T>(url: string, data?: unknown, signal?: AbortSignal, method: "POST" | "PUT" = "POST", keepalive = false): Promise<T> {
   const reqVersion = getSessionAuthVersion();
-  const response = await safeFetch("/api/" + url, data === undefined ? (signal ? { signal } : undefined) : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), signal });
+  const response = await safeFetch("/api/" + url, data === undefined ? (signal ? { signal } : undefined) : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), signal, keepalive });
   // a proxy answers a restart or an outage with an HTML page: never parse that as the reply
   const result = await readJson<T & { error?: string; code?: string; quota?: unknown }>(response);
   if (!response.ok) {

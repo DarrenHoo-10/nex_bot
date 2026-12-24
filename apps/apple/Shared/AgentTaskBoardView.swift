@@ -324,10 +324,8 @@ struct AgentTaskBoardView: View {
                 ? CliBoardWaitingSnooze.visible(board.waiting, snoozed: snoozedWaiting, now: currentLocalMs())
                 : []
             if section.isEmpty && visibleWaiting.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "checklist")
-                        .font(.system(size: 24))
-                        .foregroundStyle(Theme.nexAgentMuted.opacity(0.7))
+                VStack(spacing: 14) {
+                    FeltTaskMark(size: 64)
                     Text(tab == .open ? "没有进行中的任务" : "24 小时内没有结束的任务")
                         .font(Theme.font(13.5))
                         .foregroundStyle(Theme.nexAgentMuted)
@@ -457,7 +455,7 @@ struct AgentTaskBoardView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(expanded ? "收起内容" : "展开内容")

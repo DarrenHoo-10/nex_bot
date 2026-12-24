@@ -150,7 +150,7 @@ struct AgentDetailView: View {
             Text(text).font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.muted)
             Spacer()
             if let trailing {
-                Button(action: trailing.action) { Image(systemName: trailing.icon).font(.system(size: 15, weight: .medium)).frame(width: 32, height: 28) }
+                Button(action: trailing.action) { Image(systemName: trailing.icon).font(.system(size: 15, weight: .medium)).frame(width: 32, height: 28).hitSlop() }
                     .iosTonePress(.icon).foregroundStyle(Theme.foreground).accessibilityLabel(trailing.label)
             }
         }

@@ -4,9 +4,9 @@ import NexClientKit
 
 /// Categories of the Settings screen (index list pushing into each category detail screen).
 enum SettingsCategory: String, CaseIterable, Hashable {
-    case general = "通用", account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case general = "通用", account = "账号与登录设备", model = "模型", library = "知识库", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     var icon: String {
-        switch self { case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
+        switch self { case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .library: "books.vertical"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
     }
 }
 
@@ -19,6 +19,7 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 final class Navigation {
     enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
     enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, target: ChatFileTarget), todos, library, agentSessions }
+    var groupTarget: NativeGroupTarget?
     var selectedTodo: String?
     var composerFocusBotID: String?
     /// Optional `document:<id>` / `memory:<id>` opened from a reply's reference card.
@@ -173,6 +174,7 @@ final class Navigation {
         history = ConversationTabHistory()
         agentDirectory = AgentSessionList.DirectoryCache()
         parkedChat = nil
+        groupTarget = nil
         openTopics.removeAll()
         path = []
         stackID = UUID()
@@ -222,8 +224,15 @@ final class Navigation {
     func openDevices() { openSettings(.devices) }
     /// Opens the knowledge library, optionally directly on a specific `document:<id>` or `memory:<id>` item.
     func openLibrary(itemID: String? = nil) {
+        showMenu = false
         libraryItemID = itemID
-        push(.library)
+        if let index = path.firstIndex(of: .library) {
+            if index + 1 < path.count {
+                path.removeSubrange((index + 1)...)
+            }
+        } else {
+            path.append(.library)
+        }
     }
     func openSettings(for destination: TaskAskConnectDestination) {
         switch destination {

@@ -1,6 +1,14 @@
 import SwiftUI
+import Observation
 import AppKit
 import NexClientKit
+
+/// The contacts sheet and the detail column belong to the same window.
+@MainActor @Observable
+final class MacGroupPresentation {
+    var target: NativeGroupTarget?
+    var isPresented = false
+}
 
 struct MainView: View {
     let workspace: WorkspaceStore
@@ -9,6 +17,9 @@ struct MainView: View {
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var groupPresentation = MacGroupPresentation()
+    @State private var groupSearch = GroupSearch()
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
@@ -153,6 +164,8 @@ struct MainView: View {
                     isPeeking: peeking,
                     onToggleRail: toggleRailFromSidebar
                 )
+                    .environment(groupPresentation)
+                    .environment(groupSearch)
                     .frame(width: visualWidth)
                     .padding(.top, topInset)
                     .background {
@@ -314,6 +327,8 @@ struct MainView: View {
                             }
                         }
                     }
+                    // Pause the mounted private chat and topic read markers under the group sheet.
+                    .environment(\.scenePhase, groupPresentation.isPresented ? .inactive : scenePhase)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .clipped()
@@ -523,14 +538,18 @@ struct MainView: View {
                     if ok && workspace.connection == .connected { agents.reconnect(force: true) }
                 }
             }
-            AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
+            AgentNotifier.shared.activeBotID = {
+                ui.page == .conversation && !groupPresentation.isPresented ? workspace.selectedBotID : nil
+            }
             AgentNotifier.shared.onOpenBot = { botID in
+                groupPresentation.target = nil
                 ui.closeTopic(botID: botID)
                 ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
+                groupPresentation.target = nil
                 ui.page = .agents
                 ui.agentTimeline = false
                 ui.agentBoard = false
@@ -565,6 +584,8 @@ struct MainView: View {
                 AgentUI.shared.reader = nil
                 AgentUI.shared.pastedTextPreview = nil
             }
+        }
+        .onChange(of: ui.page == .conversation && !groupPresentation.isPresented, initial: true) { _, visible in
             workspace.setChatVisible(visible)
         }
         .onChange(of: workspace.selectedBotID) { _, next in
@@ -604,8 +625,8 @@ private struct EmptyChat: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 28)).foregroundStyle(Theme.muted)
-            Text(noAgents ? "还没有 Agent" : "选择一个 Agent").font(Theme.font(15, weight: .semibold))
-            Text(noAgents ? "请先在 Core 中创建 Agent。" : "从左侧选择会话。").font(Theme.font(12)).foregroundStyle(Theme.muted)
+            Text(noAgents ? "还没有助手" : "选择一个助手").font(Theme.font(15, weight: .semibold))
+            Text(noAgents ? "先创建一个助手。" : "从左侧选择会话。").font(Theme.font(12)).foregroundStyle(Theme.muted)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -635,7 +656,7 @@ func message(of error: Error) -> String {
 
 #if DEBUG
 /// DEBUG-only automation: when NEXBOT_DEBUG_COMMAND_FILE is set, the file is polled and consumed line by line.
-/// Commands: `rail [open|close]` (the left sidebar; no argument toggles it), `snapshot <path>` (the main window as PNG), `window <width> <height>`, `select <agent name>`, `send <text>`, `approve`, `deny`, `stop`, `inspector [work|settings]` (no argument toggles the column), `logout` (opens the confirmation), `attach <path>[|<path>...]`, `unattach`, `addmenu`, `permmenu`, `modelmenu`, `closemenu`, `setmodel <id|->`, `mode full|standard`, `export <path>`, `download <id>|<path>`, `state` (results in `$NEXBOT_DEBUG_COMMAND_FILE.b.log`; the model pane takes `md limits|setlimits ctx|out|lookup|open|list`, the model list `mp search <q>|down|up|home|end|return|pick <id>|state`, the visibility editor `mv ...` and the memory pane `mm on|off|toggle|open|pick <id>|state` on `.b`), `search <text>` (sidebar field), `searchopen <text>|<n>`, `latest`, `accountmenu`, `settings [account|model|memory|connectors|devices]`, `dark`, `light`, `system`.
+/// Commands: `rail [open|close]` (the left sidebar; no argument toggles it), `snapshot <path>` (the main window as PNG), `window <width> <height>`, `select <agent name>`, `send <text>`, `approve`, `deny`, `stop`, `inspector [work|settings]` (no argument toggles the column), `logout` (opens the confirmation), `attach <path>[|<path>...]`, `unattach`, `addmenu`, `permmenu`, `modelmenu`, `closemenu`, `setmodel <id|->`, `mode full|standard`, `export <path>`, `download <id>|<path>`, `state` (results in `$NEXBOT_DEBUG_COMMAND_FILE.b.log`; the model pane takes `md limits|setlimits ctx|out|lookup|open|list`, the model list `mp search <q>|down|up|home|end|return|pick <id>|state`, the visibility editor `mv ...` and the memory pane `mm on|off|toggle|open|pick <id>|state` on `.b`), `search <text>` (sidebar field), `searchopen <text>|<n>`, `latest`, `accountmenu`, `settings [account|model|library|connectors|devices]`, `dark`, `light`, `system`.
 @MainActor func runDebugCommands(workspace: WorkspaceStore, ui: UIState) async {
     guard let path = ProcessInfo.processInfo.environment["NEXBOT_DEBUG_COMMAND_FILE"] else { return }
     while !Task.isCancelled {
@@ -678,7 +699,7 @@ func message(of error: Error) -> String {
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":
-                let category: SettingsCategory? = ["general": .general, "account": .account, "model": .model, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
+                let category: SettingsCategory? = ["general": .general, "account": .account, "model": .model, "library": .library, "memory": .library, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
                 ui.openSettings(category)
             case "attach":
                 if let id = workspace.selectedBotID { await workspace.conversation(for: id).addFiles(arg.split(separator: "|").map { URL(fileURLWithPath: String($0)) }) }

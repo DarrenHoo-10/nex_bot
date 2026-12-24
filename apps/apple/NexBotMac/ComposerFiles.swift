@@ -16,6 +16,18 @@ enum FilePanels {
         if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: finish) } else { panel.begin(completionHandler: finish) }
     }
 
+    /// 选择图片: image-only multi-select picker. Calls `done` with the chosen URLs (empty when cancelled).
+    @MainActor static func pickImages(done: @escaping ([URL]) -> Void) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.image]
+        panel.message = "最多添加 5 张图片，单张不超过 5 MB"
+        let finish: (NSApplication.ModalResponse) -> Void = { done($0 == .OK ? panel.urls : []) }
+        if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: finish) } else { panel.begin(completionHandler: finish) }
+    }
+
     /// Asks where to save `data` under the suggested `filename`. Returns the written URL, nil when cancelled.
     @MainActor static func save(_ data: Data, suggested filename: String) throws -> URL? {
         let panel = NSSavePanel()
@@ -655,6 +667,7 @@ struct ChatImageViewer: View {
                     .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 68 : 28)
             }
         }
+        .background(ApprovalKeyShield())
         .onExitCommand(perform: onClose)
         .task(id: current?.id) {
             await loadCurrentIfNeeded()

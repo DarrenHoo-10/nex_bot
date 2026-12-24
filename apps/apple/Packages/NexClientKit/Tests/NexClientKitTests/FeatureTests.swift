@@ -553,7 +553,7 @@ final class ExportTests: XCTestCase {
         let result = try await store.exportMarkdown(botID: "b1", timeZone: TimeZone(identifier: "UTC")!)
         XCTAssertEqual(result.filename, "a_b_c_d_e_f_g_h_i-对话.md")
         let headers = result.content.components(separatedBy: "\n\n---\n\n").map { $0.components(separatedBy: " · ")[0] }
-        XCTAssertEqual(headers, ["### 我", "### 系统", "### a/b:c*d?e\"f<g>h|i", "### 同伴", "### 同伴 Agent"])
+        XCTAssertEqual(headers, ["### 我", "### 系统", "### a/b:c*d?e\"f<g>h|i", "### 同伴", "### 同伴助手"])
     }
 
     func testAbortsWhenPrivacyEpochChangesMidExport() async throws {

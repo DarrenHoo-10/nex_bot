@@ -58,7 +58,10 @@ export function useGroupData<T>(op: string, input: Input, options?: { keepPrevio
         .catch((e) => {
           if (!closed && !controller.signal.aborted) {
             setError(String(e.message ?? e));
-            if ([401, 403, 404].includes(e.status)) setResult(undefined);
+            if ([401, 403, 404].includes(e.status)) {
+              lastSigRef.current = { key: "", sig: "" };
+              setResult(undefined);
+            }
           }
         })
         .finally(() => {
@@ -164,9 +167,10 @@ function GroupSearch({
   appearances: ContactAppearances;
   initial: string;
 }) {
-  const { data } = useGroupData<SearchHit[]>("search", { query }, { poll: visible });
+  const { data, error } = useGroupData<SearchHit[]>("search", { query }, { poll: visible });
   return (
     <>
+      {error && !data ? <GroupLoadError text={error} /> : null}
       {data?.map((hit) => (
         <button key={hit.seq} className="contact-item" onClick={() => open(hit.groupId, hit.seq)}>
           <GroupAvatar
@@ -184,6 +188,17 @@ function GroupSearch({
   );
 }
 
+/** A list that never arrived is not an empty list. */
+function GroupLoadError({ text }: { text: string }) {
+  return <div className="sidebar-empty" role="alert">{text}<button type="button" onClick={refreshGroups}>重试</button></div>;
+}
+
+function GroupLine({ group, work }: { group: PersonalGroup; work?: { text: string; wait: boolean } }) {
+  if (group.archived) return <span>已归档</span>;
+  if (work) return <span className={work.wait ? "is-waiting" : "is-working"}>{work.wait ? `等你决定：${work.text}` : work.text}</span>;
+  return <span>{group.preview.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ")}</span>;
+}
+
 export function GroupContacts({
   appearances,
   visible,
@@ -192,20 +207,24 @@ export function GroupContacts({
   query,
   collapsed,
   open,
+  work,
 }: {
   appearances: ContactAppearances;
   visible: boolean;
+  /** What the Agents working for a group are doing, by `group:<id>`. */
+  work?: ReadonlyMap<string, { text: string; wait: boolean }>;
   initial: string;
   selected?: string;
   query: string;
   collapsed: boolean;
   open(id: string, seq?: number): void;
 }) {
-  const { data } = useGroupData<{ groups: PersonalGroup[] }>("list", {}, { poll: visible });
+  const { data, error } = useGroupData<{ groups: PersonalGroup[] }>("list", {}, { poll: visible });
   const groups =
     data?.groups.filter((g) => !query || g.name.toLocaleLowerCase().includes(query.toLocaleLowerCase())) ?? [];
   return (
     <>
+      {error && !data && !collapsed ? <GroupLoadError text={error} /> : null}
       {!!groups.length && (
         <section>
           {!collapsed && <div className="sidebar-section-title">群组</div>}
@@ -221,7 +240,7 @@ export function GroupContacts({
                 <span className="contact-item-copy">
                   <strong>{g.name}</strong>
                   <span className="contact-item-preview">
-                    <span>{g.archived ? "已归档" : g.preview.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ")}</span>
+                    <GroupLine group={g} work={work?.get(`group:${g.id}`)} />
                     {g.unread > 0 && <b className="contact-unread">{g.unread}</b>}
                   </span>
                 </span>

@@ -663,7 +663,10 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var stats: CliTeamWorkerStats?
     public var createdAt: Int
     public var updatedAt: Int
+    /// Where the automatic review of this worker's task stands. Nil without one.
+    public var gate: CliReviewGate?
     public var isVisible: Bool { status.isVisible && !unused }
+    public var statusLabel: String { status == .failed || status == .stopped || status == .waiting ? status.label : gate?.state?.label ?? status.label }
 
     /// Real target device ID: prefers `sessionKey` prefix for legacy-Core compatibility,
     /// falling back to explicit `deviceId` (e.g. launch failures without a session key).
@@ -695,6 +698,7 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
 
     enum CodingKeys: String, CodingKey {
         case id, runId, name, engine, sessionKey, deviceId, cwd, role, title, permissions, model, status, pendingRequest, unused, summary, findingsCount, unreadCount, context, stats, createdAt, updatedAt
+        case phase, reviewRound, reviewRounds, reviewIssues
     }
 
     public init(from decoder: Decoder) throws {
@@ -724,6 +728,8 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
         if let n = try? c.decodeIfPresent(Int.self, forKey: .unreadCount), n >= 0 { unreadCount = n } else { unreadCount = nil }
         context = try? c.decodeIfPresent(CliContextUsage.self, forKey: .context)
         stats = try? c.decodeIfPresent(CliTeamWorkerStats.self, forKey: .stats)
+        gate = CliReviewGate(role: role, phase: try? c.decodeIfPresent(String.self, forKey: .phase), round: try? c.decodeIfPresent(Int.self, forKey: .reviewRound),
+                             rounds: try? c.decodeIfPresent(Int.self, forKey: .reviewRounds), issues: (try? c.decodeIfPresent(LossyList<CliReviewIssue>.self, forKey: .reviewIssues))?.values)
         createdAt = (try? c.decodeIfPresent(Int.self, forKey: .createdAt)) ?? 0
         updatedAt = (try? c.decodeIfPresent(Int.self, forKey: .updatedAt)) ?? 0
     }

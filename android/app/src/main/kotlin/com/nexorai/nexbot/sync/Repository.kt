@@ -1830,7 +1830,7 @@ class Repository(
     /** Marks the selected Agent's conversation so its next message opens a new topic. */
     suspend fun startNewTopic(): Boolean {
         val core = client ?: throw CoreException(0, "连接已断开")
-        val botId = _state.value.selectedBotId ?: throw CoreException(0, "没有选中的 Agent")
+        val botId = _state.value.selectedBotId ?: throw CoreException(0, "没有选中的助手")
         val marked = core.newTopic(botId)
         requestReload(forceSnapshot = true)
         return marked
@@ -1839,8 +1839,8 @@ class Repository(
     /** The whole transcript as Markdown, fetched page by page from the start. */
     suspend fun exportTranscript(): String {
         val core = client ?: throw CoreException(0, "连接已断开")
-        val botId = _state.value.selectedBotId ?: throw CoreException(0, "没有选中的 Agent")
-        val botName = _state.value.selectedBot?.name ?: "Agent"
+        val botId = _state.value.selectedBotId ?: throw CoreException(0, "没有选中的助手")
+        val botName = _state.value.selectedBot?.name ?: "助手"
         val initial = loadedSync ?: throw CoreException(0, "状态尚未加载")
         val rows = mutableListOf<MessageRow>()
         var after = 0L
@@ -2448,6 +2448,22 @@ class Repository(
     }
 
     private fun announce(previous: UiState, next: UiState, invalid: Boolean) {
+        val suppressedBotId = if (foreground) {
+            (activeTarget as? NotificationTarget.Bot)?.botId ?: next.selectedBotId.takeIf { nativeChatVisible }
+        } else {
+            null
+        }
+        // Retire a visible approval even during seeding or after notifications are turned off.
+        // A replacement in this snapshot shares the same notification tag and must survive.
+        fun UiState.hasLocalApproval(botId: String) = approvals.any { it.botId == botId && it.externalGroup == 0 }
+        val connection = next.connection
+        if (suppressedBotId != null && previous.hasLocalApproval(suppressedBotId) && !next.hasLocalApproval(suppressedBotId) &&
+            connection != null && previous.connection?.workspaceCoreId == connection.workspaceCoreId &&
+            isSameSession(connection.sessionId, connection.storageEpoch)
+        ) {
+            notifier.cancelBot(suppressedBotId)
+        }
+
         if (invalid) {
             botsAnnounceSeeded = false
             announcedBotSeq.clear()
@@ -2472,16 +2488,12 @@ class Repository(
             }
             return
         }
-        val suppressedBotId = if (foreground) {
-            (activeTarget as? NotificationTarget.Bot)?.botId ?: next.selectedBotId.takeIf { nativeChatVisible }
-        } else {
-            null
-        }
         fun notificationName(bot: BotRow?): String = bot?.notificationTitle?.takeIf { it.isNotBlank() } ?: "NexBot"
         val knownApprovals = previous.approvals.map { it.id }.toSet()
         val approvedBots = mutableSetOf<String>()
         for (approval in next.approvals) {
-            if (approval.externalGroup != 0 || approval.id in knownApprovals || approval.botId == suppressedBotId) continue
+            // An open conversation suppresses replies, but approvals still need a decision.
+            if (approval.externalGroup != 0 || approval.id in knownApprovals) continue
             if (!approvedBots.add(approval.botId)) continue
             val bot = next.bots.firstOrNull { it.id == approval.botId }
             notifier.approval(

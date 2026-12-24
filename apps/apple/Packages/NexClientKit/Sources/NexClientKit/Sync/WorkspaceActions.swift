@@ -38,7 +38,7 @@ extension WorkspaceStore {
     }
 
     private func currentBot(_ id: String) throws -> Bot {
-        guard let b = bot(id) else { throw missing("Agent 不存在") }
+        guard let b = bot(id) else { throw missing("助手不存在") }
         return b
     }
     private func currentRoutine(_ id: String) throws -> Routine {
@@ -476,10 +476,9 @@ extension WorkspaceStore {
 
     // MARK: Memory
 
-    public func memoryLibrary() async throws -> MemoryLibrary {
-        try await act(refresh: false) { try await client.memoryLibrary() }
+    public func collectedMemories() async throws -> CollectedMemories {
+        try await act(refresh: false) { try await client.collectedMemories() }
     }
-
     // Library changes never invalidate the conversation feed or start a workspace reload.
     public func memoryShelf() async throws -> MemoryShelf {
         try await act(refresh: false) { try await client.memoryShelf() }
@@ -573,17 +572,17 @@ extension WorkspaceStore {
     // MARK: Export
 
     /// The share text of the loaded conversation: `[M/D HH:mm] sender: content` entries joined by blank lines.
-    /// Senders: 我 / 系统 / peer name or 同伴 Agent / bot name or Agent. Nil when no messages are loaded.
+    /// Senders: 我 / 系统 / peer name or 同伴助手 / bot name or Agent. Nil when no messages are loaded.
     public func exportTranscript(botID: String, timeZone: TimeZone = .current) -> String? {
         let messages = conversation(for: botID).messages
         guard !messages.isEmpty else { return nil }
-        let botName = bot(botID)?.name ?? "Agent"
+        let botName = bot(botID)?.name ?? "助手"
         return messages.map { m in
             let sender: String
             switch m.role {
             case "user": sender = "我"
             case "system": sender = "系统"
-            case "peer": sender = (m.a2aPeerID ?? m.senderBotID).flatMap { bot($0)?.name } ?? "同伴 Agent"
+            case "peer": sender = (m.a2aPeerID ?? m.senderBotID).flatMap { bot($0)?.name } ?? "同伴助手"
             default: sender = botName
             }
             let time = m.createdAt.map { TimeFormat.formatTime($0, timeZone: timeZone) } ?? ""
@@ -616,7 +615,7 @@ extension WorkspaceStore {
         catch { throw report(error) }
         let content = rows.map { m in
             let time = m.createdAt.map { TimeFormat.formatTime($0, timeZone: timeZone) } ?? ""
-            return "### \(senderLabel(m, botName: botName ?? "Agent")) · \(time)\n\n\(m.content)"
+            return "### \(senderLabel(m, botName: botName ?? "助手")) · \(time)\n\n\(m.content)"
         }.joined(separator: "\n\n---\n\n")
         let safe = (botName ?? "").map { "\\/:*?\"<>|".contains($0) ? "_" : String($0) }.joined()
         return ("\(safe.isEmpty ? "NexBot" : safe)-对话.md", content)
@@ -626,7 +625,7 @@ extension WorkspaceStore {
         switch m.role {
         case "user": "我"
         case "system": "系统"
-        case "peer": (m.a2aPeerID ?? m.senderBotID).flatMap { bot($0)?.name } ?? "同伴 Agent"
+        case "peer": (m.a2aPeerID ?? m.senderBotID).flatMap { bot($0)?.name } ?? "同伴助手"
         default: botName
         }
     }
@@ -638,7 +637,7 @@ extension WorkspaceStore {
     /// Sets the assistant's choice for new tasks. An empty model follows the provider default.
     /// Core checks the connection and model selection version, not whether a task is running.
     public func setAgentModel(botID: String, model: String) async throws {
-        guard let b = bot(botID) else { throw CoreError(kind: .unsupported, message: "Agent 不存在") }
+        guard let b = bot(botID) else { throw CoreError(kind: .unsupported, message: "助手不存在") }
         guard let config = state?.config else { throw CoreError(kind: .unsupported, message: "请先配置模型连接") }
         do { try await client.updateModel(id: botID, model: model, provider: config.providerID, endpoint: config.endpoint, version: b.modelSelectionVersion) }
         catch { await refresh(); throw report(error) }

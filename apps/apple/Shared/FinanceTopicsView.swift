@@ -583,7 +583,7 @@ struct FinanceTopicsView: View {
         let topicApprovals = workspace.approvals.filter { approval in
             taskRows.contains { $0.id == approval.taskID } || approval.rootConversationID == topic.id
         }
-        let primaryKeyboardApprovalID = topicApprovals.first(where: { !$0.isPlanProposal })?.id
+        let primaryKeyboardApprovalID = topicApprovals.first(where: { !$0.isPlanProposal })?.id ?? topicApprovals.first?.id
         ForEach(topicApprovals) { approval in
             let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
             #if os(macOS)
@@ -591,10 +591,13 @@ struct FinanceTopicsView: View {
                 workspace: workspace,
                 approval: approval,
                 jobTitle: jobTitle,
-                isKeyboardPrimary: approval.id == primaryKeyboardApprovalID
+                isKeyboardPrimary: approval.id == primaryKeyboardApprovalID,
+                onDiscuss: {
+                    if selected == topic.id { composerFocused = true }
+                }
             )
             #else
-            let executingBotName = workspace.bot(approval.botID)?.name ?? (approval.botID == botID ? (bot?.name ?? "Agent") : "Agent")
+            let executingBotName = workspace.bot(approval.botID)?.name ?? (approval.botID == botID ? (bot?.name ?? "助手") : "助手")
             ApprovalCard(approval: approval, botName: executingBotName, jobTitle: jobTitle) { decision in
                 do {
                     try await workspace.decide(approval, decision: decision)
@@ -813,7 +816,7 @@ struct FinanceTopicsView: View {
                         Button { Task { await stop(current.id) } } label: {
                             Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(Theme.onDanger)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 34, height: 34).hitSlop()
                                 .background(Theme.danger, in: Circle())
                         }
                         .buttonStyle(.plain)
@@ -825,7 +828,7 @@ struct FinanceTopicsView: View {
                             else { Image(systemName: pending == nil ? "arrow.up" : "arrow.clockwise").font(.system(size: 14, weight: .bold)) }
                         }
                         .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 34, height: 34).hitSlop()
                         .background(canSend ? Theme.primary : Theme.wash, in: Circle())
                     }
                     .buttonStyle(.plain)

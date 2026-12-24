@@ -26,7 +26,7 @@ export function TodoLine({ item, owner, cache, openTodo, children }: TodoNavigat
   </div>;
 }
 export function todoOwner(item: TodoItem, bots: RecordRow[]) {
-  return item.owner === "me" ? "我" : String(bots.find(bot => bot.id === item.owner)?.name ?? "已归档 Agent");
+  return item.owner === "me" ? "我" : String(bots.find(bot => bot.id === item.owner)?.name ?? "已归档助手");
 }
 export function TodoCard({ link, bots, ...nav }: TodoNavigation & { link: TodoLink; bots: RecordRow[] }) {
   const { items, busy, loaded, error } = useTodoSnapshot(nav.cache);

@@ -15,7 +15,9 @@ import { imageDimensions } from "../../shared/provider-icon.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
-import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
+import { recallSchema } from "./recall-schema.ts";
+import { LEGACY_NOTE_PREFIX, noteItemsSchema } from "./note-items.ts";
+import { handoverSchema, maintenanceRunsV136Schema } from "./handover.ts";
 import { routineRetrySchema, routineSchema } from "./routine-schema.ts";
 import { adapterActivitySql, dropAdapterSchema, memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
 import { memoryLibrarySchema } from "./memory-library-schema.ts";
@@ -27,17 +29,17 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTeamCallReceiptsSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliAccountApiSchema, cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTeamCallReceiptsSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobArchiveSchema, jobSchema } from "./job-schema.ts";
 import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning, type ReasoningChoice } from "./reasoning.ts";
-import { groupLeadSchema, groupSchema } from "./group-schema.ts";
+import { groupDispatchSchema, groupLeadSchema, groupSchema } from "./group-schema.ts";
 import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
-import { matterSchema } from "./matter-schema.ts";
+import { matterProjectSchema, matterSchema } from "./matter-schema.ts";
 import { memorySharesSchema } from "./memory-shares-schema.ts";
 
 export type Row = Record<string, string | number | null>;
@@ -137,6 +139,7 @@ export class CoreStore {
   /** Exact public DNS hostnames exempted from private-IP DNS rejection for model endpoints only. */
   allowedPrivateModelHosts: string[] = [];
   readonly attachmentJobs = new Map<string, Promise<void>>();
+  readonly taskRecallListeners = new Set<(taskIds: readonly string[], refs: ReadonlySet<string>) => void>();
   private transactionDepth = 0;
   readonly db: DatabaseSync;
   readonly dir: string;
@@ -457,7 +460,8 @@ CREATE INDEX IF NOT EXISTS assistant_usage_maintain ON assistant_usage(conversat
       for (const note of this.all("SELECT * FROM assistant_working_notes")) {
         const target = this.get("SELECT c.id FROM conversations c WHERE c.bot_id=? AND c.status='open' AND c.id NOT IN (SELECT child_conversation_id FROM a2a_messages) ORDER BY COALESCE((SELECT MAX(i.created_at) FROM conversation_inputs i WHERE i.conversation_id=c.id),c.created_at) DESC,c.created_at DESC,c.rowid DESC LIMIT 1", note.bot_id);
         if (!target) continue;
-        const marker = "\n（已截断；完整内容在旧工作笔记表）", content = tokens(note.content) > WORKING_NOTE_TOKENS ? clipTokens(String(note.content), WORKING_NOTE_TOKENS - tokens(marker)).trimEnd() + marker : String(note.content);
+        const legacyLimit = 1000;
+        const marker = "\n（已截断；完整内容在旧工作笔记表）", content = tokens(note.content) > legacyLimit ? clipTokens(String(note.content), legacyLimit - tokens(marker)).trimEnd() + marker : String(note.content);
         this.run("INSERT OR IGNORE INTO conversation_working_notes(conversation_id,bot_id,content,task_id,version,updated_at) VALUES(?,?,?,?,?,?)", target.id, note.bot_id, content, note.task_id, note.version, note.updated_at);
       }
       this.insert("schema_migrations", { version: 34, checksum: hash(recallSchema), applied_at: now() });
@@ -1375,6 +1379,100 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.insert("schema_migrations", { version: 130, checksum: hash(schema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=131")) this.transaction(() => {
+      // No row means the original, ungated acceptance policy, including all in-flight legacy tasks.
+      const schema = `CREATE TABLE IF NOT EXISTS cli_team_reviews (
+        run_id TEXT NOT NULL REFERENCES cli_team_runs(id),
+        implementer TEXT PRIMARY KEY REFERENCES cli_team_workers(id),
+        reviewer TEXT NOT NULL UNIQUE REFERENCES cli_team_workers(id),
+        phase TEXT NOT NULL CHECK (phase IN ('waiting','implementing','reviewing','fixing','accepted','needs_decision','failed','cancelled')),
+        round INTEGER NOT NULL DEFAULT 0,
+        max_rounds INTEGER NOT NULL,
+        extensions INTEGER NOT NULL DEFAULT 0 CHECK (extensions BETWEEN 0 AND 2),
+        action TEXT CHECK (action IN ('baseline','review','recheck','fix')),
+        implementer_inputs INTEGER NOT NULL DEFAULT 0,
+        decision_id TEXT,
+        pending_phase TEXT CHECK (pending_phase IN ('waiting','implementing','fixing')),
+        decision_kind TEXT CHECK (decision_kind IN ('fail','error')),
+        decision_reason TEXT,
+        decision_version_json TEXT,
+        version_json TEXT,
+        stalled_at INTEGER,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS cli_team_reviews_run ON cli_team_reviews(run_id,phase);
+      ALTER TABLE cli_team_workers ADD COLUMN review_replaced_by TEXT REFERENCES cli_team_workers(id);
+      ALTER TABLE cli_team_dispatches ADD COLUMN review_result TEXT;
+      ALTER TABLE cli_team_mail ADD COLUMN delivery_request_id TEXT;
+      CREATE INDEX IF NOT EXISTS cli_team_mail_delivery ON cli_team_mail(delivery_request_id) WHERE delivery_request_id IS NOT NULL;`;
+      applyCliAdditions(schema);
+      this.insert("schema_migrations", { version: 131, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=132")) this.transaction(() => {
+      this.db.exec(groupDispatchSchema);
+      this.insert("schema_migrations", { version: 132, checksum: hash(groupDispatchSchema), applied_at: now() });
+    });
+    const accountApiReady = this.get("SELECT COUNT(*) n FROM pragma_table_info('cli_agent_accounts') WHERE name IN ('api_json','team')")?.n === 2;
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=133") || !accountApiReady) this.transaction(() => {
+      applyCliAdditions(cliAccountApiSchema);
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=133")) {
+        this.insert("schema_migrations", { version: 133, checksum: hash(cliAccountApiSchema), applied_at: now() });
+      }
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=134")) this.transaction(() => {
+      applyCliAdditions(matterProjectSchema);
+      this.insert("schema_migrations", { version: 134, checksum: hash(matterProjectSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=135")) this.transaction(() => {
+      this.db.exec(noteItemsSchema);
+      if (this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_working_notes'")) {
+        for (const note of this.all("SELECT * FROM conversation_working_notes")) {
+          const raw = String(note.content ?? "").trim();
+          if (!raw) continue;
+          const ts = Number(note.updated_at) || now();
+          this.run(
+            "INSERT OR IGNORE INTO conversation_note_items(conversation_id,id,seq,bot_id,kind,text,source,task_id,created_at,updated_at,deleted_at,delete_reason,deleted_by_task_id,delete_source) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL)",
+            note.conversation_id,
+            "f1",
+            1,
+            note.bot_id,
+            "fact",
+            `${LEGACY_NOTE_PREFIX}\n${raw}`,
+            null,
+            note.task_id,
+            ts,
+            ts,
+          );
+          this.run(
+            "INSERT INTO conversation_note_counters(conversation_id,bot_id,next_seq) VALUES(?,?,2) ON CONFLICT(conversation_id) DO UPDATE SET next_seq=MAX(next_seq,2)",
+            note.conversation_id,
+            note.bot_id,
+          );
+        }
+        this.db.exec("DROP TABLE IF EXISTS conversation_working_notes;");
+      }
+      if (!this.get("SELECT 1 FROM pragma_table_info('agent_job_reports') WHERE name='detail'")) this.db.exec("ALTER TABLE agent_job_reports ADD COLUMN detail TEXT;");
+      this.insert("schema_migrations", { version: 135, checksum: hash(noteItemsSchema + "agent_job_reports.detail"), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=136")) {
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          this.db.exec(handoverSchema);
+          const sql = String(this.get("SELECT sql FROM sqlite_schema WHERE type='table' AND name='maintenance_runs'")?.sql ?? "");
+          if (sql && !sql.includes("'prepare'")) {
+            const before = Number(this.get("SELECT COUNT(*) n FROM maintenance_runs")?.n ?? 0);
+            this.db.exec(maintenanceRunsV136Schema);
+            const after = Number(this.get("SELECT COUNT(*) n FROM maintenance_runs")?.n ?? 0);
+            if (before !== after) throw new Error(`maintenance_runs v136 rebuild lost rows (${before}->${after})`);
+          }
+          if (this.get("PRAGMA foreign_key_check")) throw new Error("交接说明表迁移外键校验失败");
+          this.insert("schema_migrations", { version: 136, checksum: hash(handoverSchema + maintenanceRunsV136Schema), applied_at: now() });
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();
@@ -1936,7 +2034,7 @@ CREATE TABLE personal_connector_deliveries (
     return botId;
   }
   createConversation(botId: string, title = "新对话") {
-    if (!this.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("Agent 不存在");
+    if (!this.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) throw new Error("助手不存在");
     const conversationId = id(), runtimeId = id();
     this.transaction(() => {
       this.insert("conversations", { id: conversationId, ...this.scope(), bot_id: botId, title: text(title, 160), status: "open", created_at: now() });

@@ -3362,7 +3362,7 @@ struct AgentSessionDetail: View {
                         Spacer()
                         Button { sidePaneOpen = false } label: {
                             Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                                .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .help("收起右侧面板")
@@ -3527,7 +3527,7 @@ struct AgentSessionDetail: View {
                             .foregroundStyle(sidePaneOpen && sidePaneMode == .terminal ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                             .frame(width: 28, height: 28)
                             .background(sidePaneOpen && sidePaneMode == .terminal ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle()).hitSlop()
                     }
                     .buttonStyle(.plain)
                     .help(sidePaneOpen && sidePaneMode == .terminal ? "收起远程终端" : "打开远程终端")
@@ -3540,7 +3540,7 @@ struct AgentSessionDetail: View {
                             .font(.system(size: 13.5))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle()).hitSlop()
                     }
                     .buttonStyle(.plain)
                     .help("在悬浮窗中打开")
@@ -3556,7 +3556,7 @@ struct AgentSessionDetail: View {
                         .foregroundStyle(sessionInfoOpen ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                         .frame(width: 28, height: 28)
                         .background(sessionInfoOpen ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 7))
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .help(sessionInfoOpen ? "收起 Git 工作区" : "展开 Git 工作区")
@@ -3891,7 +3891,7 @@ private struct AgentTerminalPane: View {
                     .onExitCommand { findOpen = false; actions.focus() }
                     #endif
                 if !label.isEmpty {
-                    Text(label).font(.system(size: 11, design: .monospaced)).foregroundStyle(findMatches.isEmpty ? Theme.danger : Theme.nexAgentMuted)
+                    Text(label).font(.system(size: 12, design: .monospaced)).foregroundStyle(findMatches.isEmpty ? Theme.danger : Theme.nexAgentMuted)
                 }
                 Button { findCaseSensitive.toggle() } label: {
                     Text("Aa").font(Theme.font(11, weight: .semibold))
@@ -3918,7 +3918,7 @@ private struct AgentTerminalPane: View {
             }
             if let currentLine {
                 HStack(spacing: 6) {
-                    Text(currentLine).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
+                    Text(currentLine).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
                     Button("复制行") {
                         #if os(macOS)
@@ -3984,7 +3984,7 @@ private struct AgentTerminalPane: View {
             Circle().fill(statusColor(status)).frame(width: 7, height: 7)
             Text(status.text).font(.caption).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
             if !dims.isEmpty {
-                Text(dims).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted.opacity(0.85))
+                Text(dims).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted.opacity(0.85))
                     .lineLimit(1)
             }
         }
@@ -4049,7 +4049,7 @@ private struct AgentTerminalPane: View {
                 .foregroundStyle(active ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                 .frame(width: 28, height: 28)
                 .background(active ? Theme.nexAgentSoft : SwiftUI.Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .contentShape(Rectangle())
+                .contentShape(Rectangle()).hitSlop()
         }
         .chatPress(.icon)
         .help(label)
@@ -4824,7 +4824,6 @@ private struct AgentTranscript: View {
     @State private var findFocusTick = 0
     @State private var findSelectedID: String?
     @State private var findNavTick = 0
-    @State private var macViewportWidth: CGFloat = 0
     #endif
     #if os(macOS)
     private static let turnSpacing: CGFloat = 18
@@ -5022,7 +5021,7 @@ private struct AgentTranscript: View {
                                 Image(systemName: "arrow.down")
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentInk)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 34, height: 34).hitSlop()
                                     .background(Theme.nexAgentSurface, in: Circle())
                                     .overlay(Circle().strokeBorder(Theme.nexAgentBorderStrong))
                                     .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
@@ -5255,46 +5254,34 @@ private struct AgentTranscript: View {
             findMatchedScrollIDs: findMatchedScrollIDs,
             proxy: proxy
         )
-        return Group {
-            #if os(iOS)
-            // During a push, a short transcript can receive both the initial bottom
-            // offset and bottom alignment. Give it one viewport to align within.
-            GeometryReader { viewport in
-                let trailing = Self.trailingPad(hasTimeline: timelineTurns.count >= 2)
-                let columnWidth = floor(min(820, viewport.size.width - Self.padH - trailing))
-                ScrollView {
-                    stack
-                        .environment(\.markdownContainerWidth, columnWidth > 120 ? columnWidth : nil)
-                        .frame(minHeight: viewport.size.height, alignment: .bottom)
-                        .contentShape(Rectangle())
-                }
-                .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
-                .scrollDismissesKeyboard(.interactively)
-                .iosDismissKeyboardOnTapAndSwipeDown(
-                    bridge: iosFocusBridge,
-                    enabled: canDismissKeyboard,
-                    trailingExclusion: timelineTurns.count >= 2 ? 26 : 0
-                )
-            }
-            #else
+        // Measure Markdown at its final width before the first bottom scroll. Give
+        // short transcripts one viewport so offset and alignment don't stack.
+        return GeometryReader { viewport in
             let trailing = Self.trailingPad(hasTimeline: timelineTurns.count >= 2)
-            let columnWidth = macViewportWidth > 0 ? floor(min(820, macViewportWidth - Self.padH - trailing)) : 0
+            let columnWidth = floor(min(820, viewport.size.width - Self.padH - trailing))
             ScrollView {
                 stack
                     .environment(\.markdownContainerWidth, columnWidth > 120 ? columnWidth : nil)
+                    .frame(minHeight: viewport.size.height, alignment: .bottom)
+                    #if os(iOS)
+                    .contentShape(Rectangle())
+                    #endif
             }
-                .onGeometryChange(for: CGFloat.self) { floor($0.size.width) } action: { width in
-                    if width > 120, abs(width - macViewportWidth) >= 2 {
-                        macViewportWidth = width
-                    }
-                }
-                .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
-                .onTapGesture { selectedMessageID = nil }
-                .onKeyPress(.escape) {
-                    guard selectedMessageID != nil else { return .ignored }
-                    selectedMessageID = nil
-                    return .handled
-                }
+            .transcriptScroll(follow, proxy: proxy, paused: followPaused, anchorSizeChanges: true)
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            .iosDismissKeyboardOnTapAndSwipeDown(
+                bridge: iosFocusBridge,
+                enabled: canDismissKeyboard,
+                trailingExclusion: timelineTurns.count >= 2 ? 26 : 0
+            )
+            #else
+            .onTapGesture { selectedMessageID = nil }
+            .onKeyPress(.escape) {
+                guard selectedMessageID != nil else { return .ignored }
+                selectedMessageID = nil
+                return .handled
+            }
             #endif
         }
         .onAppear {
@@ -5327,11 +5314,7 @@ private struct AgentTranscript: View {
     private func settleInitialScroll(proxy: ScrollViewProxy, loaded: Bool, hasContent: Bool) async {
         guard hasContent, !follow.reading, !followPaused else { return }
         let generation = follow.generation
-        #if os(iOS)
         let attempts = 4
-        #else
-        let attempts = 3
-        #endif
         // Rely on the bottom anchor and observed geometry instead of fixed-delay sleeps.
         for _ in 0..<attempts {
             if !follow.atBottom {
@@ -5363,6 +5346,13 @@ private struct AgentTranscript: View {
         proxy: ScrollViewProxy
     ) -> some View {
         let turnIndices = display.turnIndices
+        // On Mac the scroll target must include the bottom inset, otherwise
+        // a successful scrollTo still measures 16 points away from the end.
+        #if os(macOS)
+        let targetInset = Self.padV
+        #else
+        let targetInset: CGFloat = 0
+        #endif
         LazyVStack(alignment: .leading, spacing: Self.turnSpacing) {
             if t.more {
                 Button(t.loadingOlder ? "正在读取…" : t.olderError == nil ? "加载更早的记录" : "重试加载更早的记录") {
@@ -5442,11 +5432,11 @@ private struct AgentTranscript: View {
             if let echo { AgentEchoBubble(text: echo.text, pasteRanges: echo.pasteRanges, messageID: "echo", localImages: echo.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
             ForEach(sent) { AgentEchoBubble(text: $0.text, pasteRanges: $0.pasteRanges, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
             if progressBefore == nil { progress }
-            Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
+            Color.clear.frame(height: 1 + targetInset).id(TranscriptFollow.bottom)
         }
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
-        .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
+        .padding(EdgeInsets(top: Self.padV, leading: Self.padH, bottom: Self.padV - targetInset, trailing: Self.trailingPad(hasTimeline: timelineTurns.count >= 2)))
         .transcriptContent(follow, proxy: proxy, anchorSizeChanges: true)
     }
 
@@ -6521,7 +6511,7 @@ private struct AgentRecalledMemoryRow: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(copied ? Theme.success : Theme.nexAgentMuted)
                     .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle()).hitSlop()
             }
             .buttonStyle(.plain)
             .help(copied ? "已复制" : "复制该条记忆")
@@ -7497,7 +7487,7 @@ private struct AgentToolRow: View, Equatable {
                                 VStack(alignment: .leading, spacing: 3) {
                                     ForEach(Array(inputFiles.enumerated()), id: \.offset) { _, ref in
                                         Button { openFile.open(ref) } label: {
-                                            Text(verbatim: ref.path).font(.system(size: 11, design: .monospaced))
+                                            Text(verbatim: ref.path).font(.system(size: 12, design: .monospaced))
                                                 .foregroundStyle(Theme.nexAgentAccent)
                                                 .multilineTextAlignment(.leading)
                                         }
@@ -7733,7 +7723,7 @@ struct AgentRequestCard: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentMuted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 28, height: 28).hitSlop()
                         .background(Theme.nexAgentInset, in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -8610,6 +8600,11 @@ private struct AgentComposer: View {
     #endif
     @State private var images: [CliImageUpload] = []
     @State private var files: [CliFileUpload] = []
+    #if os(iOS)
+    @State private var showPhotoTray = false
+    #else
+    @State private var showImageImporter = false
+    #endif
     @State private var goal: String? = nil
     @State private var effort: String?
     @State private var chosenModel = ""
@@ -9363,6 +9358,21 @@ private struct AgentComposer: View {
                     }
                     #endif
                     .zIndex(2)
+                #if os(iOS)
+                if showPhotoTray {
+                    InlinePhotoTray(
+                        maxCount: max(0, ChatAttachment.maxCount - images.count),
+                        disabled: sending || state.hasCompact,
+                        onSend: { picked in
+                            appendAndSendPickedPhotos(picked)
+                        },
+                        onError: { setSessionError($0, for: session.key) },
+                        onClose: { showPhotoTray = false }
+                    )
+                    .padding(.top, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                #endif
             }
             let compactError = sending || model.hasCompact(session.key) ? nil : state.compactIssue
             let generalError = compactError ?? (error.isEmpty ? nil : error)
@@ -9594,6 +9604,7 @@ private struct AgentComposer: View {
             dismissedSuggestionToken = ""
             #if os(iOS)
             contextOpen = false
+            showPhotoTray = false
             #endif
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
             let canonical = AgentSendStore.shared.canonicalKey(for: nextKey)
@@ -9997,7 +10008,7 @@ private struct AgentComposer: View {
                                 Button {
                                     clearComposerNotes()
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26)
+                                    Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26).hitSlop()
                                 }
                                 .accessibilityLabel("清除待发送注释")
                                 .help("清除待发送注释")
@@ -10084,7 +10095,12 @@ private struct AgentComposer: View {
                         }
                         .layoutPriority(1)
                         // typing closes the context card, as a click outside does on Web
-                        .onChange(of: composerFocused) { _, focused in if focused { contextOpen = false } }
+                        .onChange(of: composerFocused) { _, focused in
+                            if focused {
+                                contextOpen = false
+                                showPhotoTray = false
+                            }
+                        }
                         .dictationHoldField(
                             controller: dictation,
                             client: client,
@@ -10201,6 +10217,28 @@ private struct AgentComposer: View {
                             contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
                             onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
                             compactDisabled: compactDisabled,
+                            onPhoto: {
+                                #if os(iOS)
+                                contextOpen = false
+                                if !showPhotoTray {
+                                    composerInput.cancelPendingFocus()
+                                    composerFocused = false
+                                }
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    showPhotoTray.toggle()
+                                }
+                                #else
+                                showImageImporter = true
+                                #endif
+                            },
+                            photoActive: {
+                                #if os(iOS)
+                                showPhotoTray
+                                #else
+                                false
+                                #endif
+                            }(),
+                            photoDisabled: sending || state.hasCompact,
                             panel: contextPanel
                         )
                         .id(session.key)
@@ -10265,7 +10303,42 @@ private struct AgentComposer: View {
                     .offset(x: -18, y: -24)
             }
         }
+        #if os(macOS)
+        .fileImporter(
+            isPresented: $showImageImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .failure(let cause):
+                setSessionError(cause.localizedDescription, for: session.key)
+            case .success(let urls):
+                var importError = ""
+                AgentComposerAdd.importImages(urls, to: &images, error: &importError)
+                if !importError.isEmpty { setSessionError(importError, for: session.key) }
+            }
+        }
+        #endif
     }
+
+    #if os(iOS)
+    private func appendAndSendPickedPhotos(_ picked: [InlinePickedPhoto]) {
+        guard !picked.isEmpty else { return }
+        var added = false
+        for photo in picked {
+            guard images.count < ChatAttachment.maxCount else {
+                setSessionError("最多添加 5 张图片", for: session.key)
+                break
+            }
+            images.append(.init(name: photo.name, data: photo.data))
+            added = true
+        }
+        if added {
+            publishLocalDraftSnapshot()
+            triggerSend()
+        }
+    }
+    #endif
 
     private var composerNotesPopover: some View {
         let rows = VStack(alignment: .leading, spacing: 0) {
@@ -10308,7 +10381,7 @@ private struct AgentComposer: View {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 11, weight: .bold))
                                         .foregroundStyle(Theme.nexAgentSurface)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 24, height: 24).hitSlop()
                                         .background(Theme.nexAgentInk, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
@@ -10320,7 +10393,7 @@ private struct AgentComposer: View {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(Theme.nexAgentMuted)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 24, height: 24).hitSlop()
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("取消编辑")
@@ -10356,7 +10429,7 @@ private struct AgentComposer: View {
                             Image(systemName: "trash")
                                 .font(.system(size: 13))
                                 .foregroundStyle(Theme.nexAgentMuted)
-                                .frame(width: 26, height: 26)
+                                .frame(width: 26, height: 26).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .help("删除")

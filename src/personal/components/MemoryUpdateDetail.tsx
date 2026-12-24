@@ -100,7 +100,7 @@ export function MemoryUpdateDetail({
         <>
           <div className="memory-update-meta">
             <div className="memory-update-tags">
-              <span className="memory-update-badge">{detail.scope === "workspace" ? "所有 Agent 共享" : "仅当前 Agent"}</span>
+              <span className="memory-update-badge">{detail.scope === "workspace" ? "所有助手共享" : "仅当前助手"}</span>
               <span className="memory-update-version">{versionLabel}</span>
               {detail.updatedAt ? <span className="memory-update-time">{formatUpdatedAt(detail.updatedAt)}</span> : null}
             </div>

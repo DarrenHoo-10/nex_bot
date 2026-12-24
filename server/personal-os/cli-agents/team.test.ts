@@ -23,6 +23,7 @@ import {
   parseTeamWorker,
   summarizeFindingCounts,
 } from "../../../shared/cli-team.ts";
+import { readBotCollaborations } from "./bot-collaborations.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
 import { HookServer, TurnTracker } from "../cli-agents-node/hooks.ts";
@@ -130,6 +131,7 @@ interface FakeDevice {
   msgs: Array<Record<string, any>>;
   seq: number;
   sentTexts: Array<{ ref: string; text: string }>;
+  steeredTexts: Array<{ ref: string; text: string }>;
   started: Array<{ engine: string; cwd: string; ref: string; team?: Record<string, unknown>; permissions?: string; model?: string; effort?: string; worktree?: Record<string, unknown> }>;
   archivedOps: Array<{ ref: string; archived: boolean }>;
   interruptedRefs: string[];
@@ -160,6 +162,7 @@ async function connectDevice(
     msgs: [],
     seq: 0,
     sentTexts: [],
+    steeredTexts: [],
     started: [],
     archivedOps: [],
     interruptedRefs: [],
@@ -240,6 +243,10 @@ async function connectDevice(
       if (message.op === "send") {
         device.sentTexts.push({ ref: String(message.args.ref), text: String(message.args.text) });
         return { ok: true, result: { turn: 1, started: true, delivery: "confirmed" } };
+      }
+      if (message.op === "steer") {
+        device.steeredTexts.push({ ref: String(message.args.ref), text: String(message.args.text) });
+        return { ok: true, result: { turn: 1, started: false, delivery: "confirmed" } };
       }
       if (message.op === "interrupt") {
         device.interruptedRefs.push(String(message.args.ref));
@@ -346,7 +353,25 @@ describe("worker statistics", () => {
 describe("pure nex command validator & worktree trust fixes", () => {
   it("allows only standalone pure nex commands and rejects all shell chaining/metacharacters", () => {
     expect(isPureNexCommand("nex status")).toBe(true);
+    expect(isPureNexCommand("nex start agy --review codex --review-rounds 3 --review-model gpt-5.4 --review-effort high")).toBe(true);
+    expect(isPureNexCommand("nex report --assignment example --verdict pass")).toBe(true);
+    expect(isPureNexCommand("nex decide agy-1 extend --assignment example")).toBe(true);
+    expect(isPureNexCommand("nex decide agy-1 extend --assignment example --review claude --review-model opus --review-effort high")).toBe(true);
+    expect(isPureNexCommand("nex decide agy-1 extend --assignment example --review-rounds 3")).toBe(false);
+    expect(isPureNexCommand("nex start agy --review codex --review-rounds 6")).toBe(false);
+    expect(isPureNexCommand("nex report --verdict unknown")).toBe(false);
     expect(isPureNexCommand("nex start agy --role 实现 --title \"登录限流\" --file C:\\tmp\\plan.md")).toBe(true);
+    expect(isPureNexCommand("nex start claude --account GLM --title \"实现\" --file .nex-team/plan.md")).toBe(true);
+    expect(isPureNexCommand("nex start claude --account A --account B --title \"实现\" --file .nex-team/plan.md")).toBe(false);
+    expect(isPureNexCommand("nex models claude --account A --account B")).toBe(false);
+    expect(isPureNexCommand("nex send claude-1 --account GLM")).toBe(false);
+    expect(isPureNexCommand("nex send agy-1 --steer --file fixes.md")).toBe(true);
+    expect(isPureNexCommand("nex send agy-1 --queue --text ok")).toBe(true);
+    expect(isPureNexCommand("nex send agy-1 --steer --queue --text ok")).toBe(false);
+    expect(isPureNexCommand("nex send agy-1 --steer --steer --text ok")).toBe(false);
+    expect(isPureNexCommand("nex send agy-1 --steer=1 --text ok")).toBe(false);
+    expect(isPureNexCommand("nex status --steer")).toBe(false);
+    expect(isPureNexCommand("nex start agy --queue --title t --file f.md")).toBe(false);
     expect(isPureNexCommand("nex start agy --cwd D:\\work\\other --title \"跨仓评审\" --file .nex-team\\review.md")).toBe(true);
     expect(isPureNexCommand("nex.cmd report --outcome=succeeded --file report.md")).toBe(true);
     expect(isPureNexCommand("nex --help")).toBe(true);
@@ -706,6 +731,18 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
       expect((await report(args)).code).toBe(0);
       expect(seen.at(-1)).toMatchObject({ command: "report", args: { findings } });
     }
+    expect((await report(["--assignment", "example", "--verdict", "pass"])).code).toBe(0);
+    expect(seen.at(-1)).toMatchObject({ command: "report", args: { assignmentId: "example", verdict: "pass" } });
+    const cli = (args: string[]) => runNode(path.join(binDir, "nex.mjs"), args,
+      { ...process.env, NEX_PIPE: server.pipe, NEX_SESSION: agyToken });
+    expect((await cli(["start", "agy", "--review", "codex", "--review-model", "gpt-5.4", "--review-effort", "high", "--review-rounds", "2"])).code).toBe(0);
+    expect(seen.at(-1)).toMatchObject({ command: "start", args: { review: "codex", reviewModel: "gpt-5.4", reviewEffort: "high", reviewRounds: 2 } });
+    expect((await cli(["decide", "agy-1", "extend", "--assignment", "example"])).code).toBe(0);
+    expect(seen.at(-1)).toMatchObject({ command: "decide", args: { worker: "agy-1", decision: "extend", assignmentId: "example" } });
+    const replace = ["--assignment", "example", "--review", "claude", "--review-model", "opus", "--review-effort", "high"];
+    expect((await cli(["decide", "agy-1", "extend", ...replace])).code).toBe(0);
+    expect(seen.at(-1)).toMatchObject({ command: "decide", args: { review: "claude", reviewModel: "opus", reviewEffort: "high" } });
+    expect((await cli(["decide", "agy-1", "accept", ...replace])).code).not.toBe(0);
     const beforeInvalid = seen.length;
     for (const invalid of ["[broken", "{}", specFile]) {
       const failure = await report(["--findings", invalid]);
@@ -746,6 +783,11 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
     expect(mcpLines.find((m) => m.id === 1)?.result?.serverInfo?.name).toBe("nex");
     expect(mcpLines.find((m) => m.id === 2)?.result?.tools?.length).toBeGreaterThanOrEqual(15);
     expect(mcpLines.find((m) => m.id === 3)?.result?.content?.[0]?.text).toContain("OK:codex:x1:status:");
+    const tools = mcpLines.find(m => m.id === 2).result.tools;
+    expect(tools.find((t: { name: string }) => t.name === "nex_decide").inputSchema.properties).toMatchObject({
+      review: { enum: ["claude", "codex", "agy"] }, reviewModel: { type: "string" }, reviewEffort: { type: "string" },
+    });
+    expect(tools.find((t: { name: string }) => t.name === "nex_start").inputSchema.properties.reviewRounds).toMatchObject({ minimum: 1, maximum: 5 });
     const mcpFileAttempt = mcpLines.find((m) => m.id === 4)?.result;
     expect(mcpFileAttempt?.isError).toBe(true);
     expect(mcpFileAttempt?.content?.[0]?.text).not.toContain("TOP_SECRET_DO_NOT_LEAK");
@@ -836,6 +878,420 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => f.app.cliHub.session(leadKey)?.online, "lead online");
     return { f, dev, leadRef, leadKey } as const;
   }
+
+  const gated = { agent: "agy", title: "实现", body: "原任务要求", review: "codex", reviewModel: "gpt-5.4", reviewEffort: "high" };
+  const issues = Array.from({ length: 6 }, (_, i) => ({ severity: "P1", issue: `**异常**\n/repo/src/a.ts 问题${i}`, file: "src/a.ts", line: i + 1 }));
+  const completed = { outcome: "succeeded", brief: "已核对" };
+
+  it("starts workers only with the default account or one the user allowed", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const account = (id: string, name: string, more = {}) => ({
+      id, engine: "claude", name, builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k", dirLabel: "", status: "ok", ...more,
+    });
+    dev.send({ type: "cli.accounts", accounts: [
+      account("default:claude", "默认", { builtIn: true, isDefault: true }),
+      account("acc_glm", "GLM", { team: true, api: { baseUrl: "https://glm.example.com", keyHint: "abcd", model: "glm-5" } }),
+      account("acc_cc", "cc", { api: { baseUrl: "https://cc.example.com", keyHint: "wxyz" } }),
+    ] });
+    await until(() => f.app.cliHub.accounts(dev.id).length === 3, "accounts");
+
+    const listed = await dev.teamCall(leadRef, "agents");
+    expect(listed.text).toContain("GLM [API glm.example.com · glm-5]");
+    expect(listed.text).not.toContain("cc.example.com");
+
+    const refused = await dev.teamCall(leadRef, "start", { agent: "claude", title: "实现", body: "做", account: "cc" });
+    expect(refused).toMatchObject({ ok: false, error: expect.stringContaining("允许协作使用") });
+    expect(dev.started).toHaveLength(0);
+
+    expect(await dev.teamCall(leadRef, "start", { agent: "claude", title: "实现", body: "做", account: "glm" })).toMatchObject({ ok: true });
+    expect(await dev.teamCall(leadRef, "start", { agent: "claude", title: "对照", body: "做" })).toMatchObject({ ok: true });
+    expect(dev.msgs.filter((message) => message.type === "cli.op" && message.op === "start").map((message) => message.args.accountId)).toEqual(["acc_glm", undefined]);
+  });
+
+  it("matches accounts by exact ID before name and strictly verifies IDs on queued worker launch", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const account = (id: string, name: string, more = {}) => ({
+      id, engine: "claude", name, builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k", dirLabel: "", status: "ok", ...more,
+    });
+    dev.send({ type: "cli.accounts", accounts: [
+      account("default:claude", "默认", { builtIn: true, isDefault: true }),
+      // `acc_decoy` is named after `acc_closed`'s ID and allowed for team; passing `acc_closed` must still refuse `acc_closed`.
+      account("acc_decoy", "acc_closed", { team: true }),
+      account("acc_closed", "Private"),
+      account("acc_queued", "Queued", { team: true }),
+    ] });
+    await until(() => f.app.cliHub.accounts(dev.id).length === 4, "accounts for id priority");
+
+    const refusedById = await dev.teamCall(leadRef, "start", { agent: "claude", title: "越权检查", body: "做", account: "acc_closed" });
+    expect(refusedById).toMatchObject({ ok: false, error: expect.stringContaining("允许协作使用") });
+
+    // Start an upstream worker and queue a downstream worker pinned to `acc_queued`.
+    const upstream = await dev.teamCall(leadRef, "start", { agent: "agy", title: "上游", body: "先做" });
+    expect(upstream.ok).toBe(true);
+    await until(() => dev.started.length === 1, "upstream started");
+    const upstreamRef = dev.started[0].ref as CliSessionRef;
+    const downstream = await dev.teamCall(leadRef, "start", {
+      agent: "claude", title: "下游", body: "后做", after: upstream.data.worker, account: "acc_queued",
+    });
+    expect(downstream.ok).toBe(true);
+
+    // Before upstream finishes, disable `acc_queued` and add a team-allowed decoy named `"acc_queued"`.
+    dev.send({ type: "cli.accounts", accounts: [
+      account("default:claude", "默认", { builtIn: true, isDefault: true }),
+      account("acc_decoy2", "acc_queued", { team: true }),
+      account("acc_queued", "Queued"),
+    ] });
+    await until(() => f.app.cliHub.accounts(dev.id).some((entry) => entry.id === "acc_decoy2"), "decoy updated");
+
+    expect((await dev.teamCall(upstreamRef, "report", completed)).ok).toBe(true);
+    await until(
+      () => f.app.store.all("SELECT subject, body FROM cli_team_mail WHERE recipient='lead' AND type='escalation'")
+        .some((mail) => f.app.store.decrypt(String(mail.body)).includes("所选账号已移除或不再允许协作使用")),
+      "downstream escalated on strict account id check",
+    );
+    expect(dev.msgs.filter((message) => message.type === "cli.op" && message.op === "start" && message.args.accountId === "acc_queued")).toHaveLength(0);
+    expect(dev.msgs.filter((message) => message.type === "cli.op" && message.op === "start" && message.args.accountId === "acc_decoy2")).toHaveLength(0);
+  });
+
+  it("fails a worker on an API error without nudging or releasing dependencies", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const start = await dev.teamCall(leadRef, "start", { agent: "claude", title: "实现", body: "修复问题" });
+    const ref = dev.started[0].ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(t => t.ref === ref));
+    await dev.teamCall(leadRef, "start", { agent: "agy", title: "下游", body: "核对", after: start.data.worker });
+    dev.send({ type: "cli.turn", ref, turn: 1, endedAt: Date.now(), reason: "error", error: "模型服务的密钥无效或没有权限" });
+    const { store } = f.app;
+    await until(() => store.get("SELECT status FROM cli_team_tasks WHERE title='实现'")?.status === "failed");
+    expect(store.get("SELECT status FROM cli_team_tasks WHERE title='下游'")?.status).toBe("blocked");
+    expect(store.get("SELECT status,nudged_turn FROM cli_team_dispatches WHERE status='failed'")).toMatchObject({ nudged_turn: null });
+    expect(dev.started).toHaveLength(1);
+  });
+
+  it("releases a task waiting on two workers when the first was closed after it delivered", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const a = await dev.teamCall(leadRef, "start", { agent: "agy", title: "前端", body: "做前端" });
+    const b = await dev.teamCall(leadRef, "start", { agent: "claude", title: "后端", body: "做后端" });
+    await until(() => dev.started.length === 2);
+    await dev.teamCall(leadRef, "start", { agent: "agy", title: "联调", body: "测试", after: `${a.data.worker},${b.data.worker}` });
+    const [refA, refB] = dev.started.map(s => s.ref as CliSessionRef);
+    expect((await dev.teamCall(refA, "report", completed)).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "stop", { worker: a.data.worker })).ok).toBe(true);
+    const status = () => f.app.store.get("SELECT status FROM cli_team_tasks WHERE title='联调'")?.status;
+    expect(status()).toBe("waiting");
+    expect((await dev.teamCall(refB, "report", completed)).ok).toBe(true);
+    await until(() => dev.started.length === 3, "downstream launched");
+    expect(status()).toBe("running");
+  });
+
+  it("reserves both workers up front and rejects malformed review declarations", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    for (const invalid of [{ reviewRounds: 0 }, { reviewRounds: 6 }, { reviewRounds: 1.5 }, { review: "unknown" }, { reviewEffort: "bad" }]) {
+      expect((await dev.teamCall(leadRef, "start", { ...gated, ...invalid })).ok).toBe(false);
+    }
+    f.app.cliTeams.saveSettings({ maxWorkers: 1 });
+    expect((await dev.teamCall(leadRef, "start", gated)).error).toContain("两个工人名额");
+    expect(dev.started).toHaveLength(0);
+    f.app.cliTeams.saveSettings({ maxWorkers: 2 });
+    expect((await dev.teamCall(leadRef, "start", gated)).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "额外", body: "检查" })).ok).toBe(false);
+    expect(dev.started).toHaveLength(1);
+    expect(f.app.cliTeams.listRuns()[0].workers.every(w => w.reviewRounds === 3)).toBe(true);
+  });
+
+  it("keeps after closed across restart and sends fixes and rechecks only to the original two sessions", async () => {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    const { store, cliTeams: teams, cliHub: hub } = f.app;
+    const bot_id = store.createBot("带队");
+    await f.app.botLinks.send({ bot_id, task_id: null, conversation_id: null }, leadKey, { title: "协作", text: "实现" }, async () => undefined);
+    const { runId, worker } = (await dev.teamCall(leadRef, "start", { ...gated, in: "worktree", reviewRounds: 1 })).data;
+    const leadMail = () => store.all("SELECT * FROM cli_team_mail WHERE run_id=? AND recipient='lead'", runId);
+    const phase = () => store.get("SELECT * FROM cli_team_reviews WHERE run_id=?", runId);
+    const count = (ref: string) => dev.sentTexts.filter(t => t.ref === ref).length;
+    const impl = dev.started[0].ref as CliSessionRef;
+    await until(() => count(impl) === 1);
+    const first = (await dev.teamCall(impl, "task")).data.assignmentId;
+    expect((await dev.teamCall(impl, "report", completed)).ok).toBe(false);
+    const changeState = (state: "running" | "idle") => dev.sessions([{
+      engine: "agy", nativeId: impl.split(":")[1], configDir: "C:/cfg", cwd: dev.started[0].cwd,
+      title: "实现", state, liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+    }]);
+    changeState("running");
+    await until(() => hub.session(`${dev.id}:${impl}`)?.state === "running");
+    expect((await dev.teamCall(impl, "report", { ...completed, assignmentId: first })).ok).toBe(true);
+    expect(phase()).toMatchObject({ phase: "reviewing", round: 1, action: "review" });
+    expect((await dev.teamCall(leadRef, "start", { agent: "claude", title: "后续", body: "检查", after: worker })).data.status).toBe("waiting");
+    teams.recover();
+    expect(dev.started).toHaveLength(1);
+    changeState("idle");
+    await until(() => dev.started[1] && count(dev.started[1].ref) === 1);
+    expect(dev.started[1]).toMatchObject({ cwd: dev.started[0].cwd, engine: "codex", model: "gpt-5.4", effort: "high" });
+    const reviewer = dev.started[1].ref as CliSessionRef;
+    const task = await dev.teamCall(reviewer, "task");
+    for (const text of ["原任务要求", "改动统计", "abc1234", "--verdict"]) expect(task.text).toContain(text);
+    const assignmentId = task.data.assignmentId;
+    for (const invalid of [{}, { verdict: "ok" }, { verdict: "fail", findings: [{}] }, { verdict: "pass", findings: issues }]) {
+      expect((await dev.teamCall(reviewer, "report", { ...completed, assignmentId, ...invalid })).ok).toBe(false);
+    }
+    expect(leadMail()).toHaveLength(0);
+    const reject = { ...completed, assignmentId, verdict: "fail", findings: issues };
+    expect((await dev.teamCall(reviewer, "report", reject)).ok).toBe(true);
+    expect((await dev.teamCall(reviewer, "report", reject)).data?.idempotent).toBe(true);
+    expect(leadMail()).toHaveLength(1);
+    expect(phase()?.phase).toBe("needs_decision");
+    expect((await dev.teamCall(leadRef, "done", { body: "提前结束" })).ok).toBe(false);
+    const card = readBotCollaborations(store, hub, teams, bot_id).collaborations[0];
+    expect(card.question).toBeNull();
+    const member = card.members.find(m => m.name === worker)!;
+    expect(member).toMatchObject({ phase: "needs_decision", reviewRound: 1, reviewRounds: 1 });
+    expect(member.reviewIssues).toHaveLength(5);
+    expect(member.reviewIssues![0]).toEqual({ severity: "p1", issue: "异常 问题0" });
+    expect((await dev.teamCall(leadRef, "decide", { worker, assignmentId: first, decision: "accept" })).ok).toBe(false);
+    expect((await dev.teamCall(leadRef, "decide", { worker, assignmentId, decision: "extend" })).ok).toBe(true);
+    await until(() => count(impl) === 2);
+    const activity = (ref: string) => readBotCollaborations(store, hub, teams, bot_id).collaborations[0].members
+      .find(m => m.sessionKey === `${dev.id}:${ref}`)?.activity;
+    expect(activity(impl)).toBe("按意见修改");
+    const fix = await dev.teamCall(impl, "task");
+    expect(fix.text).toContain("src/a.ts:6");
+    expect((await dev.teamCall(impl, "report", { ...completed, assignmentId: first })).ok).toBe(false);
+    teams.pauseRun("owner", runId);
+    expect((await dev.teamCall(impl, "report", { ...completed, assignmentId: fix.data.assignmentId })).ok).toBe(true);
+    teams.recover();
+    expect(phase()).toMatchObject({ phase: "reviewing", round: 2, action: "review" });
+    expect(count(reviewer)).toBe(1);
+    teams.resumeRun("owner", runId);
+    await until(() => count(reviewer) === 2);
+    expect(activity(reviewer)).toBe("复查修改");
+    const recheck = await dev.teamCall(reviewer, "task");
+    expect(recheck.text).toContain("上轮问题");
+    expect((await dev.teamCall(reviewer, "report", { ...completed, assignmentId, verdict: "pass" })).ok).toBe(false);
+    expect(dev.started).toHaveLength(2);
+    expect(leadMail()).toHaveLength(1);
+    expect((await dev.teamCall(reviewer, "report", { ...completed, assignmentId: recheck.data.assignmentId, verdict: "pass" })).ok).toBe(true);
+    expect(phase()?.phase).toBe("accepted");
+    expect(dev.started).toHaveLength(3);
+    expect(leadMail()).toHaveLength(2);
+    expect(store.all("SELECT id FROM cli_team_dispatches WHERE review_result IS NOT NULL")).toHaveLength(4);
+  });
+
+  it.each(["stop", "userStop", "leadStopReview", "cancelRun", "failure", "automaticFix"])("settles a paired task on %s without bypassing review", async mode => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams: teams, store } = f.app;
+    const { runId, worker } = (await dev.teamCall(leadRef, "start", gated)).data;
+    const impl = dev.started[0].ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(t => t.ref === impl));
+    const assignmentId = (await dev.teamCall(impl, "task")).data.assignmentId;
+    await dev.teamCall(impl, "report", { ...completed, assignmentId });
+    await until(() => dev.started[1] && dev.sentTexts.some(t => t.ref === dev.started[1].ref));
+    const reviewer = dev.started[1].ref as CliSessionRef;
+    const id = (await dev.teamCall(reviewer, "task")).data.assignmentId;
+    if (mode === "stop") await dev.teamCall(leadRef, "stop", { worker });
+    if (mode === "userStop") await teams.stopWorkerByUser("owner", runId, "codex-1");
+    if (mode === "leadStopReview") await dev.teamCall(leadRef, "stop", { worker: "codex-1" });
+    if (mode === "cancelRun") await teams.cancelRun("owner", runId);
+    if (mode === "failure") await dev.teamCall(reviewer, "report", { outcome: "failed", assignmentId: id, brief: "设备错误" });
+    if (mode === "automaticFix") {
+      await dev.teamCall(reviewer, "report", { ...completed, assignmentId: id, verdict: "fail", findings: issues });
+      await until(() => dev.sentTexts.filter(t => t.ref === impl).length === 2);
+      expect(store.all("SELECT * FROM cli_team_mail WHERE recipient='lead'")).toHaveLength(0);
+    }
+    const decision = mode === "failure" || mode === "leadStopReview";
+    const expected = mode === "automaticFix" ? "fixing" : decision ? "needs_decision" : "cancelled";
+    expect(teams.runView(runId)!.workers.map(w => w.phase)).toEqual([expected, expected]);
+    if (decision) {
+      expect(dev.interruptedRefs).not.toContain(impl);
+      expect(teams.runView(runId)!.workers[0].status).toBe("reported");
+      expect((await dev.teamCall(leadRef, "status")).text).toContain("审查没能进行");
+      expect((await dev.teamCall(leadRef, "decide", { worker, decision: "extend", assignmentId: id })).ok).toBe(true);
+      if (mode === "failure") await until(() => dev.sentTexts.filter(t => t.ref === reviewer).length === 2);
+      else await until(() => dev.started.length === 3);
+      expect(dev.sentTexts.filter(t => t.ref === impl)).toHaveLength(1);
+    }
+  });
+
+  async function singleRound() {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams: teams, store } = f.app;
+    const { worker, runId } = (await dev.teamCall(leadRef, "start", { ...gated, reviewRounds: 1 })).data;
+    const gate = () => store.get("SELECT * FROM cli_team_reviews WHERE run_id=?", runId)!;
+    const sends = (i: number) => dev.sentTexts.filter(t => t.ref === dev.started[i]?.ref).length;
+    const ref = (i: number) => dev.started[i].ref as CliSessionRef;
+    const task = (i: number) => dev.teamCall(ref(i), "task");
+    const supplement = (i: number) => teams.recordUserInput(`${dev.id}:${ref(i)}`);
+    const report = async (i: number, extra = {}) => {
+      const { assignmentId } = (await task(i)).data;
+      expect((await dev.teamCall(ref(i), "report", { ...completed, assignmentId, ...extra })).ok).toBe(true);
+      return assignmentId;
+    };
+    const decide = (decision: string, extra = {}) =>
+      dev.teamCall(leadRef, "decide", { worker, assignmentId: gate().decision_id, decision, ...extra });
+    await until(() => sends(0) === 1);
+    return { f, dev, leadRef, teams, gate, sends, ref, task, supplement, report, decide };
+  }
+
+  it("honors supplements and recovers one extra review at the same round after a stale pass", async () => {
+    const { f, dev, teams, gate, sends, ref, task, supplement, report } = await singleRound();
+    const first = (await task(0)).data.assignmentId;
+    supplement(0);
+    expect(await report(0)).toBe(first);
+    await until(() => sends(1) === 1);
+    const reviewerId = (await task(1)).data.assignmentId;
+    supplement(1);
+    const change = async (state: "idle" | "running") => {
+      dev.sessions([{
+        engine: "agy", nativeId: ref(0).split(":")[1], configDir: "C:/cfg", cwd: "c:\\REPO\\",
+        title: "实现", state, liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+      }]);
+      await until(() => f.app.cliHub.session(`${dev.id}:${ref(0)}`)?.state === state);
+    };
+    await change("running");
+    supplement(0);
+    teams.recover();
+    expect(await report(1, { verdict: "pass" })).toBe(reviewerId);
+    expect(gate()).toMatchObject({ phase: "reviewing", round: 1, action: "recheck" });
+    teams.recover();
+    expect(sends(1)).toBe(1);
+    await change("idle");
+    await until(() => sends(1) === 2);
+    expect((await task(1)).text).toContain("用户在审查期间");
+    expect(await report(1, { verdict: "pass" })).not.toBe(reviewerId);
+    expect(gate()).toMatchObject({ phase: "accepted", round: 1, max_rounds: 1 });
+    expect(dev.interruptedRefs).toHaveLength(0);
+  });
+
+  it("keeps a fail after implementer input and rejects accept until the new version is checked", async () => {
+    const { dev, gate, sends, supplement, report, decide } = await singleRound();
+    await report(0);
+    await until(() => sends(1) === 1);
+    supplement(0);
+    await report(1, { verdict: "fail", findings: issues });
+    supplement(0);
+    const original = dev.onOp;
+    dev.onOp = message => message.op === "git" ? { ok: true, result: { source: "folder", head: "abc7890", branch: "main" } } : original(message);
+    expect((await decide("accept")).error).toContain("abc7890");
+    expect(gate().phase).toBe("needs_decision");
+    expect((await decide("accept")).ok).toBe(true);
+    expect(gate().phase).toBe("accepted");
+  });
+
+  it("replaces the reviewer atomically, handles quota errors and limits extensions across replacements", async () => {
+    const { f, dev, teams, gate, sends, ref, report, decide, task } = await singleRound();
+    await report(0);
+    await until(() => sends(1) === 1);
+    await report(1, { verdict: "fail", findings: issues });
+    const before = gate().reviewer;
+    expect((await decide("extend", { review: "claude", reviewModel: "claude-opus-4-6", reviewEffort: "high" })).ok).toBe(true);
+    teams.recover();
+    teams.recover();
+    await until(() => sends(2) === 1);
+    expect(f.app.store.get("SELECT status FROM cli_team_workers WHERE id=?", before)?.status).toBe("failed");
+    expect(dev.started[2]).toMatchObject({ engine: "claude", model: "claude-opus-4-6", effort: "high" });
+    expect((await task(1)).ok).toBe(false);
+    expect((await task(2)).text).toContain("上轮问题");
+    dev.send({ type: "cli.turn", ref: ref(2), turn: 1, endedAt: Date.now(), reason: "error", error: "usage limit reached" });
+    await until(() => gate().phase === "needs_decision");
+    expect((await decide("extend")).ok).toBe(true);
+    await until(() => sends(2) === 2);
+    await report(2, { outcome: "failed", brief: "服务不可用" });
+    expect((await decide("extend", { review: "agy" })).error).toContain("主会话询问用户");
+    expect(gate().extensions).toBe(2);
+    expect(sends(0)).toBe(1);
+    expect(dev.started).toHaveLength(3);
+  });
+
+  it("stopping a reserved reviewer cannot accept or cancel an unfinished implementation", async () => {
+    const { dev, leadRef, gate, task, report, decide, sends } = await singleRound();
+    const original = (await task(0)).data.assignmentId;
+    expect((await dev.teamCall(leadRef, "stop", { worker: "codex-1" })).ok).toBe(true);
+    expect(gate().phase).toBe("needs_decision");
+    expect((await decide("accept")).ok).toBe(false);
+    expect((await decide("extend", { review: "claude" })).ok).toBe(true);
+    expect(await report(0)).toBe(original);
+    await until(() => sends(1) === 1);
+    expect(dev.started[1].engine).toBe("claude");
+  });
+
+  it("nudges a supplemented reviewer before escalating a second silent turn", async () => {
+    const { dev, leadRef, gate, sends, ref, supplement, report } = await singleRound();
+    await report(0);
+    await until(() => sends(1) === 1);
+    supplement(1);
+    dev.turn(ref(1), 1);
+    await until(() => sends(1) === 2);
+    expect(gate().phase).toBe("reviewing");
+    dev.turn(ref(1), 2);
+    await until(() => gate().phase === "needs_decision");
+    expect((await dev.teamCall(leadRef, "status")).text).toContain("催促后仍未收到有效汇报");
+  });
+
+  it("preserves a successful implementation when reviewer startup fails and retries in a new session", async () => {
+    const { dev, gate, sends, report, decide } = await singleRound();
+    const original = dev.onOp;
+    dev.onOp = message => message.op === "start" ? { ok: false, error: { code: "invalid", message: "启动错误" } } : original(message);
+    await report(0);
+    await until(() => gate().phase === "needs_decision");
+    dev.onOp = original;
+    expect((await decide("extend")).ok).toBe(true);
+    await until(() => sends(1) === 1);
+    await report(1, { verdict: "pass" });
+    expect(gate().phase).toBe("accepted");
+    expect(sends(0)).toBe(1);
+  });
+
+  it.each(["accept", "cancel"])("allows only one %s decision on the final review assignment", async decision => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { worker, runId } = (await dev.teamCall(leadRef, "start", { ...gated, reviewRounds: 1 })).data;
+    const submit = async (index: number, extra: Record<string, unknown>) => {
+      const ref = await until(() => dev.started[index]?.ref as CliSessionRef | undefined);
+      await until(() => dev.sentTexts.some(t => t.ref === ref));
+      const { assignmentId } = (await dev.teamCall(ref, "task")).data;
+      expect((await dev.teamCall(ref, "report", { ...completed, assignmentId, ...extra })).ok).toBe(true);
+      return assignmentId;
+    };
+    await submit(0, {});
+    const assignmentId = await submit(1, { verdict: "fail", findings: issues });
+    const args = { worker, decision, assignmentId };
+    expect((await dev.teamCall(leadRef, "decide", args)).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "decide", { ...args, decision: "extend" })).ok).toBe(false);
+    expect(f.app.cliTeams.runView(runId)?.workers[0].phase).toBe(decision === "accept" ? "accepted" : "cancelled");
+    expect(dev.started).toHaveLength(2);
+  });
+
+  it("resets the stall clock offline and escalates an online stopped reviewer without blocking dependents", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams, store } = f.app;
+    const { runId, worker } = (await dev.teamCall(leadRef, "start", gated)).data;
+    const impl = dev.started[0].ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(t => t.ref === impl));
+    const { assignmentId } = (await dev.teamCall(impl, "task")).data;
+    await dev.teamCall(leadRef, "start", { agent: "agy", title: "下游", after: worker, body: "验收后启动" });
+    await dev.teamCall(impl, "report", { ...completed, assignmentId });
+    await until(() => dev.started[1] && dev.sentTexts.some(t => t.ref === dev.started[1].ref));
+    await dev.disconnect();
+    await until(() => !f.app.cliHub.deviceCapability(dev.id));
+    store.run("UPDATE cli_team_reviews SET stalled_at=? WHERE run_id=?", Date.now() - 3_600_000, runId);
+    cliTeams.recover();
+    const clock = cliTeams as unknown as { sweep(): void };
+    clock.sweep();
+    clock.sweep();
+    expect(store.get("SELECT * FROM cli_team_reviews WHERE run_id=?", runId)).toMatchObject({ phase: "reviewing", stalled_at: null });
+    await dev.reconnect();
+    const reviewer = dev.started[1];
+    dev.sessions([{
+      engine: reviewer.engine, nativeId: reviewer.ref.split(":")[1], configDir: "C:/cfg", cwd: reviewer.cwd,
+      title: "审查", state: "stopped", liveIn: "nexbot", sendVia: "terminal", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.session(`${dev.id}:${reviewer.ref}`)?.state === "stopped" && f.app.cliHub.deviceCapability(dev.id));
+    clock.sweep();
+    expect(store.get("SELECT phase FROM cli_team_reviews WHERE run_id=?", runId)?.phase).toBe("reviewing");
+    store.run("UPDATE cli_team_reviews SET stalled_at=? WHERE run_id=?", Date.now() - 600_001, runId);
+    clock.sweep();
+    cliTeams.recover();
+    expect(store.get("SELECT phase FROM cli_team_reviews WHERE run_id=?", runId)?.phase).toBe("needs_decision");
+    expect(store.get("SELECT status FROM cli_team_tasks WHERE title='下游'")?.status).toBe("waiting");
+    expect(store.all("SELECT 1 FROM cli_team_mail WHERE subject LIKE '审查没能进行%'")).toHaveLength(1);
+    expect(dev.started).toHaveLength(2);
+  });
 
   it("never forwards a legacy Claude classifier or the owner's approval script to executors", async () => {
     const { f, dev } = await launchFixture();
@@ -3333,7 +3789,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(plainLeadKey)).toMatchObject({ paused: true, pauseReason: "stopped" });
   });
 
-  it("preserves cross-device lead reports across disconnect/stopped/missing-session without timeout, never re-sends withdrawn outbox rows, keeps worker timeout, and resumes ready tasks on saveSettings reopen", async () => {
+  it("preserves cross-device lead and worker mails across disconnect/stopped/missing-session without timeout, never re-sends withdrawn outbox rows, and resumes ready tasks on saveSettings reopen", async () => {
     const f = await fixture();
     const devA = await connectDevice(f, "Win Lead");
     const devB = await connectDevice(f, "Mac Worker", CAP.features, "macos");
@@ -3558,20 +4014,18 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect((await devA.teamCall(plainCodexLeadRef, "inbox", {}, undefined, true)).text).toContain("没有未读");
     expect(devA.sentTexts.length).toBe(sentBeforeWithdrawn);
 
-    // 4. Worker delivery timeout semantics remain intact (offline worker mail STILL expires to `held/timeout` after maxHoldMs).
+    // 4. Offline worker mail stays queued in the per-recipient bounded queue (NEVER expires to `held/timeout` after maxHoldMs).
     await devB.disconnect();
-    await until(() => !f.app.cliHub.isDeviceOnline(devB.id), "devB offline for worker timeout");
+    await until(() => !f.app.cliHub.isDeviceOnline(devB.id), "devB offline for worker mail");
     const sendToOfflineWorker = await devA.teamCall(writableLeadRef, "send", { worker: "agy-1", body: "给离线工人的消息" }, undefined, true);
     expect(sendToOfflineWorker.ok).toBe(true);
     const workerMailId = String(sendToOfflineWorker.data.mailId);
     f.app.store.run("UPDATE cli_team_mail SET created_at=? WHERE id=?", Date.now() - 20 * 60_000, workerMailId);
     f.app.cliTeams.scheduleDeliveryScan(0);
-    await until(
-      () => f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", workerMailId)?.status === "held",
-      "worker mail timed out to held",
-    );
+    await wait(80);
     expect(f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", workerMailId))
-      .toEqual({ status: "held", hold_reason: "timeout" });
+      .toEqual({ status: "pending", hold_reason: null });
+    expect(f.app.cliTeams.runView(writableRunId)?.heldCount).toBeUndefined();
 
     // 5. saveSettings reopening `dispatchMode: "off" -> "prompt"` dispatches ready tasks on active runs without reconnect,
     //    and NEVER launches ready tasks on paused or cancelled runs!
@@ -3636,5 +4090,212 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const result = await target.teamCall(target.started[0]!.ref as CliSessionRef, "task");
     expect(result).toMatchObject({ ok: false, error: "当前任务已取消，请勿执行。" });
     expect(result.data).toBeUndefined();
+  });
+
+  it("parses --steer and --queue on nex send CLI and exposes mode enum on nex_send MCP tool", async () => {
+    const dir = tempDir();
+    const seen: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const server = new HookServer({
+      dir, emit: () => true, turns: new TurnTracker(() => true), active: () => true, isLive: () => true,
+      enableHttpFallback: true, socketDir: dir,
+      teamCall: async (_ref, command, args) => {
+        seen.push({ command, args });
+        return { ok: true, data: { command, ...args } };
+      },
+    });
+    cleanups.push(() => server.close());
+    await server.start();
+    const { binDir, mcpScript } = ensureTeamBin(dir, process.execPath);
+    const script = path.join(binDir, "nex.mjs");
+    const env = { ...process.env, NEX_SESSION: server.sessionTokenFor("claude:lead-cli-mode"), NEX_HTTP: server.httpUrl!, NEX_PIPE: undefined };
+
+    const steerRes = await runNode(script, ["send", "agy-1", "--steer", "--text", "立刻切换方案", "--json"], env);
+    expect(steerRes.code).toBe(0);
+    expect(seen.at(-1)).toEqual({ command: "send", args: { worker: "agy-1", body: "立刻切换方案", mode: "steer" } });
+
+    const queueRes = await runNode(script, ["send", "agy-1", "--queue", "--text", "本轮后处理", "--json"], env);
+    expect(queueRes.code).toBe(0);
+    expect(seen.at(-1)).toEqual({ command: "send", args: { worker: "agy-1", body: "本轮后处理", mode: "queue" } });
+
+    const conflictRes = await runNode(script, ["send", "agy-1", "--steer", "--queue", "--text", "冲突", "--json"], env);
+    expect(conflictRes.code).toBe(1);
+    expect(JSON.parse(conflictRes.stdout).error).toContain("--steer 与 --queue 不能同时使用");
+
+    const valueRes = await runNode(script, ["send", "agy-1", "--steer=1", "--text", "无效", "--json"], env);
+    expect(valueRes.code).toBe(1);
+
+    const wrongCmdRes = await runNode(script, ["status", "--steer", "--json"], env);
+    expect(wrongCmdRes.code).toBe(1);
+
+    const mcpList = await runNode(
+      mcpScript,
+      [],
+      env,
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) + "\n",
+    );
+    const tools = JSON.parse(mcpList.stdout).result.tools as Array<{ name: string; inputSchema: { properties?: Record<string, any> } }>;
+    const sendTool = tools.find((tool) => tool.name === "nex_send");
+    expect(sendTool?.inputSchema.properties?.mode).toMatchObject({ type: "string", enum: ["queue", "steer"] });
+  });
+
+  it("supports explicit steer vs queue delivery modes and enforces bounded per-recipient queues without idle timeout", async () => {
+    const f = await fixture();
+    const dev = await connectDevice(f, "LeadAndWorker");
+    const leadRef: CliSessionRef = "claude:mode-lead";
+    const leadKey = `${dev.id}:${leadRef}`;
+    dev.sessions([{
+      engine: "claude", nativeId: "mode-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "主控", state: "idle", liveIn: "nexbot", sendVia: "terminal", terminal: "hc://mode-lead", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.isSessionsSynced(dev.id), "device synced");
+
+    const started = await dev.teamCall(leadRef, "start", {
+      agent: "agy", title: "长任务实现", body: "开始实现",
+    });
+    expect(started.ok).toBe(true);
+    const runId = String(started.data.runId);
+    const workerRef = dev.started[0]!.ref as CliSessionRef;
+    const workerNativeId = workerRef.slice("agy:".length);
+    const workerKey = `${dev.id}:${workerRef}`;
+    const workerRow = f.app.store.get("SELECT id FROM cli_team_workers WHERE run_id=? AND name='agy-1'", runId)!;
+    const workerRecipient = `worker:${String(workerRow.id)}`;
+
+    // Wait for initial task delivery, then put worker into `running`.
+    await until(() => dev.sentTexts.some((entry) => entry.ref === workerRef), "initial task delivered");
+    const setWorkerState = async (state: "running" | "idle" | "waiting" | "stopped") => {
+      dev.sessions([{
+        engine: "agy", nativeId: workerNativeId, configDir: "C:/cfg", cwd: "C:/repo",
+        title: "长任务实现", state, liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+      }]);
+      await until(() => f.app.cliHub.session(workerKey)?.state === state, `worker ${state}`);
+    };
+    await setWorkerState("running");
+
+    // 1. Direct steer delivers immediately to a running worker via `op: "steer"` without waiting for idle.
+    const steerOk = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "立刻改为策略 B" });
+    expect(steerOk).toMatchObject({ ok: true, data: { mode: "steer", delivered: true } });
+    expect(dev.steeredTexts.some((entry) => entry.ref === workerRef && entry.text.includes("立刻改为策略 B"))).toBe(true);
+    expect(f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", String(steerOk.data.mailId)))
+      .toEqual({ status: "delivered", hold_reason: null });
+
+    // 2. Steer rejects explicitly (NEVER silently queues) when target is waiting/stopped/offline or device rejects steer.
+    const baseOnOp = dev.onOp;
+    dev.onOp = (message) => {
+      if (message.op === "steer") return { ok: false, error: { code: "turn_changed", message: "turn ended" } };
+      return baseOnOp(message);
+    };
+    const steerRejected = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "被设备拒绝的引导" });
+    expect(steerRejected.ok).toBe(false);
+    expect(String(steerRejected.error)).toContain("消息未入队");
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('pending','queued')", runId, workerRecipient)?.n ?? 0)).toBe(0);
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_outbox WHERE session_key=? AND status IN ('pending','failed')", workerKey)?.n ?? 0)).toBe(0);
+    dev.onOp = baseOnOp;
+
+    await setWorkerState("waiting");
+    const steerWaiting = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "等待中的引导" });
+    expect(steerWaiting.ok).toBe(false);
+    expect(String(steerWaiting.error)).toContain("等待确认");
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('pending','queued')", runId, workerRecipient)?.n ?? 0)).toBe(0);
+
+    await setWorkerState("stopped");
+    const steerStopped = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "已停止的引导" });
+    expect(steerStopped.ok).toBe(false);
+    expect(String(steerStopped.error)).toContain("已停止");
+
+    await setWorkerState("running");
+
+    // 3. Queue mode stays pending past 10 minutes (no held/timeout), enforces per-recipient bound, and delivers on idle.
+    const teams = f.app.cliTeams as unknown as { maxPendingPerRecipient: number };
+    expect(teams.maxPendingPerRecipient).toBe(10);
+    teams.maxPendingPerRecipient = 2;
+
+    const q1 = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "queue", body: "排队补充 1" });
+    expect(q1).toMatchObject({ ok: true, data: { mode: "queue", queued: 1, queueLimit: 2 } });
+    const q2 = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "排队补充 2" });
+    expect(q2).toMatchObject({ ok: true, data: { mode: "queue", queued: 2, queueLimit: 2 } });
+
+    // Backdate both queued mails by 20 minutes (> maxHoldMs): MUST stay `pending` with NO `heldCount`.
+    f.app.store.run("UPDATE cli_team_mail SET created_at=? WHERE id IN (?, ?)", Date.now() - 20 * 60_000, String(q1.data.mailId), String(q2.data.mailId));
+    f.app.cliTeams.scheduleDeliveryScan(0);
+    await wait(80);
+    expect(f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", String(q1.data.mailId)))
+      .toEqual({ status: "pending", hold_reason: null });
+    expect(f.app.cliTeams.runView(runId)?.heldCount).toBeUndefined();
+    const statusWhileQueued = await dev.teamCall(leadRef, "status");
+    expect(statusWhileQueued.text).toContain("待投递队列=2/2");
+
+    // 3rd queued message hits bounded queue limit and is rejected explicitly.
+    const qOverflow = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "queue", body: "超限消息 3" });
+    expect(qOverflow.ok).toBe(false);
+    expect(String(qOverflow.error)).toContain("待投递协作消息队列已满（2/2 条）");
+
+    // Steer while workspace automation is paused is rejected explicitly without queueing.
+    f.app.cliHub.setAutomationPaused(OWNER, true);
+    const steerPaused = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "暂停时引导" });
+    expect(steerPaused.ok).toBe(false);
+    expect(String(steerPaused.error)).toContain("当前自动化已暂停");
+    f.app.cliHub.setAutomationPaused(OWNER, false);
+
+    // Steer on an idle worker with existing queued mail must fail explicitly instead of bypassing the queue.
+    const manualQ = await f.app.cliWorkbench.submit("owner-session", workerKey, {
+      text: "人工排队", delivery: "queue", clientMessageId: "w-q-hold", requestId: "w-q-hold",
+    });
+    await f.app.cliWorkbench.stop("owner-session", workerKey);
+    await setWorkerState("idle");
+    const steerIdleBlocked = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "空闲有排队时引导" });
+    expect(steerIdleBlocked.ok).toBe(false);
+    expect(String(steerIdleBlocked.error)).toContain("已有排队消息待处理");
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('pending','queued')", runId, workerRecipient)?.n ?? 0)).toBe(2);
+
+    // Unblock the workbench queue -> both queued team mails deliver automatically on idle.
+    f.app.cliWorkbench.withdrawEntry({ entryId: manualQ.messageId, expectedVersion: manualQ.version });
+    f.app.cliWorkbench.resume("owner-session", workerKey);
+    f.app.cliTeams.scheduleDeliveryScan(0);
+    await until(
+      () => f.app.store.get("SELECT status FROM cli_team_mail WHERE id=?", String(q2.data.mailId))?.status === "delivered",
+      "queued mails delivered on idle",
+    );
+    expect(dev.sentTexts.some((entry) => entry.ref === workerRef && entry.text.includes("排队补充 1"))).toBe(true);
+    expect(dev.sentTexts.some((entry) => entry.ref === workerRef && entry.text.includes("排队补充 2"))).toBe(true);
+
+    // 4. Steer on an idle worker with an empty queue delivers directly and reopens follow-up after report.
+    const reported = await dev.teamCall(workerRef, "report", { outcome: "succeeded", brief: "第一轮完成", body: "正文" });
+    expect(reported.ok).toBe(true);
+    await until(() => f.app.store.get("SELECT status FROM cli_team_mail WHERE id=?", String(reported.data.mailId))?.status === "delivered", "report delivered");
+
+    const steerIdle = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "空闲直投跟进" });
+    expect(steerIdle).toMatchObject({ ok: true, data: { mode: "steer", delivered: true, followUp: true } });
+    expect(dev.sentTexts.some((entry) => entry.ref === workerRef && entry.text.includes("空闲直投跟进"))).toBe(true);
+
+    // 5. Worker -> lead bounded queue rejects overflow cleanly (including atomic rollback on report) and recovers once lead drains.
+    dev.sessions([{
+      engine: "claude", nativeId: "mode-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "主控", state: "running", liveIn: "nexbot", sendVia: "terminal", terminal: "hc://mode-lead", lastActivityAt: Date.now(),
+    }]);
+    await until(() => f.app.cliHub.session(leadKey)?.state === "running", "lead running");
+
+    expect((await dev.teamCall(workerRef, "ask", { text: "问题 1" })).ok).toBe(true);
+    expect((await dev.teamCall(workerRef, "ask", { text: "问题 2" })).ok).toBe(true);
+    const askOverflow = await dev.teamCall(workerRef, "ask", { text: "问题 3" });
+    expect(askOverflow.ok).toBe(false);
+    expect(String(askOverflow.error)).toContain("待投递协作消息队列已满（2/2 条）");
+
+    // Report while lead queue is full rejects atomically without settling the worker's dispatch.
+    const reportOverflow = await dev.teamCall(workerRef, "report", { outcome: "succeeded", brief: "满队列汇报", body: "正文" });
+    expect(reportOverflow.ok).toBe(false);
+    expect(String(reportOverflow.error)).toContain("待投递协作消息队列已满（2/2 条）");
+    expect(f.app.store.get("SELECT status FROM cli_team_dispatches WHERE worker_id=? ORDER BY created_at DESC LIMIT 1", String(workerRow.id))?.status).toBe("running");
+
+    // Once lead becomes idle and drains pending mails, the worker can report normally.
+    dev.sessions([{
+      engine: "claude", nativeId: "mode-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "主控", state: "idle", liveIn: "nexbot", sendVia: "terminal", terminal: "hc://mode-lead", lastActivityAt: Date.now(),
+    }]);
+    await until(
+      () => Number(f.app.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient='lead' AND status IN ('pending','queued')", runId)?.n ?? 0) === 0,
+      "lead queue drained",
+    );
+    const reportAfterDrain = await dev.teamCall(workerRef, "report", { outcome: "succeeded", brief: "清空后汇报", body: "正文" });
+    expect(reportAfterDrain.ok).toBe(true);
   });
 });

@@ -18,7 +18,7 @@
 .collab-card del { color: var(--destructive); text-decoration: none; }
 .collab-marks { display: flex; gap: 4px; }
 .collab-clock { min-width: 34px; font-size: 13px; font-variant-numeric: tabular-nums; text-align: right; color: var(--muted-foreground); }
-.collab-state { flex: none; font-size: 13px; font-weight: 550; }
+.collab-state { flex: none; font-size: 13px; font-weight: 500; }
 [data-tone="wait"] > .collab-head .collab-state, [data-tone="wait"] > .collab-state { color: var(--warning); }
 [data-tone="done"] > .collab-head .collab-state, [data-tone="done"] > .collab-state { color: var(--success); }
 [data-tone="fail"] > .collab-state { color: var(--destructive); }
@@ -39,7 +39,7 @@
 .collab-ask > strong > span { margin-right: 7px; color: var(--warning); }
 .collab-ask > pre { max-height: 120px; margin: 0; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted-foreground); }
 .collab-ask > div { display: flex; flex-wrap: wrap; gap: 8px; }
-.rk-workspace .collab-ask button { min-height: 36px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--card); font-size: 14px; font-weight: 550; cursor: pointer; color: var(--foreground); }
+.rk-workspace .collab-ask button { min-height: 36px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--card); font-size: 14px; font-weight: 500; cursor: pointer; color: var(--foreground); }
 .rk-workspace .collab-ask button[data-primary] { background: var(--primary); color: var(--primary-foreground); }
 .rk-workspace .collab-ask button:disabled { opacity: 0.55; }
 .collab-ask > p { margin: 0; font-size: 13px; color: var(--destructive); }
@@ -51,7 +51,7 @@
 .collab-stop > [role="alert"] { margin-right: auto; padding-left: 6px; color: var(--destructive); }
 .rk-workspace .collab-stop button { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 10px; border: 0; border-radius: 9px; background: none; font-size: 13px; color: var(--muted-foreground); }
 .rk-workspace .collab-stop button:hover:not(:disabled) { background: var(--wash); color: var(--foreground); }
-.rk-workspace .collab-stop button[data-danger] { color: var(--destructive); font-weight: 550; }
+.rk-workspace .collab-stop button[data-danger] { color: var(--destructive); font-weight: 500; }
 
 /* The same work, one line above the composer while its card is out of sight. */
 .rk-workspace .collab-bar { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; margin: 0 0 8px; padding: 7px 14px; border: 0; border-radius: 15px; background: var(--muted); font: inherit; text-align: left; color: var(--foreground); cursor: pointer; animation: tone-pop-up 200ms var(--ease-out) both; }
@@ -66,7 +66,7 @@
 .collab-panel-tabs, .collab-panel-head { display: flex; flex: none; align-items: center; gap: 8px; padding: 4px 4px 10px; }
 .collab-panel-tabs > strong { flex: 1; min-width: 0; padding-left: 4px; overflow: hidden; font-size: 15px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .collab-panel-tabs > [role="tablist"] { display: flex; flex: 1; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-.rk-workspace .collab-panel-tabs [role="tab"] { position: relative; display: inline-flex; flex: none; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px; border: 0; border-radius: 999px; background: none; font: inherit; font-size: 13px; font-weight: 550; color: var(--muted-foreground); cursor: pointer; }
+.rk-workspace .collab-panel-tabs [role="tab"] { position: relative; display: inline-flex; flex: none; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px; border: 0; border-radius: 999px; background: none; font: inherit; font-size: 13px; font-weight: 500; color: var(--muted-foreground); cursor: pointer; }
 .rk-workspace .collab-panel-tabs [role="tab"]:hover { color: var(--foreground); }
 .rk-workspace .collab-panel-tabs [role="tab"][aria-selected="true"] { background: var(--secondary); color: var(--foreground); }
 .collab-panel-tabs [data-wait]::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--warning); }
@@ -86,12 +86,13 @@
 .collab-steps[open] { padding-bottom: 5px; }
 .collab-step { display: flex; gap: 8px; min-width: 0; padding: 7px 11px; }
 .collab-steps[open] > .collab-step { padding-block: 3px; }
-.collab-step > strong { flex: none; font-weight: 550; }
+.collab-step > strong { flex: none; font-weight: 500; }
 .collab-step > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); }
 .collab-step[data-failed] > strong { color: var(--destructive); }
 .collab-said { flex: none; align-self: flex-end; max-width: 88%; padding: 8px 13px; border-radius: 16px 6px 16px 16px; background: var(--chat-user); white-space: pre-wrap; overflow-wrap: anywhere; }
 .collab-said[data-pending] { opacity: 0.65; }
 .collab-said > small { display: flex; gap: 10px; margin-top: 4px; font-size: 12.5px; color: var(--destructive); }
+.collab-said > .is-queued { color: inherit; }
 .rk-workspace .collab-said button { padding: 0; border: 0; background: none; font: inherit; color: var(--foreground); cursor: pointer; }
 .collab-event { display: grid; flex: none; gap: 2px; padding: 9px 12px; border-radius: 11px; background: var(--brand-soft); font-size: 13px; line-height: 1.55; }
 .collab-event > strong { font-weight: 600; }

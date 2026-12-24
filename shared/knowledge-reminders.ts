@@ -9,8 +9,12 @@ export interface ReminderInsight {
   sources: { label: string; title: string; updatedAt: number; excerpt: string }[];
 }
 
+export const reminderKinds = ["todo", "review", "chapter", "connection", "audit"] as const;
+export type ReminderKind = typeof reminderKinds[number];
+
 export interface ReminderOptions extends Partial<ReminderInterests> {
   enabled: boolean;
+  mutedKinds?: ReminderKind[];
   discover?: boolean;
   audit?: boolean;
   botId: string;
@@ -21,9 +25,9 @@ export interface ReminderOptions extends Partial<ReminderInterests> {
 export interface ReminderView extends ReminderOptions {
   version: number;
   bots: { id: string; name: string }[];
-  items: { key: string; title: string; reason: string; notified: boolean; high: boolean; muted: boolean; insight?: ReminderInsight }[];
+  items: { kind: ReminderKind; key: string; title: string; reason: string; notified: boolean; high: boolean; muted: boolean; insight?: ReminderInsight }[];
 }
 export type ReminderUpdate = { version: number } & (
   | ReminderOptions
-  | { key: string; action: "later" | "dismiss" | "reviewed" }
+  | { key: string; action: "later" | "dismiss" | "reviewed" | "mute-kind" }
 );

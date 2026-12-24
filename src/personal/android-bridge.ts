@@ -389,6 +389,18 @@ export function installAndroidBridge() {
     notificationState: () => action("notificationState"),
     openNotificationSettings: () => action("openNotificationSettings"),
     ensureMicrophone: () => action("ensureMicrophone") as Promise<string>,
+    recentPhotos: (requestPermission = true) =>
+      action("recentPhotos", JSON.stringify({ requestPermission })) as Promise<{
+        permission: "granted" | "limited" | "denied";
+        items: Array<{ id: string; name: string; mime: string; width: number; height: number; size: number; thumbUrl: string }>;
+      }>,
+    openPhotoSettings: () => action("openPhotoSettings"),
+    readPhotos: (ids: string[], original: boolean) =>
+      action("readPhotos", JSON.stringify({ ids, original })) as Promise<Array<{ name: string; mime: string; base64: string }>>,
+    pickGalleryPhotos: (maxCount: number, original: boolean) =>
+      action("pickGalleryPhotos", JSON.stringify({ maxCount, original })) as Promise<Array<{ name: string; mime: string; base64: string }>>,
+    takePhoto: (original: boolean) =>
+      action("takePhoto", JSON.stringify({ original })) as Promise<Array<{ name: string; mime: string; base64: string }>>,
     phoneState: () => action("phoneState"),
     phoneSettings: () => action("phoneSettings"),
     openCliSocket: (): SocketLike => new NativeStreamSocket(),

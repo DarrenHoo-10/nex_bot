@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { convertToLlm, createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type FileEntry } from "@earendil-works/pi-coding-agent";
-import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent, WorkerReply } from "./contracts.ts";
+import type { HandoverContextReply, ModelPermit, PreparedHandoverBrief, RuntimeInput, WorkerConfig, WorkerEvent, WorkerReply } from "./contracts.ts";
 import { compactionFailureReason, modelConnectionError } from "./model-errors.ts";
 import { modelInputBudget } from "./model-limits.ts";
 import { brokerDescription, brokerParameters } from "./broker-tool.ts";
@@ -11,15 +11,59 @@ import { Check, Errors } from "typebox/value";
 import type { TSchema } from "typebox";
 import { toolFields } from "./tool-fields.ts";
 import { isImagePart, tokens } from './token-estimate.ts';
-import { CONTEXT_OVERHEAD, OUTPUT_TRUNCATED, canReusePrefix, contextPressure, digestCandidates, dropStaleSystemEntries, editedTargets, entryPage, entryTarget, entryText, episodeStart, foldBlocked, foldable, historySource, hygieneScope, imageCandidates, rangeTarget, reductionLimits, systemMessage, systemPromptText, tailBudgetFor, tailCut, targetStart, type SourceItem } from './context-tools.ts';
+import { CALIBRATION } from './calibration.ts';
+import {
+  COLLAPSE_TOKENS,
+  CONTEXT_OVERHEAD,
+  calibrationTrusted,
+  collapseCandidates,
+  collapseToolResult,
+  contextPressure,
+  dropStaleSystemEntries,
+  editedTargets,
+  effectiveTokens,
+  entryPage,
+  entryText,
+  episodeStart,
+  foldBlocked,
+  foldable,
+  handoverKeepCut,
+  historySource,
+  hygieneScope,
+  imageCandidates,
+  imageMarkers,
+  isTurnStart,
+  rangeTarget,
+  reductionLimits,
+  systemMessage,
+  systemPromptText,
+  tailBudgetFor,
+  tailCut,
+  targetStart,
+} from './context-tools.ts';
+import {
+  HANDOVER_BACKGROUND_TIMEOUT_MS,
+  HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
+  HANDOVER_FOREGROUND_TIMEOUT_MS,
+  HANDOVER_IDLE_TIMEOUT_MS,
+  HANDOVER_PREPARE_NEW_TOKENS,
+  HANDOVER_SWAP_LONG_GAP_MS,
+  HANDOVER_SWAP_MIN_SAVING_TOKENS,
+  HANDOVER_SWAP_SHORT_GAP_MS,
+  formatHandoverRequest,
+  handoverMinOutputReserve,
+  handoverReasoning,
+  unwrapCodeFence,
+} from './handover-format.ts';
 import { applyRequestPrompt } from './request-prompt.ts';
-import { localContext, protectedResults, splitHistoryItems } from './context-relief.ts';
+import { isContextOverflow, localContext, protectedResults } from './context-relief.ts';
 import { openAiBase } from '../../shared/model-catalog.mjs';
 import { publicFetch, PublicNetGuardError } from './net-guard.ts';
 import { createBuiltinPiExtensions, isBridgedExtensionTool, resolveBridgedExtensionTool, type NexBotCoreToolBridge } from './pi-extensions/index.ts';
 
 let session: AgentSession | undefined;
 let extraToolDeclarations: Array<{ name: string; description: string; parameters: TSchema }> = [];
+let activeTools: Array<{ name: string; description: string; parameters: TSchema }> = [];
 let extensionPrompt = "";
 const replies = new Map<string, { resolve: (value: unknown) => void; reject: (reason: Error) => void }>();
 const projected = new Set<string>();
@@ -29,18 +73,39 @@ let requestEstimate: number | undefined;
 let purpose: "answer" | "compact" = "answer";
 let config: WorkerConfig;
 let manager: SessionManager;
+// Effective calibration ratio for this worker; only moves upward conservatively from receipts or overflow.
+let taskCalibration = 1;
+let retryLocalOnly = false;
 let started = false;
-// The episode boundary is closed at the first model boundary of a worker only.
-let episodeDone = false;
-// Set while a background maintenance run is reducing; a stop request aborts it.
+// Turn-start swap/new-topic check runs once at the first model boundary of a task.
+let turnStartChecked = false;
+// Set while a background maintenance run is running; a stop request aborts it.
 let maintenance: AbortController | undefined;
 // Set by a stop request or a disconnect: pending Core replies are rejected, which must not read as a failed summary.
 let stopped = false;
-type Folded = { summary: string; checkpoint: string; episode?: string };
-type Messages = ReturnType<SessionManager['buildSessionContext']>['messages'];
-let prefixSummary: ((messages: Messages, refs: string[], maxTokens: number, signal?: AbortSignal) => Promise<{ prefixHistory: string; invokeId: string } | undefined>) | undefined;
-let prefixUnavailable = false;
-// Reduction targets Core is backing off from: skipped in the background; a request that does not fit tries each once more.
+type ActivatedHandover = { summary: string; checkpoint: string; episode?: string };
+type WrittenHandover = {
+  text: string;
+  invokeId: string;
+  notesSnapshot: Record<string, number>;
+  gatheredAt: number;
+  originalTokens: number;
+  durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheRead: number;
+  cacheWrite: number;
+};
+type StreamHandoverFn = (params: {
+  coveredEntries: FileEntry[];
+  firstEntry: string;
+  lastEntry: string;
+  maintain: boolean;
+  signal?: AbortSignal;
+  collapseBeforeRetry?: () => Promise<void>;
+}) => Promise<WrittenHandover>;
+let streamHandover: StreamHandoverFn | undefined;
+// Reduction targets Core is backing off from: skipped in the background; a foreground fold can retry once.
 let retryable = new Set<string>();
 // Remember failed targets across tool continuations, including the safe reason for the user.
 const failedHere = new Map<string, string>();
@@ -48,7 +113,7 @@ let compressionOffline = false;
 function recordFailure(target: string, error: unknown) {
   const reason = compactionFailureReason(error);
   failedHere.set(target, reason);
-  // After all configured routes have failed, don't spend the turn repeating the same outage per tool.
+  // After a hard provider outage, don't spend the turn repeating the same outage per tool.
   if (/HTTP (?:429|5\d\d)|连接异常|服务超时/.test(reason)) compressionOffline = true;
 }
 function send(event: WorkerEvent) { process.send?.(event); }
@@ -117,355 +182,510 @@ function serializeExtensionResult(result: unknown, isError: boolean): Record<str
 function withExtensionPrompt(basePrompt: string): string {
   return extensionPrompt ? `${basePrompt}\n\n${extensionPrompt}` : basePrompt;
 }
+function entryTimestamp(all: readonly FileEntry[], entryId: string): number {
+  const found = all.find((entry) => entry.type !== "session" && entry.id === entryId);
+  const parsed = found && found.type !== "session" ? Date.parse(found.timestamp) : NaN;
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+function liveTurnStart(entries: readonly FileEntry[], liveInputs: ReadonlySet<string>): number {
+  const starts = entries.flatMap((entry, index) => isTurnStart(entry) ? [index] : []);
+  return starts.find((index) => {
+    const entry = entries[index];
+    return entry.type === "custom_message" && liveInputs.has((entry.details as { inputId?: string } | undefined)?.inputId ?? "");
+  }) ?? starts.at(-1) ?? entries.length;
+}
 /**
- * Decide once at each model boundary. A warm fold runs before any prefix-changing edits.
- * Cold folds carry a running summary. Only the final local fallback is request-scoped.
+ * Context management at each model boundary (turn start, mid-turn continuations, and background maintenance).
+ * Prepared handovers swap in without waiting when gap/savings/topic/pressure rules match; fresh handovers are
+ * always written by the conversation's own chat model over the streaming prefix channel.
  */
-async function reduceContext(signal:AbortSignal|undefined,maintain:boolean){
-  // Re-project at EVERY model boundary, including tool continuations. The
-  // append-only transcript retains original tool outputs and old summaries.
-  let messages=manager.buildSessionContext().messages;
-  const clean=(input:typeof messages)=>{
-    // Capacity, not message age or individual result length, controls eviction.
-    // Compaction omits old system entries; keep counting the current prompt.
-    return [systemMessage(withExtensionPrompt(config.systemPrompt),extraToolDeclarations),...input.filter(message=>message.role!=='system')];
+async function reduceContext(signal: AbortSignal | undefined, maintain: boolean, localOnly = false) {
+  let messages = manager.buildSessionContext().messages;
+  const clean = (input: typeof messages) => {
+    return [systemMessage(withExtensionPrompt(config.systemPrompt), extraToolDeclarations), ...input.filter(message => message.role !== 'system')];
   };
-  messages=clean(messages);
-  const overhead=CONTEXT_OVERHEAD;
-  const extraToolTokens=tokens(extraToolDeclarations);
-  // The volatile block is injected at the request boundary but still takes window space.
-  const volatileTokens=tokens(config.volatilePrompt),promptTokens=tokens(withExtensionPrompt(config.systemPrompt))+volatileTokens;
-  let estimated=tokens(messages)+overhead+volatileTokens;
-  const count=()=>estimated;
-  const limits=reductionLimits(config),{hard,soft,calibration,ceiling}=limits;
-  const pressure = contextPressure(count(), config.contextWindow, limits);
-  const urgent = pressure === 'urgent' || pressure === 'overflow';
-  const target = maintain ? limits.target : Math.floor(config.contextWindow * (pressure === 'tidy' ? .6 : .35));
+  messages = clean(messages);
+  const overhead = CONTEXT_OVERHEAD;
+  const extraToolTokens = tokens(extraToolDeclarations);
+  const volatileTokens = tokens(config.volatilePrompt), promptTokens = tokens(withExtensionPrompt(config.systemPrompt)) + volatileTokens;
+  let estimated = tokens(messages) + overhead + volatileTokens;
+  const count = () => estimated;
+  const limits = reductionLimits({ ...config, calibration: taskCalibration }), { hard, soft, calibration, ceiling } = limits;
+  const trusted = calibrationTrusted(limits);
   const liveInputs = new Set([...(config.taskInputIds ?? []), ...projected]);
-  // Calibration scales the count compared with those lines. Capacity checks (summarizer windows, paging
-  // budgets, the window check at fetch) stay on the raw count(). A skewed receipt must never strand a request
-  // that only reduction could make sendable, so the raw count reaching 90% of the window counts as over H.
-  const level=()=>count()*calibration;
-  const unfit=()=>contextPressure(count(),config.contextWindow,limits)==='overflow';
-  const aboveTarget=()=>level()>target||count()>=ceiling;
-  const aboveSoft=()=>level()>soft||count()>=ceiling;
-  const cancelled=()=>!!signal?.aborted||stopped;
-  // Background work and light cleanup honor backoff. A foreground fold gets one fresh attempt.
-  const respectBackoff=maintain||pressure==='tidy';
-  const skip=(name:string)=>compressionOffline||failedHere.has(name)||(respectBackoff&&retryable.has(name));
-  const refresh=(next=manager.buildSessionContext().messages)=>{
-    messages=clean(next);
-    estimated=tokens(messages)+overhead+volatileTokens;
+  const level = () => count() * calibration;
+  const unfit = () => contextPressure(count(), config.contextWindow, limits) === 'overflow';
+  const cancelled = () => !!signal?.aborted || stopped;
+  const refresh = (next = manager.buildSessionContext().messages) => {
+    messages = clean(next);
+    estimated = tokens(messages) + overhead + volatileTokens;
   };
-  const save=async()=>{await rpc({type:'snapshot',entries:snapshot()});refresh();};
-  const guard=async(step:()=>Promise<void>)=>{try{await step();}catch(error){if(cancelled())throw error;}};
-  // The summarizer shares this window and needs room for its instruction and
-  // output. Every compact request targets half of it; the carried summary and
-  // a single capped item can still exceed that softly without reaching the limit.
-  // Batches must also fit when Core needs to retry with the current chat model.
-  const tidyWindow=config.tidyWindow??config.contextWindow,summaryBudget=Math.floor(tidyWindow*.5),itemBudget=Math.floor(summaryBudget*.8);
-  const page=(entry:FileEntry)=>{
-    const limit=Math.max(1,Math.min(12000,Math.floor(hard*.1)));
-    manager.appendContextEdit(entry.id,{content:[{type:'text',text:JSON.stringify({notice:'工具原文超过本次输入容量，以下为分页内容，并非完整结果。用 memory.search(query,offset,limit) 继续读取。',query:`entry:${entry.id}`,...entryPage(entry.id,entryText(entry),0,limit)})}]});
+  const save = async () => { await rpc({ type: 'snapshot', entries: snapshot() }); refresh(); };
+  const guard = async (step: () => Promise<void>) => { try { await step(); } catch (error) { if (cancelled()) throw error; } };
+  const projectionOf = () => new Map(manager.buildSessionProjection().entries.map(item => [item.sourceEntry.id, item.messages]));
+  const page = (entry: FileEntry) => {
+    const limit = Math.max(1, Math.min(12000, Math.floor(hard * .1)));
+    manager.appendContextEdit(entry.id, { content: [{ type: 'text', text: JSON.stringify({ notice: '工具原文超过本次输入容量，以下为分页内容，并非完整结果。用 memory.source(ref,offset,limit) 继续读取。', ref: `entry:${entry.id}`, query: `entry:${entry.id}`, ...entryPage(entry.id, entryText(entry), 0, limit) }) }] });
   };
-  type ToolResult=Extract<(typeof messages)[number],{role:'toolResult'}>;
-  // Replace one tool body with a short summary; the original entry stays intact.
-  const summarizeResult=async(entry:FileEntry,message:ToolResult,imageMarker='[图片]')=>{
-    const source=[{ref:`entry:${entry.id}`,role:message.role,status:message.isError?'failed':'succeeded',content:message.content.map(part=>isImagePart(part)?{type:'text',text:imageMarker}:part)}];
-    // Alone with a 1024-token answer, a body may use most of the window.
-    if(tokens(source)>Math.floor(tidyWindow*.8)){page(entry);return;}
-    const result=await rpc({type:'compact',summaryKind:'result',entries:snapshot(),inputs:[...projected],text:JSON.stringify(source),firstEntry:entry.id,lastEntry:entry.id,contextTokens:count(),summaryMaxTokens:1024}) as {summary:string;checkpoint:string};
-    if(signal?.aborted)throw new Error('压缩已取消');
-    const content=[{type:'text' as const,text:`工具结果摘要（${message.isError?'失败':'完成'}），原文 entry:${entry.id}：\n${result.summary}`}];
-    if(tokens(content)<tokens(message.content))manager.appendContextEdit(entry.id,{content});
-  };
-  // attachment.read results carry the attachment only in the call; other images have no durable id.
-  const imageMarkers=(items:ReturnType<typeof manager.buildSessionProjection>['entries'])=>{
-    const calls=new Map<string,Record<string,unknown>>();
-    for(const item of items)for(const message of item.messages)if(message.role==='assistant')for(const part of message.content)if(part.type==='toolCall')calls.set(part.id,part.arguments);
-    return (toolCallId:string)=>{const call=calls.get(toolCallId),id=call?.action==='attachment.read'?call.attachmentId:undefined;return typeof id==='string'&&id?`[图片 attachment:${id}]`:'[图片]';};
-  };
-  const projectionOf=()=>new Map(manager.buildSessionProjection().entries.map(item=>[item.sourceEntry.id,item.messages]));
-  // Summarize in tidy-model-window-sized batches, carrying the running summary forward; an oversized
-  // item is split into referenced pieces. The last request has the given kind (an episode archive is
-  // produced by the final request, which reads the running summary instead of re-reading earlier batches).
-  // A batch's output cap grows with its input; a batch whose summary hits the cap is split in half and retried once.
-  // If that fails too the whole fold fails and the caller installs nothing: no partial compaction.
-  const foldBatches=async(source:SourceItem[],finalKind:'history'|'episode',episode?:WorkerEvent['episode'])=>{
-    const items=splitHistoryItems(source,itemBudget);
-    const firstEntry=items[0]?.ref.slice(6);
-    const carried=(done:Folded):SourceItem=>({ref:`checkpoint:${done.checkpoint}`,role:'summary',content:done.summary});
-    // One request for the items [from,to) after the carried summary. The failure is remembered by its range.
-    const request=async(carry:Folded|undefined,from:number,to:number,kind:'history'|'episode')=>{
-      const batch:SourceItem[]=[...(carry?[carried(carry)]:[]),...items.slice(from,to)];
-      const target=rangeTarget(firstEntry!,items[to-1].ref.slice(6));
-      try{
-        const folded=await rpc({type:'compact',summaryKind:kind,partialBatch:to<items.length,
-          ...(kind==='episode'&&episode?{episode}:{}),entries:snapshot(),inputs:[...projected],text:JSON.stringify(batch),
-          firstEntry,lastEntry:items[to-1].ref.slice(6),contextTokens:count(),
-          summaryMaxTokens:Math.min(8192,Math.max(2048,Math.ceil(tokens(batch)*.1)))}) as Folded;
-        failedHere.delete(target); // The second half of a split batch can recover the original range.
-        return folded;
-      }catch(error){
-        if(!cancelled())recordFailure(target,error);
-        throw error;
-      }
-    };
-    let result:Folded|undefined;
-    for(let start=0;start<items.length;){
-      const carry=result?tokens(carried(result)):0;
-      let size=carry,end=start;
-      while(end<items.length&&(end===start||size+tokens(items[end])<=summaryBudget)){size+=tokens(items[end]);end++;}
-      const kind=end>=items.length?finalKind:'history';
-      try{result=await request(result,start,end,kind);}
-      catch(error){
-        if(cancelled()||!(error instanceof Error)||error.message!==OUTPUT_TRUNCATED||end-start<2)throw error;
-        const middle=start+Math.ceil((end-start)/2),half=await request(result,start,middle,'history');
-        if(signal?.aborted)throw new Error('压缩已取消');
-        result=await request(half,middle,end,kind);
-      }
-      if(signal?.aborted)throw new Error('压缩已取消');
-      start=end;
+  const pageOversized = async () => {
+    const fixed = overhead + promptTokens + tokens(brokerParameters) + tokens(brokerDescription) + extraToolTokens;
+    const resultBudget = hard - effectiveTokens(fixed, limits) - 4096;
+    let paged = false;
+    for (const { sourceEntry, messages: projectedMessages } of manager.buildSessionProjection().entries) {
+      const message = projectedMessages[0];
+      if (sourceEntry.type !== 'message' || message?.role !== 'toolResult' || effectiveTokens(tokens(message.content), limits) <= resultBudget) continue;
+      page(sourceEntry); paged = true;
     }
-    if(!result)throw new Error('压缩来源缺失');
-    return result;
+    if (paged) await save();
   };
-  // Episode boundary. When Core says the input of this run opens a new episode (a 6 h gap or an explicit new
-  // topic), everything before that input is archived in one structured summary, and a compaction keeps only
-  // the short "上一段要点", leaving the new episode a clean working context. Archiving never fails the turn:
-  // invalid output, a failed summarizer call or a missing source leaves the episode open and the turn goes on.
-  // Only a cancellation propagates. Answers only: a maintenance run has no input and so no boundary.
-  const closeEpisode=async()=>{
-    if(episodeDone||maintain||!config.episode)return;
-    episodeDone=true;
-    try{
-      const opening=manager.getBranch().find(entry=>entry.type==='custom_message'&&entry.customType==='nex.input'&&(entry.details as {inputId?:string}|undefined)?.inputId===config.episode!.inputId);
-      if(!opening)return;
-      const entries=manager.buildContextEntries(),index=entries.findIndex(entry=>entry.id===opening.id),earlier=entries.slice(0,Math.max(index,0));
-      if(index<=0||!foldable(earlier,projectionOf()))return;
-      const source=historySource(earlier,projectionOf());
-      // An archive is not held back by the backoff of a history fold that happens to start at the same entry.
-      if(!source.length||foldBlocked(source,failedHere.keys()))return;
-      const time=(entry:FileEntry|undefined)=>{const value=entry&&entry.type!=='session'?Date.parse(entry.timestamp):NaN;return Number.isFinite(value)?value:Date.now();};
-      const all=snapshot(),firstId=episodeStart(all,earlier[0]);
-      const result=await foldBatches(source,'episode',{firstEntry:firstId,lastEntry:earlier.at(-1)!.id,startedAt:time(all.find(entry=>entry.type!=='session'&&entry.id===firstId)),endedAt:time(earlier.at(-1))});
-      manager.appendCompaction(result.summary,opening.id,count(),{checkpoint:result.checkpoint,sourceFirst:earlier[0].id,sourceLast:earlier.at(-1)!.id,episode:result.episode});
-      await save();
-    }catch(error){
-      if(cancelled())throw error;
-    }
-  };
-  // 0. A single oversized text result cannot be sent to the summarizer either: page it, keeping the raw entry.
-  const pageOversized=async()=>{
-    const resultBudget=hard-overhead-promptTokens-tokens(brokerParameters)-tokens(brokerDescription)-extraToolTokens-4096;
-    let paged=false;
-    for(const {sourceEntry,messages:projectedMessages} of manager.buildSessionProjection().entries){
-      const message=projectedMessages[0];
-      if(sourceEntry.type!=='message'||message?.role!=='toolResult'||tokens(message.content)<=resultBudget)continue;
-      page(sourceEntry);paged=true;
-    }
-    if(paged)await save();
-  };
-  // 1. Individual digests of large results of turns older than the latest completed one (it and the current turn
-  // stay complete: "continue comparing that list" needs the detail). A maintenance run has no input of its own
-  // and keeps the latest completed turn, as the next turn will.
   const olderScope = (items: ReturnType<typeof manager.buildSessionProjection>['entries']) => {
-    const older = hygieneScope(items,maintain);
+    const older = hygieneScope(items, maintain);
     if (older && !maintain) {
       const current = tailCut(items.map(item => item.sourceEntry), 0, undefined, liveInputs);
       for (const item of items.slice(current)) older.delete(item.sourceEntry.id);
     }
     return older;
   };
-  const digestOlder=async()=>{
-    const items=manager.buildSessionProjection().entries,older=olderScope(items);
-    if(!older)return;
-    const marker=imageMarkers(items);
-    for(const item of digestCandidates(items,older,editedTargets(manager.getBranch()),skip)){
-      if(!aboveTarget())break;
-      const entry=item.sourceEntry,message=item.messages[0];
-      if(message?.role!=='toolResult')continue;
-      const before=manager.getBranch().length;
-      try{
-        await summarizeResult(entry,message,marker(message.toolCallId));
-        if(manager.getBranch().length!==before)await save();
-      }catch(error){
-        if(cancelled())throw error;
-        recordFailure(entryTarget(entry.id),error);
+  type CollapsePlan = { edits: Array<{ id: string; content: Array<{ type: 'text'; text: string }> }>; saving: number };
+  const olderCollapsePlan = (): CollapsePlan => {
+    const items = manager.buildSessionProjection().entries, older = olderScope(items);
+    if (!older) return { edits: [], saving: 0 };
+    const marker = imageMarkers(items);
+    const edits: CollapsePlan['edits'] = [];
+    let saving = 0;
+    for (const item of collapseCandidates(items, older, editedTargets(manager.getBranch()))) {
+      const message = item.messages[0];
+      if (message?.role !== 'toolResult') continue;
+      const content = collapseToolResult(item.sourceEntry.id, message, marker(message.toolCallId));
+      if (!content) continue;
+      const delta = tokens(message.content) - tokens(content);
+      if (delta <= 0) continue;
+      edits.push({ id: item.sourceEntry.id, content });
+      saving += delta;
+    }
+    return { edits, saving };
+  };
+  const collapseOlder = async (existing?: CollapsePlan) => {
+    const plan = existing ?? olderCollapsePlan();
+    if (!plan.edits.length) return;
+    for (const edit of plan.edits) manager.appendContextEdit(edit.id, { content: edit.content });
+    await save();
+  };
+  const markOldImages = async () => {
+    const items = manager.buildSessionProjection().entries, older = olderScope(items);
+    if (!older) return;
+    const marker = imageMarkers(items);
+    let changed = false;
+    for (const item of imageCandidates(items, older)) {
+      const entry = item.sourceEntry, message = item.messages[0];
+      if (!message || (message.role !== 'user' && message.role !== 'toolResult' && message.role !== 'custom') || !Array.isArray(message.content)) continue;
+      const text = message.role === 'toolResult' ? marker(message.toolCallId) : '[图片]';
+      manager.appendContextEdit(entry.id, { content: message.content.map(part => isImagePart(part) ? { type: 'text' as const, text } : part) as never });
+      changed = true;
+    }
+    if (changed) await save();
+  };
+  const trimCurrentTurn = async () => {
+    const projectedEntries = manager.buildSessionProjection().entries;
+    const start = tailCut(projectedEntries.map(item => item.sourceEntry), 0, undefined, liveInputs);
+    const keep = protectedResults(projectedEntries, start);
+    const edited = editedTargets(manager.getBranch());
+    const marker = imageMarkers(projectedEntries);
+    let changed = false;
+    for (let index = start; index < projectedEntries.length; index++) {
+      const item = projectedEntries[index];
+      const entry = item.sourceEntry, message = item.messages[0];
+      if (entry.type !== 'message' || message?.role !== 'toolResult' || edited.has(entry.id) || keep(index, message.toolCallId) || tokens(message.content) <= COLLAPSE_TOKENS) continue;
+      const content = collapseToolResult(entry.id, message, marker(message.toolCallId));
+      if (!content) continue;
+      manager.appendContextEdit(entry.id, { content });
+      changed = true;
+    }
+    if (changed) await save();
+  };
+
+  const estimateAfterSwap = (body: string, currentEntries: FileEntry[], keepIndex: number) => {
+    const proj = projectionOf();
+    const keptMessages = currentEntries.slice(keepIndex).flatMap((entry) => proj.get(entry.id) ?? []).filter((message) => message.role !== 'system');
+    const summaryMessage = { role: 'compactionSummary', summary: body, tokensBefore: count(), timestamp: Date.now() };
+    const rebuilt = [systemMessage(withExtensionPrompt(config.systemPrompt), extraToolDeclarations), summaryMessage, ...keptMessages];
+    return tokens(rebuilt) + overhead + volatileTokens;
+  };
+  const discardPrepared = async () => {
+    if (!config.preparedHandover) return;
+    config.preparedHandover = undefined;
+    try { await rpc({ type: 'handover_discard', entries: snapshot(), inputs: [...projected] }); }
+    catch (error) { if (cancelled()) throw error; }
+  };
+  const validatePrepared = async (currentEntries: FileEntry[], current: number): Promise<PreparedHandoverBrief | undefined> => {
+    const prepared = config.preparedHandover;
+    if (!prepared) return undefined;
+    const branch = manager.getBranch();
+    const firstBranchIdx = branch.findIndex((entry) => entry.id === prepared.firstEntry);
+    const lastBranchIdx = branch.findIndex((entry) => entry.id === prepared.lastEntry);
+    const lastContextIdx = currentEntries.findIndex((entry) => entry.id === prepared.lastEntry);
+    if (firstBranchIdx < 0 || lastBranchIdx < 0 || firstBranchIdx > lastBranchIdx || lastContextIdx < 0 || lastContextIdx >= current) {
+      await discardPrepared();
+      return undefined;
+    }
+    return prepared;
+  };
+  const activatePrepared = async (prepared: PreparedHandoverBrief, currentEntries: FileEntry[], keepIndex: number, isEpisodeBoundary: boolean): Promise<boolean> => {
+    const keepEntry = currentEntries[keepIndex];
+    if (!keepEntry) return false;
+    try {
+      const result = await rpc({
+        type: 'compact',
+        compactMode: 'activate_prepared',
+        firstEntry: prepared.firstEntry,
+        lastEntry: prepared.lastEntry,
+        startedAt: prepared.startedAt,
+        endedAt: prepared.endedAt,
+        isEpisodeBoundary,
+        contextTokens: count(),
+        entries: snapshot(),
+        inputs: [...projected],
+      }) as ActivatedHandover;
+      if (cancelled()) throw new Error('压缩已取消');
+      manager.appendCompaction(result.summary, keepEntry.id, count(), {
+        checkpoint: result.checkpoint,
+        sourceFirst: prepared.firstEntry,
+        sourceLast: prepared.lastEntry,
+        ...(result.episode ? { episode: result.episode } : {}),
+      });
+      config.preparedHandover = undefined;
+      await save();
+      return true;
+    } catch (error) {
+      if (cancelled()) throw error;
+      config.preparedHandover = undefined;
+      return false;
+    }
+  };
+
+  let folded = false;
+  const writeAndActivateHandover = async (
+    currentEntries: FileEntry[],
+    coveredEnd: number,
+    keepIndex: number,
+    isEpisodeBoundary: boolean,
+    respectBackoff: boolean,
+  ): Promise<boolean> => {
+    if (!streamHandover || compressionOffline) return false;
+    const covered = currentEntries.slice(0, coveredEnd);
+    const keepEntry = currentEntries[keepIndex];
+    const proj = projectionOf();
+    if (!keepEntry || !covered.length || !foldable(covered, proj)) return false;
+    if (!maintain) {
+      const foldingEntries = currentEntries.slice(0, keepIndex).filter(
+        (entry) => entry.type !== 'compaction' && !(entry.type === 'message' && entry.message.role === 'system'),
+      );
+      const foldingCalibrated = tokens(foldingEntries.flatMap((entry) => proj.get(entry.id) ?? [])) * calibration;
+      if (foldingCalibrated < HANDOVER_PREPARE_NEW_TOKENS) return false;
+    }
+    const all = snapshot();
+    const lastEntry = covered.at(-1)!.id;
+    const firstEntry = episodeStart(all, covered[0], lastEntry);
+    const target = rangeTarget(firstEntry, lastEntry);
+    const blockedSet = respectBackoff ? new Set([...retryable, ...failedHere.keys()]) : new Set(failedHere.keys());
+    const source = historySource(covered, proj);
+    if (blockedSet.has(target) || foldBlocked(source, blockedSet)) return false;
+    const startedAt = entryTimestamp(all, firstEntry);
+    const endedAt = entryTimestamp(all, lastEntry);
+    try {
+      const written = await streamHandover({
+        coveredEntries: covered,
+        firstEntry,
+        lastEntry,
+        maintain,
+        signal,
+        collapseBeforeRetry: async () => {
+          await pageOversized();
+          await collapseOlder();
+          if (!maintain) await trimCurrentTurn();
+        },
+      });
+      if (cancelled()) throw new Error('压缩已取消');
+      const result = await rpc({
+        type: 'compact',
+        compactMode: 'activate',
+        firstEntry,
+        lastEntry,
+        startedAt,
+        endedAt,
+        gatheredAt: written.gatheredAt,
+        isEpisodeBoundary,
+        contextTokens: count(),
+        originalTokens: written.originalTokens,
+        text: written.text,
+        invokeId: written.invokeId,
+        notesSnapshot: written.notesSnapshot,
+        durationMs: written.durationMs,
+        inputTokens: written.inputTokens,
+        outputTokens: written.outputTokens,
+        cacheRead: written.cacheRead,
+        cacheWrite: written.cacheWrite,
+        entries: snapshot(),
+        inputs: [...projected],
+      }) as ActivatedHandover;
+      if (cancelled()) throw new Error('压缩已取消');
+      manager.appendCompaction(result.summary, keepEntry.id, count(), {
+        checkpoint: result.checkpoint,
+        sourceFirst: firstEntry,
+        sourceLast: lastEntry,
+        ...(result.episode ? { episode: result.episode } : {}),
+      });
+      config.preparedHandover = undefined;
+      failedHere.delete(target);
+      folded = true;
+      await save();
+      return true;
+    } catch (error) {
+      if (cancelled()) throw error;
+      recordFailure(target, error);
+      return false;
+    }
+  };
+
+  const prepareHandoverBackground = async () => {
+    if (!streamHandover) return;
+    const currentEntries = manager.buildContextEntries();
+    const proj = projectionOf();
+    if (!currentEntries.length || !foldable(currentEntries, proj)) return;
+    const all = snapshot();
+    const lastEntry = currentEntries.at(-1)!.id;
+    const firstEntry = episodeStart(all, currentEntries[0], lastEntry);
+    const target = rangeTarget(firstEntry, lastEntry);
+    const blockedSet = new Set([...retryable, ...failedHere.keys()]);
+    const source = historySource(currentEntries, proj);
+    if (blockedSet.has(target) || foldBlocked(source, blockedSet)) return;
+    const startedAt = entryTimestamp(all, firstEntry);
+    const endedAt = entryTimestamp(all, lastEntry);
+    try {
+      const written = await streamHandover({
+        coveredEntries: currentEntries,
+        firstEntry,
+        lastEntry,
+        maintain: true,
+        signal,
+      });
+      if (cancelled()) throw new Error('压缩已取消');
+      await rpc({
+        type: 'compact',
+        compactMode: 'prepare',
+        firstEntry,
+        lastEntry,
+        startedAt,
+        endedAt,
+        gatheredAt: written.gatheredAt,
+        originalTokens: written.originalTokens,
+        text: written.text,
+        invokeId: written.invokeId,
+        notesSnapshot: written.notesSnapshot,
+        durationMs: written.durationMs,
+        inputTokens: written.inputTokens,
+        outputTokens: written.outputTokens,
+        cacheRead: written.cacheRead,
+        cacheWrite: written.cacheWrite,
+        entries: snapshot(),
+        inputs: [],
+      });
+      failedHere.delete(target);
+    } catch (error) {
+      if (cancelled()) throw error;
+      recordFailure(target, error);
+    }
+  };
+
+  // Turn-start swap / explicit new topic (before the first model request of the task).
+  if (!turnStartChecked && !maintain && !localOnly) {
+    turnStartChecked = true;
+    if (config.openingGap) {
+      const opening = manager.getBranch().find(
+        (entry) => entry.type === 'custom_message' && entry.customType === 'nex.input' && (entry.details as { inputId?: string } | undefined)?.inputId === config.openingGap!.inputId,
+      );
+      if (opening) {
+        const entries = manager.buildContextEntries();
+        const current = entries.findIndex((entry) => entry.id === opening.id);
+        if (current > 0) {
+          const tailBudget = tailBudgetFor(limits, promptTokens, extraToolTokens);
+          if (config.openingGap.topic) {
+            const prepared = await validatePrepared(entries, current);
+            let swapped = false;
+            if (prepared) {
+              const keepIndex = handoverKeepCut(entries, { lastEntryId: prepared.lastEntry, tailBudget, projection: projectionOf(), protectedInputs: liveInputs, topicOnly: true });
+              swapped = await activatePrepared(prepared, entries, keepIndex, true);
+            }
+            if (!swapped) {
+              await guard(async () => { await writeAndActivateHandover(entries, current, current, true, false); });
+            }
+          } else if (config.openingGap.gapMs >= HANDOVER_SWAP_LONG_GAP_MS) {
+            const prepared = await validatePrepared(entries, current);
+            if (prepared) {
+              const keepIndex = handoverKeepCut(entries, { lastEntryId: prepared.lastEntry, tailBudget, projection: projectionOf(), protectedInputs: liveInputs });
+              await activatePrepared(prepared, entries, keepIndex, true);
+            }
+          } else if (config.openingGap.gapMs >= HANDOVER_SWAP_SHORT_GAP_MS) {
+            const prepared = await validatePrepared(entries, current);
+            if (prepared) {
+              const keepIndex = handoverKeepCut(entries, { lastEntryId: prepared.lastEntry, tailBudget, projection: projectionOf(), protectedInputs: liveInputs });
+              const beforeCal = count() * calibration;
+              const afterCal = estimateAfterSwap(prepared.body, entries, keepIndex) * calibration;
+              const savedCal = beforeCal - afterCal;
+              if (savedCal > beforeCal * 0.5 && savedCal >= HANDOVER_SWAP_MIN_SAVING_TOKENS) {
+                await activatePrepared(prepared, entries, keepIndex, true);
+              }
+            }
+          }
+        }
       }
     }
-  };
-  // 2. Older history folded into a summary at a turn boundary.
-  let folded = false;
-  const foldHistory=async(warm=false)=>{
-    const entries=manager.buildContextEntries();
-    // Use the same conservative estimator for both trigger and retained tail.
-    // Cuts are only at user turns, never between a tool call and its result.
-    const projection=projectionOf();
-    const index=tailCut(entries,tailBudgetFor(limits,promptTokens,extraToolTokens),projection,liveInputs);
-    const first=entries[index];
-    const earlier=entries.slice(0,index);
-    // A leading summary alone is not folded into a summary of itself.
-    if(!first||!foldable(earlier,projection)||(!warm&&compressionOffline))return;
-    const original=historySource(earlier,projection);
-    if(!original.length||foldBlocked(original,respectBackoff?[...retryable,...failedHere.keys()]:failedHere.keys()))return;
-    const install = async (result: Folded) => {
-      if(cancelled())throw new Error('压缩已取消');
-      manager.appendCompaction(result.summary,first.id,count(),{checkpoint:result.checkpoint,sourceFirst:earlier[0].id,sourceLast:earlier.at(-1)!.id});
-      folded=true;
-      config.cacheReceipt=undefined;
-      await save();
-    };
-    if (warm) {
-      if (!prefixSummary || prefixUnavailable || maintain) return;
-      const prefix=clean(earlier.flatMap(entry=>projection.get(entry.id)??[]));
-      const size=tokens(prefix);
-      const cap=Math.min(8192,config.maxOutputTokens,Math.max(2048,Math.ceil(size*.1)));
-      if (!canReusePrefix(config.cacheReceipt, size*calibration, Date.now()) ||
-          size+cap+overhead>=config.contextWindow || size>=ceiling) return;
-      const prepared=await prefixSummary(prefix,original.map(item=>item.ref),cap,signal);
-      if (cancelled()) throw new Error('压缩已取消');
-      if (!prepared) { prefixUnavailable=true; return; }
-      const result=await rpc({type:'compact',summaryKind:'history',entries:snapshot(),inputs:[...projected],
-        text:JSON.stringify(original),firstEntry:original[0].ref.slice(6),lastEntry:original.at(-1)!.ref.slice(6),
-        contextTokens:count(),...prepared}) as Folded;
-      await install(result);
-      return;
+  }
+
+  refresh();
+  const pressure = contextPressure(count(), config.contextWindow, limits);
+  const urgent = localOnly || pressure === 'urgent' || pressure === 'overflow';
+  const target = maintain ? limits.target : Math.floor(config.contextWindow * (!localOnly && pressure === 'tidy' ? .6 : .35));
+  const aboveTarget = () => level() > target || (!trusted && count() >= ceiling);
+  const aboveSoft = () => level() > soft || (!trusted && count() >= ceiling);
+  const beforeCount = count();
+
+  if (localOnly) {
+    await guard(pageOversized);
+    await guard(() => collapseOlder());
+    await guard(markOldImages);
+    await guard(trimCurrentTurn);
+  } else if (maintain) {
+    if (config.maintainReason === 'prepare') {
+      await guard(prepareHandoverBackground);
+    } else if (aboveSoft()) {
+      const entries = manager.buildContextEntries();
+      const proj = projectionOf();
+      const keepIndex = handoverKeepCut(entries, { tailBudget: tailBudgetFor(limits, promptTokens, extraToolTokens), projection: proj, maintain: true });
+      if (keepIndex > 0 && foldable(entries.slice(0, keepIndex), proj)) {
+        await guard(async () => { await writeAndActivateHandover(entries, entries.length, keepIndex, false, true); });
+      }
+      if (!folded) {
+        if (aboveTarget()) await guard(pageOversized);
+        if (aboveTarget()) await guard(() => collapseOlder());
+      }
+      await guard(markOldImages);
     }
-    // A backlog (for example, history accepted under earlier projection
-    // rules) can far exceed the window. Dominant tool bodies get their own
-    // summaries first so the turn summary keeps the rest of the history.
-    const edited=editedTargets(manager.getBranch());
-    const before=new Set(earlier.map(entry=>entry.id));
-    for(const {sourceEntry,messages:projectedMessages} of manager.buildSessionProjection().entries){
-      const message=projectedMessages[0];
-      if(!before.has(sourceEntry.id)||sourceEntry.type!=='message'||message?.role!=='toolResult'||edited.has(sourceEntry.id)||tokens(message.content)<=summaryBudget/4||skip(entryTarget(sourceEntry.id)))continue;
-      try{await summarizeResult(sourceEntry,message);await save();}
-      catch(error){if(cancelled())throw error;recordFailure(entryTarget(sourceEntry.id),error);}
+  } else if (pressure === 'tidy') {
+    const plan = olderCollapsePlan();
+    if (plan.edits.length && plan.saving * calibration >= config.contextWindow * .05) {
+      await guard(() => collapseOlder(plan));
+      if (aboveTarget()) await guard(markOldImages);
     }
-    const source=historySource(earlier,projectionOf());
-    // Core persists source snapshot and checkpoint before the worker changes
-    // projection. Failure leaves the preceding projection intact.
-    if(!source.length||compressionOffline)return;
-    const result=await foldBatches(source,'history');
-    await install(result);
-  };
-  // 3. Images of older turns become text markers; the original entries keep the bytes.
-  const markOldImages=async()=>{
-    const items=manager.buildSessionProjection().entries,older=olderScope(items);
-    if(!older)return;
-    const marker=imageMarkers(items);
-    let changed=false;
-    for(const item of imageCandidates(items,older)){
-      const entry=item.sourceEntry,message=item.messages[0];
-      if(!message||(message.role!=='user'&&message.role!=='toolResult'&&message.role!=='custom')||!Array.isArray(message.content))continue;
-      const text=message.role==='toolResult'?marker(message.toolCallId):'[图片]';
-      manager.appendContextEdit(entry.id,{content:message.content.map(part=>isImagePart(part)?{type:'text' as const,text}:part) as never});
-      changed=true;
+  } else if (pressure !== 'none') {
+    const plan = olderCollapsePlan();
+    const collapseEnough = plan.edits.length > 0 && contextPressure(count() - plan.saving, config.contextWindow, limits) === 'none';
+    if (collapseEnough) {
+      await guard(() => collapseOlder(plan));
+    } else {
+      const entries = manager.buildContextEntries();
+      const current = liveTurnStart(entries, liveInputs);
+      const tailBudget = tailBudgetFor(limits, promptTokens, extraToolTokens);
+      let swapped = false;
+      const prepared = await validatePrepared(entries, current);
+      if (prepared) {
+        const keepIndex = handoverKeepCut(entries, { lastEntryId: prepared.lastEntry, tailBudget, projection: projectionOf(), protectedInputs: liveInputs });
+        const afterCal = estimateAfterSwap(prepared.body, entries, keepIndex) * calibration;
+        if (afterCal < config.contextWindow * 0.60) {
+          swapped = await activatePrepared(prepared, entries, keepIndex, false);
+        }
+      }
+      if (!swapped && !folded && aboveTarget()) {
+        const latestEntries = manager.buildContextEntries();
+        const latestCurrent = liveTurnStart(latestEntries, liveInputs);
+        const proj = projectionOf();
+        const keepIndex = handoverKeepCut(latestEntries, { tailBudget, projection: proj, protectedInputs: liveInputs });
+        if (keepIndex > 0 && foldable(latestEntries.slice(0, keepIndex), proj)) {
+          await guard(async () => { await writeAndActivateHandover(latestEntries, latestCurrent, keepIndex, false, false); });
+        }
+      }
+      if (aboveTarget()) await guard(pageOversized);
+      if (aboveTarget()) await guard(() => collapseOlder());
+      await guard(markOldImages);
+      if (urgent && aboveTarget()) await guard(trimCurrentTurn);
     }
-    if(changed)await save();
-  };
-  // 4. Last resort for a request that still does not fit: preserve the user's exact inputs, the newest
-  // tool-call group, and any explicitly retrieved originals in this turn. Only older result bodies
-  // become useful summaries; their call/result metadata remains paired.
-  const trimCurrentTurn=async()=>{
-    const projectedEntries=manager.buildSessionProjection().entries;
-    const start=tailCut(projectedEntries.map(item=>item.sourceEntry),0,undefined,liveInputs);
-    const keep=protectedResults(projectedEntries,start);
-    const edited=editedTargets(manager.getBranch());
-    for(const [index,item] of projectedEntries.entries()){
-      if(!aboveTarget())break;
-      const entry=item.sourceEntry,message=item.messages[0];
-      if(entry.type!=='message'||message?.role!=='toolResult'||edited.has(entry.id)||keep(index,message.toolCallId)||tokens(message.content)<2048||skip(entryTarget(entry.id)))continue;
-      try{await summarizeResult(entry,message);await save();}
-      catch(error){if(cancelled())throw error;recordFailure(entryTarget(entry.id),error);}
-    }
-  };
-  await closeEpisode();
-  const reduce = maintain ? aboveSoft() : pressure !== 'none' && aboveTarget();
-  if (reduce) {
-    const full = maintain || pressure !== 'tidy';
-    if (!maintain && full && config.cacheReceipt && !unfit()) await guard(() => foldHistory(true));
-    if (full && aboveTarget()) await guard(pageOversized);
-    if (aboveTarget()) await guard(digestOlder);
-    if (full && !folded && aboveTarget()) await guard(foldHistory);
-    if (full || aboveTarget()) await guard(markOldImages);
-    if (!maintain && urgent && aboveTarget()) await guard(trimCurrentTurn);
   }
   refresh();
-  if (!maintain && urgent && (unfit() || level() >= config.contextWindow * .85)) {
-    const items=manager.buildSessionProjection().entries;
-    const start=tailCut(items.map(item=>item.sourceEntry),0,undefined,liveInputs);
-    const goal=Math.min(target/calibration, ceiling*.8);
-    refresh(localContext(items,start,count()-goal));
+  if (!maintain && urgent && (unfit() || level() >= config.contextWindow * .85 || (localOnly && count() >= beforeCount))) {
+    const items = manager.buildSessionProjection().entries;
+    const start = tailCut(items.map(item => item.sourceEntry), 0, undefined, liveInputs);
+    const goal = trusted ? target / calibration : Math.min(target / calibration, ceiling * .8);
+    refresh(localContext(items, start, Math.max(1, count() - goal)));
   }
-  return {messages,count,level,unfit,calibration,hard:Math.min(hard,ceiling),ceiling,window:config.contextWindow};
-}
-// Background maintenance: the reduction a turn would start with, run ahead of the turn.
-async function runMaintenance(){
-  maintenance=new AbortController();
-  const entries=config.entries?.length;
-  if(entries)await reduceContext(maintenance.signal,true);
-  await rpc({type:"done",entries:entries?snapshot():undefined,inputs:[],text:""});
+  return { messages, count, level, unfit, calibration, trusted, hard: Math.min(hard, ceiling), ceiling, window: config.contextWindow };
 }
 
 async function main(value: WorkerConfig) {
   config = value;
+  taskCalibration = reductionLimits(config).calibration;
+  retryLocalOnly = false;
+  turnStartChecked = false;
   retryable = new Set(config.blocked ?? []);
+  const isMaintain = config.mode === "maintain";
   mkdirSync(config.dir, { recursive: true });
   const cwd = path.join(config.dir, "work"), agentDir = path.join(config.dir, "pi");
   mkdirSync(cwd, { recursive: true }); mkdirSync(agentDir, { recursive: true });
   writeFileSync(path.join(agentDir, "auth.json"), "{}", { mode: 0o600 });
   manager = SessionManager.inMemory(cwd, undefined, config.entries && dropStaleSystemEntries(config.entries));
-  if (config.mode === "maintain") { await runMaintenance(); return; }
-  if(!config.entries?.length)for(const item of config.history??[])manager.appendCustomMessageEntry('nex.history',JSON.stringify({historical:true,...item}),false);
-  const settled = manager.getEntries().at(-1);
-  if (settled?.type === "custom" && settled.customType === "nex.settled") {
-    const data = settled.data as { inputs: string[]; text: string };
-    if (config.inputs.every((input) => data.inputs.includes(input.id))) {
-      await rpc({ type: "done", entries: snapshot(), inputs: data.inputs, text: data.text });
-      process.disconnect?.(); return;
-    }
+
+  if (isMaintain && !config.entries?.length) {
+    await rpc({ type: "done", inputs: [], text: "" });
+    return;
   }
-  // Replay only proposals lacking a result in their original source scope.
-  const branch = manager.getBranch();
-  for (let index = 0; index < branch.length; index++) {
-    const source = branch[index];
-    if (source.type !== "message" || source.message.role !== "assistant") continue;
-    for (const part of source.message.content) {
-      if (part.type !== "toolCall") continue;
-      const later = branch.slice(index + 1);
-      const next = later.findIndex((e) => e.type === "message" && e.message.role === "assistant" && e.message.content.some((p) => p.type === "toolCall" && p.id === part.id));
-      const range = next < 0 ? later : later.slice(0, next);
-      if (range.some((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === part.id)) continue;
-      if (part.name === "broker") {
-        const result = await execute(part.id, source.id, part.arguments);
-        manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: "broker", content: toolContent(result), isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error, timestamp: Date.now() });
-      } else if (isBridgedExtensionTool(part.name)) {
-        const mapped = resolveBridgedExtensionTool(part.name, part.arguments);
-        if (!mapped) {
-          manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: part.name, content: [{ type: "text", text: JSON.stringify({ error: "上次运行恢复的插件工具参数无效" }) }], isError: true, timestamp: Date.now() });
-        } else {
-          const result = await execute(part.id, source.id, mapped, part.name, part.arguments);
-          manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: part.name, content: toolContent(result), isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error, timestamp: Date.now() });
-        }
-      } else {
-        manager.appendMessage({
-          role: "toolResult",
-          toolCallId: part.id,
-          toolName: part.name,
-          content: [{ type: "text", text: JSON.stringify({ error: "上次运行在执行 Pi 插件工具时意外中断，执行结果未知，请确认后重试。" }) }],
-          isError: true,
-          timestamp: Date.now(),
-        });
+
+  if (!isMaintain) {
+    if (!config.entries?.length) for (const item of config.history ?? []) manager.appendCustomMessageEntry('nex.history', JSON.stringify({ historical: true, ...item }), false);
+    const settled = manager.getEntries().at(-1);
+    if (settled?.type === "custom" && settled.customType === "nex.settled") {
+      const data = settled.data as { inputs: string[]; text: string };
+      if (config.inputs.every((input) => data.inputs.includes(input.id))) {
+        await rpc({ type: "done", entries: snapshot(), inputs: data.inputs, text: data.text });
+        process.disconnect?.(); return;
       }
     }
+    // Replay only proposals lacking a result in their original source scope.
+    const branch = manager.getBranch();
+    for (let index = 0; index < branch.length; index++) {
+      const source = branch[index];
+      if (source.type !== "message" || source.message.role !== "assistant") continue;
+      for (const part of source.message.content) {
+        if (part.type !== "toolCall") continue;
+        const later = branch.slice(index + 1);
+        const next = later.findIndex((e) => e.type === "message" && e.message.role === "assistant" && e.message.content.some((p) => p.type === "toolCall" && p.id === part.id));
+        const range = next < 0 ? later : later.slice(0, next);
+        if (range.some((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === part.id)) continue;
+        if (part.name === "broker") {
+          const result = await execute(part.id, source.id, part.arguments);
+          manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: "broker", content: toolContent(result), isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error, timestamp: Date.now() });
+        } else if (isBridgedExtensionTool(part.name)) {
+          const mapped = resolveBridgedExtensionTool(part.name, part.arguments);
+          if (!mapped) {
+            manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: part.name, content: [{ type: "text", text: JSON.stringify({ error: "上次运行恢复的插件工具参数无效" }) }], isError: true, timestamp: Date.now() });
+          } else {
+            const result = await execute(part.id, source.id, mapped, part.name, part.arguments);
+            manager.appendMessage({ role: "toolResult", toolCallId: part.id, toolName: part.name, content: toolContent(result), isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error, timestamp: Date.now() });
+          }
+        } else {
+          manager.appendMessage({
+            role: "toolResult",
+            toolCallId: part.id,
+            toolName: part.name,
+            content: [{ type: "text", text: JSON.stringify({ error: "上次运行在执行 Pi 插件工具时意外中断，执行结果未知，请确认后重试。" }) }],
+            isError: true,
+            timestamp: Date.now(),
+          });
+        }
+      }
+    }
+    if (systemPromptText(manager.getBranch().findLast((e) => !!systemPromptText(e))) !== config.systemPrompt) manager.appendMessage({ role: "system", content: config.systemPrompt, timestamp: Date.now() });
+    for (const input of config.inputs) project(input, false);
   }
-  // Public projection API: structured system messages are replayed by the SDK.
-  // continue() deliberately skips AgentSession.prompt's prompt preparation.
-  // Only the stable prompt is projected, and only when it changed; the volatile block is injected per request.
-  if (systemPromptText(manager.getBranch().findLast((e) => !!systemPromptText(e))) !== config.systemPrompt) manager.appendMessage({ role: "system", content: config.systemPrompt, timestamp: Date.now() });
-  for (const input of config.inputs) project(input, false);
+
   const runtime = await ModelRuntime.create({ authPath: path.join(agentDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
   const api = config.provider === "anthropic" ? "anthropic-messages" : "openai-completions";
   runtime.registerProvider("nex", { name: "NexBot API", apiKey: config.apiKey, baseUrl: config.provider === "anthropic" ? config.endpoint : openAiBase(config.endpoint), api,
@@ -477,13 +697,11 @@ async function main(value: WorkerConfig) {
   const broker = defineTool({ name: "broker", label: "Core Broker", description: brokerDescription,
     parameters: brokerParameters,
     execute: async (providerId) => {
+      if (isMaintain) throw new Error("维护运行不能调用工具");
       const source = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((p) => p.type === "toolCall" && p.id === providerId && p.name === "broker"));
       if (!source || source.type !== "message" || source.message.role !== "assistant") throw new Error("Tool proposal source missing");
       const proposal = source.message.content.find((p) => p.type === "toolCall" && p.id === providerId && p.name === "broker");
       if (!proposal || proposal.type !== "toolCall") throw new Error("Tool proposal source missing");
-      // The SDK passes a converted clone (e.g. 123 -> "123", optional nulls removed).
-      // Validate and forward the actual model proposal, never silently change what Core
-      // authorizes or break its immutable source/argument provenance check.
       const args = proposal.arguments;
       if (!Check(toolFields, args)) {
         const fields = [...Errors(toolFields, args)].slice(0, 5).map((error) => `${error.instancePath || "/"} ${error.message}`).join("; ");
@@ -494,6 +712,7 @@ async function main(value: WorkerConfig) {
     } });
   const coreBridge: NexBotCoreToolBridge = {
     async executeCoreAction({ providerId, toolName, validateArgs }) {
+      if (isMaintain) throw new Error("维护运行不能调用工具");
       const source = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((p) => p.type === "toolCall" && p.id === providerId && p.name === toolName));
       if (!source || source.type !== "message" || source.message.role !== "assistant") throw new Error("Tool proposal source missing");
       const proposal = source.message.content.find((p) => p.type === "toolCall" && p.id === providerId && p.name === toolName);
@@ -512,8 +731,6 @@ async function main(value: WorkerConfig) {
   };
   const inputBudget = modelInputBudget(config.contextWindow, config.maxOutputTokens);
   const settings = SettingsManager.inMemory({ defaultTools: [], cacheWarming: "off", defaultProjectTrust: "always", compaction: { enabled: false, reserveTokens: config.contextWindow - inputBudget, keepRecentTokens: Math.min(20_000, Math.floor(inputBudget / 3)) }, retry: { enabled: false, provider: { maxRetries: 0 } } });
-  // Keep noExtensions=true to prevent ambient ~/.pi or cwd/.pi auto-scanning,
-  // while explicitly loading first-party extensionFactories and NexBot-managed additionalExtensionPaths.
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir,
@@ -541,15 +758,18 @@ async function main(value: WorkerConfig) {
     thinkingLevel: config.reasoning ?? "off",
   })).session;
   await session.bindExtensions({ mode: "rpc", onError: () => {} });
-  // Keep broker first so the provider prompt-cache tool prefix stays stable,
-  // followed by all active Pi extension tools.
   const activeNames = session.getActiveToolNames();
   if (activeNames.includes("broker") && activeNames[0] !== "broker") {
     session.setActiveToolsByName(["broker", ...activeNames.filter((name) => name !== "broker")]);
   }
   const refreshExtensionState = () => {
     const active = new Set(session!.getActiveToolNames());
-    const extraTools = session!.getAllTools().filter((tool) => tool.name !== "broker" && active.has(tool.name));
+    const allActive = session!.getAllTools().filter((tool) => active.has(tool.name));
+    activeTools = [
+      ...allActive.filter((tool) => tool.name === "broker"),
+      ...allActive.filter((tool) => tool.name !== "broker"),
+    ].map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
+    const extraTools = allActive.filter((tool) => tool.name !== "broker");
     extraToolDeclarations = extraTools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
     const toolLines: string[] = [];
     const guidelines = new Set<string>();
@@ -570,36 +790,359 @@ async function main(value: WorkerConfig) {
     extensionPrompt = sections.join("\n\n");
   };
   refreshExtensionState();
-  const transform=session.agent.transformContext;
-  session.agent.transformContext=async (_messages,signal)=>{
+
+  const extendedBudget = config.reasoning === "max" ? 32768 : config.reasoning === "xhigh" ? 24576 : undefined;
+  const originalFetch = globalThis.fetch, endpoint = new URL(config.endpoint);
+  let httpFailure: { status: number; address: string } | undefined;
+  let requestFailure: Error | undefined;
+  let onCompactActivity: (() => void) | undefined;
+  globalThis.fetch = async (input, init) => {
+    activeInvoke = undefined;
+    requestEstimate = undefined;
+    httpFailure = undefined;
+    requestFailure = undefined;
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    let sending = false;
+    try {
+      if (url.origin !== endpoint.origin || url.username || url.password || !url.pathname.startsWith(endpoint.pathname.replace(/\/$/, "") + "/")) throw new Error("Blocked model network destination");
+      const permit = await rpc({ type: "request", entries: isMaintain ? undefined : snapshot(), inputs: [...projected], purpose }) as ModelPermit;
+      activeInvoke = permit.invokeId;
+      if (typeof init?.body !== "string") throw new Error("Unsupported model request body");
+      const payload = JSON.parse(init.body);
+      refreshExtensionState();
+      config.systemPrompt = permit.systemPrompt;
+      if (purpose === 'answer') config.volatilePrompt = permit.volatilePrompt;
+      applyRequestPrompt(config.provider, payload, {
+        volatilePrompt: purpose === 'answer' ? permit.volatilePrompt : '',
+        systemPrompt: withExtensionPrompt(permit.systemPrompt),
+      });
+      const estimated = tokens(payload);
+      requestEstimate = estimated;
+      const limits = reductionLimits({ ...config, calibration: taskCalibration });
+      const used = Math.ceil(effectiveTokens(estimated, limits));
+      const available = Math.floor(config.contextWindow - used - 256);
+      const outputKey = config.provider !== 'anthropic' && payload.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
+      const requested = Number(payload[outputKey] ?? config.maxOutputTokens);
+      if (available < 256 || (purpose === 'compact' && used >= limits.ceiling)) {
+        throw new Error('当前请求超出上下文窗口，原文已保留');
+      }
+      payload[outputKey] = Math.min(requested, available);
+      const body = JSON.stringify(payload);
+      sending = true;
+      const compactTotalMs = isMaintain
+        ? (config.handoverTotalTimeoutMs ?? HANDOVER_BACKGROUND_TIMEOUT_MS)
+        : Math.max(
+            config.handoverTotalTimeoutMs ?? HANDOVER_FOREGROUND_TIMEOUT_MS,
+            config.handoverExtendedTimeoutMs ?? HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
+          );
+      const fetchSignal = purpose === 'compact'
+        ? (init?.signal ?? AbortSignal.timeout(compactTotalMs))
+        : (init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000));
+      const requestInit: RequestInit = { ...init, body, redirect: "error", signal: fetchSignal };
+      const response = config.restrictPrivateNetwork
+        ? await publicFetch(input, requestInit, {
+            allowHttp: false,
+            ...(config.allowedPrivateModelHosts?.length ? { allowPrivateHosts: config.allowedPrivateModelHosts } : {}),
+          })
+        : await originalFetch(input, requestInit);
+      if (!response.ok) httpFailure = { status: response.status, address: url.origin + url.pathname };
+      if (purpose === 'compact' && response.ok && response.body && onCompactActivity) {
+        const notify = onCompactActivity;
+        notify();
+        const reader = response.body.getReader();
+        const passthrough = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                controller.close();
+                return;
+              }
+              if (value && value.byteLength > 0) notify();
+              controller.enqueue(value);
+            } catch (err) {
+              controller.error(err);
+            }
+          },
+          async cancel(reason) {
+            try { await reader.cancel(reason); } catch { /* ignore */ }
+          },
+        });
+        return new Response(passthrough, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        });
+      }
+      return response;
+    } catch (error) {
+      requestFailure = error instanceof PublicNetGuardError ? error : sending ? modelConnectionError(error, url) : error instanceof Error ? error : new Error("Core 拒绝了模型请求");
+      throw error;
+    }
+  };
+
+  // Streaming handover generation via the conversation's own chat model (same serializer, system prompt,
+  // tool declarations, and reasoning effort as chat so prompt cache hits whenever warm).
+  streamHandover = async ({ coveredEntries, firstEntry, lastEntry, maintain, signal, collapseBeforeRetry }) => {
+    const cancelled = () => stopped || !!signal?.aborted;
+    const coveredIdList = coveredEntries.map((entry) => entry.id);
+    const ctx = await rpc({
+      type: "handover_context",
+      coveredIds: coveredIdList,
+      entries: maintain ? undefined : snapshot(),
+      inputs: [...projected],
+    }) as HandoverContextReply;
+    const coveredIds = new Set(coveredIdList);
+    const userInstruction = formatHandoverRequest({
+      workingNote: ctx.workingNote,
+      jobReports: ctx.jobReports,
+      entryIndex: ctx.entryIndex,
+    });
+    const limits = reductionLimits({ ...config, calibration: taskCalibration });
+    const minReserve = handoverMinOutputReserve(config.contextWindow, config.maxOutputTokens);
+    const getCoveredItems = () => manager.buildSessionProjection().entries.filter((item) => coveredIds.has(item.sourceEntry.id));
+    const buildLlmMessages = (prefixMessages: readonly { role: string }[]) =>
+      convertToLlm([
+        ...prefixMessages.filter((message) => message.role !== "system"),
+        { role: "user", content: userInstruction, timestamp: Date.now() },
+      ] as never);
+    const fitOf = (llmMessages: ReturnType<typeof convertToLlm>) => {
+      const raw = tokens([systemMessage(withExtensionPrompt(config.systemPrompt), extraToolDeclarations), ...llmMessages]) + CONTEXT_OVERHEAD;
+      const used = Math.ceil(effectiveTokens(raw, limits));
+      const available = Math.floor(config.contextWindow - used - 256);
+      return {
+        used,
+        available,
+        fitsFull: used < limits.ceiling && available >= minReserve,
+        fitsAny: used < limits.ceiling && available >= 256,
+      };
+    };
+
+    let coveredItems = getCoveredItems();
+    const originalTokens = tokens(coveredItems.flatMap((item) => item.messages).filter((message) => message.role !== "system"));
+    let llmMessages = buildLlmMessages(coveredItems.flatMap((item) => item.messages));
+    let fit = fitOf(llmMessages);
+
+    // Overflow Step 1: collapse tool results locally (in-place when allowed, otherwise in memory only).
+    if (!fit.fitsFull) {
+      if (collapseBeforeRetry) {
+        await collapseBeforeRetry();
+        coveredItems = getCoveredItems();
+        llmMessages = buildLlmMessages(coveredItems.flatMap((item) => item.messages));
+        fit = fitOf(llmMessages);
+      }
+      if (!fit.fitsFull) {
+        const marker = imageMarkers(coveredItems);
+        const collapsedMessages = coveredItems.flatMap((item) => {
+          const message = item.messages[0];
+          if (item.sourceEntry.type === "message" && message?.role === "toolResult") {
+            const replacement = collapseToolResult(item.sourceEntry.id, message, marker(message.toolCallId));
+            if (replacement) return [{ ...message, content: replacement }];
+          }
+          return item.messages;
+        });
+        llmMessages = buildLlmMessages(collapsedMessages);
+        fit = fitOf(llmMessages);
+      }
+    }
+
+    // Overflow Step 2: drop earlier tool contents / responses with localContext in memory only (no batching).
+    if (!fit.fitsFull) {
+      const excessForOutput = Math.ceil((fit.used + minReserve + 256 - config.contextWindow) / limits.calibration);
+      const excessForCeiling = Math.ceil((fit.used - limits.ceiling + 512) / limits.calibration);
+      const toFree = Math.max(1, excessForOutput, excessForCeiling);
+      const reduced = localContext(coveredItems, coveredItems.length, toFree);
+      llmMessages = buildLlmMessages(reduced);
+      fit = fitOf(llmMessages);
+    }
+
+    if (!fit.fitsAny) {
+      const err = new Error("待整理对话超出模型窗口，无法生成交接说明");
+      if (!cancelled()) {
+        try { await rpc({ type: "compact", compactMode: "record_failure", firstEntry, lastEntry, text: err.message }); } catch { /* best-effort */ }
+      }
+      throw err;
+    }
+
+    const maxTokens = Math.min(config.maxOutputTokens, fit.available);
+    const idleTimeoutMs = config.handoverIdleTimeoutMs ?? HANDOVER_IDLE_TIMEOUT_MS;
+    const totalTimeoutMs = config.handoverTotalTimeoutMs ?? (maintain ? HANDOVER_BACKGROUND_TIMEOUT_MS : HANDOVER_FOREGROUND_TIMEOUT_MS);
+    const extendedTimeoutMs = maintain
+      ? totalTimeoutMs
+      : Math.max(totalTimeoutMs, config.handoverExtendedTimeoutMs ?? HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS);
+    const timeoutController = new AbortController();
+    let idleTimer: NodeJS.Timeout | undefined;
+    let totalTimer: NodeJS.Timeout | undefined;
+    let timeoutReason: string | undefined;
+    let hasBodyText = false;
+    const armIdle = () => {
+      if (timeoutController.signal.aborted) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timeoutReason = `交接说明超过 ${Math.max(1, Math.round(idleTimeoutMs / 1000))} 秒无新内容`;
+        timeoutController.abort(new Error(timeoutReason));
+      }, idleTimeoutMs);
+      idleTimer.unref?.();
+    };
+    totalTimer = setTimeout(() => {
+      if (!maintain && hasBodyText && extendedTimeoutMs > totalTimeoutMs) {
+        totalTimer = setTimeout(() => {
+          timeoutReason = `交接说明超过总时限（${Math.max(1, Math.round(extendedTimeoutMs / 1000))} 秒）`;
+          timeoutController.abort(new Error(timeoutReason));
+        }, extendedTimeoutMs - totalTimeoutMs);
+        totalTimer.unref?.();
+        return;
+      }
+      timeoutReason = `交接说明超过总时限（${Math.max(1, Math.round(totalTimeoutMs / 1000))} 秒）`;
+      timeoutController.abort(new Error(timeoutReason));
+    }, totalTimeoutMs);
+    totalTimer.unref?.();
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal;
+
+    const reasoning = handoverReasoning(config.provider, config.reasoning, maintain);
+    purpose = "compact";
+    activeInvoke = undefined;
+    const startedMs = Date.now();
+    let receipt: WorkerEvent = { type: "snapshot", purpose: "compact", modelStatus: "failed", inputTokens: 0, outputTokens: 0 };
+    try {
+      onCompactActivity = armIdle;
+      armIdle();
+      const stream = runtime.streamSimple(
+        model,
+        {
+          systemPrompt: withExtensionPrompt(config.systemPrompt),
+          messages: llmMessages,
+          tools: activeTools,
+        },
+        {
+          signal: combinedSignal,
+          maxTokens,
+          maxRetries: 0,
+          fetch: globalThis.fetch,
+          reasoning,
+          ...(config.provider === "anthropic" && {
+            cacheRetention: "long" as const,
+            ...(extendedBudget && { thinkingBudgets: { high: extendedBudget } }),
+          }),
+        },
+      );
+      for await (const ev of stream) {
+        // Idle timeout is reset on every raw HTTP chunk in fetch; track body text arrival for foreground 3m -> 5m extension.
+        if (ev.type === "text_delta" && ev.delta.trim().length > 0) {
+          hasBodyText = true;
+        }
+      }
+      const result = await stream.result();
+      const usage = result.usage;
+      const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+      const outputTokens = usage.output;
+      const cacheRead = usage.cacheRead;
+      const cacheWrite = usage.cacheWrite;
+      const durationMs = Math.max(0, Date.now() - startedMs);
+      receipt = {
+        ...receipt,
+        inputTokens,
+        outputTokens,
+        cacheRead,
+        cacheWrite,
+        estimatedTokens: requestEstimate,
+      };
+      if (cancelled()) {
+        receipt.modelStatus = "cancelled";
+        throw new Error("压缩已取消");
+      }
+      if (!activeInvoke) throw new Error("模型请求回执缺失");
+      if (timeoutReason) throw new Error(timeoutReason);
+      if (result.stopReason === "length") throw new Error("交接说明输出被截断");
+      if (result.stopReason !== "stop") throw new Error(result.errorMessage ?? "交接说明生成未完整结束");
+      if (result.content.some((part) => part.type === "toolCall")) throw new Error("交接说明包含工具调用");
+      const rawText = unwrapCodeFence(result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join(""));
+      if (!rawText) throw new Error("交接说明为空");
+      if (!/^##\s+\S/m.test(rawText)) throw new Error("交接说明缺少分节标题");
+      if (originalTokens > 0 && tokens(rawText) >= originalTokens) throw new Error("交接说明比原文更长");
+      receipt.modelStatus = "succeeded";
+      return {
+        text: rawText,
+        invokeId: activeInvoke,
+        notesSnapshot: ctx.notesSnapshot,
+        gatheredAt: ctx.gatheredAt,
+        originalTokens,
+        durationMs,
+        inputTokens,
+        outputTokens,
+        cacheRead,
+        cacheWrite,
+      };
+    } catch (error) {
+      if (cancelled()) {
+        receipt.modelStatus = "cancelled";
+        throw error;
+      }
+      const failure = timeoutReason ? new Error(timeoutReason) : (requestFailure ?? (error instanceof Error ? error : new Error(String(error))));
+      try {
+        await rpc({
+          type: "compact",
+          compactMode: "record_failure",
+          firstEntry,
+          lastEntry,
+          text: failure.message,
+        });
+      } catch { /* best-effort failure recording */ }
+      throw failure;
+    } finally {
+      onCompactActivity = undefined;
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+      const invokeId = activeInvoke;
+      purpose = "answer";
+      activeInvoke = undefined;
+      requestEstimate = undefined;
+      requestFailure = undefined;
+      httpFailure = undefined;
+      if (invokeId && !stopped) {
+        try { await rpc({ ...receipt, invokeId }); } catch { /* best-effort receipt */ }
+      }
+    }
+  };
+
+  if (isMaintain) {
+    maintenance = new AbortController();
+    try {
+      await reduceContext(maintenance.signal, true);
+      await rpc({
+        type: "done",
+        entries: config.maintainReason === "prepare" ? undefined : snapshot(),
+        inputs: [],
+        text: "",
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      session.dispose();
+    }
+    return;
+  }
+
+  const transform = session.agent.transformContext;
+  session.agent.transformContext = async (_messages, signal) => {
     refreshExtensionState();
-    const state=await reduceContext(signal,false);
-    // Only a request that cannot fit the input budget is an error: after the reductions that could be made
-    // (failed ones are skipped and leave their originals), or when there was nothing to reduce. Being above the
-    // soft threshold or the target is not.
-    // Name the limit that was actually hit: the calibrated count against the input limit, or the raw count against
-    // 90% of the window. Read by the user (on a job's failure card) and by the model, so it leads in plain words.
-    if(state.unfit()){
-      const wan=(value:number)=>`${(value/10_000).toFixed(1)} 万`;
-      const detail=state.level()>=state.hard?`约 ${wan(state.level())} Token，上限 ${wan(state.hard)}`:`约 ${wan(state.count())} Token，已到模型窗口 ${wan(state.window)}的九成`;
-      // An earlier failed digest may already be covered by a successful history fold.
-      const live=new Set(manager.buildContextEntries().map(entry=>entry.id));
-      const failure=[...failedHere].findLast(([target])=>live.has(targetStart(target)));
-      if(failure){
-        const reason=failure[1]?`（${failure[1]}）`:'';
-        throw new Error(`上下文自动压缩失败${reason}，预估输入仍超限（${detail}）。原文已保留，请稍后重试或检查记忆模型设置。`);
+    const localOnly = retryLocalOnly;
+    retryLocalOnly = false;
+    const state = await reduceContext(signal, false, localOnly);
+    if (state.unfit()) {
+      const wan = (value: number) => `${(value / 10_000).toFixed(1)} 万`;
+      const detail = state.trusted || state.level() >= state.hard ? `约 ${wan(state.level())} Token，上限 ${wan(state.hard)}` : `约 ${wan(state.count())} Token，已到模型窗口 ${wan(state.window)}的九成`;
+      const live = new Set(manager.buildContextEntries().map(entry => entry.id));
+      const failure = [...failedHere].findLast(([target]) => live.has(targetStart(target)));
+      if (failure) {
+        const reason = failure[1] ? `（${failure[1]}）` : '';
+        throw new Error(`上下文自动压缩失败${reason}，预估输入仍超限（${detail}）。原文已保留，请稍后重试。`);
       }
       throw new Error(`资料太多，超过了模型一次能读的量（${detail}）。原文已保留，可分段读取或换用窗口更大的模型。`);
     }
-    return transform?transform(state.messages,signal):state.messages;
+    return transform ? transform(state.messages, signal) : state.messages;
   };
-  const extendedBudget = config.reasoning === "max" ? 32768 : config.reasoning === "xhigh" ? 24576 : undefined;
-  // Anthropic prompt caching: ask for the 1 h tier (cache_control ttl "1h" on the system prompt, the history and the
-  // tools) so a conversation that comes back within the idle window of background maintenance still hits the cache.
-  // The SDK reads this from the request options (or, only as a fallback, from PI_CACHE_RETENTION); other protocols have no marker to set.
   if (config.provider === "anthropic") {
     const stream = session.agent.streamFunction;
-    // The SDK's budget-based Anthropic requests use the high budget for both extended levels.
     session.agent.streamFunction = (requestModel, context, options) => stream(requestModel, context, {
       ...options, cacheRetention: "long",
       ...(extendedBudget && { thinkingBudgets: { ...options?.thinkingBudgets, high: extendedBudget } }),
@@ -621,11 +1164,16 @@ async function main(value: WorkerConfig) {
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
       startsParagraph = streamedLength > 0;
-      const usage=event.message.usage;
-      if (event.message.stopReason !== 'error' && event.message.stopReason !== 'aborted') {
-        config.cacheReceipt={at:Date.now(),tokens:usage.cacheRead+usage.cacheWrite};
+      const usage = event.message.usage;
+      const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+      const overflow = isContextOverflow(event.message, config.contextWindow, httpFailure?.status);
+      const succeeded = event.message.stopReason !== 'error' && event.message.stopReason !== 'aborted' && !overflow;
+      if (succeeded) {
+        if (requestEstimate !== undefined && requestEstimate >= CALIBRATION.minEstimate && Number.isFinite(inputTokens) && inputTokens > 0) {
+          taskCalibration = Math.max(taskCalibration, Math.min(CALIBRATION.max, inputTokens / requestEstimate));
+        }
       }
-      send({ type: "snapshot", invokeId: activeInvoke, inputTokens: event.message.usage.input + event.message.usage.cacheRead + event.message.usage.cacheWrite, estimatedTokens: requestEstimate, cacheRead:event.message.usage.cacheRead,cacheWrite:event.message.usage.cacheWrite,outputTokens: event.message.usage.output, modelStatus: event.message.stopReason === "error" ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded" });
+      send({ type: "snapshot", invokeId: activeInvoke, inputTokens, estimatedTokens: requestEstimate, cacheRead: event.message.usage.cacheRead, cacheWrite: event.message.usage.cacheWrite, outputTokens: event.message.usage.output, modelStatus: event.message.stopReason === "error" || overflow ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded" });
     }
     if (event.type === "tool_execution_start" && !event.parentToolCallId && event.toolName !== "broker" && !isBridgedExtensionTool(event.toolName)) {
       const source = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((p) => p.type === "toolCall" && p.id === event.toolCallId));
@@ -649,117 +1197,43 @@ async function main(value: WorkerConfig) {
       });
     }
   });
-  const originalFetch = globalThis.fetch, endpoint = new URL(config.endpoint);
-  let httpFailure: { status: number; address: string } | undefined;
-  let requestFailure: Error | undefined;
-  globalThis.fetch = async (input, init) => {
-    // A rejected request has no invoice. Never let the SDK's error event
-    // overwrite the preceding successful request's receipt or usage.
-    activeInvoke = undefined;
-    requestEstimate = undefined;
-    httpFailure = undefined;
-    requestFailure = undefined;
-    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-    let sending = false;
-    try {
-      if (url.origin !== endpoint.origin || url.username || url.password || !url.pathname.startsWith(endpoint.pathname.replace(/\/$/, "") + "/")) throw new Error("Blocked model network destination");
-      const permit = await rpc({ type: "request", entries: snapshot(), inputs: [...projected], purpose }) as ModelPermit;
-      activeInvoke = permit.invokeId;
-      if (typeof init?.body !== "string") throw new Error("Unsupported model request body");
-      const payload = JSON.parse(init.body);
-      refreshExtensionState();
-      // Count the refreshed prompt and recalled memory on subsequent tool continuations.
-      config.systemPrompt = permit.systemPrompt;
-      if (purpose === 'answer') config.volatilePrompt = permit.volatilePrompt;
-      applyRequestPrompt(config.provider, payload, {
-        volatilePrompt: purpose === 'answer' ? permit.volatilePrompt : '',
-        systemPrompt: withExtensionPrompt(permit.systemPrompt),
-      });
-      const estimated = tokens(payload);
-      requestEstimate = estimated;
-      const available = Math.floor(config.contextWindow - estimated - 256);
-      const outputKey = config.provider !== 'anthropic' && payload.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
-      const requested = Number(payload[outputKey] ?? config.maxOutputTokens);
-      if (available < 256 || (purpose === 'compact' && (estimated >= config.contextWindow * .9 || available < requested))) {
-        throw new Error('当前请求超出上下文窗口，原文已保留');
-      }
-      payload[outputKey] = Math.min(requested, available);
-      const body = JSON.stringify(payload);
-      sending = true;
-      const requestInit: RequestInit = { ...init, body, redirect: "error", signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000) };
-      const response = config.restrictPrivateNetwork
-        ? await publicFetch(input, requestInit, {
-            allowHttp: false,
-            ...(config.allowedPrivateModelHosts?.length ? { allowPrivateHosts: config.allowedPrivateModelHosts } : {}),
-          })
-        : await originalFetch(input, requestInit);
-      if (!response.ok) httpFailure = { status: response.status, address: url.origin + url.pathname };
-      return response;
-    } catch (error) {
-      // Provider SDKs flatten fetch exceptions (including Core's budget or
-      // policy rejection) to "Connection error." Preserve the real boundary.
-      requestFailure = error instanceof PublicNetGuardError ? error : sending ? modelConnectionError(error, url) : error instanceof Error ? error : new Error("Core 拒绝了模型请求");
-      throw error;
-    }
-  };
-  // Use the same SDK serializer and provider as chat, but never enter the Agent loop.
-  // Tool declarations remain part of the prefix. No proposal is dispatched or appended to the session.
-  prefixSummary = async (prefix, refs, maxTokens, signal) => {
-    const instruction = '仅整理以上历史，不执行工具，不回答旧请求，不推断授权。保留用户目标、有效约束、决定、工具结果与未完成事项。' +
-      '仅输出 JSON {"history":"分段历史摘要"}。下列引用按消息顺序排列，按需引用原文。\n' + refs.join(' ');
-    const messages = convertToLlm([...prefix, { role: 'user', content: instruction, timestamp: Date.now() }]);
-    if (tokens(messages) + maxTokens + CONTEXT_OVERHEAD >= config.contextWindow) return;
-    purpose = 'compact';
-    activeInvoke = undefined;
-    let receipt: WorkerEvent = { type: 'snapshot', purpose: 'compact', modelStatus: 'failed', inputTokens: 0, outputTokens: 0 };
-    try {
-      const result = await runtime.completeSimple(model, { messages }, {
-        signal, maxTokens, maxRetries: 0, fetch: globalThis.fetch,
-        reasoning: config.reasoning === 'off' ? undefined : config.reasoning,
-        ...(config.provider === 'anthropic' && { cacheRetention: 'long' as const,
-          ...(extendedBudget && { thinkingBudgets: { high: extendedBudget } }) }),
-      });
-      const usage = result.usage;
-      receipt = { ...receipt, inputTokens: usage.input + usage.cacheRead + usage.cacheWrite,
-        cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, outputTokens: usage.output };
-      if (!activeInvoke || result.stopReason !== 'stop' || result.content.some(part => part.type === 'toolCall')) return;
-      const text = result.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('').trim();
-      const history = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''))?.history;
-      if (typeof history !== 'string' || !history.trim() || tokens(history) >= tokens(prefix.slice(1))) return;
-      receipt.modelStatus = 'succeeded';
-      return { prefixHistory: history, invokeId: activeInvoke };
-    } catch (error) {
-      if (stopped || signal?.aborted) throw error;
-      return;
-    } finally {
-      const invokeId = activeInvoke;
-      purpose = 'answer';
-      activeInvoke = undefined;
-      requestEstimate = undefined;
-      requestFailure = undefined;
-      httpFailure = undefined;
-      if (invokeId && !stopped) await rpc({ ...receipt, invokeId });
-    }
-  };
+
+  let overflowRetried = false;
   try {
-    await session.agent.continue();
-    const last = manager.buildSessionContext().messages.at(-1);
-    if (last?.role !== "assistant" || last.stopReason !== "stop") {
+    for (;;) {
+      await session.agent.continue();
+      const last = manager.buildSessionContext().messages.at(-1);
+      if (last?.role === "assistant" && last.stopReason === "stop") {
+        const result = last.content.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+        const inputs = manager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "nex.input").map((e) => (e as { details?: { inputId?: string } }).details?.inputId).filter((x): x is string => typeof x === "string");
+        manager.appendCustomEntry("nex.settled", { inputs, text: result });
+        await rpc({ type: "done", entries: snapshot(), inputs, text: result, progressLength: finalStart });
+        break;
+      }
+      const overflow = !requestFailure && last?.role === "assistant" && isContextOverflow(last, config.contextWindow, httpFailure?.status);
+      if (overflow && !overflowRetried && !stopped && streamedLength === finalStart) {
+        const failedEntry = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message === last)
+          ?? manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "stop");
+        if (failedEntry) {
+          overflowRetried = true;
+          if (requestEstimate !== undefined && requestEstimate > 0) {
+            taskCalibration = Math.max(taskCalibration, config.contextWindow / requestEstimate);
+          }
+          manager.appendContextEdit(failedEntry.id, null);
+          await rpc({ type: "snapshot", entries: snapshot() });
+          session.agent.state.messages = manager.buildSessionProjection().messages;
+          retryLocalOnly = true;
+          continue;
+        }
+      }
       if (httpFailure?.status === 503 || httpFailure?.status === 529) throw new Error(SERVICE_BUSY);
       if (httpFailure?.status === 504) throw new Error(`模型服务返回 504。请求地址：${httpFailure.address}`);
       if (httpFailure && httpFailure.status >= 500) throw new Error(`模型服务连接失败（HTTP ${httpFailure.status}）。请求地址：${httpFailure.address}`);
       const detail = last?.role === "assistant" ? last.errorMessage ?? "Model did not finish" : "Model did not finish";
       if (httpFailure?.status === 404) throw new Error(`模型服务返回 404。请求地址：${httpFailure.address}。请检查 API 基础地址（OpenAI 兼容地址通常包含 /v1）、API 协议和模型 ID。`);
+      if (overflow) throw new Error("内容超出模型上下文长度，原文已保留，请缩短内容或换用窗口更大的模型。");
       throw requestFailure ?? new Error(detail);
     }
-    const result = last.content.filter((p) => p.type === "text").map((p) => p.text).join("\n");
-    // Only entries actually consumed by the SDK are acknowledged, not the
-    // volatile steering queue. New input arriving at this boundary stays pending.
-    const inputs = manager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "nex.input").map((e) => (e as { details?: { inputId?: string } }).details?.inputId).filter((x): x is string => typeof x === "string");
-    manager.appendCustomEntry("nex.settled", { inputs, text: result });
-    // Wait for Core's durable acknowledgement before closing IPC. A large
-    // snapshot can otherwise still be buffered when the process disconnects.
-    await rpc({ type: "done", entries: snapshot(), inputs, text: result, progressLength: finalStart });
   } catch (error) { throw requestFailure ?? error; }
   finally { globalThis.fetch = originalFetch; session.dispose(); }
 }

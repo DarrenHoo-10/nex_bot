@@ -6,6 +6,7 @@ import AppKit
 #else
 import UIKit
 import CryptoKit
+import Intents
 #endif
 
 /// Local notifications and iOS push taps share the same NexAgent and Bot deep links.
@@ -134,6 +135,24 @@ final class AgentNotifier: NSObject, CliNotifying {
             }
         }
     }
+
+    private func look(botID: String) -> NotificationLook? {
+        guard let store = connectedWorkspace, let bot = store.bot(botID) else { return nil }
+        return switch AppearanceChoice.of(bot, in: store.bots) {
+        case .plush(let avatar): NotificationLook(rawValue: avatar.rawValue)
+        case .external(let id): NotificationLook(rawValue: "external-" + id)
+        case .custom: nil
+        }
+    }
+
+    /// Matches what the notification service extension does to a push.
+    private func styled(_ content: UNMutableNotificationContent, look: NotificationLook?) -> UNNotificationContent {
+        content.categoryIdentifier = NotificationLook.category
+        guard let look else { return content }
+        content.userInfo["look"] = look.rawValue
+        return look.style(content)
+    }
+
     private var pending: (session: String, cliKey: String?, botID: String?)?
 
     // A cold-start tap can arrive before login resumes and the navigation handlers exist.
@@ -155,6 +174,8 @@ final class AgentNotifier: NSObject, CliNotifying {
     }
 
     func disconnect() {
+        // Forget the senders this account's notifications introduced to the system.
+        INInteraction.deleteAll(completion: nil)
         connectedWorkspace = nil
         sessionID = nil
         activityLink = nil
@@ -225,8 +246,11 @@ final class AgentNotifier: NSObject, CliNotifying {
         guard let sessionID else { return }
         content.userInfo["pushSession"] = sessionID
         configure(content, thread: "cli:" + key, style: kind == .reply ? .silentActive : .timely)
+        let shown = styled(content, look: .green)
+        #else
+        let shown = content
         #endif
-        let request = UNNotificationRequest(identifier: "cli-agent-" + key, content: content, trigger: nil)
+        let request = UNNotificationRequest(identifier: "cli-agent-" + key, content: shown, trigger: nil)
         UNUserNotificationCenter.current().add(request, withCompletionHandler: Self.ignoreNotificationError)
     }
 
@@ -250,7 +274,9 @@ final class AgentNotifier: NSObject, CliNotifying {
         content.userInfo["pushSession"] = sessionID
         let style: DeliveryStyle = kind.silentActive ? .silentActive : kind.passive ? .passive : .timely
         configure(content, thread: "bot:" + botID, style: style)
+        let shown = styled(content, look: look(botID: botID))
         #else
+        let shown = content
         if kind == .knowledgeReminder {
             content.interruptionLevel = .passive
             content.threadIdentifier = "bot:" + botID
@@ -267,7 +293,7 @@ final class AgentNotifier: NSObject, CliNotifying {
         case .knowledgeReminder:
             id = "nexbot-knowledge-reminder-\(botID)"
         }
-        let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        let request = UNNotificationRequest(identifier: id, content: shown, trigger: nil)
         UNUserNotificationCenter.current().add(request, withCompletionHandler: Self.ignoreNotificationError)
     }
 }

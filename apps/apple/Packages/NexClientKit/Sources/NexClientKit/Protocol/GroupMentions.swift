@@ -32,28 +32,49 @@ public enum GroupMentions {
         return ids
     }
 
-    /// The unfinished name after the last @ of a draft, or nil once a name is complete.
-    public static func query(in text: String, members: [Member]) -> String? {
-        guard let at = text.lastIndex(of: "@"), opens(text, at) else { return nil }
-        let query = String(text[text.index(after: at)...])
-        guard !query.contains(where: \.isNewline), query.count <= 40 else { return nil }
-        guard !query.isEmpty else { return "" }
-        let lower = query.lowercased()
-        let longer = members.contains { $0.name.lowercased().hasPrefix(lower) && $0.name.count > query.count }
-        if !longer, members.contains(where: { !$0.name.isEmpty && lower.hasPrefix($0.name.lowercased()) }) { return nil }
-        return members.contains { $0.name.lowercased().contains(lower) } ? query : nil
+    /// Native text views report UTF-16 offsets. The range includes @ and ends at the caret.
+    public struct Query: Equatable, Sendable {
+        public let text: String
+        public let range: NSRange
     }
 
-    /// Replaces the unfinished name with a full one.
+    public static func query(in text: String, members: [Member]) -> String? {
+        query(in: text, caret: text.utf16.count, members: members)?.text
+    }
+
+    public static func query(in text: String, caret: Int, members: [Member]) -> Query? {
+        guard let end = Range(NSRange(location: caret, length: 0), in: text)?.lowerBound,
+              let at = text[..<end].lastIndex(of: "@"), opens(text, at) else { return nil }
+        let query = String(text[text.index(after: at)..<end])
+        guard !query.contains(where: \.isNewline), query.count <= 40 else { return nil }
+        if !query.isEmpty {
+            let lower = query.lowercased()
+            let longer = members.contains { $0.name.lowercased().hasPrefix(lower) && $0.name.count > query.count }
+            if !longer, members.contains(where: { !$0.name.isEmpty && lower.hasPrefix($0.name.lowercased()) }) { return nil }
+            guard members.contains(where: { $0.name.lowercased().contains(lower) }) else { return nil }
+        }
+        return Query(text: query, range: NSRange(at..<end, in: text))
+    }
+
+    /// Replace a query or insert at an empty range. A nil name opens the menu.
+    public static func insert(_ name: String?, in text: String, range: NSRange) -> (text: String, caret: Int)? {
+        guard let span = Range(range, in: text) else { return nil }
+        let after = text[span.upperBound...]
+        var inserted = opens(text, span.lowerBound) ? "@" : " @"
+        if let name {
+            inserted += name
+            if after.first.map({ $0.isLetter || $0.isNumber || $0 == "_" }) ?? true { inserted += " " }
+        }
+        return (String(text[..<span.lowerBound]) + inserted + String(after), range.location + inserted.utf16.count)
+    }
+
     public static func complete(_ text: String, with name: String) -> String {
         guard let at = text.lastIndex(of: "@") else { return text }
-        return text[..<at] + "@\(name) "
+        return insert(name, in: text, range: NSRange(at..., in: text))?.text ?? text
     }
 
-    /// Adds a whole mention at the end of a draft.
     public static func append(_ name: String, to text: String) -> String {
-        let separated = text.last.map { !$0.isASCII || $0.isWhitespace } ?? true
-        return text + (separated ? "" : " ") + "@\(name) "
+        insert(name, in: text, range: NSRange(location: text.utf16.count, length: 0))?.text ?? text
     }
 
     private static func latin(_ character: Character) -> Bool {

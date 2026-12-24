@@ -4,7 +4,7 @@
 .topic-context strong{color:var(--foreground)}
 .topic-context small{color:var(--muted-foreground);font-size:12px;opacity:1}
 .topic-bubble .topic-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
-.topic-bubble .topic-unread-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;background:rgba(255,255,255,.22);color:#fff;font-size:11px;font-weight:600;line-height:1.45;font-variant-numeric:tabular-nums}
+.topic-bubble .topic-unread-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;background:rgba(255,255,255,.22);color:#fff;font-size:12px;font-weight:600;line-height:1.45;font-variant-numeric:tabular-nums}
 .topic-bubble .topic-chevron{margin-left:auto;opacity:.85}
 .topic-context{display:flex;flex:none;align-items:center;gap:10px;flex-wrap:wrap;width:100%;max-width:720px;align-self:center;padding:12px 10px 0;box-sizing:border-box}
 .topic-context strong,.topic-context small{min-width:0;overflow-wrap:anywhere}

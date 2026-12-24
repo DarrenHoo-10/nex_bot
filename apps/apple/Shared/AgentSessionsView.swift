@@ -1049,7 +1049,7 @@ struct AgentSessionList: View {
                     let open = waiting == 0 ? model.publishedOpenTaskCount : 0
                     Button(action: onBoard) {
                         HStack(spacing: 4) {
-                            Image(systemName: "checklist").font(.system(size: 16)).foregroundStyle(Theme.nexAgentMuted)
+                            FeltTaskMark(size: 20)
                             Text("任务").font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                             if waiting > 0 || open > 0 {
                                 Text("\(waiting > 0 ? waiting : open)")
@@ -1162,7 +1162,7 @@ struct AgentSessionList: View {
         let detail = waiting > 0 ? "\(waiting) 待处理" : "\(open) 进行中"
         return Button(action: action) {
             HStack(spacing: 6) {
-                Image(systemName: "checklist").font(.system(size: 16)).accessibilityHidden(true)
+                FeltTaskMark(size: 21)
                 Text("任务").lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 if count > 0 {
                     ViewThatFits(in: .horizontal) {
@@ -1388,7 +1388,7 @@ struct AgentSessionList: View {
         }
         #else
             if let onTimeline {
-                let waiting = model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count
+                let waiting = model.macDirectorySessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count
                 Button(action: onTimeline) {
                     HStack {
                         Label("时间线", systemImage: "calendar.day.timeline.left")
@@ -1697,8 +1697,13 @@ struct AgentSessionList: View {
 
     private func directory(pending: [CliSessionKey: Int]) -> Directory {
         // Read every observable dependency on hits too. The team index is derived from teams.
+        #if os(macOS)
+        let sessions = model.macDirectorySessions
+        #else
+        let sessions = model.sessions
+        #endif
         let source = GroupKey(owner: ObjectIdentifier(model), workspaceGeneration: model.workspaceGeneration,
-                              devices: model.devices, sessions: model.sessions,
+                              devices: model.devices, sessions: sessions,
                               launches: model.launches, removals: model.pendingRemovalKeys, pending: pending)
         let showActive = !byTime && !archivedMode
         let attention: CliAttentionSnapshot? = showActive ? model.attention : nil
@@ -1728,7 +1733,12 @@ struct AgentSessionList: View {
         if let value = cache.value, cache.key?.source == source {
             groups = value.groups
         } else {
-            groups = CliSessions.group(devices: source.devices, sessions: model.displaySessions, showHidden: true)
+            #if os(macOS)
+            let displayed = model.macDirectoryDisplaySessions
+            #else
+            let displayed = model.displaySessions
+            #endif
+            groups = CliSessions.group(devices: source.devices, sessions: displayed, showHidden: true)
         }
         let single = groups.count == 1 && groups.first?.device.online == true
         let activeDeviceID: String? = single ? nil : selectedDeviceID.flatMap { id in
@@ -2305,7 +2315,7 @@ struct AgentSessionList: View {
                 .foregroundStyle(active ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                 .frame(width: 26, height: 26)
                 .background(active ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
+                .contentShape(Rectangle()).hitSlop()
         }
         .buttonStyle(.plain)
         .help(label)
@@ -2960,7 +2970,12 @@ struct AgentSessionList: View {
     }
 
     @ViewBuilder
-    private func sessionMenuItems(for session: CliSession, section: String) -> some View {
+    private func sessionMenuItems(for row: CliSession, section: String) -> some View {
+        #if os(macOS)
+        let session = model.displaySession(for: row.key) ?? row
+        #else
+        let session = row
+        #endif
         let forkCheck = canFork(session)
         let isWorker = model.isTeamWorker(session)
         let dev = model.device(session.deviceId)
@@ -3467,7 +3482,7 @@ struct AgentSessionList: View {
         }
     }
 
-    private struct MacStatusInfo {
+    private struct MacStatusInfo: Equatable {
         let text: String
         let color: Color
         var dotOnly = false
@@ -3739,6 +3754,179 @@ struct AgentSessionList: View {
     }
 
     #if os(macOS)
+    /// Compare the text and disclosure for a single row. Selection, menus, focus,
+    /// drag/drop and the per-key attention observation stay outside this boundary.
+    private struct MacRowCopy: View, Equatable {
+        struct Input: Equatable {
+            let key: CliSessionKey
+            let engine: CliEngine
+            let title: String
+            let role: String
+            let remoteDeviceName: String?
+            let accountName: String?
+            let isWorker: Bool
+            let historyStyle: Bool
+            let depth: Int
+            let waiting: Bool
+            let isError: Bool
+            let subline: String?
+            let detail: String?
+            let timeText: String
+            let status: MacStatusInfo?
+            let childFallbackStatus: String
+            let hasChildWaiting: Bool
+            let hasChildren: Bool
+            let folded: Bool
+            let autoOpen: Bool
+            let childCount: Int
+        }
+
+        let input: Input
+        let onToggleBranch: () -> Void
+
+        // The disclosure action only toggles the key in this list's @State.
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.input == rhs.input }
+
+        @ViewBuilder
+        private func statusView(_ info: MacStatusInfo?) -> some View {
+            if let info {
+                if info.dotOnly {
+                    AgentResultDot()
+                } else {
+                    Text(info.text)
+                        .font(Theme.font(11.5, weight: .semibold))
+                        .foregroundStyle(info.color)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+        }
+
+        private func branchButton(waiting: Bool) -> some View {
+            MacHoverScope { countHovered in
+                Button(action: onToggleBranch) {
+                    Text("\(input.childCount)")
+                        .sidebarCount(attention: waiting, hovered: countHovered)
+                        .frame(minWidth: 28, minHeight: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(input.autoOpen)
+                .help((input.autoOpen ? "搜索时自动展开" : input.folded ? "展开 \(input.childCount) 个子会话" : "收起 \(input.childCount) 个子会话") + (waiting ? "，有待处理" : ""))
+                .accessibilityLabel((input.autoOpen ? "\(input.childCount) 个子会话已展开" : input.folded ? "展开 \(input.childCount) 个子会话" : "收起 \(input.childCount) 个子会话") + (waiting ? "，有待处理" : ""))
+            }
+        }
+
+        var body: some View {
+            if input.isWorker {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(input.title)
+                        .font(Theme.font(14, weight: .medium))
+                        .foregroundStyle(input.historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    HStack(spacing: 5) {
+                        HStack(spacing: 5) {
+                            if let status = input.status {
+                                statusView(status)
+                            } else if !input.childFallbackStatus.isEmpty {
+                                Text(input.childFallbackStatus)
+                                    .font(Theme.font(11.5, weight: .medium))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            Text([agentName(input.engine), (input.role.isEmpty || input.role == "协作") ? nil : input.role, input.remoteDeviceName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(Theme.font(11.5))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .lineLimit(1)
+                            if let accountName = input.accountName {
+                                Text(accountName)
+                                    .font(Theme.font(10.5))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        if input.hasChildren {
+                            branchButton(waiting: input.hasChildWaiting)
+                        }
+                    }
+                    if let detail = input.detail, input.waiting || input.isError {
+                        Text(detail)
+                            .font(Theme.font(12.5))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(2)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+            } else {
+                let isRoot = input.depth == 0
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(input.title)
+                            .font(Theme.font(14, weight: .medium))
+                            .foregroundStyle(input.historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk)
+                            .lineLimit(isRoot ? 1 : 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let accountName = input.accountName {
+                            Text(accountName)
+                                .font(Theme.font(10.5))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .lineLimit(1)
+                        }
+                        if isRoot && !input.timeText.isEmpty {
+                            Text(input.timeText)
+                                .font(Theme.font(11)).monospacedDigit()
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    if input.subline != nil || input.status != nil || input.hasChildren {
+                        HStack(spacing: 6) {
+                            HStack(spacing: 6) {
+                                if let status = input.status {
+                                    statusView(status)
+                                    if input.subline != nil && !status.dotOnly {
+                                        Text("·")
+                                            .font(Theme.font(isRoot ? 12.5 : 11.5))
+                                            .foregroundStyle(Theme.nexAgentMuted)
+                                    }
+                                }
+                                if let subline = input.subline {
+                                    Text(subline)
+                                        .font(Theme.font(isRoot ? 12.5 : 11.5))
+                                        .foregroundStyle(Theme.nexAgentMuted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                            if input.hasChildren {
+                                branchButton(waiting: input.hasChildWaiting)
+                            }
+                        }
+                    }
+                }
+                .multilineTextAlignment(.leading)
+            }
+        }
+    }
+
     /// Per-row macOS view isolating `model.attention(for:)` observation so single-row attention updates do not invalidate `AgentSessionList.body`.
     private struct MacSessionRowBody<MenuContent: View>: View {
         let model: CliAgentsModel
@@ -3818,21 +4006,6 @@ struct AgentSessionList: View {
         }
 
         @ViewBuilder
-        private func statusView(_ info: MacStatusInfo?) -> some View {
-            if let info {
-                if info.dotOnly {
-                    AgentResultDot()
-                } else {
-                    Text(info.text)
-                        .font(Theme.font(11.5, weight: .semibold))
-                        .foregroundStyle(info.color)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-            }
-        }
-
-        @ViewBuilder
         private var iconButton: some View {
             let iconSize: CGFloat = depth == 0 ? 24 : 20
             let buttonSize: CGFloat = depth == 0 ? 30 : 24
@@ -3840,6 +4013,7 @@ struct AgentSessionList: View {
             let halo = isSelected ? Theme.selectedRow : (inFolderCard && depth == 0 ? Theme.nexAgentSurface : Theme.nexAgentNav)
             if isLaunch {
                 AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: iconSize, failed: failedWorker, reported: reportedWorker, dotHalo: halo)
+                    .equatable()
                     .frame(width: buttonSize, height: buttonSize)
             } else {
                 MacHoverScope { iconHovered in
@@ -3847,6 +4021,7 @@ struct AgentSessionList: View {
                         menuItems()
                     } label: {
                         AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: iconSize, failed: failedWorker, reported: reportedWorker, dotHalo: halo)
+                            .equatable()
                             .scaleEffect(iconHovered ? 1.05 : 1)
                             .shadow(color: iconHovered ? Color.black.opacity(0.12) : .clear, radius: 3, y: 1)
                             .frame(width: buttonSize, height: buttonSize)
@@ -3864,139 +4039,6 @@ struct AgentSessionList: View {
                     .help("会话操作 · \(agentName(session.engine))")
                     .accessibilityLabel("\(title) 的操作")
                 }
-            }
-        }
-
-        private func branchButton(waiting: Bool) -> some View {
-            MacHoverScope { countHovered in
-                Button(action: onToggleBranch) {
-                    Text("\(childCount)")
-                        .sidebarCount(attention: waiting, hovered: countHovered)
-                        .frame(minWidth: 28, minHeight: 18)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(autoOpen)
-                .help((autoOpen ? "搜索时自动展开" : folded ? "展开 \(childCount) 个子会话" : "收起 \(childCount) 个子会话") + (waiting ? "，有待处理" : ""))
-                .accessibilityLabel((autoOpen ? "\(childCount) 个子会话已展开" : folded ? "展开 \(childCount) 个子会话" : "收起 \(childCount) 个子会话") + (waiting ? "，有待处理" : ""))
-            }
-        }
-
-        @ViewBuilder
-        private func rowCopy(
-            isError: Bool,
-            subline: String?,
-            detail: String?,
-            timeText: String,
-            status: MacStatusInfo?,
-            childFallbackStatus: String,
-            hasChildWaiting: Bool
-        ) -> some View {
-            if isWorker {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(Theme.font(14, weight: .medium))
-                        .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    HStack(spacing: 5) {
-                        HStack(spacing: 5) {
-                            if let status {
-                                statusView(status)
-                            } else if !childFallbackStatus.isEmpty {
-                                Text(childFallbackStatus)
-                                    .font(Theme.font(11.5, weight: .medium))
-                                    .foregroundStyle(Theme.nexAgentMuted)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                            }
-                            Text([agentName(session.engine), (role.isEmpty || role == "协作") ? nil : role, remoteDeviceName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                                .font(Theme.font(11.5))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .lineLimit(1)
-                            if let accountName {
-                                Text(accountName)
-                                    .font(Theme.font(10.5))
-                                    .foregroundStyle(Theme.nexAgentMuted)
-                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                    .lineLimit(1)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                        if hasChildren {
-                            branchButton(waiting: hasChildWaiting)
-                        }
-                    }
-                    if let detail, waiting || isError {
-                        Text(detail)
-                            .font(Theme.font(12.5))
-                            .foregroundStyle(Theme.nexAgentMuted)
-                            .lineLimit(2)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .multilineTextAlignment(.leading)
-            } else {
-                let isRoot = depth == 0
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(title)
-                            .font(Theme.font(14, weight: .medium))
-                            .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk)
-                            .lineLimit(isRoot ? 1 : 2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if let accountName {
-                            Text(accountName)
-                                .font(Theme.font(10.5))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                .lineLimit(1)
-                        }
-                        if isRoot && !timeText.isEmpty {
-                            Text(timeText)
-                                .font(Theme.font(11)).monospacedDigit()
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    if subline != nil || status != nil || hasChildren {
-                        HStack(spacing: 6) {
-                            HStack(spacing: 6) {
-                                if let status {
-                                    statusView(status)
-                                    if subline != nil && !status.dotOnly {
-                                        Text("·")
-                                            .font(Theme.font(isRoot ? 12.5 : 11.5))
-                                            .foregroundStyle(Theme.nexAgentMuted)
-                                    }
-                                }
-                                if let subline {
-                                    Text(subline)
-                                        .font(Theme.font(isRoot ? 12.5 : 11.5))
-                                        .foregroundStyle(Theme.nexAgentMuted)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                            if hasChildren {
-                                branchButton(waiting: hasChildWaiting)
-                            }
-                        }
-                    }
-                }
-                .multilineTextAlignment(.leading)
             }
         }
 
@@ -4053,15 +4095,15 @@ struct AgentSessionList: View {
                                 .padding(.top, depth > 0 ? 2 : 0)
                         }
 
-                        rowCopy(
-                            isError: isError,
-                            subline: subline,
-                            detail: detail,
-                            timeText: timeText,
-                            status: status,
-                            childFallbackStatus: childFallbackStatus,
-                            hasChildWaiting: hasChildWaiting
-                        )
+                        MacRowCopy(input: .init(
+                            key: session.key, engine: session.engine, title: title, role: role,
+                            remoteDeviceName: remoteDeviceName, accountName: accountName, isWorker: isWorker,
+                            historyStyle: historyStyle, depth: depth, waiting: waiting, isError: isError,
+                            subline: subline, detail: detail, timeText: timeText, status: status,
+                            childFallbackStatus: childFallbackStatus, hasChildWaiting: hasChildWaiting,
+                            hasChildren: hasChildren, folded: folded, autoOpen: autoOpen, childCount: childCount
+                        ), onToggleBranch: onToggleBranch)
+                        .equatable()
                         .padding(.vertical, 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -4184,27 +4226,40 @@ private struct RunningPulseRing: View {
     let size: CGFloat
     let maxScale: CGFloat
     let startOpacity: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(macOS)
+    var body: some View {
+        if !reduceMotion {
+            MacPulseRing(color: color, size: size, maxScale: maxScale, startOpacity: startOpacity)
+                .frame(width: size, height: size)
+                .allowsHitTesting(false)
+        }
+    }
+    #else
     @State private var pulsing = false
 
     var body: some View {
-        Circle()
-            .stroke(color.opacity(pulsing ? 0 : startOpacity), lineWidth: 1.5)
-            .frame(width: size, height: size)
-            .scaleEffect(pulsing ? maxScale : 1.0)
-            .allowsHitTesting(false)
-            .onAppear {
-                pulsing = false
-                withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: false)) {
-                    pulsing = true
+        if !reduceMotion {
+            Circle()
+                .stroke(color.opacity(pulsing ? 0 : startOpacity), lineWidth: 1.5)
+                .frame(width: size, height: size)
+                .scaleEffect(pulsing ? maxScale : 1.0)
+                .allowsHitTesting(false)
+                .onAppear {
+                    pulsing = false
+                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: false)) {
+                        pulsing = true
+                    }
                 }
-            }
-            .onDisappear { pulsing = false }
+                .onDisappear { pulsing = false }
+        }
     }
+    #endif
 }
 
 /// Official brand Harness mark tile matching `HarnessMark.tsx` & `harnessBrand.ts`,
 /// with a calm live status indicator dot when running, waiting, or failed.
-struct AgentEngineIcon: View {
+struct AgentEngineIcon: View, Equatable {
     let engine: CliEngine
     var tone: CliTone = .idle
     var size: CGFloat = 18
@@ -4212,7 +4267,6 @@ struct AgentEngineIcon: View {
     var reported: Bool = false
     var showStatusDot: Bool = true
     var dotHalo: Color? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var assetName: String {
         switch engine {
@@ -4221,6 +4275,15 @@ struct AgentEngineIcon: View {
         case .agy: "HarnessAgy"
         case .zcode: "HarnessZCode"
         }
+    }
+
+    private func glyph(size: CGFloat) -> Image {
+        #if os(macOS)
+        if let raster = MacAgentGlyphs.image(assetName, size: size) {
+            return Image(decorative: raster, scale: 3)
+        }
+        #endif
+        return Image(assetName)
     }
 
     private var tileBackground: Color {
@@ -4248,7 +4311,7 @@ struct AgentEngineIcon: View {
                 .fill(tileBackground)
                 .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(tileBorder, lineWidth: 0.75))
                 .overlay {
-                    Image(assetName)
+                    glyph(size: glyphSize)
                         .renderingMode(.original)
                         .resizable()
                         .scaledToFit()
@@ -4269,7 +4332,7 @@ struct AgentEngineIcon: View {
                     .frame(width: dotSize, height: dotSize)
                     .overlay(Circle().stroke(haloColor, lineWidth: haloWidth))
                     .overlay {
-                        if tone == .running && !reduceMotion {
+                        if tone == .running {
                             RunningPulseRing(color: Theme.success, size: dotSize, maxScale: 1.85, startOpacity: 0.45)
                         }
                     }

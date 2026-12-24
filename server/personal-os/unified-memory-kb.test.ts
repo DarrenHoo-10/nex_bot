@@ -1,16 +1,20 @@
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cliKey, cliRef, type CoreCliMessage } from "../../shared/cli-agents.ts";
 import { requestText } from "../../shared/cli-turn-text.ts";
-import type { LibraryBook, MemoryShelf } from "../../shared/memory-library.ts";
+import type { LibraryBook, LibrarySearchHit, MemoryShelf } from "../../shared/memory-library.ts";
+import { withoutWikiMarkup } from "../../shared/library-content.ts";
 import { parseNexKbArgs } from "../../shared/cli-kb-args.mjs";
 import { parseNexMemoryArgs } from "../../shared/cli-memory-args.mjs";
 import { parsePureNexCommand } from "../../shared/cli-team.ts";
-import { isSafeAutoApproveNexCommand, NEX_MCP_TOOL_NAMES, sessionInstruction } from "./cli-agents-node/team-cli.ts";
+import { ensureTeamBin, isSafeAutoApproveNexCommand, NEX_CLI_SOURCE, NEX_MCP_SOURCE, NEX_MCP_TOOL_NAMES, sessionInstruction } from "./cli-agents-node/team-cli.ts";
 import { createPersonalApp } from "./index.ts";
 import { importMatters } from "./matters.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
@@ -276,6 +280,150 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(unified.list({ projectKey: "nex_bot", status: "active" })).toEqual([]);
   });
 
+  it("updates only the named wiki and its index, with a single version check", async () => {
+    const { bookshelf, memory } = createFixture();
+    const { book, indexPage } = await memory.kb.createBook({ title: "旧书", cover: "invest", indexContent: "  " });
+    expect(indexPage.content).toBe("# 旧书");
+    const update = (data: Record<string, unknown>) => bookshelf.handleWrite("POST", "update-book", { book: book.id, ...data });
+    await expect(update({ book: book.slug, title: "错误" })).rejects.toMatchObject({ status: 409 });
+    await expect(update({ title: "新书", expectedVersion: indexPage.version, content: "\n" })).resolves.toMatchObject({
+      ok: true, bookId: book.id, documentId: indexPage.id, version: indexPage.version + 1, warnings: [],
+    });
+    await expect(update({ title: "过期", cover: "work", expectedVersion: indexPage.version })).rejects.toMatchObject({ status: 409 });
+    expect(memory.kb.toc(book.id).book).toMatchObject({ title: "新书", slug: book.slug, cover: "invest" });
+    expect(memory.kb.read(book.id, "index")).toMatchObject({ title: "新书 · 总览", content: "# 新书", summary: indexPage.summary });
+    const edited = await memory.kb.updatePage({ book: book.id, page: indexPage.id, title: "独立标题" });
+    await update({ title: "再次改名", cover: "notes", content: "[[missing]]", expectedVersion: edited.page.version });
+    expect(memory.kb.read(book.id, "index")).toMatchObject({ title: "独立标题", content: "[[missing]]" });
+    expect(memory.kb.toc(book.id).book.cover).toBe("notes");
+  });
+
+  it("preserves stars and the read baseline across a multi-section legacy promotion", async () => {
+    const { store, memory, bookshelf } = createFixture();
+    const bot = store.createBot("助手");
+    const legacy = memory.write(bot, {
+      scope: "workspace", title: "发布规范", content: "# 发布规范\n\n## 准备\n检查版本。\n\n## 回滚\n恢复备份。",
+    });
+    const shelf = () => bookshelf.handle("GET", "shelf", new URLSearchParams(), {}) as MemoryShelf;
+    const before = shelf(), original = before.books.find(book => book.title === "发布规范")!;
+    expect(original.chapters).toHaveLength(2);
+    const reading = (body: Record<string, unknown>) => bookshelf.handle("POST", "reading-state", new URLSearchParams(), body);
+    reading({ initialize: before.revision });
+    const second = original.chapters[1];
+    reading({ bookId: original.id, chapterId: second.id, revision: second.revision, saved: true });
+    const result = await memory.kb.createPage({ book: String(legacy.documentId), title: "附录", content: "链接" });
+    const promoted = shelf().books.find(book => book.id === result.book.id)!;
+    expect(promoted.chapters[0]).toMatchObject({ isIndex: true, saved: true, unread: false });
+    expect(promoted.position).toBeUndefined();
+    expect(store.get("SELECT position_block, opened_at FROM library_reading WHERE book_id=?", result.book.id)).toEqual({
+      position_block: null, opened_at: null,
+    });
+    expect(store.all("SELECT chapter_id FROM library_reading WHERE book_id=?", original.id)).toEqual([]);
+
+    // When a real reading position (opened_at) exists, promotion migrates opened_at and position_block.
+    const openedLegacy = memory.write(bot, {
+      scope: "workspace", title: "巡检规范", content: "# 巡检规范\n\n## 第一步\n检查磁盘。",
+    });
+    const beforeOpened = shelf(), openedOriginal = beforeOpened.books.find(book => book.title === "巡检规范")!;
+    const rendered = bookshelf.handle("GET", "book", new URLSearchParams({ bookId: openedOriginal.id }), {}) as LibraryBook;
+    const firstChapter = rendered.chapters[0];
+    reading({
+      bookId: openedOriginal.id,
+      chapterId: firstChapter.id,
+      revision: firstChapter.revision,
+      position: { blockId: firstChapter.blocks[0].id, offset: 0.4 },
+    });
+    const promotedOpened = await memory.kb.createPage({ book: String(openedLegacy.documentId), title: "补充", content: "说明" });
+    const shelfOpened = shelf().books.find(book => book.id === promotedOpened.book.id)!;
+    expect(shelfOpened.position).toMatchObject({ chapterId: shelfOpened.chapters[0].id, offset: 0 });
+    const readingRow = store.get("SELECT opened_at FROM library_reading WHERE book_id=?", promotedOpened.book.id);
+    expect(typeof readingRow?.opened_at).toBe("number");
+    expect(Number(readingRow?.opened_at)).toBeGreaterThan(0);
+  });
+
+  it("rejects duplicate book and page titles case-insensitively across renames and syncs promoted index titles", async () => {
+    const { store, memory } = createFixture();
+    const first = await memory.kb.createBook({ title: "API 手册" });
+    await memory.kb.updateBook({ book: first.book.id, title: "接口指南", expectedVersion: first.indexPage.version });
+    // Renamed book's new title is blocked even though its slug stays "api-手册".
+    await expect(memory.kb.createBook({ title: "接口指南" })).rejects.toThrow("已存在");
+    // Unicode & ASCII case-insensitive title collision check.
+    await memory.kb.createBook({ title: "Éclair Guide" });
+    await expect(memory.kb.createBook({ title: "éclair guide" })).rejects.toThrow("已存在");
+    // Former title of a renamed book remains reusable with a -2 slug.
+    const reused = await memory.kb.createBook({ title: "API 手册" });
+    expect(reused.book.slug).toBe(`${first.book.slug}-2`);
+    // updateBook blocks renaming into another active book's title (case-insensitive, status 400).
+    await expect(
+      memory.kb.updateBook({ book: reused.book.id, title: "éclair guide", expectedVersion: reused.indexPage.version }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // Promoted legacy doc index page keeps doc.title === book.title and syncs on book rename.
+    const legacy = memory.write(store.createBot("同步助手"), {
+      scope: "workspace", title: "旧单篇", content: "单篇正文",
+    });
+    const promoted = await memory.kb.createPage({ book: String(legacy.documentId), title: "子页", content: "说明" });
+    const promotedIndex = memory.kb.read(promoted.book.id, "index");
+    expect(promotedIndex.title).toBe("旧单篇");
+    await memory.kb.updateBook({ book: promoted.book.id, title: "新单篇", expectedVersion: promotedIndex.version });
+    expect(memory.kb.read(promoted.book.id, "index").title).toBe("新单篇");
+
+    // Same-book page titles are checked case-insensitively even across renames.
+    const apiPage = await memory.kb.createPage({ book: first.book.id, title: "API", content: "v1" });
+    await expect(memory.kb.createPage({ book: first.book.id, title: "api", content: "dup" })).rejects.toThrow("已存在");
+    await memory.kb.updatePage({ book: first.book.id, page: apiPage.page.id, title: "接口", expectedVersion: apiPage.page.version });
+    await expect(memory.kb.createPage({ book: first.book.id, title: "接口", content: "dup" })).rejects.toThrow("已存在");
+    const reusedPage = await memory.kb.createPage({ book: first.book.id, title: "API", content: "reused" });
+    expect(reusedPage.page.slug).toBe("api-2");
+    await expect(
+      memory.kb.updatePage({ book: first.book.id, page: reusedPage.page.id, title: "接口", expectedVersion: reusedPage.page.version }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("preserves code and template blocks verbatim in bookshelf search and withoutWikiMarkup", async () => {
+    const { memory, bookshelf } = createFixture();
+    const resolve = (target: string) =>
+      target === "cert" ? { id: "c1", documentId: "d1", pageSlug: "cert", title: "证书" } : undefined;
+    expect(
+      withoutWikiMarkup(
+        "外层 [[cert|证书]] 与行内 `[[cert|证书]]`。\n```md\n[[cert|证书]]\n```\n~~~\n[[cert]]\n~~~\n末尾 [[cert]]。",
+        resolve,
+      ),
+    ).toBe("外层 证书 与行内 `[[cert|证书]]`。\n```md\n[[cert|证书]]\n```\n~~~\n[[cert]]\n~~~\n末尾 证书。");
+
+    const { book } = await memory.kb.createBook({
+      title: "代码搜索手册",
+      indexContent: "```ts\nconst raw = `[[cert|证书]]`;\n```\n\n```template\n**[[cert|模板]]**\n```",
+    });
+    expect(book.id).toBeTruthy();
+    const codeRes = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "`[[cert|证书]]`" }) as { hits: LibrarySearchHit[] };
+    expect(codeRes.hits).toHaveLength(1);
+    expect(codeRes.hits[0].snippet).toContain("const raw = `[[cert|证书]]`;");
+    const tplRes = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "**[[cert|模板]]**" }) as { hits: LibrarySearchHit[] };
+    expect(tplRes.hits).toHaveLength(1);
+    expect(tplRes.hits[0].snippet).toContain("**[[cert|模板]]**");
+  });
+
+  it("ranks literal, distributed and visible semantic matches and strips wiki markup from snippets", async () => {
+    const { memory, bookshelf } = createFixture();
+    const { book } = await memory.kb.createBook({ title: "回滚手册", indexContent: "核对 [[cert|证书]]" });
+    const { page } = await memory.kb.createPage({ book: book.id, title: "检查", slug: "cert", content: "回滚 证书" });
+    const other = await memory.kb.createPage({ book: book.id, title: "补充", content: "检查签名" });
+    const search = vi.spyOn(memory.kb, "search").mockResolvedValue({
+      vector: true, reranked: false, degraded: [],
+      hits: ["invisible", page.id, other.page.id, other.page.id].map(documentId => ({
+        documentId, bookId: book.id, bookSlug: "", bookTitle: "", pageTitle: "", pageSlug: "",
+        score: 1, stages: ["vector"], version: 1, updatedAt: 1, snippet: "never trust this", summary: "",
+      })),
+    });
+    const { hits } = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "回滚 证书" }) as { hits: LibrarySearchHit[] };
+    expect(search).toHaveBeenCalledWith("回滚 证书", undefined, 10, expect.any(AbortSignal), "all");
+    expect(hits.map(hit => hit.snippet)).toEqual(["回滚 证书", "核对 证书", "检查签名"]);
+    search.mockRejectedValue(new Error("offline"));
+    const fallback = await bookshelf.handle("POST", "search", new URLSearchParams(), { query: "回滚，证书" }) as { hits: LibrarySearchHit[] };
+    expect(fallback.hits).toHaveLength(2);
+  });
+
   it("extracts [[wiki]] links cleanly and supports multi-page Wiki books, backlinks, legacy promotion, and bookshelf rendering", async () => {
     const { store, memory, bookshelf } = createFixture();
     const bot = store.createBot("测试助手");
@@ -427,11 +575,29 @@ describe("Unified Memory & LLM Wiki KB", () => {
       sub: "create",
       flags: { text: "记住这条规则", kind: "rule", tags: "a,b" },
     });
+    expect(parseNexMemoryArgs(["save", "--text", "新记忆", "--project", "nex_bot", "--scope", "project", "--kind", "rule"])).toMatchObject({
+      ok: true,
+      sub: "save",
+      positional: [],
+      flags: { text: "新记忆", project: "nex_bot", scope: "project", kind: "rule" },
+    });
+    expect(parseNexMemoryArgs(["save", "memory:mem_123", "--text", "改正内容", "--supersede", "--version", "2"])).toMatchObject({
+      ok: true,
+      sub: "save",
+      positional: ["memory:mem_123"],
+      flags: { text: "改正内容", supersede: true, version: "2" },
+    });
     expect(parseNexMemoryArgs(["delete", "mem_123", "--version", "2"])).toMatchObject({
       ok: true,
       sub: "delete",
       positional: ["mem_123"],
       flags: { version: "2" },
+    });
+    expect(parseNexMemoryArgs(["delete", "memory:mem_123", "--purge", "--version", "2"])).toMatchObject({
+      ok: true,
+      sub: "delete",
+      positional: ["memory:mem_123"],
+      flags: { purge: true, version: "2" },
     });
     expect(parseNexMemoryArgs(["forget", "mem_123", "--version", "2"])).toMatchObject({
       ok: true,
@@ -473,9 +639,15 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(isSafeAutoApproveNexCommand("nex kb read frontend-spec tokens", undefined)).toBe(true);
 
     expect(isSafeAutoApproveNexCommand("nex find --open example", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex memory save --text 记录一条规则 --project nex_bot", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex memory save memory:mem_1 --text 改正规则 --supersede", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex memory delete memory:mem_1 --purge", undefined)).toBe(true);
     expect(sessionInstruction("off")).toContain("nex find");
+    expect(sessionInstruction("off")).toContain("nex memory save");
+    expect(sessionInstruction("off")).toContain("当前用户明确纠正记忆时加 `--supersede`，保留取代关系");
     const expectedTools = [
       "nex_find",
+      "nex_memory_save",
       "nex_memory_recall",
       "nex_memory_list",
       "nex_memory_show",
@@ -594,14 +766,21 @@ describe("Unified Memory & LLM Wiki KB", () => {
     });
     expect(updatedMem.ok).toBe(true);
 
-    // 1b. Memory recall RPC includes YYYY-MM-DD Shanghai date, conflict note, and deduplicates identical title/snippet
+    // 1b. Memory recall RPC uses unified find even before matter pages exist, while kind/includeKb/unnamed-project filters still use unified.recall
     const autoTitleRpc = await callRpc("cli.memory.call", "create", {
       text: "统一走预演迁移流程再发布",
       kind: "decision",
     });
     expect(autoTitleRpc.ok).toBe(true);
+    const unifiedFound = await callRpc("cli.memory.call", "recall", {
+      query: "预演迁移 RPC 记忆",
+    });
+    expect(unifiedFound.ok).toBe(true);
+    expect(unifiedFound.text).toMatch(/\d{4}-\d{2}-\d{2}/);
+    expect(unifiedFound.text).toContain("笔记");
     const recalledRpc = await callRpc("cli.memory.call", "recall", {
       query: "预演迁移 RPC 记忆",
+      kind: "decision",
     });
     expect(recalledRpc.ok).toBe(true);
     expect(recalledRpc.text).toContain("内容冲突时，以日期较新的为准");
@@ -623,7 +802,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
       expect(result.data).toMatchObject({ item: { content: "必须核对全部库" } });
     }
     expect((await callRpc("cli.memory.call", "show", { id: memId })).data).toMatchObject({ item: { id: memId } });
-    for (const filter of [{ kind: "decision" }, { project: "all" }, { includeKb: true }]) {
+    for (const filter of [{ kind: "decision" }, { project: "no-matters-proj" }, { includeKb: true }]) {
       const legacy = await callRpc("cli.memory.call", "recall", { query: "预演迁移", ...filter });
       expect(legacy.text).toContain("内容冲突时，以日期较新的为准");
     }
@@ -706,6 +885,174 @@ describe("Unified Memory & LLM Wiki KB", () => {
       text: "不能使用 all 创建",
     });
     expect(allCreate.ok).toBe(false);
+
+    // 7. Core delete/forget/update strip `memory:` prefix and give actionable non-leaking errors for matter/KB pages & automatic memories
+    const prefNote = await callRpc("cli.memory.call", "create", { title: "带前缀笔记", text: "初始正文" });
+    const prefId = String((prefNote.data?.item as { id?: string } | undefined)?.id ?? "");
+    const prefUpdated = await callRpc("cli.memory.call", "update", { id: `memory:${prefId}`, text: "带前缀更新后的正文" });
+    expect(prefUpdated.ok).toBe(true);
+    const prefForgetPromise = callRpc("cli.memory.call", "forget", { id: `memory:${prefId}` });
+    await waitFor(() => app.cliHub.requests().some((r) => r.tool === "nexbot:memory:confirm"));
+    const prefConfirm = app.cliHub.requests().find((r) => r.tool === "nexbot:memory:confirm")!;
+    await app.cliHub.answer("owner", prefConfirm.id, "allow");
+    expect((await prefForgetPromise).ok).toBe(true);
+
+    // Matter page / KB page delete, forget, or update points to `nex kb delete/update` without leaking page title
+    for (const cmd of ["delete", "forget", "update"] as const) {
+      for (const target of [imported.documents[0]!, `memory:${imported.documents[0]!}`, "issue"]) {
+        const res = await callRpc("cli.memory.call", cmd, cmd === "update" ? { id: target, text: "试图修改" } : { id: target });
+        expect(res.ok).toBe(false);
+        expect(res.error).toContain(cmd === "update" ? "nex kb update" : "nex kb delete");
+        expect(res.error).not.toContain("预演范围");
+      }
+    }
+
+    // Automatic memory and private bot note/doc give clear guidance without leaking title
+    const botId = app.store.createBot("内部记忆助手");
+    const privDoc = app.runtime.memory.write(botId, { scope: "bot", title: "绝密助手文档标题", content: "秘密正文" });
+    const privNote = app.runtime.memory.unified.createSync({ scope: "bot", botId, title: "绝密助手笔记标题", content: "私有笔记" }).item;
+    const autoMemId = app.runtime.memory.personal.put(botId, "fact", "绝密自动记忆标题", "自动记忆正文", []);
+    for (const cmd of ["delete", "forget", "update"] as const) {
+      for (const [target, secretTitle, isAuto] of [
+        [autoMemId, "绝密自动记忆标题", true],
+        [`memory:${autoMemId}`, "绝密自动记忆标题", true],
+        [privNote.id, "绝密助手笔记标题", false],
+        [String(privDoc.documentId), "绝密助手文档标题", false],
+      ] as const) {
+        const res = await callRpc("cli.memory.call", cmd, cmd === "update" ? { id: target, text: "试图修改" } : { id: target });
+        expect(res.ok).toBe(false);
+        expect(res.error).toContain("NexBot");
+        if (cmd === "update" && isAuto) expect(res.error).toContain("新记一条");
+        expect(res.error).not.toContain(secretTitle);
+      }
+    }
+  });
+
+  it("translates nex memory save/delete(--purge) on CLI and hides legacy MCP names from tools/list while still executing them", async () => {
+    const binRoot = mkdtempSync(path.join(os.tmpdir(), "nex-unified-cli-"));
+    cleanups.push(() => rmSync(binRoot, { recursive: true, force: true }));
+    const { binDir, mcpScript } = ensureTeamBin(binRoot, process.execPath);
+    const nexScript = path.join(binDir, "nex.mjs");
+
+    const received: Array<{ path: string; command: string; args: Record<string, unknown> }> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { command: string; args: Record<string, unknown> };
+        received.push({ path: req.url ?? "", command: payload.command, args: payload.args });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, text: `ok:${payload.command}`, data: { command: payload.command, args: payload.args } }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const httpUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const runCli = (argv: string[]) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(process.execPath, [nexScript, ...argv], {
+          env: { ...process.env, NEX_HTTP: httpUrl, NEX_SESSION: "sess-token" },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "", stderr = "";
+        child.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+        child.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+        child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+      });
+
+    // 1. CLI client-side translation onto existing wire commands (create / update / delete / forget)
+    expect((await runCli(["memory", "save", "--text", "新规则正文", "--title", "发布规则", "--kind", "rule", "--project", "nex_bot"])).code).toBe(0);
+    expect((await runCli(["memory", "save", "memory:m_42", "--text", "改正后的正文", "--supersede", "--version", "3"])).code).toBe(0);
+    expect((await runCli(["memory", "delete", "memory:m_42", "--version", "3"])).code).toBe(0);
+    expect((await runCli(["memory", "delete", "memory:m_42", "--purge", "--version", "3"])).code).toBe(0);
+    expect((await runCli(["memory", "create", "--text", "旧创建命令"])).code).toBe(0);
+    expect((await runCli(["memory", "forget", "memory:m_99"])).code).toBe(0);
+    expect(received).toEqual([
+      { path: "/memory", command: "create", args: { project: "nex_bot", kind: "rule", title: "发布规则", content: "新规则正文" } },
+      { path: "/memory", command: "update", args: { id: "m_42", content: "改正后的正文", supersede: true, expectedVersion: 3 } },
+      { path: "/memory", command: "delete", args: { id: "m_42", expectedVersion: 3 } },
+      { path: "/memory", command: "forget", args: { id: "m_42", expectedVersion: 3 } },
+      { path: "/memory", command: "create", args: { content: "旧创建命令" } },
+      { path: "/memory", command: "forget", args: { id: "m_99" } },
+    ]);
+    // Mispassing body text as positional id on CLI `nex memory save` is rejected with `--text` guidance (no request sent)
+    const beforeBadCli = received.length;
+    const cjkPositional = await runCli(["memory", "save", "一段中文正文"]);
+    expect(cjkPositional.code).not.toBe(0);
+    expect(cjkPositional.stderr).toContain("nex memory save --text");
+    const spacedPositional = await runCli(["memory", "save", "hello world"]);
+    expect(spacedPositional.code).not.toBe(0);
+    expect(spacedPositional.stderr).toContain("nex memory save --text");
+    expect(received).toHaveLength(beforeBadCli);
+
+    // Both delete and forget (including delete --purge) use the 560s approval timeout
+    expect(NEX_CLI_SOURCE).toContain('wireCommand === "delete" || wireCommand === "forget" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS');
+    expect(NEX_MCP_SOURCE).toContain('(wireCommand === "delete" || wireCommand === "forget")) ? 560_000 : TIMEOUT_MS');
+
+    // 2. MCP tools/list exposes new unified tools, omits legacy 5, yet tools/call still executes all legacy 5
+    received.length = 0;
+    const mcp = spawn(process.execPath, [mcpScript], {
+      env: { ...process.env, NEX_HTTP: httpUrl, NEX_SESSION: "sess-token" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanups.push(() => { mcp.kill(); });
+    let buf = "";
+    const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+    mcp.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        const reqId = typeof parsed.id === "number" ? parsed.id : -1;
+        pending.get(reqId)?.(parsed);
+        pending.delete(reqId);
+      }
+    });
+    const rpc = (id: number, method: string, params: Record<string, unknown> = {}) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        pending.set(id, resolve);
+        mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const listRes = await rpc(1, "tools/list");
+    const toolNames = ((listRes.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
+    for (const visible of ["nex_find", "nex_memory_save", "nex_memory_delete", "nex_memory_list", "nex_memory_status"]) {
+      expect(toolNames).toContain(visible);
+    }
+    for (const hidden of ["nex_memory_recall", "nex_memory_show", "nex_memory_create", "nex_memory_update", "nex_memory_forget"]) {
+      expect(toolNames).not.toContain(hidden);
+    }
+
+    // New MCP calls translate cleanly
+    expect((await rpc(2, "tools/call", { name: "nex_memory_save", arguments: { text: "MCP 新建", title: "标题" } })).result).toMatchObject({ content: [{ text: "ok:create" }] });
+    expect((await rpc(3, "tools/call", { name: "nex_memory_save", arguments: { id: "memory:m_7", content: "MCP 改正", supersede: true } })).result).toMatchObject({ content: [{ text: "ok:update" }] });
+    expect((await rpc(11, "tools/call", { name: "nex_memory_save", arguments: { id: "一段中文正文", content: "x" } })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("nex memory save --text") }] });
+    expect((await rpc(12, "tools/call", { name: "nex_memory_save", arguments: { id: "hello world", content: "x" } })).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("nex memory save --text") }] });
+    expect((await rpc(4, "tools/call", { name: "nex_memory_delete", arguments: { id: "memory:m_7", purge: true } })).result).toMatchObject({ content: [{ text: "ok:forget" }] });
+    expect((await rpc(5, "tools/call", { name: "nex_memory_delete", arguments: { id: "memory:m_7" } })).result).toMatchObject({ content: [{ text: "ok:delete" }] });
+    // Legacy MCP tool names remain callable
+    expect((await rpc(6, "tools/call", { name: "nex_memory_recall", arguments: { query: "旧查" } })).result).toMatchObject({ content: [{ text: "ok:recall" }] });
+    expect((await rpc(7, "tools/call", { name: "nex_memory_show", arguments: { id: "m_7" } })).result).toMatchObject({ content: [{ text: "ok:show" }] });
+    expect((await rpc(8, "tools/call", { name: "nex_memory_create", arguments: { content: "旧建" } })).result).toMatchObject({ content: [{ text: "ok:create" }] });
+    expect((await rpc(9, "tools/call", { name: "nex_memory_update", arguments: { id: "memory:m_7", content: "旧改" } })).result).toMatchObject({ content: [{ text: "ok:update" }] });
+    expect((await rpc(10, "tools/call", { name: "nex_memory_forget", arguments: { id: "memory:m_7" } })).result).toMatchObject({ content: [{ text: "ok:forget" }] });
+
+    expect(received.map((r) => [r.command, r.args])).toEqual([
+      ["create", { title: "标题", content: "MCP 新建" }],
+      ["update", { id: "m_7", content: "MCP 改正", supersede: true }],
+      ["forget", { id: "m_7" }],
+      ["delete", { id: "m_7" }],
+      ["recall", { query: "旧查" }],
+      ["show", { id: "m_7" }],
+      ["create", { content: "旧建" }],
+      ["update", { id: "m_7", content: "旧改" }],
+      ["forget", { id: "m_7" }],
+    ]);
   });
 
   it("enforces Round 3 & Round 4 privacy, strict book page IDs, scope isolation, secret recall skip, and context prefix stripping", async () => {

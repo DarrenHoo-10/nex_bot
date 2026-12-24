@@ -1,54 +1,109 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
-import { ArrowLeft, ChevronLeft, FileText, Layers, List, LockKeyhole, MessageSquare, RefreshCw, Search, Settings, Table2, UserRound, X } from "lucide-react";
-import type { LibraryBook, LibraryReadingUpdate, MemoryLibraryItem, MemoryLibrarySnapshot, MemoryShelf } from "../../shared/memory-library";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { ArrowLeft } from "lucide-react";
+import type { LibraryBook, LibraryChapter, LibraryReadingUpdate, MemoryFeed, MemoryShelf } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
+import { LibraryEditor, type EditTarget, type LeaveRef } from "./LibraryEditor";
 import { LibraryReader } from "./LibraryReader";
 import { LibraryShelf } from "./LibraryShelf";
+import { useMemoryActions } from "./MemoryActions";
+import { MemoryPage } from "./MemoryPage";
 import { PRIVACY_CHANGE } from "./workspace-sync";
 import {
-  fullDate, Highlight, LibraryStatus, origins, postLibrary, shortDate, statusOf, useLibraryControls, useLibrarySettings,
-  type LibraryControls, type ReadingTarget,
+  LibraryStatus, postLibrary, statusOf, useLibrarySettings, type LibraryControls, type ReadingTarget,
 } from "./library-ui";
-import { SegmentedControl } from "./ui/motion";
-import { SortHeader, Tag, useSortedRows, type SortValue, type TagTone } from "./ui/records-table";
 
 interface Props {
+  leaveRef: LeaveRef;
   backRef: RefObject<(() => boolean) | undefined>;
-  /** NexBot's account row for the shelf's rail; `compact` when the rail is folded. */
   account(compact: boolean): ReactNode;
-  /** NexBot's appearance; the library has none of its own. */
   dark: boolean;
   blocked: boolean;
+  privacyEpoch: number;
   onExit(): void;
   onSettings(): void;
-  /** opens on this memory (`document:<id>` / `memory:<id>`), e.g. from a reply's reference card */
-  initialItem?: string;
+  openCliSession?(key: string): void;
+  initialTarget?: { selectedId?: string; itemId?: string; fromReply?: boolean };
 }
-/** `fromReply`: opened from a reply's reference card, so going back returns to the conversation. */
-interface MemoryTarget { pending?: boolean; itemId?: string; query?: string; fromReply?: boolean }
 
-// The entire tree is keyed by session and Core in AgentDesktop. Withdrawn memory is read again in place.
-export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSettings, initialItem }: Props) {
-  const [shelf, setShelf] = useState<MemoryShelf | null>(); // null: pre-shelf Core
+export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExit, onSettings, initialTarget, openCliSession, privacyEpoch }: Props) {
+  const [shelf, setShelf] = useState<MemoryShelf>();
+  const [feed, setFeed] = useState<MemoryFeed>();
   const [failure, setFailure] = useState("");
-  const [notice, setNotice] = useState("");
   const [refreshId, setRefreshId] = useState(0);
+  const [editor, setEditor] = useState<EditTarget>();
   const [stack, setStack] = useState<ReadingTarget[]>([]);
-  const [memories, setMemories] = useState<MemoryTarget | undefined>(() => initialItem ? { itemId: initialItem, fromReply: true } : undefined);
+  const [memoryId, browse] = useState<string>();
+  const replacement = useRef<{ id: string; next: string }>(undefined);
+  const wanted = useRef(initialTarget?.selectedId ?? initialTarget?.itemId);
+  const fromReply = useRef(initialTarget?.fromReply);
   const controls = useRef<LibraryControls["current"]>(undefined);
   const writes = useRef(new AbortController());
-  const shelfRead = useRef<AbortController | undefined>(undefined);
+  const shelfRead = useRef<AbortController>(undefined);
   const initialized = useRef(false);
   const prefs = useLibrarySettings();
-  const refresh = useCallback(() => setRefreshId(value => value + 1), []);
+  const refresh = useCallback(() => {
+    shelfRead.current?.abort();
+    setRefreshId(value => value + 1);
+  }, []);
+  // Retention-only epochs do not always dispatch PRIVACY_CHANGE.
+  const lastEpoch = useRef(privacyEpoch);
+  useLayoutEffect(() => {
+    if (lastEpoch.current === privacyEpoch) return;
+    lastEpoch.current = privacyEpoch;
+    refresh();
+  }, [privacyEpoch, refresh]);
   const target = stack.at(-1);
   const summary = shelf?.books.find(book => book.id === target?.bookId);
 
+  const skipFlush = useRef(false);
+  const fail = useCallback((error: unknown, discardPending = false) => {
+    if (discardPending) skipFlush.current = true;
+    shelfRead.current?.abort();
+    writes.current.abort();
+    writes.current = new AbortController();
+    setEditor(undefined);
+    setFeed(undefined);
+    setShelf(undefined);
+    setStack([]);
+    browse(undefined);
+    setFailure(userErrorText(error, "知识库读取失败"));
+  }, []);
+  const checkAccess = useCallback((error: unknown) => {
+    if (statusOf(error) !== 401 && statusOf(error) !== 403) return false;
+    fail(error, true);
+    return true;
+  }, [fail]);
+  const actions = useMemoryActions({ feed, refresh, checkAccess, replaced(id, next) {
+    if (next) {
+      // A correction can change the id. Switch only when the new feed is ready.
+      if (memoryId === id && next !== id) replacement.current = { id, next };
+    } else {
+      browse(current => current === id ? undefined : current);
+      fromReply.current = false;
+    }
+  } });
+  const { notify, hidden, reset, flush, cancelPending } = actions;
+  const visible = useMemo(() => {
+    if (!feed || !hidden.length) return feed;
+    const removed = feed.items.filter(item => hidden.includes(item.id));
+    return {
+      ...feed, items: feed.items.filter(item => !hidden.includes(item.id)),
+      projects: feed.projects.map(p => ({ ...p, count: p.count - removed.filter(item => item.project === p.key).length })),
+    };
+  }, [feed, hidden]);
+  const entry = visible?.items.find(item => item.id === memoryId);
+
+  const loaded = !!shelf;
   useLayoutEffect(() => {
-    const controller = new AbortController();
-    writes.current = controller;
-    return () => controller.abort();
+    if (loaded) { skipFlush.current = false; return; }
+    if (skipFlush.current) { skipFlush.current = false; cancelPending(); }
+    else void flush();
+    reset();
+  }, [loaded, flush, cancelPending, reset]);
+  useLayoutEffect(() => {
+    writes.current = new AbortController();
+    return () => writes.current.abort();
   }, []);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -56,44 +111,36 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
       clearTimeout(timer);
       if (!document.hidden) timer = setTimeout(refresh, 120);
     };
+    const expired = () => { clearTimeout(timer); fail(new Error("登录已失效"), true); };
     window.addEventListener("focus", foreground);
-    window.addEventListener(PRIVACY_CHANGE, foreground);
+    // Every correction and deletion of the owner arrives here too: read again in place, and keep the page as it is until then.
+    window.addEventListener(PRIVACY_CHANGE, refresh);
+    window.addEventListener("nex-session-expired", expired);
     document.addEventListener("visibilitychange", foreground);
     return () => {
       clearTimeout(timer);
       window.removeEventListener("focus", foreground);
-      window.removeEventListener(PRIVACY_CHANGE, foreground);
+      window.removeEventListener(PRIVACY_CHANGE, refresh);
+      window.removeEventListener("nex-session-expired", expired);
       document.removeEventListener("visibilitychange", foreground);
     };
-  }, [refresh]);
+  }, [refresh, fail]);
 
-  const watchShelf = !!shelf && !memories;
   useEffect(() => {
-    if (!watchShelf) return;
+    if (failure || editor) return;
     const timer = setInterval(() => { if (!document.hidden) refresh(); }, 35_000);
     return () => clearInterval(timer);
-  }, [watchShelf, refresh]);
-
-  const fail = useCallback((error: unknown) => {
-    shelfRead.current?.abort();
-    setNotice("");
-    setStack([]);
-    setMemories(undefined);
-    setShelf(undefined);
-    setFailure(userErrorText(error, "知识库读取失败"));
-  }, []);
-  const checkAccess = useCallback((error: unknown) => {
-    if (statusOf(error) !== 401 && statusOf(error) !== 403) return false;
-    fail(error);
-    return true;
-  }, [fail]);
+  }, [failure, editor, refresh]);
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     shelfRead.current = controller;
     setFailure("");
-    void api<MemoryShelf>("memory/library/shelf", undefined, signal).then(value => {
+    void Promise.all([
+      api<MemoryShelf>("memory/library/shelf", undefined, signal),
+      api<MemoryFeed>("memory/library/memories", undefined, signal),
+    ]).then(([value, memories]) => {
       if (signal.aborted) return;
       if (value.needsBaseline && !initialized.current) {
         initialized.current = true;
@@ -103,23 +150,31 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
         });
       }
       setShelf(value);
-      setStack(entries => entries.filter(entry => value.books.some(book => book.id === entry.bookId)));
+      setFeed(memories);
+      const changed = replacement.current;
+      if (changed) {
+        replacement.current = undefined;
+        browse(current => current === changed.id ? changed.next : current);
+      }
+      const id = wanted.current;
+      wanted.current = undefined;
+      if (!id) {
+        setStack(entries => entries.filter(entry => value.books.some(item => item.id === entry.bookId)));
+        return;
+      }
+      if (memories.items.some(item => item.id === id)) { browse(id); return; }
+      const documentId = id.startsWith("document:") ? id.slice("document:".length) : undefined;
+      const book = documentId ? value.books.find(b => b.chapters.some(c => c.documentId === documentId)) : undefined;
+      if (book) setStack([{ bookId: book.id, chapterId: book.chapters.find(c => c.documentId === documentId)?.id }]);
+      else browse(id);
     }).catch((error: unknown) => {
-      if (signal.aborted) return;
-      if (statusOf(error) === 404) {
-        setStack([]);
-        setMemories(undefined);
-        setShelf(null);
-      } else fail(error);
+      if (signal.aborted || checkAccess(error)) return;
+      // A transient foreground refresh failure must not discard an unsaved draft.
+      if (leaveRef.current) notify({ text: userErrorText(error, "知识库读取失败") });
+      else fail(error);
     });
     return () => controller.abort();
-  }, [refreshId, fail, checkAccess]);
-
-  useEffect(() => {
-    if (!notice) return;
-    const timer = setTimeout(() => setNotice(""), 3500);
-    return () => clearTimeout(timer);
-  }, [notice]);
+  }, [refreshId, fail, checkAccess, leaveRef, notify]);
 
   const update = useCallback(async (change: LibraryReadingUpdate) => {
     const { signal } = writes.current;
@@ -139,10 +194,10 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
     } catch (error) {
       if (signal.aborted || checkAccess(error)) return false;
       if (statusOf(error) === 409 || statusOf(error) === 404) refresh();
-      setNotice(userErrorText(error, "阅读状态保存失败"));
+      notify({ text: userErrorText(error, "阅读状态保存失败") });
       return false;
     }
-  }, [checkAccess, refresh]);
+  }, [checkAccess, refresh, notify]);
 
 
   // A freshly opened book may be newer than the shelf. Retain metadata only.
@@ -151,6 +206,7 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
       if (item.id !== book.id || item.revision !== expectedRevision) return item;
       return {
         id: book.id, title: book.title, revision: book.revision, scope: book.scope, updatedAt: book.updatedAt,
+        kind: book.kind ?? item.kind, preview: book.preview ?? item.preview,
         cover: book.cover, position: book.position,
         ...(book.bookSlug ? { bookSlug: book.bookSlug } : {}),
         ...(book.wikiBook ? { wikiBook: true } : {}),
@@ -173,10 +229,25 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
       return previous ? [...current.slice(0, -1), { bookId: previous.bookId, restore }, next] : current;
     });
   }, []);
+  const editPage = useCallback((restore: NonNullable<ReadingTarget["restore"]>, book: LibraryBook, chapter?: LibraryChapter) => {
+    setStack(current => {
+      const previous = current.at(-1);
+      return [...current.slice(0, -1), { bookId: book.id, ...(previous?.query ? { query: previous.query } : {}), restore }];
+    });
+    setEditor({ book, chapter });
+  }, []);
+  const closeMemory = () => {
+    if (fromReply.current) onExit();
+    else browse(undefined);
+  };
+  const closeBook = () => {
+    if (stack.length === 1 && fromReply.current) onExit();
+    else setStack(current => current.slice(0, -1));
+  };
   const back = () => {
-    if (controls.current?.back()) return true;
-    if (target) setStack(current => current.slice(0, -1));
-    else if (memories && !memories.fromReply) setMemories(undefined);
+    if (actions.back() || controls.current?.back()) return true;
+    if (target) closeBook();
+    else if (memoryId) closeMemory();
     else return false;
     return true;
   };
@@ -187,13 +258,14 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
   useEffect(() => {
     if (blocked) return;
     const keyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey || document.querySelector("dialog[open]")) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || document.querySelector("dialog[open]")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         if (!back()) onExit();
         return;
       }
       const isFind = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f";
+      if (editor) return;
       const slash = event.key === "/" && !event.ctrlKey && !event.metaKey && !(event.target instanceof HTMLInputElement);
       if ((isFind || slash) && controls.current) {
         event.preventDefault();
@@ -205,257 +277,37 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
   });
 
   return <section className="memory-library" aria-label="知识库" inert={blocked} data-library-dark={dark}>
-    {shelf === undefined ? <div className="lib-gate">
+    {!shelf || !visible ? !editor && <div className="lib-gate">
       <button className="lib-link" type="button" onClick={onExit}><ArrowLeft size={17}/>返回 NexBot</button>
       <LibraryStatus error={failure} retry={refresh}/>
     </div> : <>
-      {shelf && <LibraryShelf active={!target && !memories} shelf={shelf} controls={controls} account={account}
-        onExit={onExit} onSettings={onSettings} refresh={refresh} update={update} checkAccess={checkAccess}
-        open={entry => setStack([entry])} browse={setMemories}/>}
-      {(shelf === null || memories) && <MemoryBrowser key={shelf === null ? "legacy" : "all"} revision={refreshId} controls={controls}
-        target={memories} onSettings={onSettings} onBack={shelf === null || memories?.fromReply ? onExit : () => setMemories(undefined)} checkAccess={checkAccess}/>}
-      {target && summary && <LibraryReader key={`${stack.length}:${target.bookId}`} target={target} summary={summary} blocked={blocked}
+      <LibraryShelf active={!target && !editor} shelf={shelf} feed={visible} controls={controls} account={account} actions={actions}
+        onExit={onExit} onSettings={onSettings} create={() => setEditor({})} checkAccess={checkAccess}
+        initialDocuments={!!target} open={next => setStack([next])} browse={id => { fromReply.current = false; browse(id); }}>
+        {!editor && memoryId && (entry
+          ? <MemoryPage key={entry.id} entry={entry} projects={visible.projects} actions={actions}
+              close={closeMemory} edit={setEditor} checkAccess={checkAccess} openCliSession={openCliSession}/>
+          : <div className="lib-gate">
+              <button type="button" className="lib-link" onClick={closeMemory}><ArrowLeft size={17}/>返回</button>
+              <LibraryStatus empty="记忆已失效"/>
+            </div>)}
+      </LibraryShelf>
+      {!editor && target && !summary && <LibraryStatus/>}
+      {!editor && target && summary && <LibraryReader edit={editPage} key={`${stack.length}:${target.bookId}`} target={target} summary={summary} blocked={blocked}
         controls={controls} settings={prefs} update={update} opened={opened} checkAccess={checkAccess} refresh={refresh}
-        backLabel={stack.length > 1 ? "返回文档" : target.query ? "搜索结果" : target.chapterId ? "返回" : "书架"}
-        close={() => setStack(current => current.slice(0, -1))}
-        related={openRelated}/>}
+        backLabel={stack.length > 1 ? "返回文档" : "资料"} close={closeBook} related={openRelated}/>}
+      {actions.layers}
     </>}
-    {notice && <div className="lib-notice" role="alert">{notice}</div>}
+    {editor && <LibraryEditor {...editor} checkAccess={checkAccess} controls={controls} leaveRef={leaveRef} settings={prefs}
+      cancel={() => setEditor(undefined)}
+      saved={next => {
+        if (!memoryId) setStack(current => {
+          const previous = current.at(-1);
+          return [...current.slice(0, -1), { ...(previous?.query ? { query: previous.query } : {}), ...next }];
+        });
+        else if (next.notice) notify({ text: next.notice });
+        setEditor(undefined);
+        refresh();
+      }}/>}
   </section>;
-}
-
-const filters = { all: "全部", core: "核心", topic: "主题", fragment: "片段", document: "文档", pending: "待整理" };
-type Filter = keyof typeof filters;
-const types = {
-  core: { label: "核心记忆", icon: UserRound }, topic: { label: "记忆主题", icon: Layers },
-  fact: { label: "事实片段", icon: MessageSquare }, experience: { label: "助手经验", icon: MessageSquare },
-  document: { label: "记忆文档", icon: FileText },
-};
-
-function scopeText(item: MemoryLibraryItem) {
-  const names = item.assistants.join("、");
-  if (item.scope === "restricted") return names ? `受限 · ${names}` : "受限";
-  return item.scope === "workspace" ? "工作区共享" : names;
-}
-
-function searchMemories(items: MemoryLibraryItem[], filter: Filter, query: string) {
-  const needle = query.trim().toLowerCase();
-  const matches = (value: string) => value.toLowerCase().includes(needle);
-  return items.flatMap(item => {
-    const group = item.kind === "fact" || item.kind === "experience" ? "fragment" : item.kind;
-    if (filter === "pending" ? !item.pending : filter !== "all" && group !== filter) return [];
-    const evidence = needle && item.evidence.find(part => matches(part.content) || matches(part.assistant));
-    const bodyMatch = needle ? item.content.toLowerCase().indexOf(needle) : -1;
-    if (needle && bodyMatch < 0 && !evidence && !matches(item.title) && !matches(scopeText(item)) && !matches(origins[item.origin])) return [];
-    const text = bodyMatch >= 0 ? item.content : evidence ? evidence.content : item.preview ?? item.content;
-    const offset = needle ? Math.max(0, text.toLowerCase().indexOf(needle) - 22) : 0;
-    const snippet = offset > 0 ? `…${text.slice(offset)}` : text;
-    return [{ item, snippet: snippet.slice(0, 190), showEvidence: !!evidence }];
-  });
-}
-
-type MemoryResult = ReturnType<typeof searchMemories>[number];
-type MemoryView = "list" | "table";
-const VIEW_KEY = "nexbot.memoryView";
-const KIND_TONE: Record<MemoryLibraryItem["kind"], TagTone> = { core: "ink", topic: "violet", fact: "amber", experience: "teal", document: "blue" };
-const MEMORY_SORT: Record<"title" | "kind" | "owner" | "origin" | "updated", (row: MemoryResult) => SortValue> = {
-  title: ({ item }) => item.title,
-  kind: ({ item }) => types[item.kind].label,
-  owner: ({ item }) => scopeText(item),
-  origin: ({ item }) => item.origin === "core" ? undefined : origins[item.origin],
-  updated: ({ item }) => item.updatedAt,
-};
-
-// The table view needs room for its columns; narrower screens keep the list.
-const wideQuery = "(min-width: 900px)";
-const subscribeWide = (onChange: () => void) => {
-  const query = window.matchMedia?.(wideQuery);
-  query?.addEventListener("change", onChange);
-  return () => query?.removeEventListener("change", onChange);
-};
-const useWideLibrary = () => useSyncExternalStore(subscribeWide, () => window.matchMedia?.(wideQuery).matches ?? false);
-
-function OwnerTags({ item }: { item: MemoryLibraryItem }) {
-  if (item.scope === "workspace") return <Tag tone="green">工作区共享</Tag>;
-  return <span className="rt-tags">
-    {item.scope === "restricted" && <Tag tone="rose">受限</Tag>}
-    {item.assistants.map(name => <Tag key={name} tone="gray"><span translate="no">{name}</span></Tag>)}
-  </span>;
-}
-
-/** All memories as rows (§9.7): sortable by title, type, owner, source and date; a row opens beside the table. */
-function MemoryTable({ results, currentId, query, open }: {
-  results: readonly MemoryResult[]; currentId?: string; query: string; open(id: string, from: HTMLButtonElement): void;
-}) {
-  const { sorted, sort, toggle } = useSortedRows(results, MEMORY_SORT);
-  const pending = results.filter(({ item }) => item.pending).length;
-  return <div className="library-list library-table" role="region" aria-label="记忆表格">
-    <table className="records-table">
-      <thead><tr>
-        <th className="rt-num" aria-label="序号">#</th>
-        <SortHeader label="标题" column="title" sort={sort} toggle={toggle}/>
-        <SortHeader label="类型" column="kind" sort={sort} toggle={toggle}/>
-        <SortHeader label="归属" column="owner" sort={sort} toggle={toggle}/>
-        <SortHeader label="来源" column="origin" sort={sort} toggle={toggle}/>
-        <SortHeader label="更新" column="updated" sort={sort} toggle={toggle} numeric/>
-      </tr></thead>
-      <tbody>{sorted.map(({ item }, index) => {
-        const { label, icon: Icon } = types[item.kind];
-        return <tr key={item.id} aria-selected={item.id === currentId} onClick={event => {
-          const button = event.currentTarget.querySelector<HTMLButtonElement>(".rt-title");
-          if (button) open(item.id, button);
-        }}>
-          <td className="rt-num">{index + 1}</td>
-          <td><button type="button" className="rt-title" onClick={event => { event.stopPropagation(); open(item.id, event.currentTarget); }}>
-            <Icon size={14} aria-label={label}/><span translate="no"><Highlight text={item.title} query={query}/></span>
-            {item.scope === "restricted" && <LockKeyhole size={12} aria-label="受限"/>}
-          </button></td>
-          <td><Tag tone={KIND_TONE[item.kind]}>{label}</Tag></td>
-          <td><OwnerTags item={item}/></td>
-          <td>{item.origin === "core" ? null : <Tag tone="gray">{origins[item.origin]}</Tag>}</td>
-          <td className="num"><time title={fullDate.format(item.updatedAt)}>{shortDate.format(item.updatedAt)}</time></td>
-        </tr>;
-      })}</tbody>
-      <tfoot><tr><td colSpan={6}>共 <strong>{results.length}</strong> 条{pending ? ` · 待整理 ${pending} 条` : ""}</td></tr></tfoot>
-    </table>
-  </div>;
-}
-
-function MemoryBrowser({ controls, onBack, onSettings, revision, target, checkAccess }: {
-  controls: LibraryControls; onBack(): void; onSettings(): void; revision: number; target?: MemoryTarget; checkAccess(error: unknown): boolean;
-}) {
-  const [snapshot, setSnapshot] = useState<MemoryLibrarySnapshot>();
-  const [attempt, setAttempt] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<Filter>(target?.pending ? "pending" : "all");
-  const [selectedId, setSelectedId] = useState("");
-  const wide = useWideLibrary();
-  const [viewChoice, setViewChoice] = useState<MemoryView>(() => { try { return localStorage.getItem(VIEW_KEY) === "table" ? "table" : "list"; } catch { return "list"; } });
-  const view: MemoryView = wide ? viewChoice : "list";
-  const chooseView = (next: MemoryView) => { setViewChoice(next); try { localStorage.setItem(VIEW_KEY, next); } catch { /* private mode */ } };
-  const backButton = useRef<HTMLButtonElement>(null);
-  const lastOpened = useRef<HTMLButtonElement>(null);
-  const input = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    setLoading(true);
-    setError("");
-    void api<MemoryLibrarySnapshot>("memory/library", undefined, signal).then(value => {
-      if (!signal.aborted) setSnapshot(value);
-    }).catch((failure: unknown) => {
-      if (signal.aborted || checkAccess(failure)) return;
-      setSnapshot(undefined);
-      setError(userErrorText(failure, "知识库读取失败"));
-    }).finally(() => { if (!signal.aborted) setLoading(false); });
-    return () => controller.abort();
-  }, [revision, attempt, checkAccess]);
-
-  const results = useMemo(() => searchMemories(snapshot?.items ?? [], filter, query), [snapshot, filter, query]);
-  const selected = results.find(({ item }) => item.id === selectedId);
-  const current = selected ?? results[0];
-  const refresh = () => setAttempt(value => value + 1);
-  const changeQuery = (value: string) => { setQuery(value); setSelectedId(""); };
-  const reset = () => { changeQuery(""); setFilter("all"); input.current?.focus(); };
-  const backLabel = target?.fromReply ? "返回对话" : target?.itemId ? "搜索结果" : target ? "返回书架" : "返回 NexBot";
-
-  useLayoutEffect(() => {
-    if (selectedId) backButton.current?.focus();
-    else if (lastOpened.current) {
-      lastOpened.current.focus({ preventScroll: true });
-      lastOpened.current = null;
-    }
-  }, [selectedId]);
-  const detail = useRef<HTMLElement>(null);
-  const detailReady = !!target?.itemId && !!snapshot;
-  useLayoutEffect(() => {
-    if (detailReady) detail.current?.querySelector("mark")?.scrollIntoView?.({ block: "center" });
-  }, [detailReady]);
-  useLibraryControls(controls, !target?.itemId, () => {
-    if (selected && backButton.current?.offsetWidth) setSelectedId("");
-    else if (query) changeQuery("");
-    else return false;
-    return true;
-  }, () => input.current?.focus());
-
-  if (target?.itemId) {
-    const item = snapshot?.items.find(entry => entry.id === target.itemId);
-    return <article className="library-page lib-single" ref={detail}>
-      <button type="button" className="lib-link" onClick={onBack}><ArrowLeft size={17}/>{backLabel}</button>
-      {item ? <MemoryPage item={item} showEvidence query={target.query}/> :
-        <LibraryStatus error={error} retry={refresh} empty={!loading ? "记忆已失效" : undefined}/>}
-    </article>;
-  }
-  return <div className="library-layout" data-reading={!!selected} data-view={view}>
-    <div className="library-tools">
-      <div className="library-title">
-        <button type="button" className="icon-button" aria-label={backLabel} title={backLabel} onClick={onBack}><ArrowLeft size={18}/></button>
-        <h1>{target ? "全部记忆" : "知识库"}</h1>
-        {snapshot && <span role="status">{results.length} 条</span>}
-        {wide && <span className="library-view"><SegmentedControl label="记忆视图" value={view} onChange={chooseView} options={[
-          { value: "list", label: <List size={15} aria-hidden="true"/>, ariaLabel: "列表", title: "列表" },
-          { value: "table", label: <Table2 size={15} aria-hidden="true"/>, ariaLabel: "表格", title: "表格" },
-        ]}/></span>}
-        <button type="button" className="icon-button library-refresh" aria-label="刷新知识库" title="刷新知识库" disabled={loading} onClick={refresh}><RefreshCw size={16}/></button>
-        <button type="button" className="icon-button" aria-label="长期记忆设置" title="长期记忆设置" onClick={onSettings}><Settings size={17}/></button>
-      </div>
-      {snapshot && !snapshot.enabled && <button type="button" className="library-disabled" onClick={onSettings}>长期记忆已关闭</button>}
-      <div className="library-search">
-        <Search size={16} aria-hidden="true"/>
-        <input ref={input} value={query} placeholder="搜索记忆" autoComplete="off" aria-label="搜索记忆" onChange={event => changeQuery(event.target.value)} maxLength={200}/>
-        {query && <button type="button" className="icon-button" aria-label="清空搜索" onClick={() => { changeQuery(""); input.current?.focus(); }}><X size={15}/></button>}
-      </div>
-      <div className="library-filters" role="group" aria-label="记忆类型">
-        {(Object.keys(filters) as Filter[]).filter(key => key !== "pending" || target).map(key => <button key={key} type="button" aria-pressed={filter === key} onClick={() => {
-          setFilter(key); setSelectedId("");
-        }}>{filters[key]}</button>)}
-      </div>
-    </div>
-    {view === "table" ? <MemoryTable results={results} currentId={current?.item.id} query={query}
-      open={(id, from) => { lastOpened.current = from; setSelectedId(id); }}/> :
-    <div className="library-list" key={`${filter}:${query}`} role="group" aria-label="记忆列表" aria-busy={loading}>
-      {results.map(({ item, snippet }) => {
-        const { label, icon: Icon } = types[item.kind];
-        return <button type="button" key={item.id} className="library-item" aria-current={current.item.id === item.id ? "true" : undefined}
-          onClick={event => { lastOpened.current = event.currentTarget; setSelectedId(item.id); }}>
-          <span className="library-item-heading">
-            <Icon size={15} aria-label={label}/><strong translate="no"><Highlight text={item.title} query={query}/></strong>
-            {item.scope === "restricted" && <LockKeyhole size={13} aria-label="受限"/>}
-            <time title={fullDate.format(item.updatedAt)}>{shortDate.format(item.updatedAt)}</time>
-          </span>
-          <span className="library-snippet" translate="no"><Highlight text={snippet} query={query}/></span>
-        </button>;
-      })}
-    </div>}
-    {current ? <article className="library-page" key={current.item.id} aria-label={current.item.title}>
-      <button type="button" className="library-back" ref={backButton} onClick={() => setSelectedId("")}><ChevronLeft size={18}/>记忆列表</button>
-      <MemoryPage item={current.item} showEvidence={current.showEvidence} query={query}/>
-    </article> : <LibraryStatus error={error} retry={refresh} empty={loading ? undefined : snapshot?.items.length ? "没有匹配的记忆" : "还没有保存的记忆"}>
-      {!!snapshot?.items.length && <button type="button" onClick={reset}>查看全部</button>}
-    </LibraryStatus>}
-  </div>;
-}
-
-function MemoryPage({ item, showEvidence, query }: { item: MemoryLibraryItem; showEvidence: boolean; query?: string }) {
-  const { icon: Icon, label } = types[item.kind];
-  return <div className="library-paper">
-    <div className="library-type"><Icon size={16}/>{label}</div>
-    <h2 translate="no"><Highlight text={item.title} query={query}/></h2>
-    <div className="library-meta">
-      {item.origin !== "core" && <span>{origins[item.origin]}</span>}
-      <span>{item.scope === "restricted" && <LockKeyhole size={13}/>}{scopeText(item)}</span>
-      <time>更新于 {fullDate.format(item.updatedAt)}</time>
-    </div>
-    <div className="library-text" translate="no"><Highlight text={item.content} query={query}/></div>
-    {item.evidence.length > 0 && <details className="library-evidence" key={String(showEvidence)} open={showEvidence}>
-      <summary>相关片段 <span>{item.evidence.length}</span></summary>
-      {item.evidence.map((part, index) => <div key={index}>
-        <div className="library-meta"><span>{origins[part.origin]}</span><span>{part.assistant}</span><time>{fullDate.format(part.updatedAt)}</time></div>
-        <div className="library-text" translate="no"><Highlight text={part.content} query={query}/></div>
-      </div>)}
-    </details>}
-  </div>;
 }

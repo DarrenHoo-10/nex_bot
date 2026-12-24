@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { botMessagePreview, unreadBotMessage } from "./bot-notifications.ts";
 import { createPersonalApp } from "./index.ts";
 import { KnowledgeReminders } from "./knowledge-reminders.ts";
@@ -38,6 +38,30 @@ async function fixture() {
 }
 
 describe("private knowledge reminders", () => {
+  it("mutes an entire kind, preserves encrypted filters across older saves and can unmute", async () => {
+    const { add, store, reminders, enable } = await fixture();
+    add("待验收", 8, "review");
+    add("待验收二", 9, "review");
+    add("普通任务", 8);
+    const view = reminders.update({ ...enable, focus: "验收", muted: "草案", useTopics: false }, morning);
+    const target = view.items.find(item => item.kind === "review")!;
+    const action = { key: target.key, version: view.version, action: "mute-kind" };
+    const muted = reminders.update(action, morning);
+    expect(muted.items.map(item => item.kind)).toEqual(["todo"]);
+    expect(() => reminders.update(action, morning)).toThrow("提醒已变化");
+    const old = { ...enable, version: muted.version };
+    for (const mutedKinds of ["review", ["unknown"], ["todo", "todo"], null]) {
+      expect(() => reminders.update({ ...old, mutedKinds }, morning)).toThrow("提醒类别无效");
+    }
+    const saved = reminders.update(old, morning);
+    expect(saved).toMatchObject({ mutedKinds: ["review"], focus: "验收", muted: "草案", useTopics: false });
+    expect(store.get("SELECT value_json FROM user_preferences WHERE key='memory.reminders'")!.value_json).not.toContain("mutedKinds");
+    expect(await reminders.tick(allowed, () => morning)).toBe(false);
+    const restored = reminders.update({ ...enable, version: saved.version, mutedKinds: [] }, morning);
+    expect(restored.items).toHaveLength(3);
+    expect(await reminders.tick(allowed, () => morning)).toBe(true);
+  });
+
   it("defaults off, rechecks owner and time, suppresses closed work and deduplicates across schedulers", async () => {
     const { app, store, reminders, enable, add, botId, shelf } = await fixture();
     add("秘密标题", 7);
@@ -335,5 +359,29 @@ describe("knowledge discovery and review", () => {
     store.run("UPDATE assistant_memory_settings SET enabled=1 WHERE bot_id=?", botId);
     app.runtime.memory.remove(String(documentId), 1);
     expect(shelf.insightSources(botId, true)).toEqual([]);
+  });
+
+  it("skips insight computation and daily audit writes when connection or audit is muted", async () => {
+    const { app, enable, store } = await fixture();
+    const insightSources = vi.fn((_botId: string, _useTopics: boolean) => [pinned, recent, saved]);
+    const r = new KnowledgeReminders(store, {
+      savedChanges: () => [], reminderTopics: () => ["NexBot"], insightSources,
+    }, app.agents);
+
+    const mutedConn = r.update({ ...enable, discover: true, audit: false, focus: "发布", mutedKinds: ["connection"] }, morning);
+    expect(mutedConn.items).toEqual([]);
+    expect(await r.tick(allowed, () => morning)).toBe(false);
+    expect(insightSources).not.toHaveBeenCalled();
+
+    const mutedAudit = r.update({ ...enable, version: mutedConn.version, discover: false, audit: true, mutedKinds: ["audit"] }, morning);
+    expect(mutedAudit.items).toEqual([]);
+    expect(await r.tick(allowed, () => morning)).toBe(false);
+    expect(insightSources).not.toHaveBeenCalled();
+    expect(store.all("SELECT id FROM audit_records WHERE action='memory.library.review'")).toEqual([]);
+
+    const auditOnly = r.update({ ...enable, version: mutedAudit.version, discover: true, audit: true, focus: "发布", mutedKinds: ["connection"] }, morning);
+    expect(auditOnly.items.map(item => item.kind)).toEqual(["audit"]);
+    expect(insightSources).toHaveBeenCalled();
+    expect(insightSources.mock.calls.every(call => call[1] === false)).toBe(true);
   });
 });

@@ -83,7 +83,7 @@
 
 .na-stage .cli-app .na-request-modal-title {
   font-size: 13.5px;
-  font-weight: 620;
+  font-weight: 600;
   color: var(--na-ink);
   white-space: nowrap;
   overflow: hidden;
@@ -99,7 +99,7 @@
   color: var(--na-muted);
   font: inherit;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
@@ -148,7 +148,7 @@
   color: var(--na-muted);
   font: inherit;
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 500;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -267,7 +267,7 @@
 
 .na-stage .cli-app .na-request-detail-head strong {
   font-size: 14px;
-  font-weight: 620;
+  font-weight: 600;
   color: var(--na-ink);
 }
 
@@ -376,7 +376,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 560;
+  font-weight: 500;
 }
 
 .na-stage .cli-app .na-request-minimized-cta {
@@ -385,7 +385,7 @@
   border-radius: 9999px;
   background: var(--na-accent-solid);
   color: var(--on-solid);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
 }
 

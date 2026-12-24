@@ -38,7 +38,7 @@ struct ComposerView: View {
     @Binding var quote: QuoteDraft?
     @Binding var notes: [CliNote]
     @Binding var menu: ComposerMenu?
-    @FocusState.Binding var composerFocused: Bool
+    @Binding var composerFocused: Bool
     var hideCompanions: Bool = false
     @Environment(Navigation.self) private var nav
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -49,6 +49,7 @@ struct ComposerView: View {
     @State private var showMentionsDismissed = false
     @State private var showFiles = false
     @State private var showPhotos = false
+    @State private var showPhotoTray = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var exportFile: SharedFile?
     @State private var exporting = false
@@ -179,7 +180,7 @@ struct ComposerView: View {
                         IOSComposerTextView(
                             prompt: conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…",
                             text: $conversation.draft,
-                            isFocused: Binding(get: { composerFocused }, set: { composerFocused = $0 }),
+                            isFocused: $composerFocused,
                             input: composerInput,
                             fontSize: 14,
                             lineLimitRange: 1...6,
@@ -200,7 +201,7 @@ struct ComposerView: View {
                         )
                             .padding(.horizontal, 14).padding(.vertical, 10)
                             .layoutPriority(1)
-                            .accessibilityLabel("发送给 Agent 的消息")
+                            .accessibilityLabel("发送给助手的消息")
                             .onChange(of: conversation.draft) { _, _ in
                                 showMentionsDismissed = false
                                 menu = nil
@@ -220,7 +221,7 @@ struct ComposerView: View {
                                 Image(systemName: "plus")
                                     .font(.system(size: 17, weight: .medium))
                                     .foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 34, height: 34).hitSlop()
                                     .background(
                                         menu == .add ? Theme.wash : Color.clear,
                                         in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
@@ -241,6 +242,34 @@ struct ComposerView: View {
                             }
                             Spacer(minLength: 4)
 
+                            Button {
+                                if conversation.replyJob != nil {
+                                    actionError = "回复后台任务时不能附带文件"
+                                    return
+                                }
+                                actionError = nil
+                                menu = nil
+                                if !showPhotoTray {
+                                    composerFocused = false
+                                }
+                                withAnimation(IOSToneMotion.animation(IOSToneMotion.overlay, reduceMotion: reduceMotion)) {
+                                    showPhotoTray.toggle()
+                                }
+                            } label: {
+                                Image(systemName: "photo")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(showPhotoTray ? Theme.brand : Theme.muted)
+                                    .frame(width: 34, height: 34).hitSlop()
+                                    .background(
+                                        showPhotoTray ? Theme.brand.opacity(0.12) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                            }
+                            .chatPress(.icon)
+                            .disabled(conversation.isSending || conversation.isUploadingAttachments)
+                            .accessibilityLabel("选择图片")
+
                             if bot?.isExternalBot != true {
                                 ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
                                     .fixedSize()
@@ -258,8 +287,29 @@ struct ComposerView: View {
                 }
             }
             .messageComposerSurface(focused: composerFocused, dictation: dictation)
-            .onChange(of: [botID, conversation.replyJob?.id ?? ""]) { dictation.cancel() }
+            .onChange(of: [botID, conversation.replyJob?.id ?? ""]) {
+                dictation.cancel()
+                showPhotoTray = false
+            }
+            .onChange(of: composerFocused) { _, focused in
+                if focused { showPhotoTray = false }
+            }
+            .onChange(of: menu) { _, next in
+                if next != nil { showPhotoTray = false }
+            }
             .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID), hidden: hideCompanions))
+            if showPhotoTray {
+                InlinePhotoTray(
+                    maxCount: max(0, ChatAttachment.maxCount - conversation.attachments.count),
+                    disabled: conversation.isSending || conversation.isUploadingAttachments,
+                    onSend: { photos in
+                        Task { await sendPickedPhotos(photos) }
+                    },
+                    onError: { actionError = $0 },
+                    onClose: { showPhotoTray = false }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .animation(IOSToneMotion.animation(IOSToneMotion.overlay, reduceMotion: reduceMotion), value: menu)
@@ -448,7 +498,7 @@ struct ComposerView: View {
             Rectangle().fill(Theme.identityAccent).frame(width: 3)
             Text("回复后台任务：\(job.title)").font(.caption.weight(.semibold)).foregroundStyle(Theme.identityAccent).lineLimit(1)
             Spacer(minLength: 4)
-            Button { conversation.replyJob = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
+            Button { conversation.replyJob = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28).hitSlop() }
                 .chatPress(.icon).accessibilityLabel("取消回复")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
@@ -464,7 +514,7 @@ struct ComposerView: View {
                 Text(quote.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
             }
             Spacer(minLength: 4)
-            Button { self.quote = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
+            Button { self.quote = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 28, height: 28).hitSlop() }
                 .chatPress(.icon).accessibilityLabel("取消引用")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
@@ -480,7 +530,7 @@ struct ComposerView: View {
                         workspace.avatar(of: bot, size: 26)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("@\(bot.name)").font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Text(bot.instructions.isEmpty ? "同伴 Agent" : bot.instructions).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                            Text(bot.instructions.isEmpty ? "同伴助手" : bot.instructions).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
                         }
                         Spacer()
                     }
@@ -491,7 +541,7 @@ struct ComposerView: View {
         }
         .iosToneFloatingSurface(radius: IOSToneRadius.lg)
         .transition(menuTransition)
-        .accessibilityElement(children: .contain).accessibilityLabel("提及同伴 Agent")
+        .accessibilityElement(children: .contain).accessibilityLabel("提及同伴助手")
     }
 
     private func heading(_ text: String) -> some View {
@@ -628,6 +678,23 @@ struct ComposerView: View {
         for (index, provider) in providers.enumerated() {
             guard let picture = await Self.pastedPicture(provider) else { actionError = "剪贴板里没有可用的图片"; continue }
             await conversation.addAttachment(name: "粘贴的图片-\(Int(Date().timeIntervalSince1970))-\(index + 1).\(picture.ext)", data: picture.data)
+        }
+    }
+
+    private func sendPickedPhotos(_ photos: [InlinePickedPhoto]) async {
+        guard !photos.isEmpty else { return }
+        if conversation.replyJob != nil {
+            actionError = "回复后台任务时不能附带文件"
+            return
+        }
+        actionError = nil
+        for photo in photos {
+            await conversation.addAttachment(name: photo.name, data: photo.data)
+        }
+        if !conversation.isUploadingAttachments,
+           conversation.attachments.allSatisfy({ $0.errorMessage == nil && !$0.isUploading }),
+           canSend {
+            await send()
         }
     }
 
@@ -798,7 +865,7 @@ struct ComposerView: View {
                 }
             }
             Button { conversation.removeAttachment(file) } label: {
-                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted).frame(width: 24, height: 24)
+                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted).frame(width: 24, height: 24).hitSlop()
             }
             .chatPress(.icon).disabled(conversation.isSending)
             .accessibilityLabel("移除 \(file.name)")

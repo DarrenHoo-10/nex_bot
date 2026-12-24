@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 import NexClientKit
 
 struct NativeGroupRules: Codable, Equatable, Sendable {
@@ -36,6 +37,11 @@ struct NativeGroupMessage: Decodable, Identifiable, Equatable, Sendable {
     let files: [NativeGroupFile]
     let createdAt: Double?
 
+    /// The same message with only the words being answered, for the quote line.
+    func quoting(_ text: String) -> Self {
+        Self(id: id, author: author, content: text, route: route, note: note, seq: seq, senderId: senderId, quoteId: quoteId, mentions: mentions, files: files, createdAt: createdAt)
+    }
+
     var date: Date? { createdAt.flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil } }
 }
 
@@ -45,11 +51,15 @@ struct NativeGroupDelivery: Decodable, Identifiable, Equatable, Sendable {
     var open: Bool { working || ["paused", "needs_reconciliation", "awaiting_approval", "waiting"].contains(status) }
 }
 
+/// The lead wants to put Agents to work here, and external Bots that read this group make it the owner's call.
+struct NativeGroupConsent: Decodable, Equatable, Sendable { let botId: String; let externalIds: [String] }
+
 struct NativeGroupHistory: Decodable, Equatable, Sendable {
     let group: NativeGroup
     var messages: [NativeGroupMessage]
     let deliveries: [NativeGroupDelivery]
     let manualOnly, hasMore: Bool
+    let dispatchConsent: NativeGroupConsent?
 }
 
 struct NativeGroupTarget: Identifiable {
@@ -119,24 +129,74 @@ struct NativeGroupAvatar: View {
     }
 }
 
+/// Group names, group messages and private messages share one search footer per directory.
+@MainActor @Observable
+final class GroupSearch {
+    fileprivate struct Key: Equatable {
+        let core: String?
+        let boot: String?
+        let epoch: Int?
+        let query: String
+        let retry: Int
+    }
+
+    fileprivate var listKey: Key?
+    fileprivate var messageKey: Key?
+    fileprivate var groups: [NativeGroup]?
+    fileprivate var hits: [GroupHit]?
+    fileprivate var listFailed = false
+    fileprivate var messagesFailed = false
+    private var retryCount = 0
+
+    fileprivate func key(_ sync: SyncIdentity?, query: String = "") -> Key {
+        Key(core: sync?.coreId, boot: sync?.bootId, epoch: sync?.privacyEpoch, query: query, retry: retryCount)
+    }
+
+    fileprivate func matchingGroups(_ query: String) -> [NativeGroup] {
+        (groups ?? []).filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+    }
+
+    struct Status {
+        let isLoading: Bool
+        let isEmpty: Bool
+        let error: String?
+    }
+
+    func status(for search: ConversationSearch, sync: SyncIdentity?) -> Status {
+        let current = listKey == key(sync) && messageKey == key(sync, query: search.query)
+        let failed = current && (listFailed || messagesFailed)
+        let ready = current && groups != nil && hits != nil
+        let error = search.error ?? (failed ? "群聊搜索失败" : nil)
+        return Status(
+            isLoading: error == nil && (search.isLoading || !ready),
+            isEmpty: search.isEmpty && ready && !failed && hits?.isEmpty == true && matchingGroups(search.query).isEmpty,
+            error: error
+        )
+    }
+
+    func retry(_ search: ConversationSearch) {
+        if listFailed || messagesFailed { retryCount += 1 }
+        if search.error != nil { Task { await search.retry() } }
+    }
+}
+
 struct NativeGroupRows: View {
     let workspace: WorkspaceStore
     var query = ""
     var collapsed = false
     var scrollSearch = false
     let select: (NativeGroupTarget) -> Void
-    @State private var groups: [NativeGroup] = []
-    @State private var hits: [GroupHit] = []
-    @State private var listedCore: String?
+    @Environment(GroupSearch.self) private var search
 
-    private struct SearchKey: Equatable { let core: String?, query: String }
-
-    private var visible: [NativeGroup] { groups.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) } }
+    private var listKey: GroupSearch.Key { search.key(workspace.sync) }
+    private var messageKey: GroupSearch.Key { search.key(workspace.sync, query: query) }
+    private var visible: [NativeGroup] { search.listKey == listKey ? search.matchingGroups(query) : [] }
+    private var hits: [GroupHit] { search.messageKey == messageKey ? search.hits ?? [] : [] }
 
     private var rows: some View {
         VStack(alignment: collapsed ? .center : .leading, spacing: 4) {
             if !visible.isEmpty && !collapsed {
-                Text("群组").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text("群组").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.muted)
             }
             ForEach(visible) { group in
                 Button { select(.init(id: group.id)) } label: {
@@ -145,10 +205,12 @@ struct NativeGroupRows: View {
                         if !collapsed {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group.name).lineLimit(1)
-                                Text(group.archived ? "已归档" : group.preview.replacing(/[*_`#>]+/, with: "")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                let work = group.archived ? nil : workspace.collaborationLine(.group(group.id))
+                                Text(group.archived ? "已归档" : work?.text ?? group.preview.replacing(/[*_`#>]+/, with: "")).font(Theme.font(12))
+                                    .foregroundStyle(work?.waiting == true ? AnyShapeStyle(Theme.approval) : AnyShapeStyle(Theme.muted)).lineLimit(1)
                             }
                             Spacer(minLength: 0)
-                            if group.unread > 0 { Text("\(group.unread)").font(.caption).foregroundStyle(Theme.brand) }
+                            if group.unread > 0 { Text("\(group.unread)").font(Theme.font(12)).foregroundStyle(Theme.brand) }
                         }
                     }
                     .padding(.horizontal, collapsed ? 4 : 8)
@@ -162,10 +224,12 @@ struct NativeGroupRows: View {
             ForEach(hits) { hit in
                 Button { select(.init(id: hit.groupId, seq: hit.seq)) } label: {
                     HStack(spacing: 8) {
-                        if let group = groups.first(where: { $0.id == hit.groupId }) { NativeGroupAvatar(workspace: workspace, members: group.memberIds) }
+                        if let group = search.groups?.first(where: { $0.id == hit.groupId }) {
+                            NativeGroupAvatar(workspace: workspace, members: group.memberIds)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(hit.name).lineLimit(1)
-                            Text(hit.content).font(.caption).lineLimit(2).foregroundStyle(.secondary)
+                            Text(hit.content).font(Theme.font(12)).lineLimit(2).foregroundStyle(Theme.muted)
                         }
                         Spacer(minLength: 0)
                     }
@@ -191,29 +255,42 @@ struct NativeGroupRows: View {
                 }
             } else { rows }
         }
-        .task(id: workspace.sync?.coreId) {
-            // Coming back from a chat restarts this task; only another Core makes the rows on screen wrong.
-            guard let core = workspace.sync?.coreId else { return }
-            if listedCore != core { groups = []; listedCore = core }
+        .task(id: listKey) {
+            if search.listKey != listKey {
+                search.listKey = listKey
+                search.groups = nil
+                search.listFailed = false
+            }
+            guard listKey.core != nil else { return }
             repeat {
                 do {
                     let next = try await groupRequest(workspace, "list", [:], as: GroupListing.self).groups
                     try Task.checkCancellation()
-                    if groups != next { groups = next }
-                } catch { if Task.isCancelled { return } }
+                    if search.groups != next { search.groups = next }
+                    search.listFailed = false
+                } catch {
+                    if Task.isCancelled { return }
+                    search.listFailed = true
+                }
                 try? await Task.sleep(for: .seconds(5))
             } while !Task.isCancelled
         }
-        .task(id: SearchKey(core: workspace.sync?.coreId, query: query)) {
-            if !hits.isEmpty { hits = [] }
-            guard !query.isEmpty else { return }
-            try? await Task.sleep(for: .milliseconds(250))
+        .task(id: messageKey) {
+            search.messageKey = messageKey
+            search.hits = nil
+            search.messagesFailed = false
+            guard !query.isEmpty, messageKey.core != nil else { return }
+            try? await Task.sleep(for: ConversationSearch.debounce)
             while !Task.isCancelled {
                 do {
                     let next = try await groupRequest(workspace, "search", ["query": .string(query)], as: [GroupHit].self)
                     try Task.checkCancellation()
-                    if hits != next { hits = next }
-                } catch { if Task.isCancelled { return } }
+                    if search.hits != next { search.hits = next }
+                    search.messagesFailed = false
+                } catch {
+                    if Task.isCancelled { return }
+                    search.messagesFailed = true
+                }
                 try? await Task.sleep(for: .seconds(5))
             }
         }

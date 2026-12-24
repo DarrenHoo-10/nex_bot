@@ -21,8 +21,8 @@
 .na-stage .cli-app .cli-body:has(.na-file[data-full])>.na-side{position:absolute;inset:0;z-index:30;width:auto;box-shadow:none;border-left:0}
 .na-file-head{display:flex;align-items:center;gap:6px;min-height:50px;padding:7px 8px 7px 14px;border-bottom:1px solid var(--na-line,#d2e1d6)}
 .na-file-title{flex:1;min-width:0;display:grid}
-.na-file-title strong{font-size:13.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--na-ink,#20362b)}
-.na-file-title small{font-size:11.5px;color:var(--na-muted,#52685a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.na-file-title strong{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--na-ink,#20362b)}
+.na-file-title small{font-size:12px;color:var(--na-muted,#52685a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .na-file-mode{display:inline-flex;gap:1px;padding:2px;border:1px solid var(--na-line,#d2e1d6);border-radius:8px;background:var(--na-inset,#eff6ef)}
 .na-stage .cli-app .na-file-mode button{border:0;background:transparent;border-radius:6px;padding:3px 9px;font-size:12px;color:var(--na-muted,#52685a);cursor:pointer}
 .na-stage .cli-app .na-file-mode button[aria-pressed="true"]{background:var(--na-paper,#fff);color:var(--na-ink,#20362b);font-weight:600;box-shadow:0 1px 2px #121b1420}
@@ -61,7 +61,7 @@
 .na-file-state-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;margin-top:4px}
 .na-stage .cli-app .na-file-state-actions :is(button,a){border:1px solid var(--na-line,#d2e1d6);background:var(--na-paper,#fff);color:var(--na-ink,#20362b);border-radius:8px;padding:6px 11px;font-size:12.5px;cursor:pointer;text-decoration:none}
 .na-stage .cli-app .na-file-state-actions :is(button,a):hover{background:var(--na-inset,#eff6ef)}
-.na-file-foot{display:flex;align-items:center;gap:6px;min-height:26px;padding:4px 14px;border-top:1px solid var(--na-line,#d2e1d6);color:var(--na-muted,#52685a);font-size:11px}
+.na-file-foot{display:flex;align-items:center;gap:6px;min-height:26px;padding:4px 14px;border-top:1px solid var(--na-line,#d2e1d6);color:var(--na-muted,#52685a);font-size:12px}
 .na-file-foot span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .na-file-foot i{flex:none;width:6px;height:6px;border-radius:50%;background:#3a9a64}
 .na-file-notice{position:absolute;left:50%;bottom:38px;transform:translateX(-50%);padding:6px 12px;border-radius:8px;background:#20362b;color:#fff;font-size:12px;pointer-events:none;z-index:3}

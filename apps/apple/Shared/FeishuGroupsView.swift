@@ -411,14 +411,19 @@ private struct FeishuGroupEditor: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.subheadline.weight(.medium))
                 if let hint = options.first(where: { $0.id == selection.wrappedValue })?.hint {
-                    Text(hint).font(.caption).foregroundStyle(Theme.muted)
+                    Text(hint).font(Theme.font(12)).foregroundStyle(Theme.muted)
                 }
             }
             Spacer(minLength: 4)
-            Picker(title, selection: selection) {
-                ForEach(options, id: \.id) { option in Text(option.title).tag(option.id) }
-            }
-            .labelsHidden().pickerStyle(.menu).disabled(busy)
+            ToneSelectField(
+                label: title,
+                selection: selection,
+                options: options.map { ToneSelectOption(value: $0.id, title: $0.title, detail: $0.hint) },
+                showsLabel: false,
+                disabled: busy,
+                compact: true
+            )
+            .frame(maxWidth: 156)
         }
         .padding(.vertical, 7)
     }

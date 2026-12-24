@@ -36,6 +36,7 @@ private struct ConnectedWorkspace: View {
     }
 
     private var chatVisible: Bool {
+        guard nav.groupTarget == nil else { return false }
         if case .file? = nav.path.last { return false }
         return nav.rootTab == .bot && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
     }
@@ -238,7 +239,7 @@ private struct ConnectedWorkspace: View {
             workspace.select(botID)
         }
         AgentNotifier.shared.activeBotID = {
-            guard !nav.showMenu, nav.rootTab == .bot else { return nil }
+            guard nav.groupTarget == nil, !nav.showMenu, nav.rootTab == .bot else { return nil }
             let activeID: String?
             if nav.isSplit {
                 if nav.path.isEmpty {
@@ -267,11 +268,13 @@ private struct ConnectedWorkspace: View {
         }
         AgentNotifier.shared.onOpenBot = { botID in
             guard model.workspace === workspace else { return }
+            nav.groupTarget = nil
             nav.selectTab(.bot, target: botID)
             if workspace.selectedBotID == botID { preferences.selectedAgentID = botID }
         }
         AgentNotifier.shared.onOpenCliSession = { key in
             guard model.workspace === workspace else { return }
+            nav.groupTarget = nil
             agents.start()
             nav.selectTab(.agent, target: key)
         }

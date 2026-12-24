@@ -133,7 +133,7 @@ private enum SecretFormatting {
 
     static func actorLabel(_ actor: String) -> String {
         if actor.hasPrefix("user:") { return "本人" }
-        if actor.hasPrefix("bot:") { return "Agent \(actor.dropFirst(4).prefix(6))" }
+        if actor.hasPrefix("bot:") { return "助手 \(actor.dropFirst(4).prefix(6))" }
         if actor.hasPrefix("cli-session:") { return "NexAgent" }
         return actor
     }
@@ -974,7 +974,12 @@ struct SecretsManagementView: View {
     @State private var showDeleted = false
     @State private var expandedID: String?
     @State private var handledFocusNonce = 0
-    @State private var eventsByID: [String: [SecretEventView]] = [:]
+    private enum EventState {
+        case loading
+        case failed(String)
+        case loaded([SecretEventView])
+    }
+    @State private var eventsByID: [String: EventState] = [:]
     @State private var revealedCard: SecretCardView?
     @State private var revealingID: String?
     @State private var copyingID: String?
@@ -1219,24 +1224,33 @@ struct SecretsManagementView: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 6) {
-                    let events = eventsByID[item.id] ?? []
-                    if events.isEmpty {
-                        Text("暂无使用记录").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
-                    } else {
+                    switch eventsByID[item.id] ?? .loading {
+                    case .loading:
+                        ProgressView().controlSize(.small)
+                    case .failed(let message):
+                        HStack(spacing: 8) {
+                            Text(message).foregroundStyle(Theme.danger)
+                            Button { loadEvents(item.id) } label: {
+                                Text("重试").foregroundStyle(Theme.brand).chatHitTarget()
+                            }.buttonStyle(.plain)
+                        }.font(Theme.font(12))
+                    case .loaded(let events) where events.isEmpty:
+                        Text("暂无使用记录").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                    case .loaded(let events):
                         ForEach(events) { ev in
                             HStack(spacing: 8) {
                                 Text(SecretFormatting.eventTime(ev.createdAt))
-                                    .font(.system(size: 11, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(Theme.muted)
                                 Text(SecretFormatting.actionLabel(ev.action))
-                                    .font(Theme.font(11.5, weight: .medium))
+                                    .font(Theme.font(12, weight: .medium))
                                     .foregroundStyle(Theme.foreground)
                                 Text(SecretFormatting.actorLabel(ev.actor))
-                                    .font(Theme.font(11.5))
+                                    .font(Theme.font(12))
                                     .foregroundStyle(Theme.muted)
                                 if let sink = ev.sink, !sink.isEmpty {
                                     Text(sink)
-                                        .font(.system(size: 11, design: .monospaced))
+                                        .font(.system(size: 12, design: .monospaced))
                                         .foregroundStyle(Theme.muted)
                                 }
                                 Spacer(minLength: 0)
@@ -1277,11 +1291,7 @@ struct SecretsManagementView: View {
                let target = result.items.first(where: { $0.id == targetID }) {
                 handledFocusNonce = focusNonce
                 expandedID = target.id
-                Task {
-                    if let detail = try? await workspace.getSecret(id: target.id) {
-                        eventsByID[target.id] = detail.events
-                    }
-                }
+                loadEvents(target.id)
             }
         } catch {
             errorMessage = CoreError.wrap(error).message
@@ -1335,12 +1345,18 @@ struct SecretsManagementView: View {
             return
         }
         expandedID = item.id
+        loadEvents(item.id)
+    }
+
+    private func loadEvents(_ id: String) {
+        if case .loading? = eventsByID[id] { return }
+        eventsByID[id] = .loading
         Task {
             do {
-                let detail = try await workspace.getSecret(id: item.id)
-                eventsByID[item.id] = detail.events
+                let detail = try await workspace.getSecret(id: id)
+                eventsByID[id] = .loaded(detail.events)
             } catch {
-                errorMessage = CoreError.wrap(error).message
+                eventsByID[id] = .failed(CoreError.wrap(error).message)
             }
         }
     }
@@ -1651,7 +1667,7 @@ private struct SecretMultilineEditor: View {
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.muted)
                     .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle()).hitSlop()
             }
             .buttonStyle(.plain)
             .padding(4)

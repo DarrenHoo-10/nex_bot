@@ -70,13 +70,13 @@ struct AgentMemoryTab: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         Chip(title: "全部 (\(memories.count))", selected: scope == .all) { scope = .all }
-                        Chip(title: "仅当前 Agent", selected: scope == .bot) { scope = .bot }
+                        Chip(title: "仅当前助手", selected: scope == .bot) { scope = .bot }
                         Chip(title: "共享", selected: scope == .shared) { scope = .shared }
                     }
                 }
             }
             ForEach(shown) { memory in memoryCard(memory) }
-            Text("消息与工作记录自动保存。长期记忆可在这里维护，也可以让 Agent 帮你记住。")
+            Text("消息与工作记录自动保存。长期记忆可在这里维护，也可以让助手帮你记住。")
                 .font(.footnote).foregroundStyle(Theme.muted)
         }
     }
@@ -90,7 +90,7 @@ struct AgentMemoryTab: View {
             HStack(spacing: 8) {
                 Button("编辑") { editor = EditorTarget(memory: memory) }.buttonStyle(PillButtonStyle())
                 Spacer()
-                Button { deleting = memory } label: { Image(systemName: "trash").frame(width: 32, height: 30) }
+                Button { deleting = memory } label: { Image(systemName: "trash").frame(width: 32, height: 30).hitSlop() }
                     .iosTonePress(.icon).foregroundStyle(Theme.danger).accessibilityLabel("撤回\(memory.title)")
             }
         }
@@ -141,7 +141,7 @@ struct PreviewCard: View {
                 }
                 Spacer(minLength: 8)
                 Button(copied ? "已复制" : "复制") { copy() }.buttonStyle(PillButtonStyle())
-                Button(action: close) { Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).frame(width: 30, height: 30) }
+                Button(action: close) { Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).frame(width: 30, height: 30).hitSlop() }
                     .buttonStyle(.plain).foregroundStyle(Theme.muted).accessibilityLabel("关闭预览")
             }
             if item.isTool {
@@ -200,7 +200,7 @@ struct MemoryWorkbench: View {
                 if busy { ProgressView() }
             }
             .disabled(trimmed.isEmpty || busy)
-            Text("只检索当前 Agent 的私有记忆与共享记忆。综合会调用你配置的模型。").font(.footnote).foregroundStyle(Theme.muted)
+            Text("只检索当前助手的私有记忆与共享记忆。综合会调用你配置的模型。").font(.footnote).foregroundStyle(Theme.muted)
             if let status { Text(status).font(.footnote.weight(.medium)).accessibilityAddTraits(.updatesFrequently) }
             ForEach(facts) { fact in factCard(fact) }
             ForEach(answers) { answer in answerCard(answer) }

@@ -5,6 +5,7 @@ import { AssistantMemory } from './assistant-memory.ts';
 import { reviewDeletionSources } from './deleted-message-sources.ts';
 import { documentVisibleSql, dropVectors, lexicalHits, sourceRow } from './retrieval-index.ts';
 import { CoreMemory } from './core-memory.ts';
+import { invalidateTaskRecalls } from './recall-schema.ts';
 import type { Retrieval, RetrievalResult } from './retrieval.ts';
 import type { Audience } from './memory-scope.ts';
 import { looksSecret } from '../../shared/secrets.ts';
@@ -177,6 +178,7 @@ export class MemoryModule {
       if (existing?.book_id) this.kb.syncBookAfterDocumentChange(String(existing.book_id), documentId, true);
       // Retract any workspace_memories mirrored from this document (and their full supersede chains)
       retractWorkspaceMemoriesTx(this.store, findDocMirrorMemoryIds(this.store, documentId), "delete");
+      invalidateTaskRecalls(this.store, [`memory:${documentId}`]);
       this.store.audit("memory.delete", "memory", documentId, { expectedVersion });
     });
   }
@@ -231,7 +233,7 @@ export class MemoryModule {
   async reflect(botId: string, query: string, taskId?: string) {
     query = text(query, 1000);
     const policy = this.store.get("SELECT * FROM bot_policies WHERE bot_id=?", botId);
-    if (!policy || !policyTools(policy).includes("memory.search") || (taskId && this.store.get("SELECT bot_id FROM tasks WHERE id=? AND ended_at IS NULL", taskId)?.bot_id !== botId)) throw new Error("该 Agent 无权综合记忆");
+    if (!policy || !policyTools(policy).includes("memory.search") || (taskId && this.store.get("SELECT bot_id FROM tasks WHERE id=? AND ended_at IS NULL", taskId)?.bot_id !== botId)) throw new Error("该助手无权综合记忆");
     if(this.personal.settings(botId).version) return this.personal.reflect(botId,query,taskId);
     return {status:'disabled',answers:[]};
   }

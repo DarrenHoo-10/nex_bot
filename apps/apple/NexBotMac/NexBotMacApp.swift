@@ -7,11 +7,11 @@ enum InspectorTab: String, CaseIterable { case work = "工作", settings = "设�
 
 /// Categories of the Settings window. Raw values double as the `@AppStorage("nexbot.settingsCategory")` value.
 enum SettingsCategory: String, CaseIterable {
-    case general = "通用", account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case general = "通用", account = "账号与登录设备", model = "模型", library = "知识库", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     static let storageKey = "nexbot.settingsCategory"
     var icon: String {
         switch self {
-        case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
+        case .general: "slider.horizontal.3"; case .account: "person"; case .model: "key"; case .library: "books.vertical"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
         }
     }
 }
@@ -154,6 +154,7 @@ final class TerminationCoordinator {
 /// - Update install & OS logout/shutdown detach GUI IPC non-interactively without prompting (§4.2).
 @MainActor
 final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
+    weak var model: AppModel?
     private var powerOffObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -203,20 +204,51 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    private func drainLibraryDeletions(timeout: Duration = .seconds(2.5)) async {
+        guard let queue = model?.workspace?.libraryDeletions, queue.hasPendingWork else { return }
+        queue.flush()
+        let drainTask = Task { @MainActor in
+            await queue.drain()
+        }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await drainTask.value
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
+        drainTask.cancel()
+    }
+
+    // Only enter this path once quitting is confirmed. Let a staged deletion
+    // finish before AppKit tears down URLSession, bounded so slow networks never block logout/updates.
+    private func finishQuit(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let queue = model?.workspace?.libraryDeletions, queue.hasPendingWork else { return .terminateNow }
+        queue.flush()
+        Task { @MainActor in
+            await self.drainLibraryDeletions()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let reason = TerminationCoordinator.shared.consumeReason()
         if reason == .appUpdateInstall || reason == .systemLogout {
             // Non-interactive GUI-only detach: NEVER prompt and NEVER kill background Daemon (§4.2).
             FloatingPanelController.shared.close()
             LocalDeviceController.shared.detachForGuiExit()
-            return .terminateNow
+            return finishQuit(sender)
         }
 
         let device = LocalDeviceController.shared
         guard device.hasActiveSessionOrBackgroundDaemon() else {
             FloatingPanelController.shared.close()
             device.detachForGuiExit()
-            return .terminateNow
+            return finishQuit(sender)
         }
 
         // Interactive user quit: ask BEFORE detaching or mutating state; Cancel has ZERO side effects (§4.2).
@@ -234,9 +266,10 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
         case .alertFirstButtonReturn:
             FloatingPanelController.shared.close()
             device.detachForGuiExit()
-            return .terminateNow
+            return finishQuit(sender)
         case .alertSecondButtonReturn:
             Task { @MainActor in
+                await self.drainLibraryDeletions()
                 let result = await device.stopAllAndVerify(timeout: 25, clearSession: false)
                 if result.verified {
                     FloatingPanelController.shared.close()
@@ -316,6 +349,7 @@ struct NexBotMacApp: App {
                 .preferredColorScheme(preferredScheme)
                 .task {
                     guard !LaunchOptions.current.daemonAgent else { return }
+                    appDelegate.model = model
                     guard await MacLaunchGate.shared.waitForNormalLaunch() else { return }
                     // S3.07 / S3.34: Strictly recover any pending/interrupted update handoff BEFORE normal `device.attach` / `model.start`.
                     _ = await AppUpdater.shared.runStartupHandoffGate(forceRetry: false) {

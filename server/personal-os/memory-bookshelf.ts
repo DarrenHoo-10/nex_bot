@@ -1,5 +1,6 @@
+import { pageResolver, withoutWikiMarkup } from "../../shared/library-content.ts";
 import type {
-  LibraryBlock, LibraryBook, LibraryBookSummary, LibraryChapter, LibraryChapterSummary,
+  LibraryBook, LibraryBookSummary, LibraryChapter, LibraryChapterSummary,
   LibraryCover, LibrarySearchHit, LibrarySource, LibraryWikiLink, MemoryLibrarySnapshot, MemoryShelf,
 } from "../../shared/memory-library.ts";
 import { residentCandidates } from "./topic-access.ts";
@@ -8,31 +9,13 @@ import { sensitivityOf } from "./memory-scope.ts";
 import type { InsightSource } from "./knowledge-insights.ts";
 import { safeResidentTitle } from "./reminder-priority.ts";
 import { IdentityError } from "./identity-provider.ts";
+import { memoryDetail, memoryFeed, memoryHits, writeMemory } from "./memory-feed.ts";
+import { projectBooks } from "./matter-projects.ts";
 import { libraryMaterials, libraryQuote, type LibraryMaterial } from "./memory-library.ts";
-import { anchor, arrangeLibrary, type BookInput, type ChapterInput, type Passage } from "./memory-library-content.ts";
+import { anchor, arrangeLibrary, blockText, chapterRevision, identify, type BookInput, type ChapterInput } from "./memory-library-content.ts";
 import { LibraryComposer, libraryPassages, librarySettings } from "./memory-library-compose.ts";
 import type { MemoryModule } from "./memory.ts";
 import { now, text, type CoreStore, type Row } from "./store.ts";
-
-function blockText(block: Passage) { return [block.text, ...(block.rows?.flat() ?? [])].join(" ").trim(); }
-const readable = (str: string) => str.replace(/\*\*|`/g, "");
-function semantic(block: Passage) {
-  if (block.kind === "code" || block.kind === "template") return block.text;
-  return readable(blockText(block)).normalize("NFKC").replace(/\s+/g, " ").replace(/[。；，]+$/u, "");
-}
-
-function identify(chapter: string, paragraphs: Passage[]): LibraryBlock[] {
-  const counts = new Map<string, number>();
-  return paragraphs.map(block => {
-    const key = semantic(block), occurrence = counts.get(key) ?? 0;
-    counts.set(key, occurrence + 1);
-    return { ...block, id: anchor(chapter, key, occurrence) };
-  });
-}
-
-function chapterRevision(input: ChapterInput) {
-  return anchor(input.id, input.material.item.scope, input.paragraphs.map(block => semantic(block)));
-}
 
 function renderChapter(
   store: CoreStore,
@@ -154,7 +137,9 @@ function renderBook(
 }
 
 type Rendered = ReturnType<typeof renderBook>;
-function summary(book: LibraryBook): LibraryBookSummary {
+function summary({ book, input }: Rendered, matters: Set<string>): LibraryBookSummary {
+  const document = !matters.has(input.id) && input.chapters.every(({ material }) => material.item.kind === "document" && !material.projectDecision);
+  const first = document && book.chapters.length === 1 ? book.chapters[0].blocks.filter(block => block.kind !== "heading").map(blockText).join(" ") : "";
   const chapters: LibraryChapterSummary[] = book.chapters.map(({ id, title, updatedAt, revision, saved, unread, contributors, documentId, pageSlug, version, summary: sum, isIndex }) =>
     ({
       id,
@@ -182,6 +167,8 @@ function summary(book: LibraryBook): LibraryBookSummary {
     ...(book.bookSlug ? { bookSlug: book.bookSlug } : {}),
     ...(book.wikiBook ? { wikiBook: true } : {}),
     ...(book.editable ? { editable: true } : {}),
+    kind: document ? "document" : "memory",
+    ...(first ? { preview: withoutWikiMarkup(first).replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim().slice(0, 120) } : {}),
   };
 }
 
@@ -210,32 +197,81 @@ function sourcesFor(memory: MemoryModule, view: Rendered) {
   });
 }
 
-function search(query: string, books: Rendered[], pending: LibraryMaterial[]) {
-  const hits: LibrarySearchHit[] = [], needle = query.toLowerCase();
-  const has = (s: string) => s.toLowerCase().includes(needle);
-  const snippet = (s: string) => {
-    const pos = Math.max(0, s.toLowerCase().indexOf(needle) - 24);
-    return `${pos ? "…" : ""}${s.slice(pos, pos + 180)}${s.length > pos + 180 ? "…" : ""}`;
+function search(query: string, books: Rendered[], pending: LibraryMaterial[], semanticIds: string[] = []) {
+  const direct: LibrarySearchHit[] = [], partial: LibrarySearchHit[] = [];
+  const needle = query.toLowerCase(), words = needle.split(/[\s\p{P}]+/u).filter(Boolean);
+  const extra = new Map<string, LibrarySearchHit>(), matched = new Set<string>();
+  const rank = (fields: string[]) => {
+    const lower = fields.map(value => value.toLowerCase());
+    const has = (term: string) => lower.some(value => value.includes(term));
+    if (has(needle)) return direct;
+    if (words.length && words.every(has)) return partial;
+  };
+  const matches = (value: string, exact: boolean) => exact ? value.toLowerCase().includes(needle)
+    : words.some(word => value.toLowerCase().includes(word));
+  const snippet = (value: string) => {
+    const lower = value.toLowerCase();
+    const start = lower.indexOf(needle);
+    const offset = start >= 0 ? start : words.map(word => lower.indexOf(word)).find(i => i >= 0) ?? 0;
+    const pos = Math.max(0, offset - 24);
+    return (pos ? "…" : "") + value.slice(pos, pos + 180) + (value.length > pos + 180 ? "…" : "");
   };
   for (const { book, input } of books) {
+    const resolve = pageResolver(book.chapters);
+    const clean = (s: string) => withoutWikiMarkup(s, resolve).replace(/\*\*|`/g, "");
     book.chapters.forEach((chapter, index) => {
-      const target = { bookId: book.id, chapterId: chapter.id, title: `${book.title} · ${chapter.title}` };
-      const block = chapter.blocks.find(b => has(readable(blockText(b))));
-      if (block) hits.push({ ...target, blockId: block.id, snippet: snippet(readable(blockText(block))) });
-      else if (has(book.title) || has(chapter.title)) {
-        const first = chapter.blocks.find(b => b.kind !== "heading");
-        hits.push({ ...target, snippet: first ? snippet(readable(blockText(first))) : chapter.title });
-      } else {
-        const source = input.chapters[index].sources.find(s => has(s.content) || has(s.title) || has(s.contributor ?? ""));
-        if (source) hits.push({ ...target, sourceId: source.id, snippet: snippet(source.content) });
+      const target = { bookId: book.id, chapterId: chapter.id, title: book.title + " · " + chapter.title };
+      const blocks = chapter.blocks.map(block =>
+        block.kind === "code" || block.kind === "template" ? blockText(block) : clean(blockText(block)),
+      );
+      const sources = input.chapters[index].sources.map(source => ({
+        id: source.id, content: clean(source.content), title: source.title, contributor: source.contributor ?? "",
+      }));
+      const group = rank([book.title, chapter.title, ...blocks, ...sources.flatMap(s => [s.content, s.title, s.contributor])]);
+      const doc = input.chapters[index].material.documentId;
+      const first = blocks[chapter.blocks.findIndex(b => b.kind !== "heading")] ?? blocks[0] ?? chapter.title;
+      if (!group) {
+        if (doc && semanticIds.includes(doc) && !extra.has(doc)) extra.set(doc, { ...target, snippet: snippet(first) });
+        return;
+      }
+      if (doc) matched.add(doc);
+      const has = (value: string) => matches(value, group === direct);
+      const i = blocks.findIndex(has);
+      if (i >= 0) group.push({ ...target, blockId: chapter.blocks[i].id, snippet: snippet(blocks[i]) });
+      else {
+        const source = !has(book.title) && !has(chapter.title) && sources.find(s => [s.content, s.title, s.contributor].some(has));
+        group.push(source ? { ...target, sourceId: source.id, snippet: snippet(source.content) } : { ...target, snippet: snippet(first) });
       }
     });
   }
   for (const m of pending) {
-    const match = [m.item.content, ...m.evidence.map(e => e.item.content)].find(has);
-    if (match || has(m.item.title) || has(m.contributor ?? "")) hits.push({ itemId: m.item.id, title: m.item.title, snippet: snippet(match ?? m.item.content) });
+    const parts = [m, ...m.evidence];
+    const texts = parts.map(part => withoutWikiMarkup(part.item.content));
+    const group = rank([...texts, ...parts.flatMap(part => [part.item.title, part.contributor ?? ""])]);
+    if (group) group.push({ itemId: m.item.id, title: m.item.title, snippet: snippet(texts.find(s => matches(s, group === direct)) ?? texts[0]) });
+  }
+  const hits = [...direct, ...partial];
+  for (const id of new Set(semanticIds)) {
+    const hit = extra.get(id);
+    if (hit && !matched.has(id)) hits.push(hit);
   }
   return { hits };
+}
+
+async function semanticDocuments(memory: MemoryModule, query: string) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const result = await Promise.race([
+      memory.kb.search(query, undefined, 10, controller.signal, "all").catch(() => undefined),
+      new Promise<undefined>(resolve => controller.signal.addEventListener("abort", () => resolve(undefined), { once: true })),
+    ]);
+    return result?.vector ? result.hits.map(hit => hit.documentId) : [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const stale = () => new IdentityError(409, "文档已变化，请刷新后重试");
@@ -369,6 +405,17 @@ export class MemoryBookshelf {
 
   async handleWrite(method: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
     if (method !== "POST") return undefined;
+    if (path === "delete-memory") {
+      if (typeof body.id !== "string" || !body.id.startsWith("memory:")) throw new IdentityError(400, "自动记忆标识无效");
+      this.memory.personal.withdrawAsOwner(body.id);
+      this.cached = undefined;
+      return { ok: true };
+    }
+    const memory = await writeMemory(this.memory, () => this.inventory(), path, body);
+    if (memory) {
+      this.cached = undefined;
+      return memory;
+    }
     if (path === "create-book") {
       const created = await this.memory.kb.createBook({
         title: text(body.title, 200),
@@ -380,6 +427,20 @@ export class MemoryBookshelf {
       });
       this.cached = undefined;
       return { ok: true, bookId: created.book.id, slug: created.book.slug, warnings: created.warnings };
+    }
+    if (path === "update-book") {
+      if ((body.title !== undefined && typeof body.title !== "string") ||
+          (body.content !== undefined && typeof body.content !== "string") ||
+          (body.expectedVersion !== undefined && !Number.isSafeInteger(body.expectedVersion))) {
+        throw new IdentityError(400, "知识库参数无效");
+      }
+      const book = text(body.book, 200);
+      const updated = await this.memory.kb.updateBook({
+        book, title: body.title, content: body.content, cover: body.cover as LibraryCover | undefined,
+        expectedVersion: body.expectedVersion as number | undefined,
+      });
+      this.cached = undefined;
+      return { ok: true, bookId: book, documentId: updated.page.id, version: updated.page.version, warnings: updated.warnings };
     }
     if (path === "create-page") {
       const targetKind = body.targetKind === "book" || body.targetKind === "legacy_doc" ? body.targetKind : undefined;
@@ -447,11 +508,23 @@ export class MemoryBookshelf {
       this.composer.configure(body.composeEnabled);
       return { ok: true };
     }
+    if (method === "GET" && path === "collected") {
+      const matters = new Set(store.all("SELECT document_id FROM matter_pages").map(row => String(row.document_id)));
+      const collected = this.inventory().materials.filter(({ item, documentId }) =>
+        item.kind === "topic" || item.kind === "fact" || item.kind === "experience" || (documentId && matters.has(documentId)));
+      const items = collected.slice(0, 3).map(({ item, contributor }) => ({
+        id: item.id, title: item.scope === "restricted" ? "受限内容" : item.title,
+        source: item.kind === "document" ? "编程会话" : contributor!, updatedAt: item.updatedAt,
+      }));
+      return { total: collected.length, items };
+    }
     if (method === "GET" && path === "toc") {
       const bookRef = params.get("book") ?? params.get("bookId") ?? "";
       if (!bookRef.trim()) throw new IdentityError(400, "缺少知识库标识");
       return this.memory.kb.toc(bookRef);
     }
+    if (method === "GET" && path === "memories") return memoryFeed(this.memory, this.inventory());
+    if (method === "GET" && path === "memory") return memoryDetail(this.memory, this.inventory(), params.get("id"));
     const read = path === "" || path === "shelf" || path === "book";
     if (!read && !["search", "sources", "reading-state"].includes(path)) throw new IdentityError(404, "知识库接口不存在");
     if (method !== (read ? "GET" : "POST")) throw new IdentityError(405, "请求方法无效");
@@ -459,7 +532,7 @@ export class MemoryBookshelf {
     const { materials, books, pending } = this.inventory();
     if (!path) {
       const items = materials.map(({ item }) => pending.has(item.id) ? { ...item, pending: true } : item);
-      return { enabled, items } satisfies MemoryLibrarySnapshot;
+      return { enabled, items, canDeleteMemory: true } satisfies MemoryLibrarySnapshot;
     }
     const settings = librarySettings(store);
     const readings = new Map(store.all("SELECT * FROM library_reading").map(row => [String(row.chapter_id), row]));
@@ -479,8 +552,27 @@ export class MemoryBookshelf {
     }
     const views = books.map(b => renderBook(store, b, readings, settings, linkLookup));
     const loose = materials.filter(m => pending.has(m.item.id));
-    if (path === "search") return search(text(body.query, 200), views, loose);
-    const summaries = views.map(v => summary(v.book));
+    if (path === "search") {
+      const query = text(body.query, 200);
+      const result = search(query, views, loose);
+      const complete = ({ hits }: typeof result) => ({ hits: memoryHits(this.memory, this.inventory(), query, hits) });
+      if (result.hits.length >= 5 || Array.from(query).length < 2) return complete(result);
+      return semanticDocuments(this.memory, query).then(ids => {
+        // Recheck visibility after asynchronous retrieval, even if it timed out.
+        const current = this.inventory();
+        const latestSettings = librarySettings(store);
+        if (current.books === books && latestSettings.composeEnabled === settings.composeEnabled &&
+            latestSettings.initialized === settings.initialized) {
+          return complete(ids.length ? search(query, views, loose, ids) : result);
+        }
+        const latestReadings = new Map(store.all("SELECT * FROM library_reading").map(row => [String(row.chapter_id), row]));
+        const lookup = buildLinkLookup(current.books);
+        return complete(search(query, current.books.map(b => renderBook(store, b, latestReadings, latestSettings, lookup)),
+          current.materials.filter(m => current.pending.has(m.item.id)), ids));
+      });
+    }
+    const matters = new Set(projectBooks(store).map(book => book.id));
+    const summaries = views.map(view => summary(view, matters));
     const revision = anchor(enabled, settings.composeEnabled, summaries, loose.map(m => [m.item.id, m.version, m.item.updatedAt]));
     const shelf: MemoryShelf = { enabled, remindersAvailable: true, composeEnabled: settings.composeEnabled, books: summaries, pendingCount: pending.size,
       revision, ...(!settings.initialized && books.length ? { needsBaseline: true } : {}) };

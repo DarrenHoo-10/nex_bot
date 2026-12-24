@@ -56,14 +56,14 @@ struct AgentSettingsTab: View {
                             .accessibilityLabel("分享对话记录")
                     }
                 }
-                Button("归档 Agent") { confirmArchive = true }
+                Button("归档助手") { confirmArchive = true }
                     .font(.footnote.weight(.semibold)).foregroundStyle(Theme.danger).buttonStyle(.plain)
                     .disabled(archiving)
             }
         }
         .iosToneConfirmSheet(
             isPresented: $confirmArchive,
-            title: "归档这个 Agent？",
+            title: "归档这个助手？",
             message: "保留消息与记忆，停用例行任务。",
             confirmTitle: "确认",
             destructive: true,

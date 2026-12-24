@@ -38,7 +38,7 @@ struct SMSCodeButton: View {
                     .font(Self.codeFont).monospacedDigit()
                     .foregroundStyle(enabled ? Theme.brand : Theme.muted)
                     .fixedSize()
-                    .contentShape(Rectangle())
+                    .chatHitTarget()
             }
             .buttonStyle(.plain)
             .disabled(!enabled)

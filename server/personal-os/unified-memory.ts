@@ -5,6 +5,7 @@
 import { looksSecret } from "../../shared/secrets.ts";
 import { embedRequests, embedTexts } from "./embeddings.ts";
 import { sensitivityOf, type Sensitivity } from "./memory-scope.ts";
+import { invalidateTaskRecalls } from "./recall-schema.ts";
 import { rerankDocuments } from "./rerank.ts";
 import { RetrievalConfig } from "./retrieval-config.ts";
 import { EMBED_CHARS, dropVectors, matchExpression, packVector, queryTerms, unpackVector } from "./retrieval-index.ts";
@@ -383,7 +384,7 @@ export interface RecallWorkspaceMemoryOptions {
 }
 
 export interface WorkspaceMemoryRecallHit {
-  source: "memory" | "kb";
+  source: "memory" | "kb" | "assistant";
   id: string;
   scope: string;
   projectKey: string | null;
@@ -651,6 +652,7 @@ export function retractWorkspaceMemoriesTx(
   for (const [docId, statements] of docsToPrune) {
     pruneNexAgentDocLinesTx(store, docId, statements, { scrubHistory: mode === "redact", ts });
   }
+  invalidateTaskRecalls(store, allIds.map((memId) => `memory:${memId}`));
   return allIds.length;
 }
 
@@ -931,6 +933,17 @@ export class UnifiedMemoryService {
     return { item: updated };
   }
 
+  /** Files a memory under another project, or under none. */
+  moveSync(memId: string, projectKey: string | null): void {
+    this.store.transaction(() => {
+      const row = this.store.get("SELECT id,scope FROM workspace_memories WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active' AND scope<>'bot'", memId, this.store.workspace, this.store.owner);
+      if (!row) throw new Error("记忆不存在或已删除");
+      this.store.run("UPDATE workspace_memories SET scope=?,project_key=? WHERE id=?", projectKey ? "project" : "workspace", projectKey, memId);
+      this.store.run("UPDATE workspace_memory_search SET project_key=? WHERE memory_id=?", projectKey ?? "", memId);
+      this.store.audit("workspace_memory.move", "workspace_memory", memId, { projectKey });
+    });
+  }
+
   /** Creates a replacement synchronously so automatic session capture can update a conflicting memory atomically. */
   supersedeSync(input: UpdateWorkspaceMemoryInput): { item: WorkspaceMemoryItem; supersededId: string } {
     const memId = text(input.id, 100);
@@ -994,6 +1007,7 @@ export class UnifiedMemoryService {
       );
       this.store.run("DELETE FROM workspace_memory_search WHERE memory_id=?", memId);
       this.store.run("DELETE FROM memory_vectors WHERE kind='workspace_memory' AND ref_id=?", memId);
+      invalidateTaskRecalls(this.store, [`memory:${memId}`]);
       this.store.run(
         "INSERT INTO workspace_memory_search(memory_id, project_key, title, content, tags) VALUES (?, ?, ?, ?, ?)",
         replacementId,
@@ -1088,6 +1102,7 @@ export class UnifiedMemoryService {
       if (res.changes !== 1) throw new Error("记忆版本冲突，请重试");
       this.store.run("DELETE FROM workspace_memory_search WHERE memory_id=?", cleanId);
       this.store.run("DELETE FROM memory_vectors WHERE kind='workspace_memory' AND ref_id=?", cleanId);
+      invalidateTaskRecalls(this.store, [`memory:${cleanId}`]);
       const sourceDocId = extractNexAgentDocId(row.source_ref);
       if (sourceDocId) {
         const oldStatements = collectMemoryStatements(this.store, cleanId, String(row.content ?? ""));

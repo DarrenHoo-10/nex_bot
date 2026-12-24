@@ -165,6 +165,7 @@ public final class AppModel {
     /// 改用其他账号登录: cancels any resume and deletes the saved login.
     public func switchAccount() async {
         cancelResume()
+        await workspace?.libraryDeletions.drain()
         await service.forget()
         hasSavedLogin = false
         phase = .loggedOut(error: nil)
@@ -193,6 +194,8 @@ public final class AppModel {
 
     /// Signs out: tells Core (best effort), deletes the credential, drops all cached content.
     public func logout() async {
+        let deletions = workspace?.libraryDeletions
+        deletions?.flush()
         #if os(iOS)
         let pushClient = workspace?.state?.apnsTopic == nil ? nil : workspace?.client
         #endif
@@ -201,6 +204,7 @@ public final class AppModel {
         #if os(iOS)
         try? await pushClient?.unregisterPush()
         #endif
+        await deletions?.drain()
         await service.logout()
         hasSavedLogin = false
         phase = .loggedOut(error: nil)
@@ -246,11 +250,19 @@ public final class AppModel {
         }
     }
 
+    public static func smsCodeInput(_ text: String) -> String {
+        String(text.lazy.filter { $0.isASCII && $0.isNumber }.prefix(6))
+    }
+
+    public static func isValidSMSCode(_ code: String) -> Bool {
+        code.count == 6 && smsCodeInput(code) == code
+    }
+
     /// Phone sign-in, step 2: answers the code of ``smsLogin``. A wrong code can be corrected and sent again.
     public func verifySMSCode(_ code: String) async {
-        guard let login = smsLogin, !isLoggingIn, !isSendingCode else { return }
+        guard let login = smsLogin, !isLoggingIn, !isSendingCode, Self.isValidSMSCode(code) else { return }
         isLoggingIn = true; defer { isLoggingIn = false }
-        do { accept(try await service.verifySMS(login, code: code.trimmingCharacters(in: .whitespaces))) } catch { fail(error) }
+        do { accept(try await service.verifySMS(login, code: code)) } catch { fail(error) }
     }
 
     /// Forgets the sent code (another number or server).

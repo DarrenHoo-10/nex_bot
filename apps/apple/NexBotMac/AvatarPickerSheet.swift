@@ -17,7 +17,7 @@ struct AvatarPickerSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            DialogHeader(title: "属于 \(bot?.name ?? "Agent") 的形象", eyebrow: "NEXBOT COMPANIONS") { if !busy { dismiss() } }
+            DialogHeader(title: "属于 \(bot?.name ?? "助手") 的形象", eyebrow: "NEXBOT COMPANIONS") { if !busy { dismiss() } }
             HStack(alignment: .top, spacing: 24) {
                 previewPanel.frame(width: 252)
                 ScrollView {

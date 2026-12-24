@@ -22,7 +22,7 @@ struct ContactsList: View {
     @State private var focusSearchOnOpen = false
     @State private var searchKeyboard = ConversationSearchKeyboard()
     @State private var searchArrows = SearchArrowKeyMonitor()
-    @State private var groupTarget: NativeGroupTarget?
+    @Environment(MacGroupPresentation.self) private var groupPresentation
     @State private var pendingCreatedGroupID: String?
     // Retain the last computed directory across mode switches without keeping its UI active.
     @State private var agentDirectory = AgentSessionList.DirectoryCache()
@@ -90,7 +90,7 @@ struct ContactsList: View {
                         if !collapsed { Text(workspace.notice ?? "正在连接…").font(Theme.font(12)).foregroundStyle(Theme.muted) }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if searching {
-                    NativeGroupRows(workspace: workspace, query: trimmedQuery, scrollSearch: true) { groupTarget = $0 }
+                    NativeGroupRows(workspace: workspace, query: trimmedQuery, scrollSearch: true) { groupPresentation.target = $0 }
                     ConversationSearchResults(workspace: workspace, query: trimmedQuery, keyboard: searchKeyboard)
                         .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
                 } else {
@@ -98,14 +98,14 @@ struct ContactsList: View {
                     let firstID = Bot.firstCreatedID(in: workspace.bots)
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                            NativeGroupRows(workspace: workspace, collapsed: collapsed) { groupTarget = $0 }
+                            NativeGroupRows(workspace: workspace, collapsed: collapsed) { groupPresentation.target = $0 }
                             section("置顶", g.pinned, firstID: firstID, showHeader: true)
-                            section("我的 Agent", g.rest, firstID: firstID, showHeader: false)
+                            section("我的助手", g.rest, firstID: firstID, showHeader: false)
                             if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
                                 VStack(spacing: 8) {
-                                    Text("你的 Agent 会出现在这里").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                                    Text("你的助手会出现在这里").font(Theme.font(12)).foregroundStyle(Theme.muted)
                                     Button { AgentUI.shared.createAgent() } label: {
-                                        Text("创建第一个 Agent").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.brandInk).contentShape(Rectangle())
+                                        Text("创建第一个助手").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.brandInk).contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -134,11 +134,11 @@ struct ContactsList: View {
             agentDirectory = AgentSessionList.DirectoryCache()
         }
         .modifier(AgentSheetsHost(workspace: workspace))
-        .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
+        .sheet(item: Bindable(groupPresentation).target) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: Bindable(AgentUI.shared).showCreateHub, onDismiss: {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
-                groupTarget = NativeGroupTarget(id: id)
+                groupPresentation.target = NativeGroupTarget(id: id)
             }
         }) {
             CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
@@ -267,7 +267,7 @@ struct ContactsList: View {
                 .buttonStyle(.plain)
             } else {
                 macBotShortcut(title: "待办", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
-                    Image(systemName: "checklist")
+                    FeltTaskMark(size: 20, tone: .bot)
                 } action: {
                     ui.page = .todos
                 }
@@ -955,7 +955,7 @@ struct ContactRow: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    let work = workspace.collaborationLine(bot.id)
+                    let work = workspace.collaborationLine(.bot(bot.id))
                     if let work, work.waiting || phrase.isEmpty {
                         Text(work.text).font(Theme.font(12.5)).foregroundStyle(work.waiting ? Theme.approval : Theme.muted).lineLimit(1)
                     } else if !phrase.isEmpty {

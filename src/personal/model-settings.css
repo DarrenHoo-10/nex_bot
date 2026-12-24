@@ -3,8 +3,7 @@
   container: model-settings / inline-size;
   min-width: 0;
 }
-.rk-workspace .model-settings button:focus-visible,
-.rk-workspace .memory-overview-footer button:focus-visible {
+.rk-workspace .model-settings button:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
 }
@@ -20,7 +19,7 @@
 .ms-subhead h2 {
   margin: 0;
   font-size: 17px;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--foreground);
 }
@@ -71,7 +70,7 @@
 }
 .ms-group-label {
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--muted-foreground);
 }
 .ms-group-status {
@@ -232,7 +231,7 @@
 }
 .ms-row-val.is-accent {
   color: var(--brand-ink);
-  font-weight: 550;
+  font-weight: 500;
 }
 .ms-row-val.is-error {
   color: var(--destructive);
@@ -250,7 +249,7 @@
   background: transparent;
   color: var(--brand-ink);
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 500;
   cursor: pointer;
 }
 .rk-workspace .model-settings .ms-link:hover {
@@ -340,7 +339,7 @@
   gap: 8px;
   flex-wrap: wrap;
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
 }
 .rk-workspace .provider-default-heading button {
   min-height: 36px;
@@ -350,7 +349,7 @@
   justify-content: flex-end;
   gap: 3px;
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--brand-ink);
 }
 .rk-workspace .provider-default-heading button:disabled {
@@ -439,45 +438,60 @@
 }
 .rk-workspace .model-service-actions .model-clear:hover { background: var(--secondary); color: var(--foreground); }
 
-/* Shared memory overview footer */
-.memory-overview-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.memory-overview-footer > div {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-}
-.memory-overview-footer small {
-  color: var(--muted-foreground);
-  font-size: 12px;
-  font-weight: 500;
-}
-.memory-overview-footer strong {
-  font-size: 20px;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-.rk-workspace .memory-overview-footer button {
-  min-height: 40px;
-  padding: 0;
-  background: transparent;
+/* Library settings use a single inset group per section. */
+.library-preferences .ms-card {
+  background: var(--settings-surface, var(--card));
   border: 0;
-  white-space: nowrap;
+}
+.library-preferences .ms-row::before { display: none; }
+.library-preferences .ms-row-left { flex-shrink: 1; }
+.library-preferences .ms-row-sub { white-space: normal; overflow-wrap: anywhere; }
+.library-preferences .ms-row > .ms-row-title { flex: none; }
+.library-preferences .ms-row > .ms-row-title-wrap { flex: 1; }
+.library-preferences .ms-row .nb-select-trigger {
+  width: auto;
+  max-width: 62%;
+  min-height: 36px;
+  padding: 4px 0 4px 8px;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+.library-preferences :is(.ms-kv, .ms-ret-form) { border: 0; }
+.library-recent { padding: 4px 0 8px; }
+.library-recent-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 14px 2px; font-size: 14px; }
+.library-recent-head strong { font-weight: 500; }
+.rk-workspace .library-preferences .library-recent-head .ms-link { display: inline-flex; align-items: center; gap: 2px; padding-right: 0; }
+.rk-workspace .library-preferences .library-recent button.ms-row {
+  min-height: 40px;
+  padding-block: 8px;
+}
+.library-preferences .library-recent .ms-row > .ms-row-title { flex: 1; min-width: 0; font-weight: 400; color: var(--secondary-foreground); }
+.library-preferences .library-recent .ms-row-val { max-width: 32%; }
+.library-preferences .library-recent time { flex: none; }
+.library-preferences .library-tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  gap: 6px;
+}
+.rk-workspace .library-preferences .library-tags button {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  font-size: 13px;
-  font-weight: 550;
-  color: var(--brand-ink);
+  gap: 4px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
-.rk-workspace .memory-overview-footer button:hover {
-  text-decoration: underline;
-}
+.library-tags button svg { flex: none; }
 
 @container model-settings (max-width: 635px) {
   .rk-workspace .model-settings .provider-layout {

@@ -1,3 +1,4 @@
+import { poolRows } from './retrieval-index.ts';
 import type { CoreStore, Row } from './store.ts';
 
 // Deleting an automatic memory (assistant_memories: topics, facts, experiences) with `memory.delete`. The user's word is
@@ -20,6 +21,13 @@ function active(store: CoreStore): Row[] {
     WHERE m.status='active' AND b.workspace_id=? AND b.owner_user_id=? AND b.status<>'deleted' ORDER BY m.rowid`, store.workspace, store.owner);
 }
 
+/** Owner actions in the library must never fall back to a title when an id has gone stale. */
+export function ownerMemory(store: CoreStore, reference: string): Row {
+  const row = active(store).find(row => `memory:${row.id}` === reference);
+  if (!row || !['topic', 'fact', 'experience'].includes(String(row.kind))) throw new Error('自动记忆不存在');
+  return row;
+}
+
 /**
  * The automatic memory a request names, of any assistant: by reference, else by its exact title (punctuation and case
  * aside; a topic before the facts it rests on). A title that several share, or that none has, is refused with the
@@ -32,17 +40,19 @@ export function automaticMemory(store: CoreStore, botId: string, value: string):
   const topics = named.filter((row) => row.kind === 'topic'), found = topics.length ? topics : named;
   if (found.length === 1) return found[0];
   if (found.length) throw new Error(`有 ${found.length} 条同名记忆，请用引用指明：${found.slice(0, 5).map(label).join('、')}`);
-  // A topic stands for the facts of the same title under it.
-  const near = key.length < 2 ? [] : rows.filter((row) => term(String(row.title)).includes(key) && (row.bot_id === botId || row.sensitivity !== 'restricted'))
+  // A topic stands for the facts of the same title under it; suggest only rows this assistant may read.
+  const readableIds = key.length < 2 ? undefined : new Set(poolRows(store, 'memory', botId).map((row) => String(row.id)));
+  const near = !readableIds ? [] : rows.filter((row) => term(String(row.title)).includes(key) && readableIds.has(String(row.id)))
     .filter((row, _, all) => row.kind === 'topic' || !all.some((other) => other.kind === 'topic' && other.bot_id === row.bot_id && other.title === row.title)).slice(0, 5);
-  throw new Error(near.length ? `记忆不存在；名称相近的有：${near.map(label).join('、')}` : '记忆不存在；先用 memory.search 找到它，再传返回的 ref');
+  throw new Error(near.length ? `记忆不存在；名称相近的有：${near.map(label).join('、')}` : '记忆不存在；先用 memory.find 找到它，再传返回的 ref');
 }
 
 /** Checks a `memory.delete` of an automatic memory. The version is optional: search results do not carry it. */
-export function assertDeletable(store: CoreStore, row: Row, expectedVersion: unknown) {
+export function assertDeletable(store: CoreStore, row: Row, expectedVersion: unknown, asOwner = false) {
   if (expectedVersion !== undefined && row.version !== expectedVersion) throw new Error('记忆版本已变化');
-  if (row.special === 'about_me') throw new Error('「关于我」不能整篇删除，请用 memory.core.update（scope=workspace）删掉对应的那一条');
+  if (row.special === 'about_me') throw new Error(asOwner ? '「关于我」不能整篇删除' : '「关于我」不能整篇删除，请用 memory.core.update（scope=workspace）删掉对应的那一条');
   if (row.role === 'container') {
+    if (asOwner) throw new Error('请逐个删除容器里的主题');
     const children = store.all("SELECT m.id,m.title FROM assistant_topics t JOIN assistant_memories m ON m.id=t.topic_id WHERE t.parent_id=? AND m.status='active' ORDER BY m.rowid", row.id);
     throw new Error(`「${row.title}」是主题容器，请逐个删除里面的主题：${children.map((child) => `「${child.title}」（personal:${child.id}）`).join('、')}`);
   }

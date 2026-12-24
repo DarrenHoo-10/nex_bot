@@ -25,6 +25,23 @@ export const HOST_AUTH_STRIP_ENV_VARS = [
   "AGY_ACP_ENABLE_OAUTH",
 ] as const;
 
+/** Host Claude Code session env vars that must not leak into spawned Claude accounts. */
+export const CLAUDE_STRIP_ENV_VARS = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CODE_HOST_SESSION_ID",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_SESSION_ATTENDED",
+  "CLAUDE_CODE_MESSAGING_SOCKET",
+  "CLAUDE_CODE_MESSAGING_TOKEN",
+  "CLAUDE_CODE_EXECPATH",
+  "CLAUDE_CODE_DESKTOP_APP_VERSION",
+  "CLAUDE_EFFORT",
+  "CLAUDE_PID",
+  "CLAUDE_AGENT_SDK_VERSION",
+  "ELECTRON_RUN_AS_NODE",
+] as const;
+
 /** Reads an env var value (case-insensitively on Windows). */
 export function getEnvVar(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
   if (Object.prototype.hasOwnProperty.call(env, name) && env[name] !== undefined) return env[name];

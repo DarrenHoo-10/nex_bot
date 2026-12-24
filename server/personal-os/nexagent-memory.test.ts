@@ -5,7 +5,8 @@ import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createPersonalApp } from './index.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
-import { NEXAGENT_INTERVAL_MS, NexAgentMemory, projectOf } from './nexagent-memory.ts';
+import { projectOf } from './matter-projects.ts';
+import { NEXAGENT_INTERVAL_MS, NexAgentMemory } from './nexagent-memory.ts';
 import { embeddingHash, sourceRow, storeVector } from './retrieval-index.ts';
 import { hash } from './store.ts';
 

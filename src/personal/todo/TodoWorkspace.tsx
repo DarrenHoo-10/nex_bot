@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 import { SidebarToggleIcon } from "../components/SidebarToggleIcon";
 import { AgentAvatar } from "../components/AgentAvatar";
+import { FeltTaskMark } from "../components/FeltTaskMark";
 import { UserAvatar } from "../components/UserAvatar";
 import { desktop, statuses, type State } from "../api";
 import type {
@@ -558,7 +559,7 @@ function TodoCalendar({
   const ownerName = (id: string) =>
     id === "me"
       ? "我"
-      : String(state.bots.find((b) => b.id === id)?.name ?? "已归档 Agent");
+      : String(state.bots.find((b) => b.id === id)?.name ?? "已归档助手");
   const ownerOptions = [
     {
       value: "me",
@@ -782,10 +783,6 @@ function TodoCalendar({
                 )}
               </label>
             </div>
-            <div className="contact-heading who glass">
-              <ListTodo size={16} />
-              <strong>统一待办</strong>
-            </div>
             <div className="header-actions">
               <GlowButton
                 disabled={busy}
@@ -832,6 +829,7 @@ function TodoCalendar({
                 <div className="todo-page-heading">
                   <div className="todo-heading-main">
                     <h1>
+                      <FeltTaskMark tone="blue" size={28} />
                       {title}
                       <span>{overdue.length + filtered.length + unscheduled.length}</span>
                     </h1>
@@ -948,7 +946,7 @@ function TodoCalendar({
                 <div className="day-agenda">
                   {filtered.length === 0 ? (
                     <div className="todo-empty">
-                      <CalendarDays size={30} />
+                      <FeltTaskMark tone="blue" size={64} />
                       <h3>
                         {search
                           ? "没有找到相关待办"
@@ -1208,16 +1206,11 @@ function TodoCalendar({
                           {supportsInbox && (
                             <button type="button" role="menuitem" onClick={() => void runBatchDate(null)}>无日期（收件箱）</button>
                           )}
-                          <label className="todo-batch-date-custom">
+                          <div className="todo-batch-date-custom">
                             <span>指定日期</span>
-                            <input
-                              type="date"
-                              defaultValue={today}
-                              onChange={(e) => {
-                                if (e.target.value) void runBatchDate(e.target.value);
-                              }}
-                            />
-                          </label>
+                            <DatePicker label="指定日期" clearable={false} today={today} value={today}
+                              onChange={(date) => { if (date) void runBatchDate(date); }}/>
+                          </div>
                         </div>
                       )}
                     </div>

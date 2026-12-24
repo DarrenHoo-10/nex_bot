@@ -104,6 +104,11 @@ public final class CliAgentsModel {
     public private(set) var sessions: [CliSession] = [] {
         didSet { syncSessionsDerived() }
     }
+    #if os(macOS)
+    /// The Mac directory never renders context usage or streaming token rates.
+    /// Keep its snapshot stable while those fields change in the live session.
+    public private(set) var macDirectorySessions: [CliSession] = []
+    #endif
     public private(set) var workbench: [CliWorkbenchSession] = []
     public private(set) var workbenchMeta: [CliSessionKey: CliWorkbenchMeta] = [:] {
         didSet { syncWorkbenchDerived() }
@@ -420,6 +425,7 @@ public final class CliAgentsModel {
         let isDefault: Bool
         let status: CliAccountStatus
         let continuationKey: String
+        let api: CliAccountApi?
     }
     @ObservationIgnored private var launchTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogs: [String: (at: Int, catalog: CliModelCatalog)] = [:]
@@ -556,6 +562,15 @@ public final class CliAgentsModel {
 
     private func syncSessionsDerived() {
         rawSessions = sessions
+        #if os(macOS)
+        let directory = sessions.map { session in
+            var row = session
+            row.context = nil
+            row.telemetry = nil
+            return row
+        }
+        if macDirectorySessions != directory { macDirectorySessions = directory }
+        #endif
         rawSessionsByKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { _, latest in latest })
         for (key, box) in sessionBoxes {
             let next = rawSessionsByKey[key]
@@ -810,7 +825,13 @@ public final class CliAgentsModel {
 
     /// Sessions as shown: one that holds a pending request reads as waiting. Sessions being started come first; a started
     /// one keeps its placeholder until its first message is out.
-    public var displaySessions: [CliSession] {
+    public var displaySessions: [CliSession] { displaySessions(from: sessions) }
+
+    #if os(macOS)
+    public var macDirectoryDisplaySessions: [CliSession] { displaySessions(from: macDirectorySessions) }
+    #endif
+
+    private func displaySessions(from sessions: [CliSession]) -> [CliSession] {
         let counts = publishedPendingCounts
         let starting = Set(launches.compactMap(\.target))
         return launches.map(CliLaunches.row) + sessions.filter { !starting.contains($0.key) && pendingRemovals[$0.key] == nil }.map { CliSessions.asked($0, pending: counts[$0.key] ?? 0) }
@@ -2573,7 +2594,7 @@ public final class CliAgentsModel {
         guard let previous else { return accountCatalogEngines }
         func fingerprint(_ list: [CliAccountView], engine: CliEngine) -> [AccountCatalogFingerprint] {
             list.filter { $0.engine == engine }
-                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey) }
+                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey, api: $0.api) }
                 .sorted { $0.id < $1.id }
         }
         var changed: Set<CliEngine> = []

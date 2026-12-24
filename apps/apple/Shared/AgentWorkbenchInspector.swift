@@ -37,7 +37,7 @@ struct AgentWorkbenchInspector: View {
                 Spacer()
                 Button(action: onClose) {
                     Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                        .frame(width: 24, height: 24).contentShape(Rectangle())
+                        .frame(width: 24, height: 24).contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .help("关闭面板")
@@ -267,7 +267,7 @@ struct AgentSessionInfoCard: View {
                             .foregroundStyle(Theme.nexAgentMuted)
                             .rotationEffect(.degrees(loading ? 360 : 0))
                             .frame(width: 26, height: 26)
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle()).hitSlop()
                     }
                     .buttonStyle(.plain)
                     .disabled(loading || !deviceOnline)
@@ -1033,7 +1033,7 @@ private struct AgentSideChatBody: View {
                             Image(systemName: "arrow.down")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(Theme.nexAgentInk)
-                                .frame(width: 30, height: 30)
+                                .frame(width: 30, height: 30).hitSlop()
                                 .background(Theme.nexAgentSurface, in: Circle())
                                 .overlay(Circle().strokeBorder(Theme.nexAgentBorderStrong))
                                 .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
@@ -1124,7 +1124,7 @@ private struct AgentSideChatBody: View {
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .frame(width: 20, height: 20)
-                                .contentShape(Rectangle())
+                                .contentShape(Rectangle()).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("移除引用片段")

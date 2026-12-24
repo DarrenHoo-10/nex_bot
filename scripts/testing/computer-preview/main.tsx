@@ -471,7 +471,7 @@ function EntryPreview({ frame }: { frame: MockFrame }) {
             <div className="composer-area">
               <ComputerPreviewEntry deviceName="Fan 的 Mac mini" onOpen={() => setViewerOpen(true)} />
               <form className="composer conversation-input message-composer glass" onSubmit={(e) => e.preventDefault()}>
-                <textarea rows={1} placeholder="给 工作助手 发消息…" aria-label="发送给 Agent 的消息" readOnly />
+                <textarea rows={1} placeholder="给 工作助手 发消息…" aria-label="发送给助手的消息" readOnly />
                 <div className="composer-toolbar">
                   <button type="button" className="composer-add" aria-label="添加">
                     <Plus size={18} />

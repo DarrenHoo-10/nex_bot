@@ -229,6 +229,12 @@ describe('stricter extraction', () => {
     const instruction = instructionOf(calls(chat, RETAIN)[0]);
     for (const phrase of ['宁缺毋滥', '关于用户的长期信息', '项目与环境的稳定事实', '用户做出的决定及原因', '反复出现的问题及其解决方法', '助手自己的叙述和过程汇报', '进程号、临时路径', '拿不准就不记', '“记住…”的内容一定要记', '密码、密钥']) expect(instruction).toContain(phrase);
     expect(instruction).toContain(RETAIN_INSTRUCTION);
+    for (const phrase of ['助手自己说的流程、惯例或约定', '不要推成“每天”']) expect(instruction).toContain(phrase);
+    // The merge is told who said each fact, so that an assistant's claim is not written down as the user's decision.
+    const merged = calls(chat, MERGE).flatMap((body) => JSON.parse(inputOf(body)).facts as Array<{ by?: string; content: string }>);
+    expect(merged.find((fact) => fact.content.startsWith('我的服务器在东京'))?.by).toBe('user');
+    expect(merged.find((fact) => fact.content.startsWith('遇到端口占用'))?.by).toBe('assistant');
+    expect(instructionOf(calls(chat, MERGE)[0])).toContain('助手的说法不能写成用户的决定');
     expect(app.agents.search(bot, '进程号 4821').length).toBeGreaterThan(0);
     expect(worthKeeping('user', '临时文件 /tmp/x')).toBe(false); expect(worthKeeping('user', '记住 /tmp/x')).toBe(true); expect(worthKeeping('assistant', '好的，我来处理')).toBe(false);
   }, 60000);
@@ -493,6 +499,34 @@ describe('owner memory library', () => {
     });
   }
 
+  it('lists the three newest automatic entries and deletes exclusively by owner-selected id', async () => {
+    const { app, bot } = await fixture();
+    const request = client(app), db = app.store;
+    const first = legacy(app, bot, 'fact', '咖啡', '喜欢拿铁');
+    const second = legacy(app, bot, 'experience', '整理', '先列提纲');
+    const third = legacy(app, bot, 'fact', '交付', '周五交付');
+    const memory = app.runtime.memory;
+    memory.write(bot, { scope: 'workspace', title: '普通文档', content: '手册' });
+    const { documentId } = memory.write(bot, { scope: 'workspace', title: '整理事项', content: '编程记录' });
+    const at = Date.now() + 1000;
+    db.run('INSERT INTO matter_pages(document_id,project_key,concluded_at,auto_version,updated_at) VALUES(?,?,?,1,?)', documentId, 'project', at, at);
+    db.run('UPDATE memory_documents SET updated_at=? WHERE id=?', at, documentId);
+    expect((await fetch(app.origin + '/api/memory/library/collected')).status).toBe(401);
+    expect(await (await request('collected')).json()).toMatchObject({ total: 4, items: [
+      { id: `document:${documentId}`, title: '整理事项', source: '编程会话', updatedAt: at },
+      { id: `memory:${third}`, title: '交付', source: '合成个人助手' },
+      { id: `memory:${second}`, title: '整理' },
+    ] });
+    for (const id of [`document:${documentId}`, first, 'memory:咖啡', `memory:${memory.personal.tree.aboutMe(bot)}`]) {
+      expect((await request('delete-memory', { id })).status).toBe(400);
+    }
+    expect(await (await request('delete-memory', { id: `memory:${first}` })).json()).toEqual({ ok: true });
+    expect(db.get('SELECT status FROM assistant_memories WHERE id=?', first)?.status).toBe('deleted');
+    const audit = db.get("SELECT details_json FROM audit_records WHERE entity_id=? AND action='memory.delete'", first);
+    expect(JSON.parse(String(audit?.details_json))).toMatchObject({ actor: 'owner', deleted: [first] });
+    expect(await (await request('collected')).json()).toMatchObject({ total: 3 });
+  });
+
   it('loads just the shelf, reads continuous documents and rejects stale citations and reading receipts', async () => {
     const { app, bot, chat } = await fixture();
     const request = client(app), memory = app.runtime.memory;
@@ -617,10 +651,19 @@ describe('owner memory library', () => {
       expect(response.status).toBe(200);
       return await response.json() as import('../../shared/memory-library.ts').MemoryLibrarySnapshot;
     };
-    const { items } = await read();
+    const { items, canDeleteMemory } = await read();
+    expect(canDeleteMemory).toBe(true);
     expect(items).toHaveLength(4);
-    expect(items.find(item => item.kind === 'topic')).toMatchObject({ scope: 'restricted', assistants: ['合成个人助手'],
+    const collected = await (await client(app)('collected')).json();
+    expect(collected).toMatchObject({ total: 2, items: [
+      { title: '工作方法' }, { id: `memory:${topic}`, title: '受限内容' },
+    ] });
+    expect(JSON.stringify(collected)).not.toContain('交付约定');
+    expect(items.find(item => item.kind === 'topic')).toMatchObject({ scope: 'restricted', assistants: ['合成个人助手', '合成研究助手'],
       evidence: [{ content: '周五交付', origin: 'user', assistant: '合成研究助手' }] });
+    memory.personal.access.set(topic, peer, 'none', bot);
+    expect((await read()).items.find(item => item.kind === 'topic')).toMatchObject({ scope: 'restricted', assistants: ['合成个人助手'] });
+    memory.personal.access.unset(topic, peer);
     expect(items.find(item => item.kind === 'experience')).toMatchObject({ scope: 'bot', content: '先列提纲' });
     expect(items.find(item => item.kind === 'core')).toMatchObject({ scope: 'workspace', content: '使用中文' });
     expect(items.find(item => item.kind === 'document')).toMatchObject({ origin: 'nexagent', content: decisions, preview: '2026-12-02 · 新版默认开启' });
@@ -630,6 +673,44 @@ describe('owner memory library', () => {
     db.run('UPDATE agent_messages SET deleted_at=1 WHERE id=?', refs[0].id);
     expect((await read()).items.some(item => item.content === '周五交付')).toBe(false);
     expect(chat.requests).toHaveLength(0);
+  });
+
+  it('fills readable assistants when a normal user topic is promoted to restricted by evidence, while preserving a bot topic assistant', async () => {
+    const { app, bot } = await fixture();
+    const memory = app.runtime.memory, db = app.store;
+    const peer = db.createBot('合成研究助手');
+
+    const userFact = legacy(app, bot, 'fact', '体检', '血压偏高');
+    db.run("UPDATE assistant_memories SET sensitivity='restricted' WHERE id=?", userFact);
+    const userRefs = JSON.parse(String(db.get('SELECT refs_json FROM assistant_memories WHERE id=?', userFact)!.refs_json));
+    const userTopicId = memory.personal.put(bot, 'topic', '日常记录', '近期体征摘要', userRefs, undefined, false, true);
+    db.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,sensitivity) VALUES(?,?,?,'user','normal')", userTopicId, bot, '摘要');
+    memory.personal.access.create(userTopicId, bot);
+    db.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,1)', userTopicId, userFact);
+
+    const botFact = legacy(app, bot, 'fact', '私密记录', '私人银行卡备注');
+    db.run("UPDATE assistant_memories SET sensitivity='restricted' WHERE id=?", botFact);
+    const botRefs = JSON.parse(String(db.get('SELECT refs_json FROM assistant_memories WHERE id=?', botFact)!.refs_json));
+    const botTopicId = memory.personal.put(bot, 'topic', '助手私密主题', '私有摘要', botRefs);
+    db.run("INSERT INTO assistant_topics(topic_id,bot_id,summary,owner,sensitivity) VALUES(?,?,?,'bot','normal')", botTopicId, bot, '私有');
+    db.run('INSERT INTO assistant_topic_evidence(topic_id,memory_id,added_at) VALUES(?,?,1)', botTopicId, botFact);
+
+    const before = libraryMaterials(memory).map((m) => m.item);
+    expect(before.find((i) => i.id === `memory:${userTopicId}`)).toMatchObject({
+      scope: 'restricted',
+      assistants: ['合成个人助手', '合成研究助手'],
+    });
+    expect(before.find((i) => i.id === `memory:${botTopicId}`)).toMatchObject({
+      scope: 'restricted',
+      assistants: ['合成个人助手'],
+    });
+
+    memory.personal.access.set(userTopicId, peer, 'none', bot);
+    const afterRevoke = libraryMaterials(memory).map((m) => m.item);
+    expect(afterRevoke.find((i) => i.id === `memory:${userTopicId}`)).toMatchObject({
+      scope: 'restricted',
+      assistants: ['合成个人助手'],
+    });
   });
 });
 

@@ -6,6 +6,7 @@ import type { Connection, State } from "./api";
 const fixture = vi.hoisted(() => ({ api: vi.fn(), listConnectionModels: vi.fn() }));
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: fixture.api, listConnectionModels: fixture.listConnectionModels }));
 import { ProviderSettings } from "./ProviderSettings";
+import { LibraryPreferences } from "./LibraryPreferences";
 import { ModelSettingsPanels } from "./ModelSettings";
 import { ModelMenu, type ModelChoice } from "./components/ModelMenu";
 import { ImageModelSettings } from "./ImageModelSettings";
@@ -40,6 +41,7 @@ describe("Model and long-term memory settings", () => {
   const primary = connection({ models: ["chat", "memory-id", "backup"], names: { "memory-id": "合成记忆模型" } });
   const render = (category: string, connections = [primary]) => act(async () => {
     const state = { connections, sync: { privacyEpoch: 1 }, bots: [] } as unknown as State;
+    if (category === "library") return root.render(createElement(LibraryPreferences, { state, openMemories: vi.fn() }));
     root.render(createElement(ModelSettingsPanels, { state, category, sectionId: "settings", refresh }));
   });
   beforeEach(() => {
@@ -47,6 +49,9 @@ describe("Model and long-term memory settings", () => {
     fixture.api.mockImplementation(async (route: string, change: Partial<typeof record>) => {
       if (route === "memory/settings") record = { ...record, ...change, enabled: Number(change.enabled), version: record.version + 1 };
       if (route === "memory/settings" || route === "memory/summary") return record;
+      if (route === "memory/library/reminders") return { enabled: false, bots: [], items: [] };
+      if (route === "memory/library/collected") return { total: 0, items: [] };
+      if (route === "memory/retrieval") return { embedding: { source: "disabled" }, rerank: { source: "disabled" } };
       return { selection: null, available: false, version: 0 };
     });
   });
@@ -88,18 +93,20 @@ describe("Model and long-term memory settings", () => {
     await pickOption("跟随默认模型");
     expect(config.selection).toBeNull();
   });
-  it("lists 供应商设置 before 默认模型, omits 翻译模型, and opens sub-pages for memory settings", async () => {
+  it("lists 供应商设置 before 默认模型, omits 翻译模型, and keeps memory in library settings", async () => {
     await render("model");
     const entries = [...container.querySelectorAll<HTMLButtonElement>(".ms-root .ms-row")].map(el => el.querySelector(".ms-row-title")?.textContent);
-    expect(entries).toEqual(["供应商设置", "默认模型", "Bot 派发 NexAgent", "自动审批", "记忆与压缩", "生图模型", "下一步指令提示"]);
+    expect(entries).toEqual(["供应商设置", "默认模型", "助手派发 NexAgent", "自动审批", "生图模型", "下一步指令提示"]);
     expect(container.textContent).not.toContain("翻译");
     expect(container.querySelector(".model-settings-tabs")).toBeNull();
     expect(fixture.listConnectionModels).not.toHaveBeenCalled();
 
-    await act(async () => container.querySelector<HTMLButtonElement>('[data-model-entry="memory"]')!.click());
-    const memorySection = container.querySelector("#settings-model [data-memory-models]")!;
-    expect(memorySection.querySelectorAll(".model-menu-root")).toHaveLength(2);
-    await act(async () => memorySection.querySelector<HTMLInputElement>("[name=personalMemoryEnabled]")!.click());
+    expect(container.querySelector("[name=personalMemoryEnabled]")).toBeNull();
+    await render("library");
+    expect(button("高级").getAttribute("aria-expanded")).toBe("false");
+    await act(async () => container.querySelector<HTMLInputElement>("[name=personalMemoryEnabled]")!.click());
+    await act(async () => button("高级").click());
+    expect(container.querySelectorAll(".model-menu-root")).toHaveLength(2);
     expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, version: 1 });
     const choose = async (field: string, name: string) => {
       await act(async () => button(field).click());
@@ -115,9 +122,24 @@ describe("Model and long-term memory settings", () => {
     await act(async () => button("不使用备用模型").click());
     expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, fallbackModel: "", fallbackConnectionId: null, version: 4 });
   });
+  it("asks before stopping automatic collection without changing reminder settings", async () => {
+    await render("library");
+    const toggle = container.querySelector<HTMLInputElement>("[name=personalMemoryEnabled]")!;
+    await act(async () => toggle.click());
+    await act(async () => toggle.click());
+    expect(container.querySelector("dialog[open] h2")?.textContent).toBe("关闭自动收集？");
+    expect(toggle.checked).toBe(true);
+    await act(async () => button("取消").click());
+    expect(toggle.checked).toBe(true);
+    await act(async () => toggle.click());
+    await act(async () => button("关闭").click());
+    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: false, version: 2 });
+    expect(toggle.checked).toBe(false);
+    expect(container.querySelector(".library-recent")).toBeNull();
+  });
   it("saves independent provider IDs even for identical model names, and clears the primary binding", async () => {
-    await render("model", [primary, { ...second, models: ["backup"] }]);
-    await act(async () => container.querySelector<HTMLButtonElement>('[data-model-entry="memory"]')!.click());
+    await render("library", [primary, { ...second, models: ["backup"] }]);
+    await act(async () => button("高级").click());
     await act(async () => container.querySelector<HTMLInputElement>("[name=personalMemoryEnabled]")!.click());
     await act(async () => button("选择记忆模型").click());
     await act(async () => button("切换供应商，当前：CPA").click());

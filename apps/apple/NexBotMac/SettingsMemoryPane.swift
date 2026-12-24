@@ -3,21 +3,18 @@ import NexClientKit
 
 struct SettingsMemoryPane: View {
     let workspace: WorkspaceStore
-    var active = true
-    @AppStorage(SettingsCategory.storageKey) private var category = SettingsCategory.general
+    let active: Bool
+    @Environment(UIState.self) private var ui
+    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            paneHeader("长期记忆")
-            MBCard {
-                MemorySettingsSection(workspace: workspace, active: active, onConfigure: { category = .model })
+            paneHeader("知识库") {
+                if ui.page == .library {
+                    Button("返回知识库") { dismissWindow(id: "settings") }
+                }
             }
-            MBCard {
-                LibraryPreferencesSection(workspace: workspace, active: active)
-            }
-            if !workspace.bots.isEmpty {
-                MBCard { CoreMemorySection(workspace: workspace, active: active) }
-            }
+            MemorySettingsSection(workspace: workspace, active: active)
         }
     }
 }

@@ -312,4 +312,19 @@ describe("CliLocalStore persistence", () => {
     expect(store.releaseEndpointLock("/tmp/s1.sock", 5002, "tok-new")).toBe(true);
     expect(store.tryAcquireEndpointLock("/tmp/s1.sock", 5003, "tok-third", () => true)).toBe(true);
   });
+
+  it("tolerates malformed api_json in accounts rows instead of throwing", () => {
+    const file = path.join(dir, "corrupt-api.db");
+    const first = open(file);
+    first.upsertAccount({ id: "acc_bad", engine: "claude", name: "Broken" });
+    first.close();
+
+    const raw = new DatabaseSync(file);
+    raw.prepare("UPDATE accounts SET api_json=? WHERE id=?").run("{not-valid-json", "acc_bad");
+    raw.close();
+
+    const second = open(file);
+    expect(second.getAccount("acc_bad")?.api).toBeNull();
+    expect(second.listAccounts().find((entry) => entry.id === "acc_bad")?.api).toBeNull();
+  });
 });

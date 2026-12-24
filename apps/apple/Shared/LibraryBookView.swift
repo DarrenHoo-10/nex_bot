@@ -6,7 +6,6 @@ struct LibraryBookView: View {
     let route: LibraryRoute
     let back: () -> Void
     let open: (LibraryRoute) -> Void
-    let replace: (LibraryRoute) -> Void
     @State private var document: LibraryDocument?
     @State private var error: String?
     @State private var request = 0
@@ -16,12 +15,13 @@ struct LibraryBookView: View {
     var body: some View {
         ZStack {
             if let document, let summary, compatible(document.book, summary) {
-                LibraryReader(document: document, summary: summary, model: model, route: route, back: back, open: open, replace: replace, reload: reload)
+                LibraryReader(document: document, summary: summary, model: model, route: route,
+                              back: back, open: open, reload: reload, prepareReload: prepareReload)
                     .id(document.book.revision)
             } else {
                 VStack(spacing: 0) {
                     HStack {
-                        Button(action: back) { Label("返回", systemImage: "chevron.left").frame(minHeight: 48) }
+                        Button(action: back) { Label("资料", systemImage: "chevron.left").frame(minHeight: 48) }
                             .buttonStyle(.plain).foregroundStyle(Theme.brandInk)
                         Spacer()
                     }.padding(.horizontal, 18)
@@ -52,7 +52,7 @@ struct LibraryBookView: View {
         document = LibraryDocument(book)
     }
 
-    /// An ordinary addition can wait for the reader to choose “有更新”. Never keep
+    /// An ordinary addition can wait for the reader to choose to refresh. Never keep
     /// rendering a removed book/chapter or a changed access boundary behind a prompt.
     private func compatible(_ book: LibraryBook, _ summary: LibraryBookSummary) -> Bool {
         guard book.scope == summary.scope else { return false }
@@ -61,6 +61,7 @@ struct LibraryBookView: View {
         return book.chapters.allSatisfy { ids.contains($0.id) }
     }
 
+    private func prepareReload() { document = nil; error = nil }
     private func reload() { document = nil; error = nil; request += 1 }
 
     private func load() async {
@@ -77,7 +78,6 @@ struct LibraryBookView: View {
 }
 
 private enum ReaderPanel: Equatable { case outline, sources(String?) }
-private enum WikiEditorMode { case create, edit }
 
 private struct LibraryReader: View {
     let document: LibraryDocument
@@ -86,8 +86,8 @@ private struct LibraryReader: View {
     let route: LibraryRoute
     let back: () -> Void
     let open: (LibraryRoute) -> Void
-    let replace: (LibraryRoute) -> Void
     let reload: () -> Void
+    let prepareReload: () -> Void
     @State private var position: LibraryReadingPosition
     @State private var focus: Bool
     @State private var expanded: Bool
@@ -97,29 +97,20 @@ private struct LibraryReader: View {
     @State private var matches = [LibraryMatch]()
     @State private var index = 0
     @State private var saving = Set<String>()
-    @State private var showingEditor = false
-    @State private var editorMode: WikiEditorMode = .create
-    @State private var editTitle = ""
-    @State private var editSlug = ""
-    @State private var editSummary = ""
-    @State private var editContent = ""
-    @State private var editTargetPage: String?
-    @State private var editExpectedVersion: Int?
-    @State private var confirmDelete = false
-    @State private var submitting = false
-    @State private var editorError: String?
+    @State private var deletion: LibraryChapter?
+    @State private var deleting = false
     @State private var sharing: LibraryShareTarget?
     @FocusState private var findFocused: Bool
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("nexbot.library.font") private var font = 16
-    @AppStorage("nexbot.library.wide") private var wide = false
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
 
     init(document: LibraryDocument, summary: LibraryBookSummary, model: LibraryModel, route: LibraryRoute,
-         back: @escaping () -> Void, open: @escaping (LibraryRoute) -> Void, replace: @escaping (LibraryRoute) -> Void, reload: @escaping () -> Void) {
+         back: @escaping () -> Void, open: @escaping (LibraryRoute) -> Void, reload: @escaping () -> Void,
+         prepareReload: @escaping () -> Void) {
         self.document = document; self.summary = summary; self.model = model; self.route = route
-        self.back = back; self.open = open; self.replace = replace; self.reload = reload
+        self.back = back; self.open = open; self.reload = reload; self.prepareReload = prepareReload
         _position = State(initialValue: LibraryReadingPosition(document: document, route: route, model: model))
         _focus = State(initialValue: route.focus)
         _expanded = State(initialValue: route.outline)
@@ -144,7 +135,7 @@ private struct LibraryReader: View {
                         Divider()
                     }
                     if book.revision != summary.revision {
-                        Button(action: reload) { Label("有更新", systemImage: "arrow.clockwise").padding(7) }
+                        Button(action: reload) { Label("刷新资料", systemImage: "arrow.clockwise").padding(7) }
                             .buttonStyle(.plain).foregroundStyle(Theme.brandInk)
                     }
                     LibraryNotice(model: model)
@@ -168,9 +159,13 @@ private struct LibraryReader: View {
             }
         }
         .background(Theme.card).tint(Theme.brandInk)
-        .sheet(isPresented: $showingEditor) { editorSheet }
+        .alert(deleteTitle, isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
+               presenting: deletion) { target in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { submitDelete(target) }
+        } message: { _ in Text("助手也不能再使用这一页。") }
         .sheet(item: $sharing) { LibraryShareView(documentID: $0.id, model: model) }
-        .onChange(of: showingEditor || sharing != nil) { _, open in route.editing = open }
+        .onChange(of: sharing != nil || deleting) { _, active in route.editing = active }
         .libraryBack(stepBack)
         .libraryFind(enabled: panel == nil && !findFocused) { finding = true; findFocused = true }
         .onAppear {
@@ -181,7 +176,10 @@ private struct LibraryReader: View {
             }
         }
         .onChange(of: scenePhase) { _, next in if next != .active { position.flush() } }
-        .onDisappear { position.flush(); route.editing = false }
+        .onDisappear {
+            if !deleting { position.flush() }
+            route.editing = false
+        }
         .task(id: dwell) { [dwell] in await position.acknowledge(dwell) }
         .task(id: position.flash) {
             guard position.flash != nil else { return }
@@ -209,10 +207,9 @@ private struct LibraryReader: View {
             Button(action: stepBack) {
                 HStack(spacing: 7) {
                     Image(systemName: "arrow.left")
-                    if !compact { Text("返回") }
+                    Text("资料").fixedSize()
                 }.frame(minWidth: 34, minHeight: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("返回")
-            if !compact { Divider().frame(height: 18) }
+            }.buttonStyle(.plain).accessibilityLabel("返回资料")
             Button { position.move(to: 0) } label: {
                 HStack(spacing: 8) {
                     if !compact { Image(systemName: "doc.text.fill").foregroundStyle(Theme.brand) }
@@ -220,26 +217,11 @@ private struct LibraryReader: View {
                 }.frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).help("回到开头").accessibilityHint("回到开头")
             Spacer(minLength: 0)
-            if drawer || !expanded {
-                control("大纲", "list.bullet.indent") { if drawer { panel = .outline } else { setExpanded(true) } }
-            }
+            control("查找", "magnifyingglass") { finding = true }
             if book.editable == true {
-                control("新建专题页", "doc.badge.plus") { openCreatePage() }
-                control("编辑当前页", "pencil") { openEditPage() }
+                control("新建页面", "plus") { model.beginEditing(book) }.disabled(deleting)
             }
-            if let documentID = activeChapter?.documentId ?? book.chapters.compactMap(\.documentId).first {
-                control("可用范围", "person.2") { sharing = LibraryShareTarget(id: documentID) }
-            }
-            control("文内查找", "magnifyingglass") { finding = true }
-            Button { panel = .sources(nil) } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "quote.closing")
-                    if !compact { Text("来源") }
-                }.frame(minWidth: 35, minHeight: 44).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).help("文档来源").accessibilityLabel("文档来源").disabled(book.sourceIds.isEmpty)
-            if !compact { Divider().frame(height: 18) }
-            control("专注阅读", "arrow.up.left.and.arrow.down.right") { setFocus(true) }
+            more(drawer: drawer)
         }
         .font(Theme.font(compact ? 15 : 16))
         .padding(.horizontal, compact ? 7 : 20).frame(height: compact ? 48 : 54)
@@ -296,163 +278,75 @@ private struct LibraryReader: View {
         book.chapters.first { $0.documentId != nil && $0.rawContent != nil }
     }
 
-    private var bookRef: String {
-        if book.wikiBook == true { return book.id }
-        return legacyPrimaryChapter?.documentId ?? book.chapters.compactMap(\.documentId).first ?? book.id
+    private var target: LibraryChapter? {
+        book.wikiBook == true ? activeChapter : legacyPrimaryChapter
     }
 
-    private func openCreatePage() {
-        editorMode = .create
-        editTitle = ""
-        editSlug = ""
-        editSummary = ""
-        editContent = ""
-        editTargetPage = nil
-        editExpectedVersion = nil
-        confirmDelete = false
-        editorError = nil
-        showingEditor = true
+    private var deleteTitle: String {
+        let title = book.wikiBook != true ? book.title : (deletion?.isIndex == true ? "总览" : deletion?.title ?? "")
+        return "删除「\(title)」？"
     }
 
-    private func openEditPage() {
-        if book.wikiBook != true {
-            guard let primary = legacyPrimaryChapter, let raw = primary.rawContent, primary.version != nil else {
-                model.notice = "当前文档缺少完整原文，请刷新后重试"
-                return
+    private func more(drawer: Bool) -> some View {
+        Menu {
+            if let id = target?.documentId ?? book.chapters.compactMap(\.documentId).first {
+                Button("可用范围", systemImage: "person.2") { sharing = LibraryShareTarget(id: id) }
             }
-            editorMode = .edit
-            editTitle = book.title
-            editSlug = ""
-            editSummary = primary.summary ?? ""
-            editContent = raw
-            editTargetPage = nil
-            editExpectedVersion = primary.version
-            confirmDelete = false
-            editorError = nil
-            showingEditor = true
-            return
-        }
-        guard let chapter = activeChapter else { openCreatePage(); return }
-        guard let raw = chapter.rawContent, let docId = chapter.documentId else {
-            model.notice = "当前页面缺少完整原文，请刷新后重试"
-            return
-        }
-        editorMode = .edit
-        editTitle = chapter.title
-        editSlug = chapter.pageSlug ?? ""
-        editSummary = chapter.summary ?? ""
-        editContent = raw
-        editTargetPage = docId
-        editExpectedVersion = chapter.version
-        confirmDelete = false
-        editorError = nil
-        showingEditor = true
-    }
-
-    private var editorSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(editorMode == .create ? "新建专题页" : "编辑专题页").font(.headline)
-                Spacer()
-                Button("取消") { showingEditor = false }.buttonStyle(.plain)
-            }
-            TextField("页面标题", text: $editTitle).textFieldStyle(.roundedBorder)
-            if editorMode == .create {
-                TextField("页面标识（slug，可选）", text: $editSlug).textFieldStyle(.roundedBorder)
-            }
-            TextField("摘要（可选）", text: $editSummary).textFieldStyle(.roundedBorder)
-            TextEditor(text: $editContent)
-                .font(.system(.body, design: .monospaced))
-                .frame(minHeight: 200)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
-            if let editorError {
-                Text(editorError).font(.footnote).foregroundStyle(.red)
-            }
-            HStack {
-                if editorMode == .edit {
-                    Button(confirmDelete ? "确认删除" : "删除", role: .destructive) {
-                        if !confirmDelete { confirmDelete = true; return }
-                        submitDelete()
-                    }
-                    .disabled(submitting)
+            Button("来源", systemImage: "quote.closing") { panel = .sources(nil) }
+                .disabled(book.sourceIds.isEmpty)
+            Button("专注阅读", systemImage: "arrow.up.left.and.arrow.down.right") { setFocus(true) }
+            if drawer || !expanded {
+                Button("大纲", systemImage: "list.bullet.indent") {
+                    if drawer { panel = .outline } else { setExpanded(true) }
                 }
-                Spacer()
-                Button(submitting ? "保存中…" : "保存") { submitEditor() }
-                    .primaryProminentButton().disabled(submitting)
             }
-        }
-        .padding(20)
-        .frame(minWidth: 360, idealWidth: 540)
+            if book.editable == true, let target, target.documentId != nil, target.version != nil {
+                Button(role: .destructive) { deletion = target } label: { Label("删除这一页", systemImage: "trash") }
+                    .disabled(deleting)
+            }
+        } label: {
+            Image(systemName: "ellipsis").frame(width: 35, height: 44).contentShape(Rectangle())
+        }.libraryMenuStyle().help("更多").accessibilityLabel("更多")
     }
 
-    private func submitEditor() {
-        let title = editTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let content = editContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { editorError = "请填写标题"; return }
-        guard !content.isEmpty else { editorError = "请填写正文"; return }
-        let slug = editSlug.trimmingCharacters(in: .whitespacesAndNewlines)
-        let summary = editSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        submitting = true; editorError = nil
-        let targetKind = book.wikiBook == true ? "book" : "legacy_doc"
-        Task {
-            defer { submitting = false }
-            do {
-                if editorMode == .create {
-                    let result = try await model.workspace.client.createLibraryPage(
-                        book: bookRef, targetKind: targetKind, title: title,
-                        slug: slug.isEmpty ? nil : slug,
-                        summary: summary.isEmpty ? nil : summary,
-                        content: content
-                    )
-                    if let warning = result.warnings.first { model.notice = warning }
-                    showingEditor = false
-                    await model.refresh()
-                    if result.bookId != book.id {
-                        replace(LibraryRoute(bookID: result.bookId, chapterID: result.chapterId))
-                    } else {
-                        reload()
-                    }
-                    return
-                } else {
-                    let result = try await model.workspace.client.updateLibraryPage(
-                        book: bookRef, targetKind: targetKind, page: editTargetPage, title: title,
-                        summary: summary,
-                        content: content, expectedVersion: editExpectedVersion
-                    )
-                    if let warning = result.warnings.first { model.notice = warning }
-                }
-                showingEditor = false
-                await model.refresh()
-                reload()
-            } catch {
-                editorError = CoreError.wrap(error).message
-            }
+    private func editAction(_ line: LibraryLine) -> (() -> Void)? {
+        guard book.editable == true, !deleting else { return nil }
+        let page: LibraryChapter?
+        switch line.location {
+        case .title where book.wikiBook != true: page = legacyPrimaryChapter
+        case .chapter where book.wikiBook == true: page = line.chapter.map { book.chapters[$0] }
+        default: return nil
+        }
+        guard let page, page.rawContent != nil, page.documentId != nil, page.version != nil else { return nil }
+        return {
+            position.flush()
+            model.beginEditing(book, chapter: page)
         }
     }
 
-    private func submitDelete() {
-        submitting = true; editorError = nil
-        let targetKind = book.wikiBook == true ? "book" : "legacy_doc"
-        let targetPage: String? = book.wikiBook == true ? editTargetPage : nil
-        if book.wikiBook == true && targetPage == nil {
-            submitting = false
-            editorError = "缺少页面标识，请刷新后重试"
-            return
-        }
+    private func submitDelete(_ chapter: LibraryChapter) {
+        guard !deleting, let id = chapter.documentId, let version = chapter.version else { return }
+        deleting = true
+        let wiki = book.wikiBook == true
         Task {
-            defer { submitting = false }
+            defer { deleting = false }
             do {
                 let result = try await model.workspace.client.deleteLibraryTarget(
-                    book: bookRef,
-                    targetKind: targetKind,
-                    page: targetPage,
-                    expectedVersion: editExpectedVersion
+                    book: wiki ? book.id : id, targetKind: wiki ? "book" : "legacy_doc",
+                    page: wiki ? id : nil, expectedVersion: version
                 )
-                showingEditor = false
-                await model.refresh()
-                if result.bookDeleted { back() } else { reload() }
+                guard model.current else { return }
+                if result.bookDeleted {
+                    back()
+                    await model.refresh()
+                } else {
+                    prepareReload()
+                    await model.refresh()
+                    guard model.current, model.editor.draft == nil else { return }
+                    reload()
+                }
             } catch {
-                editorError = CoreError.wrap(error).message
+                if !model.handle(error) { model.notice = CoreError.wrap(error).message }
             }
         }
     }
@@ -514,8 +408,7 @@ private struct LibraryReader: View {
     private func pages(compact: Bool) -> some View {
         GeometryReader { viewport in
             let height = viewport.size.height
-            let margin: CGFloat = compact ? 19 : 38
-            let width = max(1, min(viewport.size.width - 2 * margin, wide ? 1020 : 770))
+            let width = libraryColumnWidth(viewport.size.width, compact: compact)
             ScrollViewReader { proxy in
                 ScrollView {
                     ZStack(alignment: .topLeading) {
@@ -562,6 +455,13 @@ private struct LibraryReader: View {
                     if let active { position.show(active) }
                 }
                 .environment(\.openURL, OpenURLAction { url in
+                    if url.scheme == "nxb-page", url.host == "chapter", let index = Int(url.lastPathComponent),
+                       book.chapters.indices.contains(index),
+                       let target = document.lines.first(where: { $0.location == .chapter(book.chapters[index].id) }) {
+                        findFocused = false
+                        position.move(to: target.id)
+                        return .handled
+                    }
                     guard url.scheme == "nxb-citation", url.host == "source", let number = Int(url.lastPathComponent),
                           number > 0, number <= book.sourceIds.count else { return .discarded }
                     findFocused = false
@@ -578,7 +478,7 @@ private struct LibraryReader: View {
         return LibraryLineView(line: line, book: book, size: size, width: width,
                                match: active?.line == line.id ? active : nil, saved: isSaved,
                                saving: chapter.map { saving.contains($0.id) } ?? false,
-                               toggleSaved: {
+                               edit: editAction(line), toggleSaved: {
                                    guard let chapter, saving.insert(chapter.id).inserted else { return }
                                    let update = LibraryReadingUpdate(bookId: book.id, chapter: chapter, saved: !isSaved)
                                    Task { await model.record(update); saving.remove(chapter.id) }
@@ -693,4 +593,9 @@ private struct LibrarySources: View {
         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.vertical, 15)
         .background(source.id == target ? Theme.brandSoft : Color.clear)
     }
+}
+
+func libraryColumnWidth(_ viewport: CGFloat, compact: Bool) -> CGFloat {
+    let measure = min(880, max(770, viewport * 0.58))
+    return max(1, min(viewport - (compact ? 38 : 76), measure))
 }

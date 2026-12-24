@@ -83,7 +83,7 @@ public enum PolicyCatalog {
         .init(id: "routine.toggle", label: "暂停或恢复自己的计划"),
         .init(id: "routine.run", label: "立即运行自己的计划"),
         .init(id: "routine.delete", label: "删除自己的定时任务"),
-        .init(id: "agent.directory", label: "读取 Agent 公开目录"),
+        .init(id: "agent.directory", label: "读取助手公开目录"),
         .init(id: "agent.delegate", label: "联系同伴"),
         .init(id: "agent.create", label: "按指示招募新同伴"),
         .init(id: "agent.update", label: "按指示更新同伴资料"),
@@ -120,7 +120,7 @@ public enum MemoryLabels {
         switch value {
         case "user_stated": "用户陈述"
         case "peer_reported": "同伴转述"
-        case "agent_inferred": "Agent 推断"
+        case "agent_inferred": "助手推断"
         case "synthesized": "主题"
         default: value
         }
@@ -246,7 +246,7 @@ public enum FilePathMatcher {
 
 extension ToolLabels {
     /// Banner texts shared by both apps.
-    public static let noModelBanner = "连接模型后，Agent 就能开始工作。"
+    public static let noModelBanner = "连接模型后，助手就能开始工作。"
     public static let offlineBanner = "Core 连接中断，正在重新同步…"
 
     /// Banner text and action label for an unready model status; nil when ready.

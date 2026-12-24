@@ -479,7 +479,10 @@ it("keeps touch taps on the native editor and starts dictation only on hold", as
 
     const down = await pointer("pointerdown", 30, 120, editor);
     await pointer("pointermove", 30, 132);
+    expect(document.activeElement).not.toBe(editor);
     const up = await pointer("pointerup", 30, 132, editor);
+    // WebView can omit the compatibility mouse events. Focus must already be set.
+    expect(document.activeElement).toBe(editor);
     const tap = new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 });
     await act(async () => { editor.dispatchEvent(tap); });
     expect(down.defaultPrevented).toBe(false);
@@ -488,11 +491,17 @@ it("keeps touch taps on the native editor and starts dictation only on hold", as
     await act(async () => { vi.advanceTimersByTime(200); });
     expect(capture.current).toBeNull();
 
-    // The fixture cannot open an IME. Simulate the browser focusing the textarea.
-    await act(async () => editor.focus());
-    expect(document.activeElement).toBe(editor);
     expect(editor.dataset.dictationFieldHold).toBeUndefined();
     await act(async () => editor.blur());
+
+    // A drag or cancellation must not reopen the keyboard.
+    await pointer("pointerdown", 30, 120, editor);
+    await pointer("pointerup", 65, 120, editor);
+    expect(document.activeElement).not.toBe(editor);
+    await pointer("pointerdown", 30, 120, editor);
+    await pointer("pointercancel", 30, 120, editor);
+    await pointer("pointerup", 30, 120, editor);
+    expect(document.activeElement).not.toBe(editor);
 
     // A release just after the hold arms cancels the empty recording and still types.
     await pointer("pointerdown", 30, 120, editor);

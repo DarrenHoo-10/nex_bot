@@ -46,7 +46,7 @@
 }
 .rk-workspace .message-progress .step-row:hover { background: var(--wash); }
 .rk-workspace .message-progress .step-row strong { flex: none; color: var(--foreground); font-weight: 500; }
-.rk-workspace .message-progress .step-row small { flex: none; margin-left: auto; color: var(--muted-foreground); font-size: 11.5px; }
+.rk-workspace .message-progress .step-row small { flex: none; margin-left: auto; color: var(--muted-foreground); font-size: 12px; }
 .rk-workspace .message-progress .step-row small:is([data-status="failed"], [data-status="rejected"]) { color: var(--destructive); }
 .rk-workspace .message-progress .step-item:is([data-status="failed"], [data-status="rejected"]) .step-mark { color: var(--destructive); }
 :is(.step-chip, .na-stage .cli-app .na-step-line) {
@@ -67,7 +67,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-:is(.step-chip, .na-stage .cli-app .na-step-line)[data-mono] { font-family: var(--font-mono); font-size: 11.5px; }
+:is(.step-chip, .na-stage .cli-app .na-step-line)[data-mono] { font-family: var(--font-mono); font-size: 12px; }
 .rk-workspace .message-progress .step-detail {
   margin: 2px 0 8px 13px;
   padding: 4px 0 4px 14px;
@@ -88,14 +88,14 @@
 .na-stage .cli-app .cli-step.na-step[data-status="error"] .na-step-mark { color: var(--destructive); }
 .na-stage .cli-app .na-step-name { flex: none; color: var(--na-ink); font-size: 12.5px; font-weight: 500; }
 .na-stage .cli-app .na-step-line { flex: 0 1 auto; }
-.na-stage .cli-app .na-step-stat { display: inline-flex; flex: none; gap: 6px; font-family: var(--font-mono); font-size: 11.5px; }
+.na-stage .cli-app .na-step-stat { display: inline-flex; flex: none; gap: 6px; font-family: var(--font-mono); font-size: 12px; }
 .na-stage .cli-app .na-step-stat em { font-style: normal; }
 .na-stage .cli-app .na-step-stat [data-kind="add"] { color: #1f8a5b; }
 .na-stage .cli-app .na-step-stat [data-kind="del"] { color: #d3423a; }
 .na-stage .cli-app[data-dark="1"] .na-step-stat [data-kind="add"] { color: #3dd68c; }
 .na-stage .cli-app[data-dark="1"] .na-step-stat [data-kind="del"] { color: #ff6b63; }
-.na-stage .cli-app .cli-step.na-step > summary > small { flex: none; margin-left: auto; color: var(--na-muted); font-size: 11.5px; }
-.na-stage .cli-app .cli-step.na-step > summary > time { flex: none; margin-left: auto; color: var(--na-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.na-stage .cli-app .cli-step.na-step > summary > small { flex: none; margin-left: auto; color: var(--na-muted); font-size: 12px; }
+.na-stage .cli-app .cli-step.na-step > summary > time { flex: none; margin-left: auto; color: var(--na-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .na-stage .cli-app .cli-step.na-step > summary > small ~ time { margin-left: 8px; }
 .na-stage .cli-app .cli-step.na-step[open] > .na-step-card { animation: step-open 200ms var(--ease-out) both; }
 .na-stage .cli-app .na-step-card .code-block { margin: 8px 0 4px; }
@@ -169,7 +169,7 @@
   border: 0;
   border-radius: 12px;
   background: var(--trough, var(--secondary));
-  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 14%, transparent), 0 1px 2px rgba(26, 26, 23, 0.06), 0 6px 18px -8px rgba(26, 26, 23, 0.18);
+  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 14%, transparent), 0 1px 2px rgba(19, 20, 23, 0.06), 0 6px 18px -8px rgba(19, 20, 23, 0.18);
   cursor: zoom-in;
   transition: box-shadow 150ms var(--ease-out), translate 150ms var(--ease-out);
 }
@@ -216,7 +216,7 @@
   pointer-events: none;
 }
 @media (hover: hover) and (pointer: fine) {
-  .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover { box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 18%, transparent), 0 2px 4px rgba(26, 26, 23, 0.08), 0 12px 28px -10px rgba(26, 26, 23, 0.26); }
+  .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover { box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 18%, transparent), 0 2px 4px rgba(19, 20, 23, 0.08), 0 12px 28px -10px rgba(19, 20, 23, 0.26); }
   .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover::after { background: rgba(17, 17, 16, 0.16); }
   .rk-workspace .agent-screen[data-loaded] .agent-screen-frame:hover .agent-screen-open { opacity: 1; translate: -50% -50%; }
 }

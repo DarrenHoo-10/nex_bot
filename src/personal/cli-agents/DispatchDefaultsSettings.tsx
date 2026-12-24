@@ -360,7 +360,7 @@ function DispatchDefaultsModal({
               target={config.primary}
               devices={devices}
               allowAutoEngine={isGlobal}
-              deviceAutoLabel="自动（由 Bot 选择）"
+              deviceAutoLabel="自动（由助手选择）"
               disabled={busy}
               onChange={(primary) => onSave({ ...config, primary })}
             />
@@ -447,7 +447,7 @@ export function GlobalDispatchDefaults({ active, variant = "default" }: { active
 
   const modal = open ? (
     <DispatchDefaultsModal
-      title="Bot 派发 NexAgent · 全局默认"
+      title="助手派发 NexAgent · 全局默认"
       isGlobal
       config={current}
       devices={devices}
@@ -465,7 +465,7 @@ export function GlobalDispatchDefaults({ active, variant = "default" }: { active
         <button type="button" className="ms-row has-icon" onClick={() => setOpen(true)}>
           <span className="ms-row-left">
             <span className="ms-row-ico" aria-hidden="true"><Terminal size={15} /></span>
-            <span className="ms-row-title">Bot 派发 NexAgent</span>
+            <span className="ms-row-title">助手派发 NexAgent</span>
           </span>
           <span className="ms-row-right">
             <span className={`ms-row-val${summary === "未设置" || !loaded ? " is-empty" : ""}`}>{summary}</span>
@@ -478,12 +478,12 @@ export function GlobalDispatchDefaults({ active, variant = "default" }: { active
   }
 
   return (
-    <section className="preferences-section dd-global" aria-label="Bot 派发 NexAgent 默认">
+    <section className="preferences-section dd-global" aria-label="助手派发 NexAgent 默认">
       <button type="button" className="dd-entry-row" onClick={() => setOpen(true)}>
         <div className="dd-entry-left">
           <span className="dd-entry-icon" aria-hidden="true"><Terminal size={16} /></span>
           <div className="dd-entry-copy">
-            <span className="dd-entry-title">Bot 派发 NexAgent</span>
+            <span className="dd-entry-title">助手派发 NexAgent</span>
             <span className="dd-entry-sub">
               {current.primary.engine ? <HarnessMark agentId={current.primary.engine} size="sm" /> : null}
               <span className="dd-entry-text">{summary}</span>
@@ -618,7 +618,7 @@ export function BotDispatchDefaults({
 
       {modalScope === "global" ? (
         <DispatchDefaultsModal
-          title="Bot 派发 NexAgent · 全局默认"
+          title="助手派发 NexAgent · 全局默认"
           isGlobal
           config={defaults.global}
           devices={devices}

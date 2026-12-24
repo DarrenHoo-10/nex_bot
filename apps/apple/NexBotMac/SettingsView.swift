@@ -27,6 +27,7 @@ struct SettingsView: View {
                     pane(.account) { scroll { AccountPane(active: category == .account) { confirmingLogout = true } } }
                     if let ws = model.workspace {
                         pane(.model) { scroll { SettingsModelPane(workspace: ws, active: category == .model) } }
+                        pane(.library) { scroll { SettingsMemoryPane(workspace: ws, active: category == .library) } }
                         pane(.team) { scroll { AgentTeamSettingsView(workspace: ws, active: category == .team) } }
                         pane(.stats) {
                             AgentStatsView(
@@ -55,6 +56,10 @@ struct SettingsView: View {
             model.workspace?.setResourceVisible("settings", category == .connectors || category == .devices)
         }
         .onAppear {
+            if let raw = UserDefaults.standard.string(forKey: SettingsCategory.storageKey),
+               SettingsCategory(rawValue: raw) == nil {
+                category = ["长期记忆", "记忆", "memory"].contains(raw) ? .library : .general
+            }
             if model.workspace == nil { dismissWindow(id: "settings") }
         }
         .onChange(of: model.workspace == nil) { _, loggedOut in
@@ -242,6 +247,10 @@ private struct GeneralPane: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
 
+                        Hairline().padding(.leading, 16)
+
+                        LibraryFontSetting()
+                            .padding(.horizontal, 16).padding(.vertical, 12)
                         Hairline().padding(.leading, 16)
 
                         HStack(spacing: 12) {

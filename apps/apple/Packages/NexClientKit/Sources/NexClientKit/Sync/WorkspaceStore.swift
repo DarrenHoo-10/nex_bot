@@ -43,6 +43,7 @@ public final class WorkspaceStore {
     /// The Core client. Its bearer token changes when the session is refreshed (see ``enableSessionRefresh(expiresAt:coreID:persist:)``),
     /// so read it at call time instead of keeping a copy.
     public private(set) var client: CoreClient
+    public let libraryDeletions = LibraryDeletions()
     /// Latest snapshot; nil until the first sync and while resyncing.
     public private(set) var state: WorkspaceState? { didSet { updateFirstCreatedBot() } }
     private var cachedBots: [Bot] = [] { didSet { updateFirstCreatedBot() } }
@@ -460,6 +461,60 @@ public final class WorkspaceStore {
     /// `chatVisible` is what the first request asks for; see ``setChatVisible(_:)``.
     public init(client: CoreClient, timing: SyncTiming = SyncTiming(), chatVisible: Bool = true) {
         self.client = client; self.timing = timing; self.chatVisible = chatVisible
+        libraryDeletions.configure { [weak self] id in
+            guard let self else { return {} }
+            return self.makeLibraryDeleteOperation(id: id)
+        }
+    }
+
+    /// Reads the live client at flush time so token rotations are honored and a
+    /// stale-token or cross-generation 401 cannot terminate an active session.
+    private func makeLibraryDeleteOperation(id: String) -> @MainActor @Sendable () async throws -> Void {
+        guard !ended else { return {} }
+        let currentClient = self.client
+        let capturedTokenGen = self.tokenGeneration
+        let capturedSessionVersion = self.sessionVersion
+        let capturedWorkspaceGen = self.workspaceGeneration
+        return { [weak self] in
+            do {
+                try await currentClient.deleteLibraryMemory(id: id)
+            } catch {
+                let e = CoreError.wrap(error)
+                guard let self, !self.ended, self.workspaceGeneration == capturedWorkspaceGen else {
+                    throw e
+                }
+                if e.status == 401 {
+                    if self.externalSessionAuthority {
+                        let resolution = await self.verifyAuthWithAuthority(forVersion: capturedSessionVersion)
+                        switch resolution {
+                        case .useNewerToken, .valid:
+                            throw CoreError(kind: .http, message: "登录状态已更新，请重试")
+                        case .networkError:
+                            throw CoreError(kind: .network, message: "网络异常，请重试")
+                        case .invalidated:
+                            throw e
+                        }
+                    } else {
+                        if let task = self.refreshTask { await task.value }
+                        if capturedTokenGen != self.tokenGeneration || self.ended {
+                            throw CoreError(kind: .http, message: "登录状态已更新，请重试")
+                        }
+                        throw self.report(e)
+                    }
+                }
+                throw self.report(e)
+            }
+        }
+    }
+
+    public func memoryFeed() async throws -> MemoryFeed {
+        do { return try await client.memoryFeed() }
+        catch { throw report(error) }
+    }
+
+    public func memoryDetail(id: String) async throws -> MemoryDetail {
+        do { return try await client.memoryDetail(id: id) }
+        catch { throw report(error) }
     }
 
     deinit { midnightTask?.cancel() }
@@ -802,6 +857,7 @@ public final class WorkspaceStore {
 
     /// Closes the stream and timers and discards in-flight responses. Cached content is kept.
     public func stop() {
+        libraryDeletions.flush()
         started = false; serial += 1
         midnightTask?.cancel(); midnightTask = nil
         streamTask?.cancel(); timerTask?.cancel(); debounceTask?.cancel()
@@ -1012,6 +1068,8 @@ public final class WorkspaceStore {
 
     /// Drops every cached message, streaming text and snapshot; in-flight responses become stale.
     func clearContent(invalidateDisk: Bool = true, preserveAcceptedOptimistic: Bool = false) {
+        libraryDeletions.flush()
+        libraryDeletions.reset()
         serial += 1
         if invalidateDisk {
             retainedAgentScope = nil

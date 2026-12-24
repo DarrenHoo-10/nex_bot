@@ -9,6 +9,7 @@ private typealias Status = NexActivityAttributes.ContentState
 
 private enum FacePalette {
     static let brand = Color(red: 0.27, green: 0.47, blue: 1.0)       // #4579FF (NexBot blue)
+    static let agent = Color(red: 0.137, green: 0.773, blue: 0.565)   // #23C590 (NexAgent green)
     static let eyeWhite = Color(red: 0.96, green: 0.98, blue: 1.0)
     static let eyeShadow = Color(red: 0.05, green: 0.12, blue: 0.38).opacity(0.46)
 }
@@ -46,7 +47,21 @@ private enum ActivityMetrics {
     static let worker: CGFloat = 30
 }
 
-// MARK: - Bundled NexBot blue plush felt artwork
+// MARK: - Bundled plush felt artwork
+
+private struct ActivityPlush {
+    let name, file: String
+    let tint: Color
+    let x, y, width, aspect: CGFloat
+    let tilt: Double
+    var eyes: String { "\(file)-eyes" }
+
+    // Match PlushTabIcon's eye placement and each eye layer's native aspect ratio.
+    static let bot = ActivityPlush(name: "NexBot", file: "blue", tint: FacePalette.brand,
+                                   x: 0.414, y: 0.542, width: 0.466, aspect: 134.0 / 220, tilt: -9.4)
+    static let agent = ActivityPlush(name: "NexAgent", file: "green", tint: FacePalette.agent,
+                                     x: 0.4553, y: 0.5027, width: 0.467, aspect: 132.0 / 220, tilt: 8.6)
+}
 
 private final class WidgetBundleToken {}
 
@@ -75,11 +90,11 @@ private enum PlushActivityArtwork {
         return decoded
     }
 
-    static func eyeHalf(_ side: EyeHalf, maxPoints: CGFloat) -> CGImage? {
+    static func eyeHalf(_ side: EyeHalf, from name: String, maxPoints: CGFloat) -> CGImage? {
         let maxPixels = max(24, Int(ceil(maxPoints * 3)))
-        let key = "blue-eyes:\(side.rawValue)@\(maxPixels)"
+        let key = "\(name):\(side.rawValue)@\(maxPixels)"
         if let cached = cache[key] { return cached }
-        guard let full = image("blue-eyes", maxPoints: maxPoints) else { return nil }
+        guard let full = image(name, maxPoints: maxPoints) else { return nil }
         let mid = full.width / 2
         let rect = side == .left
             ? CGRect(x: 0, y: 0, width: mid, height: full.height)
@@ -116,18 +131,12 @@ private struct PlushActivityFace: View {
     enum Mood: Equatable { case idle, working, waiting, result, error, stale }
 
     var size: CGFloat
+    let plush: ActivityPlush
     var mood: Mood = .idle
     var islandUpdate: Status.IslandUpdate? = nil
 
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    /// Exact Bot eye placement and tilt from `apps/apple/Shared/PlushTabIcon.swift`.
-    private static let eyeX: CGFloat = 0.414
-    private static let eyeY: CGFloat = 0.542
-    private static let eyeWidth: CGFloat = 0.466
-    private static let eyeAspect: CGFloat = 134.0 / 220.0
-    private static let eyeTilt: Double = -9.4
 
     private var allowMotion: Bool { !isLuminanceReduced && !reduceMotion }
 
@@ -160,10 +169,10 @@ private struct PlushActivityFace: View {
 
     var body: some View {
         let p = bodyPose
-        let eyeW = size * Self.eyeWidth
-        let eyeH = eyeW * Self.eyeAspect
+        let eyeW = size * plush.width
+        let eyeH = eyeW * plush.aspect
         Group {
-            if let bodyImage = PlushActivityArtwork.image("blue", maxPoints: size) {
+            if let bodyImage = PlushActivityArtwork.image(plush.file, maxPoints: size) {
                 ZStack {
                     Image(decorative: bodyImage, scale: 3)
                         .resizable()
@@ -179,7 +188,7 @@ private struct PlushActivityFace: View {
                 .opacity(p.opacity)
             } else {
                 Circle()
-                    .fill(FacePalette.brand)
+                    .fill(plush.tint)
                     .frame(width: size * 0.86, height: size * 0.86)
                     .saturation(p.saturation)
                     .opacity(p.opacity)
@@ -188,7 +197,7 @@ private struct PlushActivityFace: View {
         .frame(width: size, height: size)
         .animation(allowMotion ? .spring(duration: 0.45, bounce: 0.34) : nil, value: mood)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("NexBot")
+        .accessibilityLabel(plush.name)
     }
 
     @ViewBuilder
@@ -221,15 +230,15 @@ private struct PlushActivityFace: View {
     private func eyesLayer(eyeW: CGFloat, eyeH: CGFloat) -> some View {
         switch mood {
         case .idle, .working, .waiting:
-            if let eyesImage = PlushActivityArtwork.image("blue-eyes", maxPoints: eyeW) {
+            if let eyesImage = PlushActivityArtwork.image(plush.eyes, maxPoints: eyeW) {
                 let scaleX: CGFloat = mood == .waiting ? 1.05 : (mood == .working ? 0.98 : 1.0)
                 let scaleY: CGFloat = mood == .waiting ? 1.12 : (mood == .working ? 0.86 : 1.0)
                 let gazeX: CGFloat = mood == .working ? -0.012 : 0
                 let gazeY: CGFloat = mood == .working ? 0.056 : (mood == .waiting ? -0.032 : 0)
                 openEyes(eyesImage, width: eyeW, height: eyeH)
                     .scaleEffect(x: scaleX, y: scaleY)
-                    .rotationEffect(.degrees(Self.eyeTilt))
-                    .position(x: size * (Self.eyeX + gazeX), y: size * (Self.eyeY + gazeY))
+                    .rotationEffect(.degrees(plush.tilt))
+                    .position(x: size * (plush.x + gazeX), y: size * (plush.y + gazeY))
             }
         case .result:
             CurvedEyesShape(happy: true)
@@ -239,13 +248,13 @@ private struct PlushActivityFace: View {
                 )
                 .shadow(color: FacePalette.eyeShadow, radius: max(0.5, size * 0.025), y: max(0.4, size * 0.02))
                 .frame(width: eyeW, height: eyeH)
-                .rotationEffect(.degrees(Self.eyeTilt))
-                .position(x: size * Self.eyeX, y: size * (Self.eyeY - 0.01))
+                .rotationEffect(.degrees(plush.tilt))
+                .position(x: size * plush.x, y: size * (plush.y - 0.01))
                 .id(reaction)
                 .transition(hop)
         case .error:
-            if let leftEye = PlushActivityArtwork.eyeHalf(.left, maxPoints: eyeW),
-               let rightEye = PlushActivityArtwork.eyeHalf(.right, maxPoints: eyeW) {
+            if let leftEye = PlushActivityArtwork.eyeHalf(.left, from: plush.eyes, maxPoints: eyeW),
+               let rightEye = PlushActivityArtwork.eyeHalf(.right, from: plush.eyes, maxPoints: eyeW) {
                 HStack(spacing: 0) {
                     Image(decorative: leftEye, scale: 3)
                         .resizable()
@@ -263,16 +272,16 @@ private struct PlushActivityFace: View {
                         .offset(y: -eyeH * 0.10)
                 }
                 .frame(width: eyeW, height: eyeH)
-                .rotationEffect(.degrees(Self.eyeTilt))
-                .position(x: size * Self.eyeX, y: size * (Self.eyeY + 0.015))
-            } else if let eyesImage = PlushActivityArtwork.image("blue-eyes", maxPoints: eyeW) {
+                .rotationEffect(.degrees(plush.tilt))
+                .position(x: size * plush.x, y: size * (plush.y + 0.015))
+            } else if let eyesImage = PlushActivityArtwork.image(plush.eyes, maxPoints: eyeW) {
                 Image(decorative: eyesImage, scale: 3)
                     .resizable()
                     .scaledToFit()
                     .frame(width: eyeW)
                     .scaleEffect(x: 1, y: 0.66)
-                    .rotationEffect(.degrees(Self.eyeTilt))
-                    .position(x: size * Self.eyeX, y: size * (Self.eyeY + 0.03))
+                    .rotationEffect(.degrees(plush.tilt))
+                    .position(x: size * plush.x, y: size * (plush.y + 0.03))
             }
         case .stale:
             CurvedEyesShape(happy: false)
@@ -281,8 +290,8 @@ private struct PlushActivityFace: View {
                     style: StrokeStyle(lineWidth: max(1.25, eyeW * 0.125), lineCap: .round, lineJoin: .round)
                 )
                 .frame(width: eyeW, height: eyeH)
-                .rotationEffect(.degrees(Self.eyeTilt))
-                .position(x: size * Self.eyeX, y: size * (Self.eyeY + 0.025))
+                .rotationEffect(.degrees(plush.tilt))
+                .position(x: size * plush.x, y: size * (plush.y + 0.025))
         }
     }
 }
@@ -317,7 +326,7 @@ private struct WorkerFace: View {
                     CurvedEyesShape(happy: true)
                         .stroke(FacePalette.eyeWhite, style: StrokeStyle(lineWidth: max(1.5, eyes * 0.16), lineCap: .round))
                         .frame(width: eyes, height: eyes * 0.6)
-                } else if let open = PlushActivityArtwork.image("blue-eyes", maxPoints: eyes) {
+                } else if let open = PlushActivityArtwork.image(look.file == "green" ? "green-eyes" : "blue-eyes", maxPoints: eyes) {
                     Image(decorative: open, scale: 3).resizable().scaledToFit().frame(width: eyes)
                 }
             }
@@ -403,6 +412,7 @@ private enum Stage {
 
 private extension Status {
     var first: NexActivityAttributes.Item? { items?.first }
+    var plush: ActivityPlush { (first?.source ?? source) == "agent" ? .agent : .bot }
 
     /// The one stage the island and the plush face speak for.
     var stage: Stage? {
@@ -547,7 +557,7 @@ private struct Story: View {
             }
             .foregroundStyle(palette.secondary)
             Text(item.headline)
-                .font(.system(size: 24, weight: .bold))
+                .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(tinted && item.stage != .working ? item.stage.color(palette) : palette.text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -571,16 +581,17 @@ private struct Story: View {
 }
 
 private struct Notice: View {
+    let name: String
     let title: String
     let palette: ActivityPalette
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("NexBot")
+            Text(name)
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(palette.secondary)
             Text(title)
-                .font(.system(size: 24, weight: .bold))
+                .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(palette.text)
                 .lineLimit(1)
         }
@@ -596,6 +607,7 @@ private struct NexLockScreenView: View {
     let stale: Bool
 
     @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
 
     private var scheme: ColorScheme {
@@ -613,11 +625,11 @@ private struct NexLockScreenView: View {
         let mood = state.mood(stale: stale)
         Group {
             if stale {
-                Notice(title: "等待同步", palette: palette)
+                Notice(name: state.plush.name, title: "等待同步", palette: palette)
             } else if let first = state.first {
                 Story(item: first, others: state.otherCount, palette: palette, tinted: false)
             } else {
-                Notice(title: state.accessibilityText, palette: palette)
+                Notice(name: state.plush.name, title: state.accessibilityText, palette: palette)
             }
         }
         .padding(.leading, 18)
@@ -625,7 +637,7 @@ private struct NexLockScreenView: View {
         .padding(.vertical, 18)
         .frame(minHeight: 112)
         .background(alignment: .bottomTrailing) {
-            PlushActivityFace(size: ActivityMetrics.cardFace, mood: mood)
+            PlushActivityFace(size: ActivityMetrics.cardFace, plush: state.plush, mood: mood)
                 // The working face looks down, so it sits a little higher to keep the eyes in view.
                 .offset(x: 12, y: mood == .working ? 24 : 35)
         }
@@ -639,7 +651,8 @@ private struct NexLockScreenView: View {
         .clipped()
         .dynamicTypeSize(...DynamicTypeSize.large)
         .environment(\.colorScheme, scheme)
-        .activityBackgroundTint(palette.background)
+        // iOS blurs the wallpaper behind a translucent tint. Enough tint stays for the text to read on any wallpaper.
+        .activityBackgroundTint(isLuminanceReduced || reduceTransparency ? palette.background : palette.background.opacity(0.6))
         .activitySystemActionForegroundColor(palette.text)
         .widgetURL(stale ? nil : state.link(scope: scope))
     }
@@ -664,7 +677,7 @@ private struct IslandStage: View {
                             digits("\(min(team.done, team.total))/\(team.total)")
                         } else {
                             ElapsedTime(since: first.since, size: 14, maxWidth: 46, alignment: .trailing)
-                                .minimumScaleFactor(0.7)
+                                .minimumScaleFactor(12.0 / 14)
                         }
                     } else {
                         HStack(spacing: 3) {
@@ -681,12 +694,12 @@ private struct IslandStage: View {
     }
 
     private func symbol(_ name: String) -> some View {
-        Image(systemName: name).font(.system(size: 15, weight: .bold))
+        Image(systemName: name).font(.system(size: 15, weight: .semibold))
     }
 
     private func digits(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 15, weight: .bold, design: .rounded))
+            .font(.system(size: 15, weight: .semibold, design: .rounded))
             .monospacedDigit()
             .lineLimit(1)
             .fixedSize()
@@ -701,11 +714,11 @@ private struct IslandExpanded: View {
         let mood = state.mood(stale: stale)
         Group {
             if stale {
-                Notice(title: "等待同步", palette: .dark)
+                Notice(name: state.plush.name, title: "等待同步", palette: .dark)
             } else if let first = state.first {
                 Story(item: first, others: state.otherCount, palette: .dark, tinted: true)
             } else {
-                Notice(title: state.accessibilityText, palette: .dark)
+                Notice(name: state.plush.name, title: state.accessibilityText, palette: .dark)
             }
         }
         .padding(.leading, 26)
@@ -714,7 +727,7 @@ private struct IslandExpanded: View {
         .padding(.bottom, 20)
         .frame(minHeight: 96)
         .background(alignment: .bottomTrailing) {
-            PlushActivityFace(size: ActivityMetrics.islandFace, mood: mood, islandUpdate: state.islandUpdate)
+            PlushActivityFace(size: ActivityMetrics.islandFace, plush: state.plush, mood: mood, islandUpdate: state.islandUpdate)
                 .offset(x: 4, y: mood == .working ? 20 : 28)
         }
     }
@@ -739,7 +752,7 @@ struct NexActivityWidget: Widget {
                     if limited {
                         IslandStage(state: state, stale: stale)
                     } else {
-                        PlushActivityFace(size: ActivityMetrics.compactFace, mood: state.mood(stale: stale),
+                        PlushActivityFace(size: ActivityMetrics.compactFace, plush: state.plush, mood: state.mood(stale: stale),
                                           islandUpdate: state.islandUpdate)
                     }
                 }
@@ -751,7 +764,7 @@ struct NexActivityWidget: Widget {
                 }
             } minimal: {
                 if stale || state.stage == nil || state.stage == .working {
-                    PlushActivityFace(size: ActivityMetrics.compactFace, mood: state.mood(stale: stale))
+                    PlushActivityFace(size: ActivityMetrics.compactFace, plush: state.plush, mood: state.mood(stale: stale))
                 } else {
                     IslandStage(state: state, stale: false)
                 }

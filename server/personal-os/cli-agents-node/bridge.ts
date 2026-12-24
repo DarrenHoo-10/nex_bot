@@ -104,7 +104,7 @@ import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, t
 import { ScreenPromptError, ScreenPrompts, parsePromptScreen, type ScreenTerminal } from "./screen-prompts.ts";
 import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from "./codex-questions.ts";
 import { stopHerdrCoreIfIdle, type IdleStopOutcome } from "./hc-sweep.ts";
-import { codexWriterPid, isPidAlive } from "./liveness.ts";
+import { codexWriter, codexWriterPid, isPidAlive } from "./liveness.ts";
 import {
   currentOsUser,
   deriveScopeKey,
@@ -141,6 +141,7 @@ import {
 } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
+import { latestClaudeFailure } from "./claude.ts";
 import { TurnLedger } from "./turn-ledger.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
 import {
@@ -414,6 +415,8 @@ interface TerminalInfo {
   permissions?: CliPermissionMode;
   effort?: string;
   usedAt?: number;
+  /** Non-observer `--settings` file written for this Claude terminal (for example when stream observer is off). */
+  launchSettingsFile?: string;
   launchId?: string | null;
   scopeKey?: string | null;
   originSource?: TerminalOriginSource | null;
@@ -505,6 +508,9 @@ function plainCodexInput(text: string): boolean {
 }
 
 const TEAM_TERMINAL_INBOX_LINE = "[NexAgent] You have a new team message. Run `nex inbox`.";
+
+const apiLaunchContext = (settings: { env: Record<string, string>; dir: string } | null) =>
+  settings ? { anthropicBaseUrl: settings.env.ANTHROPIC_BASE_URL, settingsDir: settings.dir } : {};
 
 const normalizeDir = (dir: string, platform: NodeJS.Platform): string => {
   const resolved = (platform === "win32" ? path.win32 : path.posix).resolve(dir).replace(/[\\/]+$/, "");
@@ -670,6 +676,7 @@ export class CliAgentBridge {
   private readonly pendingKbCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly turns: TurnTracker;
   private readonly states = new Map<string, CliSessionWire["state"]>();
+  private readonly observeErrorsSince = Date.now();
   private readonly fallbackTimers = new Map<string, NodeJS.Timeout>();
   private readonly codexTails = new Map<string, TranscriptReader>();
   private readonly codexDaemons: CodexDaemons;
@@ -1352,7 +1359,8 @@ export class CliAgentBridge {
       turnLedger: 1,
       engines: this.engines.map((entry) => entry.engine),
       forkEngines: this.engines.map((entry) => entry.engine).filter((engine) => harnessFor(engine)?.features.fork === true),
-      features: [...CLI_FEATURES],
+      // Windows has no login shell whose aliases could be read.
+      features: CLI_FEATURES.filter((feature) => feature !== "accountShell" || this.platform !== "win32"),
       ...(this.agyNeedsUpdate ? { agyNeedsUpdate: true } : {}),
       terminal: {
         name: "herdr-core",
@@ -1407,6 +1415,8 @@ export class CliAgentBridge {
       stateFile: path.join(scopedDir, "relay.json"),
       scopeKey,
       disabled: Boolean(this.options.claudeDirs),
+      // Follows the network setting, as launches do. Windows has always read the system proxy here whatever the setting.
+      ...(this.platform === "win32" ? {} : { resolveSystemProxy: () => this.resolveAccountProxyEnv(this.platform, this.options.env ?? process.env) }),
       onTelemetry: (ref, telemetry) => this.pushSessionTelemetry(ref, telemetry),
       log: (level, message) => this.log(level, message),
     });
@@ -1802,7 +1812,7 @@ export class CliAgentBridge {
     return ids.length;
   }
 
-  /** Invalidates cached Windows system proxy in StreamObserver on network recovery / wake (R09). */
+  /** Invalidates the cached system proxy in StreamObserver on network recovery / wake (R09). */
   notifyNetworkChange(online: boolean): void {
     if (online) this.streamObserver.invalidateProxyCache();
   }
@@ -3025,7 +3035,8 @@ export class CliAgentBridge {
 
   // -- internals: turn ends ---------------------------------------------------------------------
 
-  /** Claude: a nex_bot session that was running and stays idle reports a turn end, in case no Stop hook did.
+  /** Claude API failures can skip both busy and Stop. Check the idle tail independently
+   * of the ordinary running-to-idle fallback and of ledger replay.
    * Codex: the session file tells (see `syncCodexTails`). */
   private observeTurns(diff: SessionsDiff): void {
     for (const ref of diff.removes) this.dropObserved(ref);
@@ -3037,6 +3048,7 @@ export class CliAgentBridge {
       if (this.settingHolds.has(ref)) continue;
       const before = this.states.get(ref);
       this.states.set(ref, row.state);
+      if (row.engine === "claude" && row.state === "idle" && mine.has(ref)) this.track(this.checkClaudeEnd(ref, false));
       if (row.state === "running") this.cancelFallback(ref);
       else if (before === "running" && row.state === "idle" && mine.has(ref)) this.armFallback(ref);
       else if (row.state === "stopped") this.cancelFallback(ref);
@@ -3057,15 +3069,25 @@ export class CliAgentBridge {
     this.fallbackTimers.delete(ref);
   }
 
+  private async checkClaudeEnd(ref: CliSessionRef, fallback: boolean): Promise<void> {
+    const link = this.link_;
+    const file = ref.startsWith("claude:") ? this.discovery.transcriptFor(ref) : null;
+    const failure = file ? await latestClaudeFailure(file).catch(() => undefined) : undefined;
+    if (!link || link !== this.link_ || this.detached || !this.addressFor(ref)) return;
+    const row = this.discovery.get(ref);
+    const idle = row && this.settingHolds.has(ref) ? this.discovery.claudeLive(row.nativeId)?.state !== "running" : row?.state === "idle";
+    if (!idle || failure === "retrying") return;
+    if (failure && failure.endedAt >= this.observeErrorsSince) {
+      this.cancelFallback(ref);
+      this.turns.report(ref, "error", "claude-error", failure);
+    } else if (fallback) this.turns.report(ref, "end", "status");
+  }
+
   private armFallback(ref: CliSessionRef): void {
     if (this.detached || this.fallbackTimers.has(ref)) return;
     const timer = setTimeout(() => {
       this.fallbackTimers.delete(ref);
-      const row = this.discovery.get(ref);
-      // The turn before a settings change still ended.
-      const idle = row && this.settingHolds.has(ref) ? this.discovery.claudeLive(row.nativeId)?.state !== "running" : row?.state === "idle";
-      if (this.detached || !idle) return;
-      this.turns.report(ref, "end", "status");
+      this.track(this.checkClaudeEnd(ref, true));
     }, this.options.turnFallbackMs ?? 3000);
     timer.unref?.();
     this.fallbackTimers.set(ref, timer);
@@ -4361,7 +4383,10 @@ export class CliAgentBridge {
         if (custom) return custom(query.accountId, deadlineAt);
         const resolved = query.accountId ? this.accounts.resolveById(query.accountId, engine) : this.accounts.resolveById(undefined, engine);
         const env = { ...(this.options.env ?? process.env), ...(resolved ? this.accounts.processEnv(resolved, this.options.env) : {}) };
-        return cliModels(engine, { platform: this.platform, env, ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
+        return cliModels(engine, {
+          platform: this.platform, env, ...(this.options.homedir ? { homedir: this.options.homedir } : {}),
+          ...(resolved?.row.api ? { launchSettings: this.accountSettings(resolved)?.env, apiModels: this.accounts.apiModels(resolved), apiModel: resolved.row.api.model } : {}),
+        });
       }
       case "dirs":
         return listDirs((args as CliOpArgs["dirs"]).path, { platform: this.platform, ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
@@ -4388,6 +4413,7 @@ export class CliAgentBridge {
         try {
           const account = await this.accounts.upsert(args as CliOpArgs["account_upsert"], {
             deadlineAt: Date.now() + budget,
+            activeLaunchFiles: (targetId) => this.activeClaudeLaunchFiles(targetId),
             onIdentityChange: async (targetId) => {
               this.assertAccountIdle(targetId, "该账号仍有正在运行的会话，无法更改目录配置");
               await this.accountAuth.cancelForAccount(targetId);
@@ -4443,9 +4469,25 @@ export class CliAgentBridge {
         });
         return { accounts };
       }
+      case "account_shell_scan":
+      case "account_shell_import": {
+        try {
+          if (message.op === "account_shell_scan") return { imports: await this.accounts.scanShell() };
+          try {
+            const accounts = await this.accounts.importShell((args as CliOpArgs["account_shell_import"]).ids);
+            return { accounts };
+          } finally {
+            this.syncAccountRoots();
+          }
+        } catch (error) {
+          if (error instanceof AccountConfigError) throw new OpFailure(error.code, error.message);
+          throw error;
+        }
+      }
       case "auth_start": {
         try {
           const input = args as CliOpArgs["auth_start"];
+          if (this.accounts.usesApi(input.accountId)) throw new OpFailure("invalid", "API 配置不需要登录，请编辑地址或 Key");
           if (input.accountId && this.accounts.resolveById(input.accountId, "agy")) {
             this.assertAccountIdle(input.accountId, "该 Antigravity 账号仍有正在运行的会话，请先停止后再登录");
           }
@@ -5890,15 +5932,39 @@ export class CliAgentBridge {
     return proxy;
   }
 
-  private async writeClaudeLaunchSettings(engine: CliEngine, plan: { argv: string[] }, overrides: Record<string, string>): Promise<void> {
+  /** Claude Code settings of an API account; null for every other account. */
+  private accountSettings(resolved: ResolvedAccount | null): { env: Record<string, string>; dir: string } | null {
+    if (!resolved) return null;
+    try {
+      return this.accounts.claudeLaunchSettings(resolved);
+    } catch (error) {
+      throw new OpFailure("conflict", error instanceof Error ? error.message : "账号配置不可用");
+    }
+  }
+
+  private async writeClaudeLaunchSettings(engine: CliEngine, plan: { argv: string[] }, overrides: Record<string, string>, dir = this.options.dir): Promise<string | undefined> {
     const settings = engine === "claude" ? claudeNetworkSettings(overrides) : null;
-    if (!settings) return;
+    if (!settings) return undefined;
     // Concurrent launches can have different overrides before either terminal has read its file.
     const key = createHash("sha256").update(settings).digest("hex").slice(0, 16);
-    const file = path.join(this.options.dir, `claude-launch-${key}.json`);
-    await mkdir(this.options.dir, { recursive: true });
+    const file = path.join(dir, `claude-launch-${key}.json`);
+    await mkdir(dir, { recursive: true });
     writeFileAtomicIfChanged(file, settings, { mode: 0o600, durable: false });
     plan.argv.push("--settings", file);
+    return file;
+  }
+
+  private activeClaudeLaunchFiles(targetId: string): Set<string> {
+    const keep = new Set<string>();
+    for (const [address, info] of this.terminals) {
+      if (info.engine !== "claude" || this.accountIdForTerminal(address) !== targetId) continue;
+      if (info.nativeId) {
+        const file = this.streamObserver.settingsFileFor(cliRef("claude", info.nativeId));
+        if (file) keep.add(file);
+      }
+      if (info.launchSettingsFile) keep.add(info.launchSettingsFile);
+    }
+    return keep;
   }
 
   /** Attaches NexBot collaboration system instructions and stdio MCP config to a managed
@@ -5969,11 +6035,29 @@ export class CliAgentBridge {
       : [];
   }
 
-  private async launchOptions(engine: CliEngine, args: CliLaunchOptions, configDir?: string, sessionModel?: string, fallback?: CliPermissionMode) {
+  private async launchOptions(
+    engine: CliEngine,
+    args: CliLaunchOptions,
+    configDir?: string,
+    sessionModel?: string,
+    fallback?: CliPermissionMode,
+    resolvedAccount?: ResolvedAccount | null,
+  ) {
     let effort = args.effort;
     if (harnessFor(engine)?.features.modelPicker) {
       const env = { ...(this.options.env ?? process.env), ...this.launchEnvironment(engine, configDir) };
-      const catalog = await cliModels(engine, { platform: this.platform, env, homedir: this.options.homedir });
+      const catalog = await cliModels(engine, {
+        platform: this.platform,
+        env,
+        homedir: this.options.homedir,
+        ...(resolvedAccount?.row.api
+          ? {
+              launchSettings: this.accountSettings(resolvedAccount)?.env,
+              apiModels: this.accounts.apiModels(resolvedAccount),
+              apiModel: resolvedAccount.row.api.model,
+            }
+          : {}),
+      });
       const model = args.model ?? sessionModel ?? catalog.current ?? "";
       effort = resolveCliEffort(engine, cliModelEfforts(engine, catalog.models, model), effort ?? catalog.currentEffort);
     }
@@ -6163,7 +6247,7 @@ export class CliAgentBridge {
     cwd: string,
     accountId?: string | null,
     launchOptions?: CliLaunchOptions,
-    ownership?: { launchId: string; scopeKey: string; processCreateTime: string | null; configDir: string; hcGeneration?: number },
+    ownership?: { launchId: string; scopeKey: string; processCreateTime: string | null; configDir: string; hcGeneration?: number; launchSettingsFile?: string },
   ): TerminalInfo {
     const { permissions, effort } = launchOptions ?? {};
     for (const [address, lost] of this.lostTerminals) {
@@ -6204,6 +6288,7 @@ export class CliAgentBridge {
       ...(terminal.labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: { confirmed: false } } : {}),
       ...(terminal.labels[TEAM_RUN_LABEL] ? { teamRun: terminal.labels[TEAM_RUN_LABEL] } : {}),
       ...(terminal.labels[RELAY_LABEL] ? { relay: terminal.labels[RELAY_LABEL] } : {}),
+      ...(ownership?.launchSettingsFile ? { launchSettingsFile: ownership.launchSettingsFile } : {}),
     };
     this.terminals.set(terminal.address, info);
     if (nativeId && terminal.labels[TEAM_RUN_LABEL]) {
@@ -6314,7 +6399,12 @@ export class CliAgentBridge {
     ));
   }
 
-  private applyAccountEnv(plan: { env: Record<string, string>; argv: string[] }, engine: CliEngine, resolved: ResolvedAccount): void {
+  private applyAccountEnv(
+    plan: { env: Record<string, string>; argv: string[] },
+    engine: CliEngine,
+    resolved: ResolvedAccount,
+    hasExplicitModel = false,
+  ): void {
     const base = this.options.env ?? process.env;
     // Unconditionally clear host session/auth vars because a long-lived herdr-core daemon may hold
     // stale env vars that are absent from the current Node process.env.
@@ -6328,7 +6418,8 @@ export class CliAgentBridge {
     }
     assignEnvVars(plan.env, this.accounts.processEnv(resolved, base), this.platform);
     if (engine === "codex") {
-      plan.argv.push(...this.accounts.extraLaunchArgs(resolved));
+      const omitModel = hasExplicitModel || plan.argv.some((arg) => arg === "-m" || arg === "--model" || arg.startsWith("--model="));
+      plan.argv.push(...this.accounts.extraLaunchArgs(resolved, { omitModel }));
     }
   }
 
@@ -6552,7 +6643,7 @@ export class CliAgentBridge {
       this.requireHc(),
       this.cliPath(args.engine),
       nativeId ? this.hookLaunch(nativeId) : Promise.resolve(undefined),
-      this.launchOptions(args.engine, args, targetConfigDir, fork?.row.model, "full"),
+      this.launchOptions(args.engine, args, targetConfigDir, fork?.row.model, "full", resolvedAccount),
       preassigned || newCodex ? Promise.resolve() : this.discovery.refresh().then(() => {
         for (const row of this.discovery.snapshot()) if (row.engine === args.engine) known.add(cliRef(args.engine, row.nativeId));
       }),
@@ -6573,7 +6664,7 @@ export class CliAgentBridge {
       cwd = await validateCwd(cwd, launchContext);
       codexHome = resolvedAccount?.effectiveDir ?? this.launchEnvironment("codex", undefined).CODEX_HOME ?? path.join(this.options.homedir ?? os.homedir(), ".codex");
       [nativeId, noDaemon] = await Promise.all([
-        (this.options.prepareCodexThread ?? prepareCodexThread)({ executable, home: codexHome, cwd }, launchContext),
+        (this.options.prepareCodexThread ?? prepareCodexThread)({ executable, home: codexHome, cwd, ...(resolvedAccount?.row.api ? { modelProvider: "openai" } : {}) }, launchContext),
         (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, launchContext),
       ]);
     }
@@ -6602,6 +6693,9 @@ export class CliAgentBridge {
         codexHome = home;
         noDaemon = await (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, launchContext);
         resumeFork = true;
+      } else if (resolvedAccount?.row.api) {
+        // The shared background server would answer with its own endpoint instead of this account's.
+        noDaemon = await (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, launchContext);
       }
     }
     const launchId = randomUUID();
@@ -6628,9 +6722,10 @@ export class CliAgentBridge {
     if (noDaemon) plan.argv.push("--no-daemon");
     if (codexHome) plan.env.CODEX_HOME = codexHome;
     if (resolvedAccount) {
-      this.applyAccountEnv(plan, args.engine, resolvedAccount);
+      this.applyAccountEnv(plan, args.engine, resolvedAccount, Boolean(launchOptions.model));
     }
-    const overrides = await this.applyLaunchOverrides(plan);
+    const accountSettings = this.accountSettings(resolvedAccount);
+    const overrides = { ...await this.applyLaunchOverrides(plan), ...accountSettings?.env };
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
       const isWorker = Boolean(args.team);
@@ -6674,7 +6769,10 @@ export class CliAgentBridge {
         args.engine,
         nativeId,
         { ...observerBase, ...plan.env },
-        { claudeConfigDir: (args.engine === "claude" ? resolvedAccount?.effectiveDir : undefined) ?? fork?.row.configDir, cwd: plan.cwd, extraSettingsEnv: overrides },
+        {
+          claudeConfigDir: (args.engine === "claude" ? resolvedAccount?.effectiveDir : undefined) ?? fork?.row.configDir,
+          cwd: plan.cwd, extraSettingsEnv: overrides, ...apiLaunchContext(accountSettings),
+        },
       );
       plan.env = { ...plan.env, ...observer.env };
       relayPort = observer.port;
@@ -6684,8 +6782,9 @@ export class CliAgentBridge {
       }
     }
     plan.labels[RELAY_LABEL] = relayPort ? String(relayPort) : "off";
+    let launchSettingsFile: string | undefined;
     if (!claudeSettingsWritten) {
-      await this.writeClaudeLaunchSettings(args.engine, plan, overrides);
+      launchSettingsFile = await this.writeClaudeLaunchSettings(args.engine, plan, overrides, accountSettings?.dir);
     }
     const launchedAt = Date.now();
     const launchConfigDir = targetConfigDir ?? codexHome ?? "";
@@ -6766,6 +6865,7 @@ export class CliAgentBridge {
               processCreateTime,
               configDir: launchConfigDir,
               hcGeneration: runResult.hcGeneration,
+              ...(launchSettingsFile ? { launchSettingsFile } : {}),
             });
           }
           return spawned;
@@ -6857,10 +6957,17 @@ export class CliAgentBridge {
     }
 
     // One more look right before launching: single writer (plan 3.5).
+    const detachedCodex = this.platform === "win32" && parsed.engine === "codex" &&
+      existing.state === "idle" && !existing.liveIn && !existing.sendVia;
+    const originalFile = detachedCodex ? this.discovery.transcriptFor(args.ref) : undefined;
     await this.discovery.refresh({ flush: true });
     const row = this.session(args.ref);
     const writer = this.otherWriter(row);
     if (writer === "yes") throw new OpFailure("open_elsewhere");
+    if (detachedCodex && (!originalFile || !this.discovery.lastRefreshOk || writer !== "no" ||
+        row.configDir !== existing.configDir || row.cwd !== existing.cwd || row.archived || this.isWorkerSession(args.ref))) {
+      throw new OpFailure("stopped");
+    }
 
     const resolvedContinueAccount = this.resolveContinueAccount(parsed.engine, args.ref, row.configDir, args.accountId);
     if (resolvedContinueAccount && !resolvedContinueAccount.row.builtIn) {
@@ -6875,7 +6982,7 @@ export class CliAgentBridge {
     const [executable, hooks, launchOptions, extraEnv] = await Promise.all([
       this.cliPath(parsed.engine),
       features?.hooks ? this.hookLaunch(parsed.nativeId) : Promise.resolve(undefined),
-      this.launchOptions(parsed.engine, args, effectiveConfigDir, row.model, previousPermissions),
+      this.launchOptions(parsed.engine, args, effectiveConfigDir, row.model, previousPermissions, resolvedContinueAccount),
       this.driver(parsed.engine)?.extraEnv?.() ?? Promise.resolve({}),
     ]);
     const launchId = randomUUID();
@@ -6888,9 +6995,15 @@ export class CliAgentBridge {
     const teamEnv = await this.teamSessionEnv(args.ref, isWorker);
     plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, effectiveConfigDir), ...extraEnv, ...teamEnv };
     if (resolvedContinueAccount) {
-      this.applyAccountEnv(plan, parsed.engine, resolvedContinueAccount);
+      this.applyAccountEnv(plan, parsed.engine, resolvedContinueAccount, Boolean(launchOptions.model));
+      // The shared background server would answer with its own endpoint instead of this account's.
+      if (parsed.engine === "codex" && resolvedContinueAccount.row.api &&
+          await (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}) })) {
+        plan.argv.push("--no-daemon");
+      }
     }
-    const overrides = await this.applyLaunchOverrides(plan);
+    const accountSettings = this.accountSettings(resolvedContinueAccount);
+    const overrides = { ...await this.applyLaunchOverrides(plan), ...accountSettings?.env };
     const observerBase = resolvedContinueAccount
       ? this.accounts.buildIsolatedEnv(resolvedContinueAccount, this.options.env ?? process.env)
       : (this.options.env ?? process.env);
@@ -6898,14 +7011,15 @@ export class CliAgentBridge {
       parsed.engine,
       parsed.nativeId,
       { ...observerBase, ...plan.env },
-      { claudeConfigDir: effectiveConfigDir, cwd: plan.cwd, extraSettingsEnv: overrides },
+      { claudeConfigDir: effectiveConfigDir, cwd: plan.cwd, extraSettingsEnv: overrides, ...apiLaunchContext(accountSettings) },
     );
     plan.env = { ...plan.env, ...observer.env };
     plan.labels[RELAY_LABEL] = observer.port ? String(observer.port) : "off";
+    let launchSettingsFile: string | undefined;
     if (observer.argv.length) {
       plan.argv.push(...observer.argv);
     } else {
-      await this.writeClaudeLaunchSettings(parsed.engine, plan, overrides);
+      launchSettingsFile = await this.writeClaudeLaunchSettings(parsed.engine, plan, overrides, accountSettings?.dir);
     }
     if (parsed.engine === "claude") {
       await this.writeClaudeTeamArgs(plan, args.ref, teamEnv, isWorker);
@@ -6953,6 +7067,21 @@ export class CliAgentBridge {
                 if (this.hc === hc) this.dropHc();
                 throw new OpFailure("hc_unavailable", "终端管理器端点已被回收，请重试");
               }
+            }
+            // Account preparation and endpoint locking can take seconds. A
+            // desktop window may have re-opened since the discovery round.
+            if (detachedCodex && originalFile) {
+              const current = this.session(args.ref);
+              if (current.state !== "stopped" || current.sendVia || current.waitingFor || current.archived ||
+                  current.configDir !== row.configDir || current.cwd !== row.cwd || this.addressFor(args.ref) ||
+                  this.discovery.transcriptFor(args.ref) !== originalFile || this.codexDialogPending(args.ref) ||
+                  this.codexQuestions.hasPendingFor(args.ref) || this.codexDaemons.threads(row.configDir)?.has(row.nativeId)) {
+                throw new OpFailure("stopped");
+              }
+              const file = lstatSync(originalFile, { throwIfNoEntry: false });
+              if (!file?.isFile()) throw new OpFailure("stopped");
+              const owner = codexWriter(row.configDir, row.nativeId, { platform: this.platform, rolloutMtimeMs: file.mtimeMs });
+              if (owner !== "no") throw new OpFailure(owner === "yes" ? "open_elsewhere" : "stopped");
             }
             beforeRecoveryLaunch?.();
             const hcContext = {
@@ -7005,6 +7134,7 @@ export class CliAgentBridge {
               processCreateTime,
               configDir: launchConfigDir,
               hcGeneration: runResult.hcGeneration,
+              ...(launchSettingsFile ? { launchSettingsFile } : {}),
             });
           }
           return spawned;
@@ -8109,7 +8239,7 @@ export class CliAgentBridge {
   private async opGit(args: CliOpArgs["git"]): Promise<unknown> {
     const row = this.session(args.ref);
     if (args.action === "worktree") return this.git.worktree(row.cwd, args.branch, args.requestId, { platform: this.platform });
-    return this.git.info(row.cwd, args.base);
+    return this.git.info(row.cwd, args.base, args.fingerprint);
   }
 
   /** Every listed session, newest first, hidden and archived ones included: the

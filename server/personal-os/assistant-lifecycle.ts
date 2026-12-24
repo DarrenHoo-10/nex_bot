@@ -10,6 +10,7 @@ import type { ForgetPlan } from "./memory-privacy.ts";
 type Action = "reset_memory" | "delete";
 type Ticket = { bot: string; action: Action; revision: string; expires: number };
 export class AssistantLifecycle {
+  onRetire?: (botId: string) => void;
   onExternalDeleted?: (botId: string, deviceId?: string | null) => void;
   private previews = new Map<string, Ticket>();
   private sweeping?: Promise<void>;
@@ -72,6 +73,7 @@ export class AssistantLifecycle {
       const {revision,busy}=this.scope(bot,action);
       if(revision!==ticket.revision||busy)throw new IdentityError(409,"助手状态已变化，请核对未结束工作后重新确认");
       s.insert("bot_lifecycle_operations",{id:request,preview_id:preview,bot_id:bot,created_at:now(),phase:"references"});
+      this.onRetire?.(bot);
       s.run("UPDATE bots SET status='deleted',version=version+1,memory_epoch=memory_epoch+1 WHERE id=?",bot);
       if (external) {
         s.run("DELETE FROM external_bot_pairing_codes WHERE paired_bot_id=? OR rebind_bot_id=?", bot, bot);

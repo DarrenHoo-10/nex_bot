@@ -1,3 +1,4 @@
+import { executionOrigin, externalMembers } from "./group-dispatch.ts";
 import type { CoreStore, Row } from './store.ts';
 
 // Where a memory may be shown (docs/plans/memory-v2.md sections 2 and 6).
@@ -86,7 +87,7 @@ export function conversationAudience(store: CoreStore, conversationId: unknown):
 }
 
 /** The public topic a task works for: its conversation's, or that of the task that asked it (a2a). */
-function publicTopic(store: CoreStore, taskId: unknown): Row | undefined {
+export function publicTopic(store: CoreStore, taskId: unknown): Row | undefined {
   let current = typeof taskId === 'string' && taskId ? store.get('SELECT id,conversation_id FROM tasks WHERE id=?', taskId) : undefined;
   for (let depth = 0; current && depth < 4; depth++) {
     const topic = conversationTopic(store, current.conversation_id);
@@ -99,7 +100,11 @@ function publicTopic(store: CoreStore, taskId: unknown): Row | undefined {
 
 /** The audience of a task: public when its conversation is, or when the task that asked it (a2a) is. */
 export function taskAudience(store: CoreStore, taskId: unknown): Audience {
-  return publicTopic(store, taskId) ? 'public' : 'private';
+  if (publicTopic(store, taskId)) return 'public';
+  const origin = executionOrigin(store, taskId);
+  if (!origin) return 'private';
+  const group = String(origin.group_id);
+  return !store.get('SELECT 1 FROM native_groups WHERE id=?', group) || externalMembers(store, group).length ? 'public' : 'private';
 }
 
 /** A group chat of an outside platform, by the platform's own ids. */
@@ -144,7 +149,8 @@ export function publicItem(store: CoreStore, kind: string, row: Row, group?: Cha
     let call: unknown;
     try { call = (JSON.parse(String(row.source_json ?? '{}')) as { callId?: unknown }).callId; } catch { return false; }
     if (typeof call !== 'string' || !call) return false;
-    return taskAudience(store, store.get('SELECT task_id FROM tool_calls WHERE id=?', call)?.task_id) === 'public';
+    // A changing native group membership must never reclassify old private documents as public sources.
+    return !!publicTopic(store, store.get('SELECT task_id FROM tool_calls WHERE id=?', call)?.task_id);
   }
   return false;
 }

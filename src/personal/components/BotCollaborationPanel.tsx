@@ -2,13 +2,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowDown, ArrowUp, ArrowUpRight, ChevronDown, X } from "lucide-react";
 import type { BotCollaboration } from "../../../shared/bot-collaboration";
-import type { CliItem, CliSessionKey } from "../../../shared/cli-agents";
+import type { CliErrorCode, CliItem, CliSessionKey } from "../../../shared/cli-agents";
 import { userErrorText } from "../../lib/http-errors";
 import { RichText } from "../AgentDesktop";
 import { collaborationOpen, MEMBER_LABEL, memberState, panelEntries, type PanelEntry } from "../bot-collaborations";
-import { fetchItems, sendMessage } from "../cli-agents/api";
+import { CliApiError, fetchItems, sendMessage } from "../cli-agents/api";
 import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
 import { CollaborationRequest } from "./BotCollaborationCard";
+
+/** Refusals that only mean "not in the middle of this round". */
+const QUEUE_INSTEAD: ReadonlySet<CliErrorCode> = new Set<CliErrorCode>(["busy", "turn_changed", "conflict"]);
 
 function Steps({ entry }: { entry: Extract<PanelEntry, { kind: "steps" }> }) {
   const last = entry.steps.at(-1)!, single = entry.steps.length === 1;
@@ -26,7 +29,7 @@ export function BotCollaborationPanel({ item, member: selected, select, openSess
   const [error, setError] = useState(""), [nonce, setNonce] = useState(0), [away, setAway] = useState(false);
   // One unsent draft per member: looking at another Agent must not lose what was typed.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [sent, setSent] = useState<Array<{ key: string; id: string; text: string; after: number; error?: string }>>([]);
+  const [sent, setSent] = useState<Array<{ key: string; id: string; text: string; after: number; error?: string; queued?: boolean }>>([]);
   const body = useRef<HTMLDivElement>(null), following = useRef(true), imeEndedAt = useRef(0);
   const draft = key ? drafts[key] ?? "" : "";
   const setDraft = (text: string) => { if (key) setDrafts((all) => ({ ...all, [key]: text })); };
@@ -72,13 +75,23 @@ export function BotCollaborationPanel({ item, member: selected, select, openSess
   if (!member) return null;
   const state = memberState(member, waiting.length > 0, alone);
   const deliver = async (target: string, id: string, text: string) => {
+    const status = item.members.find((entry) => entry.sessionKey === target)?.status;
     try {
       // The workbench contract needs both ids. Each attempt, including a retry, is a new send.
-      const outcome = await sendMessage(target as CliSessionKey, text, { delivery: "send", clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
-      if (outcome.errorCode || outcome.status === "failed") {
-        setSent((all) => all.map((entry) => entry.id === id ? { ...entry, error: "没有发出去" } : entry));
-        return;
-      }
+      const attempt = async (delivery: "send" | "steer" | "queue") => {
+        try {
+          const outcome = await sendMessage(target as CliSessionKey, text, { delivery, clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
+          return outcome.errorCode ?? (outcome.status === "failed" ? "unknown" : undefined);
+        } catch (failure) {
+          if (failure instanceof CliApiError && failure.code && QUEUE_INSTEAD.has(failure.code)) return failure.code;
+          throw failure;
+        }
+      };
+      // An Agent at work hears it in this round. One that cannot take it now, such as while it waits for an answer, gets it next.
+      let refused = await attempt(status === "running" || status === "waiting" ? "steer" : "send"), queued = false;
+      if (refused && QUEUE_INSTEAD.has(refused)) { refused = await attempt("queue"); queued = !refused; }
+      if (refused) throw new Error("没有发出去");
+      if (queued) setSent((all) => all.map((entry) => entry.id === id ? { ...entry, queued } : entry));
       setNonce((n) => n + 1);
     } catch (failure) {
       const problem = userErrorText(failure, "没有发出去");
@@ -135,7 +148,7 @@ export function BotCollaborationPanel({ item, member: selected, select, openSess
           : entry.kind === "said" ? <div className="collab-said" key={entry.id}>{entry.text.length > 800 ? `${entry.text.slice(0, 800)}…` : entry.text}</div>
           : entry.kind === "event" ? <div className="collab-event" key={entry.id}><strong>{entry.title}</strong>{entry.text ? <span>{entry.text}</span> : null}</div>
           : <div className="collab-prose" key={entry.id}><RichText value={entry.text}/></div>)}
-        {echoes.map((entry) => <div className="collab-said" key={entry.id} data-pending={!entry.error || undefined}>{entry.text}{entry.error ? <small role="alert">{entry.error}<button type="button" onClick={() => again(entry.id)}>重试</button></small> : null}</div>)}
+        {echoes.map((entry) => <div className="collab-said" key={entry.id} data-pending={!entry.error || undefined}>{entry.text}{entry.error ? <small role="alert">{entry.error}<button type="button" onClick={() => again(entry.id)}>重试</button></small> : entry.queued ? <small className="is-queued">这一轮结束后送达</small> : null}</div>)}
         {waiting.map((request) => <CollaborationRequest key={request.id} request={request}/>)}
         {state.tone === "run" && entries ? <div className="collab-live" role="status"><span className="processing-dots" aria-hidden="true"><span/><span/><span/></span>{member.activity}</div> : null}
       </div>

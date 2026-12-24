@@ -72,7 +72,7 @@ class ChatScreenTest {
         compose.onNodeWithText("拒绝").assertIsDisplayed()
         compose.onNodeWithContentDescription("发送").assertIsDisplayed()
         compose.onNodeWithText("给 Ada 发消息…").assertIsDisplayed()
-        compose.onNodeWithText("Agent 正在工作·等你批准", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("助手正在工作·等你批准", substring = true).assertIsDisplayed()
         compose.onNodeWithText("完全权限").assertIsDisplayed()
         compose.onNodeWithContentDescription("添加").performClick()
         compose.onNodeWithText("文件").assertIsDisplayed()

@@ -1,4 +1,5 @@
 /* oxlint-disable unicorn/no-useless-spread -- the copies are deliberate: listeners and entries remove themselves while a loop runs over the collection */
+import { groupSession, publicGroupSession } from "../group-dispatch.ts";
 import { mobileDeviceSubtitle, mobileSessionTitle, requestPreview, type NotificationTextOptions } from "../notification-preview.ts";
 import { markMobileRoots } from "./mobile-notify.ts";
 import { CARD_GUIDANCE } from "../../../shared/task-asks.ts";
@@ -46,6 +47,7 @@ import {
   parseCliRef,
   isGitObjectId,
   parseCliOpArgs,
+  parseCliAccountApi,
   parseCliAccountWeeklyWindow,
   CLI_BASIC_PERMISSION_MODES,
   CLI_PERMISSION_MODES,
@@ -54,6 +56,7 @@ import {
   parseDeviceCliMessage,
   type CliAgentsCapability,
   type CliAnswerDecision,
+  type CliAccountApi,
   type CliAccountEngine,
   type CliAccountUpsertInput,
   type CliAccountView,
@@ -150,12 +153,19 @@ export interface CliOpSettledEvent {
   errorCode?: CliErrorCode;
 }
 
+export function isDirectoryTrust(request: CliRequestView) {
+  return request.kind === "question" && request.tool === "TerminalPrompt" &&
+    request.questions?.length === 1 && request.questions[0].header === "目录信任";
+}
+
 /** Keep a clean tree distinct from missing diff data. Never expose the filenames. */
 export function gitChanges(info?: CliGitInfo) {
   if (info?.source !== "worktree" || !info.files || info.added === undefined || info.removed === undefined) return undefined;
+  // Older executors include untracked team scratch files in the filename preview.
+  const scratch = info.files.filter(name => /(?:^|[\\/])\.nex-team[\\/]/.test(name)).length;
   return {
-    files: info.fileCount ?? info.files.length, added: info.added, removed: info.removed,
-    ...(info.untracked !== undefined && { untracked: info.untracked }),
+    files: Math.max(0, (info.fileCount ?? info.files.length) - scratch), added: info.added, removed: info.removed,
+    ...(info.untracked !== undefined && { untracked: Math.max(0, info.untracked - scratch) }),
     ...(info.committed && { committed: info.committed }),
     ...((info.incomplete || info.fileCount === undefined || !info.committed) && { incomplete: true }),
   };
@@ -242,7 +252,7 @@ const SECRET_HELD_MAX = 32;
 const MAX_REQUEST_MS = 2 * 3_600_000;
 const SESSION_COLUMNS = [
   "device_id", "engine", "native_id", "config_dir", "cwd", "title", "git_branch", "state", "waiting_for",
-  "live_in", "terminal", "model", "cli_version", "last_activity_at", "account_id",
+  "live_in", "terminal", "model", "cli_version", "last_activity_at", "account_id", "repo_root",
 ] as const;
 
 const asKey = (value: string) => value as CliSessionKey;
@@ -303,6 +313,8 @@ type KbCallMessage = Extract<DeviceCliMessage, { type: "cli.kb.call" }>;
 /** The workbench module answers this for the hub: which outbox belongs to a
  * native session key, so a browser that just subscribed gets the queue too. */
 export interface WorkbenchSink {
+  queueBotDispatch?(actor: string, key: string, text: string, dispatchId: string, requestId: string): void;
+  withdrawEntry?(input: { entryId: string; expectedVersion: number }): void;
   queueForSessionKey(key: string): CliQueueView | null;
   autoSendingKeys(keys: readonly string[]): Set<string>;
   list?(): CliWorkbenchSessionView[];
@@ -382,7 +394,7 @@ export class CliAgentHub {
   private readonly sendVia = new Map<string, CliSendVia>();
   /** Device-reported effort for sessions without a Core-recorded choice; volatile with the connection. */
   private readonly reportedEfforts = new Map<string, string>();
-  /** `repoRoot` and `forkOf` have no column either (no migration): same lifetime as `sendVia`. */
+  /** What the device reported last: same lifetime as `sendVia`. The matter pages read `repoRoot` from its column. */
   private readonly placement = new Map<string, { repoRoot?: string; forkOf?: string; sideOf?: string }>();
   /** what each session's last request carried; it changes every turn, so it is kept here and not in the table */
   private readonly contexts = new Map<string, CliContextUsage>();
@@ -439,11 +451,14 @@ export class CliAgentHub {
   private readonly deviceOnlineListeners = new Set<(deviceId: string) => void>();
   private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
   // A terminal cancellation can arrive while the claim temporarily hides the card.
+  private readonly answeringTrust = new Set<string>();
   private readonly answeringCodex = new Map<string, CliRequestResolvedBy | undefined>();
   private readonly requestClosedListeners = new Set<(requestId: string, key: string, by: CliRequestResolvedBy) => void>();
   private autoContextProvider: ((cwd: string, prompt: string, signal: AbortSignal) => Promise<string>) | null = null;
   /** Newly started sessions eligible for first-turn auto-context, mapped to their start cwd as a fallback before `cli.sessions` lands. */
   private readonly freshAutoContextKeys = new Map<string, string>();
+  /** Where each session started here runs. A CLI that first asks about the folder is not in the device's list yet. */
+  private readonly startedCwds = new Map<string, string>();
   /** Per-session lock held while awaiting first-turn automatic memory recall, preventing concurrent sends from overtaking or double-injecting. */
   private readonly firstTurnInFlight = new Set<string>();
   /** Active syncProtocol=2 reconciliation state per device until Core marks the connection `synced`. */
@@ -872,6 +887,7 @@ export class CliAgentHub {
     this.releaseHeldMemoryCalls(deviceId, false);
     this.releaseHeldKbCalls(deviceId, false);
     for (const key of [...this.freshAutoContextKeys.keys()]) if (key.startsWith(deviceId + ":")) this.freshAutoContextKeys.delete(key);
+    for (const key of [...this.startedCwds.keys()]) if (key.startsWith(deviceId + ":") && this.session(key)) this.startedCwds.delete(key);
     for (const row of this.store.all(
       "SELECT id, session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending' AND (tool LIKE 'nexbot:memory:%' OR tool LIKE 'nexbot:kb:%')",
       deviceId.length + 1,
@@ -1547,8 +1563,9 @@ export class CliAgentHub {
           this.sessionLiveGens.delete(key);
           droppedManagedKeys.add(key);
         }
-        const values = this.columnsOf(deviceId, wire);
         const previous = existing.get(key);
+        // The device looks the repository up in the background, so an announcement without it takes nothing back.
+        const values = { ...this.columnsOf(deviceId, wire), repo_root: wire.repoRoot ?? (previous?.cwd === wire.cwd ? previous.repo_root : null) ?? null };
         const reportedCreated = wire.createdAt !== undefined && wire.createdAt > 0 ? wire.createdAt : null;
         const previousCreated = previous?.created_at == null ? null : Number(previous.created_at);
         const nextCreated = reportedCreated ?? previousCreated;
@@ -1889,8 +1906,9 @@ export class CliAgentHub {
         ...(message.always === true && message.kind === "permission" ? { always: true } : {}),
         createdAt: at, expiresAt,
       };
-      let claimed = false;
-      if (created.kind === "permission" && this.reviewPermission) {
+      // Group permissions always stay with the owner, including team workers.
+      let claimed = !!groupSession(this.store, created.key);
+      if (!claimed && created.kind === "permission" && this.reviewPermission) {
         try { claimed = message.secret !== undefined || this.reviewPermission(created); }
         catch { claimed = true; /* leave the card to the owner, never a second reviewer */ }
       }
@@ -2074,6 +2092,16 @@ export class CliAgentHub {
     return groups;
   }
 
+  directoryTrustStatus(key: string, requestId: string): "allowed" | "pending" | "denied" | "closed" {
+    const row = this.store.get("SELECT status,decision_json FROM cli_agent_requests WHERE id=? AND session_key=?", requestId, key);
+    if (row?.status === "pending") return "pending";
+    if (row?.status !== "answered" || !row.decision_json) return "closed";
+    const { trusted } = JSON.parse(this.store.decrypt(String(row.decision_json)));
+    if (trusted === true) return "allowed";
+    if (trusted === false) return "denied";
+    return this.answeringTrust.has(requestId) ? "pending" : "closed";
+  }
+
   /** Answers a pending request on the device. The request is claimed first, so
    * two answers cannot both reach the device; a definite failure gives it back,
    * an unknown outcome keeps it closed (the device may have acted). */
@@ -2128,6 +2156,8 @@ export class CliAgentHub {
     if (!claimed) throw new CliOpError("not_found", "request is closed");
     let result: { outcome: string };
     if (asyncAnswer) this.answeringCodex.set(requestId, undefined);
+    const directoryTrust = isDirectoryTrust(view);
+    if (directoryTrust) this.answeringTrust.add(requestId);
     try {
       if (guidance) this.store.audit("cli.answer", "cli_request", requestId, { sessionId: actor, decision });
       const reason = guidance ?? message;
@@ -2136,6 +2166,15 @@ export class CliAgentHub {
         : await this.beginOp(actor, parsed.deviceId, key, "answer", {
           id: requestId, decision: nativeDecision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(reason ? { message: reason } : {}),
         }, undefined, view).promise;
+      if (directoryTrust) {
+        // The screen prompt uses "allow" for *both* options. A claim alone is not a receipt.
+        const question = view.questions![0];
+        const label = chosen?.[question.question] ?? "";
+        const trusted = decision === "allow" && result.outcome === "ok" && question.options.some(option => option.label === label) &&
+          /^(?:yes\b|trust\b|continue\b|是|信任|继续|确认)/iu.test(label) && !/without trusting|不信任/iu.test(label);
+        this.store.run("UPDATE cli_agent_requests SET decision_json=? WHERE id=? AND session_key=? AND status='answered'",
+          this.store.encrypt(JSON.stringify({ ...choice, trusted })), requestId, key);
+      }
       if (asyncAnswer) {
         if (result.outcome !== "ok" && result.outcome !== "queued") throw new CliOpError("unknown");
         this.store.run("UPDATE cli_agent_requests SET decision_json=? WHERE id=? AND session_key=? AND status='answered'",
@@ -2161,12 +2200,14 @@ export class CliAgentHub {
           }
         }
       } else {
+        if (directoryTrust) this.answeringTrust.delete(requestId);
         this.emitRequestResolved(asKey(key), requestId, "nexbot");
         this.refreshSummary();
         if (asyncAnswer) throw new CliOpError("unknown", "回答送达待确认，请勿重复发送。");
       }
       throw error;
     } finally {
+      if (directoryTrust) this.answeringTrust.delete(requestId);
       if (asyncAnswer) this.answeringCodex.delete(requestId);
     }
     // Once declined, even a failed follow-up must never make this grant available again.
@@ -2751,6 +2792,41 @@ export class CliAgentHub {
     return row.state === "stopped" && /(?:^|[\\/])\.gemini[\\/]antigravity[\\/]?$/i.test(String(row.config_dir));
   }
 
+  /** A stale Windows writer report can leave a formerly managed Codex thread
+   * idle with no address. Reconcile before the first write, never on a lost ACK. */
+  private async resumeDetachedWindowsCodex(actor: string, deviceId: string, key: string, args: Record<string, unknown>) {
+    if (!isHumanSendActor(actor) || this.sendVia.has(key) || args.recoverTerminal !== undefined ||
+        typeof args.text !== "string" || /^(?:[!/]|<!-- nexagent-team:)/.test(args.text.trimStart())) return;
+    const row = this.sessionRow(key);
+    if (!row || row.state !== "idle" || row.live_in || row.terminal || row.waiting_for ||
+        this.requests(key, { includeHidden: true }).length ||
+        this.store.get("SELECT platform FROM devices WHERE id=?", deviceId)?.platform !== "windows") return;
+    const send = parseCliOpArgs("send", args);
+    if (!send || cliKey(deviceId, send.ref) !== key) throw new CliOpError("invalid");
+    if (!this.isActiveSessionOnCurrentLink(deviceId, send.ref)) return;
+    const launch = this.store.get(
+      `SELECT args_json FROM cli_agent_ops WHERE session_key=? AND device_id=?
+       AND op IN ('start','continue') AND status='succeeded' ORDER BY created_at DESC LIMIT 1`, key, deviceId);
+    if (!launch) return;
+    const permissions = this.permissionFromArgs(launch.args_json) ?? this.sessionPermissions.get(key) ?? "ask";
+    if (!this.supportsPermission(deviceId, permissions)) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
+    const link = this.linkGens.get(deviceId);
+    const account = typeof row.account_id === "string" ? row.account_id : undefined;
+    const resumed = await this.continueSession(actor, key, { permissions }, account).catch((error: unknown) => {
+      // The terminal may have started, but the message has not left Core.
+      // Don't mark the outbox entry as an uncertain delivery.
+      if (error instanceof CliOpError && error.code === "unknown") throw new CliOpError("hc_unavailable");
+      throw error;
+    });
+    const current = this.sessionRow(key);
+    if (!this.isCallContextLive(deviceId, send.ref, link) || resumed.key !== key || !resumed.terminal ||
+        current?.terminal !== resumed.terminal || current.live_in !== "nexbot" || current.state !== "idle" ||
+        current.config_dir !== row.config_dir || current.cwd !== row.cwd || current.account_id !== row.account_id ||
+        this.sendVia.get(key) !== "terminal" || this.requests(key, { includeHidden: true }).length) {
+      throw new CliOpError("stopped");
+    }
+  }
+
   /** Both direct sends and workbench dispatches pass here before committing the send. */
   private async prepareSendArgs<K extends CliOp>(
     actor: string,
@@ -2763,6 +2839,9 @@ export class CliAgentHub {
     if (!args || typeof args !== "object") return { args };
     const rec = args as Record<string, unknown>;
     if (rec.regenerateFrom !== undefined || typeof rec.text !== "string") return { args };
+    if (typeof rec.ref === "string" && rec.ref.startsWith("codex:")) {
+      await this.resumeDetachedWindowsCodex(actor, deviceId, sessionKey, rec);
+    }
     // Sending directly to an idle App session normally resumes it on the device
     // with empty settings. Use the normal acknowledged continue so the very first
     // tool call and the permission picker both see the takeover policy.
@@ -2776,6 +2855,7 @@ export class CliAgentHub {
     // Inject automatic memory context only on the first plain user send of a new session.
     const provider = this.autoContextProvider;
     if (!provider || !this.freshAutoContextKeys.has(sessionKey)) return { args };
+    if (publicGroupSession(this.store, sessionKey)) return { args, consumedFreshKey: sessionKey };
     const origText = rec.text;
     const trimmedStart = origText.trimStart();
     // Skip device-routed control inputs (all `/...` slash commands including `/plugin:task`, `!` terminal shortcuts,
@@ -2860,7 +2940,7 @@ export class CliAgentHub {
       throw new CliOpError("stopped");
     }
 
-    if (!ctx) return { args, consumedFreshKey: sessionKey };
+    if (!ctx || publicGroupSession(this.store, sessionKey)) return { args, consumedFreshKey: sessionKey };
     const safeCtx = ctx.replace(/<\/nexbot-memory-context\b/gi, "<\\/nexbot-memory-context");
     const clipped = this.clipUtf8(safeCtx, remainingBytes).trim();
     if (!clipped) {
@@ -2983,6 +3063,8 @@ export class CliAgentHub {
           ? { id: (parsed as CliOpArgs["answer"]).id, decision: (parsed as CliOpArgs["answer"]).decision, ...((parsed as CliOpArgs["answer"]).always ? { always: true } : {}) }
           : op === "auth_submit"
             ? { flowId: (parsed as CliOpArgs["auth_submit"]).flowId, redacted: true }
+            : op === "account_upsert" && (parsed as CliOpArgs["account_upsert"]).api?.key
+              ? { ...(parsed as CliOpArgs["account_upsert"]), api: { ...(parsed as CliOpArgs["account_upsert"]).api, key: "redacted" } }
             : op === "start" && (parsed as CliOpArgs["start"]).handoffContext !== undefined
               ? { ...(parsed as CliOpArgs["start"]), handoffContext: `<${(parsed as CliOpArgs["start"]).handoffContext!.length} chars>` }
               : parsed;
@@ -3062,6 +3144,7 @@ export class CliAgentHub {
     const options = this.launchOptions(deviceId, effectiveLaunch);
     const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(forkFrom && forkAt ? { forkAt } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(branch && branchCreate ? { branchCreate: true } : {}), ...(team ? { team } : {}), ...(accountId ? { accountId } : {}), ...(handoffContext ? { handoffContext } : {}), ...options }, onOpId).promise;
     const startedKey = cliKey(deviceId, result.ref);
+    this.startedCwds.set(startedKey, result.cwd || cwd);
     if (!forkFrom && !team) this.freshAutoContextKeys.set(startedKey, result.cwd || cwd);
     return { key: startedKey, terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
   }
@@ -3096,6 +3179,7 @@ export class CliAgentHub {
     }, onOpId).promise
       .then((result) => {
         const started = { key: cliKey(deviceId, result.ref), terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
+        this.startedCwds.set(started.key, started.cwd || cwd);
         if (!team) this.freshAutoContextKeys.set(started.key, started.cwd || cwd);
         this.startRequests.set(dedupKey, { fingerprint, result: started, expiresAt: now() + START_DEDUP_MS });
         return started;
@@ -3277,8 +3361,20 @@ export class CliAgentHub {
   }
 
   async upsertAccount(actor: string, deviceId: string, input: CliAccountUpsertInput): Promise<CliOpResult["account_upsert"]> {
-    this.requireFeature(deviceId, "accounts");
+    this.requireFeature(deviceId, input.api || input.team !== undefined ? "accountApi" : "accounts");
     return this.op(actor, deviceId, null, "account_upsert", input);
+  }
+
+  async scanShellAccounts(actor: string, deviceId: string): Promise<CliOpResult["account_shell_scan"]> {
+    this.requireFeature(deviceId, "accountShell");
+    return this.op(actor, deviceId, null, "account_shell_scan", {});
+  }
+
+  async importShellAccounts(actor: string, deviceId: string, ids: string[]): Promise<CliOpResult["account_shell_import"]> {
+    this.requireFeature(deviceId, "accountShell");
+    const result = await this.op(actor, deviceId, null, "account_shell_import", { ids });
+    this.onAccountsMessage(deviceId, result.accounts);
+    return result;
   }
 
   async removeAccount(actor: string, deviceId: string, accountId: string): Promise<CliOpResult["account_remove"]> {
@@ -3375,11 +3471,11 @@ export class CliAgentHub {
 
   /** The Git snapshot of a session's repository, gathered on the device that
    * owns it. An offline device answers "failed" instead of failing the page. */
-  async git(actor: string, key: string, base?: unknown): Promise<CliGitInfo> {
+  async git(actor: string, key: string, base?: unknown, fingerprint = false): Promise<CliGitInfo> {
     const parsed = this.requireKey(key);
     try {
       return await this.op(actor, parsed.deviceId, key, "git", {
-        ref: parsed.ref, action: "info", ...(isGitObjectId(base) && { base }),
+        ref: parsed.ref, action: "info", ...(isGitObjectId(base) && { base }), ...(fingerprint && { fingerprint }),
       });
     } catch (error) {
       if (error instanceof CliOpError && (error.code === "device_offline" || error.code === "unknown")) {
@@ -3818,6 +3914,12 @@ export class CliAgentHub {
           }
         } catch { /* ignore malformed cached quota */ }
       }
+      let api: CliAccountApi | undefined;
+      if (typeof row.api_json === "string" && row.api_json) {
+        try {
+          api = parseCliAccountApi(JSON.parse(row.api_json)) ?? undefined;
+        } catch { /* ignore malformed cached api metadata */ }
+      }
       return {
         id: String(row.account_id),
         deviceId,
@@ -3831,6 +3933,8 @@ export class CliAgentHub {
         status: row.status as CliAccountView["status"],
         ...(row.status_detail !== null && row.status_detail !== undefined ? { statusDetail: String(row.status_detail) } : {}),
         ...(weekly ? { weekly } : {}),
+        ...(api ? { api } : {}),
+        ...(row.team === 1 ? { team: true } : {}),
       };
     });
   }
@@ -3854,6 +3958,8 @@ export class CliAgentHub {
           status: acc.status,
           status_detail: acc.statusDetail ?? null,
           quota_json: acc.weekly?.length ? JSON.stringify(acc.weekly) : null,
+          api_json: acc.api ? JSON.stringify(acc.api) : null,
+          team: acc.team ? 1 : 0,
           updated_at: ts,
         });
       }
@@ -3975,6 +4081,19 @@ export class CliAgentHub {
   sessionsByKey(keys: string[]): CliSessionView[] {
     const rows = this.store.all("SELECT * FROM cli_agent_sessions WHERE key IN (SELECT value FROM json_each(?))", JSON.stringify(keys));
     return rows.map(row => this.view(row));
+  }
+
+  /** A session that was started but is not listed yet, with whatever its CLI asks first. Undefined once it is listed. */
+  startingSession(key: string): CliSessionView | undefined {
+    const parsed = parseCliKey(key);
+    if (!parsed || this.session(key)) return;
+    // The queue made for it keeps the folder across a Core restart.
+    const cwd = this.startedCwds.get(key) ?? this.store.get("SELECT cwd FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", key)?.cwd;
+    if (typeof cwd !== "string") return;
+    return {
+      key: asKey(key), deviceId: parsed.deviceId, engine: parsed.engine, nativeId: parsed.nativeId, configDir: "", cwd, title: "",
+      state: this.requests(key, { includeHidden: true }).length ? "waiting" : "idle", online: this.isDeviceOnline(parsed.deviceId), hidden: false, lastActivityAt: now(),
+    };
   }
 
   mobileRoots(keys: string[]) {

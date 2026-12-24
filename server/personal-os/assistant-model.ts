@@ -23,8 +23,6 @@ export const MEMORY_BUDGET_EXHAUSTED = '今日记忆维护预算已用完';
 /** The budget enforced for a saved setting: returns `null` when MEMORY_DAILY_BUDGET_UNLIMITED is true; otherwise caps "0 = unlimited" and larger settings at MEMORY_DAILY_TOKENS. */
 export const effectiveDailyBudget = (setting: number): number | null =>
   MEMORY_DAILY_BUDGET_UNLIMITED ? null : (setting > 0 ? Math.min(setting, MEMORY_DAILY_TOKENS) : MEMORY_DAILY_TOKENS);
-/** Tokens (actual when known, else reserved) a day of background context maintenance may use per conversation. */
-export const MAINTAIN_DAILY_TOKENS = 500_000;
 const spent = "COALESCE(SUM(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN input_tokens+output_tokens ELSE reserved_tokens END),0)";
 /** Usage purposes excluded from both per-assistant memory budgets and workspace memory panel totals. */
 export const SHARED_NON_MEMORY_PURPOSES = ['maintain', 'cli-session-summary', 'cli-next-step'] as const;
@@ -53,11 +51,6 @@ export function checkNextStepBudget(store: CoreStore, reserve: number) {
   const used = Number(workspaceUsage.n) + Number(legacyUsage.n);
   if (calls >= NEXT_STEP_DAILY_CALLS || used + reserve > NEXT_STEP_DAILY_TOKENS) throw new BudgetSpent('今日下一步指令提示预算已用完');
 }
-/** Maintenance tokens one conversation has used since local midnight. */
-export function maintainUsage(store: CoreStore, conversationId: string): number {
-  const start = new Date(); start.setHours(0, 0, 0, 0);
-  return Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE conversation_id=? AND purpose='maintain' AND created_at>=?`, conversationId, start.getTime())!.n);
-}
 /** The model stopped at its output cap (`finish_reason=length`); `partial` is what it wrote. Callers that can use a partial text ask for it with `allowTruncated`. */
 export class TruncatedOutput extends Error {
   constructor(readonly partial: string, message = '模型整理未完整结束，原文已保留', options?: ErrorOptions) {
@@ -78,14 +71,12 @@ type CompletionArgs = {
   connectionId?: string;
   model?: string;
   fallback?: FallbackModel;
-  chatFallback?: FallbackModel;
   instruction: string;
   content: string;
   /** 'model': as much as the settings of the model that answers allow (「最大输出」). Its thinking counts too. */
   maxOutput?: number | 'model';
   signal?: AbortSignal;
   dailyBudget?: number;
-  maintainBudget?: number;
   lowReasoningEffort?: boolean;
   timeoutMs?: number;
 } & (
@@ -267,14 +258,9 @@ function isMaxCompletionTokensRejected(err: ParsedProviderError): boolean {
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated: true }): Promise<{ text: string; truncated: boolean }>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: false }): Promise<string>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: boolean }): Promise<string | { text: string; truncated: boolean }> {
-  // Only context compression may use the conversation model as a last resort.
-  // Keep the configured backup first and account for each distinct attempt.
   const choices = [{ connectionId: args.connectionId, model: args.model, label: '' }];
-  const compact = args.purpose === 'compact' || args.purpose === 'maintain';
-  for (const [label, option] of [['备用模型', args.fallback], ['对话模型', compact ? args.chatFallback : undefined]] as const) {
-    const model = option?.model.trim();
-    if (model) choices.push({ connectionId: option?.connectionId ?? args.connectionId, model, label });
-  }
+  const backup = args.fallback?.model.trim();
+  if (backup) choices.push({ connectionId: args.fallback?.connectionId ?? args.connectionId, model: backup, label: '备用模型' });
   let failure: unknown;
   let sawTruncated = false;
   for (const [index, choice] of choices.entries()) {
@@ -332,7 +318,6 @@ async function completeWith(store: CoreStore, args: CompletionArgs & { allowTrun
       const used = Number(store.get(`SELECT ${spent} n FROM assistant_usage WHERE bot_id=? AND task_id IS NULL AND purpose NOT IN (${MEMORY_BUDGET_EXCLUDED_SQL}) AND created_at>=?`, args.botId, start.getTime())!.n);
       if (cap !== null && used + reserved > cap) throw new BudgetSpent(MEMORY_BUDGET_EXHAUSTED);
     }
-    if (args.maintainBudget !== undefined && maintainUsage(store, args.conversationId ?? '') + reserved > args.maintainBudget) throw new BudgetSpent('今日后台整理预算已用完');
     if (args.purpose === 'cli-session-summary') checkSummaryBudget(store, reserved);
     if (args.purpose === 'cli-next-step') checkNextStepBudget(store, reserved);
     if (!args.botId) {

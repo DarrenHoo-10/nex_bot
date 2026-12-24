@@ -430,6 +430,33 @@ struct AgentComposerAdd: View {
         }
         error = "图片压缩失败"
     }
+
+    static func importImages(_ urls: [URL], to images: inout [CliImageUpload], error: inout String) {
+        var firstError: String?
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let resource = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if resource?.isDirectory == true { continue }
+            let maxBytes = 32 * 1024 * 1024
+            if let size = resource?.fileSize, size > maxBytes {
+                firstError = firstError ?? "图片不能超过 32 MB"
+                continue
+            }
+            guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else {
+                firstError = firstError ?? "无法读取所选图片"
+                continue
+            }
+            if bytes.count > maxBytes {
+                firstError = firstError ?? "图片不能超过 32 MB"
+                continue
+            }
+            var itemError = ""
+            append(name: url.lastPathComponent, bytes: bytes, to: &images, error: &itemError)
+            if !itemError.isEmpty { firstError = firstError ?? itemError }
+        }
+        if let firstError { error = firstError }
+    }
 }
 
 #if os(macOS)
@@ -601,7 +628,7 @@ private struct AgentImageDraft: View {
                     .frame(width: 18, height: 18)
                     .background(.black.opacity(0.72), in: Circle())
                     .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
-                    .contentShape(Circle().inset(by: -6))
+                    .contentShape(Circle().inset(by: -6)).hitSlop()
             }
             .chatPress(.icon)
             #if os(macOS)
@@ -924,7 +951,7 @@ private struct AgentSentPasteRow: View {
             } label: {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     .foregroundStyle(Theme.nexAgentMuted)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 32, height: 32).hitSlop()
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copied ? "已复制" : "复制")
@@ -1548,7 +1575,7 @@ struct AgentImageViewer: View {
                 HStack(spacing: 4) {
                     Button { step(-1) } label: {
                         Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 34, height: 34).hitSlop()
                             .foregroundStyle(.white.opacity(hasPrev ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)
@@ -1566,7 +1593,7 @@ struct AgentImageViewer: View {
 
                     Button { step(1) } label: {
                         Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 34, height: 34).hitSlop()
                             .foregroundStyle(.white.opacity(hasNext ? 1 : 0.32))
                     }
                     .buttonStyle(.plain)

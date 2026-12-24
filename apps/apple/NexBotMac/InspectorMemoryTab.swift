@@ -29,13 +29,13 @@ struct InspectorMemoryTab: View {
                 if memories.count > 1 {
                     HStack(spacing: 6) {
                         scopePill("全部 (\(memories.count))", .all, active)
-                        scopePill("仅当前 Agent", .bot, active)
+                        scopePill("仅当前助手", .bot, active)
                         scopePill("共享", .workspace, active)
                     }
                 }
                 ForEach(shown) { memory in memoryCard(memory) }
                 if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
-                Text("消息与工作记录自动保存。长期记忆可在这里维护，也可以让 Agent 帮你记住。")
+                Text("消息与工作记录自动保存。长期记忆可在这里维护，也可以让助手帮你记住。")
                     .font(Theme.font(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
 
@@ -227,7 +227,7 @@ private struct MemoryWorkbench: View {
                     action("综合记忆", disabled: empty || busy, action: reflect)
                     if busy { ProgressView().controlSize(.small) }
                 }
-                Text("只检索当前 Agent 的私有记忆与共享记忆。综合会调用你配置的模型。")
+                Text("只检索当前助手的私有记忆与共享记忆。综合会调用你配置的模型。")
                     .font(Theme.font(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 let line = status.isEmpty ? forgotten : status
                 if !line.isEmpty { Text(line).font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.foreground).textSelection(.enabled).accessibilityLabel("状态 \(line)") }

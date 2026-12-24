@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -39,6 +40,7 @@ import {
   buildUpdateRelaunchArgs,
   finalizeWindowsUpdateHandoffAfterBoot,
   prepareWindowsUpdateHandoff,
+  preservePreviousRuntimeSnapshot,
   resolveHandoffJournalPath,
   runInstallerAfterExit,
 } from "../../electron/nex-client-update.mjs";
@@ -117,6 +119,29 @@ function makeRuntimeFixture(
     rootDigest: manifest.rootDigest,
   };
 }
+
+it("backs up only verified runtime files under Chinese Windows profile paths", () => {
+  const root = makeTempDir("nexbot-更新-");
+  const nested = "资源/工具 说明.txt";
+  const fixture = makeRuntimeFixture(root, "旧版运行环境", "1.0.0", {
+    ...Object.fromEntries(requiredRuntimeFilesForPlatform("win32").map((file) => [file, file])),
+    [nested]: "中文内容",
+  });
+  writeFileSync(path.join(fixture.runtimeDir, "untracked.tmp"), "not in manifest");
+  const options = {
+    sourceRuntimeDir: fixture.runtimeDir,
+    rootDigest: fixture.rootDigest,
+    backupBaseDir: path.join(root, "用户", "张三", "运行时备份"),
+    version: "1.0.0",
+  };
+  const snapshot = preservePreviousRuntimeSnapshot(options);
+  expect(readFileSync(path.join(snapshot.previousVersionPath, nested), "utf8")).toBe("中文内容");
+  expect(readFileSync(snapshot.previousManifestPath)).toEqual(readFileSync(fixture.manifestPath));
+  expect(existsSync(path.join(snapshot.previousVersionPath, "untracked.tmp"))).toBe(false);
+  expect(preservePreviousRuntimeSnapshot(options)).toEqual(snapshot);
+  writeFileSync(path.join(fixture.runtimeDir, nested), "已更改");
+  expect(() => preservePreviousRuntimeSnapshot(options)).toThrow(/无法保留旧版运行时备份/);
+});
 
 function makeTestIpcPolicy(): PeerAuthPolicy {
   return {

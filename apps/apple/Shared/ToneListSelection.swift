@@ -671,7 +671,7 @@ struct ToneSelectField: View {
                         .truncationMode(.tail)
                     Spacer(minLength: 6)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.muted)
                         .rotationEffect(.degrees(isOpen ? 180 : 0))
                         .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: isOpen)
@@ -773,11 +773,10 @@ struct ToneSelectField: View {
                             selection = option.value
                         }
                     } label: {
-                        if option.value == selection {
-                            Label(option.title, systemImage: "checkmark")
-                        } else {
-                            Text(option.title)
-                        }
+                        // A second Text in a native menu item is its subtitle.
+                        Text(option.title)
+                        if let detail = option.detail, !detail.isEmpty { Text(detail) }
+                        if option.value == selection { Image(systemName: "checkmark") }
                     }
                     .disabled(option.disabled)
                 }
@@ -789,11 +788,11 @@ struct ToneSelectField: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Theme.muted)
                 }
                 .padding(.horizontal, 10)
-                .frame(minHeight: compact ? 36 : 40)
+                .frame(minHeight: 44)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous).strokeBorder(Theme.border))
                 .opacity(effectiveDisabled ? 0.5 : 1)
@@ -891,7 +890,7 @@ private struct ToneSelectPopover: View {
         let count = max(1, options.count)
         self.rowHeight = rh
         self.listHeight = min(280, CGFloat(count) * rh + CGFloat(max(0, count - 1)) * 2)
-        self.popoverWidth = min(440, max(200, minWidth))
+        self.popoverWidth = min(440, max(hasDetails ? 300 : 200, minWidth))
     }
 
     /// Navigation anchor for keyboard stepping (retains offscreen keyboard targets in lazy lists).
@@ -994,7 +993,7 @@ private struct ToneSelectPopover: View {
                         .truncationMode(.tail)
                     if let detail = option.detail, !detail.isEmpty {
                         Text(detail)
-                            .font(Theme.font(11))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                     }
@@ -1020,6 +1019,7 @@ private struct ToneSelectPopover: View {
             }
         }
         .accessibilityLabel(option.title)
+        .accessibilityValue(option.detail ?? "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 

@@ -24,28 +24,85 @@ function graph(store: CoreStore): Graph | undefined {
   }
   return { topics, rows };
 }
-function roleIn(g: Graph, topic: string, bot: string): Role {
+function matchedRoleIn(g: Graph, topic: string, bot: string): Role | undefined {
   // The topic's own rows first, then its container's; an assistant's row before the '*' row of the same level.
   for (let key: string | null | undefined = topic, depth = 0; key && g.topics.has(key) && depth < 3; key = g.topics.get(key)!.parent, depth++) {
     const rows = g.rows.get(key), found = rows?.get(bot) ?? rows?.get(EVERYONE);
     if (found) return found;
   }
-  return 'none';
+  return undefined;
+}
+function roleIn(g: Graph, topic: string, bot: string): Role {
+  return matchedRoleIn(g, topic, bot) ?? 'none';
 }
 /**
  * The user topics an assistant may read, the ones it made but may not read (so its own rows do not show them), and all it may
  * not read (so the facts it said that now rest in them do not show either). Undefined while there are no user topics.
- * Every user topic is read by every assistant (memory v2, decision 1), except a restricted one (health, financial accounts,
- * documents and credentials, family: docs/plans/memory-v2.md section 6): that one only by the assistants with a role in it,
- * its maker and those the user named through memory.topic.
+ * Every assistant reads every user topic unless access was explicitly revoked (`role='none'` matched along `roleIn`);
+ * having no row is not a revoke, and `sensitivity` no longer gates private visibility across assistants.
  */
 export function visibility(store: CoreStore, botId: string): { readable: string[]; hidden: string[]; unreadable: string[] } | undefined {
   const g = graph(store);
   if (!g) return;
-  const restricted = new Set(store.all("SELECT topic_id FROM assistant_topics WHERE owner='user' AND sensitivity='restricted'").map((row) => String(row.topic_id)));
-  const readable: string[] = [], unreadable: string[] = [];
-  for (const key of g.topics.keys()) (restricted.has(key) && roleIn(g, key, botId) === 'none' ? unreadable : readable).push(key);
-  return { readable, hidden: [], unreadable };
+  const readable: string[] = [], hidden: string[] = [], unreadable: string[] = [];
+  for (const [key, topic] of g.topics) {
+    if (matchedRoleIn(g, key, botId) === 'none') {
+      unreadable.push(key);
+      if (topic.creator === botId) hidden.push(key);
+    } else {
+      readable.push(key);
+    }
+  }
+  return { readable, hidden, unreadable };
+}
+
+/**
+ * In public (group) chats, restricted user topics and their evidence remain visible only to assistants with an explicit
+ * role (`roleIn !== 'none'`), keeping group-chat exposure identical to pre-unification rules.
+ */
+export function publicRestrictedBlocked(store: CoreStore, botId: string): { topics: Set<string>; evidence: Set<string> } {
+  const g = graph(store);
+  const topics = new Set<string>(), evidence = new Set<string>();
+  if (!g) return { topics, evidence };
+  const restricted = new Set(
+    store.all(
+      "SELECT t.topic_id FROM assistant_topics t JOIN assistant_memories m ON m.id=t.topic_id WHERE t.owner='user' AND m.status='active' AND (t.sensitivity='restricted' OR m.sensitivity='restricted')",
+    ).map((row) => String(row.topic_id)),
+  );
+  // Propagate downward in case a restricted container holds leaves whose own sensitivity column is normal.
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const [key, topic] of g.topics) {
+      if (topic.parent && restricted.has(topic.parent) && !restricted.has(key)) {
+        restricted.add(key);
+        grew = true;
+      }
+    }
+  }
+  for (const key of restricted) {
+    if (g.topics.has(key) && roleIn(g, key, botId) === 'none') topics.add(key);
+  }
+  if (topics.size) {
+    for (const row of store.all(
+      'SELECT memory_id FROM assistant_topic_evidence WHERE topic_id IN (SELECT value FROM json_each(?))',
+      JSON.stringify([...topics]),
+    )) {
+      evidence.add(String(row.memory_id));
+    }
+  }
+  return { topics, evidence };
+}
+
+/** Whether an automatic memory row passes the public-chat restricted-topic role gate for `botId`. */
+export function publicMemoryAllowed(
+  store: CoreStore,
+  botId: string,
+  row: Row,
+  blocked = publicRestrictedBlocked(store, botId),
+): boolean {
+  const key = String(row.id ?? '');
+  return !blocked.topics.has(key) && !blocked.evidence.has(key);
 }
 
 const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
@@ -73,6 +130,8 @@ export class TopicAccess {
     return result;
   }
   readable(botId: string): string[] { return visibility(this.store, botId)?.readable ?? []; }
+  canRead(topic: string, botId: string): boolean { const g = graph(this.store); return !!g && g.topics.has(topic) && matchedRoleIn(g, topic, botId) !== 'none'; }
+  readableBots(topic: string): string[] { const g = graph(this.store); return g && g.topics.has(topic) ? this.activeBots().filter((bot) => matchedRoleIn(g, topic, bot) !== 'none') : []; }
   stewards(topic: string): string[] { const g = graph(this.store); return g ? this.activeBots().filter((bot) => roleIn(g, topic, bot) === 'steward') : []; }
   readers(topic: string): string[] { const g = graph(this.store); return g ? this.activeBots().filter((bot) => roleIn(g, topic, bot) !== 'none') : []; }
   /** The top-level topic above this one (or itself). */

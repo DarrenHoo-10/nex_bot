@@ -123,7 +123,7 @@ struct EditableNicknameView: View {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.primaryForeground)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 24, height: 24).hitSlop()
                         .background(Theme.primary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -134,7 +134,7 @@ struct EditableNicknameView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.foreground)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 24, height: 24).hitSlop()
                         .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)

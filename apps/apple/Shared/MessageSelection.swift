@@ -21,8 +21,8 @@ struct QuoteDraft: Equatable {
     switch message.role {
     case "user": return "我"
     case "system": return "系统"
-    case "peer": return (message.a2aPeerID ?? message.senderBotID).flatMap { workspace.bot($0)?.name } ?? "同伴 Agent"
-    default: return bot?.name ?? "Agent"
+    case "peer": return (message.a2aPeerID ?? message.senderBotID).flatMap { workspace.bot($0)?.name } ?? "同伴助手"
+    default: return bot?.name ?? "助手"
     }
 }
 
@@ -112,7 +112,7 @@ struct ChatComposerNotesChip: View {
                 clearNotes()
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .frame(width: 26, height: 26)
+                    .frame(width: 26, height: 26).hitSlop()
             }
             .disabled(disabled)
             .accessibilityLabel("清除待发送注释")
@@ -171,7 +171,7 @@ struct ChatComposerNotesChip: View {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 11, weight: .bold))
                                         .foregroundStyle(Theme.primaryForeground)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 24, height: 24).hitSlop()
                                         .background(Theme.primary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
@@ -183,7 +183,7 @@ struct ChatComposerNotesChip: View {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(Theme.muted)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 24, height: 24).hitSlop()
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("取消编辑")
@@ -219,7 +219,7 @@ struct ChatComposerNotesChip: View {
                             Image(systemName: "trash")
                                 .font(.system(size: 13))
                                 .foregroundStyle(Theme.muted)
-                                .frame(width: 26, height: 26)
+                                .frame(width: 26, height: 26).hitSlop()
                         }
                         .buttonStyle(.plain)
                         .help("删除")

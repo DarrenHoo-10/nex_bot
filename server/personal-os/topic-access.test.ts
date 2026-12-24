@@ -240,7 +240,8 @@ describe('grant and revoke in the conversation', () => {
     run(b, { op: 'revoke', topic: solo.key, bot: a, quote: '旅行计划不要开发助手管了' }, task(app, b, '旅行计划不要开发助手管了'));
     expect(access(app).stewards(solo.key)).toEqual([b]); expect(roleOf(app, solo.key, a)).toBe('none');
     expect(app.store.get("SELECT content FROM agent_messages WHERE bot_id=? AND content LIKE '已收回 开发助手%'", b)!.content).toContain('现由 理财助手 负责');
-    expect(run(c, { op: 'access', topic: '旅行计划' }, owner)).toEqual({ topic: '旅行计划', accessible: false, stewards: ['理财助手'] });
+    expect(run(a, { op: 'access', topic: '旅行计划' }, owner)).toEqual({ topic: '旅行计划', accessible: false, stewards: ['理财助手'] });
+    expect(run(c, { op: 'access', topic: '旅行计划' }, owner)).toMatchObject({ topic: { id: solo.key, name: '旅行计划' }, you: 'reader', stewards: ['理财助手'] });
     expect(run(b, { op: 'access', topic: '旅行计划' }, owner)).toMatchObject({ you: 'steward', stewards: ['理财助手'] });
     expect(() => run(b, { op: 'revert', moveId: String(move.id) }, owner)).not.toThrow();
   }, 120000);
@@ -616,7 +617,7 @@ describe('deleting an automatic memory on the user\'s word', () => {
       '已删除',
     );
     const [read, first, second] = outcome(app, await turn(app, b, '把暗号那条和浏览器那条记忆删掉', 'delete-1'));
-    expect(read.status).toBe('failed'); expect(String(read.result.error)).toContain('memory.delete');
+    expect(read).toMatchObject({ status: 'succeeded', result: { id: code.key, ref: `memory:${code.key}`, title: '暗号验证机制：答错则内容不可信' } });
     expect(first).toMatchObject({ status: 'succeeded', result: { deleted: true, assistant: '开发助手', facts: 1 } });
     expect(second).toMatchObject({ status: 'succeeded', result: { deleted: true, facts: 1 } });
     for (const key of [code.key, ...code.facts, own.key, ...own.facts]) expect(status(app, key)).toBe('deleted');
@@ -654,6 +655,8 @@ describe('deleting an automatic memory on the user\'s word', () => {
     const long = userTopic(app, a, '每周定投计划', { days: [-3] });
     expect(() => withdraw(app, b, '定投计划')).toThrow(`名称相近的有：「每周定投计划」（开发助手，personal:${long.key}）`);
     app.store.run("UPDATE assistant_memories SET sensitivity='restricted' WHERE title='每周定投计划'");
+    expect(() => withdraw(app, b, '定投计划')).toThrow(`名称相近的有：「每周定投计划」（开发助手，personal:${long.key}）`);
+    access(app).set(long.key, b, 'none', a);
     expect(() => withdraw(app, b, '定投计划')).not.toThrow('每周定投计划');
     app.runtime.memory.core.replace('workspace', '', { about: ['称呼：小明'], topics: [] }, 0);
     expect(() => withdraw(app, a, tree(app).aboutMe(a))).toThrow('memory.core.update');

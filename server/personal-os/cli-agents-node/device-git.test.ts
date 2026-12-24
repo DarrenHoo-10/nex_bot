@@ -97,6 +97,18 @@ describe("git info", () => {
     expect(await git.info("/repo", "--bad-option")).toMatchObject({ source: "failed" });
   });
 
+  it("excludes team scratch directories from working and committed changes before truncating", async () => {
+    const git = new DeviceGit({ run: async (_, args) => {
+      if (args[0] === "status") return "?? .nex-team/task\0 M sub/.nex-team/run\0?? .nex-team-extra/x\0 M real\0";
+      if (args[0] === "diff") return ["-\t-\t.nex-team/binary", "9\t1\tsub/.nex-team/run", "2\t3\treal", ""].join("\0");
+      return "fedcba9";
+    } });
+    expect(await git.info("/repo", "abcdef1")).toMatchObject({
+      files: [".nex-team-extra/x", "real"], fileCount: 2, untracked: 1, added: 2, removed: 3,
+      committed: { files: 1, added: 2, removed: 3 },
+    });
+  });
+
   it("does not present an unreadable diff as a clean worktree", async () => {
     const git = new DeviceGit({ run: async (_, args) => {
       if (args[0] === "diff") throw new Error("limit");

@@ -22,9 +22,9 @@
   .na-stage .cli-app .cli-list .cli-row-title { display: block; font-size: 14px; line-height: 1.35; font-weight: 500; }
   .na-stage .cli-app .cli-list .na-row-copy { flex: 1; min-width: 4em; overflow: hidden; }
   .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: 12.5px; line-height: 1.4; color: var(--na-muted); }
-  .na-stage .cli-app .cli-list .cli-row .cli-waiting-tag { font-size: .8125rem; height: auto; }
+  .na-stage .cli-app .cli-list .cli-row .cli-waiting-tag { font-size: 12px; height: auto; }
   .na-stage .cli-app .cli-list .cli-row-main:not(:has(.cli-waiting-tag, .na-dot)) .na-sr.cli-chip {
-    position: static; clip: auto; width: auto; height: auto; margin: 0; padding: 0; overflow: visible; flex: none; font-size: .8125rem;
+    position: static; clip: auto; width: auto; height: auto; margin: 0; padding: 0; overflow: visible; flex: none; font-size: 12px;
   }
   .na-stage .cli-app .cli-list :is(button.na-twist, .na-more, .na-nav-icon, .na-folder-new, .na-project-more) {
     width: 44px; min-width: 44px; height: 44px; opacity: 1;
@@ -62,7 +62,7 @@
     gap: 8px;
     align-items: center;
     margin-top: 3px;
-    font-size: .78125rem;
+    font-size: 12px;
     line-height: 1.4;
     color: var(--na-muted);
   }
@@ -71,7 +71,7 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-  .na-stage .cli-app .cli-list .na-worker-line [data-tone] { flex: none; font-weight: 550; }
+  .na-stage .cli-app .cli-list .na-worker-line [data-tone] { flex: none; font-weight: 500; }
   .na-stage .cli-app .cli-list .na-worker-line [data-tone="running"] { color: var(--success, #16a34a); }
   .na-stage .cli-app .cli-list .na-worker-line [data-tone="reported"] { color: #187753; }
   .na-stage .cli-app[data-dark="1"] .cli-list .na-worker-line [data-tone="reported"] { color: #6fd3a7; }
@@ -176,7 +176,7 @@
     padding: 0 6px;
     background: color-mix(in srgb, var(--na-ink) 6%, transparent);
     border-radius: 6px;
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     line-height: 18px;
     font-variant-numeric: tabular-nums;
@@ -203,7 +203,7 @@
     border-radius: 999px;
     background: transparent;
     color: var(--na-muted);
-    font-size: .8125rem;
+    font-size: 12px;
     font-weight: 500;
     line-height: 1.2;
     white-space: nowrap;
@@ -238,7 +238,7 @@
     border-radius: 999px;
     background: color-mix(in srgb, var(--na-ink) 5%, transparent);
     color: var(--na-muted);
-    font-size: .78125rem;
+    font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
   }
@@ -250,11 +250,10 @@
   }
   .na-stage .cli-app .cli-list .na-section-label {
     padding: 6px 6px 2px;
-    font-size: .71875rem;
-    font-weight: 550;
+    font-size: 12px;
+    font-weight: 500;
     letter-spacing: 0.015em;
     color: var(--na-muted);
-    opacity: 0.72;
   }
   .na-stage .cli-app .cli-list .na-row-aside {
     display: flex;
@@ -269,7 +268,7 @@
   }
   .na-stage .cli-app .cli-list .na-row-aside .cli-waiting-tag { margin-inline-start: 0; }
   .na-stage .cli-app .cli-list .na-row-time {
-    font-size: .71875rem;
+    font-size: 12px;
     line-height: 1.2;
     color: var(--na-muted);
     font-variant-numeric: tabular-nums;
@@ -282,20 +281,20 @@
     gap: 4px;
   }
   .na-stage .cli-app .cli-list .na-folder strong {
-    font-size: .8125rem;
-    font-weight: 620;
+    font-size: 12px;
+    font-weight: 600;
     color: var(--na-muted);
     flex: 0 1 auto;
   }
   .na-stage .cli-app .cli-list .na-folder-dev {
-    font-size: .75rem;
+    font-size: 12px;
     color: var(--na-muted);
     opacity: .78;
     white-space: nowrap;
     flex: none;
   }
   .na-stage .cli-app .cli-list .na-folder-count {
-    font-size: .71875rem;
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
     color: var(--na-muted);
     background: color-mix(in srgb, var(--na-ink) 6%, transparent);
@@ -372,7 +371,7 @@
     border-radius: 12px;
     background: transparent;
     color: var(--na-muted);
-    font-size: .8125rem;
+    font-size: 12px;
     cursor: pointer;
   }
   .na-stage .cli-app .cli-list .na-manage-projects-link:hover {
@@ -423,9 +422,9 @@
     min-width: 0;
     display: grid;
     gap: 4px;
-    font-size: .78125rem;
+    font-size: 12px;
     line-height: 1.4;
-    font-weight: 450;
+    font-weight: 400;
     overflow-wrap: anywhere;
   }
   .na-stage .cli-app .na-assignment-copy strong,
@@ -439,9 +438,9 @@
     font-size: .90625rem;
     line-height: 1.4;
     color: var(--na-ink);
-    font-weight: 580;
+    font-weight: 600;
   }
-  .na-stage .cli-app .na-worker-banner-meta { font-size: .75rem; gap: 2px 5px; }
+  .na-stage .cli-app .na-worker-banner-meta { font-size: 12px; gap: 2px 5px; }
   .na-stage .cli-app .na-worker-banner-meta code { font: inherit; }
   .na-stage .cli-app :is(.na-assignment, .na-worker-back) .na-team-status {
     background: transparent;
@@ -463,7 +462,7 @@
   .na-stage .cli-app .na-team-worker-top { gap: 6px; }
   .na-stage .cli-app .na-team-worker-item { padding-block: 5px; }
   .na-stage .cli-app .na-team-worker-item[data-tone="waiting"] { background: color-mix(in srgb, var(--na-warn) 8%, transparent); }
-  .na-stage .cli-app .na-team-worker-meta { font-size: .75rem; overflow-wrap: anywhere; }
+  .na-stage .cli-app .na-team-worker-meta { font-size: 12px; overflow-wrap: anywhere; }
   .na-stage .cli-app .na-team-worker-meta code { font: inherit; }
 }
 
@@ -476,6 +475,6 @@
   .na-stage .cli-app .na-team-worker-body .na-team-worker-top strong { flex: none; }
   .na-stage .cli-app .na-team-worker-open { gap: 6px; padding-inline: 2px; }
   .na-stage .cli-app .na-team-worker-avatar { width: 24px; height: 24px; }
-  .na-stage .cli-app .na-team-worker-meta { font-size: .71875rem; }
+  .na-stage .cli-app .na-team-worker-meta { font-size: 12px; }
   .na-stage .cli-app .na-assignment { padding-inline: 10px; gap: 7px; }
 }

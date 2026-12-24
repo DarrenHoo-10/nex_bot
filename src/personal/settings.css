@@ -18,7 +18,7 @@
 .rk-workspace .preferences-page h4 { font-size: 13px; line-height: 1.5; margin: 0; font-weight: 600; }
 .retrieval-model + .retrieval-model { margin-top: 30px; }
 .preferences-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
-.rk-workspace .preferences-status { display: inline-flex; padding: 4px 8px; border-radius: 6px; background: var(--secondary); color: var(--muted-foreground); font-size: 11px; font-weight: 500; white-space: nowrap; }
+.rk-workspace .preferences-status { display: inline-flex; padding: 4px 8px; border-radius: 6px; background: var(--secondary); color: var(--muted-foreground); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .rk-workspace .preferences-description { margin: 10px 0 18px; color: var(--muted-foreground); font-size: 12px; line-height: 1.8; }
 .rk-workspace .preferences-page fieldset { min-width: 0; padding: 0; border: 0; margin: 0; }
 .preferences-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
@@ -29,7 +29,7 @@
 .rk-workspace .preferences-page .field .model-error { color: var(--destructive); }
 .rk-workspace .preferences-page .field { display: flex; flex-direction: column; gap: 9px; margin: 0 0 22px; font-size: 13px; font-weight: 500; color: var(--foreground); }
 .rk-workspace .preferences-page .field input, .rk-workspace .preferences-page .field select, .rk-workspace .preferences-page .field .nb-select-trigger { width: 100%; min-width: 0; height: 42px; padding: 10px 12px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); font-size: 13px; font-weight: 400; box-shadow: none; }
-.rk-workspace .preferences-page .field small { color: var(--muted-foreground); font-size: 11px; font-weight: 400; line-height: 1.6; }
+.rk-workspace .preferences-page .field small { color: var(--muted-foreground); font-size: 12px; font-weight: 400; line-height: 1.6; }
 .rk-workspace .preferences-page input::placeholder { color: var(--muted-foreground); opacity: .85; }
 .rk-workspace .preferences-page :is(button, summary):focus-visible { outline: 2px solid var(--ring, #5086ff); outline-offset: 3px; }
 .rk-workspace .preferences-page button { font-size: 12px; }
@@ -60,14 +60,14 @@
 .rk-workspace .preferences-page .ds-session-item > svg { flex-shrink: 0; color: var(--muted-foreground); }
 .rk-workspace .preferences-page .ds-session-meta { min-width: 0; flex: 1; }
 .rk-workspace .preferences-page .ds-session-meta strong { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; overflow-wrap: anywhere; }
-.rk-workspace .preferences-page .ds-session-meta small { font-size: 11px; }
-.rk-workspace .preferences-page .ds-current-pill { padding: 3px 6px; border-radius: 4px; font-size: 10px; color: light-dark(#285cce, #91b3ff); background: color-mix(in srgb, #5086ff 12%, transparent); font-style: normal; }
+.rk-workspace .preferences-page .ds-session-meta small { font-size: 12px; }
+.rk-workspace .preferences-page .ds-current-pill { padding: 3px 6px; border-radius: 4px; font-size: 12px; color: light-dark(#285cce, #91b3ff); background: color-mix(in srgb, #5086ff 12%, transparent); font-style: normal; }
 .preferences-toggle { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin: 0 0 26px; }
 .preferences-toggle strong { display: block; font-size: 13px; font-weight: 500; }
-.preferences-toggle small { display: block; margin-top: 6px; color: var(--muted-foreground); font-size: 11px; line-height: 1.7; }
+.preferences-toggle small { display: block; margin-top: 6px; color: var(--muted-foreground); font-size: 12px; line-height: 1.7; }
 .rk-workspace .preferences-toggle input { appearance: none; width: 38px; height: 22px; flex: 0 0 38px; padding: 0; margin: 0; border: 0; border-radius: 20px; background: var(--switch-track, #82858d); position: relative; cursor: pointer; transition: background-color .15s; }
 .preferences-toggle input::after { content: ''; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: transform .15s, background-color .15s; }
-.rk-workspace .preferences-toggle input:checked { background: var(--primary, #1a1a17); }
+.rk-workspace .preferences-toggle input:checked { background: var(--primary, #19191d); }
 .preferences-toggle input:checked::after { background: var(--primary-foreground, #fff); transform: translateX(16px); }
 .rk-workspace .preferences-notice, .rk-workspace .preferences-status.is-warning { background: color-mix(in srgb, #dca842 12%, transparent); color: light-dark(#835a0e, #e7bf74); }
 .rk-workspace .preferences-notice { padding: 12px 14px; border-radius: 8px; font-size: 12px; line-height: 1.8; margin: 0 0 22px; }
@@ -123,7 +123,7 @@
 .pref-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 58px; padding: 13px 16px; }
 .pref-row + .pref-row { border-top: 1px solid var(--border, var(--input)); }
 .pref-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.pref-copy strong { font-size: 13.5px; font-weight: 550; color: var(--foreground); }
+.pref-copy strong { font-size: 13.5px; font-weight: 500; color: var(--foreground); }
 .pref-copy small { font-size: 12px; color: var(--muted-foreground); line-height: 1.45; }
 .pref-group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 18px; }
 dl.pref-card { margin: 0; }
@@ -135,15 +135,15 @@ dl.pref-card { margin: 0; }
 .pref-choice-art { display: flex; align-items: flex-end; height: 60px; margin-bottom: 12px; }
 .pref-choice-art > * + * { margin-left: -9px; }
 .rk-workspace .preferences-page .pref-choice[aria-checked="false"] .pref-choice-art { opacity: .55; }
-.pref-choice strong { font-size: 14.5px; font-weight: 620; }
+.pref-choice strong { font-size: 14.5px; font-weight: 600; }
 .pref-choice small { font-size: 12.5px; line-height: 1.55; color: var(--muted-foreground); }
 .rk-workspace .preferences-page .pref-choice[aria-checked="true"] { background: light-dark(#e9efff, #232c47); box-shadow: inset 0 0 0 2px light-dark(#3569e8, #6e95ff); }
-.rk-workspace .preferences-page .pref-choice:hover:not(:disabled)[aria-checked="false"] { background: light-dark(#f0ede6, #2c2c2a); }
+.rk-workspace .preferences-page .pref-choice:hover:not(:disabled)[aria-checked="false"] { background: light-dark(#f0ede6, #2b2b2f); }
 @media (max-width: 720px) { .pref-choices { grid-template-columns: 1fr; } .rk-workspace .preferences-page .pref-choice { display: grid; grid-template-columns: 116px minmax(0, 1fr); column-gap: 14px; align-items: center; padding: 14px 16px; } .pref-choice-art { grid-row: 1 / 3; margin: 0; } .pref-choice strong { align-self: end; } .pref-choice small { align-self: start; } }
 .pref-stepper { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .pref-stepper output { min-width: 34px; text-align: center; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.rk-workspace .preferences-page .pref-stepper button { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; background: light-dark(#ffffff, #333331); color: var(--foreground); }
-.rk-workspace .preferences-page .pref-stepper button:hover:not(:disabled) { background: light-dark(#ebe7de, #3d3d3a); }
+.rk-workspace .preferences-page .pref-stepper button { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; background: light-dark(#ffffff, #323236); color: var(--foreground); }
+.rk-workspace .preferences-page .pref-stepper button:hover:not(:disabled) { background: light-dark(#e6e8ed, #3d3d42); }
 .rk-workspace .preferences-page .pref-row-link:hover { background: var(--wash, var(--secondary)); }
 .rk-workspace .preferences-page .pref-row-link:focus-visible { outline-offset: -2px; }
 .pref-value { min-width: 0; font-size: 13px; color: var(--muted-foreground); text-align: right; overflow-wrap: anywhere; }
@@ -172,25 +172,6 @@ dl.pref-card { margin: 0; }
 .model-limits { margin-top: 24px; }
 .model-limits > small { display: block; margin-top: 8px; color: var(--muted-foreground); }
 .model-limits > .model-error { color: var(--destructive); }
-.memory-monitor-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-top:28px; }
-.rk-workspace .memory-monitor-heading select { width:auto;min-width:120px; }
-.memory-monitor-heading h3 { white-space:nowrap; }
-.memory-stats { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:14px 0; }
-.memory-stats article { border:1px solid var(--border);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:8px; }
-.memory-stats strong { font-size:22px;font-variant-numeric:tabular-nums; }
-.rk-workspace .memory-stats span,.rk-workspace .memory-stats small { font-size:12px;color:var(--muted-foreground);opacity:1; }
-.memory-usage-bars>div { display:grid;grid-template-columns:100px minmax(40px,1fr) 70px;gap:12px;align-items:center;margin:12px 0; }
-.memory-usage-bars meter { width:100%; }
-.memory-usage-bars meter::-webkit-meter-optimum-value { background:#386bf2; }
-.memory-counts { display:flex;gap:16px;flex-wrap:wrap;margin:20px 0; }
-.memory-table { overflow-x:auto; }
-.memory-table table { width:100%;border-collapse:collapse;font-size:12px; }
-.memory-table th,.memory-table td { text-align:left;padding:10px 6px;border-bottom:1px solid var(--border); }
-.memory-table small { display:block;max-width:180px;overflow-wrap:anywhere;opacity:.65; }
-.memory-source { white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto; }
-.memory-dashboard fieldset { border:0;padding:0;margin:0;display:grid;gap:14px; }
-@media(max-width:520px) { .memory-stats { grid-template-columns:1fr; } .memory-monitor-heading { flex-wrap:wrap; } }
-
 .generated-chat-image, .generated-chat-video { display: block; max-width: min(100%, 640px); max-height: 640px; height: auto; object-fit: contain; border-radius: 10px; }
 .generated-chat-video { background: #000; }
 .rk-workspace .markdown input[type="checkbox"] { display: inline-block; width: 14px; height: 14px; min-height: 0; margin: 0 6px 0 0; padding: 0; vertical-align: middle; box-shadow: none; }
@@ -208,233 +189,23 @@ dl.pref-card { margin: 0; }
   min-width: 0;
   color: var(--foreground);
 }
-.knowledge-reminders .kr-card {
-  border-radius: var(--radius-lg, 14px);
-  border: 1px solid var(--border, var(--input));
-  background: var(--card);
-  overflow: hidden;
-  min-width: 0;
-}
-.knowledge-reminders .kr-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px 16px;
-  padding: 13px 16px;
+.knowledge-reminders .kr-menu {
+  position: fixed;
+  inset: auto;
   margin: 0;
-  min-width: 0;
-}
-.knowledge-reminders .kr-row-main {
-  min-height: 60px;
-}
-.knowledge-reminders .kr-row + .kr-row,
-.knowledge-reminders .kr-row + .kr-more,
-.knowledge-reminders .kr-row + .kr-interests,
-.knowledge-reminders .kr-row + .kr-kw-section,
-.knowledge-reminders .kr-rules + .kr-row,
-.knowledge-reminders .kr-rules + .kr-interests {
-  border-top: 1px solid var(--border, var(--input));
-}
-.knowledge-reminders .kr-row-toggle { cursor: pointer; }
-.knowledge-reminders .kr-row-warn {
-  background: color-mix(in srgb, var(--warning, #b77d0c) 10%, transparent);
-}
-.knowledge-reminders .kr-row-note {
-  justify-content: flex-start;
-  align-items: flex-start;
-  gap: 8px;
-  padding-block: 11px;
-}
-.knowledge-reminders .kr-warn-icon {
-  flex: none;
-  margin-top: 2px;
-  color: var(--warning-ink, var(--destructive));
-}
-.knowledge-reminders .kr-warn-note {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 12.5px;
-  line-height: 1.45;
-  color: var(--warning-ink, var(--destructive));
-}
-.knowledge-reminders .kr-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-.knowledge-reminders .kr-copy strong {
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.4;
-  color: var(--foreground);
-}
-.knowledge-reminders .kr-copy strong.kr-title-warn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--warning-ink, var(--destructive));
-}
-.knowledge-reminders .kr-copy small {
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--muted-foreground);
-  overflow-wrap: anywhere;
-}
-.knowledge-reminders .kr-copy small.kr-text-warn {
-  color: var(--warning-ink, var(--destructive));
-}
-.knowledge-reminders .kr-tz-line {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 10px;
-}
-
-/* Collapsible "more settings" inside main card */
-.knowledge-reminders .kr-more {
-  min-width: 0;
-}
-.knowledge-reminders .kr-more-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  min-height: 44px;
-  padding: 11px 16px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--muted-foreground);
-  list-style: none;
-  cursor: pointer;
-  user-select: none;
-  white-space: nowrap;
-  word-break: keep-all;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-.knowledge-reminders .kr-more-toggle::-webkit-details-marker {
-  display: none;
-}
-.knowledge-reminders .kr-more-toggle:hover,
-.knowledge-reminders .kr-more[open] > .kr-more-toggle {
-  background: var(--wash, var(--secondary));
-  color: var(--foreground);
-}
-.knowledge-reminders .kr-more-chevron {
-  flex: none;
-  transition: transform 0.16s ease;
-}
-.knowledge-reminders .kr-more[open] > .kr-more-toggle .kr-more-chevron {
-  transform: rotate(90deg);
-}
-.knowledge-reminders .kr-more-body {
-  border-top: 1px solid var(--border, var(--input));
-  min-width: 0;
-}
-.knowledge-reminders .kr-rules {
-  padding: 11px 16px;
-  background: var(--trough, var(--secondary));
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--muted-foreground);
-}
-.knowledge-reminders .kr-interests {
-  min-width: 0;
-}
-
-/* Switch */
-.knowledge-reminders input.kr-switch {
-  appearance: none;
-  width: 38px;
-  height: 22px;
-  flex: 0 0 38px;
-  margin: 0;
-  padding: 0;
+  padding: 5px;
   border: 0;
-  border-radius: 999px;
-  background: var(--switch-track, #82858d);
-  position: relative;
-  cursor: pointer;
-  transition: background-color 0.16s ease;
-}
-.knowledge-reminders input.kr-switch::after {
-  content: "";
-  position: absolute;
-  left: 3px;
-  top: 3px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.24);
-  transition: transform 0.16s ease, background-color 0.16s ease;
-}
-.knowledge-reminders input.kr-switch:checked { background: var(--primary, #1a1a17); }
-.knowledge-reminders input.kr-switch:checked::after { background: var(--primary-foreground, #fff); transform: translateX(16px); }
-.knowledge-reminders input.kr-switch:disabled { opacity: 0.48; cursor: default; }
-.knowledge-reminders input.kr-switch:focus-visible {
-  outline: 2px solid var(--brand, #3569e8);
-  outline-offset: 2px;
-}
-
-/* Select & segmented controls */
-.knowledge-reminders .kr-select {
-  flex: 0 1 auto;
-  max-width: 100%;
-  min-height: 36px;
-  padding: 6px 10px;
-  border: 1px solid var(--input);
-  border-radius: 8px;
-  background: var(--background);
+  border-radius: 12px;
+  background: var(--card);
   color: var(--foreground);
-  font: inherit;
-  font-size: 13px;
-  line-height: 1.3;
-  cursor: pointer;
+  box-shadow: var(--shadow-float);
 }
-.knowledge-reminders .kr-select:hover:not(:disabled) { border-color: var(--border-hover, var(--input)); }
-.knowledge-reminders .kr-select:disabled { opacity: 0.5; cursor: default; }
+.knowledge-reminders .kr-menu button.kr-btn { width: 100%; justify-content: flex-start; }
 .knowledge-reminders :is(button, summary, select):focus-visible {
   outline: 2px solid var(--brand, #3569e8);
   outline-offset: 2px;
 }
 
-.knowledge-reminders .kr-seg {
-  display: inline-grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
-  flex: none;
-  padding: 2px;
-  border-radius: 9px;
-  background: var(--trough, var(--secondary));
-  box-shadow: var(--recessed, inset 0 0 0 1px var(--border));
-}
-.knowledge-reminders .kr-seg button {
-  min-height: 32px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--muted-foreground);
-  font-size: 12.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  word-break: keep-all;
-  writing-mode: horizontal-tb;
-  cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
-}
-.knowledge-reminders .kr-seg button:hover:not(:disabled):not([aria-pressed="true"]) { color: var(--foreground); }
-.knowledge-reminders .kr-seg button[aria-pressed="true"] {
-  background: var(--card);
-  color: var(--foreground);
-  box-shadow: var(--shadow-raised, 0 1px 2px rgba(26, 26, 23, 0.1));
-}
-.knowledge-reminders .kr-seg button:disabled { opacity: 0.5; cursor: default; }
-
-/* Section groups */
 .knowledge-reminders .kr-group {
   display: flex;
   flex-direction: column;
@@ -462,110 +233,6 @@ dl.pref-card { margin: 0; }
   font-weight: 500;
   opacity: 0.8;
 }
-.knowledge-reminders .kr-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--secondary);
-  color: var(--muted-foreground);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.4;
-  white-space: nowrap;
-}
-
-/* Keyword preferences */
-.knowledge-reminders .kr-kw-section {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 14px 16px;
-}
-.knowledge-reminders .kr-kw-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-.knowledge-reminders .kr-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  margin: 0;
-}
-.knowledge-reminders .kr-field-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.knowledge-reminders .kr-field-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 550;
-  color: var(--foreground);
-}
-.knowledge-reminders .kr-count {
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  color: var(--muted-foreground);
-  white-space: nowrap;
-}
-.knowledge-reminders .kr-count[data-over="true"] {
-  color: var(--destructive);
-  font-weight: 600;
-}
-.knowledge-reminders .kr-textarea {
-  display: block;
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 58px;
-  padding: 8px 10px;
-  border: 1px solid var(--input);
-  border-radius: 8px;
-  background: var(--trough, var(--background));
-  color: var(--foreground);
-  font: inherit;
-  font-size: 12.5px;
-  line-height: 1.5;
-  resize: vertical;
-  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
-}
-.knowledge-reminders .kr-textarea::placeholder {
-  color: var(--muted-foreground);
-  opacity: 0.78;
-}
-.knowledge-reminders .kr-textarea:focus {
-  outline: none;
-  background: var(--card);
-  border-color: var(--brand, #3569e8);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand, #3569e8) 16%, transparent);
-}
-.knowledge-reminders .kr-textarea:disabled { opacity: 0.55; }
-.knowledge-reminders .kr-kw-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 12px;
-}
-.knowledge-reminders .kr-hint {
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--muted-foreground);
-}
-.knowledge-reminders .kr-kw-actions {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-}
-
 /* Buttons */
 .knowledge-reminders button.kr-btn {
   display: inline-flex;
@@ -590,13 +257,6 @@ dl.pref-card { margin: 0; }
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
 }
 .knowledge-reminders button.kr-btn:disabled { opacity: 0.45; cursor: default; }
-.knowledge-reminders button.kr-btn-primary {
-  background: var(--primary, #1a1a17);
-  color: var(--primary-foreground, #fdfdfc);
-}
-.knowledge-reminders button.kr-btn-primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--primary, #1a1a17) 86%, var(--background));
-}
 .knowledge-reminders button.kr-btn-secondary {
   border-color: var(--border-strong, var(--input));
   background: var(--card);
@@ -614,7 +274,8 @@ dl.pref-card { margin: 0; }
   background: var(--wash, var(--secondary));
   color: var(--foreground);
 }
-.knowledge-reminders button.kr-btn-link {
+:is(.knowledge-reminders, .library-preferences) button.kr-btn-link {
+  background: transparent;
   min-height: 28px;
   padding: 2px 4px;
   border: 0;
@@ -648,9 +309,6 @@ dl.pref-card { margin: 0; }
 .knowledge-reminders .kr-item[data-has-insight="true"] {
   align-items: start;
 }
-.knowledge-reminders .kr-item + .kr-item {
-  border-top: 1px solid var(--border, var(--input));
-}
 .knowledge-reminders .kr-item-main {
   grid-column: 1;
   grid-row: 1;
@@ -672,8 +330,8 @@ dl.pref-card { margin: 0; }
   gap: 3px;
   padding: 1.5px 7px;
   border-radius: 999px;
-  font-size: 11px;
-  font-weight: 550;
+  font-size: 12px;
+  font-weight: 500;
   line-height: 1.45;
   white-space: nowrap;
   flex: none;
@@ -760,7 +418,7 @@ dl.pref-card { margin: 0; }
   border-radius: 999px;
   background: var(--secondary);
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   line-height: 1.5;
 }
@@ -794,7 +452,7 @@ dl.pref-card { margin: 0; }
   border: 1px solid var(--border, var(--input));
   background: var(--card);
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.45;
   white-space: nowrap;
@@ -803,7 +461,7 @@ dl.pref-card { margin: 0; }
   flex: 1 1 120px;
   min-width: 0;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   line-height: 1.45;
   color: var(--foreground);
   overflow-wrap: anywhere;
@@ -811,7 +469,7 @@ dl.pref-card { margin: 0; }
 .knowledge-reminders .kr-source-date {
   flex: none;
   margin-left: auto;
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--muted-foreground);
   white-space: nowrap;
@@ -837,7 +495,7 @@ dl.pref-card { margin: 0; }
   padding: 1.5px 7px;
   border-radius: 999px;
   border: 1px solid transparent;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.45;
   white-space: nowrap;
@@ -901,19 +559,12 @@ dl.pref-card { margin: 0; }
 .knowledge-reminders .kr-list-toggle-icon.is-open {
   transform: rotate(180deg);
 }
-.knowledge-reminders .kr-footnote {
-  margin: 0;
-  padding: 0 4px;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--muted-foreground);
-}
 .knowledge-reminders .kr-status {
   display: block;
   font-size: 12.5px;
   color: var(--muted-foreground);
 }
-.knowledge-reminders .kr-alert {
+:is(.knowledge-reminders, .library-preferences) .kr-alert {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -926,7 +577,7 @@ dl.pref-card { margin: 0; }
   font-size: 12.5px;
   line-height: 1.45;
 }
-.knowledge-reminders .kr-alert > span {
+:is(.knowledge-reminders, .library-preferences) .kr-alert > span {
   flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -935,54 +586,38 @@ dl.pref-card { margin: 0; }
 @keyframes kr-spin { to { transform: rotate(360deg); } }
 
 @container (max-width: 520px) {
-  .knowledge-reminders .kr-row { flex-wrap: wrap; padding: 13px 14px; }
-  .knowledge-reminders .kr-row-toggle,
-  .knowledge-reminders .kr-row-note { flex-wrap: nowrap; }
-  .knowledge-reminders .kr-more-toggle,
-  .knowledge-reminders .kr-rules,
-  .knowledge-reminders .kr-kw-section,
-  .knowledge-reminders .kr-item { padding-inline: 14px; }
-  .knowledge-reminders .kr-select { width: 100%; min-height: 40px; }
-  .knowledge-reminders .kr-seg { width: 100%; }
-  .knowledge-reminders .kr-seg button { min-height: 36px; padding: 0 8px; }
-  .knowledge-reminders .kr-kw-grid { grid-template-columns: 1fr; }
-  .knowledge-reminders .kr-kw-footer { align-items: flex-start; }
-  .knowledge-reminders .kr-kw-actions { width: 100%; justify-content: flex-end; }
-  .knowledge-reminders button.kr-btn { min-height: 36px; padding: 7px 12px; }
-  .knowledge-reminders button.kr-btn-link { min-height: 30px; padding: 3px 4px; }
-  .knowledge-reminders button.kr-refresh { min-height: 34px; padding: 5px 10px; }
-  .knowledge-reminders .kr-item-head { flex-direction: column; align-items: flex-start; }
-  .knowledge-reminders .kr-item { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+  .knowledge-reminders .kr-item {
+    padding-inline: 14px;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+  }
   .knowledge-reminders .kr-item[data-has-insight="true"] { align-items: stretch; }
+  .knowledge-reminders .kr-item-head { flex-direction: column; align-items: flex-start; }
+  .knowledge-reminders .kr-item-main,
+  .knowledge-reminders .kr-item-actions,
+  .knowledge-reminders .kr-evidence { grid-column: 1; grid-row: auto; }
+  .knowledge-reminders .kr-item-actions { flex-wrap: wrap; justify-content: flex-end; padding-top: 2px; }
+  .knowledge-reminders button.kr-btn { min-height: 36px; padding: 7px 12px; }
+  :is(.knowledge-reminders, .library-preferences) button.kr-btn-link { min-height: 30px; padding: 3px 4px; }
+  .knowledge-reminders button.kr-refresh { min-height: 34px; padding: 5px 10px; }
+}
+@media (max-width: 560px) {
+  .knowledge-reminders .kr-item {
+    padding-inline: 14px;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+  }
+  .knowledge-reminders .kr-item[data-has-insight="true"] { align-items: stretch; }
+  .knowledge-reminders .kr-item-head { flex-direction: column; align-items: flex-start; }
   .knowledge-reminders .kr-item-main,
   .knowledge-reminders .kr-item-actions,
   .knowledge-reminders .kr-evidence { grid-column: 1; grid-row: auto; }
   .knowledge-reminders .kr-item-actions { flex-wrap: wrap; justify-content: flex-end; padding-top: 2px; }
 }
-@media (max-width: 560px) {
-  .knowledge-reminders .kr-row { flex-wrap: wrap; }
-  .knowledge-reminders .kr-row-toggle,
-  .knowledge-reminders .kr-row-note { flex-wrap: nowrap; }
-  .knowledge-reminders .kr-select { width: 100%; min-height: 40px; }
-  .knowledge-reminders .kr-seg { width: 100%; }
-  .knowledge-reminders .kr-seg button { min-height: 36px; }
-  .knowledge-reminders .kr-kw-grid { grid-template-columns: 1fr; }
-  .knowledge-reminders .kr-item-head { flex-direction: column; align-items: flex-start; }
-  .knowledge-reminders .kr-item { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
-  .knowledge-reminders .kr-item-main,
-  .knowledge-reminders .kr-item-actions,
-  .knowledge-reminders .kr-evidence { grid-column: 1; grid-row: auto; }
-}
 @media (prefers-reduced-motion: reduce) {
-  .knowledge-reminders input.kr-switch,
-  .knowledge-reminders input.kr-switch::after,
-  .knowledge-reminders .kr-seg button,
   .knowledge-reminders button.kr-btn,
   .knowledge-reminders button.kr-list-toggle,
   .knowledge-reminders .kr-list-toggle-icon,
-  .knowledge-reminders .kr-more-toggle,
-  .knowledge-reminders .kr-more-chevron,
-  .knowledge-reminders .kr-textarea,
   .knowledge-reminders .kr-evidence-chevron { transition: none; }
   .knowledge-reminders .kr-spin { animation: none; }
 }

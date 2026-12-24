@@ -53,19 +53,23 @@
   color: var(--primary-foreground);
   border-color: transparent;
   font-weight: 500;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
 }
 .rk-workspace .primary:hover:not(:disabled) { background: color-mix(in srgb, var(--primary) 88%, var(--background)); }
 .rk-workspace .primary:active:not(:disabled) { background: var(--primary); box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.14); }
 .rk-workspace .danger { font-weight: 500; }
 .rk-workspace .icon-button:hover:not(:disabled) { background: var(--wash); }
 
+:where(.rk-workspace, dialog) :where(strong, b) { font-weight: 600; }
+
 /* ---------- Focus: double ring in the accent ---------- */
-.rk-workspace :is(button, summary, [tabindex]):focus-visible {
+/* tabindex="-1" marks containers focused by script, not controls. A ring there frames a whole page or menu. */
+.rk-workspace :is(button, summary, [tabindex]:not([tabindex="-1"])):focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--brand), 0 0 0 6px color-mix(in srgb, var(--brand) 18%, transparent);
 }
 .rk-workspace :is(input, textarea, select):focus-visible { outline: none; box-shadow: none; }
+.rk-workspace [tabindex="-1"]:not(button, a, input, textarea, select):focus-visible { outline: none; }
 
 /* ---------- Sidebar: opaque sand, recessed search, raised selection ---------- */
 .rk-workspace .contact-sidebar {
@@ -107,7 +111,7 @@
   border-color: transparent;
   box-shadow: var(--shadow-raised);
 }
-.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #222220; }
+.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #212125; }
 .rk-workspace .contact-item.todo-entry.is-selected,
 .rk-workspace .contact-item.todo-entry.is-selected svg { color: var(--foreground); }
 .rk-workspace .contact-item-heading strong { font-size: 14px; font-weight: 500; }
@@ -205,7 +209,7 @@
 .rk-workspace .composer .send:not(:disabled):not(.stop) {
   background: var(--primary);
   color: var(--primary-foreground);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(19, 20, 23, 0.12);
 }
 .rk-workspace .composer .send:disabled {
   background: var(--secondary);
@@ -252,8 +256,6 @@
 .cli-term-options .cli-switch[aria-checked="true"] { background: var(--primary); }
 .cli-app .cli-switch[aria-checked="true"]::after,
 .cli-term-options .cli-switch[aria-checked="true"]::after { background: var(--primary-foreground); }
-.rk-workspace .lib-switch { background: var(--trough); box-shadow: var(--recessed); border-radius: 999px; }
-.rk-workspace .lib-switch button { border-radius: 999px; }
 
 /* ---------- Scrollbars: quiet until hovered ---------- */
 .rk-workspace .transcript { scrollbar-color: transparent transparent; }
@@ -285,22 +287,22 @@
   background: var(--background, var(--rail-bg));
   --rail-bg: #f5f6f8;
   --rail-border: transparent;
-  --rail-fg: #1a1a17;
+  --rail-fg: #19191d;
   --rail-muted: #656a74;
-  --rail-hover: rgba(26, 26, 23, 0.045);
+  --rail-hover: rgba(19, 20, 23, 0.045);
   --rail-active-bg: #ffffff;
-  --rail-active-fg: #1a1a17;
+  --rail-active-fg: #19191d;
   --rail-active-bar: transparent;
 }
 .nex-app-shell[data-dark="1"],
 .nex-app-shell[data-mode="agent"][data-dark="1"] {
-  --rail-bg: #111110;
+  --rail-bg: #101014;
   --rail-border: transparent;
-  --rail-fg: #f0f0ec;
+  --rail-fg: #eff0f2;
   --rail-muted: #a19f97;
-  --rail-hover: rgba(240, 240, 236, 0.06);
-  --rail-active-bg: #222220;
-  --rail-active-fg: #f0f0ec;
+  --rail-hover: rgba(237, 237, 240, 0.06);
+  --rail-active-bg: #212125;
+  --rail-active-fg: #eff0f2;
   --rail-active-bar: transparent;
 }
 .workspace-tab-label { font-size: 12px; }
@@ -371,7 +373,7 @@
   color: var(--foreground);
   box-shadow: var(--shadow-raised);
 }
-.rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #2a2a27; }
+.rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #29292d; }
 .rk-workspace .field-seg {
   display: flex;
   width: 100%;
@@ -389,13 +391,15 @@
 }
 
 /* ---------- Settings: neutral selection, white raised groups, ink identity ---------- */
-.rk-workspace .preferences-nav button[aria-current="page"] {
-  background: var(--wash);
-  color: var(--foreground);
-  font-weight: 500;
-  box-shadow: none;
+@media (min-width: 721px) {
+  .rk-workspace .preferences-nav button[aria-current="page"] {
+    background: var(--wash);
+    color: var(--foreground);
+    font-weight: 500;
+    box-shadow: none;
+  }
+  .rk-workspace .preferences-nav button[aria-current="page"] svg { color: var(--foreground); }
 }
-.rk-workspace .preferences-nav button[aria-current="page"] svg { color: var(--foreground); }
 .rk-workspace .preferences-account {
   background: var(--card);
   border-color: transparent;
@@ -431,7 +435,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 16px;
-  font-weight: 650;
+  font-weight: 600;
 }
 .rk-workspace .preferences-account .ds-account-actions {
   flex: none;
@@ -444,7 +448,7 @@
   background: var(--secondary);
   color: var(--foreground);
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 500;
 }
 .rk-workspace .preferences-account .ds-account-actions button:hover:not(:disabled) {
   background: color-mix(in srgb, var(--destructive) 12%, transparent);
@@ -633,7 +637,7 @@
   gap: 6px;
   min-width: 0;
   font-size: 14px;
-  font-weight: 550;
+  font-weight: 500;
   line-height: 1.3;
   color: var(--foreground);
 }
@@ -659,7 +663,7 @@
   padding: 2px 8px;
   border: 0;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   background: color-mix(in srgb, var(--success) 14%, transparent);
   color: var(--success);
@@ -675,7 +679,7 @@
   background: color-mix(in srgb, var(--destructive) 10%, transparent);
   color: var(--destructive);
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
 }
 .rk-workspace .preferences-page .ds-session-item button:hover:not(:disabled) {
@@ -691,7 +695,7 @@
   background: color-mix(in srgb, var(--destructive) 8%, transparent);
   color: var(--destructive);
   font-size: 13.5px;
-  font-weight: 550;
+  font-weight: 500;
 }
 .rk-workspace .secrets-toolbar .preferences-status {
   padding: 0 2px;
@@ -1027,4 +1031,42 @@ button:hover > .rail-toggle-icon[data-dir="expand"] .rail-toggle-arrow {
   .app.rk-workspace[data-left="closed"] .contact-sidebar[data-peeking="1"] .workspace-account-copy {
     display: grid;
   }
+}
+
+/* ---------- Phones: small controls keep their look but answer a full-size touch ---------- */
+/* Their `position: relative` lives in theme.css, in the base layer, so controls that are already placed stay put. */
+@media (max-width: 720px) and (pointer: coarse) {
+  :is(.rk-workspace, .me-sheet, dialog) :is(.ask-stack-more, .lib-disabled, .message-references-toggle, .more-content-toggle, .inspector-tabs button,
+    .profile-name-button, .todo-multi-trigger, .ask-quiet, .kr-btn-link, .na-archive-toggle, .na-team-card-jump, .na-team-card-toggle,
+    .na-mode-seg button, .na-ctx-perm-btn, .na-ctx-brand-btn, .na-ctx-hit, .lib-byline > button, .lib-path button, .cli-term-mode button,
+    .na-tcal-nav-btn, .todo-mobile-nav, .calendar-range .picker-trigger, .assistant-more, .seg button, .glass-switch button, .ask-connect .primary, .library-page button, .library-empty button, .ext-bot-copy-btn, .ext-bot-refresh-btn, .create-hub-mgr-chip, .group-mgr-chip)::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 32px);
+    height: 40px;
+    transform: translate(-50%, -50%);
+  }
+  /* Grows down only: the row above has a menu in the same corner. */
+  .rk-workspace .assistant-contact-row .assistant-more::after { top: 0; transform: translateX(-50%); }
+  /* New session: two rows of text buttons. Each row grows away from the other one. */
+  .rk-workspace .na-new-options :is(.na-ctx-tool-btn, .na-ctx-acc-btn, .na-ctx-perm-btn)::after { top: auto; bottom: -2px; height: 34px; transform: translateX(-50%); }
+  .rk-workspace .na-new-options :is(.na-ctx-dir-btn, .na-ctx-branch-btn)::after { top: -2px; height: 34px; transform: translateX(-50%); }
+  /* The slider sits right above these, so the row takes the height itself. */
+  .model-menu .model-menu-stops button { min-height: 40px; }
+  /* The button and glyph stay as they are; only the touch area grows. Side by side it grows in height alone. */
+  .rk-workspace :is(.todo-modal-heading, .avatar-dialog-heading, .right-inspector, .header-actions, .group-editor, dialog) .icon-button { min-width: 36px; min-height: 36px; }
+  :is(.rk-workspace, dialog) .nb-icon-hit::after,
+  .rk-workspace :is(.todo-modal-heading, .avatar-dialog-heading, .right-inspector, .header-actions, .group-editor, dialog) .icon-button::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 40px);
+    height: max(100%, 40px);
+    transform: translate(-50%, -50%);
+  }
+  :is(.rk-workspace, dialog) .nb-icon-hit:is(button + *, :has(+ button))::after,
+  .rk-workspace :is(.todo-modal-heading, .avatar-dialog-heading, .right-inspector, .header-actions, .group-editor, dialog) .icon-button:is(button + *, :has(+ button))::after { width: 100%; }
 }

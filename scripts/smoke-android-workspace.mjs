@@ -50,9 +50,9 @@ try {
   check("model configuration saved through native authenticated transport");
   await button("获取模型列表"); await wait("document.querySelector('[data-model-settings] [role=status]')?.textContent.includes('已获取')");
   check("provider model list using saved credential");
-  await section("长期记忆");
+  await section("知识库");
   await wait("!!document.querySelector('input[name=personalMemoryEnabled]:not(:disabled)')");
-  check("global memory switch and total usage", await c.evaluate("document.querySelectorAll('[data-memory-dashboard] input[type=checkbox]').length===1 && !!document.querySelector('[data-memory-total]') && !document.querySelector('[data-memory-plugin]')"));
+  check("automatic collection switch and usage", await c.evaluate("document.querySelectorAll('[data-memory-models] input[type=checkbox]').length===1 && !!document.querySelector('[data-memory-total]')===document.querySelector('input[name=personalMemoryEnabled]').checked"));
   await section("连接器"); await button("添加连接器");
   await input(".connector-modal input[name=name]", "演示知识库"); await input(".connector-modal input[name=url]", fixture.mcp + "/mcp");
   await button("保存连接器"); await wait("!!document.querySelector('.connector-detail')");
@@ -63,7 +63,7 @@ try {
   await click(".mobile-menu"); await click(".workspace-account-name"); await button("切换深色模式", "document.querySelector('.account-menu')");
   check("manual dark theme", await c.evaluate("document.querySelector('.rk-workspace').dataset.dark==='1'"));
   await click(".workspace-account-name"); await button("切换浅色模式", "document.querySelector('.account-menu')");
-  await click("[aria-label='添加 Agent']");
+  await click("[aria-label='添加助手']");
   await input(".modal input[name=name]", "手机助手 " + Date.now().toString().slice(-4)); await input(".modal textarea[name=instructions]", "整理每天的工作");
   await button("保存", "document.querySelector('.modal')"); await wait("document.querySelector('.contact-title-row')?.textContent.includes('手机助手')");
   check("create assistant");

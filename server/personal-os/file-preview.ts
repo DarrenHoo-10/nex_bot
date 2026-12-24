@@ -111,7 +111,7 @@ export function filePreview(store: CoreStore, root: string | undefined, target: 
   const original = typeof target === "string" ? sharedFile(root, target, textual(kind, name) ? "text" : "metadata") : target;
   const previous = !original && typeof target === "string" ? snapshot(store, target, bot) : undefined;
   const file = original ?? previous;
-  if (!file) return { ...header, exists: false as const, content: "未在当前授权共享目录或最近读取记录中找到该文件。可在「设备网络」中配置后端允许读取的目录或让 Agent 调用 device.read 读取。" };
+  if (!file) return { ...header, exists: false as const, content: "未在当前授权共享目录或最近读取记录中找到该文件。可在「设备网络」中配置后端允许读取的目录或让助手调用 device.read 读取。" };
   const { size, updatedAt } = file;
   const streamableLocalMedia = typeof target === "string" && !!original && (kind === "video" || kind === "audio");
   const canDownload = !!original && (size <= CLI_FILE_MAX_BYTES || streamableLocalMedia);

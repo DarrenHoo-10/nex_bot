@@ -591,7 +591,7 @@ export class FeishuModule {
 
   startRegister(data: Record<string, unknown>) {
     const botId = text(data.botId, 100);
-    if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", botId, this.store.workspace, this.store.owner)) throw new Error("Agent 不存在");
+    if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", botId, this.store.workspace, this.store.owner)) throw new Error("助手不存在");
     if (this.job && this.job.stage !== "done" && this.job.stage !== "error") throw new Error("已有进行中的扫码，请先取消");
     const controller = new AbortController();
     const job: RegisterJob = { stage: "preparing", botId, controller };
@@ -716,7 +716,7 @@ export class FeishuModule {
     if (!appId.startsWith("cli_")) throw new Error("App ID 无效");
     if (this.options.isAdmin === false && this.options.sharedAppId && appId === this.options.sharedAppId) throw new Error("共享飞书应用由主工作区统一管理，不能在此工作区单独添加");
     if (this.store.get("SELECT connector_id FROM personal_feishu_apps WHERE app_id=?", appId)) throw new Error("该应用已添加");
-    if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", botId, this.store.workspace, this.store.owner)) throw new Error("Agent 不存在");
+    if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active' AND workspace_id=? AND owner_user_id=? AND id NOT IN (SELECT bot_id FROM external_bots)", botId, this.store.workspace, this.store.owner)) throw new Error("助手不存在");
     const connectorId = this.persistApp({ appId, appSecret, brand, ownerOpenId: null, botId });
     void this.connect(connectorId);
     return { id: connectorId };

@@ -42,7 +42,7 @@ class NotificationNotifier(private val context: Context) : Notifier {
     private val manager = requireNotNull(context.getSystemService(NotificationManager::class.java))
     private val lastSound = mutableMapOf<String, Long>()
     private val recentEvents = LinkedHashSet<String>()
-    private val avatars = android.util.LruCache<CompanionLook, Bitmap>(6)
+    private val avatars = android.util.LruCache<CompanionLook, Bitmap>(CompanionLook.entries.size)
     private val dismissed = "${context.packageName}.MESSAGE_DISMISSED"
 
     init {
@@ -267,10 +267,10 @@ class NotificationNotifier(private val context: Context) : Notifier {
             .setAutoCancel(true)
             .setDeleteIntent(delete)
             .setContentIntent(pending)
-        val avatar = look?.let(::plushAvatar)
+        val avatar = look?.let(::notificationAvatar)
         val shortcut = avatar?.let { conversation(tag, subject, it, buildNotificationIntent(context, kind, targetId, accountDigest)) }
         if (shortcut != null) {
-            // Android puts a conversation's picture on the left without any backdrop, so only the plush shows.
+            // Android puts a conversation's picture on the left without any backdrop.
             val sender = Person.Builder().setName(subject).setKey(shortcut.id).setIcon(IconCompat.createWithBitmap(avatar)).build()
             builder.setShortcutInfo(shortcut).setStyle(
                 NotificationCompat.MessagingStyle(Person.Builder().setName(context.getString(R.string.notification_self)).build())
@@ -326,23 +326,27 @@ class NotificationNotifier(private val context: Context) : Notifier {
         ShortcutManagerCompat.FLAG_MATCH_DYNAMIC or ShortcutManagerCompat.FLAG_MATCH_CACHED,
     ).filter { it.id.startsWith(TAG_PREFIX) }
 
-    private fun plushAvatar(look: CompanionLook): Bitmap? {
+    private fun notificationAvatar(look: CompanionLook): Bitmap? {
         avatars.get(look)?.let { return it }
-        val body = decodePlushAsset(look.file) ?: return null
-        val eyes = decodePlushAsset(if (look == CompanionLook.Green) "green-eyes" else "blue-eyes")
+        val mark = look.externalAsset
+        val body = decodeAsset(mark ?: "$PLUSH_ASSET_DIR/${look.file}.webp") ?: return null
+        val eyesName = if (look == CompanionLook.Green) "green-eyes" else "blue-eyes"
+        val eyes = if (mark == null) decodeAsset("$PLUSH_ASSET_DIR/$eyesName.webp") else null
         try {
-            if (eyes == null) return null
+            if (mark == null && eyes == null) return null
             val size = 192
             val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(output)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            val box = size * .92f
+            val box = if (mark == null) size * .92f else size.toFloat()
             val offset = (size - box) / 2f
             drawScaledFit(canvas, body, offset, offset, box, paint)
-            canvas.translate(offset + box * look.x, offset + box * look.y)
-            canvas.rotate(look.tilt)
-            val width = box * look.width
-            drawScaledFit(canvas, eyes, -width / 2f, -width / 2f, width, paint)
+            if (eyes != null) {
+                canvas.translate(offset + box * look.x, offset + box * look.y)
+                canvas.rotate(look.tilt)
+                val width = box * look.width
+                drawScaledFit(canvas, eyes, -width / 2f, -width / 2f, width, paint)
+            }
             avatars.put(look, output)
             return output
         } finally {
@@ -351,8 +355,8 @@ class NotificationNotifier(private val context: Context) : Notifier {
         }
     }
 
-    private fun decodePlushAsset(name: String): Bitmap? = runCatching {
-        context.assets.open("$PLUSH_ASSET_DIR/$name.webp").use { BitmapFactory.decodeStream(it) }
+    private fun decodeAsset(path: String): Bitmap? = runCatching {
+        context.assets.open(path).use { BitmapFactory.decodeStream(it) }
     }.getOrNull()
 
     private fun drawScaledFit(canvas: Canvas, source: Bitmap, ox: Float, oy: Float, box: Float, paint: Paint) {

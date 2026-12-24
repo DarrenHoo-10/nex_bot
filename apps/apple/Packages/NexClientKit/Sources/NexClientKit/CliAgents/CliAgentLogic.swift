@@ -1878,6 +1878,8 @@ public enum CliTranscript {
         if let match = raw.range(of: #"\b[1-5]\d\d\b"#, options: .regularExpression) { status = Int(raw[match]) ?? 0 }
         if has("credit|quota|usage limit|billing|balance|insufficient|余额|额度") { return "模型服务的额度已用完" }
         if status == 429 || has("rate.?limit|too many requests") { return "模型服务请求太频繁，被限流了" }
+        // Anthropic's answer to an address it does not serve, before it looks at any key.
+        if status == 403 && has("request not allowed") { return "模型服务拒绝了当前网络，请检查代理" }
         if status == 401 || status == 403 || has("authentication|api key|unauthori[sz]ed|forbidden|permission") { return "模型服务的密钥无效或没有权限" }
         if has("context|too long|maximum.*tokens|prompt is too long") { return "对话内容超出了模型的上下文长度" }
         if status == 404 || has("model.*not.*(found|exist|available)") { return "找不到这个模型，请换一个模型" }

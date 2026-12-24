@@ -900,6 +900,51 @@ describe("operations", () => {
     expect(parseCoreCliMessage(upgrades[0])).toMatchObject({ args: { engine }, deadlineMs });
   });
 
+  it("passes an account's key to its computer and keeps it out of every record", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "keys", { cap: { ...CAP, features: ["accounts", "accountApi", "accountShell"] } });
+    const key = "sk-synthetic-000000000abcd";
+    const view = {
+      id: "acc_1", engine: "claude", name: "GLM", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k", dirLabel: "",
+      status: "ok", api: { baseUrl: "https://glm.example.com", keyHint: "abcd", model: "glm-5" }, team: true,
+    };
+    device.onOp = (message) => message.op === "account_upsert" ? { ok: true, result: { account: view } }
+      : message.op === "account_shell_import" ? { ok: true, result: { accounts: [view] } } : defaultOp(message);
+    const input = { engine: "claude", name: "GLM", team: true, api: { baseUrl: "https://glm.example.com", key, model: "glm-5" } };
+    expect(await f.call("cli-agents/accounts/upsert", { deviceId: device.id, ...input })).toMatchObject({ status: 200, data: { account: view } });
+    expect(device.ops("account_upsert")[0].args).toEqual(input);
+    expect(JSON.stringify([
+      f.app.store.all("SELECT args_json FROM cli_agent_ops"), f.app.store.all("SELECT details_json FROM audit_records"),
+    ])).not.toContain(key);
+
+    expect((await f.call("cli-agents/accounts/shell-import", { deviceId: device.id, ids: ["a"] })).status).toBe(200);
+    expect((await f.call(`cli-agents/accounts?deviceId=${device.id}`)).data).toEqual({ accounts: [{ ...view, deviceId: device.id }], api: true, shell: true });
+  });
+
+  it("refuses an endpoint and key for a computer whose NexBot would drop them", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "old", { cap: { ...CAP, features: ["accounts"] } });
+    const answer = await f.call("cli-agents/accounts/upsert", { deviceId: device.id, engine: "claude", name: "GLM", api: { baseUrl: "https://glm.example.com", key: "sk-1" } });
+    expect(answer.status).not.toBe(200);
+    expect(device.ops("account_upsert")).toHaveLength(0);
+  });
+
+  it("ignores malformed cached api_json when loading accounts", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "corrupt-api", { cap: { ...CAP, features: ["accounts", "accountApi"] } });
+    device.send({
+      type: "cli.accounts",
+      accounts: [{
+        id: "acc_1", engine: "claude", name: "GLM", builtIn: false, isDefault: false, sharedHome: false,
+        continuationKey: "k", dirLabel: "", status: "ok", api: { baseUrl: "https://glm.example.com", keyHint: "abcd" },
+      }],
+    });
+    await until(() => f.app.cliHub.accounts(device.id).length === 1, "account stored");
+    f.app.store.run("UPDATE cli_agent_accounts SET api_json=? WHERE device_id=? AND account_id=?", "{bad-json", device.id, "acc_1");
+    expect(f.app.cliHub.accounts(device.id)).toMatchObject([{ id: "acc_1", name: "GLM" }]);
+    expect(f.app.cliHub.accounts(device.id)[0]?.api).toBeUndefined();
+  });
+
   it("returns the device result and maps a device error to its code", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "ops");
@@ -1963,6 +2008,49 @@ describe("search, launch options and attachments", () => {
     await f.app.cliHub.continueSession(OWNER, key, { model: "gemini-fixture" });
     expect(device.ops("continue").at(-1)?.args.permissions).toBe("edits");
     await f.app.cliHub.send(OWNER, key, "next");
+    expect(device.ops("continue")).toHaveLength(4);
+  });
+
+  it("recovers a detached managed Windows Codex only before a human send and waits for the exact terminal", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "win-codex", { cap: { ...FULL, features: [...FULL.features, "permissions", "accounts"] } });
+    const hub = f.app.cliHub;
+    const key = keyOf(device, "lost", "codex");
+    const ref = "codex:lost";
+    const row = wire("lost", { engine: "codex", accountId: "acc1" });
+    f.app.store.run("UPDATE devices SET platform='windows' WHERE id=?", device.id);
+    device.sessions([row], { full: true });
+    await until(() => hub.session(key)?.state === "idle");
+    device.onOp = message => message.op === "continue"
+      ? { ok: false, error: { code: "open_elsewhere" } }
+      : { ok: false, error: { code: "not_in_terminal" } };
+    await expect(hub.send(OWNER, key, "unmanaged")).rejects.toMatchObject({ code: "not_in_terminal" });
+    f.app.store.insert("cli_agent_ops", {
+      id: "managed-start", device_id: device.id, session_key: key, op: "start",
+      args_json: JSON.stringify({ engine: "codex", cwd: row.cwd, permissions: "ask", accountId: "acc1" }),
+      status: "succeeded", created_by: OWNER, created_at: 1, finished_at: 2,
+    });
+    await expect(hub.send("bot:fixture", key, "automatic")).rejects.toMatchObject({ code: "not_in_terminal" });
+    await expect(hub.send(OWNER, key, "/compact")).rejects.toMatchObject({ code: "not_in_terminal" });
+    expect(device.ops("continue")).toHaveLength(0);
+    await expect(hub.send(OWNER, key, "blocked")).rejects.toMatchObject({ code: "open_elsewhere" });
+    expect(device.ops("continue").at(-1)?.args).toEqual({ ref, permissions: "ask", accountId: "acc1" });
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    await expect(hub.send(OWNER, key, "resume uncertain")).rejects.toMatchObject({ code: "hc_unavailable" });
+    device.onOp = () => ({ ok: true, result: { ref, terminal: "unconfirmed" } });
+    await expect(hub.send(OWNER, key, "no route")).rejects.toMatchObject({ code: "stopped" });
+    const before = device.ops("send").length;
+    expect(before).toBe(3);
+    device.onOp = message => {
+      if (message.op === "continue") {
+        device.sessions([{ ...row, liveIn: "nexbot", terminal: "new", sendVia: "terminal" }]);
+        return { ok: true, result: { ref, terminal: "new" } };
+      }
+      return defaultOp(message);
+    };
+    await hub.send(OWNER, key, "deliver once");
+    expect(device.ops("send").slice(before).map(message => message.args)).toEqual([{ ref, text: "deliver once" }]);
+    await hub.send(OWNER, key, "already attached");
     expect(device.ops("continue")).toHaveLength(4);
   });
 

@@ -256,7 +256,7 @@ export const approvalLabels = new Map([
   ["permissions", "额外权限"], ["device.read", "读取设备文件"], ["device.list", "查看设备目录"],
   ["device.computer", "操作电脑界面"], ["device.phone", "操作安卓手机"],
   ["connector.call", "调用连接器"], ["plan.propose", "确认方案"],
-  ["agent.delegate", "联系其他 Agent"], ["agent.create", "创建新的 Agent"], ["agent.update", "修改助手资料"],
+  ["agent.delegate", "联系其他助手"], ["agent.create", "创建新的助手"], ["agent.update", "修改助手资料"],
   ["memory.write", "写入长期记忆"], ["memory.forget", "清理相关记忆"],
   ["secret.delete", "删除密钥"], ["user.avatar", "修改账号头像"],
 ]);

@@ -1,0 +1,251 @@
+/* Feishu-style inline photo tray for Android composer */
+.photo-tray {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  margin-top: 8px;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.photo-tray-stage {
+  display: flex;
+  align-items: stretch;
+  height: 212px;
+  min-height: 212px;
+  background: var(--secondary);
+  overflow: hidden;
+}
+
+.photo-tray-rail {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 64px;
+  background: #2c2d31;
+}
+
+.photo-tray-rail-btn {
+  display: grid;
+  place-items: center;
+  flex: 1 1 50%;
+  width: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.92);
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.photo-tray-rail-btn + .photo-tray-rail-btn {
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.photo-tray-rail-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.photo-tray-rail-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.photo-tray-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0 3px;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.photo-tray-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.photo-tray-tile {
+  position: relative;
+  flex: none;
+  width: 132px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--wash);
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.photo-tray-tile img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: opacity 120ms ease;
+}
+
+.photo-tray-tile.is-selected img {
+  opacity: 0.86;
+}
+
+.photo-tray-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1.75px solid rgba(255, 255, 255, 0.92);
+  background: rgba(0, 0, 0, 0.34);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+.photo-tray-badge.is-selected {
+  border-color: var(--brand);
+  background: var(--brand);
+}
+
+.photo-tray-skeletons {
+  display: flex;
+  gap: 3px;
+  width: 100%;
+  height: 100%;
+}
+
+.photo-tray-skeleton {
+  flex: none;
+  width: 132px;
+  height: 100%;
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+}
+
+.photo-tray-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  padding: 16px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+.photo-tray-settings-btn {
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.photo-tray-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 48px;
+  padding: 0 12px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+}
+
+.photo-tray-original {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.photo-tray-check {
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border-radius: 999px;
+  border: 1.5px solid var(--muted-foreground);
+  background: transparent;
+  color: #ffffff;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.photo-tray-check.is-checked {
+  border-color: var(--brand);
+  background: var(--brand);
+}
+
+.photo-tray-send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 68px;
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--brand);
+  color: #ffffff;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity 140ms ease, background-color 140ms ease;
+}
+
+.photo-tray-send:disabled {
+  background: var(--wash);
+  color: var(--muted-foreground);
+  cursor: default;
+}
+
+/* The buttons stay 32px tall and answer a 44px touch. */
+.photo-tray :is(.photo-tray-settings-btn, .photo-tray-original, .photo-tray-send) {
+  position: relative;
+}
+
+.photo-tray :is(.photo-tray-settings-btn, .photo-tray-original, .photo-tray-send)::after {
+  content: "";
+  position: absolute;
+  inset: -6px 0;
+}
+
+.photo-tray-send:active:not(:disabled) {
+  opacity: 0.85;
+}
+
+.rk-workspace .composer-area:has(.photo-tray) {
+  max-height: 70%;
+}
+
+:is([data-dark="1"], [data-dark="1"] *) .photo-tray-rail {
+  background: #232428;
+}

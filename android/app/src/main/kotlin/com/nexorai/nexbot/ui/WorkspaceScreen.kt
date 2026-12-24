@@ -38,6 +38,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.FileProvider
@@ -152,12 +153,32 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         workspace.finishFileChooser(uris)
     }
+    val imageChooser = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(5)) { uris ->
+        workspace.finishFileChooser(uris)
+    }
+    val galleryPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(5)) { uris ->
+        workspace.finishGalleryPicker(uris)
+    }
+    val photoPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        workspace.photoPermissionResult()
+    }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        workspace.cameraPermissionResult(granted)
+    }
+    val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        workspace.finishCameraCapture(saved)
+    }
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri -> workspace.finishSave(uri) }
     val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         workspace.microphonePermissionResult(granted)
     }
     workspace.requestMicrophone = { microphone.launch(Manifest.permission.RECORD_AUDIO) }
     workspace.pickFiles = { picker.launch(arrayOf("*/*")) }
+    workspace.pickImageFiles = { imageChooser.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+    workspace.launchGalleryPicker = { galleryPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+    workspace.requestPhotoPermissions = { perms -> photoPermissions.launch(perms) }
+    workspace.requestCameraPermission = { cameraPermission.launch(Manifest.permission.CAMERA) }
+    workspace.launchCamera = { uri -> takePicture.launch(uri) }
     workspace.chooseSave = { saver.launch(it) }
     BackHandler {
         if (!renderFailed && !workspace.exitFullscreen()) {
@@ -300,6 +321,8 @@ internal class AndroidWorkspace(
     private data class OutboundFrame(val kind: String, val id: String, val type: String, val data: String, val estimatedBytes: Int)
     private data class PendingAction(val generation: Long, val port: WebMessagePort, val id: String)
     private data class PendingFileChooser(val generation: Long, val port: WebMessagePort, val callback: ValueCallback<Array<Uri>>)
+    private data class PendingGalleryPick(val generation: Long, val port: WebMessagePort, val id: String, val maxCount: Int, val original: Boolean)
+    private data class PendingCameraCapture(val generation: Long, val port: WebMessagePort, val id: String, val original: Boolean, var file: File? = null)
     private data class PauseFlush(val generation: Long, val port: WebMessagePort?, val batches: List<List<OutboundFrame>>, val jobToCancel: Job?)
     private val frameLock = Any()
     private val pendingFrames = ArrayDeque<OutboundFrame>()
@@ -325,7 +348,19 @@ internal class AndroidWorkspace(
     private var microphoneRationaleBefore = false
     private val microphoneActions = mutableListOf<PendingAction>()
     var pickFiles: () -> Unit = {}
+    var pickImageFiles: () -> Unit = {}
+    var launchGalleryPicker: () -> Unit = {}
+    var requestPhotoPermissions: (Array<String>) -> Unit = {}
+    var requestCameraPermission: () -> Unit = {}
+    var launchCamera: (Uri) -> Unit = {}
     var chooseSave: (String) -> Unit = {}
+    private var photoPermissionPromptInFlight = false
+    private var photoPermissionRecoveryJob: Job? = null
+    private val photoPermissionActions = mutableListOf<PendingAction>()
+    private var pendingGalleryPick: PendingGalleryPick? = null
+    private var pendingCameraCapture: PendingCameraCapture? = null
+    private var cameraPermissionPromptInFlight = false
+    private var cameraRationaleBefore = false
     private val updater = AppUpdater(context, coreOrigin) { state ->
         if (!closed) web.evaluateJavascript("window.dispatchEvent(new CustomEvent('nex-android-update',{detail:$state}))", null)
     }
@@ -389,7 +424,11 @@ internal class AndroidWorkspace(
                     return true
                 }
                 pendingFileChooser = PendingFileChooser(generation, port, callback)
-                try { pickFiles() } catch (_: Exception) {
+                val acceptTypes = params?.acceptTypes?.filter { it.isNotBlank() }.orEmpty()
+                val imageOnly = acceptTypes.isNotEmpty() && acceptTypes.all { it.startsWith("image/", ignoreCase = true) }
+                try {
+                    if (imageOnly) pickImageFiles() else pickFiles()
+                } catch (_: Exception) {
                     discardFileChooser()
                     Toast.makeText(context, "无法打开文件选择器", Toast.LENGTH_SHORT).show()
                 }
@@ -411,6 +450,14 @@ internal class AndroidWorkspace(
                 // data: and blob: contain only local inline bytes (e.g. composer image/video drafts).
                 if (uri.scheme == "data" || uri.scheme == "blob") return null
                 val path = uri.path.orEmpty()
+                if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" == origin &&
+                    path == PhotoTrayBridge.THUMB_ROUTE) {
+                    val mediaId = uri.getQueryParameter("id")?.toLongOrNull()
+                        ?: return response(400, "text/plain", ByteArrayInputStream(ByteArray(0)))
+                    val bytes = PhotoTrayBridge.loadThumbnailBytes(context, mediaId)
+                        ?: return response(404, "text/plain", ByteArrayInputStream(ByteArray(0)))
+                    return response(200, "image/jpeg", ByteArrayInputStream(bytes), cacheControl = "private, max-age=600", encoding = null)
+                }
                 val rangeHeader = request.requestHeaders?.entries?.firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value
                 // Compact image previews stay on the fast local disk cache path.
                 if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" == origin &&
@@ -617,6 +664,10 @@ internal class AndroidWorkspace(
         confirmedInvalidatedGeneration = null
         pageReady = false
         microphoneActions.clear()
+        photoPermissionActions.clear()
+        pendingGalleryPick = null
+        pendingCameraCapture?.file?.let { runCatching { it.delete() } }
+        pendingCameraCapture = null
         discardFileChooser()
         discardSave()
         cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false) // the new page/port knows none of the old ids
@@ -1223,6 +1274,51 @@ internal class AndroidWorkspace(
                     }
                     "coreOrigin" -> { reply(generation, id, JSONObject().put("value", coreOrigin), port); return@launch }
                     "ensureMicrophone" -> { ensureMicrophone(generation, port, id); return@launch }
+                    "recentPhotos" -> {
+                        val requestPerm = if (value.isBlank()) true else runCatching { JSONObject(value).optBoolean("requestPermission", true) }.getOrDefault(true)
+                        loadRecentPhotos(generation, port, id, requestPerm)
+                        return@launch
+                    }
+                    "openPhotoSettings" -> {
+                        check(openAppPermissionSettings()) { "无法打开系统权限设置" }
+                    }
+                    "readPhotos" -> {
+                        val data = JSONObject(value)
+                        val arr = data.optJSONArray("ids") ?: JSONArray()
+                        val ids = buildList {
+                            for (i in 0 until arr.length()) {
+                                val parsed = arr.optString(i).toLongOrNull()
+                                if (parsed != null && parsed > 0L) add(parsed)
+                            }
+                        }
+                        val original = data.optBoolean("original", false)
+                        val result = withContext(Dispatchers.IO) {
+                            PhotoTrayBridge.readMediaIds(context, ids, original)
+                        }
+                        reply(generation, id, JSONObject().put("value", result), port)
+                        return@launch
+                    }
+                    "pickGalleryPhotos" -> {
+                        val data = if (value.isBlank()) JSONObject() else JSONObject(value)
+                        startGalleryPicker(
+                            generation = generation,
+                            port = port,
+                            id = id,
+                            maxCount = data.optInt("maxCount", 5).coerceIn(1, 5),
+                            original = data.optBoolean("original", false),
+                        )
+                        return@launch
+                    }
+                    "takePhoto" -> {
+                        val data = if (value.isBlank()) JSONObject() else JSONObject(value)
+                        startCameraCapture(
+                            generation = generation,
+                            port = port,
+                            id = id,
+                            original = data.optBoolean("original", false),
+                        )
+                        return@launch
+                    }
                     "updateState" -> { reply(generation, id, JSONObject().put("value", updater.state), port); return@launch }
                     "checkUpdate" -> { updater.check(); reply(generation, id, JSONObject().put("value", updater.state), port); return@launch }
                     "installUpdate" -> updater.install()
@@ -1581,6 +1677,156 @@ internal class AndroidWorkspace(
     private fun shouldShowMicrophoneRationale(): Boolean =
         (context as? ComponentActivity)?.let { ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO) } ?: false
 
+    private fun shouldShowCameraRationale(): Boolean =
+        (context as? ComponentActivity)?.let { ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.CAMERA) } ?: false
+
+    private fun loadRecentPhotos(generation: Long, port: WebMessagePort, id: String, requestPermission: Boolean) {
+        if (PhotoTrayBridge.hasReadablePhotoPermission(context) || !requestPermission) {
+            scope.launch {
+                val result = withContext(Dispatchers.IO) { PhotoTrayBridge.queryRecentPhotos(context) }
+                reply(generation, id, JSONObject().put("value", result), port)
+            }
+            return
+        }
+        photoPermissionActions += PendingAction(generation, port, id)
+        if (photoPermissionPromptInFlight) return
+        photoPermissionPromptInFlight = true
+        try {
+            requestPhotoPermissions(PhotoTrayBridge.photoPermissionsToRequest())
+        } catch (_: Exception) {
+            photoPermissionResult()
+        }
+    }
+
+    fun photoPermissionResult() {
+        photoPermissionRecoveryJob?.cancel()
+        photoPermissionRecoveryJob = null
+        photoPermissionPromptInFlight = false
+        val actions = photoPermissionActions.toList()
+        photoPermissionActions.clear()
+        val activeActions = actions.filter { isActivePort(it.generation, it.port) }
+        if (activeActions.isEmpty()) return
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { PhotoTrayBridge.queryRecentPhotos(context) }
+            for (pendingAction in activeActions) {
+                reply(pendingAction.generation, pendingAction.id, JSONObject().put("value", result), pendingAction.port)
+            }
+        }
+    }
+
+    private fun startGalleryPicker(generation: Long, port: WebMessagePort, id: String, maxCount: Int, original: Boolean) {
+        if (pendingGalleryPick != null) {
+            reply(generation, id, JSONObject().put("error", "请先完成当前图片选择"), port)
+            return
+        }
+        pendingGalleryPick = PendingGalleryPick(generation, port, id, maxCount, original)
+        try {
+            launchGalleryPicker()
+        } catch (_: Exception) {
+            pendingGalleryPick = null
+            reply(generation, id, JSONObject().put("error", "无法打开系统相册"), port)
+        }
+    }
+
+    fun finishGalleryPicker(uris: List<Uri>) {
+        val pending = pendingGalleryPick ?: return
+        pendingGalleryPick = null
+        if (!isActivePort(pending.generation, pending.port)) return
+        if (uris.isEmpty()) {
+            reply(pending.generation, pending.id, JSONObject().put("value", JSONArray()), pending.port)
+            return
+        }
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    PhotoTrayBridge.readUris(context, uris.take(pending.maxCount), pending.original)
+                }
+                reply(pending.generation, pending.id, JSONObject().put("value", result), pending.port)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                reply(pending.generation, pending.id, JSONObject().put("error", failure.message ?: "读取图片失败"), pending.port)
+            }
+        }
+    }
+
+    private fun startCameraCapture(generation: Long, port: WebMessagePort, id: String, original: Boolean) {
+        if (pendingCameraCapture != null) {
+            reply(generation, id, JSONObject().put("error", "请先完成当前拍照"), port)
+            return
+        }
+        val capture = PendingCameraCapture(generation, port, id, original)
+        pendingCameraCapture = capture
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchCameraFor(capture)
+        } else {
+            cameraPermissionPromptInFlight = true
+            cameraRationaleBefore = shouldShowCameraRationale()
+            try {
+                requestCameraPermission()
+            } catch (_: Exception) {
+                cameraPermissionResult(false)
+            }
+        }
+    }
+
+    private fun launchCameraFor(capture: PendingCameraCapture) {
+        try {
+            val (file, uri) = PhotoTrayBridge.createCameraFile(context)
+            capture.file = file
+            launchCamera(uri)
+        } catch (_: Exception) {
+            pendingCameraCapture = null
+            capture.file?.let { runCatching { it.delete() } }
+            reply(capture.generation, capture.id, JSONObject().put("error", "无法打开相机"), capture.port)
+        }
+    }
+
+    fun cameraPermissionResult(granted: Boolean) {
+        cameraPermissionPromptInFlight = false
+        val capture = pendingCameraCapture ?: return
+        if (!isActivePort(capture.generation, capture.port)) {
+            pendingCameraCapture = null
+            return
+        }
+        val allowed = granted || context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (allowed) {
+            launchCameraFor(capture)
+        } else {
+            pendingCameraCapture = null
+            val openedSettings = !cameraRationaleBefore && !shouldShowCameraRationale() && openAppPermissionSettings()
+            val message = if (openedSettings) "请在系统设置中开启相机权限" else "未获得相机权限"
+            reply(capture.generation, capture.id, JSONObject().put("error", message), capture.port)
+        }
+    }
+
+    fun finishCameraCapture(saved: Boolean) {
+        val capture = pendingCameraCapture ?: return
+        pendingCameraCapture = null
+        val file = capture.file
+        if (!isActivePort(capture.generation, capture.port)) {
+            file?.let { runCatching { it.delete() } }
+            return
+        }
+        if (!saved || file == null || !file.exists() || file.length() <= 0L) {
+            file?.let { runCatching { it.delete() } }
+            reply(capture.generation, capture.id, JSONObject().put("value", JSONArray()), capture.port)
+            return
+        }
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    PhotoTrayBridge.readCameraFile(context, file, capture.original)
+                }
+                reply(capture.generation, capture.id, JSONObject().put("value", result), capture.port)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                reply(capture.generation, capture.id, JSONObject().put("error", failure.message ?: "读取照片失败"), capture.port)
+            } finally {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
     private fun openAppPermissionSettings(): Boolean = runCatching {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1661,6 +1907,8 @@ internal class AndroidWorkspace(
         cancelBridgeReattach(resetAttempts = false)
         microphonePromptRecoveryJob?.cancel()
         microphonePromptRecoveryJob = null
+        photoPermissionRecoveryJob?.cancel()
+        photoPermissionRecoveryJob = null
         if (!microphonePromptInFlight) discardMicrophoneRequest()
         pauseStreamsForRefresh()
         synchronized(frameLock) { deferFrameFlush = true }
@@ -1699,6 +1947,14 @@ internal class AndroidWorkspace(
                 }
             }
         }
+        if (photoPermissionPromptInFlight && photoPermissionRecoveryJob?.isActive != true) {
+            photoPermissionRecoveryJob = scope.launch {
+                delay(600L)
+                if (!closed && active && photoPermissionPromptInFlight) {
+                    photoPermissionResult()
+                }
+            }
+        }
         if (!closed && loaded && bridgePort == null) {
             scheduleBridgeReattach()
         } else {
@@ -1720,6 +1976,10 @@ internal class AndroidWorkspace(
         microphonePromptRecoveryJob?.cancel()
         microphonePromptRecoveryJob = null
         microphonePromptInFlight = false
+        photoPermissionRecoveryJob?.cancel()
+        photoPermissionRecoveryJob = null
+        photoPermissionPromptInFlight = false
+        cameraPermissionPromptInFlight = false
         discardMicrophoneRequest()
         setContentProtection(false)
         (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, systemDark()) }

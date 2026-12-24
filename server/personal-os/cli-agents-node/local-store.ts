@@ -6,6 +6,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { parseCliAccountApi, type CliAccountApi } from "../../../shared/cli-accounts.ts";
 import type { LaunchProvenance, TerminalOriginSource } from "./ownership.ts";
 
 /** Operation rows older than this are deleted. */
@@ -32,7 +33,9 @@ CREATE TABLE IF NOT EXISTS accounts (
   main_dir TEXT NOT NULL DEFAULT '',
   config_dir TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  api_json TEXT,
+  team INTEGER NOT NULL DEFAULT 0 CHECK (team IN (0,1))
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS accounts_engine_name ON accounts(engine, lower(name));
 CREATE UNIQUE INDEX IF NOT EXISTS accounts_engine_default ON accounts(engine) WHERE is_default = 1;
@@ -128,6 +131,10 @@ export interface StoredAccountRow {
   sharedHome: boolean;
   mainDir: string;
   configDir: string;
+  /** Endpoint and model of an API account. Its key is in a private file, never in this database. */
+  api: CliAccountApi | null;
+  /** Lead agents may start workers with this account. */
+  team: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -191,6 +198,9 @@ export class CliLocalStore {
     if (!hcCols.has("generation")) {
       this.db.exec("ALTER TABLE hc_endpoints ADD COLUMN generation INTEGER NOT NULL DEFAULT 1");
     }
+    const accountCols = new Set((this.db.prepare("PRAGMA table_info(accounts)").all() as Row[]).map((c) => String(c.name)));
+    if (!accountCols.has("api_json")) this.db.exec("ALTER TABLE accounts ADD COLUMN api_json TEXT");
+    if (!accountCols.has("team")) this.db.exec("ALTER TABLE accounts ADD COLUMN team INTEGER NOT NULL DEFAULT 0 CHECK (team IN (0,1))");
     // A row still `running` at open belongs to a process that no longer exists.
     const fail = JSON.stringify({ ok: false, error: { code: "unknown", message: "the device restarted during the operation" } });
     this.db.prepare("UPDATE ops SET status='failed', result_json=? WHERE status='running'").run(fail);
@@ -644,19 +654,23 @@ export class CliLocalStore {
     sharedHome?: boolean;
     mainDir?: string;
     configDir?: string;
+    api?: CliAccountApi | null;
+    team?: boolean;
   }): StoredAccountRow {
     const at = this.clock();
     const existing = this.getAccount(row.id);
     if (existing) {
       this.db
         .prepare(
-          `UPDATE accounts SET name=?, shared_home=?, main_dir=?, config_dir=?, updated_at=? WHERE id=?`,
+          `UPDATE accounts SET name=?, shared_home=?, main_dir=?, config_dir=?, api_json=?, team=?, updated_at=? WHERE id=?`,
         )
         .run(
           row.name,
           existing.builtIn ? (existing.sharedHome ? 1 : 0) : (row.sharedHome ? 1 : 0),
           existing.builtIn ? existing.mainDir : (row.mainDir ?? ""),
           existing.builtIn ? existing.configDir : (row.configDir ?? ""),
+          row.api ? JSON.stringify(row.api) : null,
+          row.team ? 1 : 0,
           at,
           row.id,
         );
@@ -670,8 +684,8 @@ export class CliLocalStore {
       }
       this.db
         .prepare(
-          `INSERT INTO accounts(id, engine, name, built_in, is_default, shared_home, main_dir, config_dir, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO accounts(id, engine, name, built_in, is_default, shared_home, main_dir, config_dir, api_json, team, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           row.id,
@@ -682,6 +696,8 @@ export class CliLocalStore {
           row.sharedHome ? 1 : 0,
           row.mainDir ?? "",
           row.configDir ?? "",
+          row.api ? JSON.stringify(row.api) : null,
+          row.team ? 1 : 0,
           at,
           at,
         );
@@ -987,6 +1003,15 @@ function toHcEndpoint(row: Row): HcEndpointRow {
   };
 }
 
+function parseStoredApiJson(raw: unknown): CliAccountApi | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    return parseCliAccountApi(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
 function toAccount(row: Row): StoredAccountRow {
   return {
     id: String(row.id),
@@ -997,6 +1022,8 @@ function toAccount(row: Row): StoredAccountRow {
     sharedHome: Number(row.shared_home) === 1,
     mainDir: String(row.main_dir ?? ""),
     configDir: String(row.config_dir ?? ""),
+    api: parseStoredApiJson(row.api_json),
+    team: Number(row.team) === 1,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };

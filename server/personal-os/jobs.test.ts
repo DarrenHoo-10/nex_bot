@@ -527,7 +527,7 @@ describe('Background jobs in disposable Core fixtures', () => {
       DROP TABLE device_resource_leases; DROP TABLE job_tool_receipts; DROP TABLE agent_job_reports; DROP TABLE agent_jobs; DROP TRIGGER todo_task_ended;
       CREATE TABLE agent_task_links_old (task_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES agent_inboxes(bot_id), origin TEXT NOT NULL CHECK(origin IN ('owner','routine')), source_key TEXT NOT NULL UNIQUE, FOREIGN KEY(task_id,bot_id) REFERENCES tasks(id,bot_id)) STRICT;
       INSERT INTO agent_task_links_old SELECT * FROM agent_task_links; DROP TABLE agent_task_links; ALTER TABLE agent_task_links_old RENAME TO agent_task_links;
-      ${oldTrigger} DELETE FROM schema_migrations WHERE version IN (43,107);`);
+      ${oldTrigger} DELETE FROM schema_migrations WHERE version IN (43,107,135);`);
     const links = app.store.all('SELECT * FROM agent_task_links ORDER BY task_id'), todos = app.store.all('SELECT * FROM todos ORDER BY id');
     expect(String(app.store.get("SELECT sql FROM sqlite_master WHERE name='agent_task_links'")?.sql)).not.toContain("'job'");
     app = await f.restart();
@@ -558,7 +558,7 @@ describe('Background jobs: review fixes', () => {
     await wait(() => holderLane.requests.length === 1, () => app);
     app.store.run('INSERT INTO device_resource_leases(device_id,resource,task_id,acquired_at) VALUES(?,?,?,?)', device, 'screen', holder.taskId, Date.now());
     const click = (id: string) => tool(id, { action: 'device.computer', deviceId: device, operation: 'click', parameters: { x: 1, y: 1 } });
-    const blocked = (id: string) => tool(id, { action: 'job.report', state: 'blocked', summary: '屏幕被占用', waitingFor: key });
+    const blocked = (id: string) => tool(id, { action: 'job.report', state: 'blocked', summary: '屏幕被占用', detail: '调用 device.computer 失败：屏幕正被其他任务占用', waitingFor: key });
     // The earliest job claims to wait without a conflict of its own: it is never woken for the resource.
     await model.lane('声称等待', blocked('claim-block'), say('等待'));
     const claimed = app.jobs.start({ botId: bot, title: '声称等待', prompt: '直接回报受阻', sourceKey: 'claimed' });

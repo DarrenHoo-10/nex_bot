@@ -19,8 +19,12 @@ func cliAccountEngineLabel(_ engine: CliEngine) -> String {
     }
 }
 
-func cliAccountStatusLabel(_ status: CliAccountStatus) -> (text: String, color: Color)? {
-    switch status {
+func cliAccountStatusLabel(_ account: CliAccountView) -> (text: String, color: Color)? {
+    // An API account has nothing to sign in to: its check only says what went wrong.
+    if account.api != nil, account.status != .ok, let detail = account.statusDetail {
+        return (detail, account.status == .conflict ? Theme.danger : Theme.approval)
+    }
+    return switch account.status {
     case .ok: nil
     case .unauth: ("未登录", Theme.approval)
     case .missing: ("目录缺失", Theme.approval)
@@ -50,6 +54,19 @@ func cliAccountProviderLabel(_ raw: String?) -> String? {
 func cliAccountDefaultBadge(_ acc: CliAccountView) -> String? {
     guard acc.isDefault else { return nil }
     return acc.name.trimmingCharacters(in: .whitespacesAndNewlines) == "默认" ? "当前默认" : "默认"
+}
+
+private let savedAccountsKey = "nexagent.new-session.accounts"
+
+/// The account last picked for each computer and CLI, by `<device>\n<engine>`. Absent means the computer's default.
+func savedCliAccounts() -> [String: String] {
+    (UserDefaults.standard.dictionary(forKey: savedAccountsKey) as? [String: String]) ?? [:]
+}
+
+func saveCliAccount(_ id: String?, deviceId: String, engine: CliEngine) {
+    var saved = savedCliAccounts()
+    saved["\(deviceId)\n\(engine.rawValue)"] = id
+    UserDefaults.standard.set(saved, forKey: savedAccountsKey)
 }
 
 func resolveCliAccount(_ accounts: [CliAccountView]?, engine: CliEngine, preferredId: String?) -> CliAccountView? {
@@ -122,8 +139,8 @@ struct CliAccountOptionRow: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         let defaultBadge = cliAccountDefaultBadge(account)
-        let statusBadge = cliAccountStatusLabel(account.status)
-        let hasQuota = account.weekly?.isEmpty == false
+        let statusBadge = cliAccountStatusLabel(account)
+        let hasQuota = account.api != nil || account.weekly?.isEmpty == false
         Button(action: onSelect) {
             HStack(alignment: hasQuota ? .top : .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -152,7 +169,13 @@ struct CliAccountOptionRow: View {
                                 .fixedSize()
                         }
                     }
-                    if hasQuota {
+                    if let api = account.api {
+                        Text(api.summary)
+                            .font(Theme.font(11))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else if hasQuota {
                         CliAccountWeeklyQuotaView(weekly: account.weekly, compact: true)
                     }
                 }
@@ -229,7 +252,7 @@ struct AgentHarnessPicker: View {
                     HStack(spacing: 7) {
                         Image(systemName: "key")
                             .font(.system(size: 12.5, weight: .medium))
-                        Text("管理账号…")
+                        Text("管理账号与 API…")
                             .font(Theme.font(13, weight: .medium))
                         Spacer(minLength: 0)
                     }
@@ -280,7 +303,7 @@ struct AgentHarnessPicker: View {
         let unavailableReason: String? = installed ? nil : (e == .agy && agyNeedsUpdate ? "需要更新" : missingPickable ? "未安装" : "不可用")
         let disabled = !installed && !missingPickable
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
-        let statusBadge = resolved.flatMap { cliAccountStatusLabel($0.status) }
+        let statusBadge = resolved.flatMap { cliAccountStatusLabel($0) }
         let subtitle: (text: String, color: Color)? = {
             if let unavailableReason { return (unavailableReason, Theme.nexAgentMuted) }
             if let statusBadge {
@@ -387,7 +410,7 @@ struct CliAccountSwitchPopover: View {
                 HStack(spacing: 7) {
                     Image(systemName: "key")
                         .font(.system(size: 12.5, weight: .medium))
-                    Text("管理账号…")
+                    Text("管理账号与 API…")
                         .font(Theme.font(13, weight: .medium))
                     Spacer(minLength: 0)
                 }
@@ -543,6 +566,7 @@ struct CliAccountManagerSheet: View {
         case list
         case form(engine: CliEngine, editing: CliAccountView?)
         case auth(account: CliAccountView)
+        case shell
     }
 
     @State private var accounts: [CliAccountView] = []
@@ -558,6 +582,16 @@ struct CliAccountManagerSheet: View {
     @State private var formConfigDir = ""
     @State private var formMainDir = ""
     @State private var showAdvanced = false
+    @State private var formUsesApi = false
+    @State private var formBaseUrl = ""
+    @State private var formKey = ""
+    @State private var formModel = ""
+    @State private var formTeam = false
+    @State private var support = (api: false, shell: false)
+
+    // Shell alias import
+    @State private var shellImports: [CliShellImport]?
+    @State private var shellPicked: Set<String> = []
 
     // Auth fields
     @State private var codexMethod: CliAuthMethod = .device
@@ -582,6 +616,8 @@ struct CliAccountManagerSheet: View {
             formBody(engine: engine, editing: editing)
         case .auth(let account):
             authBody(account: account)
+        case .shell:
+            shellBody
         }
     }
 
@@ -658,9 +694,10 @@ struct CliAccountManagerSheet: View {
             onSubRouteChange?(!inList)
         }
         .task {
+            if let known = try? await client.cliAccountSupport(deviceId: deviceId) { support = known }
             await refresh(probe: true)
             if let initialAuthAccountId, let found = accounts.first(where: { $0.id == initialAuthAccountId }) {
-                openAuth(found)
+                if found.api != nil { openForm(engine: found.engine, editing: found) } else { openAuth(found) }
             }
         }
         .onChange(of: model?.activeAuthFlows) { _, flows in
@@ -683,8 +720,8 @@ struct CliAccountManagerSheet: View {
         ) { target in
             Button("确认移除", role: .destructive) { Task { await remove(target) } }
             Button("取消", role: .cancel) {}
-        } message: { _ in
-            Text("仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。")
+        } message: { target in
+            Text(target.api != nil ? "同时删除这台电脑上保存的 API Key，会话历史保留。" : "仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。")
         }
     }
 
@@ -693,6 +730,7 @@ struct CliAccountManagerSheet: View {
         case .list: "\(deviceName) · 账号"
         case .form(let engine, let editing): editing != nil ? "编辑账号" : "添加 \(cliAccountEngineLabel(engine))"
         case .auth(let account): "登录 \(account.name)"
+        case .shell: "从终端 alias 导入"
         }
     }
 
@@ -700,6 +738,11 @@ struct CliAccountManagerSheet: View {
         List {
             if let error {
                 Text(error).font(.footnote).foregroundStyle(Theme.danger)
+            }
+            if support.shell {
+                Button { Task { await openShell() } } label: {
+                    Label("从终端 alias 导入", systemImage: "terminal")
+                }
             }
             ForEach(cliAccountEngines, id: \.self) { engine in
                 let items = accounts.filter { $0.engine == engine }
@@ -738,17 +781,25 @@ struct CliAccountManagerSheet: View {
                         .padding(.horizontal, 6).padding(.vertical, 1.5)
                         .background(Theme.nexAgentSoft, in: Capsule())
                 }
-                if acc.engine == .codex && acc.sharedHome && !acc.builtIn {
+                if acc.api != nil {
+                    Text("API").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Theme.wash, in: Capsule())
+                }
+                if acc.team == true && !acc.isDefault {
+                    Text("协作可用").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Theme.wash, in: Capsule())
+                }
+                if acc.engine == .codex && acc.sharedHome && !acc.builtIn && acc.api == nil {
                     Text("共享会话").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Theme.wash, in: Capsule())
                 }
-                if let st = cliAccountStatusLabel(acc.status) {
+                if let st = cliAccountStatusLabel(acc) {
                     Text(st.text).font(.caption2.weight(.semibold)).foregroundStyle(st.color)
                         .padding(.horizontal, 6).padding(.vertical, 1.5)
                         .background(st.color.opacity(0.12), in: Capsule())
                 }
                 Spacer()
-                if acc.status != .ok {
+                if acc.status != .ok && acc.api == nil {
                     Button { openAuth(acc) } label: {
                         Text("登录")
                             .font(Theme.font(11.5, weight: .semibold))
@@ -763,7 +814,9 @@ struct CliAccountManagerSheet: View {
                     if !acc.isDefault {
                         Button("设为默认") { Task { await setDefault(acc) } }
                     }
-                    Button(acc.status == .ok ? "重新登录" : "登录") { openAuth(acc) }
+                    if acc.api == nil {
+                        Button(acc.status == .ok ? "重新登录" : "登录") { openAuth(acc) }
+                    }
                     Button("编辑") { openForm(engine: acc.engine, editing: acc) }
                     if !acc.builtIn {
                         Button("移除", role: .destructive) { removeTarget = acc }
@@ -775,10 +828,15 @@ struct CliAccountManagerSheet: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
             }
-            if let detail = acc.statusDetail ?? (acc.dirLabel.isEmpty ? nil : acc.dirLabel) {
-                Text(detail).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+            if let api = acc.api {
+                Text(api.keyHint.isEmpty ? api.summary : "\(api.summary) · Key …\(api.keyHint)")
+                    .font(.caption).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
+            } else {
+                if let detail = acc.statusDetail ?? (acc.dirLabel.isEmpty ? nil : acc.dirLabel) {
+                    Text(detail).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                }
+                CliAccountWeeklyQuotaView(weekly: acc.weekly)
             }
-            CliAccountWeeklyQuotaView(weekly: acc.weekly)
         }
         .padding(.vertical, 3)
     }
@@ -788,11 +846,36 @@ struct CliAccountManagerSheet: View {
             if let error {
                 Text(error).font(.footnote).foregroundStyle(Theme.danger)
             }
-            TextField("名称", text: $formName, prompt: Text("如：工作、个人"))
-            if engine == .codex && editing?.builtIn != true {
+            if editing == nil && support.api && engine != .agy {
+                Picker("账号类型", selection: $formUsesApi) {
+                    Text("原生登录").tag(false)
+                    Text("API 配置").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            TextField("名称", text: $formName, prompt: Text(formUsesApi ? "如：GLM、公司中转" : "如：工作、个人"))
+            if formUsesApi {
+                TextField("接口地址", text: $formBaseUrl, prompt: Text(engine == .codex ? "https://api.example.com/v1" : "https://api.example.com"))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                SecureField("API Key", text: $formKey, prompt: Text(savedKeyPrompt(editing)))
+                TextField("默认模型", text: $formModel, prompt: Text("选填"))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+            }
+            if support.api && editing?.isDefault != true {
+                Toggle("允许协作使用", isOn: $formTeam)
+            }
+            if engine == .codex && !formUsesApi && editing?.builtIn != true {
                 Toggle("共享会话历史", isOn: $formSharedHome)
             }
-            if editing?.builtIn != true {
+            if !formUsesApi && editing?.builtIn != true {
                 DisclosureGroup("高级选项", isExpanded: $showAdvanced) {
                     TextField(engine == .codex ? (formSharedHome ? "凭证目录" : "CODEX_HOME") : "配置目录", text: $formConfigDir, prompt: Text("留空自动管理"))
                     if engine == .codex && formSharedHome {
@@ -894,9 +977,124 @@ struct CliAccountManagerSheet: View {
         .formStyle(.grouped)
     }
 
+    private var shellBody: some View {
+        List {
+            if let error {
+                Text(error).font(.footnote).foregroundStyle(Theme.danger)
+            }
+            if let shellImports {
+                if shellImports.isEmpty {
+                    Text("没有找到带接口地址和 Key 的 alias").font(.footnote).foregroundStyle(Theme.muted)
+                }
+                ForEach(shellImports) { entry in
+                    Toggle(isOn: Binding(
+                        get: { entry.added || shellPicked.contains(entry.id) },
+                        set: { if $0 { shellPicked.insert(entry.id) } else { shellPicked.remove(entry.id) } }
+                    )) {
+                        HStack(spacing: 10) {
+                            AgentEngineIcon(engine: entry.engine, tone: .idle, size: 20, showStatusDot: false)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.added ? "\(entry.name) · 已添加" : entry.name).font(.subheadline.weight(.medium))
+                                Text(entry.keyHint.isEmpty ? entry.api.summary : "\(entry.api.summary) · Key …\(entry.keyHint)")
+                                    .font(.caption).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
+                    }
+                    .disabled(entry.added || busy)
+                }
+                if !shellImports.isEmpty {
+                    Button(busy ? "导入中…" : shellPicked.isEmpty ? "导入" : "导入 \(shellPicked.count) 个") {
+                        Task { await importShell() }
+                    }
+                    .disabled(busy || shellPicked.isEmpty)
+                }
+            } else {
+                Text("正在读取终端配置…").font(.footnote).foregroundStyle(Theme.muted)
+            }
+        }
+    }
+
+    private func openShell() async {
+        error = nil
+        shellImports = nil
+        shellPicked = []
+        route = .shell
+        do {
+            let found = try await client.cliScanShellAccounts(deviceId: deviceId)
+            shellPicked = Set(found.filter { !$0.added }.map(\.id))
+            shellImports = found
+        } catch {
+            shellImports = []
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func importShell() async {
+        busy = true; defer { busy = false }
+        do {
+            let next = try await client.cliImportShellAccounts(deviceId: deviceId, ids: Array(shellPicked))
+            accounts = next
+            onAccountsChange?(next)
+            error = nil
+            route = .list
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func savedKeyPrompt(_ editing: CliAccountView?) -> String {
+        guard let api = editing?.api else { return "sk-..." }
+        return api.keyHint.isEmpty ? "已保存，留空不改" : "已保存 …\(api.keyHint)，留空不改"
+    }
+
+    /// Adds a missing scheme for a bare domain host and drops the request path a copied address ends with; the CLIs add their own.
+    private func tidiedBaseUrl(_ raw: String, engine: CliEngine) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.wholeMatch(of: #/^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}(?::\d+)?(?:\/\S*)?$/#) != nil {
+            value = "https://" + value
+        }
+        value = value.replacing(#/\/(chat\/completions|messages|models)\/?$/#.ignoresCase(), with: "")
+        if engine == .claude { value = value.replacing(#/\/v1\/?$/#.ignoresCase(), with: "") }
+        return value
+    }
+
+    private func apiUrlProblem(_ raw: String) -> String? {
+        guard !raw.isEmpty else { return "请填写接口地址" }
+        guard raw.firstMatch(of: #/[\s&|<>^%!"\r\n]/#) == nil else {
+            return "接口地址包含不支持的字符"
+        }
+        guard let components = URLComponents(string: raw),
+              let url = components.url,
+              let scheme = url.scheme?.lowercased(),
+              let host = (components.host ?? url.host())?.lowercased(),
+              !host.isEmpty else {
+            return "接口地址格式无效，须以 https:// 开头"
+        }
+        let isLocalhost = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        guard scheme == "https" || (scheme == "http" && isLocalhost) else {
+            return "接口地址须以 https:// 开头（本地可用 http://localhost）"
+        }
+        guard components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil,
+              !raw.contains("?"), !raw.contains("#") else {
+            return "接口地址不能包含账号、查询参数或 #"
+        }
+        guard url.absoluteString.firstMatch(of: #/[\s&|<>^%!"\r\n]/#) == nil else {
+            return "接口地址包含不支持的字符"
+        }
+        return nil
+    }
+
     private func openForm(engine: CliEngine, editing: CliAccountView?) {
         error = nil
         formName = editing?.name ?? ""
+        formUsesApi = editing?.api != nil
+        formBaseUrl = editing?.api?.baseUrl ?? ""
+        formKey = ""
+        formModel = editing?.api?.model ?? ""
+        formTeam = editing?.team == true
         formSharedHome = editing?.sharedHome ?? (engine == .codex)
         formConfigDir = ""
         formMainDir = ""
@@ -928,19 +1126,44 @@ struct CliAccountManagerSheet: View {
     }
 
     private func saveForm(engine: CliEngine, editing: CliAccountView?) async {
+        let usesApi = formUsesApi && engine != .agy
+        let key = formKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = formModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if usesApi {
+            formBaseUrl = tidiedBaseUrl(formBaseUrl, engine: engine)
+            if let urlProblem = apiUrlProblem(formBaseUrl) {
+                error = urlProblem
+                return
+            }
+            guard !key.isEmpty || editing?.api != nil else {
+                error = "请填写 API Key"
+                return
+            }
+            if !key.isEmpty && !key.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7e }) {
+                error = "API Key 仅支持英文可见字符，不能包含空白"
+                return
+            }
+            if !model.isEmpty && model.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9._:/\-\[\]]{0,199}/#) == nil {
+                error = "默认模型名称格式无效"
+                return
+            }
+        }
         busy = true; defer { busy = false }
         let input = CliAccountUpsertInput(
             id: editing?.id,
             engine: engine,
             name: formName.trimmingCharacters(in: .whitespacesAndNewlines),
-            sharedHome: engine == .codex ? formSharedHome : nil,
+            sharedHome: engine == .codex && !usesApi ? formSharedHome : nil,
             configDir: formConfigDir.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-            mainDir: engine == .codex ? formMainDir.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil
+            mainDir: engine == .codex ? formMainDir.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil,
+            api: usesApi ? CliAccountApiInput(baseUrl: formBaseUrl, key: key.nilIfEmpty, model: model) : nil,
+            team: support.api && editing?.isDefault != true ? formTeam : nil
         )
         do {
             let saved = try await client.cliUpsertAccount(deviceId: deviceId, input: input)
+            formKey = ""
             await refresh(probe: false)
-            if editing == nil && saved.status != .ok { openAuth(saved) } else { route = .list }
+            if editing == nil && saved.api == nil && saved.status != .ok { openAuth(saved) } else { route = .list }
         } catch {
             self.error = error.localizedDescription
         }
@@ -950,6 +1173,7 @@ struct CliAccountManagerSheet: View {
         busy = true; defer { busy = false }
         do {
             try await client.cliSetDefaultAccount(deviceId: deviceId, id: acc.id)
+            saveCliAccount(nil, deviceId: deviceId, engine: acc.engine)
             await refresh(probe: false)
         } catch { self.error = error.localizedDescription }
     }

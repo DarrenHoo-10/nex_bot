@@ -33,6 +33,11 @@ class CompanionLookTest {
         assertEquals(CompanionLook.Blue, CompanionLook.chosen(oldest, bots))
         assertEquals(CompanionLook.Green, CompanionLook.chosen(pinned, bots))
         assertEquals(CompanionLook.Petal, CompanionLook.chosen(pinned.copy(appearanceJson = """{"kind":"plush","id":"petal"}"""), bots))
+        for ((id, asset) in mapOf("grok" to "grok-bot.png", "muse" to "muse-jolly.png", "dot" to "openai-dot.png")) {
+            val external = pinned.copy(appearanceJson = """{"kind":"external","id":"$id"}""")
+            assertEquals(asset, CompanionLook.chosen(external, bots)?.externalAsset)
+        }
+        assertEquals(null, CompanionLook.chosen(pinned.copy(appearanceJson = """{"kind":"external","id":"unknown"}"""), bots))
         assertEquals(null, CompanionLook.chosen(pinned.copy(appearanceJson = """{"kind":"custom","id":"avatar_12345678"}"""), bots))
     }
 

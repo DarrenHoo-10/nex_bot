@@ -5,7 +5,7 @@ final class ModelStatusTests: XCTestCase {
     func testModelBannerForAllReasonsAndReady() {
         XCTAssertEqual(
             ToolLabels.modelBanner(for: ModelStatus(ready: false, reason: .noProvider)),
-            ModelBanner(message: "连接模型后，Agent 就能开始工作。", actionLabel: "选择模型")
+            ModelBanner(message: "连接模型后，助手就能开始工作。", actionLabel: "选择模型")
         )
         XCTAssertEqual(
             ToolLabels.modelBanner(for: ModelStatus(ready: false, reason: .noKey, provider: "OpenAI")),
@@ -19,7 +19,7 @@ final class ModelStatusTests: XCTestCase {
         XCTAssertNil(ToolLabels.modelBanner(for: ModelStatus(ready: true)))
         XCTAssertEqual(
             ToolLabels.modelBanner(for: ModelStatus(ready: false, reason: nil)),
-            ModelBanner(message: "连接模型后，Agent 就能开始工作。", actionLabel: "选择模型")
+            ModelBanner(message: "连接模型后，助手就能开始工作。", actionLabel: "选择模型")
         )
         XCTAssertEqual(
             ToolLabels.modelBanner(for: ModelStatus(ready: false, reason: .noKey, provider: "  ")),
@@ -65,7 +65,7 @@ final class ModelStatusTests: XCTestCase {
         XCTAssertFalse(state.isModelReady(forBotID: nil))
         XCTAssertEqual(
             ToolLabels.modelBanner(for: state.resolvedModelStatus(forBotID: nil)),
-            ModelBanner(message: "连接模型后，Agent 就能开始工作。", actionLabel: "选择模型")
+            ModelBanner(message: "连接模型后，助手就能开始工作。", actionLabel: "选择模型")
         )
         XCTAssertEqual(
             state.resolvedModelStatus(forBotID: "missing"),

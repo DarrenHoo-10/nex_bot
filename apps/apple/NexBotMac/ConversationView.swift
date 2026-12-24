@@ -67,6 +67,7 @@ struct ConversationView: View {
                     conversation: conv,
                     bot: bot,
                     isActive: isMainChatActive,
+                    hasPendingApprovals: !pendingApprovals.isEmpty,
                     messageSelection: $messageSelection,
                     scrollPillVisible: $scrollPillVisible,
                     onOpenImage: { imagePreview = $0 },
@@ -100,7 +101,11 @@ struct ConversationView: View {
                             workspace: workspace,
                             approval: approval,
                             jobTitle: jobTitle,
-                            isKeyboardPrimary: approval.id == pendingApprovals.first?.id
+                            isKeyboardPrimary: approval.id == pendingApprovals.first?.id,
+                            onDiscuss: {
+                                guard workspace.selectedBotID == botID, ui.page == .conversation, openTopicID == nil else { return }
+                                ui.composerFocusTick += 1
+                            }
                         )
                     }
                     ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
@@ -231,7 +236,7 @@ struct ConversationView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(TonePressStyle(.button))
-            .help("切换助手").accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
+            .help("切换助手").accessibilityLabel("\(bot?.name ?? "助手")，切换助手")
             .popover(isPresented: $switchingAssistant, arrowEdge: .bottom) {
                 AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
                     switchingAssistant = false
@@ -301,11 +306,11 @@ struct NoAgentsWelcome: View {
     var body: some View {
         VStack(spacing: 14) {
             BrandMark(size: 64)
-            Text("创建你的第一个 Agent").font(Theme.font(22, weight: .semibold))
+            Text("创建你的第一个助手").font(Theme.font(22, weight: .semibold))
             Button { AgentUI.shared.createAgent() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                    Text("创建 Agent").font(Theme.font(13, weight: .semibold))
+                    Text("创建助手").font(Theme.font(13, weight: .semibold))
                 }
                 .foregroundStyle(Theme.primaryForeground).padding(.horizontal, 18).frame(height: 38)
                 .background(Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous)).contentShape(Rectangle())
@@ -323,6 +328,7 @@ private struct MessageList: View {
     let conversation: ConversationStore
     let bot: Bot?
     let isActive: Bool
+    let hasPendingApprovals: Bool
     @Binding var messageSelection: Set<String>?
     @Binding var scrollPillVisible: Bool
     @State private var actionMessageID: String?
@@ -430,6 +436,9 @@ private struct MessageList: View {
         let showsScrollPill = (!atBottom && !items.isEmpty) || focusedID != nil
         let botPlans = workspace.state?.plans(botID: botID) ?? []
         let livePlans = livePlans(from: botPlans)
+        let primaryPlanID = hasPendingApprovals ? nil : livePlans.first {
+            $0.status == .waiting && $0.approvalID != nil && $0.argumentHash != nil
+        }?.id
         let tasks = visibleTasks()
         let latestUserJobSeq: [String: Int] = conversation.messages.reduce(into: [:]) { result, message in
             guard message.isFromUser, let jobID = message.jobID else { return }
@@ -613,7 +622,8 @@ private struct MessageList: View {
                             },
                             onStop: {
                                 try await workspace.cancelTask(plan.taskID)
-                            }
+                            },
+                            isKeyboardPrimary: plan.id == primaryPlanID
                         )
                         .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
                     }
@@ -1178,7 +1188,7 @@ private struct MessageRow: View {
             JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { openJob() }
         } else if message.isCliDispatch {
             BotDispatchRow(message: message, workspace: workspace, reply: { item in
-                AgentUI.shared.quotes[item.botId] = QuoteDraft(author: bot?.name ?? "Agent", text: item.question ?? item.title)
+                AgentUI.shared.quotes[item.botId] = QuoteDraft(author: bot?.name ?? "助手", text: item.question ?? item.title)
                 ui.composerFocusTick += 1
             }) { AgentNotifier.shared.onOpenCliSession?($0) }
         } else if message.isJobReport {
@@ -1314,7 +1324,7 @@ private struct MessageRow: View {
             if message.role == "peer" {
                 HStack(spacing: 6) {
                     if let peer { AgentAvatar(appearance: workspace.appearance(peer), size: 22) }
-                    Text("\(peer?.name ?? "Agent") · \(message.kind == "request" ? "发来任务" : "返回结果")").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted)
+                    Text("\(peer?.name ?? "助手") · \(message.kind == "request" ? "发来任务" : "返回结果")").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted)
                 }
                 .padding(.leading, 4)
             }
@@ -1478,12 +1488,12 @@ private struct MessageRow: View {
             Button { if let peer { ui.closeTopic(botID: peer.id); workspace.select(peer.id) } } label: {
                 HStack(spacing: 6) {
                     if let peer { AgentAvatar(appearance: workspace.appearance(peer), size: 20) }
-                    Text(peer?.name ?? "Agent").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground)
+                    Text(peer?.name ?? "助手").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Theme.wash, in: Capsule()).contentShape(Capsule())
             }
-            .buttonStyle(.plain).disabled(peer == nil).accessibilityLabel("打开 \(peer?.name ?? "Agent") 的消息")
+            .buttonStyle(.plain).disabled(peer == nil).accessibilityLabel("打开 \(peer?.name ?? "助手") 的消息")
             if let at = message.createdAt {
                 Text(TimeFormat.formatTime(at)).font(Theme.font(10)).foregroundStyle(Theme.muted)
                     .help(at.formatted(date: .numeric, time: .standard))
@@ -1495,10 +1505,10 @@ private struct MessageRow: View {
     private var repliedCard: some View {
         AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
+                Text(bot?.name ?? "助手").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
                 FoldedReply(
                     content: message.content,
-                    recipient: peer?.name ?? "Agent",
+                    recipient: peer?.name ?? "助手",
                     pending: false,
                     handoffTaskID: message.role == "assistant" ? message.taskID : nil
                 )
@@ -1568,8 +1578,8 @@ private struct StreamingReply: View {
             if link != nil {
                 AssistantFrame(workspace: workspace, bot: bot, showAvatar: true, avatarLift: 0, state: bot.map { workspace.companionState($0.id) } ?? .idle) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
-                        FoldedReply(content: stream.text, recipient: peer?.name ?? "Agent", pending: true, handoffTaskID: stream.taskId)
+                        Text(bot?.name ?? "助手").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
+                        FoldedReply(content: stream.text, recipient: peer?.name ?? "助手", pending: true, handoffTaskID: stream.taskId)
                     }
                 }
             } else {

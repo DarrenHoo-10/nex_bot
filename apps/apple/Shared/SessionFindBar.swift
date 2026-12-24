@@ -85,7 +85,7 @@ struct SessionFindBar: View {
                 Button { onStep(-1) } label: {
                     Image(systemName: "chevron.up").font(.system(size: 11.5, weight: .medium))
                         .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(muted)
@@ -96,7 +96,7 @@ struct SessionFindBar: View {
                 Button { onStep(1) } label: {
                     Image(systemName: "chevron.down").font(.system(size: 11.5, weight: .medium))
                         .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(muted)
@@ -107,7 +107,7 @@ struct SessionFindBar: View {
                 Button(action: onClose) {
                     Image(systemName: "xmark").font(.system(size: 11.5, weight: .medium))
                         .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(muted)

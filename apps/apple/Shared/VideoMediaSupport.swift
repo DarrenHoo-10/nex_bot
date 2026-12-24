@@ -261,6 +261,7 @@ struct ChatVideoViewer: View {
         }
         #if os(macOS)
         .frame(minWidth: 640, minHeight: 420)
+        .background(ApprovalKeyShield())
         .onExitCommand(perform: close)
         #else
         .statusBarHidden()

@@ -3,9 +3,10 @@
 // with a status snapshot, and creates an independent worktree for the
 // new-session dialog. Every call is `git --no-optional-locks -C <dir>` with an
 // argument array. Checkout paths refer to the device's filesystem.
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { CLI_BRANCH_LIMIT, CLI_LIMITS, isAbsoluteCwd, isCliBranchName, isGitObjectId, isSafeCliArg } from "../../../shared/cli-agents.ts";
@@ -83,14 +84,15 @@ export class DeviceGit {
 
   /** The status snapshot of `cwd`, or `source: "none"` when it is not a
    * repository. A failing git answers `source: "failed"` with a short reason. */
-  async info(cwd: string, base?: string): Promise<CliGitInfo> {
+  async info(cwd: string, base?: string, fingerprint = false): Promise<CliGitInfo> {
     if (base !== undefined && !isGitObjectId(base)) return { source: "failed", error: "无效的基线提交" };
     let incomplete = false;
     const diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z"];
+    const teamFile = (name: string) => /(?:^|\/)\.nex-team\//.test(name);
     const counts = (rows: string) => {
       let added = 0, removed = 0, files = 0;
       for (const line of rows.split("\0")) {
-        if (!line) continue;
+        if (!line || teamFile(line.replace(/^[^\t]*\t[^\t]*\t/, ""))) continue;
         files++;
         const match = /^(\d+)\t(\d+)\t/.exec(line);
         if (!match) { incomplete = true; continue; } // Binary files have no line counts.
@@ -118,7 +120,8 @@ export class DeviceGit {
         base ? this.run(cwd, [...diff, base, "HEAD", "--"]).catch(() => undefined) : undefined,
       ]);
       if (!head && !branch) return { source: "none" };
-      const entries = changes?.split("\0").filter(Boolean);
+      const rawEntries = changes?.split("\0").filter(Boolean);
+      const entries = rawEntries?.filter(entry => !teamFile(entry.slice(3)));
       const work = stats === undefined ? undefined : counts(stats);
       const committed = committedStats === undefined ? undefined : counts(committedStats);
       if (!entries || !work || (base && !committed)) incomplete = true;
@@ -131,8 +134,26 @@ export class DeviceGit {
         const resolvedCommon = pathApi.isAbsolute(commonRaw) ? pathApi.normalize(commonRaw) : pathApi.resolve(worktree, commonRaw);
         if (/^\.git$/i.test(pathApi.basename(resolvedCommon))) project = pathApi.dirname(resolvedCommon);
       }
+      // Only gate transitions request this. Keep patches on the device. Bound untracked probes
+      // and never open their contents (a worktree may contain secrets, symlinks or special files).
+      let marker: string | undefined;
+      if (fingerprint && rawEntries && head) {
+        const untracked = rawEntries.filter(e => e.startsWith("?? "));
+        if (untracked.length <= 500) {
+          try {
+            const patch = await this.run(cwd, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "HEAD", "--"]);
+            const digest = createHash("sha256").update(JSON.stringify([head, changes, patch]));
+            for (const entry of untracked) {
+              const meta = await lstat(pathApi.join(worktree, entry.slice(3)));
+              digest.update(JSON.stringify([meta.size, meta.mtimeMs, meta.ctimeMs]));
+            }
+            marker = digest.digest("hex");
+          } catch { /* Older devices and oversized patches fall back to the summary marker. */ }
+        }
+      }
       return {
         source: "worktree",
+        ...(marker && { fingerprint: marker }),
         worktree,
         ...(project ? { project } : {}),
         branch: branch.trim() || "分离 HEAD",

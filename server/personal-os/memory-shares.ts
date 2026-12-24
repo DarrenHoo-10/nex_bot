@@ -115,7 +115,7 @@ export function sharedPrompt(store: CoreStore, group: ChatGroup, budget = SHARED
   let remaining = budget;
   for (const doc of grantedTo(store, group)) {
     const open = `<document id="${String(doc.id)}" title=${JSON.stringify(String(doc.title))}>`, content = String(doc.content).trim().replace(/<(?=\/?document\b)/gi, '‹');
-    const more = '…（未完，用 memory.read 传这个 id 查看全文）', room = remaining - tokens(open) - tokens(more) - 20;
+    const more = '…（未完，用 memory.open 传这个 id 查看全文）', room = remaining - tokens(open) - tokens(more) - 20;
     const body = room < 100 ? '' : clipTokens(content, room);
     const part = `${open}\n${body}${body.length < content.length ? more : ''}\n</document>`;
     parts.push(part);
