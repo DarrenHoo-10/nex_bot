@@ -32,18 +32,34 @@ struct PhoneTaskList: View {
     private var currentBoard: CliBoard {
         guard phone else { return board }
         var snapshot = board
-        let live = nav.inbox.items + nav.inbox.later
+        let ready = model.waitingReady
+        let live = (nav.inbox.items + nav.inbox.later).filter { item in
+            guard ready else { return true }
+            let row = item.board
+            switch row.kind {
+            case .request: return true
+            case .error: return model.attention(for: row.sessionKey)?.phase == .error
+            case .decide:
+                let view = model.attention(for: row.sessionKey)
+                return view?.phase == .decide && view?.dispatch?.status == .needsUser && view?.dispatch?.id == row.dispatchId
+            }
+        }
+        // An obsolete needsUser dispatch must not return as a separate action
+        // when its old waiting row is filtered out.
+        if ready {
+            let decisions = Set(live.compactMap { $0.board.dispatchId })
+            snapshot.dispatches.removeAll { $0.status == .needsUser && !decisions.contains($0.id) }
+        }
         let ids = Set(live.map(\.id))
         // A board snapshot can precede its socket card. Keep that row navigable
         // without authorizing a board summary or reviving a known closed request.
         let unmatched = board.waiting.filter { row in
             guard !ids.contains(row.id) else { return false }
-            if model.connected && model.loaded {
+            if model.waitingReady {
+                // Ready attention entries have already been merged into live.
+                if row.kind == .decide || row.kind == .error || row.id.hasPrefix("waiting:") { return false }
                 guard let session = model.session(for: row.sessionKey), session.online, !model.isArchived(session),
                       model.workbenchMeta(for: row.sessionKey)?.archived != true, !model.isDeleted(session) else { return false }
-                if row.id == "waiting:" + row.sessionKey {
-                    guard session.state == .waiting, model.requests.pending(row.sessionKey, now: model.now).isEmpty else { return false }
-                }
             }
             guard let requestID = row.requestId else { return true }
             return !model.cards(row.sessionKey).contains { $0.id == requestID }
@@ -100,7 +116,10 @@ struct PhoneTaskList: View {
         }
         .id(tab)
         .scrollBounceBehavior(.always)
-        .refreshable { await model.refreshBoard() }
+        .refreshable {
+            if phone && model.connected && !model.waitingReady { await model.refresh() }
+            await model.refreshBoard()
+        }
         .onChange(of: nav.inbox.current == nil) { _, closed in
             if closed, let id = nav.inbox.focus, rows.waiting.contains(where: { $0.id == id }) {
                 focusedRow = id
@@ -108,7 +127,7 @@ struct PhoneTaskList: View {
             }
         }
         .sheet(item: $decision) { dispatch in
-            if let live = rows.waiting.first(where: { $0.dispatchId == dispatch.id }),
+            if model.waitingReady, let live = rows.waiting.first(where: { $0.dispatchId == dispatch.id }),
                let current = rows.decisionDispatches[live.id] {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -123,9 +142,12 @@ struct PhoneTaskList: View {
                                 if !Task.isCancelled { armedDecision = current }
                             }
                         WaitingLinks {
-                            Button("稍后") {
-                                if let value = nav.inbox.items.first(where: { $0.id == live.id }) { nav.inbox.deferItem(value) }
-                                decision = nil
+                            if let value = nav.inbox.items.first(where: { $0.id == live.id }), model.waitingReady {
+                                Button("稍后") {
+                                    guard nav.inbox.items.contains(value) else { return }
+                                    nav.inbox.deferItem(value)
+                                    decision = nil
+                                }
                             }
                             Button("打开会话") { decision = nil; open(live.sessionKey) }
                         }
@@ -134,6 +156,7 @@ struct PhoneTaskList: View {
                 .presentationDetents([.medium, .large])
             }
         }
+        .onChange(of: model.waitingReady) { _, ready in if !ready { decision = nil } }
         .onChange(of: rows.waiting) { _, items in
             if let decision, !items.contains(where: { $0.dispatchId == decision.id }) { self.decision = nil }
         }
@@ -143,8 +166,8 @@ struct PhoneTaskList: View {
         let live = nav.inbox.items.first { $0.id == row.id }
         let name = live?.name(model, workspace) ?? row.sessionTitle
         return Button {
-            if let dispatch { armedDecision = nil; decision = dispatch }
-            else if let live { nav.inbox.show(live, nav: nav, fromBoard: open) }
+            if let dispatch, live != nil, model.waitingReady { armedDecision = nil; decision = dispatch }
+            else if let live, model.waitingReady || live.approval != nil { nav.inbox.show(live, nav: nav, fromBoard: open) }
             else { open(row.sessionKey) }
         } label: {
             PhoneWaitingRow(name: name, time: CliBoard.relativeTime(row.since, now: PhoneWaitingInbox.now),
@@ -155,7 +178,9 @@ struct PhoneTaskList: View {
         .accessibilityFocused($focusedRow, equals: row.id)
         .contextMenu {
             if live?.approval == nil { sessionMenu(row.sessionKey) }
-            if let live { Button("稍后") { nav.inbox.deferItem(live) } }
+            if let live, live.approval != nil || model.waitingReady {
+                Button("稍后") { if nav.inbox.items.contains(live) { nav.inbox.deferItem(live) } }
+            }
         }
     }
 
@@ -328,7 +353,7 @@ struct PhoneTaskList: View {
     }
 
     @ViewBuilder private func dispatchActions(_ dispatch: CliBoardDispatch) -> some View {
-        if dispatch.isOpen {
+        if dispatch.isOpen && (!phone || model.waitingReady) {
             HStack(spacing: 10) {
                 action("取消派活", destructive: true) { cancel(dispatch) }
                 if dispatch.status == .needsUser {

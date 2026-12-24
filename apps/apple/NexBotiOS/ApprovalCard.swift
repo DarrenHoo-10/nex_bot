@@ -9,6 +9,7 @@ struct ApprovalCard: View {
     var jobTitle: String? = nil
     var embeddedInSheet = false
     var phone: WaitingActions?
+    var plan: NexBotPlan?
     let decide: (ToolApprovalDecision) async throws -> Void
     @State private var failure = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -40,7 +41,7 @@ struct ApprovalCard: View {
 
     private func phoneContent(_ actions: WaitingActions) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if approval.isPlanProposal, let plan = NexBotPlan.fromApproval(approval) {
+            if approval.isPlanProposal, let plan = plan ?? NexBotPlan.fromApproval(approval) {
                 NexBotPlanCard(plan: plan, onDecide: { allow in
                     actions.busy(true)
                     defer { actions.busy(false) }

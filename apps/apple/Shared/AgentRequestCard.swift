@@ -939,7 +939,7 @@ struct AgentRequestCard: View {
         cancelPendingAdvance()
         #if os(iOS)
         if let phone {
-            guard model.requests.pending(request.key, now: PhoneWaitingInbox.now).contains(where: { $0.view == request }),
+            guard model.waitingReady, model.requests.pending(request.key, now: PhoneWaitingInbox.now).contains(where: { $0.view == request }),
                   request.expiresAt > PhoneWaitingInbox.now,
                   request.kind != .permission || decision != .allow ||
                     request.permissionContent.canAllow(inConversation: phone.inConversation, always: always) else { return }
@@ -962,6 +962,11 @@ struct AgentRequestCard: View {
             } catch {
                 let message = CliAgentsModel.answerErrorText(error)
                 self.error = message
+                #if os(iOS)
+                if (decision == .discuss || decision == .skip) && CoreError.wrap(error).code == "unknown" {
+                    phone?.guidanceFailed()
+                }
+                #endif
                 if (decision == .discuss || decision == .skip || request.tool == "request_user_input_async"), CoreError.wrap(error).code == "unknown" {
                     onGuidanceError?(message)
                 }
@@ -987,19 +992,17 @@ private extension AgentRequestCard {
                         if !Task.isCancelled { armedStep = step }
                     }
             } else if request.kind == .permission {
-                let content = request.permissionContent
+                let content = actions.permission ?? request.permissionContent
                 WaitingHeading(title: request.permissionHeading)
                 PhonePermissionView(content: content, reason: request.reviewReason, limit: actions.limit,
                                     inConversation: actions.inConversation, deny: { submit(.deny) },
                                     allow: { submit(.allow) }, open: actions.open)
-                if !content.incomplete {
-                    WaitingLinks {
-                        Button("稍后", action: actions.later)
-                        Button("打开会话", action: actions.open)
-                        Button("先聊两句") { submit(.discuss) }
-                        if request.offersAlways {
-                            Button("本会话都允许") { submit(.allow, always: true) }
-                        }
+                WaitingLinks {
+                    Button("稍后", action: actions.later)
+                    if !content.incomplete { Button("打开会话", action: actions.open) }
+                    Button("先聊两句") { submit(.discuss) }
+                    if !content.incomplete && request.offersAlways {
+                        Button("本会话都允许") { submit(.allow, always: true) }
                     }
                 }
             } else {
@@ -1017,8 +1020,16 @@ private extension AgentRequestCard {
         let custom = selection[index]?.contains(CliRequestStore.otherChoice) == true
         let canAdvance = CliRequestStore.questionAnswered(entry, index: index, selection: selection, other: other)
         let complete = CliRequestStore.answersComplete(questions, selection, other: other)
-        let direct = !multi && !entry.multiSelect
+        let terminal = request.tool == "TerminalPrompt"
+        let direct = !terminal && !multi && !entry.multiSelect
+        let confirm = {
+            guard armedStep == index, busy == nil else { return }
+            if index < questions.count - 1 {
+                if canAdvance || entry.optional { goToStep(index + 1, total: questions.count) }
+            } else if complete { submit(.allow) }
+        }
         return VStack(alignment: .leading, spacing: 0) {
+            WaitingQuestionLabel(header: entry.header, optional: entry.optional)
             WaitingHeading(title: (multi ? "\(index + 1)/\(questions.count)  " : "") + entry.question
                            + (entry.multiSelect ? "（可多选）" : ""))
             VStack(spacing: 8) {
@@ -1046,6 +1057,11 @@ private extension AgentRequestCard {
                 if custom || entry.options.isEmpty {
                     TextField("输入回复…", text: otherBinding(index), axis: .vertical)
                         .font(Theme.font(15)).lineLimit(1...5)
+                        .onKeyPress(.return, phases: .down) { press in
+                            guard press.modifiers.isEmpty else { return .ignored }
+                            confirm()
+                            return .handled
+                        }
                         .padding(14).background(Theme.inset, in: RoundedRectangle(cornerRadius: 14))
                 }
             }
@@ -1058,10 +1074,12 @@ private extension AgentRequestCard {
                 }
                 if index > 0 { Button("上一题") { goToStep(index - 1, total: questions.count) } }
                 if index < questions.count - 1 {
-                    Button(entry.optional && !canAdvance ? "跳过本题" : "下一题") { goToStep(index + 1, total: questions.count) }
+                    Button(entry.optional && !canAdvance ? "跳过本题" : "下一题", action: confirm)
+                        .keyboardShortcut(.defaultAction)
                         .disabled(!canAdvance && !entry.optional)
                 } else if !direct || custom || entry.options.isEmpty || complete {
-                    Button("提交") { submit(.allow) }.disabled(!complete).foregroundStyle(complete ? Theme.brand : Theme.muted)
+                    Button(terminal ? "确认" : "提交", action: confirm)
+                        .keyboardShortcut(.defaultAction).disabled(!complete).foregroundStyle(complete ? Theme.brand : Theme.muted)
                 }
                 Button("稍后", action: actions.later)
                 Button("打开会话", action: actions.open)

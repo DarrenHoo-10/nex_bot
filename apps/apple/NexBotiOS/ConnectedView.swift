@@ -30,6 +30,7 @@ private struct ConnectedWorkspace: View {
         self.model = model
         self.workspace = workspace
         let agents = CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope })
+        agents.tracksWaitingSnapshot = AgentSessionLayout.isPhone
         agents.setNotifications(false, persist: false)
         _agents = State(initialValue: agents)
         _nav = State(initialValue: Navigation(workspace: workspace, agents: agents))

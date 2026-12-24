@@ -7,7 +7,32 @@ final class PhoneWaitingInbox {
     var current: WaitingItem?
     var opening: WaitingItem?
     var first: WaitingItem?
-    var items: [WaitingItem] = []
+    var items: [WaitingItem] = [] {
+        didSet {
+            let next = Dictionary(grouping: items) { item in
+                if let approval = item.approval { return "bot:" + approval.botID }
+                return "agent:" + item.board.sessionKey
+            }
+            for (key, row) in rows { row.update(next[key]?.first?.line) }
+            byOwner = next
+        }
+    }
+    @ObservationIgnored private var byOwner: [String: [WaitingItem]] = [:]
+    @ObservationIgnored private var rows: [String: Row] = [:]
+    @ObservationIgnored let cache = WaitingRequestCache()
+
+    @Observable fileprivate final class Row {
+        var line: String?
+        init(_ line: String?) { self.line = line }
+        func update(_ next: String?) { if next != line { line = next } }
+    }
+
+    func line(for owner: String) -> String? {
+        if let row = rows[owner] { return row.line }
+        let row = Row(byOwner[owner]?.first?.line)
+        rows[owner] = row
+        return row.line
+    }
     var later: [WaitingItem] = []
     var snoozed: [String: CliBoardWaitingSnooze.Entry] = [:]
     var scope: String?
@@ -28,7 +53,9 @@ final class PhoneWaitingInbox {
                 notification = nil
             }
             workspaceScope = nextWorkspace
+            cache.clear()
             items = []
+            rows.removeAll()
             later = []
             feedback = nil
             focus = nil
@@ -64,6 +91,20 @@ final class PhoneWaitingInbox {
     func restore(_ id: String) {
         snoozed.removeValue(forKey: id)
         CliBoardWaitingSnooze.save(snoozed, scope: scope, now: Self.now)
+    }
+
+    func showPermission(key: CliSessionKey, id: String, nav: Navigation, fallback: (CliSessionKey) -> Void) {
+        if let deferred = later.first(where: { $0.request?.key == key && $0.request?.id == id && $0.request?.kind == .permission }) {
+            restore(deferred.id)
+            current = deferred
+            boardOpen = nil
+            return
+        }
+        guard let item = items.first(where: { $0.request?.key == key && $0.request?.id == id && $0.request?.kind == .permission }) else {
+            fallback(key)
+            return
+        }
+        show(item, nav: nav)
     }
 
     func show(_ item: WaitingItem, nav: Navigation, fromBoard: ((CliSessionKey) -> Void)? = nil) {
@@ -120,6 +161,44 @@ extension WaitingItem {
     }
 }
 
+/// Bound to live requests, including snoozed ones. A same-ID change of
+/// payload invalidates the cached preview even when its timestamp is reused.
+@MainActor final class WaitingRequestCache {
+    private struct Key: Hashable {
+        let id: String
+        let issued: Int
+        init(_ request: CliRequest) { id = request.id; issued = request.createdAt }
+    }
+    private var items: [Key: WaitingItem] = [:]
+    private var permissions: [Key: PermissionContent] = [:]
+
+    func item(_ request: CliRequest) -> WaitingItem {
+        let key = Key(request)
+        if let value = items[key], value.request == request { return value }
+        let value = WaitingItem(request)
+        items[key] = value
+        permissions[key] = nil
+        return value
+    }
+
+    func content(_ request: CliRequest) -> PermissionContent {
+        let key = Key(request)
+        _ = item(request)
+        if let value = permissions[key] { return value }
+        let value = request.permissionContent
+        permissions[key] = value
+        return value
+    }
+
+    func keep(_ active: [WaitingItem]) {
+        let keys = Set(active.compactMap { $0.request.map(Key.init) })
+        items = items.filter { keys.contains($0.key) }
+        permissions = permissions.filter { keys.contains($0.key) }
+    }
+
+    func clear() { items.removeAll(); permissions.removeAll() }
+}
+
 struct WaitingBarHost: View {
     let agents: CliAgentsModel
     let workspace: WorkspaceStore
@@ -152,7 +231,7 @@ struct WaitingBarHost: View {
                     .transition(.opacity)
             }
             PhoneListSwitch(agent: tab == .agent, unread: unread,
-                            waiting: item == nil ? inbox.items.count + inbox.later.count : 0) { agent in
+                            waiting: item == nil && tab != .agent ? (inbox.items + inbox.later).filter { $0.approval == nil }.count : 0) { agent in
                 if agent != (tab == .agent) { nav.selectTab(agent ? .agent : .bot) }
             }
             .chatFeedback(.selection, trigger: tab)
@@ -186,6 +265,7 @@ struct PhoneWaitingHost: View {
         let notification: WaitingNotification?
         let agentsReady: Bool
         let botsReady: Bool
+        let freshNotification: CliRequest?
         let queue: WaitingQueue
     }
 
@@ -196,16 +276,24 @@ struct PhoneWaitingHost: View {
         let core = workspace.sync?.coreId ?? (scope == inbox.workspaceScope ? inbox.scope : nil)
         let sameScope = scope == inbox.workspaceScope && core == inbox.scope
         let previous = sameScope ? inbox.items + inbox.later : []
-        let agentsReady = agents.connected && agents.loaded
+        let agentsReady = agents.waitingReady
         let botsReady = workspace.state != nil
-        let live = agentsReady && sameScope
+        var live = agentsReady && sameScope
             ? WaitingQueue.agentItems(sessions: agents.sessions, workbench: agents.workbenchMeta,
                                       deleted: agents.deletedKeys, requests: agents.requests,
-                                      attention: agents.attention, now: now)
+                                      attention: agents.attention, now: now, makeItem: inbox.cache.item)
             : previous.filter { $0.approval == nil }
+        var fresh: CliRequest?
+        if !agentsReady && sameScope, let target = inbox.notification,
+           let key = target.key, let id = target.requestID,
+           let request = agents.freshWaitingRequest(key: key, id: id, now: now) {
+            fresh = request
+            live.removeAll { $0.request?.id == id }
+            live.append(inbox.cache.item(request))
+        }
         let approvals = botsReady && sameScope ? workspace.approvals : previous.compactMap(\.approval)
         return Snapshot(workspace: scope, core: core, scoped: sameScope, notification: inbox.notification,
-                        agentsReady: agentsReady, botsReady: botsReady,
+                        agentsReady: agentsReady, botsReady: botsReady, freshNotification: fresh,
                         queue: WaitingQueue(agents: live, approvals: approvals, snoozed: inbox.snoozed, now: now))
     }
     private var inbox: PhoneWaitingInbox { nav.inbox }
@@ -238,6 +326,7 @@ struct PhoneWaitingHost: View {
                 return
             }
             let next = value.queue
+            inbox.cache.keep(next.items + next.later)
             if !next.items.isEmpty || (inbox.feedback == .deferred && next.later.isEmpty) {
                 inbox.feedback = nil
             }
@@ -277,9 +366,16 @@ struct PhoneWaitingHost: View {
     }
 
     private func resolveNotification(_ state: Snapshot) {
-        guard let target = state.notification, target == inbox.notification,
-              target.key != nil ? state.agentsReady : state.botsReady else { return }
-        guard let match = target.match(in: inbox.items) else {
+        guard let target = state.notification, target == inbox.notification else { return }
+        let ready = target.key != nil ? state.agentsReady : state.botsReady
+        // Include later items when checking uniqueness. A deferred request
+        // should never redirect an old notification to a different live one.
+        let candidate = target.match(in: inbox.items + inbox.later)
+        let match = candidate.flatMap { inbox.items.contains($0) ? $0 : nil }
+        if !ready {
+            guard let fresh = state.freshNotification, fresh == match?.request else { return }
+        }
+        guard let match else {
             if let key = target.key {
                 inbox.notification = nil
                 nav.selectTab(.agent, target: key)

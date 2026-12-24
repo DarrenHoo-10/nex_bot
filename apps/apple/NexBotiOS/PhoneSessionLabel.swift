@@ -162,16 +162,8 @@ extension AgentSessionList {
         }
 
         private var pendingLine: String? {
-            guard AgentSessionLayout.isPhone, session.online, !model.isArchived(session), !model.isDeleted(session) else { return nil }
-            let cards = model.cards(session.key).filter { model.cardState($0) == .pending }
-            for card in cards.sorted(by: { $0.view.createdAt < $1.view.createdAt }) {
-                let item = WaitingItem(card.view)
-                if nav?.inbox.isDeferred(item) != true { return item.line }
-            }
-            guard let view = model.attention(for: session.key),
-                  let item = WaitingItem(view, waitingSession: cards.isEmpty ? session : nil),
-                  nav?.inbox.isDeferred(item) != true else { return nil }
-            return item.line
+            guard AgentSessionLayout.isPhone else { return nil }
+            return nav?.inbox.line(for: "agent:" + session.key)
         }
 
         private var avatar: some View {

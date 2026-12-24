@@ -875,11 +875,7 @@ struct ContactRow: View {
 
     private var pendingApproval: String? {
         guard AgentSessionLayout.isPhone else { return nil }
-        for approval in workspace.approvals where approval.botID == bot.id {
-            let item = WaitingItem(approval)
-            if nav?.inbox.isDeferred(item) != true { return item.line }
-        }
-        return nil
+        return nav?.inbox.line(for: "bot:" + bot.id)
     }
 
     // A snapshot re-evaluates every row; the last message rarely changed and stripping its Markdown takes nine regexes.

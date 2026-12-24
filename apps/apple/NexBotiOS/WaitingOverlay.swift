@@ -4,10 +4,12 @@ import NexClientKit
 struct WaitingActions {
     let limit: CGFloat
     let inConversation: Bool
+    let permission: PermissionContent?
     let later: () -> Void
     let open: () -> Void
     let busy: (Bool) -> Void
     let answered: () -> Void
+    let guidanceFailed: () -> Void
 }
 
 /// The presented identity is independent of the queue head. A content change,
@@ -29,7 +31,9 @@ struct WaitingOverlay: View {
     @State private var completed: WaitingItem?
     @State private var remote: WaitingItem?
     @State private var discussed: WaitingItem?
+    @State private var guidanceFailure: WaitingItem?
 
+    private var ready: Bool { item.approval != nil ? workspace.connection == .connected : agents.waitingReady }
     private var live: Bool { items.contains(item) }
     private var busy: Bool { submitting == item }
 
@@ -44,10 +48,12 @@ struct WaitingOverlay: View {
                                  remaining: items.filter { $0.id != item.id }.count, dismiss: close) {
                     item.avatar(workspace, size: 34)
                 } content: {
-                    if live || busy {
+                    if guidanceFailure == item {
+                        WaitingGuidanceFailure { open(false) }
+                    } else if !ready || live || busy {
                         card(limit: proxy.size.height * 0.4)
-                            .allowsHitTesting(armed == item && live && !busy)
-                            .disabled(armed != item || !live || busy)
+                            .allowsHitTesting(armed == item && ready && live && !busy)
+                            .disabled(armed != item || !ready || !live || busy)
                     } else {
                         WaitingHeading(title: result)
                     }
@@ -78,7 +84,7 @@ struct WaitingOverlay: View {
             advance()
         }
         .onChange(of: remote) { _, finished in
-            guard finished == item else { return }
+            guard finished == item, ready, !live, guidanceFailure != item else { return }
             remote = nil
             advance()
         }
@@ -87,8 +93,8 @@ struct WaitingOverlay: View {
             discussed = nil
             open(true)
         }
-        .task(id: !live && !busy ? item : nil) {
-            guard !live && !busy else { return }
+        .task(id: ready && !live && !busy && guidanceFailure != item ? item : nil) {
+            guard ready && !live && !busy && guidanceFailure != item else { return }
             try? await Task.sleep(for: .seconds(1))
             if !Task.isCancelled { remote = item }
         }
@@ -109,19 +115,20 @@ struct WaitingOverlay: View {
     }
 
     @ViewBuilder private func card(limit: CGFloat) -> some View {
-        let actions = WaitingActions(limit: limit, inConversation: inConversation, later: {
+        let permission = item.request.flatMap { $0.kind == .permission ? nav.inbox.cache.content($0) : nil }
+        let actions = WaitingActions(limit: limit, inConversation: inConversation, permission: permission, later: {
             nav.inbox.deferItem(item)
             advance()
         }, open: { open(false) }, busy: { active in
             if active { submitting = item }
             else if submitting == item { submitting = nil }
-        }, answered: { completed = item })
+        }, answered: { completed = item }, guidanceFailed: { guidanceFailure = item })
         if let request = item.request {
             AgentRequestCard(model: agents, record: CliRequestRecord(view: request), isModal: true,
                              onDiscuss: { discussed = item }, phone: actions)
         } else if let approval = item.approval {
-            ApprovalCard(approval: approval, phone: actions) { decision in
-                guard workspace.approvals.contains(approval),
+            ApprovalCard(approval: approval, phone: actions, plan: workspace.state?.plan(for: approval)) { decision in
+                guard workspace.connection == .connected, workspace.approvals.contains(approval),
                       (approval.row.int("expires_at") ?? Int.max) > PhoneWaitingInbox.now else { return }
                 try await workspace.decide(approval, decision: decision)
                 if decision == .discuss { discussed = item }
@@ -136,7 +143,8 @@ struct ConversationWaitingOverlay: View {
     let agents: CliAgentsModel
     let workspace: WorkspaceStore
     let candidates: [WaitingItem]
-    let minimize: (Bool) -> Void
+    var preferredID: String?
+    let minimize: (WaitingItem, Bool) -> Void
     @State private var selected: WaitingItem?
     private struct Selection: Equatable {
         let items: [WaitingItem]
@@ -151,10 +159,10 @@ struct ConversationWaitingOverlay: View {
             if let current = selected, nav.inbox.current == nil {
                 WaitingOverlay(agents: agents, workspace: workspace, item: current, items: items, inConversation: true, close: {
                     selected = nil
-                    minimize(false)
+                    minimize(current, false)
                 }, next: { selected = $0 }, open: { discuss in
                     selected = nil
-                    minimize(discuss)
+                    minimize(current, discuss)
                 })
             }
         }
@@ -167,12 +175,12 @@ struct ConversationWaitingOverlay: View {
                     selected = target
                 } else {
                     selected = nil
-                    minimize(false)
+                    minimize(target, false)
                 }
             } else if let selected {
                 if let updated = values.first(where: { $0.id == selected.id }) { self.selected = updated }
             } else {
-                selected = values.first
+                selected = values.first { $0.request?.id == preferredID } ?? values.first
             }
         }
     }

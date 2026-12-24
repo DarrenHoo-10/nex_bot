@@ -1846,6 +1846,7 @@ struct AgentSessionDetail: View {
     @State private var discussionFocusRequest = 0
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
+    @State private var reopenedRequestID: String?
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var actionError = ""
     #if os(iOS)
@@ -2523,13 +2524,32 @@ struct AgentSessionDetail: View {
         let phoneTerminalVisible = !usesSidePane && attach && terminalMounted && sidePaneOpen && sidePaneMode == .terminal
         let phoneExecutionVisible = !usesSidePane && executionTarget != nil
         #endif
-        let visibleCards: [CliRequestRecord] = pendingCards.isEmpty
-            ? cards
-            : [pendingCards[0]] + cards.filter { model.cardState($0) != .pending && $0.view.kind == .secretReveal }
-        let activeModalCard: CliRequestRecord? = visibleCards.first { record in
-            model.cardState(record) == .pending && record.view.kind != .secretFill && record.view.kind != .secretReveal
+        let activeModalCard: CliRequestRecord?
+        let visibleModalCount: Int
+        let inlineCards: [CliRequestRecord]
+        #if os(iOS)
+        let phoneCards = WaitingSessionCards(pendingCards, snoozed: phoneNavigation?.inbox.snoozed ?? [:], now: PhoneWaitingInbox.now)
+        #endif
+        if AgentSessionLayout.isPhone {
+            #if os(iOS)
+            visibleModalCount = phoneCards.modal.count
+            activeModalCard = phoneCards.selected(minimizedRequestID ?? reopenedRequestID)
+            inlineCards = phoneCards.secrets + cards.filter {
+                model.cardState($0) != .pending && ($0.view.kind == .secretReveal || model.cardState($0) == .expired)
+            }
+            #else
+            visibleModalCount = 0
+            activeModalCard = nil
+            inlineCards = []
+            #endif
+        } else {
+            visibleModalCount = pendingCards.count
+            let visible = pendingCards.isEmpty ? cards
+                : [pendingCards[0]] + cards.filter { model.cardState($0) != .pending && $0.view.kind == .secretReveal }
+            let modal = visible.first { model.cardState($0) == .pending && $0.view.kind != .secretFill && $0.view.kind != .secretReveal }
+            activeModalCard = modal
+            inlineCards = visible.filter { $0.view.id != modal?.view.id }
         }
-        let inlineCards = visibleCards.filter { $0.view.id != activeModalCard?.view.id }
         let modalMinimized = activeModalCard.map { minimizedRequestID == $0.view.id } ?? false
         #if os(iOS)
         let contextPanelBlocked = sessionInfoOpen
@@ -2711,6 +2731,7 @@ struct AgentSessionDetail: View {
                                     model.dismissRequests(requestKey, ids: [record.view.id])
                                 }
                             )
+                            .disabled(AgentSessionLayout.isPhone && !model.waitingReady && model.cardState(record) == .pending)
                         }
                     }
                     .frame(maxWidth: 740)
@@ -2723,8 +2744,9 @@ struct AgentSessionDetail: View {
             if let activeModalCard, modalMinimized {
                 AgentRequestMinimizedBar(
                     record: activeModalCard,
-                    queueCount: pendingCards.count
+                    queueCount: visibleModalCount
                 ) {
+                    reopenedRequestID = activeModalCard.id
                     minimizedRequestID = nil
                 }
                 .frame(maxWidth: 740)
@@ -2872,9 +2894,9 @@ struct AgentSessionDetail: View {
            !modalMinimized || phoneNavigation?.inbox.opening?.request?.key == key {
             ConversationWaitingOverlay(
                 agents: model, workspace: workspace,
-                candidates: pendingCards.map { WaitingItem($0.view) }.filter { !$0.board.isSecretRequest }
-            ) { discuss in
-                minimizedRequestID = pendingCards.first?.id
+                candidates: phoneCards.modal.map { WaitingItem($0.view) }, preferredID: reopenedRequestID
+            ) { item, discuss in
+                minimizedRequestID = item.request?.id
                 if discuss { discussionFocusRequest += 1 }
             }
             .onAppear { minimizedRequestID = nil }
@@ -3268,7 +3290,7 @@ struct AgentSessionDetail: View {
             onCancel: { try await model.cancelTeam($0) },
             onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) },
             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
-            permissionDetail: { model.permissionDetail($0, $1) },
+            permissionRequest: { model.permissionRequest($0, $1) },
             onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
             deviceName: { model.device($0)?.name },
             embedded: embedded
@@ -3509,7 +3531,7 @@ struct AgentSessionDetail: View {
                             onCancel: { try await model.cancelTeam($0) },
                             onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) },
                             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
-                            permissionDetail: { model.permissionDetail($0, $1) },
+                            permissionRequest: { model.permissionRequest($0, $1) },
                             onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
                             deviceName: { model.device($0)?.name }
                         )

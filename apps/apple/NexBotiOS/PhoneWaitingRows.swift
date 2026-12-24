@@ -102,7 +102,7 @@ struct PhoneListSwitch: View {
                 Text(isAgent ? "Agent" : "Bot")
                     .font(Theme.font(14 * min(scale, 1.3), weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? Theme.ink : Theme.muted)
-                if (isAgent || !selected) && count > 0 {
+                if !selected && count > 0 {
                     Text(count > 99 ? "99+" : "\(count)").font(Theme.font(12, weight: .semibold))
                         .foregroundStyle(isAgent ? Theme.card : Theme.primaryForeground)
                         .padding(.horizontal, 4).frame(minWidth: 18, minHeight: 18)

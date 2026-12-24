@@ -349,6 +349,9 @@ private struct StopCollaboration: View {
 }
 
 private struct BotCollaborationAsk: View {
+    #if os(iOS)
+    @Environment(Navigation.self) private var nav: Navigation?
+    #endif
     let request: CliRequest
     let who: String?
     let workspace: WorkspaceStore
@@ -362,7 +365,12 @@ private struct BotCollaborationAsk: View {
         VStack(alignment: .leading, spacing: 10) {
             (Text(who.map { $0 + " " } ?? "").foregroundColor(Theme.approval) + Text(request.inlineTitle))
                 .font(Theme.font(14, weight: .semibold))
-            if let detail = request.inlineDetail {
+            if request.kind == .permission && !AgentSessionLayout.isPhone {
+                if let detail = request.detail {
+                    Text(verbatim: detail).font(.caption.monospaced()).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if let detail = request.inlineDetail {
                 Text(detail).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.muted).lineLimit(6)
             }
             ViewThatFits(in: .horizontal) {
@@ -377,9 +385,19 @@ private struct BotCollaborationAsk: View {
     }
 
     @ViewBuilder private var buttons: some View {
-        if let choices = request.inlineChoices {
+        if AgentSessionLayout.isPhone && (request.kind == .permission || request.tool == "TerminalPrompt") {
+            CollaborationChoice(title: "去处理", primary: true) {
+                #if os(iOS)
+                if let nav, request.kind == .permission {
+                    nav.inbox.showPermission(key: request.key, id: request.id, nav: nav, fallback: open)
+                } else { open(request.key) }
+                #endif
+            }
+        } else if let choices = request.inlineChoices {
             ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
-                CollaborationChoice(title: choice.label, primary: chosen.map { $0 == choice.label } ?? (index == request.primaryChoice), chosen: chosen == choice.label) { answer(choice) }
+                if request.kind != .permission || choice.decision != .allow || request.permissionContent.canAllow(inConversation: false) {
+                    CollaborationChoice(title: choice.label, primary: chosen.map { $0 == choice.label } ?? (index == request.primaryChoice), chosen: chosen == choice.label) { answer(choice) }
+                }
             }
         } else {
             CollaborationChoice(title: "去处理", primary: true) { open(request.key) }
