@@ -178,6 +178,19 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     document.addEventListener("click",closeOutside,true);
     return ()=>document.removeEventListener("click",closeOutside,true);
   },[teamOpen]);
+  useEffect(()=>{
+    if(!teamOpen&&!workspaceOpen)return;
+    const onKeyDown=(event:KeyboardEvent)=>{
+      // A menu or dialog above the panel takes Escape first.
+      if(event.key!=="Escape"||event.defaultPrevented||event.isComposing)return;
+      event.preventDefault();
+      const toggle=teamOpen?teamToggle.current:workspaceToggle.current;
+      setTeamOpen(false);setWorkspaceOpen(false);
+      toggle?.focus({preventScroll:true});
+    };
+    document.addEventListener("keydown",onKeyDown);
+    return ()=>document.removeEventListener("keydown",onKeyDown);
+  },[teamOpen,workspaceOpen]);
   // Pending annotations stay local to this client until sent.
   const {notes,update:updateNotes}=useNotes(session.key);
   const composerInput = useRef<HTMLTextAreaElement>(null);

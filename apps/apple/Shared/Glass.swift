@@ -81,6 +81,15 @@ enum ChatFeedback {
 
 extension View {
     /// Apply outside painted backgrounds, inside the button's label.
+    /// Lets a small control answer a full-size touch without moving anything around it.
+    @ViewBuilder func hitSlop() -> some View {
+        #if os(iOS)
+        contentShape(HitSlopShape())
+        #else
+        self
+        #endif
+    }
+
     @ViewBuilder func chatHitTarget() -> some View {
         #if os(iOS)
         frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
@@ -737,3 +746,12 @@ enum RunPresentation {
         }
     }
 }
+
+#if os(iOS)
+/// Full 44pt height, and only a little width so that neighbouring controls keep their own area.
+private struct HitSlopShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path(rect.insetBy(dx: -min(6, max(0, (44 - rect.width) / 2)), dy: -max(0, (44 - rect.height) / 2)))
+    }
+}
+#endif

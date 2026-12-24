@@ -29,7 +29,7 @@
 }
 .lib-path { gap: 8px; white-space: nowrap; }
 .lib-path > button:first-child { flex: none; padding-block: 8px; gap: 5px; margin-right: 5px; color: var(--secondary-foreground); }
-.lib-path > button:last-child { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 550; }
+.lib-path > button:last-child { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
 .lib-path > button:hover, .lib-byline button:hover, .lib-manuscript footer button:hover { color: var(--brand-ink); }
 .lib-path > svg { flex: none; color: var(--brand-ink); }
 .lib-toolbar-actions { flex: none; gap: 5px; white-space: nowrap; font-size: 13px; }
@@ -78,10 +78,10 @@
 .lib-tree { position: relative; margin: 0 2px 0 5px; border-left: 1px solid var(--border); }
 .lib-tree button { display: block; position: relative; width: 100%; padding: 6px 5px 6px 13px; border-radius: 0 5px 5px 0; text-align: left; font-size: 13px; line-height: 1.5; }
 .lib-tree button span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.lib-tree button[data-sub="false"] { margin-top: 6px; font-weight: 550; color: var(--foreground); }
+.lib-tree button[data-sub="false"] { margin-top: 6px; font-weight: 500; color: var(--foreground); }
 .lib-tree button[data-sub="true"] { padding-left: 27px; }
 .lib-tree button:hover { background: var(--muted); }
-.lib-tree button[aria-current="true"] { color: var(--brand-ink); font-weight: 550; }
+.lib-tree button[aria-current="true"] { color: var(--brand-ink); font-weight: 500; }
 .lib-tree button[aria-current="true"]::before { content: ""; position: absolute; inset: 4px auto 4px -1.5px; width: 2px; background: currentColor; }
 
 .lib-manuscript {
@@ -96,8 +96,8 @@
   user-select: text;
   text-rendering: optimizeLegibility;
 }
-.lib-manuscript :is(h1, h2, h3) { color: var(--foreground); line-height: 1.42; font-weight: 650; text-wrap: pretty; }
-.lib-manuscript h1 { margin: 0 0 16px; font-size: 2.18em; line-height: 1.32; letter-spacing: -.024em; font-weight: 680; }
+.lib-manuscript :is(h1, h2, h3) { color: var(--foreground); line-height: 1.42; font-weight: 600; text-wrap: pretty; }
+.lib-manuscript h1 { margin: 0 0 16px; font-size: 2.18em; line-height: 1.32; letter-spacing: -.024em; font-weight: 600; }
 .lib-manuscript h2 { font-size: 1.6em; }
 .lib-manuscript h3 { font-size: 1.22em; margin: 1.22em 0 .4em; }
 .lib-byline { gap: 9px; flex-wrap: wrap; margin-bottom: 31px; font-size: 13px; color: var(--muted-foreground); letter-spacing: 0; line-height: 1.6; }
@@ -112,7 +112,7 @@
 @media (hover: none) { .lib-chapter-title .lib-star { opacity: 1; } }
 .lib-manuscript p { margin: 9px 0; text-wrap: pretty; }
 .lib-block :is(p, blockquote, li, td, th, .lib-callout) { white-space: pre-wrap; }
-.lib-manuscript strong { font-weight: 630; }
+.lib-manuscript strong { font-weight: 600; }
 .lib-manuscript .lib-cite { display: inline; vertical-align: super; white-space: nowrap; padding: 0 2px; border-radius: 3px; color: var(--brand-ink); font: 500 .72em/1 var(--font-sans); letter-spacing: 0; }
 .lib-manuscript .lib-cite:hover { background: var(--brand-soft); }
 .lib-manuscript :is(ol, ul) { display: block; padding-left: 1.6em; margin: .58em 0; }
@@ -133,8 +133,8 @@
 .lib-table table { table-layout: fixed; width: 100%; border-collapse: collapse; font-size: .938em; line-height: 1.68; }
 .lib-table :is(th, td) { padding: .63em .9em; text-align: left; vertical-align: top; font-weight: 400; border: 1px solid var(--lib-grid); overflow-wrap: anywhere; }
 .lib-table th:first-child:nth-last-child(3) { width: 23%; }
-.lib-table thead th { font-weight: 570; background: var(--muted); }
-.lib-table tbody th { font-weight: 530; }
+.lib-table thead th { font-weight: 600; background: var(--muted); }
+.lib-table tbody th { font-weight: 500; }
 .lib-code { margin: 1em 0 1.4em; overflow: hidden; border-radius: 5px; background: var(--muted); }
 .lib-code > div { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding-inline: 16px 7px; min-height: 34px; font-size: 12px; color: var(--muted-foreground); }
 .lib-code > div button { min-height: 28px; padding-inline: 7px; }
@@ -272,7 +272,7 @@
   color: var(--foreground); font: inherit; text-rendering: inherit; letter-spacing: inherit;
 }
 .lib-editor .lib-edit-title {
-  font-size: 2.05em; line-height: 1.35; font-weight: 680; letter-spacing: -.024em;
+  font-size: 2.05em; line-height: 1.35; font-weight: 600; letter-spacing: -.024em;
   min-height: 1.35em; resize: none; overflow: hidden; margin-bottom: 14px; border-radius: 0;
 }
 .lib-write { position: relative; min-height: 50dvh; }

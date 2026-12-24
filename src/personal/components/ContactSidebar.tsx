@@ -151,7 +151,7 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
   const contacts = state.bots;
   const summary = state.todoSummary;
   const agentMode = modes && (page === "cli" || Boolean(props.agent));
-  const create = agentMode && props.agent ? { label: "新建会话", run: props.agent.onCreate } : { label: props.onCreateMenu ? "新建" : "添加 Agent", run: props.onCreateMenu ?? props.onCreate };
+  const create = agentMode && props.agent ? { label: "新建会话", run: props.agent.onCreate } : { label: props.onCreateMenu ? "新建" : "添加助手", run: props.onCreateMenu ?? props.onCreate };
   const appearances = useMemo(() => {
     const firstId = firstCreatedBotId(contacts);
     return new Map(contacts.map(bot => [bot.id, appearanceOf(bot, firstId)]));
@@ -161,7 +161,7 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
     const ids = new Set(pinned);
     const top: RecordRow[] = [], rest: RecordRow[] = [];
     for (const bot of contacts) (ids.has(str(bot.id)) ? top : rest).push(bot);
-    return [{ title: "置顶", items: top }, { title: "我的 Agent", items: rest }];
+    return [{ title: "置顶", items: top }, { title: "我的助手", items: rest }];
   }, [contacts, pinned]);
   const toggleLabel = collapsed ? (peeking ? "固定展开左栏" : "展开左栏") : "收起左栏";
   const accountNode = typeof props.accountBar === "function" ? props.accountBar(railCollapsed) : props.accountBar;
@@ -222,7 +222,7 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
       ) : null}
       <div className="contact-groups">
         {props.onGroup && <GroupContacts key={state.sync.coreId} work={props.work} visible={props.visible} appearances={appearances} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={railCollapsed} open={props.onGroup}/>}
-        {!railCollapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult} keys={searchKeys} onActive={setActiveResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{railCollapsed ? null : <div className={`sidebar-section-title ${group.title === "我的 Agent" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {
+        {!railCollapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult} keys={searchKeys} onActive={setActiveResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{railCollapsed ? null : <div className={`sidebar-section-title ${group.title === "我的助手" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {
           // Working: the main chat has an unfinished non-group task, or a non-group background job is running or queued.
           const chat = chats.get(bot.id);
           const job = chat ? undefined : background.get(bot.id);
@@ -233,7 +233,7 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
             <Avatar appearance={appearances.get(bot.id)} size={railCollapsed ? 36 : 40} animate={!!task} state={companionState(task, pending.has(bot.id), props.connected)}/><span className="contact-item-copy"><span className="contact-item-heading"><strong>{bot.name}</strong><time>{time(bot.last_message_at)}</time></span><span className="contact-item-preview"><span className={work?.wait ? "is-waiting" : task || work ? "is-working" : ""}>{work?.wait ? `等你决定：${work.text}` : task ? <RollText text={phrase}/> : work ? work.text : messagePreview(messagePreviewText(str(bot.last_message), str(bot.last_message_kind))) || str(bot.instructions) || "开始一段对话"}</span>{Number(bot.unread_count) > 0 && <b className="contact-unread">{Number(bot.unread_count) > 99 ? "99+" : bot.unread_count}</b>}</span></span>
           </button>{!railCollapsed && (bot.external_linked_device_id || bot.external_platform) && props.onExternalDevice ? <button type="button" className="contact-avatar-action" aria-label={`${str(bot.name)} ${bot.external_linked_device_id ? "设备操作" : "连接状态"}`} aria-haspopup="menu" title={bot.external_linked_device_id ? "唤醒或管理云电脑" : "查看连接状态"} onClick={(e) => props.onExternalDevice?.(str(bot.id), e.currentTarget)}/> : null}{!railCollapsed && bot.memory_epoch!=null && <AssistantActions botId={str(bot.id)} name={str(bot.name)} start={props.onAction}/>}</div>;
         })}</section> : null)}
-        {!contacts.length && !railCollapsed && <div className="sidebar-empty">你的 Agent 会出现在这里{<button className="text-button" onClick={props.onCreate}>创建第一个 Agent</button>}</div>}</> }
+        {!contacts.length && !railCollapsed && <div className="sidebar-empty">你的助手会出现在这里{<button className="text-button" onClick={props.onCreate}>创建第一个助手</button>}</div>}</> }
       </div>
       </>}
       {railCollapsed ? <button type="button" className="icon-button dock-add" aria-label={create.label} title={create.label} onClick={create.run}><Plus size={18}/></button> : null}

@@ -59,7 +59,7 @@
 .st > * { grid-area: 1 / 1; }
 .st::before { content: ""; position: absolute; inset: 0; border-radius: 50%; transition: transform 320ms var(--ease-tactile), background-color 200ms var(--ease-out), opacity 200ms; }
 .st svg { position: relative; width: 13px; height: 13px; fill: none; stroke: var(--on-done); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; opacity: 0; }
-.st b { position: relative; display: none; color: var(--secondary-foreground); font-size: 11px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
+.st b { position: relative; display: none; color: var(--secondary-foreground); font-size: 12px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
 [data-s="done"] > .st::before { background: var(--brand-soft); }
 [data-s="done"] > .st svg { opacity: 1; stroke: var(--brand); }
 [data-s="done"] > .st svg path { stroke-dasharray: 20; stroke-dashoffset: 20; animation: tone-draw 360ms 120ms var(--ease-out) forwards; }

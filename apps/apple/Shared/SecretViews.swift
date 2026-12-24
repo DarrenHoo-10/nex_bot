@@ -1651,7 +1651,7 @@ private struct SecretMultilineEditor: View {
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.muted)
                     .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle()).hitSlop()
             }
             .buttonStyle(.plain)
             .padding(4)

@@ -100,12 +100,12 @@ struct ContactsList: View {
                         LazyVStack(spacing: 0) {
                             NativeGroupRows(workspace: workspace, collapsed: collapsed) { groupTarget = $0 }
                             section("置顶", g.pinned, firstID: firstID, showHeader: true)
-                            section("我的 Agent", g.rest, firstID: firstID, showHeader: false)
+                            section("我的助手", g.rest, firstID: firstID, showHeader: false)
                             if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
                                 VStack(spacing: 8) {
-                                    Text("你的 Agent 会出现在这里").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                                    Text("你的助手会出现在这里").font(Theme.font(12)).foregroundStyle(Theme.muted)
                                     Button { AgentUI.shared.createAgent() } label: {
-                                        Text("创建第一个 Agent").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.brandInk).contentShape(Rectangle())
+                                        Text("创建第一个助手").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.brandInk).contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }

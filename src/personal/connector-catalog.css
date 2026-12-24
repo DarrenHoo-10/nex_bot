@@ -15,7 +15,7 @@
   margin: 0;
   color: var(--foreground);
   font-size: 22px;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.02em;
 }
 
@@ -27,7 +27,7 @@
   padding: 0 13px;
   border-radius: 999px;
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
 }
 
@@ -140,7 +140,7 @@
 }
 
 .connector-filter-count {
-  font-size: 11.5px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   opacity: 0.68;
 }
@@ -378,7 +378,7 @@
   background: var(--secondary);
   color: var(--foreground);
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
   transition: background-color 0.14s ease, color 0.14s ease;
 }
@@ -449,7 +449,7 @@
 
 .connector-mcp-empty strong {
   font-size: 14px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--foreground);
 }
 

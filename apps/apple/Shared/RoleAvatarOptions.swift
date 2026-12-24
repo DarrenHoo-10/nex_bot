@@ -20,7 +20,7 @@ struct NewAgentAvatarField: View {
         } label: {
             HStack {
                 if let appearance { AgentAvatar(appearance: appearance, size: 32) }
-                else { Image(systemName: "person.crop.circle").frame(width: 32, height: 32) }
+                else { Image(systemName: "person.crop.circle").frame(width: 32, height: 32).hitSlop() }
                 Text("选择头像")
             }
         }

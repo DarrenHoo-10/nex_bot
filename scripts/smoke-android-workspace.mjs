@@ -63,7 +63,7 @@ try {
   await click(".mobile-menu"); await click(".workspace-account-name"); await button("切换深色模式", "document.querySelector('.account-menu')");
   check("manual dark theme", await c.evaluate("document.querySelector('.rk-workspace').dataset.dark==='1'"));
   await click(".workspace-account-name"); await button("切换浅色模式", "document.querySelector('.account-menu')");
-  await click("[aria-label='添加 Agent']");
+  await click("[aria-label='添加助手']");
   await input(".modal input[name=name]", "手机助手 " + Date.now().toString().slice(-4)); await input(".modal textarea[name=instructions]", "整理每天的工作");
   await button("保存", "document.querySelector('.modal')"); await wait("document.querySelector('.contact-title-row')?.textContent.includes('手机助手')");
   check("create assistant");

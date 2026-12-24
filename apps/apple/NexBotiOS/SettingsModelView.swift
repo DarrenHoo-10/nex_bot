@@ -665,7 +665,7 @@ private struct ProviderModelsIOS: View {
                     }
                 }
                 Button("编辑") { editing = model }
-            } label: { Image(systemName: "ellipsis").foregroundStyle(Theme.muted).frame(width: 30, height: 30) }
+            } label: { Image(systemName: "ellipsis").foregroundStyle(Theme.muted).frame(width: 30, height: 30).hitSlop() }
                 .accessibilityLabel("\(model) 的操作")
             Toggle("启用 \(model)", isOn: Binding(get: { enabled.contains(model) }, set: { _ in autosave?.toggle(model, all: all) })).tint(Theme.brand).labelsHidden().fixedSize()
         }

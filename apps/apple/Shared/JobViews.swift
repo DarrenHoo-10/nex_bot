@@ -727,7 +727,7 @@ struct JobDetailView: View {
                         else { Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold)) }
                     }
                     .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 34, height: 34).hitSlop()
                     .background(canSend ? Theme.primary : Theme.wash, in: Circle())
                 }
                 .buttonStyle(.plain)

@@ -206,7 +206,7 @@
   flex-shrink: 0;
   padding: 2px 6px;
   border-radius: 6px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.3;
   white-space: nowrap;
@@ -236,7 +236,7 @@
   gap: 6px;
   padding: 4px 9px;
   border-radius: 999px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -338,7 +338,7 @@
   gap: 8px;
   min-width: 0;
   max-width: 100%;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.3;
 }
 
@@ -368,7 +368,7 @@
 .nb-dev-mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--foreground);
   white-space: nowrap;
   flex-shrink: 0;
@@ -476,7 +476,7 @@
   min-width: 0;
   max-width: 100%;
   padding-top: 2px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -544,7 +544,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -611,7 +611,7 @@
   .nb-dev-status {
     gap: 5px;
     padding: 3px 8px;
-    font-size: 11px;
+    font-size: 12px;
   }
 }
 
@@ -759,7 +759,7 @@
   border-radius: 999px;
   background: color-mix(in srgb, var(--warning, #d97706) 16%, transparent);
   color: var(--warning-ink, #b45309);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }

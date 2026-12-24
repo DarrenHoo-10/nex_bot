@@ -201,7 +201,7 @@ private struct UserAvatarEditor: View {
                 Text("我的头像").font(.system(size: 17, weight: .semibold))
                 Spacer()
                 Button { dismiss() } label: {
-                    Image(systemName: "xmark").frame(width: 32, height: 32).contentShape(Circle())
+                    Image(systemName: "xmark").frame(width: 32, height: 32).contentShape(Circle()).hitSlop()
                 }
                 .buttonStyle(.plain).accessibilityLabel("关闭头像选择")
             }

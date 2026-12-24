@@ -576,7 +576,7 @@ extension WorkspaceStore {
     public func exportTranscript(botID: String, timeZone: TimeZone = .current) -> String? {
         let messages = conversation(for: botID).messages
         guard !messages.isEmpty else { return nil }
-        let botName = bot(botID)?.name ?? "Agent"
+        let botName = bot(botID)?.name ?? "助手"
         return messages.map { m in
             let sender: String
             switch m.role {
@@ -615,7 +615,7 @@ extension WorkspaceStore {
         catch { throw report(error) }
         let content = rows.map { m in
             let time = m.createdAt.map { TimeFormat.formatTime($0, timeZone: timeZone) } ?? ""
-            return "### \(senderLabel(m, botName: botName ?? "Agent")) · \(time)\n\n\(m.content)"
+            return "### \(senderLabel(m, botName: botName ?? "助手")) · \(time)\n\n\(m.content)"
         }.joined(separator: "\n\n---\n\n")
         let safe = (botName ?? "").map { "\\/:*?\"<>|".contains($0) ? "_" : String($0) }.joined()
         return ("\(safe.isEmpty ? "NexBot" : safe)-对话.md", content)

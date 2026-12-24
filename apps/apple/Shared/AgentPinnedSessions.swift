@@ -242,7 +242,7 @@ struct AgentPinnedSessionsPane: View {
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle()).hitSlop()
                     }
                     .buttonStyle(.plain)
                     .help("在主区打开")

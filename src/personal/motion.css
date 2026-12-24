@@ -66,7 +66,7 @@
   .rk-workspace .workspace-brand.side-switch > .icon-button { width: 30px; height: 30px; flex-basis: 30px; }
   .rk-workspace .mode-switch:not(.is-compact) > button { height: 38px; padding: 0 4px; gap: 4px; font-size: 13.5px; }
   .rk-workspace .mode-switch:not(.is-compact) .workspace-tab-plush { --tab-plush-size: 22px; }
-  .rk-workspace .mode-switch:not(.is-compact) .mode-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px; }
+  .rk-workspace .mode-switch:not(.is-compact) .mode-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: 12px; }
 }
 .rk-workspace .mode-switch > button[aria-pressed="true"] { font-weight: 600; }
 .mode-switch > button[aria-pressed="true"] .workspace-tab-plush { transform: scale(1.06); }
@@ -80,7 +80,7 @@
   border-radius: 999px;
   background: var(--brand);
   color: #fff;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }

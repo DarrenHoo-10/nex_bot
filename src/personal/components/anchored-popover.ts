@@ -109,8 +109,19 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
       }
       if (!el.contains(target) && !latest.current.inside().some((node) => node?.contains(target))) dismiss();
     };
+    // Focus often stays on the trigger, where the panel's own key handler never hears Escape.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const active = doc.activeElement;
+      dismiss();
+      // Leave the caret alone when the user is still typing in the field the panel belongs to.
+      if (!active || active === doc.body || el.contains(active)) latest.current.anchor()?.focus({ preventScroll: true });
+    };
     doc.addEventListener("pointerdown", outside, true);
     doc.addEventListener("click", outside, true);
+    doc.addEventListener("keydown", onKeyDown);
     return () => {
       if (activePopover.get(doc) === dismiss) activePopover.delete(doc);
       observer?.disconnect();
@@ -122,6 +133,7 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
       if (layout === "full-content" && onResize) el.style.overflowY = "";
       doc.removeEventListener("pointerdown", outside, true);
       doc.removeEventListener("click", outside, true);
+      doc.removeEventListener("keydown", onKeyDown);
       clearInline();
       if (el.isConnected) el.hidePopover?.();
     };

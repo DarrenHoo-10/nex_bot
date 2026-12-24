@@ -20,9 +20,9 @@
 .na-info-card header button{display:grid;place-items:center;background:transparent;border:0;color:inherit;padding:4px}
 .na-info-row,.na-info-card summary{min-height:31px}
 .na-info-row>svg,.na-info-row>span{flex:none}
-.na-info-row>span,.na-diff summary>span{margin-right:auto}.na-info-row b,.na-diff b{font-weight:550;overflow-wrap:anywhere}
-.na-info-row code{flex:none;white-space:nowrap;font-size:11px}
-.na-info-row .na-info-branch{display:flex;flex:1;justify-content:flex-end;min-width:0;padding:0;border:0;background:none;color:inherit;font:inherit;font-weight:550;text-align:end;white-space:nowrap}
+.na-info-row>span,.na-diff summary>span{margin-right:auto}.na-info-row b,.na-diff b{font-weight:500;overflow-wrap:anywhere}
+.na-info-row code{flex:none;white-space:nowrap;font-size:12px}
+.na-info-row .na-info-branch{display:flex;flex:1;justify-content:flex-end;min-width:0;padding:0;border:0;background:none;color:inherit;font:inherit;font-weight:500;text-align:end;white-space:nowrap}
 .na-info-branch>span:first-child{overflow:hidden;text-overflow:ellipsis}
 .na-info-branch>span:last-child{display:flex;justify-content:flex-end;flex:none;max-width:50%;overflow:hidden}
 .na-info-branch[aria-expanded="true"]{display:block;white-space:normal;overflow-wrap:anywhere}

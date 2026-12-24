@@ -245,7 +245,7 @@ struct ContactsView: View {
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(Theme.muted)
                     .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle()).hitSlop()
             }
             .iosTonePress(.icon)
             .accessibilityLabel("设置")
@@ -514,7 +514,7 @@ struct ContactsView: View {
                     welcome.plainRow()
                 }
                 if !groups.pinned.isEmpty { section("置顶", groups.pinned, showHeader: true) }
-                if !groups.rest.isEmpty { section("我的 Agent", groups.rest, showHeader: false) }
+                if !groups.rest.isEmpty { section("我的助手", groups.rest, showHeader: false) }
             }
         }
         .listStyle(.plain)
@@ -583,13 +583,13 @@ struct ContactsView: View {
         }
     }
 
-    /// 创建你的第一个 Agent.
+    /// 创建你的第一个助手.
     private var welcome: some View {
         VStack(spacing: 14) {
             Spacer()
             BrandMark(size: 56)
-            Text("创建你的第一个 Agent").font(.title3.weight(.semibold))
-            Button("创建 Agent") { showCreate = true }
+            Text("创建你的第一个助手").font(.title3.weight(.semibold))
+            Button("创建助手") { showCreate = true }
                 .buttonStyle(PillButtonStyle(primary: true)).padding(.top, 6)
             Spacer()
             Spacer()
@@ -647,7 +647,7 @@ struct ContactsView: View {
             Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
                 .frame(width: 34, height: 34)
                 .iosToneRaised(shape)
-                .contentShape(shape)
+                .contentShape(shape).hitSlop()
         }
         .iosTonePress(.icon)
         .accessibilityLabel("新建")

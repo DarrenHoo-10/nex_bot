@@ -218,7 +218,7 @@ struct CreateHubSheet: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Theme.muted)
                         .frame(width: 32, height: 32)
-                        .contentShape(Circle())
+                        .contentShape(Circle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .disabled(busy)
@@ -244,7 +244,7 @@ struct CreateHubSheet: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.muted)
                     .frame(width: 32, height: 32)
-                    .contentShape(Circle())
+                    .contentShape(Circle()).hitSlop()
             }
             .buttonStyle(.plain)
             .disabled(busy)
