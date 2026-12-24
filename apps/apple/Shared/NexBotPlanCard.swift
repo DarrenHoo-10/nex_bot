@@ -444,63 +444,39 @@ private struct PlanStepMark: View {
             Circle()
                 .strokeBorder(Theme.foreground.opacity(0.5), lineWidth: 2)
         } else {
-            #if os(iOS)
-            PhoneCometRing()
-            #else
-            TimelineView(.animation) { context in
-                let angle = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.1) / 1.1 * 360
-                ZStack {
-                    Circle().strokeBorder(Theme.foreground.opacity(0.08), lineWidth: 2)
-                    Circle()
-                        .strokeBorder(
-                            AngularGradient(
-                                stops: [
-                                    .init(color: .clear, location: 0.0),
-                                    .init(color: .clear, location: 0.22),
-                                    .init(color: Theme.foreground.opacity(0.32), location: 0.70),
-                                    .init(color: Theme.foreground, location: 1.0),
-                                ],
-                                center: .center
-                            ),
-                            lineWidth: 2
-                        )
-                        .rotationEffect(.degrees(angle))
-                }
-            }
-            #endif
+            CometRing()
         }
     }
 }
 
-#if os(iOS)
 /// The running step's comet ring, turned by the render server.
-private struct PhoneCometRing: View {
+private struct CometRing: View {
+    @Environment(\.self) private var environment
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let size: CGFloat = 22
-        let ink = UIColor(Theme.foreground).resolvedColor(with: UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light))
+        let ink = Theme.foreground.resolve(in: environment).cgColor
         ZStack {
             Circle().strokeBorder(Theme.foreground.opacity(0.08), lineWidth: 2)
-            PhoneLoopArtwork(id: "comet:\(scheme == .dark)", size: size) {
+            AgentLoopArtwork(id: "comet:\(scheme == .dark)", size: size) {
                 let box = CGRect(x: 0, y: 0, width: size, height: size)
                 let comet = CAGradientLayer()
                 comet.type = .conic
                 comet.bounds = box
                 comet.startPoint = CGPoint(x: 0.5, y: 0.5)
                 comet.endPoint = CGPoint(x: 1, y: 0.5)
-                comet.colors = [0, 0, 0.32, 1].map { ink.withAlphaComponent($0).cgColor }
+                comet.colors = [0, 0, 0.32, 1].map { ink.copy(alpha: $0) ?? ink }
                 comet.locations = [0, 0.22, 0.70, 1]
                 let ring = CAShapeLayer()
                 ring.frame = box
-                ring.path = UIBezierPath(ovalIn: box.insetBy(dx: 1, dy: 1)).cgPath
+                ring.path = CGPath(ellipseIn: box.insetBy(dx: 1, dy: 1), transform: nil)
                 ring.fillColor = nil
-                ring.strokeColor = UIColor.black.cgColor
+                ring.strokeColor = CGColor(gray: 0, alpha: 1)
                 ring.lineWidth = 2
                 comet.mask = ring
-                return [PhoneLoopArtwork.Track(layer: comet, period: 1.1) { .init(angle: $0 / 1.1 * 360) }]
+                return [AgentLoopArtwork.Track(layer: comet, period: 1.1) { .init(angle: $0 / 1.1 * 360) }]
             }
         }
     }
 }
-#endif
