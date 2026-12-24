@@ -203,6 +203,11 @@ function BotApprovalSheet({
   );
 }
 
+function isWaitingItemExpired(item: WaitingQueueItem, now: number): boolean {
+  const expiry = item.side === "bot" ? Number(item.approval.expires_at) : item.request?.expiresAt;
+  return typeof expiry === "number" && Number.isFinite(expiry) && expiry > 0 && expiry <= now;
+}
+
 function StatusFallbackSheet({
   item,
   bots,
@@ -287,7 +292,9 @@ function StatusFallbackSheet({
           ) : mode === "gone" ? (
             <div className="na-sheet-status-box" role="status">这件已经处理或过期了</div>
           ) : mode === "resolved-elsewhere" ? (
-            <div className="na-sheet-status-box is-resolved" role="status">已在其他设备处理</div>
+            <div className="na-sheet-status-box is-resolved" role="status">
+              {isWaitingItemExpired(item, Date.now()) ? "请求已过期" : "已在其他设备处理"}
+            </div>
           ) : mode === "guidance-failed" ? (
             <div className="na-sheet-status-box is-error" role="alert">{message}</div>
           ) : (

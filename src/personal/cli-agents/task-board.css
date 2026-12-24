@@ -358,6 +358,10 @@
   line-height: 17px;
   color: var(--na-muted, var(--muted-foreground));
 }
+.task-board .tb-approval-body .na-sheet-cwd-btn:hover,
+.task-board .tb-approval-body .na-sheet-other-params-btn:hover {
+  color: var(--tb-ink, var(--na-ink, var(--foreground)));
+}
 
 .tb-waiting-tools { display: contents; }
 .tb-waiting-actions {

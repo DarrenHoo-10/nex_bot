@@ -9,7 +9,7 @@ import { addBackStep } from "../android-back";
 // in as the card eases to its height, the step number rolls, a single choice shows its pick before
 // moving on, and a free answer is always the last row. Enter takes the primary action, Esc minimizes.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
-import { Check, ChevronDown, ChevronUp, Clock3, RotateCcw, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ChevronUp, Clock3, RotateCcw, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { SecretCard } from "../components/SecretCards";
 import { PlushTabMark } from "../components/WorkspaceTabs";
@@ -195,7 +195,10 @@ export function PermissionDetailBody({
                 aria-expanded={cwdExpanded}
                 onClick={() => setCwdExpanded((open) => !open)}
               >
-                目录 {cwdExpanded ? parsed.cwd.full : parsed.cwd.short}
+                {cwdExpanded
+                  ? <ChevronDown size={13} className="na-sheet-disclosure-chevron" aria-hidden="true" />
+                  : <ChevronRight size={13} className="na-sheet-disclosure-chevron" aria-hidden="true" />}
+                <span>目录 {cwdExpanded ? parsed.cwd.full : parsed.cwd.short}</span>
               </button>
             ) : (
               <div className="na-sheet-meta-line">目录 {parsed.cwd.short}</div>
@@ -233,7 +236,10 @@ export function PermissionDetailBody({
             aria-expanded={otherParamsOpen}
             onClick={() => setOtherParamsOpen((open) => !open)}
           >
-            其他参数
+            {otherParamsOpen
+              ? <ChevronDown size={13} className="na-sheet-disclosure-chevron" aria-hidden="true" />
+              : <ChevronRight size={13} className="na-sheet-disclosure-chevron" aria-hidden="true" />}
+            <span>其他参数</span>
           </button>
           {otherParamsOpen ? (
             <pre className="na-sheet-other-params-raw">{parsed.unknownFieldsRaw}</pre>
