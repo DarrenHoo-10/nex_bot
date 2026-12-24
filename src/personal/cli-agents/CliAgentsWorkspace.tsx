@@ -146,6 +146,8 @@ interface SelectedSessionPaneHostProps {
   onTeamRetryWorker: SessionPaneProps["onTeamRetryWorker"];
   onTeamAnswer: SessionPaneProps["onTeamAnswer"];
   permissionDetail: SessionPaneProps["permissionDetail"];
+  requestFor: SessionPaneProps["requestFor"];
+  onOpenWaitingRequest: SessionPaneProps["onOpenWaitingRequest"];
   workspaceTelemetry: SessionPaneProps["workspaceTelemetry"];
   autoFocusComposer: boolean;
   onInspectPaste: SessionPaneProps["onInspectPaste"];
@@ -174,7 +176,7 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
     canBranchReply, canOpenFloat, collapsedTabId, sideCount, stream, requests, now,
     echo, onEchoSettled, onBack, backLabel, back, onSelectSession, onTeamPause,
     onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer,
-    permissionDetail, workspaceTelemetry, autoFocusComposer,
+    permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, autoFocusComposer,
     onInspectPaste, sessionsByKeyRef, handlers,
   } = props;
 
@@ -342,6 +344,8 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
       onTeamRetryWorker={onTeamRetryWorker}
       onTeamAnswer={onTeamAnswer}
       permissionDetail={permissionDetail}
+      requestFor={requestFor}
+      onOpenWaitingRequest={onOpenWaitingRequest}
       workspaceTelemetry={workspaceTelemetry}
       autoFocusComposer={autoFocusComposer}
       onInspectPaste={onInspectPaste}
@@ -441,6 +445,8 @@ export interface CliAgentsWorkspaceProps {
   createRef?: MutableRefObject<(() => void) | null>;
   /** Opens the shared mobile action sheet when tapping a waiting row in TaskBoard. */
   onOpenWaitingItem?(item: CliBoardWaitingItem, request: CliRequestView | undefined, opener: HTMLElement): void;
+  /** Opens the shared mobile action sheet for a live permission request (e.g. from TeamPanel). */
+  onOpenWaitingRequest?(request: CliRequestView, opener: HTMLElement): void;
   /** Optional fallback waiting summary lines from the outer waiting queue (keeps list and tray in sync). */
   fallbackWaitingLines?: ReadonlyMap<CliSessionKey, string>;
   /** Publishes live WebSocket waiting state to the mobile shell (avoids HTTP fetches on Agent tab). */
@@ -458,7 +464,7 @@ function SideDraftComposer(props: ComposerProps) {
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.keepAlive === next.keepAlive && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
-function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef, onOpenWaitingItem, fallbackWaitingLines, onLiveWaitingChange }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef, onOpenWaitingItem, onOpenWaitingRequest, fallbackWaitingLines, onLiveWaitingChange }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
@@ -1490,6 +1496,8 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   onTeamRetryWorker={teams.retryWorker}
                   onTeamAnswer={answer}
                   permissionDetail={permissionDetail}
+                  requestFor={requestFor}
+                  onOpenWaitingRequest={onOpenWaitingRequest}
                   workspaceTelemetry={workspaceTelemetry}
                   autoFocusComposer={paneSession.key === autoFocusKey}
                   onInspectPaste={inspectPaste}

@@ -3085,7 +3085,8 @@ export function AgentDesktop() {
       composerRef.current?.focus();
     },
     openSession: (key) => openCliSession(key as CliSessionKey),
-  }), [collaborations.byId, placedDispatches, reloadCollaborations, openCliSession]);
+    openRequest: wide ? undefined : (request, opener) => waitingQueueRef.current.openRequestItem(request, opener),
+  }), [collaborations.byId, placedDispatches, reloadCollaborations, openCliSession, wide]);
 
   // Composer-only changes, including a model choice, can reuse the history subtree.
   // A finished plan sits right before the first reply of its task; open ones follow the transcript.
@@ -3339,6 +3340,7 @@ export function AgentDesktop() {
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
     onOpenBot={(id) => { navigate("agent"); select(id); }}
     onOpenWaitingItem={(item, request, opener) => waitingQueue.openBoardItem(item, request, opener)}
+    onOpenWaitingRequest={wide ? undefined : (request, opener) => waitingQueue.openRequestItem(request, opener)}
     fallbackWaitingLines={wide ? undefined : fallbackWaitingLines}
     onLiveWaitingChange={wide ? undefined : setLiveAgentFeed}
     openSession={cliSessionTarget} overlay={dialogOverlay}/>;
@@ -3768,6 +3770,7 @@ export function AgentDesktop() {
               dark={dark}
               item={waitingQueue.sheetItem}
               resolvedElsewhere={waitingQueue.sheetItemResolvedElsewhere}
+              guidanceFailedItem={waitingQueue.sheetGuidanceFailedItem}
               totalCount={waitingQueue.items.length}
               truncated={waitingQueue.truncated}
               snapshotLoading={waitingQueue.snapshotLoading}
@@ -3776,6 +3779,9 @@ export function AgentDesktop() {
               onClose={waitingQueue.closeSheet}
               onSnooze={waitingQueue.snoozeItem}
               onResolvedLocally={waitingQueue.markResolvedLocally}
+              onBeginGuidance={waitingQueue.beginGuidanceAction}
+              onFailGuidance={waitingQueue.failGuidanceAction}
+              onEndGuidance={waitingQueue.endGuidanceAction}
               onOpenCliSession={(key) => openCliSession(key)}
               onOpenBot={(id, focusComposer) => {
                 navigate("agent");

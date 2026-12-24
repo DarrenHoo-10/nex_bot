@@ -9,6 +9,7 @@ import { api } from "./api";
 import { answerRequest } from "./cli-agents/api";
 import { ENGINE_LABEL } from "./cli-agents/session-model";
 import { parseTeamCard } from "./cli-agents/team";
+import { isPermissionRequestIncomplete } from "./cli-agents/waiting-queue";
 import { isGateReviewer, reviewState } from "./review-phase";
 
 /** The names people use in a sentence. */
@@ -25,6 +26,8 @@ export interface CollaborationStore {
   /** Answer the Bot's own question in the chat. */
   reply?(item: BotCollaboration): void;
   openSession?(key: string): void;
+  /** Opens the shared mobile action sheet for a permission request (falls back to session if unavailable). */
+  openRequest?(request: CliRequestView, opener?: HTMLElement | null): void;
 }
 export const CollaborationContext = createContext<CollaborationStore | null>(null);
 export const useCollaborations = () => useContext(CollaborationContext);
@@ -88,6 +91,9 @@ export function requestChoices(request: CliRequestView): RequestChoice[] | undef
       label: isTrust(request) ? REFUSES.test(option.label) ? "不信任" : "信任" : option.label,
       hint: option.description, decision: "allow", answers: { [question.question]: option.label }, primary: index === first,
     }));
+  }
+  if (isPermissionRequestIncomplete(request)) {
+    return [{ label: "拒绝", decision: "deny" }];
   }
   return [{ label: "允许", decision: "allow", primary: true }, { label: "拒绝", decision: "deny" }];
 }
