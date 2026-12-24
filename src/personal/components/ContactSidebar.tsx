@@ -11,6 +11,7 @@ import { appearanceOf, companionState, firstCreatedBotId } from "../avatars/appe
 import { AgentAvatar as Avatar } from "./AgentAvatar";
 import { agentModeAvailable, busyJob, desktop, str, taskPhrase, type Job, type RecordRow, type State } from "../api";
 import { messagePreview } from "../message-media";
+import { formatBotApprovalLine } from "../cli-agents/waiting-queue";
 
 import { ConversationSearch, SEARCH_LIST_ID, type ConversationMatch, type SearchKeys } from "./ConversationSearch";
 import { RollText, useHoverLens } from "../ui/motion";
@@ -48,6 +49,7 @@ export function indexContactActivity({ tasks, jobs, approvals }: Pick<State, "ta
   const chats = new Map<RecordRow["id"], RecordRow>();
   const background = new Map<RecordRow["id"], Job>();
   const pending = new Set<RecordRow["id"]>();
+  const approvalLines = new Map<RecordRow["id"], { since: number; line: string }>();
   for (const task of tasks) {
     if (task.origin === "owner" && !ended.has(str(task.status)) && Number(task.external_group) !== 1 && !chats.has(task.bot_id)) {
       chats.set(task.bot_id, task);
@@ -57,9 +59,15 @@ export function indexContactActivity({ tasks, jobs, approvals }: Pick<State, "ta
     if (!job.externalGroup && busyJob(job) && !background.has(job.botId)) background.set(job.botId, job);
   }
   for (const approval of approvals) {
-    if (Number(approval.external_group) !== 1) pending.add(approval.bot_id);
+    if (Number(approval.external_group) === 1) continue;
+    pending.add(approval.bot_id);
+    const since = Number(approval.created_at) || 0;
+    const prev = approvalLines.get(approval.bot_id);
+    if (!prev || since < prev.since) {
+      approvalLines.set(approval.bot_id, { since, line: formatBotApprovalLine(approval) });
+    }
   }
-  return { chats, background, pending };
+  return { chats, background, pending, approvalLines };
 }
 
 export const ContactSidebar = memo(function ContactSidebar(props: Props) {
@@ -156,7 +164,7 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
     const firstId = firstCreatedBotId(contacts);
     return new Map(contacts.map(bot => [bot.id, appearanceOf(bot, firstId)]));
   }, [contacts]);
-  const { chats, background, pending } = useMemo(() => indexContactActivity(state), [state.tasks, state.jobs, state.approvals]);
+  const { chats, background, pending, approvalLines } = useMemo(() => indexContactActivity(state), [state.tasks, state.jobs, state.approvals]);
   const groups = useMemo(() => {
     const ids = new Set(pinned);
     const top: RecordRow[] = [], rest: RecordRow[] = [];
@@ -228,9 +236,10 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
           const job = chat ? undefined : background.get(bot.id);
           const task = chat ?? (job ? { id: job.taskId ?? job.id, bot_id: bot.id, status: job.stage === "approval" ? "awaiting_approval" : job.stage } : undefined);
           const phrase = job ? `后台任务：${job.title}` : taskPhrase(task);
+          const approvalLine = approvalLines.get(bot.id)?.line;
           const work = props.work?.get(str(bot.id));
           return <div className="assistant-contact-row" key={str(bot.id)}><button className={`contact-item ${selectedId === bot.id && page === "agent" ? "is-selected" : ""}`} key={str(bot.id)} data-agent={bot.id} data-unread={Number(bot.unread_count) > 0 || undefined} data-working={!!task || undefined} title={railCollapsed ? str(bot.name) : undefined} aria-label={railCollapsed ? str(bot.name) : undefined} aria-current={selectedId === bot.id && page === "agent" ? "page" : undefined} onClick={() => props.onSelect(str(bot.id))}>
-            <Avatar appearance={appearances.get(bot.id)} size={railCollapsed ? 36 : 40} animate={!!task} state={companionState(task, pending.has(bot.id), props.connected)}/><span className="contact-item-copy"><span className="contact-item-heading"><strong>{bot.name}</strong><time>{time(bot.last_message_at)}</time></span><span className="contact-item-preview"><span className={work?.wait ? "is-waiting" : task || work ? "is-working" : ""}>{work?.wait ? `等你决定：${work.text}` : task ? <RollText text={phrase}/> : work ? work.text : messagePreview(messagePreviewText(str(bot.last_message), str(bot.last_message_kind))) || str(bot.instructions) || "开始一段对话"}</span>{Number(bot.unread_count) > 0 && <b className="contact-unread">{Number(bot.unread_count) > 99 ? "99+" : bot.unread_count}</b>}</span></span>
+            <Avatar appearance={appearances.get(bot.id)} size={railCollapsed ? 36 : 40} animate={!!task} state={companionState(task, pending.has(bot.id), props.connected)}/><span className="contact-item-copy"><span className="contact-item-heading"><strong>{bot.name}</strong><time>{time(bot.last_message_at)}</time></span><span className="contact-item-preview"><span className={approvalLine || work?.wait ? "is-waiting" : task || work ? "is-working" : ""}>{approvalLine ? approvalLine : work?.wait ? `等你决定：${work.text}` : task ? <RollText text={phrase}/> : work ? work.text : messagePreview(messagePreviewText(str(bot.last_message), str(bot.last_message_kind))) || str(bot.instructions) || "开始一段对话"}</span>{Number(bot.unread_count) > 0 && <b className="contact-unread">{Number(bot.unread_count) > 99 ? "99+" : bot.unread_count}</b>}</span></span>
           </button>{!railCollapsed && (bot.external_linked_device_id || bot.external_platform) && props.onExternalDevice ? <button type="button" className="contact-avatar-action" aria-label={`${str(bot.name)} ${bot.external_linked_device_id ? "设备操作" : "连接状态"}`} aria-haspopup="menu" title={bot.external_linked_device_id ? "唤醒或管理云电脑" : "查看连接状态"} onClick={(e) => props.onExternalDevice?.(str(bot.id), e.currentTarget)}/> : null}{!railCollapsed && bot.memory_epoch!=null && <AssistantActions botId={str(bot.id)} name={str(bot.name)} start={props.onAction}/>}</div>;
         })}</section> : null)}
         {!contacts.length && !railCollapsed && <div className="sidebar-empty">你的助手会出现在这里{<button className="text-button" onClick={props.onCreate}>创建第一个助手</button>}</div>}</> }

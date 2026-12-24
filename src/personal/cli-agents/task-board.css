@@ -768,7 +768,82 @@
   .tb-section { gap: 5px; }
   .tb-section-head { font-size: .9375rem; color: var(--tb-ink); gap: 8px; }
   .tb-section-head small { font-size: 12px; }
-  .tb-section:has(.tb-waiting-item) .tb-section-head small { color: var(--tb-warn-ink); }
+  .tb-section:has(.tb-waiting-item, .tb-waiting-compact-item) .tb-section-head small { color: var(--tb-warn-ink); }
+
+  /* Compact one-row-per-item waiting list on phone (spec §3) */
+  .tb-waiting-compact-item + .tb-waiting-compact-item {
+    border-top: 1px solid var(--tb-hair);
+  }
+  .task-board .tb-waiting-compact-row {
+    width: 100%;
+    min-height: 56px;
+    padding: 11px 4px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    text-align: left;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .task-board .tb-waiting-compact-row:active {
+    background: var(--tb-wash);
+  }
+  .tb-waiting-compact-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    margin-top: 7px;
+    border-radius: 50%;
+    background: var(--tb-orange);
+  }
+  .tb-waiting-compact-dot[data-status="error"] {
+    background: var(--tb-red);
+  }
+  .tb-waiting-compact-body {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .tb-waiting-compact-top {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+  }
+  .tb-waiting-compact-name {
+    flex: 1 1 0;
+    min-width: 0;
+    font-size: 15px;
+    line-height: 21px;
+    font-weight: 500;
+    color: var(--tb-ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tb-waiting-compact-time {
+    flex: none;
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--tb-muted);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .tb-waiting-compact-line {
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 400;
+    color: var(--tb-orange);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
 
   /* One disclosure target per row. Keep quick actions out of the reading column. */
   .tb-dispatch-list, .tb-run-list { gap: 0; }

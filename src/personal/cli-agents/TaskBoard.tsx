@@ -18,7 +18,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import type { CliAnswerDecision, CliSessionKey, CliSessionView, ServerMessage } from "../../../shared/cli-agents";
+import type { CliAnswerDecision, CliRequestView, CliSessionKey, CliSessionView, ServerMessage } from "../../../shared/cli-agents";
 import type {
   CliBoard,
   CliBoardDispatch,
@@ -52,6 +52,8 @@ import {
 import { sessionTitle } from "./session-model";
 import type { CliStream } from "./stream";
 import { usePhoneWidth } from "./use-phone-width";
+import { formatAgentWaitingLine } from "./waiting-queue";
+import { WAITING_CLI_SYNC_EVENT, WAITING_SNOOZE_EVENT } from "./use-waiting-queue";
 import "./task-board.css";
 
 const STREAM_DEBOUNCE_MS = 500;
@@ -120,6 +122,10 @@ export interface TaskBoardProps {
   storageScope?: string;
   /** Shared request-answer callback (syncs workspace request store when provided). */
   onAnswerRequest?(key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>): Promise<unknown>;
+  /** Full live CliRequestView lookup for concise mobile waiting copy. */
+  requestFor?(key: CliSessionKey, id: string): CliRequestView | undefined;
+  /** Opens the shared mobile action sheet for a waiting item. */
+  onOpenWaitingItem?(item: CliBoardWaitingItem, opener: HTMLElement): void;
 }
 
 type BoardTab = "active" | "ended";
@@ -203,6 +209,40 @@ function SessionActionButtons({
 function waitingPrompt(item: CliBoardWaitingItem, narrow: boolean) {
   if (item.kind === "error") return publicTaskFailure(item.text);
   return narrow && item.requestKind === "question" && item.question ? item.question : item.text;
+}
+
+function MobileWaitingRow({
+  item,
+  sessionName,
+  relativeTime,
+  summaryLine,
+  onTap,
+}: {
+  item: CliBoardWaitingItem;
+  sessionName: string;
+  relativeTime: string;
+  summaryLine: string;
+  onTap(opener: HTMLElement): void;
+}) {
+  const dotStatus = item.kind === "error" ? "error" : "needs_user";
+  return (
+    <div className="tb-waiting-compact-item" data-kind={item.kind}>
+      <button
+        type="button"
+        className="tb-waiting-compact-row"
+        onClick={(event) => onTap(event.currentTarget)}
+      >
+        <span className="tb-waiting-compact-dot" data-status={dotStatus} aria-hidden="true" />
+        <span className="tb-waiting-compact-body">
+          <span className="tb-waiting-compact-top">
+            <span className="tb-waiting-compact-name">{sessionName}</span>
+            {relativeTime ? <time className="tb-waiting-compact-time">{relativeTime}</time> : null}
+          </span>
+          <span className="tb-waiting-compact-line">{summaryLine}</span>
+        </span>
+      </button>
+    </div>
+  );
 }
 
 function WaitingRow({
@@ -739,6 +779,8 @@ export function TaskBoard({
   storageScope,
   onAnswerRequest,
   permissionDetail,
+  requestFor,
+  onOpenWaitingItem,
 }: TaskBoardProps) {
   // A suspended phone board must keep its scroll container and row state
   // even if the foreground session temporarily switches to a wide layout.
@@ -769,6 +811,19 @@ export function TaskBoard({
     setWaitingErrors({});
     setCancelling(null);
     setSnoozes(readWaitingSnoozes(snoozeKey, Date.now()));
+  }, [snoozeKey]);
+
+  useEffect(() => {
+    const sync = () => setSnoozes(readWaitingSnoozes(snoozeKey, Date.now()));
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === snoozeKey) sync();
+    };
+    window.addEventListener(WAITING_SNOOZE_EVENT, sync);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(WAITING_SNOOZE_EVENT, sync);
+      window.removeEventListener("storage", onStorage);
+    };
   }, [snoozeKey]);
 
   const load = useCallback(async () => {
@@ -862,6 +917,10 @@ export function TaskBoard({
 
     void load();
     startPoll();
+    const onWaitingSync = () => { scheduleLoad(); };
+    if (typeof window !== "undefined") {
+      window.addEventListener(WAITING_CLI_SYNC_EVENT, onWaitingSync);
+    }
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibilityChange);
     }
@@ -870,6 +929,9 @@ export function TaskBoard({
       off();
       if (debounceTimer !== undefined) clearTimeout(debounceTimer);
       stopPoll();
+      if (typeof window !== "undefined") {
+        window.removeEventListener(WAITING_CLI_SYNC_EVENT, onWaitingSync);
+      }
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
@@ -947,6 +1009,7 @@ export function TaskBoard({
     setSnoozes((current) => {
       const next = snoozeWaitingItem(current, item, at);
       writeWaitingSnoozes(snoozeKey, next, at);
+      window.dispatchEvent(new Event(WAITING_SNOOZE_EVENT));
       return next;
     });
   }, [snoozeKey]);
@@ -997,17 +1060,9 @@ export function TaskBoard({
   const hasContent = showWaiting || later.length > 0 || current.dispatches.length > 0 || current.runs.length > 0;
   const now = board && board.at > 0 ? board.at : Date.now();
 
-  // Only a live decision for this exact dispatch and session can take its actions
-  // into the waiting section. Restore snoozed decisions from the same list.
+  // Keep 「派活」 untouched on mobile so 「等你处理」 renders uniform compact rows.
   const decisions = new Map<string, CliBoardDispatch>();
-  const dispatches = narrow && tab === "active" ? current.dispatches.filter(dispatch => {
-    if (dispatch.status !== "needs_user") return true;
-    const item = board?.waiting?.find(entry => entry.kind === "decide" && entry.dispatchId === dispatch.id
-      && entry.sessionKey === dispatch.sessionKey);
-    if (!item) return true;
-    decisions.set(item.id, dispatch);
-    return false;
-  }) : current.dispatches;
+  const dispatches = current.dispatches;
 
   // Older snapshots guessed teamRunId from overlapping time ranges. Only fold
   // runs with an explicit owner, matching session and the same status tab.
@@ -1024,6 +1079,7 @@ export function TaskBoard({
     delete next[id];
     writeWaitingSnoozes(snoozeKey, next);
     setSnoozes(next);
+    window.dispatchEvent(new Event(WAITING_SNOOZE_EVENT));
   }
 
   function renderDispatch(dispatch: CliBoardDispatch, decision?: CliBoardWaitingItem) {
@@ -1136,13 +1192,40 @@ export function TaskBoard({
         ) : (
           <div className="tb-body">
             {showWaiting ? (
-              <section className="tb-section" aria-label="等你处理">
+              <section className={`tb-section${narrow ? " is-waiting-compact" : ""}`} aria-label="等你处理">
                 <h3 className="tb-section-head">
                   <span>等你处理</span>
                   <small>{visibleWaiting.length}</small>
                 </h3>
                 <div className="tb-dispatch-list">
                   {visibleWaiting.map((item) => {
+                    if (narrow) {
+                      const req = item.requestId ? requestFor?.(item.sessionKey, item.requestId) : undefined;
+                      const summaryLine = formatAgentWaitingLine(item, req);
+                      const canOpenSheet = Boolean(
+                        onOpenWaitingItem
+                        && item.kind === "request"
+                        && item.requestId
+                        && (
+                          item.requestKind === "permission"
+                          || item.requestKind === "question"
+                          || ((item.requestKind === "secret-fill" || item.requestKind === "secret-reveal") && Boolean(req?.secret))
+                        ),
+                      );
+                      return (
+                        <MobileWaitingRow
+                          key={item.id}
+                          item={item}
+                          sessionName={resolveWaitingTitle(item)}
+                          relativeTime={formatRelativeTime(item.since, now)}
+                          summaryLine={summaryLine}
+                          onTap={(opener) => {
+                            if (canOpenSheet) onOpenWaitingItem?.(item, opener);
+                            else onSelect(item.sessionKey);
+                          }}
+                        />
+                      );
+                    }
                     const dispatch = decisions.get(item.id);
                     return dispatch ? renderDispatch(dispatch, item) : <WaitingRow
                       key={item.id}
