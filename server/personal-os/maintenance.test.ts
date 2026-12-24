@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SessionManager, type FileEntry } from '@earendil-works/pi-coding-agent';
 import { createPersonalApp } from './index.ts';
-import { isHandoverRequest, startFakePersonalMemory } from './testing/fake-personal-memory.ts';
+import { isHandoverRequest, sseHandoverResponse, startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import { CoreStore } from './store.ts';
 import { assistantCompletion } from './assistant-model.ts';
 import { MAINTAIN_IDLE_MS, branchOf, entryText, historySource, maintenanceWork, projectEntries, reductionLimits } from './context-tools.ts';
@@ -215,7 +215,7 @@ describe('Background maintenance of the projection', () => {
     expect(edits(app, bot)).toHaveLength(0);
   }, 120000);
 
-  it('above the threshold waits for 50 idle minutes, then reduces once with local collapses and streaming chat-model handover down to target', async () => {
+  it('above the threshold waits for 50 idle minutes, writes streaming chat-model handover on unmodified context first, and activates down to target', async () => {
     const { app, fake, bot } = await fixture();
     expect(app.runtime.maintenanceIdle).toBe(MAINTAIN_IDLE_MS);
     expect(MAINTAIN_IDLE_MS).toBe(50 * 60_000);
@@ -247,13 +247,15 @@ describe('Background maintenance of the projection', () => {
     app.runtime.scheduleMaintenance(conversation);
     await finished(app);
     expect(app.store.get('SELECT * FROM maintenance_runs')).toMatchObject({ status: 'ended', reason: 'budget', error: null, conversation_id: conversation, bot_id: bot });
-    // One run, streaming handover on the conversation chat model, zero non-streaming calls.
+    // Writes handover FIRST on the unmodified prefix (sees full ORDER-0 without collapsing tool results first).
     expect(count(app, 'maintenance_runs')).toBe(1);
     expect(summarizers(fake)).toHaveLength(0);
     expect(handovers(fake).length).toBeGreaterThanOrEqual(1);
     expect(handovers(fake).every(row => row.model === 'fixture-chat' && row.stream === true)).toBe(true);
-    expect(edits(app, bot).length).toBeGreaterThanOrEqual(3);
-    expect(edits(app, bot).every(entry => JSON.stringify(entry).includes('工具结果已收起'))).toBe(true);
+    const handoverBody = JSON.stringify(handovers(fake)[0].messages);
+    expect(handoverBody).toContain('ORDER-0');
+    expect(handoverBody).not.toContain('工具结果已收起');
+    expect(edits(app, bot)).toHaveLength(0);
     expect(stored(app, bot).some(entry => entry.type === 'compaction')).toBe(true);
     // Below the target afterwards, and booked in assistant_usage as maintain without a task.
     const after = estimateOf(app, bot);
@@ -271,7 +273,7 @@ describe('Background maintenance of the projection', () => {
     expect(count(app, 'maintenance_runs')).toBe(1);
   }, 180000);
 
-  it('reaches the target with local collapses alone when they suffice: no handover, no fold, and does not restart once collapsed', async () => {
+  it('falls back to local collapses and image markers in original order when above-S background handover fails', async () => {
     const { app, fake, bot } = await fixture({ contextWindow: 200000, contextBudget: SOFT.contextBudget });
     const files = new ChatFiles(app.store), image = files.upload({ botId: bot, name: 'older.png', data: Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(2000, 65)]).toString('base64') }, app.store.session);
     const docs = Array.from({ length: 20 }, (_, index) => bigDoc(app, bot, `ALONE-${index}`));
@@ -283,18 +285,22 @@ describe('Background maintenance of the projection', () => {
     expect(handovers(fake)).toHaveLength(0);
     expect(JSON.stringify(streamed(fake).at(-1))).toContain('data:image/png;base64,');
     expect(estimateOf(app, bot).estimate).toBeGreaterThan(SOFT.contextBudget);
+    // Make the initial handover attempt fail so background falls back to local collapse + image marking.
+    fake.setOverride(body => isHandoverRequest(body) ? sseHandoverResponse('', { finishReason: 'stop' }) : undefined);
     minutesLater(app, 51);
     app.runtime.scheduleMaintenance(conversationOf(app, bot));
     await finished(app);
     expect(app.store.get('SELECT status FROM maintenance_runs')?.status).toBe('ended');
-    // Local collapses only: zero handover calls, no compaction.
-    expect(handovers(fake)).toHaveLength(0);
+    // Handover was attempted once on unmodified context, failed, then local collapses + image marking succeeded.
+    expect(handovers(fake)).toHaveLength(1);
+    expect(JSON.stringify(handovers(fake)[0].messages)).not.toContain('工具结果已收起');
     expect(summarizers(fake)).toHaveLength(0);
     expect(stored(app, bot).some(entry => entry.type === 'compaction')).toBe(false);
     expect(edits(app, bot).length).toBeGreaterThanOrEqual(20);
     const after = estimateOf(app, bot);
     expect(after.estimate).toBeLessThanOrEqual(after.target);
     expect(app.runtime.maintenancePlan(conversationOf(app, bot))).toBeUndefined();
+    fake.setOverride(undefined);
     minutesLater(app, 0);
     await turn(app, bot, '第三轮：继续', 'alone-3');
     const last = JSON.stringify(streamed(fake).at(-1));

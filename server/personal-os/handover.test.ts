@@ -8,8 +8,12 @@ import { createPersonalApp } from './index.ts';
 import { CoreStore, id, now } from './store.ts';
 import { isHandoverRequest, sseHandoverResponse, startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import {
+  HANDOVER_PREPARE_MAX_AGE_MS,
   HANDOVER_PREPARE_NEW_TOKENS,
+  buildHandoverEntryIndex,
+  handoverMinOutputReserve,
   parseHandover,
+  unwrapCodeFence,
 } from './handover-format.ts';
 import {
   getPreparedHandover,
@@ -17,10 +21,14 @@ import {
 } from './handover.ts';
 import {
   MAINTAIN_IDLE_MS,
+  branchOf,
+  episodeStart,
   handoverKeepCut,
   newTokensSinceLastHandover,
+  projectEntries,
 } from './context-tools.ts';
-import { applyModelNoteChanges, listActiveNoteItems } from './note-items.ts';
+import { applyModelNoteChanges, listActiveNoteItems, promoteHandoverRules } from './note-items.ts';
+import { StockHistory, type HistoryTransport } from './stock-history.ts';
 import { archiveText, episodeText } from './episodes.ts';
 import { tokens } from './token-estimate.ts';
 
@@ -30,6 +38,9 @@ type Fixture = { root: string; fake: Fake; app: App; bot: string };
 
 const fixtures: Fixture[] = [];
 const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+// ~9,600 tokens: exceeds HANDOVER_PREPARE_NEW_TOKENS (8,000) for foreground handover tests.
+const topicBulk = (label: string) => `${label} ` + '背景资料'.repeat(1600);
 const realNow = Date.now.bind(Date);
 let skew = 0;
 const advance = (ms: number) => { skew += ms; };
@@ -285,7 +296,7 @@ describe('Chat-model-only streaming handover, context attachments, and rule/note
     app.runtime.memory.personal.saveGlobal({ version: 0, enabled: false, model: 'fixture-memory', fallbackModel: 'backup-memory' });
 
     const conv = conversationOf(app, bot);
-    await turn(app, bot, '请以后不要自动部署，先汇报结果。' + '背景资料'.repeat(80), 'attach-1');
+    await turn(app, bot, topicBulk('请以后不要自动部署，先汇报结果。'), 'attach-1');
     const firstTask = String(app.store.get('SELECT id FROM tasks WHERE conversation_id=? ORDER BY created_at ASC LIMIT 1', conv)!.id);
 
     // Seed working note items (rule, open, fact) and a completed background job report with detail.
@@ -364,6 +375,8 @@ describe('Chat-model-only streaming handover, context attachments, and rule/note
     expect(handoverPayload).toContain('[o1] 旧待办：核对端口');
     expect(handoverPayload).toContain('[f2] 旧事实：测试目录 /tmp/a');
     expect(handoverPayload).toContain('JOB-DETAIL-SECRET-MARKER');
+    // Entry index includes user entry with MM-DD HH:mm timestamp and summary snippet.
+    expect(handoverPayload).toMatch(new RegExp(`entry:${userEntry.id} 主人 \\d{2}-\\d{2} \\d{2}:\\d{2}：请以后不要自动部署`));
 
     // Rules promoted (valid source added, duplicate skipped, existing rule kept); old open/fact retired.
     const active = listActiveNoteItems(app.store, conv);
@@ -474,6 +487,7 @@ describe('Background pre-generation, swap timing, topics, interruption, timeout,
       cacheWrite: 0,
       durationMs: 100,
       notesSnapshot: {},
+      gatheredAt: Date.now(),
       createdAt: Date.now(),
     });
     advance(2 * HOUR);
@@ -505,6 +519,7 @@ describe('Background pre-generation, swap timing, topics, interruption, timeout,
       cacheWrite: 0,
       durationMs: 500,
       notesSnapshot: {},
+      gatheredAt: Date.now(),
       createdAt: Date.now(),
     });
     advance(90 * 60_000);
@@ -534,6 +549,7 @@ describe('Background pre-generation, swap timing, topics, interruption, timeout,
       cacheWrite: 0,
       durationMs: 1,
       notesSnapshot: {},
+      gatheredAt: Date.now(),
       createdAt: Date.now(),
     });
     advance(7 * HOUR);
@@ -546,7 +562,7 @@ describe('Background pre-generation, swap timing, topics, interruption, timeout,
     // Part 1: 90s idle watchdog (configured shorter on runtime for test determinism).
     const idleFx = await fixture({ contextWindow: 120_000 });
     idleFx.app.runtime.handoverIdleTimeoutMs = 250;
-    await turn(idleFx.app, idleFx.bot, 'IDLE-ONE ' + '资料'.repeat(80), 'idle-1');
+    await turn(idleFx.app, idleFx.bot, topicBulk('IDLE-ONE'), 'idle-1');
     idleFx.fake.setOverride((body) =>
       isHandoverRequest(body)
         ? sseHandoverResponse('## 标题\n卡住的流', { chunks: ['## 标题\n', '卡住的流'], hangAfterFirstChunkMs: 5000 })
@@ -588,7 +604,7 @@ describe('Background pre-generation, swap timing, topics, interruption, timeout,
     const memory = app.runtime.memory.personal;
     memory.saveGlobal({ version: 0, enabled: true, model: 'fixture-memory' });
 
-    await turn(app, bot, 'MEM-EP-1：决定用 Redis 缓存并检查端口 6379 ' + '背景'.repeat(60), 'mem-ep-1');
+    await turn(app, bot, topicBulk('MEM-EP-1：决定用 Redis 缓存并检查端口 6379'), 'mem-ep-1');
     const userEntry = stored(app, conv).find((e) => e.type === 'custom_message')!;
     fake.handoverScripts.push([
       '## 标题',
@@ -625,6 +641,7 @@ describe('Background pre-generation, swap timing, topics, interruption, timeout,
       cacheWrite: 0,
       durationMs: 10,
       notesSnapshot: {},
+      gatheredAt: Date.now(),
       createdAt: Date.now(),
     });
     expect(getPreparedHandover(app.store, conv)).toBeDefined();
@@ -659,6 +676,7 @@ describe('Background pre-generation, swap timing, topics, interruption, timeout,
       cacheWrite: 0,
       durationMs: 1,
       notesSnapshot: {},
+      gatheredAt: now(),
       createdAt: now(),
     });
     expect(getPreparedHandover(app.store, groupConv)).toBeDefined();
@@ -683,6 +701,7 @@ describe('Background pre-generation, swap timing, topics, interruption, timeout,
       cacheWrite: 0,
       durationMs: 1,
       notesSnapshot: {},
+      gatheredAt: now(),
       createdAt: now(),
     });
     const api = async (route: string, body?: unknown) => {
@@ -702,14 +721,423 @@ describe('Background pre-generation, swap timing, topics, interruption, timeout,
     }
     expect(app.store.get('SELECT COUNT(*) n FROM conversation_handovers WHERE bot_id=?', disposable)!.n).toBe(0);
 
-    // Migration 135 -> 136 creates conversation_handovers and allows maintenance_runs.reason='prepare'.
+    // Migration 135 -> 136 creates conversation_handovers (with gathered_at) and allows maintenance_runs.reason='prepare'.
     app.store.db.exec('DROP TABLE conversation_handovers; DELETE FROM schema_migrations WHERE version=136;');
     const reopened = new CoreStore(app.store.dir, app.store.key, 'synthetic-token');
     try {
       expect(reopened.get("SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_handovers'")).toBeDefined();
+      expect(reopened.get("SELECT 1 FROM pragma_table_info('conversation_handovers') WHERE name='gathered_at'")).toBeDefined();
       expect(String(reopened.get("SELECT sql FROM sqlite_schema WHERE type='table' AND name='maintenance_runs'")?.sql)).toContain("'prepare'");
     } finally {
       reopened.close();
     }
   }, 120_000);
+});
+
+describe('Review fixes: entry index, headings, reserve, heartbeats, thresholds, overlap, rules, auxiliary model, and startup stagger', () => {
+  it('builds one-line entry index with timestamps, omits tool-only assistant entries, marks failed tools, collapses newlines, and redacts secrets', () => {
+    const manager = SessionManager.inMemory('/handover-index-test');
+    const u1 = manager.appendCustomMessageEntry(
+      'nex.input',
+      '第一行主人要求\n第二行补充说明：不要自动部署，总共超过四十个字符用来验证截断边界零一二三四五六七八九十',
+      false,
+      { inputId: 'i1', hash: 'h1', seq: 1 },
+    );
+    const toolOnlyAssistant = manager.appendMessage({
+      role: 'assistant',
+      stopReason: 'toolUse',
+      timestamp: 2,
+      content: [
+        { type: 'thinking', thinking: '内部思考不应出现在索引里' },
+        { type: 'toolCall', id: 'tc-ok', name: 'broker', arguments: { action: 'device.exec', cmd: 'ls' } },
+        { type: 'toolCall', id: 'tc-fail', name: 'broker', arguments: { action: 'web.fetch', url: 'https://example.test' } },
+      ],
+    } as never);
+    const trOk = manager.appendMessage({
+      role: 'toolResult',
+      toolCallId: 'tc-ok',
+      toolName: 'broker',
+      timestamp: 3,
+      isError: false,
+      content: [{ type: 'text', text: '{"ok":true,"out":"line1\\nline2 这里有很多输出用来验证三十字截断效果"}' }],
+    });
+    const trFail = manager.appendMessage({
+      role: 'toolResult',
+      toolCallId: 'tc-fail',
+      toolName: 'broker',
+      timestamp: 4,
+      isError: true,
+      content: [{ type: 'text', text: 'HTTP 504\n网关超时' }],
+    });
+    const aText = manager.appendMessage({
+      role: 'assistant',
+      stopReason: 'stop',
+      timestamp: 5,
+      content: [{ type: 'text', text: '已查完设备\n结果正常，下面继续整理后续步骤和验证清单详情' }],
+    } as never);
+    const uSecret = manager.appendCustomMessageEntry(
+      'nex.input',
+      '临时贴一下 key：sk-1234567890abcdefghijklmnop 请别存下来',
+      false,
+      { inputId: 'i2', hash: 'h2', seq: 2 },
+    );
+    const aMasked = manager.appendMessage({
+      role: 'assistant',
+      stopReason: 'stop',
+      timestamp: 6,
+      content: [{ type: 'text', text: '已使用配置 api_key: [已隐藏:prod] 访问成功，并替换掉 RAW_VAULT_TOKEN' }],
+    } as never);
+
+    const all = [manager.getHeader()!, ...manager.getEntries()] as FileEntry[];
+    const lines = buildHandoverEntryIndex(projectEntries(all), {
+      formatTime: () => '12-24 09:30',
+      mask: (text) => text.replace(/RAW_VAULT_TOKEN/g, '[已隐藏:vault]'),
+    });
+
+    // User entry carries MM-DD HH:mm timestamp, newlines collapsed, truncated at 40 chars.
+    const u1Line = lines.find((line) => line.startsWith(`entry:${u1} `))!;
+    expect(u1Line).toBeDefined();
+    expect(u1Line).toMatch(new RegExp(`^entry:${u1} 主人 12-24 09:30：第一行主人要求 第二行补充说明`));
+    expect(u1Line).not.toContain('\n');
+    expect(u1Line.endsWith('…')).toBe(true);
+
+    // Assistant entry with only thinking + toolCalls (no text) is omitted.
+    expect(lines.some((line) => line.includes(`entry:${toolOnlyAssistant}`))).toBe(false);
+
+    // Successful & failed tool results show resolved action, failure marker, and 30-char summary.
+    const okLine = lines.find((line) => line.startsWith(`entry:${trOk} `))!;
+    expect(okLine).toContain(`entry:${trOk} 工具 device.exec：`);
+    expect(okLine).not.toContain('失败');
+    const failLine = lines.find((line) => line.startsWith(`entry:${trFail} `))!;
+    expect(failLine).toBe(`entry:${trFail} 工具 web.fetch（失败）：HTTP 504 网关超时`);
+
+    // Assistant text reply shows `你：` and 30-char summary with newlines collapsed.
+    const aLine = lines.find((line) => line.startsWith(`entry:${aText} `))!;
+    expect(aLine).toContain(`entry:${aText} 你：已查完设备 结果正常`);
+    expect(aLine.endsWith('…')).toBe(true);
+
+    // Raw secret is omitted; already-masked placeholder is kept; vault masker runs cleanly.
+    const secretLine = lines.find((line) => line.startsWith(`entry:${uSecret} `))!;
+    expect(secretLine).toBe(`entry:${uSecret} 主人 12-24 09:30：[含密钥已省略]`);
+    expect(secretLine).not.toContain('sk-1234567890');
+    const maskedLine = lines.find((line) => line.startsWith(`entry:${aMasked} `))!;
+    expect(maskedLine).toContain('[已隐藏:prod]');
+    expect(maskedLine).toContain('[已隐藏:vault]');
+    expect(maskedLine).not.toContain('RAW_VAULT_TOKEN');
+  });
+
+  it('tolerates code-fenced handovers, numbered headings, and parenthetical heading notes', () => {
+    const known = new Set(['u1']);
+    const validUsers = new Set(['entry:u1']);
+    const fenced = [
+      '```markdown',
+      '## 一、标题（简述）',
+      '容错标题测试',
+      '## 2. 要求（补充）',
+      `- 严禁跳过静态检查 entry:u1`,
+      '## （三）已定 (最终结论)：',
+      `- 维持流式通道（原因：避免 100 秒断流） entry:u1`,
+      '## 4）没做完（待跟进）',
+      `- 补齐测试 entry:u1`,
+      '## 5、做过（含结果）',
+      `- ［成功］检查代码 entry:u1`,
+      '## 6. 确切信息',
+      `- 分支 feat/handover-note entry:u1`,
+      '```',
+    ].join('\n');
+
+    expect(unwrapCodeFence(fenced).startsWith('## 一、标题')).toBe(true);
+    const parsed = parseHandover(fenced, { known, validUserEntryRefs: validUsers, originalTokens: 5000 });
+    expect(parsed.archive.title).toBe('容错标题测试');
+    expect(parsed.promotedRules).toEqual([{ text: '严禁跳过静态检查', source: 'entry:u1' }]);
+    expect(parsed.archive.decisions).toEqual([{ decision: '维持流式通道 entry:u1', reason: '避免 100 秒断流' }]);
+    expect(parsed.archive.openItems).toEqual(['补齐测试 entry:u1']);
+    expect(parsed.archive.operations).toHaveLength(1);
+    expect(parsed.archive.operations[0].outcome).toBe('success');
+    expect(parsed.body).not.toContain('```');
+  });
+
+  it('never re-adds deleted rules or pre-edit rule history texts when promoting handover rules', async () => {
+    const { app, bot } = await fixture();
+    const conv = conversationOf(app, bot);
+    await turn(app, bot, '规则测试基线', 'rule-dedupe-1');
+    const taskId = String(app.store.get('SELECT id FROM tasks WHERE conversation_id=? LIMIT 1', conv)!.id);
+    const userEntry = stored(app, conv).find((entry) => entry.type === 'custom_message' && entry.customType === 'nex.input')!;
+    const ref = `entry:${userEntry.id}`;
+
+    // Add r1 and edit it (archiving "旧版规矩一" into conversation_note_item_history); add r2 and delete it.
+    applyModelNoteChanges(app.store, app.runtime.projection, {
+      conversationId: conv,
+      botId: bot,
+      taskId,
+      args: {
+        scope: 'context',
+        changes: [
+          { op: 'add', kind: 'rule', text: '旧版规矩一', source: ref },
+          { op: 'add', kind: 'rule', text: '已删除规矩二', source: ref },
+        ],
+      },
+      canMutateRule: true,
+    });
+    applyModelNoteChanges(app.store, app.runtime.projection, {
+      conversationId: conv,
+      botId: bot,
+      taskId,
+      args: {
+        scope: 'context',
+        changes: [
+          { op: 'edit', id: 'r1', text: '新版规矩一', source: ref },
+          { op: 'remove', id: 'r2', reason: '主人取消了这条要求', source: ref },
+        ],
+      },
+      canMutateRule: true,
+    });
+
+    const added = promoteHandoverRules(app.store, {
+      conversationId: conv,
+      botId: bot,
+      owner: 'handover-test',
+      validUserEntryRefs: new Set([ref]),
+      rules: [
+        { text: '旧版规矩一', source: ref },
+        { text: '新版规矩一', source: ref },
+        { text: '已删除规矩二', source: ref },
+        { text: '全新规矩三', source: ref },
+      ],
+    });
+    expect(added).toEqual(['r3']);
+    expect(listActiveNoteItems(app.store, conv).map((item) => item.text)).toEqual(['新版规矩一', '全新规矩三']);
+  }, 60_000);
+
+  it('captures background job reports arriving after preparation and before activation in the next handover', async () => {
+    const { app, fake, bot } = await fixture({ contextWindow: 200_000, contextBudget: 180_000 });
+    const conv = conversationOf(app, bot);
+    await turn(app, bot, 'BETWEEN-1 ' + '背景资料'.repeat(2400), 'between-1');
+    await turn(app, bot, 'BETWEEN-2 ' + '背景资料'.repeat(2400), 'between-2');
+
+    // Step 1: Background prepares Handover 1 at T1.
+    app.runtime.clock = () => Date.now() + 51 * 60_000;
+    app.runtime.scheduleMaintenance(conv);
+    await finishedMaintenance(app, 1);
+    const prepared = getPreparedHandover(app.store, conv)!;
+    expect(prepared).toBeDefined();
+    expect(prepared.gatheredAt).toBeGreaterThan(0);
+
+    // Step 2: A background job finishes AFTER preparation (gatheredAt) and BEFORE user returns to activate it.
+    advance(2 * HOUR);
+    const bg = app.jobs.start({ botId: bot, title: '离开期间完成的任务', prompt: '核查磁盘', sourceKey: 'between-prep-activate' });
+    const bgMsgId = app.agents.publishReport(bot, 'assistant', 'result', '后台任务「离开期间完成的任务」\n磁盘余量 42GB', 'job-report:rep-between-1', bg.taskId)!;
+    const reportCreatedAt = prepared.gatheredAt + 60_000;
+    app.store.insert('agent_job_reports', {
+      id: 'rep-between-1',
+      job_id: bg.jobId,
+      task_id: bg.taskId,
+      state: 'ready',
+      summary: '磁盘余量 42GB',
+      question: null,
+      waiting_for: null,
+      automatic: 0,
+      detail: 'BETWEEN-REPORT-DETAIL：/data 剩余 42GB，无异常',
+      message_id: bgMsgId,
+      created_at: reportCreatedAt,
+    });
+
+    // Step 3: User returns after 6h total -> Handover 1 activates with context_checkpoints.created_at === prepared.gatheredAt.
+    advance(5 * HOUR);
+    app.runtime.clock = () => Date.now();
+    await turn(app, bot, topicBulk('BETWEEN-3：回来继续工作'), 'between-3');
+    const cp = app.store.get('SELECT created_at FROM context_checkpoints WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1', conv)!;
+    expect(Number(cp.created_at)).toBe(prepared.gatheredAt);
+
+    // Step 4: Next handover request MUST include the report that arrived between prepare and activate.
+    app.agents.newTopic(bot);
+    await turn(app, bot, 'BETWEEN-4：切换新话题', 'between-4');
+    const lastHandover = handovers(fake).at(-1)!;
+    const payload = JSON.stringify(lastHandover.messages);
+    expect(payload).toContain('离开期间完成的任务');
+    expect(payload).toContain('BETWEEN-REPORT-DETAIL');
+  }, 180_000);
+
+  it('does not collapse unmodified content when maxOutputTokens is very large, and keeps heartbeat-only streams alive past idle timeout', async () => {
+    // Unit check for handoverMinOutputReserve.
+    expect(handoverMinOutputReserve(200_000, 128_000)).toBe(30_000);
+    expect(handoverMinOutputReserve(1_000_000, 128_000)).toBe(32_000);
+    expect(handoverMinOutputReserve(16_000, 8_000)).toBe(2_400);
+    expect(handoverMinOutputReserve(200_000, 8_000)).toBe(8_000);
+
+    // E2E: large maxOutputTokens (64k on 100k window) at ~60% usage -> remaining ~40k >= minReserve (15k) -> NO collapse!
+    const { app, fake, bot } = await fixture({ contextWindow: 100_000, maxOutputTokens: 64_000 });
+    const doc = app.runtime.memory.write(bot, { title: '大文档', content: 'LARGE-RESERVE-DOC ' + '大段资料'.repeat(2000) });
+    fake.scripts.push({ action: 'memory.read', args: { documentId: doc.documentId } }, '第一轮完成', '第二轮完成', '新话题回答');
+    await turn(app, bot, 'RESERVE-1 ' + '补充说明'.repeat(3000), 'reserve-1');
+    await turn(app, bot, 'RESERVE-2 ' + '补充说明'.repeat(2000), 'reserve-2');
+    const conv = conversationOf(app, bot);
+
+    // Also exercise Item 4 (heartbeat chunks keep the stream alive past handoverIdleTimeoutMs = 250ms).
+    app.runtime.handoverIdleTimeoutMs = 250;
+    fake.setOverride((body) =>
+      isHandoverRequest(body)
+        ? sseHandoverResponse('## 标题\n大输出上限与心跳保活\n## 已定\n- 未收起原文且心跳不断流', {
+            heartbeats: { count: 7, intervalMs: 80, frame: ': keep-alive\n\n' },
+          })
+        : undefined,
+    );
+    app.agents.newTopic(bot);
+    await turn(app, bot, 'RESERVE-3：新话题', 'reserve-3');
+
+    const req = handovers(fake).at(-1)!;
+    expect(req).toBeDefined();
+    // Output cap adapts to available headroom rather than collapsing to fit 64,000.
+    expect(Number(req.max_tokens)).toBeGreaterThanOrEqual(15_000);
+    expect(Number(req.max_tokens)).toBeLessThanOrEqual(64_000);
+    const payload = JSON.stringify(req.messages);
+    expect(payload).toContain('LARGE-RESERVE-DOC');
+    expect(payload).not.toContain('工具结果已收起');
+    expect(stored(app, conv).some((entry) => entry.type === 'context_edit')).toBe(false);
+    expect(app.store.all('SELECT * FROM conversation_episodes WHERE conversation_id=?', conv)).toHaveLength(1);
+  }, 180_000);
+
+  it('skips foreground handover below 8,000 calibrated tokens, and keeps consecutive episode archive ranges non-overlapping', async () => {
+    // Part 1: Foreground newTopic below 8,000 tokens does NOT call the model and keeps original context.
+    const smallFx = await fixture({ contextWindow: 120_000 });
+    await turn(smallFx.app, smallFx.bot, 'SHORT-TOPIC-1：不到八千字', 'short-topic-1');
+    smallFx.app.agents.newTopic(smallFx.bot);
+    await turn(smallFx.app, smallFx.bot, 'SHORT-TOPIC-2：切换新话题', 'short-topic-2');
+    expect(handovers(smallFx.fake)).toHaveLength(0);
+    expect(smallFx.app.store.all('SELECT * FROM conversation_episodes')).toHaveLength(0);
+    expect(withoutSystem(chatCalls(smallFx.fake).at(-1)!)).toContain('SHORT-TOPIC-1');
+
+    // Part 2: Unit check of episodeStart advancing past sourceLast when tail turns are kept.
+    const mgr = SessionManager.inMemory('/non-overlap-unit');
+    const e1 = mgr.appendCustomMessageEntry('nex.input', 't1', false, { inputId: '1', hash: 'h', seq: 1 });
+    const e2 = mgr.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'a1' }], stopReason: 'stop', timestamp: 1 } as never);
+    const e3 = mgr.appendCustomMessageEntry('nex.input', 't2', false, { inputId: '2', hash: 'h', seq: 2 });
+    const e4 = mgr.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'a2' }], stopReason: 'stop', timestamp: 2 } as never);
+    mgr.appendCompaction('HANDOVER-1', e3, 500, { sourceFirst: e1, sourceLast: e4, episode: 'ep-1' } as never);
+    const e5 = mgr.appendCustomMessageEntry('nex.input', 't3', false, { inputId: '3', hash: 'h', seq: 3 });
+    const e6 = mgr.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'a3' }], stopReason: 'stop', timestamp: 3 } as never);
+    const allUnit = [mgr.getHeader()!, ...mgr.getEntries()] as FileEntry[];
+    const comp = mgr.getEntries().find((entry) => entry.type === 'compaction')!;
+    expect(e2).toBeTruthy();
+    expect(episodeStart(allUnit, comp, e6)).toBe(e5);
+
+    // Part 3: E2E mid-turn fold writes details.episode (without consuming topic mark) and subsequent handover does not overlap.
+    const seqFx = await fixture({ contextWindow: 64_000, maxOutputTokens: 4096 });
+    const conv = conversationOf(seqFx.app, seqFx.bot);
+    await turn(seqFx.app, seqFx.bot, 'SEQ-1 ' + '合成资料'.repeat(4700), 'seq-1');
+    await turn(seqFx.app, seqFx.bot, 'SEQ-2 ' + '合成资料'.repeat(4700), 'seq-2');
+    // Mid-turn fold closed Episode 1 and wrote `details.episode` on the compaction entry.
+    const firstCompaction = stored(seqFx.app, conv).find((entry) => entry.type === 'compaction');
+    expect(firstCompaction).toBeDefined();
+    expect((firstCompaction?.type === 'compaction' ? (firstCompaction.details as { episode?: string } | undefined)?.episode : undefined)).toBeTruthy();
+    expect(seqFx.app.store.all('SELECT * FROM conversation_episodes WHERE conversation_id=?', conv)).toHaveLength(1);
+    // Add another >8k turn and trigger second handover via newTopic.
+    await turn(seqFx.app, seqFx.bot, topicBulk('SEQ-3：后续新内容'), 'seq-3');
+    seqFx.app.agents.newTopic(seqFx.bot);
+    await turn(seqFx.app, seqFx.bot, 'SEQ-4：新话题', 'seq-4');
+    const eps = seqFx.app.store.all('SELECT first_entry,last_entry FROM conversation_episodes WHERE conversation_id=? ORDER BY created_at ASC, rowid ASC', conv);
+    expect(eps).toHaveLength(2);
+    const branchIds = branchOf(stored(seqFx.app, conv)).map((entry) => entry.id);
+    expect(branchIds.indexOf(String(eps[1].first_entry))).toBeGreaterThan(branchIds.indexOf(String(eps[0].last_entry)));
+  }, 180_000);
+
+  it('uses shared auxiliaryModel (memory model + fallback) for Stock manual compaction instead of switching to chat model', async () => {
+    const { app, fake, bot } = await fixture({ contextWindow: 120_000, maxOutputTokens: 8192 });
+    app.store.saveConfig({ provider: 'openai', endpoint: fake.origin + '/v1', model: 'fixture-memory', contextWindow: 32_000, maxOutputTokens: 4096 });
+    app.store.saveConfig({ provider: 'openai', endpoint: fake.origin + '/v1', model: 'fixture-chat', contextWindow: 120_000, maxOutputTokens: 8192 });
+
+    // Without memory model configured, auxiliaryModel falls back to the bot's chat model.
+    expect(app.runtime.memory.personal.auxiliaryModel(bot).model).toBe('fixture-chat');
+
+    // With memory model configured, auxiliaryModel selects it (and StockHistory.compact uses it).
+    app.runtime.memory.personal.saveGlobal({ version: 0, enabled: false, model: 'fixture-memory' });
+    const aux = app.runtime.memory.personal.auxiliaryModel(bot);
+    expect(aux.model).toBe('fixture-memory');
+    expect(aux.window).toBe(32_000);
+
+    app.store.insert('user_sessions', {
+      id: 'stock-owner',
+      workspace_id: app.store.workspace,
+      user_id: app.store.owner,
+      token_hash: 'h-stock-owner',
+      protocol: 'local',
+      revocation_mode: 'local',
+      created_at: Date.now(),
+      expires_at: Date.now() + HOUR,
+    });
+    const events = Array.from({ length: 14 }, (_, idx) => ({
+      id: idx + 1,
+      cursor: idx + 1,
+      sessionId: 'legacy-stock',
+      role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `stock research ${idx + 1} ` + 'evidence '.repeat(80),
+      createdAt: 1_700_000_000_000 + idx,
+    }));
+    const transport: HistoryTransport = {
+      historyScope: async () => ({ issuer: 'https://identity.example.test', subject: 'stock-owner', instanceId: 'stock-aux' }),
+      historyPage: async (_session, after, limit) => {
+        const rows = events.filter((row) => row.cursor > after).slice(0, limit);
+        return { messages: rows, nextCursor: rows.at(-1)?.cursor ?? after, hasMore: false, cursorVersion: 2 };
+      },
+    };
+    const stockHistory = new StockHistory(app.store, app.agents, app.runtime, transport);
+    try {
+      await stockHistory.sync('stock-owner');
+      const before = fake.requests.length;
+      const compacted = await stockHistory.compact('stock-owner', 'legacy-stock');
+      expect(compacted.compacted).toBe(true);
+      const compactCall = fake.requests.slice(before).find((req) => !req.stream);
+      expect(compactCall?.model).toBe('fixture-memory');
+    } finally {
+      await stockHistory.close();
+    }
+  }, 60_000);
+
+  it('limits prepare to conversations active within 3 days (leaving budget unrestricted) and staggers startup maintenance by 30s each', async () => {
+    const { app, bot } = await fixture({ contextWindow: 200_000, contextBudget: 180_000 });
+    expect(HANDOVER_PREPARE_MAX_AGE_MS).toBe(3 * DAY);
+
+    // Create 3 topic conversations that all qualify for `prepare` (>8k new tokens, below S).
+    const t1 = await topicTurn(app, bot, 'STAGGER-1 ' + '准备资料'.repeat(4800), 'stagger-1');
+    const t2 = await topicTurn(app, bot, 'STAGGER-2 ' + '准备资料'.repeat(4800), 'stagger-2');
+    const t3 = await topicTurn(app, bot, 'STAGGER-3 ' + '准备资料'.repeat(4800), 'stagger-3');
+    // Create 1 old topic (> 3 days idle) for `prepare` -> must be excluded.
+    const oldPrep = await topicTurn(app, bot, 'OLD-PREP ' + '准备资料'.repeat(4800), 'old-prep');
+
+    // Age t1/t2/t3 by 2 hours (eligible, long idle), and oldPrep by 4 days (> 3 days).
+    const ageConv = (conversationId: string, ageMs: number) => {
+      app.store.run('UPDATE model_invocations SET finished_at=finished_at-? WHERE run_id IN (SELECT id FROM task_runs WHERE conversation_id=?)', ageMs, conversationId);
+      app.store.run('UPDATE tasks SET created_at=created_at-?,ended_at=ended_at-? WHERE conversation_id=?', ageMs, ageMs, conversationId);
+    };
+    for (const c of [t1.conversationId, t2.conversationId, t3.conversationId]) ageConv(c, 2 * HOUR);
+    ageConv(oldPrep.conversationId, 4 * DAY);
+
+    expect(app.runtime.maintenancePlan(oldPrep.conversationId)).toBeUndefined();
+
+    // Budget (above S) is NOT restricted by the 3-day window.
+    const budgetFx = await fixture({ contextWindow: 200_000, contextBudget: 8_000 });
+    const budgetConv = conversationOf(budgetFx.app, budgetFx.bot);
+    await turn(budgetFx.app, budgetFx.bot, 'OLD-BUDGET-1 ' + '内容'.repeat(300), 'old-budget-1');
+    await turn(budgetFx.app, budgetFx.bot, 'OLD-BUDGET-2', 'old-budget-2');
+    budgetFx.app.store.run('UPDATE model_invocations SET finished_at=finished_at-?', 4 * DAY);
+    budgetFx.app.store.run('UPDATE tasks SET created_at=created_at-?,ended_at=ended_at-?', 4 * DAY, 4 * DAY);
+    expect(budgetFx.app.runtime.maintenancePlan(budgetConv)?.verdict.reason).toBe('budget');
+
+    // Startup maintenance staggers armed conversations: 1st = maintenanceStartup, 2nd = +30s, 3rd = +60s.
+    for (const c of [t1.conversationId, t2.conversationId, t3.conversationId, oldPrep.conversationId]) {
+      app.runtime.clearMaintenanceTimer(c);
+    }
+    const fixedNow = Date.now();
+    app.runtime.clock = () => fixedNow;
+    app.runtime.scheduleStartupMaintenance();
+
+    expect(app.runtime.maintenanceDue.has(oldPrep.conversationId)).toBe(false);
+    const dues = [t1.conversationId, t2.conversationId, t3.conversationId]
+      .map((c) => app.runtime.maintenanceDue.get(c)!)
+      .sort((a, b) => a - b);
+    expect(dues).toHaveLength(3);
+    expect(dues[0]).toBe(fixedNow + app.runtime.maintenanceStartup);
+    expect(dues[1] - dues[0]).toBe(30_000);
+    expect(dues[2] - dues[1]).toBe(30_000);
+  }, 180_000);
 });

@@ -431,11 +431,8 @@ export async function createPersonalApp(options: AppOptions) {
   groups.onExternalDelivery = (botId, groupId, preview) => externalBots.notifyGroupActivity(botId, groupId, preview);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => {
-    const memory = runtime.memory.personal, settings = memory.globalSettings();
-    let fallback = memory.fallback(settings), configured = memory.selected(settings);
-    if (settings.model && !configured) { configured = fallback; fallback = undefined; }
-    const limits = configured ? store.modelConfig(undefined, configured) : store.modelConfig(botId);
-    return { connectionId: limits.connectionId, model: limits.model, ...(fallback ? { fallback } : {}) };
+    const aux = runtime.memory.personal.auxiliaryModel(botId);
+    return { connectionId: aux.connectionId, model: aux.model, ...(aux.fallback ? { fallback: aux.fallback } : {}) };
   }));
   // The work Agents hand to Agent sessions (bot-links.ts).
   let notifyAttention: (() => void) | undefined;

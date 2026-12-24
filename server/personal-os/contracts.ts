@@ -8,6 +8,10 @@ export interface HandoverContextReply {
   workingNote: string | null;
   jobReports: HandoverJobReport[];
   notesSnapshot: Record<string, number>;
+  /** Epoch ms when the working note and job reports were gathered. */
+  gatheredAt: number;
+  /** One-line-per-entry summary index of the covered conversation entries. */
+  entryIndex: string[];
 }
 export interface PreparedHandoverBrief {
   firstEntry: string;
@@ -74,6 +78,8 @@ export interface WorkerEvent {
   compactMode?: "prepare" | "activate" | "activate_prepared" | "record_failure";
   firstEntry?: string; lastEntry?: string;
   startedAt?: number; endedAt?: number;
+  gatheredAt?: number;
+  coveredIds?: string[];
   isEpisodeBoundary?: boolean;
   contextTokens?: number;
   originalTokens?: number;

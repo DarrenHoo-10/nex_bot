@@ -154,6 +154,31 @@ export class AssistantMemory {
     if (fallback) return { ...fallback, fallback: undefined };
     throw new Error('记忆模型不可用，请在模型设置中重新选择');
   }
+  /**
+   * Model selection for non-handover auxiliary tasks (CLI triage and Stock manual history compaction):
+   * uses the configured memory model when available, falling back to the backup memory model, or the
+   * assistant's chat model when no memory model is configured.
+   */
+  auxiliaryModel(botId: string) {
+    const chat = this.store.modelConfig(botId);
+    const settings = this.globalSettings();
+    let fallback = this.fallback(settings);
+    let configured = this.selected(settings);
+    if (settings.model && !configured) {
+      configured = fallback;
+      fallback = undefined;
+    }
+    const limits = configured ? this.store.modelConfig(undefined, configured) : chat;
+    const backupWindow = fallback ? this.store.modelConfig(undefined, fallback).contextWindow : Infinity;
+    return {
+      connectionId: limits.connectionId,
+      model: limits.model,
+      ...(fallback ? { fallback } : {}),
+      contextWindow: limits.contextWindow,
+      maxOutputTokens: limits.maxOutputTokens,
+      window: Math.min(limits.contextWindow, chat.contextWindow, backupWindow),
+    };
+  }
   private saveSelection(data: Record<string, unknown>, old: Row, backup: boolean) {
     const key = backup ? 'fallbackModel' : 'model';
     const idKey = backup ? 'fallbackConnectionId' : 'modelConnectionId';

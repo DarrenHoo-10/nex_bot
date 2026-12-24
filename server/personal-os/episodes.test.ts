@@ -67,6 +67,8 @@ const conversationOf = (app: App, bot: string) => String(app.store.get('SELECT i
 const post = (app: App, route: string, data: unknown, token = 'synthetic-token') => fetch(app.origin + '/api/agents/' + route, { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
 /** The volatile reminder of a request: the one user message that carries it. */
 const volatileOf = (request: Record<string, unknown>) => String((request.messages as Wire).find(message => message.role === 'user' && String(message.content).includes('<system-reminder>'))?.content);
+// ~9,600 tokens: exceeds the 8,000-token minimum so foreground new-topic handovers invoke the model.
+const topicBulk = (label: string) => `${label} ` + '背景资料'.repeat(1600);
 // ~28,000 tokens: two of them in one conversation exceed the 51,200-token input budget of the 64,000-token window, which is what makes a turn reduce.
 const bulk = (label: string) => `${label} ` + '合成资料'.repeat(4700);
 /** One memory pump run (it waits 30 s between runs of the same assistant). */
@@ -184,6 +186,7 @@ describe('Episode archives', () => {
         cacheWrite: 0,
         durationMs: 400,
         notesSnapshot: {},
+        gatheredAt: Date.now(),
         createdAt: Date.now(),
       });
       advance(6 * HOUR);
@@ -270,7 +273,7 @@ describe('Episode archives', () => {
       expect(count(app, 'conversation_topic_marks')).toBe(0);
       expect((await post(app, 'topic', { botId: 'unknown-bot' })).status).toBe(404);
       fake.scripts.push('第一段回答', '第二段回答', '第三段回答');
-      await turn(app, bot, 'TOPIC-FIRST：旧话题内容', 'topic-1');
+      await turn(app, bot, topicBulk('TOPIC-FIRST：旧话题内容'), 'topic-1');
       expect(await (await post(app, 'topic', { botId: bot })).json()).toEqual({ marked: true });
       expect(count(app, 'conversation_topic_marks')).toBe(1);
       // No time has passed: only the mark opens the episode.
@@ -308,7 +311,7 @@ describe('Episode archives', () => {
         if (mode === 'length') return sseHandoverResponse('## 标题\n被截断', { finishReason: 'length' });
         return undefined;
       });
-      await turn(app, bot, 'OPEN-ONE：第一个话题 ' + '背景资料'.repeat(80), 'open-1');
+      await turn(app, bot, topicBulk('OPEN-ONE：第一个话题'), 'open-1');
       for (const [index, next] of (['no-heading', 'empty', 'length'] as const).entries()) {
         mode = next;
         app.agents.newTopic(bot);
@@ -341,7 +344,7 @@ describe('Episode archives', () => {
     it('expands episode:<id> to the archive for its own assistant only, and finds archives by text with a bounded result', async () => {
       const f = await fixture(), { app, fake, bot } = f;
       fake.scripts.push('第一段回答 ' + '详细记录'.repeat(80), '第二段回答');
-      await turn(app, bot, 'SEARCH-ONE：旧内容 ' + '背景资料'.repeat(80), 'search-1');
+      await turn(app, bot, topicBulk('SEARCH-ONE：旧内容'), 'search-1');
       app.agents.newTopic(bot);
       await turn(app, bot, 'SEARCH-TWO：新内容', 'search-2');
       const [episode] = episodes(app);
@@ -399,7 +402,7 @@ describe('Episode archives', () => {
       const f = await fixture(), { app, fake, bot } = f, memory = app.runtime.memory.personal;
       memory.saveGlobal({ version: 0, enabled: true, model: 'fixture-memory' });
       fake.scripts.push('第一段回答 ' + '详细记录'.repeat(80), '第二段回答');
-      await turn(app, bot, 'FORGET-ONE：旧内容 ' + '背景资料'.repeat(80), 'forget-1');
+      await turn(app, bot, topicBulk('FORGET-ONE：旧内容'), 'forget-1');
       app.agents.newTopic(bot);
       await turn(app, bot, 'FORGET-TWO：新内容', 'forget-2');
       const [episode] = episodes(app);
@@ -437,7 +440,7 @@ describe('Episode archives', () => {
       const f = await fixture(), { app, fake, bot } = f, memory = app.runtime.memory.personal;
       memory.saveGlobal({ version: 0, enabled: true, model: 'fixture-memory' });
       fake.scripts.push('第一段回答 ' + '详细记录'.repeat(80), '第二段回答');
-      await turn(app, bot, 'RETAIN-ONE：旧内容 ' + '背景资料'.repeat(80), 'retain-1');
+      await turn(app, bot, topicBulk('RETAIN-ONE：旧内容'), 'retain-1');
       app.agents.newTopic(bot);
       await turn(app, bot, 'RETAIN-TWO：新内容', 'retain-2');
       const [episode] = episodes(app), ref = 'episode:' + episode.id;
@@ -470,7 +473,7 @@ describe('Episode archives', () => {
       const f = await fixture(), { app, fake, bot } = f, memory = app.runtime.memory.personal;
       memory.saveGlobal({ version: 0, enabled: true, model: 'fixture-memory' });
       fake.scripts.push('第一段回答 ' + '详细记录'.repeat(80), '第二段回答');
-      await turn(app, bot, 'TAMPER-ONE：旧内容 ' + '背景资料'.repeat(80), 'tamper-1');
+      await turn(app, bot, topicBulk('TAMPER-ONE：旧内容'), 'tamper-1');
       app.agents.newTopic(bot);
       await turn(app, bot, 'TAMPER-TWO：新内容', 'tamper-2');
       const [episode] = episodes(app), ref = 'episode:' + episode.id;
@@ -510,7 +513,7 @@ describe('Episode archives', () => {
       const f = await fixture(), { app, fake, bot } = f;
       app.runtime.memory.personal.saveGlobal({ version: 0, enabled: true });
       fake.scripts.push('第一段回答 ' + '详细记录'.repeat(80), '第二段回答', '第三段回答');
-      await turn(app, bot, 'RECALL-ONE：旧内容 ' + '背景资料'.repeat(80), 'recall-1');
+      await turn(app, bot, topicBulk('RECALL-ONE：旧内容'), 'recall-1');
       app.agents.newTopic(bot);
       await turn(app, bot, 'RECALL-TWO：新内容', 'recall-2');
       const [episode] = episodes(app);
@@ -594,7 +597,7 @@ describe('Episode archives', () => {
       app.store.saveConfig({ provider: 'openai', endpoint: fake.origin + '/v1', model: 'fixture-memory', contextWindow: 16000, maxOutputTokens: 2048 });
       app.store.saveConfig({ provider: 'openai', endpoint: fake.origin + '/v1', model: 'fixture-chat', contextWindow: 64000, maxOutputTokens: 6144 });
       app.runtime.memory.personal.saveGlobal({ version: 0, enabled: false, model: 'fixture-memory', fallbackModel: 'backup-memory' });
-      await turn(app, bot, 'CHAT-ONLY-1 ' + '讨论'.repeat(80), 'chat-only-1');
+      await turn(app, bot, topicBulk('CHAT-ONLY-1'), 'chat-only-1');
       app.agents.newTopic(bot);
       await turn(app, bot, 'CHAT-ONLY-2 新话题', 'chat-only-2');
       const calls = handoverRequests(fake);
@@ -618,7 +621,10 @@ describe('Episode archives', () => {
       expect(payload).toContain('合成段落档案');
       expect(payload).not.toContain('REUSE-ONE：最早的内容');
       expect(payload).toContain('REUSE-TWO：随后的内容');
-      expect(episodes(app).length).toBeGreaterThanOrEqual(2);
+      const allEpisodes = episodes(app);
+      expect(allEpisodes.length).toBeGreaterThanOrEqual(2);
+      const ids = stored(app, bot).flatMap(entry => entry.type === 'session' ? [] : [entry.id]);
+      expect(ids.indexOf(String(allEpisodes[1].first_entry))).toBeGreaterThan(ids.indexOf(String(allEpisodes[0].last_entry)));
     }, 180000);
   });
 });

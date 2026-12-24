@@ -45,10 +45,13 @@ import {
   HANDOVER_BACKGROUND_TIMEOUT_MS,
   HANDOVER_FOREGROUND_TIMEOUT_MS,
   HANDOVER_IDLE_TIMEOUT_MS,
+  HANDOVER_PREPARE_NEW_TOKENS,
   HANDOVER_SWAP_LONG_GAP_MS,
   HANDOVER_SWAP_MIN_SAVING_TOKENS,
   HANDOVER_SWAP_SHORT_GAP_MS,
   formatHandoverRequest,
+  handoverMinOutputReserve,
+  unwrapCodeFence,
 } from './handover-format.ts';
 import { applyRequestPrompt } from './request-prompt.ts';
 import { isContextOverflow, localContext, protectedResults } from './context-relief.ts';
@@ -83,6 +86,7 @@ type WrittenHandover = {
   text: string;
   invokeId: string;
   notesSnapshot: Record<string, number>;
+  gatheredAt: number;
   originalTokens: number;
   durationMs: number;
   inputTokens: number;
@@ -345,7 +349,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         checkpoint: result.checkpoint,
         sourceFirst: prepared.firstEntry,
         sourceLast: prepared.lastEntry,
-        ...(isEpisodeBoundary && result.episode ? { episode: result.episode } : {}),
+        ...(result.episode ? { episode: result.episode } : {}),
       });
       config.preparedHandover = undefined;
       await save();
@@ -370,9 +374,16 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     const keepEntry = currentEntries[keepIndex];
     const proj = projectionOf();
     if (!keepEntry || !covered.length || !foldable(covered, proj)) return false;
+    if (!maintain) {
+      const foldingEntries = currentEntries.slice(0, keepIndex).filter(
+        (entry) => entry.type !== 'compaction' && !(entry.type === 'message' && entry.message.role === 'system'),
+      );
+      const foldingCalibrated = tokens(foldingEntries.flatMap((entry) => proj.get(entry.id) ?? [])) * calibration;
+      if (foldingCalibrated < HANDOVER_PREPARE_NEW_TOKENS) return false;
+    }
     const all = snapshot();
-    const firstEntry = episodeStart(all, covered[0]);
     const lastEntry = covered.at(-1)!.id;
+    const firstEntry = episodeStart(all, covered[0], lastEntry);
     const target = rangeTarget(firstEntry, lastEntry);
     const blockedSet = respectBackoff ? new Set([...retryable, ...failedHere.keys()]) : new Set(failedHere.keys());
     const source = historySource(covered, proj);
@@ -400,6 +411,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         lastEntry,
         startedAt,
         endedAt,
+        gatheredAt: written.gatheredAt,
         isEpisodeBoundary,
         contextTokens: count(),
         originalTokens: written.originalTokens,
@@ -419,7 +431,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         checkpoint: result.checkpoint,
         sourceFirst: firstEntry,
         sourceLast: lastEntry,
-        ...(isEpisodeBoundary && result.episode ? { episode: result.episode } : {}),
+        ...(result.episode ? { episode: result.episode } : {}),
       });
       config.preparedHandover = undefined;
       failedHere.delete(target);
@@ -439,8 +451,8 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     const proj = projectionOf();
     if (!currentEntries.length || !foldable(currentEntries, proj)) return;
     const all = snapshot();
-    const firstEntry = episodeStart(all, currentEntries[0]);
     const lastEntry = currentEntries.at(-1)!.id;
+    const firstEntry = episodeStart(all, currentEntries[0], lastEntry);
     const target = rangeTarget(firstEntry, lastEntry);
     const blockedSet = new Set([...retryable, ...failedHere.keys()]);
     const source = historySource(currentEntries, proj);
@@ -463,6 +475,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         lastEntry,
         startedAt,
         endedAt,
+        gatheredAt: written.gatheredAt,
         originalTokens: written.originalTokens,
         text: written.text,
         invokeId: written.invokeId,
@@ -544,15 +557,15 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     if (config.maintainReason === 'prepare') {
       await guard(prepareHandoverBackground);
     } else if (aboveSoft()) {
-      if (aboveTarget()) await guard(pageOversized);
-      if (aboveTarget()) await guard(() => collapseOlder());
-      if (!folded && aboveTarget()) {
-        const entries = manager.buildContextEntries();
-        const proj = projectionOf();
-        const keepIndex = handoverKeepCut(entries, { tailBudget: tailBudgetFor(limits, promptTokens, extraToolTokens), projection: proj, maintain: true });
-        if (keepIndex > 0 && foldable(entries.slice(0, keepIndex), proj)) {
-          await guard(async () => { await writeAndActivateHandover(entries, entries.length, keepIndex, false, true); });
-        }
+      const entries = manager.buildContextEntries();
+      const proj = projectionOf();
+      const keepIndex = handoverKeepCut(entries, { tailBudget: tailBudgetFor(limits, promptTokens, extraToolTokens), projection: proj, maintain: true });
+      if (keepIndex > 0 && foldable(entries.slice(0, keepIndex), proj)) {
+        await guard(async () => { await writeAndActivateHandover(entries, entries.length, keepIndex, false, true); });
+      }
+      if (!folded) {
+        if (aboveTarget()) await guard(pageOversized);
+        if (aboveTarget()) await guard(() => collapseOlder());
       }
       await guard(markOldImages);
     }
@@ -780,6 +793,7 @@ async function main(value: WorkerConfig) {
   const originalFetch = globalThis.fetch, endpoint = new URL(config.endpoint);
   let httpFailure: { status: number; address: string } | undefined;
   let requestFailure: Error | undefined;
+  let onCompactActivity: (() => void) | undefined;
   globalThis.fetch = async (input, init) => {
     activeInvoke = undefined;
     requestEstimate = undefined;
@@ -825,6 +839,34 @@ async function main(value: WorkerConfig) {
           })
         : await originalFetch(input, requestInit);
       if (!response.ok) httpFailure = { status: response.status, address: url.origin + url.pathname };
+      if (purpose === 'compact' && response.ok && response.body && onCompactActivity) {
+        const notify = onCompactActivity;
+        notify();
+        const reader = response.body.getReader();
+        const passthrough = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                controller.close();
+                return;
+              }
+              if (value && value.byteLength > 0) notify();
+              controller.enqueue(value);
+            } catch (err) {
+              controller.error(err);
+            }
+          },
+          async cancel(reason) {
+            try { await reader.cancel(reason); } catch { /* ignore */ }
+          },
+        });
+        return new Response(passthrough, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        });
+      }
       return response;
     } catch (error) {
       requestFailure = error instanceof PublicNetGuardError ? error : sending ? modelConnectionError(error, url) : error instanceof Error ? error : new Error("Core 拒绝了模型请求");
@@ -836,21 +878,21 @@ async function main(value: WorkerConfig) {
   // tool declarations, and reasoning effort as chat so prompt cache hits whenever warm).
   streamHandover = async ({ coveredEntries, firstEntry, lastEntry, maintain, signal, collapseBeforeRetry }) => {
     const cancelled = () => stopped || !!signal?.aborted;
+    const coveredIdList = coveredEntries.map((entry) => entry.id);
     const ctx = await rpc({
       type: "handover_context",
+      coveredIds: coveredIdList,
       entries: maintain ? undefined : snapshot(),
       inputs: [...projected],
     }) as HandoverContextReply;
-    const coveredIds = new Set(coveredEntries.map((entry) => entry.id));
-    const entryRefs = coveredEntries
-      .filter((entry) => entry.type !== "session" && !(entry.type === "message" && entry.message.role === "system"))
-      .map((entry) => `entry:${entry.id}`);
+    const coveredIds = new Set(coveredIdList);
     const userInstruction = formatHandoverRequest({
       workingNote: ctx.workingNote,
       jobReports: ctx.jobReports,
-      entryRefs,
+      entryIndex: ctx.entryIndex,
     });
     const limits = reductionLimits({ ...config, calibration: taskCalibration });
+    const minReserve = handoverMinOutputReserve(config.contextWindow, config.maxOutputTokens);
     const getCoveredItems = () => manager.buildSessionProjection().entries.filter((item) => coveredIds.has(item.sourceEntry.id));
     const buildLlmMessages = (prefixMessages: readonly { role: string }[]) =>
       convertToLlm([
@@ -864,7 +906,7 @@ async function main(value: WorkerConfig) {
       return {
         used,
         available,
-        fitsFull: used < limits.ceiling && available >= config.maxOutputTokens,
+        fitsFull: used < limits.ceiling && available >= minReserve,
         fitsAny: used < limits.ceiling && available >= 256,
       };
     };
@@ -899,7 +941,7 @@ async function main(value: WorkerConfig) {
 
     // Overflow Step 2: drop earlier tool contents / responses with localContext in memory only (no batching).
     if (!fit.fitsFull) {
-      const excessForOutput = Math.ceil((fit.used + config.maxOutputTokens + 256 - config.contextWindow) / limits.calibration);
+      const excessForOutput = Math.ceil((fit.used + minReserve + 256 - config.contextWindow) / limits.calibration);
       const excessForCeiling = Math.ceil((fit.used - limits.ceiling + 512) / limits.calibration);
       const toFree = Math.max(1, excessForOutput, excessForCeiling);
       const reduced = localContext(coveredItems, coveredItems.length, toFree);
@@ -923,6 +965,7 @@ async function main(value: WorkerConfig) {
     let totalTimer: NodeJS.Timeout | undefined;
     let timeoutReason: string | undefined;
     const armIdle = () => {
+      if (timeoutController.signal.aborted) return;
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         timeoutReason = `交接说明超过 ${Math.max(1, Math.round(idleTimeoutMs / 1000))} 秒无新内容`;
@@ -942,6 +985,7 @@ async function main(value: WorkerConfig) {
     const startedMs = Date.now();
     let receipt: WorkerEvent = { type: "snapshot", purpose: "compact", modelStatus: "failed", inputTokens: 0, outputTokens: 0 };
     try {
+      onCompactActivity = armIdle;
       armIdle();
       const stream = runtime.streamSimple(
         model,
@@ -962,14 +1006,9 @@ async function main(value: WorkerConfig) {
           }),
         },
       );
-      for await (const ev of stream) {
-        if (
-          ev.type === "text_start" ||
-          ev.type === "thinking_start" ||
-          ((ev.type === "text_delta" || ev.type === "thinking_delta") && ev.delta.length > 0)
-        ) {
-          armIdle();
-        }
+      for await (const _ev of stream) {
+        // Idle timeout is reset on every raw HTTP chunk received in the fetch wrapper (including SSE heartbeats).
+        void _ev;
       }
       const result = await stream.result();
       const usage = result.usage;
@@ -995,7 +1034,7 @@ async function main(value: WorkerConfig) {
       if (result.stopReason === "length") throw new Error("交接说明输出被截断");
       if (result.stopReason !== "stop") throw new Error(result.errorMessage ?? "交接说明生成未完整结束");
       if (result.content.some((part) => part.type === "toolCall")) throw new Error("交接说明包含工具调用");
-      const rawText = result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("").trim();
+      const rawText = unwrapCodeFence(result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join(""));
       if (!rawText) throw new Error("交接说明为空");
       if (!/^##\s+\S/m.test(rawText)) throw new Error("交接说明缺少分节标题");
       if (originalTokens > 0 && tokens(rawText) >= originalTokens) throw new Error("交接说明比原文更长");
@@ -1004,6 +1043,7 @@ async function main(value: WorkerConfig) {
         text: rawText,
         invokeId: activeInvoke,
         notesSnapshot: ctx.notesSnapshot,
+        gatheredAt: ctx.gatheredAt,
         originalTokens,
         durationMs,
         inputTokens,
@@ -1028,6 +1068,7 @@ async function main(value: WorkerConfig) {
       } catch { /* best-effort failure recording */ }
       throw failure;
     } finally {
+      onCompactActivity = undefined;
       clearTimeout(idleTimer);
       clearTimeout(totalTimer);
       const invokeId = activeInvoke;

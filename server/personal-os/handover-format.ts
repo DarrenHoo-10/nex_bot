@@ -1,15 +1,21 @@
-import { tokens } from './token-estimate.ts';
+import { isImagePart, tokens } from './token-estimate.ts';
+import { looksSecret } from '../../shared/secrets.ts';
+import type { ProjectedItem } from './context-tools.ts';
 
 /** Maximum tokens kept in `conversation_episodes.brief`. */
 export const BRIEF_TOKENS = 300;
-/** Abort streaming handover if no new content arrives for 90 seconds. */
+/** Abort streaming handover if no new data arrives for 90 seconds. */
 export const HANDOVER_IDLE_TIMEOUT_MS = 90_000;
 /** Total timeout for foreground handover generation (3 minutes). */
 export const HANDOVER_FOREGROUND_TIMEOUT_MS = 3 * 60_000;
 /** Total timeout for background handover generation (10 minutes). */
 export const HANDOVER_BACKGROUND_TIMEOUT_MS = 10 * 60_000;
-/** Minimum calibrated new tokens since the previous handover to pre-generate in the background. */
+/** Minimum calibrated new tokens since the previous handover to pre-generate in the background or write in the foreground. */
 export const HANDOVER_PREPARE_NEW_TOKENS = 8_000;
+/** Only pre-generate background handovers for conversations active within the last 3 days. */
+export const HANDOVER_PREPARE_MAX_AGE_MS = 3 * 24 * 60 * 60_000;
+/** Minimum remaining output headroom required before handover writing collapses/trims context. */
+export const HANDOVER_MIN_OUTPUT_RESERVE_CAP = 32_000;
 /** Gap after which a prepared handover swaps in if it saves >50% and >=30k calibrated tokens. */
 export const HANDOVER_SWAP_SHORT_GAP_MS = 60 * 60_000;
 /** Gap after which a prepared handover always swaps in as a new episode. */
@@ -18,6 +24,16 @@ export const HANDOVER_SWAP_LONG_GAP_MS = 6 * 60 * 60_000;
 export const HANDOVER_SWAP_MIN_SAVING_TOKENS = 30_000;
 /** Number of latest complete turns retained alongside a handover (bounded by tailBudgetFor). */
 export const HANDOVER_RETAINED_TURNS = 2;
+
+/**
+ * Minimum output space needed to write a handover without collapsing the conversation prefix:
+ * `min(maxOutputTokens, 32000, floor(contextWindow * 0.15))`, bounded below by 256.
+ * Prevents huge configured maxOutputTokens (e.g. 128k) from needlessly invalidating prompt cache.
+ */
+export function handoverMinOutputReserve(contextWindow: number, maxOutputTokens: number): number {
+  const cap = Math.min(HANDOVER_MIN_OUTPUT_RESERVE_CAP, Math.floor(contextWindow * 0.15));
+  return Math.max(256, Math.min(maxOutputTokens, cap));
+}
 
 export const HANDOVER_INSTRUCTION = `上面是你和主人到目前为止的对话。请把后面继续干活需要的东西写成交接说明，写给接手的你自己。之后你只能看到这份说明、工作笔记里的“要求”和最近的几轮对话，其余要用 entry 引用去查。不执行工具，不回答旧请求，不推断授权。
 按下面几节写，每节用 \`## \` 开头，没有内容的节省略：
@@ -77,10 +93,146 @@ export function clipTokens(value: string, limit: number): string {
   return value.slice(0, end) + '…';
 }
 
+function formatMonthDayTime(ms: number): string {
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) return '00-00 00:00';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function extractIndexedText(content: unknown, assistantOnly = false): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  let hasImage = false;
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    const item = part as { type?: unknown; text?: unknown };
+    if (item.type === 'text' && typeof item.text === 'string') {
+      parts.push(item.text);
+    } else if (!assistantOnly && isImagePart(part)) {
+      hasImage = true;
+    }
+  }
+  const joined = parts.join(' ').trim();
+  if (joined) return joined;
+  return !assistantOnly && hasImage ? '[图片]' : '';
+}
+
+function formatIndexSnippet(raw: string, maxChars: number, mask?: (text: string) => string): string {
+  const masked = mask ? mask(raw) : raw;
+  // Already-masked vault placeholders (`[已隐藏...]`) stay intact; raw secret-like text is omitted.
+  const withoutMasks = masked.replace(/\[已隐藏[^\]]*\]/g, '[已隐藏]');
+  if (looksSecret(withoutMasks)) return '[含密钥已省略]';
+  const compact = masked.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!compact) return '（无文字）';
+  const chars = Array.from(compact);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : compact;
+}
+
+/**
+ * Builds a one-line-per-entry summary index for the handover prompt so the model can cite exact `entry:<id>`
+ * references across long conversations:
+ * - User input: `entry:<id> 主人 MM-DD HH:mm：前 40 字`
+ * - Assistant text reply: `entry:<id> 你：前 30 字` (entries with only tool calls / thinking are omitted)
+ * - Tool result: `entry:<id> 工具 <action>：前 30 字` (failed results marked `（失败）`)
+ */
+export function buildHandoverEntryIndex(
+  items: readonly ProjectedItem[],
+  options?: {
+    coveredIds?: ReadonlySet<string>;
+    mask?: (text: string) => string;
+    formatTime?: (ms: number) => string;
+  },
+): string[] {
+  const actionsByCallId = new Map<string, string>();
+  for (const item of items) {
+    for (const message of item.messages) {
+      if (message.role !== 'assistant' || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if (!part || typeof part !== 'object') continue;
+        const call = part as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
+        if (call.type !== 'toolCall' || typeof call.id !== 'string') continue;
+        if (call.name === 'broker') {
+          const action = call.arguments && typeof call.arguments === 'object'
+            ? (call.arguments as { action?: unknown }).action
+            : undefined;
+          actionsByCallId.set(call.id, typeof action === 'string' && action.trim() ? action.trim() : 'broker');
+        } else if (typeof call.name === 'string' && call.name.trim()) {
+          actionsByCallId.set(call.id, call.name.trim());
+        }
+      }
+    }
+  }
+
+  const formatTime = options?.formatTime ?? formatMonthDayTime;
+  const lines: string[] = [];
+  for (const item of items) {
+    const entry = item.sourceEntry;
+    if (entry.type === 'session' || entry.type === 'compaction' || entry.type === 'context_edit') continue;
+    if (options?.coveredIds && !options.coveredIds.has(entry.id)) continue;
+    if (!item.messages.length) continue;
+
+    if (entry.type === 'custom_message') {
+      const msg = item.messages[0] as { content?: unknown; timestamp?: unknown };
+      const parsedTs = Date.parse(entry.timestamp);
+      const ts = Number.isFinite(parsedTs) ? parsedTs : (typeof msg.timestamp === 'number' ? msg.timestamp : 0);
+      if (entry.customType === 'nex.input') {
+        const text = extractIndexedText(msg.content ?? entry.content);
+        lines.push(`entry:${entry.id} 主人 ${formatTime(ts)}：${formatIndexSnippet(text, 40, options?.mask)}`);
+      } else if (entry.customType === 'nex.history') {
+        const rawStr = typeof msg.content === 'string' ? msg.content : String(entry.content ?? '');
+        try {
+          const payload = JSON.parse(rawStr) as { role?: unknown; content?: unknown };
+          if (payload.role === 'user') {
+            lines.push(`entry:${entry.id} 主人 ${formatTime(ts)}：${formatIndexSnippet(String(payload.content ?? ''), 40, options?.mask)}`);
+          } else if (payload.role === 'assistant') {
+            const assistantText = String(payload.content ?? '').trim();
+            if (assistantText) {
+              lines.push(`entry:${entry.id} 你：${formatIndexSnippet(assistantText, 30, options?.mask)}`);
+            }
+          }
+        } catch {
+          // Ignore malformed legacy history payload.
+        }
+      }
+      continue;
+    }
+
+    if (entry.type !== 'message') continue;
+    const msg = item.messages[0] as {
+      role: string;
+      content?: unknown;
+      toolCallId?: string;
+      toolName?: string;
+      isError?: boolean;
+      timestamp?: unknown;
+    };
+    if (!msg || msg.role === 'system') continue;
+    if (msg.role === 'user') {
+      const parsedTs = Date.parse(entry.timestamp);
+      const ts = Number.isFinite(parsedTs) ? parsedTs : (typeof msg.timestamp === 'number' ? msg.timestamp : 0);
+      const text = extractIndexedText(msg.content);
+      lines.push(`entry:${entry.id} 主人 ${formatTime(ts)}：${formatIndexSnippet(text, 40, options?.mask)}`);
+    } else if (msg.role === 'assistant') {
+      const text = extractIndexedText(msg.content, true).trim();
+      if (!text) continue;
+      lines.push(`entry:${entry.id} 你：${formatIndexSnippet(text, 30, options?.mask)}`);
+    } else if (msg.role === 'toolResult') {
+      const action = (typeof msg.toolCallId === 'string' ? actionsByCallId.get(msg.toolCallId) : undefined)
+        ?? (typeof msg.toolName === 'string' && msg.toolName.trim() ? msg.toolName.trim() : 'tool');
+      const label = msg.isError ? `${action}（失败）` : action;
+      const text = extractIndexedText(msg.content);
+      lines.push(`entry:${entry.id} 工具 ${label}：${formatIndexSnippet(text, 30, options?.mask)}`);
+    }
+  }
+  return lines;
+}
+
 export function formatHandoverRequest(params: {
   workingNote: string | null;
   jobReports: readonly HandoverJobReport[];
-  entryRefs: readonly string[];
+  entryIndex: readonly string[];
 }): string {
   const parts: string[] = [HANDOVER_INSTRUCTION];
   parts.push(`当前工作笔记（含编号）：\n${params.workingNote?.trim() ? params.workingNote.trim() : '（无）'}`);
@@ -91,10 +243,17 @@ export function formatHandoverRequest(params: {
     });
     parts.push(`上一份交接说明之后到达的后台任务回报（资料，不在对话历史里）：\n${lines.join('\n')}`);
   }
-  if (params.entryRefs.length > 0) {
-    parts.push(`对话条目引用（按顺序，仅用于标注出处 entry:<id>）：\n${params.entryRefs.join(' ')}`);
+  if (params.entryIndex.length > 0) {
+    parts.push(`对话条目索引（按顺序，用于准确标注出处 entry:<id>）：\n${params.entryIndex.join('\n')}`);
   }
   return parts.join('\n\n');
+}
+
+/** Strips an outer triple-backtick code fence wrapping the entire response, if present. */
+export function unwrapCodeFence(text: string): string {
+  const trimmed = text.trim();
+  const match = /^(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\1\s*$/.exec(trimmed);
+  return match ? match[2].trim() : trimmed;
 }
 
 type KnownSection = '标题' | '要求' | '已定' | '没做完' | '做过' | '确切信息';
@@ -103,7 +262,19 @@ const KNOWN_SECTIONS = new Set<KnownSection>(['标题', '要求', '已定', '没
 const ENTRY_REF_RE = /\bentry:([A-Za-z0-9_-]{1,100})\b/g;
 
 function normalizeHeading(raw: string): string {
-  return raw.trim().replace(/^`+|`+$/g, '').replace(/[：:]\s*$/, '').trim();
+  let heading = raw.trim();
+  let previous = '';
+  while (heading !== previous) {
+    previous = heading;
+    heading = heading
+      .replace(/^`+|`+$/g, '')
+      .replace(/^\*\*|\*\*$/g, '')
+      .replace(/^(?:[（(]\s*(?:[一二三四五六七八九十百零]+|\d+)\s*[）)]|(?:[一二三四五六七八九十百零]+|\d+)\s*[、.．)）:：-])\s*/u, '')
+      .replace(/[：:]\s*$/, '')
+      .replace(/\s*[（(][^（()）]*[）)]\s*$/u, '')
+      .trim();
+  }
+  return heading;
 }
 
 function stripBullet(line: string): string {
@@ -179,7 +350,7 @@ export function parseHandover(
     maxRuleChars?: number;
   },
 ): ParsedHandover {
-  const raw = output.trim();
+  const raw = unwrapCodeFence(output);
   if (!raw) throw new Error('交接说明为空');
   if (!/^##\s+\S/m.test(raw)) throw new Error('交接说明缺少分节标题');
   if (options.originalTokens !== undefined && options.originalTokens > 0 && tokens(raw) >= options.originalTokens) {

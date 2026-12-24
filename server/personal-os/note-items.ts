@@ -460,7 +460,8 @@ export function summarizerUserEntryRefs(
 /**
  * Promotes valid `## 要求` items from a handover note into working-note `rule` items inside the caller's transaction:
  * - Each rule must carry a `source` present in `validUserEntryRefs` (`entry:<id>` from this conversation).
- * - Rules whose trimmed text matches an already-active `rule` item (or an earlier rule in the same batch) are skipped.
+ * - Rules whose trimmed text matches any existing `rule` (active or soft-deleted), any prior pre-edit `rule`
+ *   revision in history, or an earlier rule in the same batch are skipped so removed/superseded rules never return.
  */
 export function promoteHandoverRules(
   store: CoreStore,
@@ -474,7 +475,19 @@ export function promoteHandoverRules(
 ): string[] {
   const { conversationId, botId, owner, rules, validUserEntryRefs } = params;
   if (!rules.length) return [];
-  const existingTexts = new Set(listActiveRuleItems(store, conversationId).map((item) => item.text.trim()));
+  const existingTexts = new Set<string>();
+  for (const row of store.all(
+    "SELECT text FROM conversation_note_items WHERE conversation_id=? AND kind='rule'",
+    conversationId,
+  )) {
+    existingTexts.add(String(row.text).trim());
+  }
+  for (const row of store.all(
+    "SELECT text FROM conversation_note_item_history WHERE conversation_id=? AND kind='rule'",
+    conversationId,
+  )) {
+    existingTexts.add(String(row.text).trim());
+  }
   const added: string[] = [];
 
   for (const rule of rules) {

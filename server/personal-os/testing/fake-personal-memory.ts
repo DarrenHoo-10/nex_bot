@@ -30,7 +30,7 @@ export function isHandoverRequest(body: Record<string, unknown>): boolean {
   return last?.role === 'user' && messageText(last.content).includes('写成交接说明');
 }
 
-/** Builds a streaming SSE Response for OpenAI-compatible tests (supports custom finish_reason and chunk delays). */
+/** Builds a streaming SSE Response for OpenAI-compatible tests (supports custom finish_reason, heartbeats, and chunk delays). */
 export function sseHandoverResponse(
   text: string,
   options?: {
@@ -38,6 +38,7 @@ export function sseHandoverResponse(
     chunks?: string[];
     delayMs?: number;
     hangAfterFirstChunkMs?: number;
+    heartbeats?: { count: number; intervalMs: number; frame?: string };
     promptTokens?: number;
     completionTokens?: number;
     cachedTokens?: number;
@@ -52,6 +53,13 @@ export function sseHandoverResponse(
         controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
       };
       try {
+        if (options?.heartbeats) {
+          const rawFrame = options.heartbeats.frame ?? ': keep-alive\n\n';
+          for (let h = 0; h < options.heartbeats.count; h++) {
+            await new Promise((r) => setTimeout(r, options.heartbeats!.intervalMs));
+            controller.enqueue(encoder.encode(rawFrame));
+          }
+        }
         for (let i = 0; i < parts.length; i++) {
           if (i > 0 && options?.delayMs) await new Promise((r) => setTimeout(r, options.delayMs));
           push({

@@ -86,18 +86,37 @@ export function branchOf(entries: FileEntry[]): Entry[] {
   return path.reverse();
 }
 
+const isEpisodeContentEntry = (entry: Entry) =>
+  entry.type === 'custom_message'
+  || entry.type === 'branch_summary'
+  || (entry.type === 'message' && entry.message.role !== 'system');
+
 /**
  * The entry an episode really starts at, given the first entry of its context. A summary compaction
  * leads the context after a turn summary or a maintenance fold: the walk follows its sourceFirst back to
- * the original entry. A compaction that closed a previous episode (details.episode) ends the walk at its
- * first kept entry, which is where the next episode begins.
+ * the original entry. A compaction that closed a previous episode (details.episode) ends the walk after
+ * its covered `sourceLast` (falling back to `firstKeptEntryId` when nothing new follows `sourceLast`
+ * within `throughId`), so consecutive archives never overlap even when recent turns are kept as tail.
  */
-export function episodeStart(entries: FileEntry[], leading: FileEntry): string {
+export function episodeStart(entries: FileEntry[], leading: FileEntry, throughId?: string): string {
+  const branch = branchOf(entries);
   const byId = new Map(entries.flatMap((entry) => entry.type === 'session' ? [] : [[entry.id, entry] as const]));
   let current: FileEntry = leading;
   for (let step = 0; step < 64 && current.type === 'compaction'; step++) {
-    const details = current.details as { sourceFirst?: string; episode?: string } | undefined;
-    if (details?.episode) return current.firstKeptEntryId;
+    const details = current.details as { sourceFirst?: string; sourceLast?: string; episode?: string } | undefined;
+    if (details?.episode) {
+      if (details.sourceLast) {
+        const lastIdx = branch.findIndex((entry) => entry.id === details.sourceLast);
+        const throughIdx = throughId ? branch.findIndex((entry) => entry.id === throughId) : branch.length - 1;
+        const maxIdx = throughIdx >= 0 ? throughIdx : branch.length - 1;
+        if (lastIdx >= 0) {
+          for (let i = lastIdx + 1; i <= maxIdx; i++) {
+            if (isEpisodeContentEntry(branch[i])) return branch[i].id;
+          }
+        }
+      }
+      return current.firstKeptEntryId;
+    }
     const next = details?.sourceFirst ? byId.get(details.sourceFirst) : undefined;
     if (!next) break;
     current = next;
@@ -418,10 +437,11 @@ export function newTokensSinceLastHandover(
   const rawFresh = tokens(fresh.flatMap((entry) => projection.get(entry.id) ?? []));
   const ratio = Number.isFinite(calibration) && calibration > 0 ? calibration : 1;
   const nonSystem = context.filter((entry) => !(entry.type === 'message' && entry.message.role === 'system'));
+  const lastEntry = nonSystem.at(-1)?.id ?? null;
   return {
     newTokens: Math.round(rawFresh * ratio),
-    firstEntry: nonSystem.length ? episodeStart(entries, context[0]) : null,
-    lastEntry: nonSystem.at(-1)?.id ?? null,
+    firstEntry: nonSystem.length ? episodeStart(entries, context[0], lastEntry ?? undefined) : null,
+    lastEntry,
     hasContent: foldable(context, projection),
   };
 }

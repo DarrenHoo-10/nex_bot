@@ -79,12 +79,14 @@ async function twoPlainTurns(app: App, bot: string) {
 const runMaintenance = async (app: App, bot: string, minutes: number, runs: number) => { minutesLater(app, minutes); app.runtime.scheduleMaintenance(conversationOf(app, bot)); await finished(app, runs); };
 
 describe('Failures never fail the turn, and are not retried at once', () => {
-  it('collapses older tool results locally without calling a summarizer, ignoring legacy entry: backoff records', async () => {
+  it('falls back to local tool-result collapse when above-S handover fails, ignoring legacy entry: backoff records', async () => {
     const { app, fake, bot } = await fixture();
     await twoTurns(app, fake, bot);
     const runtime = runtimeOf(app, bot), olderResult = resultIds(app, bot)[0];
     // Legacy entry: backoff rows in compaction_failures must not block local collapsing.
     for (let n = 0; n < 3; n++) app.runtime.failures.record(runtime, `entry:${olderResult}`, 'legacy digest error');
+    // Above-S tries handover first; when it fails, maintenance falls back to local collapse.
+    fake.setOverride(body => isHandoverRequest(body) ? sseHandoverResponse('', { finishReason: 'stop' }) : undefined);
     await runMaintenance(app, bot, 51, 1);
     expect(app.store.get('SELECT status FROM maintenance_runs')?.status).toBe('ended');
     const edit = edits(app, bot).find(item => item.targetId === olderResult);

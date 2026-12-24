@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS conversation_handovers (
   cache_write INTEGER NOT NULL DEFAULT 0,
   duration_ms INTEGER NOT NULL DEFAULT 0,
   notes_snapshot_json TEXT NOT NULL CHECK (json_valid(notes_snapshot_json)),
+  gathered_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS conversation_handovers_bot ON conversation_handovers(bot_id);
@@ -61,6 +62,8 @@ export interface PreparedHandoverRecord {
   cacheWrite: number;
   durationMs: number;
   notesSnapshot: Record<string, number>;
+  /** Epoch ms when handover inputs (notes & job reports) were gathered before writing. */
+  gatheredAt: number;
   createdAt: number;
 }
 
@@ -89,6 +92,7 @@ function toRecord(row: Row): PreparedHandoverRecord {
     cacheWrite: Number(row.cache_write),
     durationMs: Number(row.duration_ms),
     notesSnapshot,
+    gatheredAt: Number(row.gathered_at ?? row.created_at),
     createdAt: Number(row.created_at),
   };
 }
@@ -103,8 +107,8 @@ export function savePreparedHandover(store: CoreStore, record: PreparedHandoverR
     `INSERT INTO conversation_handovers(
       conversation_id, bot_id, first_entry, last_entry, started_at, ended_at,
       body, model, input_tokens, output_tokens, cache_read, cache_write,
-      duration_ms, notes_snapshot_json, created_at
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      duration_ms, notes_snapshot_json, gathered_at, created_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(conversation_id) DO UPDATE SET
       bot_id=excluded.bot_id,
       first_entry=excluded.first_entry,
@@ -119,6 +123,7 @@ export function savePreparedHandover(store: CoreStore, record: PreparedHandoverR
       cache_write=excluded.cache_write,
       duration_ms=excluded.duration_ms,
       notes_snapshot_json=excluded.notes_snapshot_json,
+      gathered_at=excluded.gathered_at,
       created_at=excluded.created_at`,
     record.conversationId,
     record.botId,
@@ -134,6 +139,7 @@ export function savePreparedHandover(store: CoreStore, record: PreparedHandoverR
     record.cacheWrite,
     record.durationMs,
     JSON.stringify(record.notesSnapshot),
+    record.gatheredAt,
     record.createdAt,
   );
 }
@@ -168,7 +174,7 @@ export function lastActivatedHandoverAt(store: CoreStore, conversationId: string
 }
 
 /**
- * Background job reports (summary + detail) that arrived after `sinceAt` for this conversation.
+ * Background job reports (summary + detail) that arrived in `(sinceAt, untilAt]` for this conversation.
  * Topic conversations see only jobs spawned from that topic; main chat sees non-topic jobs of the assistant.
  */
 export function recentJobReportsForHandover(
@@ -176,8 +182,13 @@ export function recentJobReportsForHandover(
   botId: string,
   conversationId: string,
   sinceAt: number,
+  untilAt?: number,
 ): HandoverJobReport[] {
   const isTopic = Boolean(store.get('SELECT 1 FROM agent_topics WHERE conversation_id=?', conversationId));
+  const upperClause = untilAt !== undefined ? ' AND r.created_at <= ?' : '';
+  const params = untilAt !== undefined
+    ? [isTopic ? conversationId : botId, sinceAt, untilAt]
+    : [isTopic ? conversationId : botId, sinceAt];
   const rows = isTopic
     ? store.all(
         `SELECT r.job_id, r.state, r.summary, r.detail, r.message_id, r.created_at, j.title
@@ -186,12 +197,11 @@ export function recentJobReportsForHandover(
          JOIN agent_topic_children c ON c.conversation_id = j.conversation_id
          WHERE c.root_conversation_id = ?
            AND r.message_id IS NOT NULL
-           AND r.created_at > ?
+           AND r.created_at > ?${upperClause}
            AND NOT EXISTS (SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id = r.task_id)
            AND NOT EXISTS (SELECT 1 FROM agent_messages m WHERE m.id = r.message_id AND (m.deleted_at IS NOT NULL OR m.content = '[已遗忘]'))
          ORDER BY r.created_at ASC, r.rowid ASC`,
-        conversationId,
-        sinceAt,
+        ...params,
       )
     : store.all(
         `SELECT r.job_id, r.state, r.summary, r.detail, r.message_id, r.created_at, j.title
@@ -200,12 +210,11 @@ export function recentJobReportsForHandover(
          WHERE j.bot_id = ?
            AND NOT EXISTS (SELECT 1 FROM agent_topic_children c WHERE c.conversation_id = j.conversation_id)
            AND r.message_id IS NOT NULL
-           AND r.created_at > ?
+           AND r.created_at > ?${upperClause}
            AND NOT EXISTS (SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id = r.task_id)
            AND NOT EXISTS (SELECT 1 FROM agent_messages m WHERE m.id = r.message_id AND (m.deleted_at IS NOT NULL OR m.content = '[已遗忘]'))
          ORDER BY r.created_at ASC, r.rowid ASC`,
-        botId,
-        sinceAt,
+        ...params,
       );
   return rows.map((row) => {
     const state = String(row.state);

@@ -56,6 +56,8 @@ import {
   HANDOVER_BACKGROUND_TIMEOUT_MS,
   HANDOVER_FOREGROUND_TIMEOUT_MS,
   HANDOVER_IDLE_TIMEOUT_MS,
+  HANDOVER_PREPARE_MAX_AGE_MS,
+  buildHandoverEntryIndex,
   parseHandover,
 } from './handover-format.ts';
 import {
@@ -67,7 +69,7 @@ import {
   recentJobReportsForHandover,
   savePreparedHandover,
 } from './handover.ts';
-import { MAINTAIN_IDLE_MS, branchOf, maintenanceWork, rangeTarget } from './context-tools.ts';
+import { MAINTAIN_IDLE_MS, branchOf, maintenanceWork, projectEntries, rangeTarget } from './context-tools.ts';
 import { CompactionFailures, MAINTENANCE_PAUSE_MS } from './compaction-failures.ts';
 import { commonToolPrompt, missingToolArguments, searchTools, type TaskOrigin } from "./tool-catalog.ts";
 import { SECRET_EXTERNAL_CHANNEL_RULE, SECRET_SYSTEM_RULE } from "./request-prompt.ts";
@@ -119,6 +121,8 @@ interface Maintenance {
   controller: AbortController;
   summaries: number;
   failures: number;
+  initialEdits: number;
+  collapsed: boolean;
   lastError?: string;
 }
 /** Per-assistant capacity. Background work leaves one slot for owner chat. */
@@ -312,6 +316,8 @@ export class TaskRuntime {
   maintenanceRetry = 30_000;
   /** After Core starts, maintenance of a conversation that is already long idle waits this long, so a restart does not start them all at once. */
   maintenanceStartup = 15_000;
+  /** Extra stagger added per additional eligible conversation on startup so they do not fire simultaneously. */
+  maintenanceStartupStagger = 30_000;
   /** Streaming handover idle timeout (90 s without new content). */
   handoverIdleTimeoutMs = HANDOVER_IDLE_TIMEOUT_MS;
   /** Total timeout for foreground handover writing (3 min). */
@@ -628,14 +634,28 @@ export class TaskRuntime {
     // Model results/errors are acknowledged over IPC, never diagnostic pipes.
     return fork(entry, [], { execArgv: entry.endsWith(".ts") ? ["--experimental-strip-types"] : [], env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: workerDir, TMP: workerDir, HOME: workerDir, USERPROFILE: workerDir, PI_CODING_AGENT_DIR: path.join(workerDir, "pi"), ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "ignore", "ignore", "ipc"] });
   }
-  private handoverContext(botId: string, conversationId: string): HandoverContextReply {
+  private handoverContext(
+    botId: string,
+    conversationId: string,
+    runtimeId: string,
+    eventEntries: FileEntry[] | undefined,
+    coveredIds: readonly string[] | undefined,
+    mask: readonly MaskEntry[],
+  ): HandoverContextReply {
+    const gatheredAt = now();
     const activeNotes = listActiveNoteItems(this.store, conversationId);
     const notesSnapshot: Record<string, number> = {};
     for (const item of activeNotes) notesSnapshot[item.id] = item.updatedAt;
     const workingNote = formatWorkingNote(this.store, conversationId, { includeReminder: false });
     const sinceAt = lastActivatedHandoverAt(this.store, conversationId);
-    const jobReports = recentJobReportsForHandover(this.store, botId, conversationId, sinceAt);
-    return { workingNote, jobReports, notesSnapshot };
+    const jobReports = recentJobReportsForHandover(this.store, botId, conversationId, sinceAt, gatheredAt);
+    const rawEntries = eventEntries ?? this.projection.load(runtimeId) ?? [];
+    const safeEntries = mask.length > 0 ? this.sanitizeProjectionEntries(rawEntries, mask, mask) : rawEntries;
+    const entryIndex = buildHandoverEntryIndex(projectEntries(safeEntries), {
+      ...(coveredIds?.length ? { coveredIds: new Set(coveredIds) } : {}),
+      ...(mask.length > 0 ? { mask: (value) => maskText(value, mask).text } : {}),
+    });
+    return { workingNote, jobReports, notesSnapshot, gatheredAt, entryIndex };
   }
   private async commitHandover(
     who: {
@@ -741,7 +761,7 @@ export class TaskRuntime {
           first_entry: prepared.firstEntry,
           last_entry: prepared.lastEntry,
           tokens_before: event.contextTokens ?? 0,
-          created_at: now(),
+          created_at: prepared.gatheredAt,
         });
         promoteHandoverRules(this.store, {
           conversationId: who.conversationId,
@@ -783,6 +803,7 @@ export class TaskRuntime {
     const endedAt = Math.max(startedAt, Number(event.endedAt ?? startedAt));
 
     if (mode === 'prepare') {
+      const preparedAt = now();
       this.store.transaction(() => {
         savePreparedHandover(this.store, {
           conversationId: who.conversationId,
@@ -799,7 +820,8 @@ export class TaskRuntime {
           cacheWrite: Number(event.cacheWrite ?? 0),
           durationMs: Number(event.durationMs ?? 0),
           notesSnapshot: event.notesSnapshot ?? {},
-          createdAt: now(),
+          gatheredAt: Number(event.gatheredAt ?? preparedAt),
+          createdAt: preparedAt,
         });
         this.failures.clear(who.runtimeId, target);
       });
@@ -832,7 +854,7 @@ export class TaskRuntime {
         first_entry: firstEntry,
         last_entry: lastEntry,
         tokens_before: event.contextTokens ?? 0,
-        created_at: now(),
+        created_at: Number(event.gatheredAt ?? now()),
       });
       promoteHandoverRules(this.store, {
         conversationId: who.conversationId,
@@ -907,27 +929,34 @@ export class TaskRuntime {
     const entries = this.projection.load(runtimeId);
     const verdict = maintenanceWork(entries, { ...model, calibration: cal.ratio, calibrationTrusted: cal.trusted, ...prompts, blocked, preparedLastEntry: prepared?.lastEntry ?? null });
     if (!verdict.work || !entries) return;
-    return { botId, lastTaskId: String(last.id), runtimeId, model, calibration: cal.ratio, calibrationTrusted: cal.trusted, entries, verdict, blocked: [...blocked], wait: Math.max(0, this.lastRequestEnd(conversationId) + this.maintenanceIdle - this.clock()), ...prompts };
+    const lastEnd = this.lastRequestEnd(conversationId);
+    if (verdict.reason === 'prepare' && (lastEnd <= 0 || this.clock() - lastEnd > HANDOVER_PREPARE_MAX_AGE_MS)) return;
+    return { botId, lastTaskId: String(last.id), runtimeId, model, calibration: cal.ratio, calibrationTrusted: cal.trusted, entries, verdict, blocked: [...blocked], wait: Math.max(0, lastEnd + this.maintenanceIdle - this.clock()), ...prompts };
   }
   /**
    * Arms the conversation's maintenance for when it has been idle long enough (or after `delay`, which the retry
    * for a busy worker slot and tests use) when there is work; any task or input cancels it. The idle rule is
    * checked again when the timer fires.
    */
-  scheduleMaintenance(conversationId: string, delay?: number, atLeast = 0) {
+  scheduleMaintenance(conversationId: string, delay?: number, atLeast = 0): boolean {
     this.clearMaintenanceTimer(conversationId);
     let plan: ReturnType<TaskRuntime["maintenancePlan"]>;
-    try { plan = this.maintenancePlan(conversationId); } catch { return; }
-    if (!plan) return;
+    try { plan = this.maintenancePlan(conversationId); } catch { return false; }
+    if (!plan) return false;
     const wait = Math.max(delay ?? plan.wait, atLeast);
     const timer = setTimeout(() => { this.maintenanceTimers.delete(conversationId); this.maintenanceDue.delete(conversationId); this.startMaintenance(conversationId); }, wait);
     timer.unref();
     this.maintenanceTimers.set(conversationId, timer);
     this.maintenanceDue.set(conversationId, this.clock() + wait);
+    return true;
   }
-  /** After Core starts: arms the maintenance of every eligible conversation with work, by the time of its last request. */
+  /** After Core starts: arms the maintenance of every eligible conversation with work, staggered by 30 s per conversation. */
   scheduleStartupMaintenance() {
-    for (const row of this.store.all("SELECT conversation_id FROM runtime_sessions WHERE status='active'")) this.scheduleMaintenance(String(row.conversation_id), undefined, this.maintenanceStartup);
+    let armed = 0;
+    for (const row of this.store.all("SELECT conversation_id FROM runtime_sessions WHERE status='active' ORDER BY rowid ASC")) {
+      const atLeast = this.maintenanceStartup + armed * this.maintenanceStartupStagger;
+      if (this.scheduleMaintenance(String(row.conversation_id), undefined, atLeast)) armed++;
+    }
   }
   clearMaintenanceTimer(conversationId: string) {
     clearTimeout(this.maintenanceTimers.get(conversationId));
@@ -953,7 +982,7 @@ export class TaskRuntime {
     this.store.insert("maintenance_runs", { id: runId, conversation_id: conversationId, bot_id: plan.botId, runtime_session_id: plan.runtimeId, model_id: plan.model.model, reason: plan.verdict.reason!, status: "active", estimate: plan.verdict.estimate, started_at: now() });
     const child = this.spawnWorker(workerDir);
     const scope: ModelScope = { provider: plan.model.provider, endpoint: plan.model.endpoint, model: plan.model.model };
-    const run: Maintenance = { child, runId, conversationId, botId: plan.botId, runtimeId: plan.runtimeId, lastTaskId: plan.lastTaskId, model: scope, reason: plan.verdict.reason!, stopped: false, done: false, controller: new AbortController(), summaries: 0, failures: 0 };
+    const run: Maintenance = { child, runId, conversationId, botId: plan.botId, runtimeId: plan.runtimeId, lastTaskId: plan.lastTaskId, model: scope, reason: plan.verdict.reason!, stopped: false, done: false, controller: new AbortController(), summaries: 0, failures: 0, initialEdits: plan.entries.filter((entry) => entry.type === "context_edit").length, collapsed: false };
     this.maintenance.set(conversationId, run);
     child.on("message", (event: WorkerEvent) => { void this.maintenanceEvent(run, event).catch((error: unknown) => { const detail = error instanceof Error ? error.message : "Core error"; if (event.requestId) this.reply(run, event.requestId, undefined, detail); else this.abortRun(run, detail); }); });
     child.once("error", (error) => this.abortRun(run, error.message));
@@ -1038,7 +1067,18 @@ export class TaskRuntime {
     }
     if (event.type === "handover_context" && event.requestId) {
       await recheck();
-      this.reply(run, event.requestId, this.handoverContext(run.botId, run.conversationId));
+      this.reply(
+        run,
+        event.requestId,
+        this.handoverContext(
+          run.botId,
+          run.conversationId,
+          run.runtimeId,
+          event.entries,
+          event.coveredIds,
+          this.vaultMaskEntries(),
+        ),
+      );
       return;
     }
     if (event.type === "handover_discard" && event.requestId) {
@@ -1049,6 +1089,7 @@ export class TaskRuntime {
     }
     if (event.type === "snapshot") {
       if (event.entries && run.reason !== "prepare") {
+        if (event.entries.filter((entry) => entry.type === "context_edit").length > run.initialEdits) run.collapsed = true;
         this.projection.save(run.runtimeId, this.sanitizeProjectionEntries(event.entries, this.vaultMaskEntries(), []));
         this.failures.prune(run.runtimeId, event.entries);
       }
@@ -1093,6 +1134,7 @@ export class TaskRuntime {
     }
     if (event.type === "done") {
       if (event.entries && run.reason !== "prepare") {
+        if (event.entries.filter((entry) => entry.type === "context_edit").length > run.initialEdits) run.collapsed = true;
         this.projection.save(run.runtimeId, this.sanitizeProjectionEntries(event.entries, this.vaultMaskEntries(), []));
         this.failures.prune(run.runtimeId, event.entries);
       }
@@ -1112,8 +1154,8 @@ export class TaskRuntime {
       );
       run.activeUsageId = undefined;
     }
-    // A run that finished but whose every handover failed made no progress: that is a failed run (two in a row pause maintenance).
-    const unproductive = run.done && run.failures > 0 && run.summaries === 0;
+    // A run that finished with failed handovers and made no local-collapse progress is a failed run (two in a row pause maintenance).
+    const unproductive = run.done && run.failures > 0 && run.summaries === 0 && !run.collapsed;
     this.store.run("UPDATE maintenance_runs SET status=?,error=?,ended_at=? WHERE id=? AND ended_at IS NULL", unproductive ? "failed" : run.done ? "ended" : run.failure ? "failed" : "interrupted", unproductive ? run.lastError ?? "整理失败" : run.failure ?? null, now(), run.runId);
     if (!this.closing) for (const t of this.store.all("SELECT id FROM tasks WHERE status='queued' AND ended_at IS NULL ORDER BY created_at")) this.kick(String(t.id));
     this.changed();
@@ -1429,7 +1471,18 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     this.persist(worker, event);
     if (event.type === "handover_context" && event.requestId) {
       const task = this.assert(worker);
-      this.reply(worker, event.requestId, this.handoverContext(String(task.bot_id), String(task.conversation_id)));
+      this.reply(
+        worker,
+        event.requestId,
+        this.handoverContext(
+          String(task.bot_id),
+          String(task.conversation_id),
+          worker.runtimeId,
+          event.entries,
+          event.coveredIds,
+          this.runMask(worker).entries,
+        ),
+      );
       return;
     }
     if (event.type === "handover_discard" && event.requestId) {
