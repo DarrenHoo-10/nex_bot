@@ -114,7 +114,7 @@ export function LibraryShelf({ active, shelf, feed, actions, controls, account, 
   useEffect(() => {
     if (filter && !selected) select(undefined);
   }, [filter, selected]);
-  const { memories, pages } = useMemo(() => searchRows(results?.hits ?? [], feed.items, shelf.books), [results, feed.items, shelf.books]);
+  const { memories, pages } = useMemo(() => searchRows(results?.hits ?? [], feed.items, books), [results, feed.items, books]);
   const counts = { memories: feed.items.length, documents: books.length, saved: saved.length };
   const count = needle ? (results ? `${memories.length + pages.length} 条` : "") :
     area === "documents" ? (books.length ? `${books.length} 份` : "") : `${counts[area]} 条`;

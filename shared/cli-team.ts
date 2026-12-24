@@ -1029,6 +1029,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   const fileArgs: string[] = [];
   let cwdArg: string | undefined;
   let deviceArg: string | undefined;
+  let accountArg: string | undefined;
   let inArg: string | undefined;
   const reviewFlags = new Set<string>();
   for (let i = 2; i < tokens.length; i++) {
@@ -1054,9 +1055,10 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
         if (!value || !value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         deviceArg = value;
       } else if (name === "account") {
-        if (sub !== "start" && sub !== "models") return null;
+        if ((sub !== "start" && sub !== "models") || accountArg !== undefined) return null;
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || !value.trim() || (eq < 0 && value.startsWith("--"))) return null;
+        accountArg = value;
       } else if (name === "in") {
         if (sub !== "start" || inArg !== undefined) return null;
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];

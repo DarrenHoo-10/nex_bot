@@ -64,7 +64,10 @@ CREATE INDEX IF NOT EXISTS matter_lookups_at ON matter_lookups(at);
  * pages that were filed by folder name before this (matter-regroup.ts). */
 export const matterProjectSchema = `ALTER TABLE cli_agent_sessions ADD COLUMN repo_root TEXT;
 ALTER TABLE kb_books ADD COLUMN project_key TEXT;
-UPDATE kb_books SET project_key=(SELECT p.project_key FROM matter_pages p JOIN memory_documents d ON d.id=p.document_id WHERE d.book_id=kb_books.id LIMIT 1)
+UPDATE kb_books SET project_key=COALESCE(
+  (SELECT p.project_key FROM matter_pages p JOIN memory_documents d ON d.id=p.document_id WHERE d.book_id=kb_books.id AND p.project_key<>'' LIMIT 1),
+  CASE WHEN title LIKE '事项 · _%' THEN substr(title, 6) ELSE substr(slug, 9) END
+)
 WHERE project_key IS NULL AND slug LIKE 'matters-%';
 CREATE TABLE IF NOT EXISTS matter_aliases (
   project_key TEXT PRIMARY KEY,

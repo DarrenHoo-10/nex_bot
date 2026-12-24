@@ -112,12 +112,21 @@ export async function claudeModels(options: ModelSourceOptions = {}): Promise<Cl
     const efforts = effortsOf(id, text(row.behavesAs));
     add({ id, label: text(row.label) ?? id, ...(description ? { description } : {}), ...(efforts ? { efforts } : {}) });
   }
-  for (const id of [options.apiModel, ...(options.apiModels ?? [])]) if (id) add({ id, label: id });
+  const apiIds = new Set<string>();
+  for (const id of [options.apiModel, ...(options.apiModels ?? [])]) {
+    if (!id) continue;
+    apiIds.add(baseModel(id));
+    const efforts = effortsOf(id);
+    add({ id, label: id, ...(efforts ? { efforts } : {}) });
+  }
   const allowed = setting("availableModels");
   const allow = Array.isArray(allowed) ? new Set(allowed.filter((entry): entry is string => typeof entry === "string").map(baseModel)) : null;
-  const models = allow ? rows.filter((row) => allow.has(baseModel(row.id))) : rows;
-  const current = options.apiModel ?? text(setting("model")) ?? text(env.ANTHROPIC_MODEL);
-  const effort = text(setting("effortLevel"));
+  const models = allow ? rows.filter((row) => allow.has(baseModel(row.id)) || apiIds.has(baseModel(row.id))) : rows;
+  const isApi = Boolean(options.launchSettings || options.apiModel !== undefined || options.apiModels !== undefined);
+  const current = isApi
+    ? (options.apiModel ?? text(options.launchSettings?.ANTHROPIC_MODEL))
+    : (text(setting("model")) ?? text(env.ANTHROPIC_MODEL));
+  const effort = isApi ? text(options.launchSettings?.CLAUDE_CODE_EFFORT_LEVEL) : text(setting("effortLevel"));
   return {
     models,
     ...(current && isCliModel(current) ? { current } : {}),

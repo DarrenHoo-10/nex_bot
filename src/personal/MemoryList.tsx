@@ -55,7 +55,7 @@ export function MemoryRow({ item, actions, project, open, query, snippet }: {
   item: MemoryEntry; project?: MemoryProject; actions: MemoryActions; open(id: string): void; query?: string; snippet?: string;
 }) {
   return <LibraryRow title={item.title} snippet={snippet ?? item.conclusion} missing={item.open} at={item.updatedAt}
-    name={project?.name} color={project && libraryCovers[project.cover].binding} restricted={item.scope === "restricted"}
+    name={project?.name} color={project && (libraryCovers[project.cover] ?? libraryCovers.nex).binding} restricted={item.scope === "restricted"}
     query={query} open={() => open(item.id)} more={actions.more({ item })}/>;
 }
 
@@ -75,9 +75,9 @@ export function MemoryList({ feed, selected, select, actions, open }: {
   return <>
     <div className="lib-projects" data-many={many || undefined} aria-label="项目" role="group" style={{ "--lib-columns": columns } as CSSProperties}>
       <button type="button" className="lib-tile" aria-pressed={!selected} onClick={() => select()}>
-        <span className="lib-trio" aria-hidden="true" style={many ? { zoom: 46 / 62 } : undefined}>
+        <span className="lib-trio" aria-hidden="true">
           {(["green", "petal", "blue"] as const).map(id => <span key={id}>
-            <AgentAvatar appearance={{ kind: "plush", id }} size={id === "blue" ? 39 : 36} showBadge={false}/>
+            <AgentAvatar appearance={{ kind: "plush", id }} size={many ? (id === "blue" ? 29 : 27) : (id === "blue" ? 39 : 36)} showBadge={false}/>
           </span>)}
         </span>
         <strong>全部</strong><small>{feed.items.length}</small>
@@ -88,7 +88,7 @@ export function MemoryList({ feed, selected, select, actions, open }: {
         <strong translate="no">{p.name}</strong><small>{p.count}</small>
       </button>)}
     </div>
-    {selected?.kind === "project" && <div className="lib-project-title"><h2 translate="no">{selected.name}</h2>
+    {(selected?.kind === "project" || (selected?.kind === "daily" && !!selected.merged?.length)) && <div className="lib-project-title"><h2 translate="no">{selected.name}</h2>
       {actions.more({ project: selected })}</div>}
     {!rows.length ? <EmptyLibrary text="还没有记忆"/> : selected ? rows.map(row) :
       Object.entries(groups).map(([title, items]) => items.length > 0 && <section key={title}>

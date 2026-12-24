@@ -222,8 +222,15 @@ final class Navigation {
     func openDevices() { openSettings(.devices) }
     /// Opens the knowledge library, optionally directly on a specific `document:<id>` or `memory:<id>` item.
     func openLibrary(itemID: String? = nil) {
+        showMenu = false
         libraryItemID = itemID
-        push(.library)
+        if let index = path.firstIndex(of: .library) {
+            if index + 1 < path.count {
+                path.removeSubrange((index + 1)...)
+            }
+        } else {
+            path.append(.library)
+        }
     }
     func openSettings(for destination: TaskAskConnectDestination) {
         switch destination {

@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   CLI_LIMITS,
+  cliApiBaseUrl,
   defaultCliAccountId,
   isCliAccountEngine,
   isCliAccountId,
+  parseCliAccountApi,
   parseCliAccountUpsertInput,
   parseCliAccountView,
   parseCliAuthStartInput,
@@ -32,14 +34,28 @@ describe("cli-accounts protocol contracts", () => {
     });
     for (const bad of [
       { ...api, baseUrl: "ftp://x" }, { ...api, baseUrl: "https://u:p@x.com" }, { ...api, baseUrl: "https://x.com?k=1" },
-      { ...api, key: "sk 1" }, { ...api, key: "sk-1\nx: y" }, { ...api, model: "a b" },
+      { ...api, baseUrl: "https://x.com/a&whoami" }, { ...api, baseUrl: "https://x.com/a|b" },
+      { ...api, baseUrl: "https://x.com/a%PATH%" }, { ...api, baseUrl: "https://x.com/a^b" },
+      { ...api, baseUrl: "https://x.com/a!b" }, { ...api, baseUrl: 'https://x.com/a"b' },
+      { ...api, key: "sk 1" }, { ...api, key: "sk-1\nx: y" },
+      { ...api, model: "a b" }, { ...api, model: "-m" }, { ...api, model: "glm;whoami" }, { ...api, model: "glm&calc" },
     ]) expect(parseCliAccountUpsertInput({ engine: "claude", name: "GLM", api: bad })).toBeNull();
+    expect(parseCliAccountUpsertInput({ engine: "claude", name: "GLM", api: { baseUrl: "https://api.example.com", key: "sk-1", model: "" } })).toEqual({
+      engine: "claude", name: "GLM", api: { baseUrl: "https://api.example.com", key: "sk-1", model: "" },
+    });
+    expect(parseCliAccountUpsertInput({ engine: "claude", name: "GLM", api: { baseUrl: "http://[::1]:8080/v1/", key: "sk-1", model: "opus[1m]" } })).toEqual({
+      engine: "claude", name: "GLM", api: { baseUrl: "http://[::1]:8080/v1", key: "sk-1", model: "opus[1m]" },
+    });
+    expect(cliApiBaseUrl("http://127.0.0.1:8080/v1/")).toBe("http://127.0.0.1:8080/v1");
+    expect(cliApiBaseUrl("https://api.example.com/a<>b")).toBeNull();
     expect(parseCliAccountUpsertInput({ engine: "agy", name: "GLM", api })).toBeNull();
 
     const view = { id: "acc_1", engine: "claude", name: "GLM", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k", dirLabel: "", status: "ok" };
     expect(parseCliAccountView({ ...view, team: false, api: { ...api, keyHint: "abcd" } })).toEqual({
       ...view, api: { baseUrl: "https://api.example.com/anthropic", keyHint: "abcd", model: "glm-5" },
     });
+    expect(parseCliAccountApi({ baseUrl: "https://api.example.com", keyHint: "abcd", model: "-bad" })).toBeNull();
+    expect(parseCliAccountView({ ...view, api: { baseUrl: "https://api.example.com", keyHint: "abcd", model: "bad;model" } })).toBeNull();
   });
 
   it("parses upsert, auth start, and auth submit payloads strictly", () => {

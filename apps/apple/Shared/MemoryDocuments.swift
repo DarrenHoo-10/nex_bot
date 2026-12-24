@@ -89,7 +89,10 @@ struct SavedLibraryList: View {
                 case .memory(let entry):
                     MemoryRow(model: model, entry: entry, compact: compact)
                 case .page(let book, let chapter):
-                    LibrarySummaryRow(title: chapter.title, summary: chapter.summary ?? book.preview ?? "",
+                    let title = chapter.isIndex == true ? "总览" : chapter.title
+                    let summary = chapter.summary.flatMap { $0.isEmpty ? nil : $0 }
+                        ?? (book.chapters.count == 1 ? (book.preview ?? "") : "")
+                    LibrarySummaryRow(title: title, summary: summary,
                                       compact: compact, label: book.title, date: chapter.updatedAt,
                                       restricted: book.scope == .restricted) {
                         model.navigation.path.append(LibraryRoute(bookID: book.id, chapterID: chapter.id))
@@ -102,18 +105,32 @@ struct SavedLibraryList: View {
 
 struct MemoryMatches {
     var memories: [(entry: MemoryEntry, snippet: String)] = []
-    var documents: [LibrarySearchHit] = []
+    var documents: [(book: LibraryBookSummary, hit: LibrarySearchHit)] = []
     var count: Int { memories.count + documents.count }
 
-    init(hits: [LibrarySearchHit], entries: [MemoryEntry]) {
+    init(hits: [LibrarySearchHit], entries: [MemoryEntry], books: [LibraryBookSummary]) {
         guard !hits.isEmpty else { return }
         let byID = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let booksByID = Dictionary(books.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var seen = Set<String>()
         for hit in hits {
             if let id = hit.memoryId {
                 if let entry = byID[id], seen.insert(id).inserted { memories.append((entry, hit.snippet)) }
             } else {
-                documents.append(hit)
+                let resolved: LibraryBookSummary?
+                if let bookId = hit.bookId {
+                    resolved = booksByID[bookId]
+                } else {
+                    resolved = books.first { book in
+                        book.chapters.contains { chapter in
+                            (hit.chapterId != nil && chapter.id == hit.chapterId)
+                                || (chapter.documentId.map { hit.itemId == "document:\($0)" } ?? false)
+                        }
+                    }
+                }
+                if let book = resolved {
+                    documents.append((book, hit))
+                }
             }
         }
     }
@@ -143,12 +160,16 @@ struct MemorySearchResults: View {
         }
     }
 
-    private func document(_ hit: LibrarySearchHit) -> some View {
-        let book = model.shelf?.books.first { $0.id == hit.bookId }
+    private func document(_ match: (book: LibraryBookSummary, hit: LibrarySearchHit)) -> some View {
+        let (book, hit) = match
+        let label = hit.title.contains(book.title) ? nil : book.title
+        let chapterID = hit.chapterId ?? book.chapters.first(where: { chapter in
+            chapter.documentId.map { hit.itemId == "document:\($0)" } ?? false
+        })?.id
         return LibrarySummaryRow(title: hit.title, summary: hit.snippet, compact: compact,
-                                 label: book?.title, restricted: book?.scope == .restricted, query: term) {
-            guard let id = hit.bookId else { model.notice = "记忆已失效"; return }
-            model.navigation.path.append(LibraryRoute(bookID: id, chapterID: hit.chapterId, blockID: hit.blockId,
+                                 label: label, date: book.updatedAt,
+                                 restricted: book.scope == .restricted, query: term) {
+            model.navigation.path.append(LibraryRoute(bookID: book.id, chapterID: chapterID, blockID: hit.blockId,
                                                       sourceID: hit.sourceId, fromSearch: true))
         } menu: { EmptyView() }
     }

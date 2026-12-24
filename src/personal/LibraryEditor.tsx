@@ -1,14 +1,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Bold, Code, FileText, Heading, Link2, List, ListChecks, TextQuote } from "lucide-react";
 import type { LibraryBook, LibraryChapter, LibraryCover } from "../../shared/memory-library";
-import { titleSlug } from "../../shared/library-content";
 import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
 import { AgentAvatar } from "./components/AgentAvatar";
 import { FeltLibraryMark } from "./components/FeltLibraryMark";
 import { LibraryPreview, overviewBody } from "./LibraryDocument";
 import { libraryCovers } from "./library-covers";
-import { caretBox, insertion, replaceSelection, type Format } from "./library-format";
+import { caretBox, insertion, isZeroRect, replaceSelection, wikiLinkMarkup, type Format } from "./library-format";
 import { postLibrary, statusOf, useLibraryControls, type LibraryControls, type LibrarySettings, type ReadingTarget } from "./library-ui";
 import { Button } from "./ui/Button";
 import { ConfirmDialog } from "./ui/Dialog";
@@ -26,6 +25,15 @@ interface Props extends EditTarget {
 }
 
 const covers = ["nex", "tech", "work", "read", "travel", "notes"] as const;
+const coverLabels: Record<typeof covers[number], string> = {
+  nex: "蓝色封面",
+  tech: "紫色封面",
+  work: "绿色封面",
+  read: "绯红封面",
+  travel: "暖橙封面",
+  notes: "灰蓝封面",
+};
+const GONE_MESSAGE = "文档已在别处删除或升级，请复制内容后返回刷新";
 const tools: [Format, typeof Bold][] = [
   ["标题", Heading], ["加粗", Bold], ["列表", List], ["清单", ListChecks],
   ["引用", TextQuote], ["代码", Code], ["链接页面", Link2],
@@ -35,8 +43,8 @@ function CoverChooser({ cover, choose }: { cover: LibraryCover; choose(value: Li
   return <div className="lib-covers">
     <FeltLibraryMark cover={cover} size={104}/>
     <div role="group" aria-label="封面">
-      {covers.map(key => <button type="button" key={key} aria-label={key}
-        aria-pressed={libraryCovers[key].companion === libraryCovers[cover].companion} onClick={() => choose(key)}>
+      {covers.map(key => <button type="button" key={key} aria-label={coverLabels[key]}
+        aria-pressed={libraryCovers[key].companion === (libraryCovers[cover] ?? libraryCovers.nex).companion} onClick={() => choose(key)}>
         <AgentAvatar appearance={{ kind: "plush", id: libraryCovers[key].companion }} size={28} showBadge={false}/>
       </button>)}
     </div>
@@ -44,7 +52,7 @@ function CoverChooser({ cover, choose }: { cover: LibraryCover; choose(value: Li
 }
 
 function mirrorText(body: string) {
-  return body.split(/(^[ \t]*(?:#{1,6}|- \[ \]|-|\d+\.|>)(?=[ \t])|\*\*[^*\n]+\*\*|\[\[[^\]\n]*\]\]|\[\[|\]\]|\*\*)/gm)
+  return body.split(/(^[ \t]*(?:#{1,6}|- \[ \]|-|\d+\.|>)(?=[ \t])|\*\*[^*\n]+\*\*|\[\[[^[\]\n]*\]\]|\[\[|\]\]|\*\*)/gm)
     .map((part, i) => {
       if (!(i % 2)) return part;
       if (part.length > 2 && (part.startsWith("[[") || part.startsWith("**"))) {
@@ -77,6 +85,9 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
   const saving = useRef(false);
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
+  const [gone, setGone] = useState(false);
+  const [loadingLatest, setLoadingLatest] = useState(false);
+  const readingLatest = useRef(false);
   const [latest, setLatest] = useState<EditTarget>();
   const [leave, setLeave] = useState<() => void>();
   const [composing, setComposing] = useState(false);
@@ -90,7 +101,9 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
   const menu = useRef<HTMLDivElement>(null);
   const toolbar = useRef<HTMLDivElement>(null);
   const dirty = title !== originalTitle || body !== original || cover !== initialCover;
-  const valid = dirty && !!title.trim() && (overview || !!body.trim()) && !busy && !composing;
+  const contentValid = !!title.trim() && (overview || !!body.trim());
+  const valid = dirty && contentValid && !busy && !composing;
+  const canOverwrite = conflict && !gone && contentValid && !busy && !loadingLatest && !composing;
   const pages = useMemo(() => link ? book?.chapters.filter(page => page.id !== chapter?.id && page.pageSlug &&
     [page.title, page.pageSlug, page.isIndex ? "总览" : ""].some(s => s.toLowerCase().includes(link.query.toLowerCase()))) ?? [] : [],
     [link, book, chapter]);
@@ -119,16 +132,41 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
   }, [dirty]);
 
   async function readLatest() {
-    if (!book || !chapter) throw new Error("页面已变化");
-    const current = await api<LibraryBook>("memory/library/book?bookId=" + encodeURIComponent(book.id));
-    const page = current.chapters.find(c => c.documentId === chapter.documentId);
-    if (!page || page.rawContent === undefined || page.isIndex !== chapter.isIndex) throw new Error("页面已变化");
-    setLatest({ book: current, chapter: page });
-    return page;
+    if (!book || !chapter) {
+      setGone(true);
+      throw new Error(GONE_MESSAGE);
+    }
+    if (readingLatest.current) return undefined;
+    readingLatest.current = true;
+    setLoadingLatest(true);
+    try {
+      const current = await api<LibraryBook>("memory/library/book?bookId=" + encodeURIComponent(book.id));
+      const page = current.chapters.find(c => c.documentId === chapter.documentId);
+      if (!page || page.rawContent === undefined || page.isIndex !== chapter.isIndex || Boolean(current.wikiBook) !== Boolean(book.wikiBook)) {
+        setGone(true);
+        setLatest(undefined);
+        throw new Error(GONE_MESSAGE);
+      }
+      setGone(false);
+      setError("");
+      setLatest({ book: current, chapter: page });
+      return page;
+    } catch (failure) {
+      if (statusOf(failure) === 404) {
+        setGone(true);
+        setLatest(undefined);
+        throw new Error(GONE_MESSAGE);
+      }
+      throw failure;
+    } finally {
+      readingLatest.current = false;
+      setLoadingLatest(false);
+    }
   }
 
   async function save(overwrite = false) {
-    if (!valid || saving.current || leave || (conflict && !overwrite)) return;
+    const allowed = overwrite ? canOverwrite : valid && !conflict;
+    if (!allowed || saving.current || leave) return;
     setBusy(true);
     saving.current = true;
     setError("");
@@ -147,14 +185,16 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
         saved({ bookId: result.bookId, chapterId: result.chapterId, notice: result.warnings[0] });
         return;
       }
-      const expectedVersion = overwrite ? (latest?.chapter ?? await readLatest()).version : chapter.version;
+      const fresh = overwrite ? (latest?.chapter ?? await readLatest()) : chapter;
+      if (!fresh) return;
+      const expectedVersion = fresh.version;
       const page = book.wikiBook ? chapter.documentId : undefined;
       const update = async () => {
         if (overview) {
           try {
             return await postLibrary("update-book", { book: key, title: name, expectedVersion,
               ...(overwrite || body !== original || name !== originalTitle ? { content: body } : {}),
-              ...(cover === initialCover ? {} : { cover }) });
+              ...(overwrite || cover !== initialCover ? { cover } : {}) });
           } catch (failure) {
             if (statusOf(failure) !== 404) throw failure;
             if (name !== originalTitle || cover !== initialCover) throw new Error("当前版本不支持修改书名或封面");
@@ -167,7 +207,7 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
       saved({ bookId: book.id, chapterId: chapter.id, notice: result.warnings[0] });
     } catch (failure) {
       if (checkAccess(failure)) return;
-      if (chapter && statusOf(failure) === 409) { setConflict(true); setLatest(undefined); }
+      if (chapter && statusOf(failure) === 409) { setConflict(true); setGone(false); setLatest(undefined); }
       else setError(userErrorText(failure, "保存失败"));
       if (viewport.current) viewport.current.scrollTop = 0;
     } finally {
@@ -203,8 +243,8 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
   function choose(page: LibraryChapter) {
     const input = area.current;
     if (!input || !link || composing || busy) return;
-    const label = page.title;
-    const text = "[[" + (titleSlug(label) === page.pageSlug ? label : page.pageSlug + "|" + label) + "]]";
+    const text = wikiLinkMarkup(page);
+    if (!text) return;
     const end = input.value.startsWith("]]", link.end) ? link.end + 2 : link.end;
     const at = link.start + text.length;
     replaceSelection(input, { start: link.start, end, text, from: at, to: at });
@@ -236,7 +276,7 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
       const caret = caretBox(mirror.current, link.end);
       const top = Math.max(scroll.getBoundingClientRect().top, visual?.offsetTop ?? 0);
       const limit = toolbar.current?.getBoundingClientRect().top ?? bottom;
-      if (!caret) return;
+      if (!caret || isZeroRect(caret)) return;
       if (caret.bottom < top || caret.top > limit) { setLink(undefined); return; }
       const below = limit - caret.bottom - 8, above = caret.top - top - 8;
       const flip = below < Math.min(210, list.scrollHeight) && above > below;
@@ -249,7 +289,7 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
       if (!input || document.activeElement !== input || !mirror.current || input.selectionStart !== input.selectionEnd) return;
       input.scrollTop = 0;
       const caret = caretBox(mirror.current, input.selectionEnd);
-      if (!caret) return;
+      if (!caret || isZeroRect(caret)) return;
       const limit = (toolbar.current?.getBoundingClientRect().top ?? scroll.getBoundingClientRect().bottom) - 10;
       const top = Math.max(scroll.getBoundingClientRect().top, visual?.offsetTop ?? 0) + 8;
       if (caret.bottom > limit) scroll.scrollTop += caret.bottom - limit;
@@ -290,12 +330,12 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
     </header>
     <div className="lib-reading-viewport" ref={viewport}>
       <article className="lib-manuscript" style={{ fontSize: prefs.size }}>
-        {conflict && <div className="lib-conflict" role="alert">这一页刚在别处改过。
-          <button type="button" className="lib-link" disabled={busy} onClick={() => {
+        {conflict && !gone && <div className="lib-conflict" role="alert">这一页刚在别处改过。
+          <button type="button" className="lib-link" disabled={busy || loadingLatest} onClick={() => {
             if (latest) setLatest(undefined);
             else void readLatest().catch(e => { if (!checkAccess(e)) setError(userErrorText(e, "读取失败")); });
-          }}>{latest ? "收起" : "查看新内容"}</button>
-          <button type="button" className="lib-link" disabled={!valid} onClick={() => void save(true)}>用我的覆盖</button>
+          }}>{latest ? "收起" : loadingLatest ? "读取中…" : "查看新内容"}</button>
+          <button type="button" className="lib-link" disabled={!canOverwrite} onClick={() => void save(true)}>用我的覆盖</button>
         </div>}
         {latest?.chapter && latest.book && <div className="lib-latest">
           <LibraryPreview book={latest.book} title={overview || !book?.wikiBook ? latest.book.title : latest.chapter.title}
@@ -305,11 +345,17 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
         {preview && <LibraryPreview title={title} body={body} book={book}/>}
         <div hidden={preview} inert={busy}>
           {overview && <CoverChooser cover={cover} choose={key =>
-            setCover(libraryCovers[key].companion === libraryCovers[initialCover].companion ? initialCover : key)}/>}
+            setCover(libraryCovers[key].companion === (libraryCovers[initialCover] ?? libraryCovers.nex).companion ? initialCover : key)}/>}
           <textarea ref={titleField} rows={1} className="lib-edit-title" aria-label={overview ? "书名" : "标题"} placeholder={overview ? "书名" : "标题"}
             autoFocus={!chapter} value={title} maxLength={200} onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
             onChange={e => setTitle(e.target.value.replace(/[\r\n]+/g, " "))}
-            onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); area.current?.focus(); } }}/>
+            onKeyDown={e => {
+              if (composing || e.nativeEvent.isComposing || e.keyCode === 229) {
+                if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); }
+                return;
+              }
+              if (e.key === "Enter") { e.preventDefault(); area.current?.focus(); }
+            }}/>
           <div className="lib-write" data-composing={composing}>
             <div className="lib-mirror" aria-hidden="true" translate="no" ref={mirror}>{highlighted}</div>
             <textarea ref={area} autoFocus={!!chapter} aria-label="正文"
@@ -321,11 +367,11 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
               onClick={e => syncLink(e.currentTarget)} onBlur={() => setLink(undefined)}
               onKeyDown={e => {
                 if (composing || e.nativeEvent.isComposing || e.keyCode === 229) {
-                  if (e.key === "Escape") e.stopPropagation();
+                  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); }
                   return;
                 }
                 if (!link) return;
-                if (e.key === "Escape") { e.preventDefault(); setLink(undefined); }
+                if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setLink(undefined); }
                 else if (pages.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                   e.preventDefault();
                   setSelected((selected + (e.key === "ArrowDown" ? 1 : -1) + pages.length) % pages.length);
@@ -350,6 +396,6 @@ export function LibraryEditor({ book, chapter, settings: { prefs }, controls, le
         onClick={() => choose(page)}><FileText size={14}/><span>{page.isIndex ? "总览" : page.title}</span></button>)}
     </div>}
     <ConfirmDialog open={!!leave} title="放弃修改？" description="刚才写的内容不会保存。" cancelLabel="继续编辑"
-      confirmLabel="放弃" onClose={() => setLeave(undefined)} onConfirm={leave ?? cancel}/>
+      confirmLabel="放弃" onClose={() => setLeave(undefined)} onConfirm={() => { const next = leave ?? cancel; setLeave(undefined); next(); }}/>
   </div>;
 }

@@ -2,7 +2,7 @@ import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, renameSync,
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CliSessionWire } from "../../../shared/cli-agents.ts";
+import { CLI_ACCOUNT_LIMITS, type CliSessionWire } from "../../../shared/cli-agents.ts";
 import { createAccountQuotaProbe } from "./account-quota.ts";
 import {
   CLAUDE_STRIP_ENV_VARS,
@@ -243,6 +243,100 @@ describe("API accounts", () => {
     expect(env).not.toHaveProperty("ANTHROPIC_CUSTOM_HEADERS");
     expect((await accounts.scanShell())[0]!.added).toBe(true);
     expect(await accounts.importShell([found!.id])).toHaveLength(saved.length);
+  });
+
+  it("cleans stale Claude launch settings on key/baseUrl edit while preserving active files and api.json", async () => {
+    const accounts = manager();
+    const view = await accounts.upsert({ engine: "claude", name: "GLM", api: { baseUrl: "https://glm.example.com", key: KEY } });
+    const { dir } = accounts.claudeLaunchSettings(accounts.resolveById(view.id, "claude")!)!;
+    const staleObserver = path.join(dir, "claude-deadbeef.json");
+    const staleLaunch = path.join(dir, "claude-launch-1234567890abcdef.json");
+    const activeObserver = path.join(dir, "claude-cafebabe.json");
+    writeFileSync(staleObserver, "{}");
+    writeFileSync(staleLaunch, "{}");
+    writeFileSync(activeObserver, "{}");
+
+    await accounts.upsert(
+      { id: view.id, engine: "claude", name: "GLM", api: { baseUrl: "https://glm-new.example.com", key: "sk-synthetic-new0000009999" } },
+      { activeLaunchFiles: () => new Set([activeObserver]) },
+    );
+    expect(existsSync(path.join(dir, "api.json"))).toBe(true);
+    expect(existsSync(activeObserver)).toBe(true);
+    expect(existsSync(staleObserver)).toBe(false);
+    expect(existsSync(staleLaunch)).toBe(false);
+  });
+
+  it("restores savedSecret in api.json if editing an existing API account fails before DB commit", async () => {
+    const accounts = manager();
+    const view = await accounts.upsert({ engine: "claude", name: "GLM", api: { baseUrl: "https://glm.example.com", key: KEY } });
+    const spy = vi.spyOn(store, "upsertAccount").mockImplementationOnce(() => {
+      throw new Error("sqlite busy");
+    });
+    await expect(accounts.upsert({
+      id: view.id,
+      engine: "claude",
+      name: "GLM",
+      api: { baseUrl: "https://glm2.example.com", key: "sk-synthetic-rotated-key" },
+    })).rejects.toThrow("sqlite busy");
+    spy.mockRestore();
+
+    const { env } = accounts.claudeLaunchSettings(accounts.resolveById(view.id, "claude")!)!;
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe(KEY);
+  });
+
+  it("omits -c model=... from Codex extraLaunchArgs when an explicit model is already passed", async () => {
+    const accounts = manager();
+    const { id } = await accounts.upsert({ engine: "codex", name: "cx", api: { baseUrl: "https://c.example.com/v1", key: KEY, model: "gpt-default" } });
+    const resolved = accounts.resolveById(id, "codex")!;
+    expect(accounts.extraLaunchArgs(resolved)).toContain('model="gpt-default"');
+    expect(accounts.extraLaunchArgs(resolved, { omitModel: true })).not.toContain('model="gpt-default"');
+    expect(accounts.extraLaunchArgs(resolved, { omitModel: true })).toContain('openai_base_url="https://c.example.com/v1"');
+  });
+
+  it("pre-checks capacity and syncs snapshot on partial importShell failure", async () => {
+    const badPath = path.join(root, "not-a-dir");
+    writeFileSync(badPath, "file");
+    const onChanged = vi.fn();
+    const accounts = manager({
+      onChanged,
+      readShell: async () => ({
+        aliases: [
+          `alias good='ANTHROPIC_BASE_URL=https://good.example.com ANTHROPIC_AUTH_TOKEN=${KEY} claude'`,
+          `alias bad='CLAUDE_CONFIG_DIR=${badPath} ANTHROPIC_BASE_URL=https://bad.example.com ANTHROPIC_AUTH_TOKEN=sk-synthetic-bad0000001 claude'`,
+        ].join("\n"),
+        functions: "",
+        env: {},
+      }),
+    });
+    const scanned = await accounts.scanShell();
+    expect(scanned).toHaveLength(2);
+    onChanged.mockClear();
+    await expect(accounts.importShell(scanned.map((entry) => entry.id))).rejects.toThrow(/已导入 1 个，1 个失败/);
+    expect(onChanged).toHaveBeenCalled();
+    expect(accounts.listViews().some((entry) => entry.name === "good")).toBe(true);
+
+    const existing = store.listAccounts().length;
+    const filler = vi.spyOn(store, "listAccounts").mockReturnValue(
+      Array.from({ length: CLI_ACCOUNT_LIMITS.perDevice }, (_, idx) => ({
+        id: `acc_fill_${idx}`,
+        engine: "claude",
+        name: `Fill ${idx}`,
+        builtIn: false,
+        isDefault: false,
+        sharedHome: false,
+        mainDir: "",
+        configDir: "",
+        api: null,
+        team: false,
+        createdAt: 1,
+        updatedAt: 1,
+      })),
+    );
+    await expect(accounts.importShell([scanned.find((entry) => entry.name === "bad")!.id])).rejects.toThrow(
+      new RegExp(`最多配置 ${CLI_ACCOUNT_LIMITS.perDevice}`),
+    );
+    filler.mockRestore();
+    expect(store.listAccounts().length).toBe(existing);
   });
 });
 

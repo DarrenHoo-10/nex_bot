@@ -19,6 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CollectorBootstrapPayload, CollectorErrorCode, CollectorOwnerMode } from "../../../shared/cli-stats.ts";
+import { systemProxyEnvironment } from "./system-proxy.ts";
 
 export const COLLECTOR_YIELD_EXIT_CODE = 75;
 
@@ -112,6 +113,8 @@ export interface CollectorSidecarOptions {
   arch?: string;
   /** Test seam for spawning the collector sidecar child process. */
   spawnProcess?: typeof spawn;
+  /** Test seam for resolving local system proxy variables passed to CLI quota probes. */
+  systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>;
   /** Optional observer invoked before every collector-dir filesystem probe/read/write/stat/unlink (tests, R2.05). */
   onFsAccess?: CollectorFsObserver;
   /** Called whenever installationId or collectorOwner changes so DeviceNode can refresh hello/state. */
@@ -779,7 +782,21 @@ export class CollectorSidecarManager {
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
     delete childEnv.TOKENDANCE_API_BASE_URL;
     delete childEnv.TOKENSHOW_API_BASE_URL;
+    delete childEnv.NEXBOT_CLI_HTTP_PROXY;
+    delete childEnv.NEXBOT_CLI_HTTPS_PROXY;
+    delete childEnv.NEXBOT_CLI_NO_PROXY;
     if (ownerMetrics) childEnv.NEXBOT_STREAM_METRICS_DIR = ownerMetrics;
+
+    // Pass local system proxy via dedicated variables so CLI quota subprocesses (such as `agy`)
+    // can reach upstream APIs on macOS/Windows without routing TokenDance uploads through the proxy.
+    const resolveProxy = this.options.systemProxy ?? systemProxyEnvironment;
+    const proxyEnv = await resolveProxy(this.options.platform ?? process.platform, childEnv).catch(
+      (): Record<string, string> => ({}),
+    );
+    if (this.stopping || this.opGeneration !== myGen) return;
+    if (proxyEnv.HTTP_PROXY) childEnv.NEXBOT_CLI_HTTP_PROXY = proxyEnv.HTTP_PROXY;
+    if (proxyEnv.HTTPS_PROXY) childEnv.NEXBOT_CLI_HTTPS_PROXY = proxyEnv.HTTPS_PROXY;
+    if (proxyEnv.NO_PROXY) childEnv.NEXBOT_CLI_NO_PROXY = proxyEnv.NO_PROXY;
 
     const startedAt = Date.now();
     let stderrLineBuf = "";

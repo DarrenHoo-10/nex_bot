@@ -117,9 +117,16 @@ final class ProtocolTests: XCTestCase {
         """
         let feed = try decode(MemoryFeed.self, """
         {"enabled":true,"revision":"r","items":[{\(fields)}],
-         "projects":[{"key":"p","kind":"future","name":"项目","cover":"future","count":1}]}
+         "projects":[
+           {"key":"p","kind":"future","name":"项目","cover":"future","count":1},
+           {"key":"p2","kind":"project","name":"合并目标","cover":"tech","count":3,"merged":[{"key":"old","name":"旧项目"}]}
+         ]}
         """)
         XCTAssertEqual(feed.projects.first?.cover, .notes)
+        XCTAssertNil(feed.projects.first?.merged)
+        XCTAssertEqual(feed.projects.last?.merged, [MemoryProject.MergedSource(key: "old", name: "旧项目")])
+        XCTAssertEqual(feed.projects.last?.merged?.first?.id, "old")
+        XCTAssertNil(MemoryProject(key: "日常", kind: "daily", name: "日常", cover: .notes, count: 0).merged)
         XCTAssertEqual(feed.items.first?.scope, .restricted)
         XCTAssertEqual(feed.items.first?.can, ["fix", "future"])
         let detail = try decode(MemoryDetail.self, """
@@ -131,6 +138,12 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(detail.blocks.first?.kind, .paragraph)
         XCTAssertEqual(detail.origins.first?.sessionKey, "s")
         XCTAssertEqual(detail.page?.documentId, "1")
+        XCTAssertNil(detail.editableText)
+        let fullDetail = try decode(MemoryDetail.self, """
+        {\(fields),"sections":[],"blocks":[],"origins":[],"editableText":"完整原文内容"}
+        """)
+        XCTAssertEqual(fullDetail.editableText, "完整原文内容")
+        XCTAssertEqual(try decode(MemoryLibrary.Origin.self, #""future""#), .conversation)
         let hit = try decode(LibrarySearchHit.self, #"{"memoryId":"document:1","title":"标题","snippet":"摘要"}"#)
         XCTAssertEqual(hit.memoryId, detail.entry.id)
     }

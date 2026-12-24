@@ -27,6 +27,7 @@ import {
   codexApiArgs,
   readApiSecret,
   removeApiFiles,
+  removeClaudeLaunchFiles,
   removeCodexApiKey,
   writeApiSecret,
   writeCodexApiKey,
@@ -592,11 +593,11 @@ export class CliAccountManager {
   }
 
   /** Extra CLI argv required for launching this account (e.g. Codex shadow marketplace override). */
-  extraLaunchArgs(resolved: ResolvedAccount): string[] {
+  extraLaunchArgs(resolved: ResolvedAccount, options?: { omitModel?: boolean }): string[] {
     if (resolved.row.engine === "codex" && resolved.codexLayout) {
       return [
         ...codexShadowLaunchArgs(resolved.codexLayout, this.platform),
-        ...(resolved.row.api ? codexApiArgs(resolved.row.api) : []),
+        ...(resolved.row.api ? codexApiArgs(resolved.row.api, options) : []),
       ];
     }
     if (resolved.row.engine === "agy" && resolved.agyGeminiDir) {
@@ -893,6 +894,8 @@ export class CliAccountManager {
     opts?: {
       onIdentityChange?: (accountId: string) => Promise<void> | void;
       assertIdleBeforeCommit?: (accountId: string) => void;
+      /** Claude launch settings files currently referenced by active sessions on this account. */
+      activeLaunchFiles?: (accountId: string) => ReadonlySet<string>;
       deadlineAt?: number;
       /** Settings an imported alias carries beside its key. */
       secret?: Omit<AccountApiSecret, "key">;
@@ -999,38 +1002,72 @@ export class CliAccountManager {
       if (identityChanged && opts?.onIdentityChange) {
         await opts.onIdentityChange(candidate.id);
       }
-      if (input.api && key) {
+      const wroteApiSecret = Boolean(input.api && key);
+      const rollbackApiDisk = async () => {
+        if (!wroteApiSecret) return;
+        if (savedSecret) {
+          await writeApiSecret(secretDir, savedSecret).catch(() => {});
+          if (existing?.engine === "codex" && existing.api) {
+            try {
+              const prevResolved = this.resolveRow(existing);
+              if (normalizeFsKey(prevResolved.effectiveDir, this.platform) === normalizeFsKey(resolved.effectiveDir, this.platform)) {
+                writeCodexApiKey(prevResolved.effectiveDir, savedSecret.key);
+              }
+            } catch { /* best-effort rollback */ }
+          }
+        } else {
+          await removeApiFiles(secretDir).catch(() => {});
+          if (input.engine === "codex" && resolved.managed) {
+            try { removeCodexApiKey(resolved.effectiveDir); } catch { /* ignore */ }
+          }
+        }
+      };
+      if (wroteApiSecret) {
         await writeApiSecret(secretDir, {
           ...(opts?.secret ?? (savedSecret ? { header: savedSecret.header, env: savedSecret.env } : { header: true })),
-          key,
+          key: key!,
         });
       }
-      if (!candidate.builtIn) {
-        try {
-          await this.prepareForUse(resolved);
-        } catch (error) {
-          if (!existing && api) await removeApiFiles(secretDir).catch(() => {});
-          if (error instanceof CodexShadowHomeError || error instanceof AccountConfigError) {
-            throw new AccountConfigError("conflict", error.message);
+      let saved: StoredAccountRow;
+      try {
+        if (!candidate.builtIn) {
+          try {
+            await this.prepareForUse(resolved);
+          } catch (error) {
+            if (error instanceof CodexShadowHomeError || error instanceof AccountConfigError) {
+              throw new AccountConfigError("conflict", error.message);
+            }
+            throw new AccountConfigError("invalid", "无法准备账号目录");
           }
-          throw new AccountConfigError("invalid", "无法准备账号目录");
         }
-      }
-      if (identityChanged) {
-        opts?.assertIdleBeforeCommit?.(candidate.id);
-      }
+        if (identityChanged) {
+          opts?.assertIdleBeforeCommit?.(candidate.id);
+        }
 
-      const saved = this.options.store.upsertAccount({
-        id: candidate.id,
-        engine: candidate.engine,
-        name: candidate.name,
-        builtIn: candidate.builtIn,
-        sharedHome: candidate.sharedHome,
-        mainDir: candidate.mainDir,
-        configDir: candidate.configDir,
-        api: candidate.api,
-        team: candidate.team,
-      });
+        saved = this.options.store.upsertAccount({
+          id: candidate.id,
+          engine: candidate.engine,
+          name: candidate.name,
+          builtIn: candidate.builtIn,
+          sharedHome: candidate.sharedHome,
+          mainDir: candidate.mainDir,
+          configDir: candidate.configDir,
+          api: candidate.api,
+          team: candidate.team,
+        });
+      } catch (error) {
+        await rollbackApiDisk();
+        throw error;
+      }
+      const apiCredentialChanged = Boolean(
+        existing?.api && input.api && (
+          (input.api.key !== undefined && input.api.key !== savedSecret?.key)
+          || input.api.baseUrl !== existing.api.baseUrl
+        ),
+      );
+      if (apiCredentialChanged && input.engine === "claude") {
+        await removeClaudeLaunchFiles(secretDir, opts?.activeLaunchFiles?.(saved.id)).catch(() => {});
+      }
       if (identityChanged || input.api) this.runtime.delete(saved.id);
       this.invalidateCache(saved.id);
       const view = opts?.probe === false
@@ -1096,21 +1133,65 @@ export class CliAccountManager {
 
   /** Saves the chosen aliases. They are read again here, so a key never has to leave this computer. */
   async importShell(ids: readonly string[]): Promise<CliAccountView[]> {
-    const chosen = (await this.shellLaunches()).filter((launch) => ids.includes(launch.id) && !this.hasLaunch(launch));
+    const selected = (await this.shellLaunches()).filter((launch) => ids.includes(launch.id) && !this.hasLaunch(launch));
+    const seen = new Set<string>();
+    const chosen: ShellLaunch[] = [];
+    for (const launch of selected) {
+      const dedupKey = `${launch.engine}\0${launch.baseUrl}\0${launch.key}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      chosen.push(launch);
+    }
+    if (!chosen.length) return this.listViews();
+    const remaining = CLI_ACCOUNT_LIMITS.perDevice - this.options.store.listAccounts().length;
+    if (chosen.length > remaining) {
+      throw new AccountConfigError(
+        "conflict",
+        remaining > 0
+          ? `单台设备最多配置 ${CLI_ACCOUNT_LIMITS.perDevice} 个账号，当前最多还可导入 ${remaining} 个`
+          : `单台设备最多配置 ${CLI_ACCOUNT_LIMITS.perDevice} 个账号，请先移除不需要的账号`,
+      );
+    }
+    const imported: CliAccountView[] = [];
+    const failures: Array<{ name: string; code: AccountConfigError["code"]; reason: string }> = [];
     for (const launch of chosen) {
+      if (this.hasLaunch(launch)) continue;
       const taken = new Set(this.options.store.listAccounts().filter((row) => row.engine === launch.engine).map((row) => row.name.toLowerCase()));
       let name = launch.name;
-      for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${launch.name.slice(0, CLI_ACCOUNT_LIMITS.name - 4)} ${n}`;
-      const saved = await this.upsert(
-        {
-          engine: launch.engine,
-          name,
-          api: { baseUrl: launch.baseUrl, key: launch.key, model: launch.model ?? "" },
-          ...(launch.configDir ? (launch.engine === "codex" ? { mainDir: launch.configDir } : { configDir: launch.configDir }) : {}),
-        },
-        { secret: { header: launch.header, env: launch.env }, probe: false },
-      );
-      void this.probeAll({ id: saved.id }).catch(() => {});
+      for (let n = 2; taken.has(name.toLowerCase()); n++) {
+        const suffix = ` ${n}`;
+        name = `${launch.name.slice(0, CLI_ACCOUNT_LIMITS.name - suffix.length)}${suffix}`;
+      }
+      try {
+        const saved = await this.upsert(
+          {
+            engine: launch.engine,
+            name,
+            api: { baseUrl: launch.baseUrl, key: launch.key, model: launch.model ?? "" },
+            ...(launch.configDir ? (launch.engine === "codex" ? { mainDir: launch.configDir } : { configDir: launch.configDir }) : {}),
+          },
+          { secret: { header: launch.header, env: launch.env }, probe: false },
+        );
+        imported.push(saved);
+        void this.probeAll({ id: saved.id }).catch(() => {});
+      } catch (error) {
+        failures.push({
+          name: launch.name,
+          code: error instanceof AccountConfigError ? error.code : "invalid",
+          reason: error instanceof Error && error.message ? error.message : "导入失败",
+        });
+      }
+    }
+    if (failures.length > 0) {
+      if (imported.length > 0) this.emit();
+      const summary = failures.slice(0, 3).map((item) => `「${item.name}」（${item.reason}）`).join("、");
+      const more = failures.length > 3 ? ` 等 ${failures.length} 个` : "";
+      const message = imported.length > 0
+        ? `已导入 ${imported.length} 个，${failures.length} 个失败：${summary}${more}`
+        : failures.length === 1
+          ? `「${failures[0]!.name}」导入失败：${failures[0]!.reason}`
+          : `${failures.length} 个导入失败：${summary}${more}`;
+      throw new AccountConfigError(failures[0]!.code, message);
     }
     return this.listViews();
   }

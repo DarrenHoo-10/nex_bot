@@ -6,7 +6,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { CliAccountApi } from "../../../shared/cli-accounts.ts";
+import { parseCliAccountApi, type CliAccountApi } from "../../../shared/cli-accounts.ts";
 import type { LaunchProvenance, TerminalOriginSource } from "./ownership.ts";
 
 /** Operation rows older than this are deleted. */
@@ -1003,6 +1003,15 @@ function toHcEndpoint(row: Row): HcEndpointRow {
   };
 }
 
+function parseStoredApiJson(raw: unknown): CliAccountApi | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    return parseCliAccountApi(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
 function toAccount(row: Row): StoredAccountRow {
   return {
     id: String(row.id),
@@ -1013,7 +1022,7 @@ function toAccount(row: Row): StoredAccountRow {
     sharedHome: Number(row.shared_home) === 1,
     mainDir: String(row.main_dir ?? ""),
     configDir: String(row.config_dir ?? ""),
-    api: typeof row.api_json === "string" ? JSON.parse(row.api_json) as CliAccountApi : null,
+    api: parseStoredApiJson(row.api_json),
     team: Number(row.team) === 1,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),

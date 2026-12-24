@@ -25,7 +25,7 @@ export interface MatterPage {
 }
 export interface SavedMatter extends MatterPage {
   projectKey: string; bookId: string; bookSlug: string;
-  id: string; version: number; updatedAt: number; autoVersion: number; edits: { kept?: string[]; deleted?: string[]; overflow?: number };
+  id: string; version: number; updatedAt: number; autoVersion: number; edits: { kept?: string[]; deleted?: string[]; overflow?: number; fixedAt?: number };
 }
 
 /** The matter pages of one project, or of all of them. */
@@ -183,7 +183,9 @@ interface Candidate {
 }
 
 function otherCandidates(store: CoreStore, { key, others, projectOnly }: MatterScope) {
-  const absorbed = new Set(store.all('SELECT j.value FROM matter_pages p,json_each(p.absorbed_json) j').map(r => String(r.value)));
+  const absorbed = new Set(store.all(
+    `SELECT j.value FROM matter_pages p JOIN memory_documents d ON d.id=p.document_id,json_each(p.absorbed_json) j WHERE d.status='active'`,
+  ).map(r => String(r.value)));
   const rows = store.all(`SELECT * FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND status='active'
     AND sensitivity='normal' AND (scope='workspace' OR (scope='project' AND (? OR project_key=?)))`, store.workspace, store.owner, Number(others), key);
   const result: Candidate[] = [];

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { botSenderHeader, promptSpeaker, SUPERVISOR_SENDER_HEADER, TEAM_REPORT_HEADER, TEAM_SENDER_HEADER } from './cli-agents/sender-label.ts';
-import { MATTER_PURPOSE, validateMatter } from './matter-builder.ts';
+import { identity, MATTER_PURPOSE, validateMatter } from './matter-builder.ts';
 import { matterBook } from './matter-projects.ts';
 import { embedMatterPages, importMatters, matterPages, type SavedMatter } from './matters.ts';
 import { MemoryModule } from './memory.ts';
@@ -454,4 +454,108 @@ it('leaves an overflowing page and its versions alone, requests compression afte
       expect(state()?.last_error).toBeNull();
     }
   }
+});
+
+it('keeps processing repo subdirectories even when a project with the same leaf name was deleted', async () => {
+  const { db, memory } = fixture(0);
+  db.run('UPDATE matter_sorting SET done_at=1');
+  importMatters(db, { projectKey: 'web', coveredUntil: 0, pages: [{ ...change, concludedAt: at, turns: [], absorbed: [], body: '## 已定的\n- 旧 web（用户定 12-20）' }] });
+  db.run("UPDATE kb_books SET status='deleted' WHERE project_key='web'");
+  const addWithRoot = (key: string, cwd: string, root: string | null) => {
+    db.run(`INSERT INTO cli_agent_sessions(key,device_id,engine,native_id,config_dir,cwd,state,hidden,last_activity_at,first_seen_at,updated_at,repo_root)
+      VALUES(?,'dev','claude',?,'c',?,'idle',0,1,1,1,?)`, key, key, cwd, root);
+    db.run("INSERT INTO cli_agent_turns(session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at) VALUES(?,?,?,?,'end',?,?)",
+      key, key + '0', at - 1, at, db.encrypt(JSON.stringify({ prompt: key + '前端约定', reply: '共用组件' })), at);
+  };
+  addWithRoot('sub', '/Users/me/shop/web', '/Users/me/shop');
+  addWithRoot('gone', '/Users/me/web', null);
+  const complete = vi.fn(async () => JSON.stringify({ pages: [{ ...change, slug: 'shop-web', title: '商店前端', conclusion: '共用组件' }] }));
+  await new NexAgentMemory(db, memory, complete).tick(undefined, at);
+  expect(complete).toHaveBeenCalledOnce();
+  expect(matterPages(db, 'shop').map(p => p.slug)).toEqual(['shop-web']);
+  expect(matterBook(db, 'web')).toBeUndefined();
+});
+
+it('allows loose-folder create even when another project has a related page with the same slug', async () => {
+  const { db, memory, add } = fixture(0);
+  db.run('UPDATE matter_sorting SET done_at=1');
+  importMatters(db, { projectKey: 'other', coveredUntil: 0, pages: [{ ...change, concludedAt: at - 1, turns: [], absorbed: [], body: '## 已定的\n- 先预演（记录 12-20）' }] });
+  add('loose', '/Users/me', 1);
+  const complete = vi.fn(async () => JSON.stringify({ pages: [{ ...change, slug: 'backup', title: '新项目预演', conclusion: '独立备份', project: 'shop' }] }));
+  await new NexAgentMemory(db, memory, complete).tick(undefined, at);
+  expect(matterPages(db, 'shop').map(p => [p.slug, p.title])).toEqual([['backup', '新项目预演']]);
+  expect(matterPages(db, 'other')[0].title).toBe('迁移预演');
+});
+
+it('protects owner-fixed conclusions and deleted open items from stale auto-upkeep rewrites', () => {
+  const fixedAt = at;
+  const fixed: SavedMatter = {
+    ...old,
+    autoVersion: old.version,
+    conclusion: '端口改为 443',
+    open: '',
+    ongoing: false,
+    body: '## 已定的\n- 端口改为 443（用户定 12-22）',
+    edits: {
+      kept: [identity('- 端口改为 443')],
+      deleted: [identity('- 端口用 8080'), identity('- 等确认端口')],
+      fixedAt,
+    },
+  };
+
+  // 1. Deleted wording in conclusion/open/fact is always blocked even for newer turns.
+  const deletedRetry = validateMatter(
+    {
+      ...update,
+      conclusion: '端口用 8080',
+      open: '等确认端口',
+      ongoing: true,
+      edits: [{ ...fact, op: 'add', text: '端口用 8080', turns: ['T1'] }],
+    },
+    new Map([['T1', { ref: 'cli:s:newer', at: fixedAt + 60_000 }]]),
+    fixed,
+  );
+  expect(deletedRetry.changed).toBe(false);
+  expect(deletedRetry.page).toMatchObject({ conclusion: '端口改为 443', open: '', ongoing: false, body: fixed.body });
+  expect(deletedRetry.edits.fixedAt).toBe(fixedAt);
+
+  // 2. Without an accepted fact newer than fixedAt, conclusion rewrite is ignored and fixedAt is kept.
+  const staleConclusion = validateMatter(
+    {
+      ...update,
+      conclusion: '旧结论重写',
+      edits: [{ ...fact, op: 'add', text: '旧轮补充', turns: ['T1'] }],
+    },
+    new Map([['T1', { ref: 'cli:s:older', at: fixedAt - 1000 }]]),
+    fixed,
+  );
+  expect(staleConclusion.page.conclusion).toBe('端口改为 443');
+  expect(staleConclusion.edits.fixedAt).toBe(fixedAt);
+
+  // 3. A newer fact that does not change conclusion still preserves fixedAt.
+  const sideNote = validateMatter(
+    {
+      ...update,
+      edits: [{ ...fact, op: 'add', section: '注意', text: '证书需定期轮换', turns: ['T1'] }],
+    },
+    new Map([['T1', { ref: 'cli:s:note', at: fixedAt + 60_000 }]]),
+    fixed,
+  );
+  expect(sideNote.page.conclusion).toBe('端口改为 443');
+  expect(sideNote.page.body).toContain('证书需定期轮换');
+  expect(sideNote.edits.fixedAt).toBe(fixedAt);
+
+  // 4. A genuinely newer accepted fact can supersede the fixed conclusion with a non-deleted wording.
+  const superseded = validateMatter(
+    {
+      ...update,
+      conclusion: '端口用 443 并启用 HTTP/3',
+      edits: [{ ...fact, op: 'add', section: '已定的', text: '启用 HTTP/3', turns: ['T1'] }],
+    },
+    new Map([['T1', { ref: 'cli:s:new', at: fixedAt + 120_000 }]]),
+    fixed,
+  );
+  expect(superseded.changed).toBe(true);
+  expect(superseded.page.conclusion).toBe('端口用 443 并启用 HTTP/3');
+  expect(superseded.edits.fixedAt).toBeUndefined();
 });

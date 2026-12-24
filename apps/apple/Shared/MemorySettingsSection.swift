@@ -120,11 +120,7 @@ struct MemorySettingsSection: View {
                 LibraryCompositionSetting(workspace: workspace, active: active && advanced)
             }
             RetrievalSection(workspace: workspace, active: active && advanced)
-            #if os(macOS)
             CoreMemorySection(workspace: workspace, active: active && advanced)
-            #else
-            CoreMemorySection(workspace: workspace)
-            #endif
         }
     }
 

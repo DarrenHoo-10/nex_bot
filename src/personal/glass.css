@@ -180,13 +180,13 @@
 .rk-workspace .doc-outline button { max-width: 100%; padding: 3px 10px; border: 0; border-radius: 999px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--wash); color: var(--secondary-foreground); font-size: 11.5px; }
 .rk-workspace .doc-outline button:hover { color: var(--identity-accent); }
 .rk-workspace .doc-body { padding: 10px 18px 14px; font-size: 14px; line-height: 1.75; overflow-wrap: anywhere; }
-.rk-workspace .doc[data-tall] .doc-body { padding-bottom: 4px; }
+.rk-workspace .doc-content { display: flow-root; min-width: 0; }
 .rk-workspace .doc[data-clamped] .doc-body { max-height: 230px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 62%, transparent); mask-image: linear-gradient(#000 62%, transparent); }
 .rk-workspace .doc-body :is(h1, h2, h3, h4) { margin: 12px 0 4px; font-size: 14px; font-weight: 650; line-height: 1.5; scroll-margin-top: 16px; }
 .rk-workspace .doc-body :is(h1, h2) { font-size: 15px; }
 .rk-workspace .doc-body :is(h1, h2, h3, h4):first-child { margin-top: 0; }
 .rk-workspace .doc-body :is(p, ul, ol) { margin: 0 0 6px; }
-.rk-workspace .doc-more { display: flex; align-items: center; gap: 4px; margin: 2px 12px 10px; padding: 4px 6px; border: 0; border-radius: 8px; background: none; font-size: 12px; color: var(--muted-foreground); }
+.rk-workspace .doc-more { position: relative; z-index: 1; display: flex; align-items: center; gap: 4px; margin: -8px 12px 10px; padding: 4px 6px; border: 0; border-radius: 8px; background: none; font-size: 12px; color: var(--muted-foreground); }
 .rk-workspace .doc-more:hover { background: var(--wash); }
 .rk-workspace .doc-more svg { transition: transform .18s ease; }
 .rk-workspace .doc[data-open] .doc-more svg { transform: rotate(180deg); }

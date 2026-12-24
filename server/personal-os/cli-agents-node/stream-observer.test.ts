@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -481,5 +481,70 @@ describe("rotateMetricsFile", () => {
     writeFileSync(file, "ab");
     expect(await rotateMetricsFile(file, 3)).toBe(false);
     expect(readFileSync(file, "utf8")).toBe("ab");
+  });
+});
+
+describe("StreamObserver API settingsFile cleanup", () => {
+  it("removes old API settingsFile when switching accounts and evicts real settingsFile paths on loadState", async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "nex-observer-api-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const settingsDir = path.join(home, "default-settings");
+    const apiDir = path.join(home, "api-account");
+    const stateFile = path.join(home, "relay.json");
+    const observer = new StreamObserver({
+      env: {},
+      homedir: home,
+      metricsDir: path.join(home, "metrics"),
+      settingsDir,
+      stateFile,
+    });
+    cleanups.push(() => observer.close());
+
+    const apiLaunch = await observer.sessionLaunchFor("claude", "sess-switch", {}, {
+      anthropicBaseUrl: "https://api.example.com",
+      settingsDir: apiDir,
+      extraSettingsEnv: { ANTHROPIC_AUTH_TOKEN: "sk-secret" },
+    });
+    const apiSettingsFile = apiLaunch.argv[1]!;
+    expect(apiSettingsFile.startsWith(apiDir)).toBe(true);
+    expect(existsSync(apiSettingsFile)).toBe(true);
+    expect(observer.settingsFileFor(cliRef("claude", "sess-switch"))).toBe(apiSettingsFile);
+
+    // Switching the same session back to the default signed-in account cleans the old API settings file.
+    const defaultLaunch = await observer.sessionLaunchFor("claude", "sess-switch", {});
+    const defaultSettingsFile = defaultLaunch.argv[1]!;
+    expect(defaultSettingsFile.startsWith(settingsDir)).toBe(true);
+    expect(existsSync(defaultSettingsFile)).toBe(true);
+    expect(existsSync(apiSettingsFile)).toBe(false);
+
+    // Persisting an expired route in an API account dir and reloading evicts its real settingsFile.
+    const expiredApiLaunch = await observer.sessionLaunchFor("claude", "sess-expired", {}, {
+      anthropicBaseUrl: "https://api.example.com",
+      settingsDir: apiDir,
+      extraSettingsEnv: { ANTHROPIC_AUTH_TOKEN: "sk-expired" },
+    });
+    const expiredFile = expiredApiLaunch.argv[1]!;
+    expect(existsSync(expiredFile)).toBe(true);
+    await observer.close();
+
+    const persisted = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      version: 1;
+      port?: number;
+      routes: Record<string, { ref: string; at: number; settingsFile?: string }>;
+    };
+    const expiredEntry = Object.values(persisted.routes).find((route) => route.ref === "claude:sess-expired");
+    expect(expiredEntry?.settingsFile).toBe(expiredFile);
+    expiredEntry!.at = Date.now() - 31 * 24 * 3_600_000;
+    writeFileSync(stateFile, JSON.stringify(persisted));
+
+    const reloaded = new StreamObserver({
+      env: {},
+      homedir: home,
+      metricsDir: path.join(home, "metrics"),
+      settingsDir,
+      stateFile,
+    });
+    await reloaded.close();
+    expect(existsSync(expiredFile)).toBe(false);
   });
 });

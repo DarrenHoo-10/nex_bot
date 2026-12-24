@@ -47,7 +47,7 @@ export function memoryAlerts(store: CoreStore, at = now()): MemoryAlert[] {
     const names = (folders: typeof projects) => {
       const resolve = projectResolver(store), books = new Map(projectBooks(store).map((book) => [book.key, book.name]));
       return [...new Set(folders.map(({ sessions }) => {
-        const row = store.get('SELECT cwd,repo_root FROM cli_agent_sessions WHERE key=?', sessions[0]), key = resolve(row?.cwd, row?.repo_root) ?? DAILY;
+        const row = store.get('SELECT device_id,cwd,repo_root FROM cli_agent_sessions WHERE key=?', sessions[0]), key = resolve(row?.cwd, row?.repo_root, row?.device_id) ?? DAILY;
         return books.get(key) ?? key;
       }))].join('、');
     };
