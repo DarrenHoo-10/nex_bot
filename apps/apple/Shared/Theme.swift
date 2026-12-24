@@ -137,7 +137,7 @@ extension UIColor {
 }
 #endif
 
-/// NexBot uses the light and dark app artwork. NexAgent is the green plush companion.
+/// NexBot is the blue plush and NexAgent the green one, both without a tile.
 struct BrandMark: View {
     var size: CGFloat = 28
     var agent: Bool = false

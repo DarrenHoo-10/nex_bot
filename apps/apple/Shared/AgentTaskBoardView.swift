@@ -324,10 +324,8 @@ struct AgentTaskBoardView: View {
                 ? CliBoardWaitingSnooze.visible(board.waiting, snoozed: snoozedWaiting, now: currentLocalMs())
                 : []
             if section.isEmpty && visibleWaiting.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "checklist")
-                        .font(.system(size: 24))
-                        .foregroundStyle(Theme.nexAgentMuted.opacity(0.7))
+                VStack(spacing: 14) {
+                    FeltTaskMark(size: 64)
                     Text(tab == .open ? "没有进行中的任务" : "24 小时内没有结束的任务")
                         .font(Theme.font(13.5))
                         .foregroundStyle(Theme.nexAgentMuted)

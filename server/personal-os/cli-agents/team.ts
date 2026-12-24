@@ -104,8 +104,10 @@ export interface TeamSchedulerTuning {
   userInputGuardMs?: number;
   /** Retry interval while delivery is held (default 2s). */
   deliveryRetryMs?: number;
-  /** Max time a mail stays retrying before becoming `held` (default 10 min). */
+  /** Max time an uncertain outbox delivery or stalled review gate waits before escalating/holding (default 10 min). */
   maxHoldMs?: number;
+  /** Max pending/queued collaboration mails per recipient before new sends are rejected (default 10). */
+  maxPendingPerRecipient?: number;
   /** Waits before re-sending after the device definitively refused a delivery; one retry per entry (default 30 s, 2 min, 5 min). */
   deliveryBackoffMs?: number[];
   /** Grace period after a worker turn ends without reporting before nudging (default 10s). */
@@ -117,6 +119,8 @@ export interface TeamSchedulerTuning {
   /** Injectable clock for deterministic tests. */
   now?: () => number;
 }
+
+const DEFAULT_MAX_PENDING_PER_RECIPIENT = 10;
 
 const STRUCTURED_MAX_BYTES = 8 * 1024;
 const PULL_MAX_BYTES = 8 * 1024;
@@ -365,11 +369,10 @@ export class CliAgentTeamScheduler {
   private readonly userInputGuardMs: number;
   private readonly deliveryRetryMs: number;
   private readonly maxHoldMs: number;
+  private readonly maxPendingPerRecipient: number;
   private readonly deliveryBackoffMs: number[];
   /** Mail id -> definitive delivery failures so far (in memory: a restart leaves held mail held, the lead was told). */
   private readonly deliveryFailures = new Map<string, number>();
-  /** Allow a full delivery window after a long prompt, even if the idle update arrives later. */
-  private readonly workerAnsweredAt = new Map<string, number>();
   private readonly nudgeDelayMs: number;
   private readonly stoppedGraceMs: number;
   private readonly detach = new Set<() => void>();
@@ -389,8 +392,6 @@ export class CliAgentTeamScheduler {
   private readonly delivering = new Set<string>();
   /** Native leads whose writable route failed (`not_in_terminal`/`read_only`) before discovery refreshed `sendVia`. */
   private readonly pushRouteBroken = new Map<string, { sendVia?: CliSendVia; linkGen?: number }>();
-  /** Timestamp when a lead regained a writable push channel after offline/stopped/pull, granting a fresh delivery timeout window. */
-  private readonly pushRecoveredAt = new Map<string, number>();
   /** Lead session keys currently unavailable (device offline, session missing, stopped, or archived) while holding pending mail. */
   private readonly leadUnavailable = new Set<string>();
   private readonly sweepTimer: NodeJS.Timeout;
@@ -407,6 +408,7 @@ export class CliAgentTeamScheduler {
     this.userInputGuardMs = tuning.userInputGuardMs ?? 120_000;
     this.deliveryRetryMs = tuning.deliveryRetryMs ?? 2000;
     this.maxHoldMs = tuning.maxHoldMs ?? 10 * 60_000;
+    this.maxPendingPerRecipient = Math.max(1, Math.floor(tuning.maxPendingPerRecipient ?? DEFAULT_MAX_PENDING_PER_RECIPIENT));
     this.deliveryBackoffMs = tuning.deliveryBackoffMs ?? [30_000, 120_000, 300_000];
     this.nudgeDelayMs = tuning.nudgeDelayMs ?? 10_000;
     this.stoppedGraceMs = tuning.stoppedGraceMs ?? 5000;
@@ -447,7 +449,6 @@ export class CliAgentTeamScheduler {
     for (const timer of this.deliveryTimers.values()) clearTimeout(timer);
     this.deliveryTimers.clear();
     this.pushRouteBroken.clear();
-    this.pushRecoveredAt.clear();
     this.leadUnavailable.clear();
     for (const entry of this.leadHeldApprovals.values()) {
       if (entry.timer) clearTimeout(entry.timer);
@@ -1810,7 +1811,7 @@ export class CliAgentTeamScheduler {
       "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--device <设备ID或唯一名称>] [--in here|worktree|<工人>] [--cwd <目标绝对目录>] [--after <工人,...>] [--account <账号名>] [--model <模型ID>] [--effort <强度>]`（跨仓库或已有工作树可传 `--cwd`，不可与 `--in <工人>` 同时使用；跨设备先用 `nex devices` 确认在线设备再传 `--device` 与目标电脑上的 `--cwd`，`~/` 路径需加引号；`--in <工人>` 自动跟随该工人的设备与目录）",
       "- `nex status` — 查看所有工人状态、最近汇报摘要和未读消息数",
       "- `nex inbox` — 读取新消息并标记已读",
-      "- `nex send <工人> --file <正文文件>` — 给工人补充说明、派回修复或请审查员复审",
+      `- \`nex send <工人> [--steer|--queue] --file <正文文件>\` — 给工人补充说明、派回修复或请审查员复审；由主会话决定方式：默认 \`--queue\` 写入该工人的有界队列（最多 ${this.maxPendingPerRecipient} 条）等对方本轮结束后按序投递，\`--steer\` 直接引导运行中的工人（不支持或无法实时引导时直接报错，不自动改排队）`,
       "- `nex reply <消息ID> --text <答复>` — 回答工人的提问",
       "- `nex approve <请求ID> [--deny|--escalate] [--always] [--reason <原因>]` — 审批工人的权限请求（默认允许；判定为高危操作时加 `--escalate` 转交用户）",
       "- `nex read <工人> [--limit n]` — 读取工人最近对话记录",
@@ -3206,11 +3207,13 @@ export class CliAgentTeamScheduler {
       ...(view.limitHit ? [`限制提示：${view.limitHit}`] : []),
       ...(view.heldCount ? [`待投递/待确认消息：${view.heldCount} 条`] : []),
       ...view.workers.filter(worker => isWorkerVisible(worker) || worker.phase === "failed").map((worker) => {
+        const queued = this.pendingQueueCount(view.id, `worker:${worker.id}`);
         const parts = [
           `- ${worker.name} (${worker.engine})`,
           worker.role ? `[${worker.role}]` : "",
           worker.title,
           `状态=${worker.status}${this.deliveryIssue(worker)}`,
+          queued > 0 ? `待投递队列=${queued}/${this.maxPendingPerRecipient}` : "",
           worker.phase ? `阶段=${worker.phase} · 审查=${worker.reviewRound}/${worker.reviewRounds}` : "",
           `权限=${worker.permissions}`,
           worker.findingsCount ? `问题=${worker.findingsCount}` : "",
@@ -3528,6 +3531,17 @@ export class CliAgentTeamScheduler {
     const body = asStr(args.body ?? args.text, 64_000).trim();
     if (!workerName) return { ok: false, error: "缺少目标工人名称，例如 `nex send agy-1 --file fixes.md`" };
     if (!body) return { ok: false, error: "缺少消息正文，请使用 `--file <路径>` 或 `--text`" };
+    if (args.steer === true && args.queue === true) {
+      return { ok: false, error: "`--steer` 与 `--queue` 不能同时使用" };
+    }
+    const rawMode = args.mode ?? (args.steer === true ? "steer" : args.queue === true ? "queue" : undefined);
+    let mode: "queue" | "steer" = "queue";
+    if (rawMode !== undefined && rawMode !== "") {
+      if (rawMode !== "queue" && rawMode !== "steer") {
+        return { ok: false, error: "无效的投递方式，请使用 `queue`（排队）或 `steer`（直接引导）" };
+      }
+      mode = rawMode;
+    }
 
     this.enforceMailRateLimit(run);
 
@@ -3537,13 +3551,13 @@ export class CliAgentTeamScheduler {
     if (!worker.session_key) return { ok: false, error: `工人 ${workerName} 尚未启动完成，无法发送消息` };
 
     const workerId = String(worker.id);
+    const recipient = `worker:${workerId}`;
     const ts = this.clock();
     const latestTask = this.workerTask(runId, workerId);
     const link = this.taskLink(runId, latestTask, args);
     if (reviewFor(this.store, workerId) && latestTask?.assignment_status !== "running") {
       return { ok: false, error: "该工人由审查流程调度，不能手动开启新一轮。待裁决时请用 nex decide。" };
     }
-    this.leadDispatchedAt.set(leadKey, ts);
     const needsFollowUp = Boolean(
       latestTask && (!latestTask.assignment_id || ["reported", "stopped", "failed"].includes(String(latestTask.assignment_status))),
     );
@@ -3551,34 +3565,59 @@ export class CliAgentTeamScheduler {
       body, goal: asStr(args.goal, 400).trim() || undefined,
       brief: asStr(args.brief ?? args.summary, 2000).trim() || undefined,
     };
+    const leadEngine = this.hub.session(leadKey)?.engine;
+    const taskTitle = String(worker.title || workerName);
+    const followUpBrief = buildTeamTaskBrief({ title: taskTitle, ...spec });
+    const basePayload = {
+      cardKind: "followup",
+      taskTitle,
+      assignee: workerName,
+      workerName,
+      targetLabel: workerName,
+      role: worker.role ? String(worker.role) : undefined,
+      ...(followUpBrief.goal ? { goal: followUpBrief.goal } : {}),
+      ...(followUpBrief.brief ? { brief: followUpBrief.brief } : {}),
+      actorEngine: leadEngine,
+      targetEngine: String(worker.engine),
+      targetSessionKey: String(worker.session_key),
+      deliveryMode: mode,
+    };
+
+    if (mode === "steer") {
+      return await this.sendSteerToWorker({
+        run,
+        runId,
+        leadKey,
+        worker,
+        workerId,
+        workerName,
+        recipient,
+        taskTitle,
+        body,
+        payload: basePayload,
+        latestTask,
+        needsFollowUp,
+        spec,
+        link,
+        isNative,
+      });
+    }
+
+    this.enforceRecipientQueueLimit(runId, recipient, workerName, true);
+    this.leadDispatchedAt.set(leadKey, ts);
     const mailId = this.store.transaction(() => {
       if (needsFollowUp) {
         this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), ts, spec);
       }
 
-      const leadEngine = this.hub.session(leadKey)?.engine;
-      const taskTitle = String(worker.title || workerName);
-      const followUpBrief = buildTeamTaskBrief({ title: taskTitle, ...spec });
       return this.enqueueMail({
         runId,
         sender: "lead",
-        recipient: `worker:${workerId}`,
+        recipient,
         type: "message",
         subject: needsFollowUp ? `跟进要求 · ${taskTitle}` : `补充说明 · ${taskTitle}`,
         body,
-        payload: {
-          cardKind: "followup",
-          taskTitle,
-          assignee: workerName,
-          workerName,
-          targetLabel: workerName,
-          role: worker.role ? String(worker.role) : undefined,
-          ...(followUpBrief.goal ? { goal: followUpBrief.goal } : {}),
-          ...(followUpBrief.brief ? { brief: followUpBrief.brief } : {}),
-          actorEngine: leadEngine,
-          targetEngine: String(worker.engine),
-          targetSessionKey: String(worker.session_key),
-        },
+        payload: basePayload,
       });
     });
     this.store.audit("team.send", "cli_team_worker", workerId, {
@@ -3586,20 +3625,261 @@ export class CliAgentTeamScheduler {
       ...link,
       workerName,
       followUp: needsFollowUp,
+      mode: "queue",
       ...(isNative ? { native: true } : {}),
     });
     this.notifyRun(runId);
 
+    const queuedCount = this.pendingQueueCount(runId, recipient);
+    const workerSession = this.hub.session(String(worker.session_key));
+    const workerBusy = Boolean(workerSession && workerSession.state === "running");
     this.scheduleDeliveryScan();
     const leadSession = this.hub.session(leadKey);
     const pushable = Boolean(leadSession && this.leadPushable(leadSession));
+    const queueNote = workerBusy
+      ? `（已进入 ${workerName} 的待投递队列 ${queuedCount}/${this.maxPendingPerRecipient}，会在当前轮次结束后按序投递；如需立刻向运行中的工人纠偏可改用 \`--steer\`）`
+      : "";
     return {
       ok: true,
       text: pushable
-        ? `已把${needsFollowUp ? "跟进任务" : "消息"}交给 ${workerName}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`
-        : `已把${needsFollowUp ? "跟进任务" : "消息"}交给 ${workerName}，NexBot 会在对方空闲时投递。汇报不会自动唤醒本会话：启用钩子时下轮自动附带未读汇报，否则请运行 \`nex inbox\` 查看。`,
-      data: { ...link, mailId, worker: workerName, followUp: needsFollowUp },
+        ? `已把${needsFollowUp ? "跟进任务" : "消息"}交给 ${workerName}${queueNote}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`
+        : `已把${needsFollowUp ? "跟进任务" : "消息"}交给 ${workerName}${queueNote}，NexBot 会在对方空闲时投递。汇报不会自动唤醒本会话：启用钩子时下轮自动附带未读汇报，否则请运行 \`nex inbox\` 查看。`,
+      data: { ...link, mailId, worker: workerName, followUp: needsFollowUp, mode: "queue", queued: queuedCount, queueLimit: this.maxPendingPerRecipient },
     };
+  }
+
+  private describeSteerError(error: unknown, fallbackCode?: string, fallbackDetail?: string): string {
+    const code = error instanceof CliOpError ? error.code : fallbackCode ?? "unknown";
+    const detail = error instanceof CliOpError
+      ? (error.message && error.message !== error.code ? error.message : fallbackDetail)
+      : error instanceof Error
+        ? (error.message || fallbackDetail)
+        : fallbackDetail;
+    switch (code) {
+      case "turn_changed":
+        return "目标会话当前通道不支持直接引导，或本轮状态已变化";
+      case "unsupported":
+        return "目标设备或会话不支持直接引导";
+      case "device_offline":
+        return "目标设备离线";
+      case "busy":
+        return detail || "目标会话正忙或无法受理引导";
+      case "paused":
+        return detail || "自动化或会话队列已暂停";
+      case "stopped":
+        return "目标会话已停止";
+      case "not_found":
+        return "目标会话不存在";
+      case "too_large":
+        return "引导消息过长";
+      default:
+        return detail ? `${code}（${firstLine(detail, 120)}）` : code;
+    }
+  }
+
+  private async sendSteerToWorker(input: {
+    run: Row;
+    runId: string;
+    leadKey: CliSessionKey;
+    worker: Row;
+    workerId: string;
+    workerName: string;
+    recipient: string;
+    taskTitle: string;
+    body: string;
+    payload: Record<string, unknown>;
+    latestTask: Row | undefined;
+    needsFollowUp: boolean;
+    spec: FollowUpSpec;
+    link: Record<string, unknown>;
+    isNative: boolean;
+  }): Promise<TeamCallResult> {
+    const { run, runId, leadKey, worker, workerId, workerName, recipient, taskTitle, body, payload, latestTask, needsFollowUp, spec, link, isNative } = input;
+    const fail = (reason: string): TeamCallResult => ({
+      ok: false,
+      error: `无法直接引导 ${workerName}：${reason}。消息未入队，请改用排队投递（\`--queue\`）或用 \`nex stop ${workerName}\` 停止后重派。`,
+    });
+
+    if (this.hub.automationPaused()) return fail("当前自动化已暂停");
+    const targetKey = String(worker.session_key) as CliSessionKey;
+    const session = this.hub.session(targetKey);
+    if (!session || !session.online) return fail("目标会话离线或不可用");
+    if (session.state === "stopped") return fail("目标会话已停止");
+    const gate = reviewFor(this.store, workerId);
+    if (gate?.action) return fail("审查流程正在调度该工人");
+    if (gate && cwdKey(session.cwd) !== cwdKey(String(worker.cwd))) {
+      return fail("目标会话当前工作目录与任务目录不一致");
+    }
+    const requests = this.hub.requests(targetKey, { includeHidden: true });
+    if (session.state === "waiting" || requests.length > 0) {
+      return fail("目标会话正在等待确认或提问答复");
+    }
+    const queue = this.workbench.queueForSessionKey(targetKey);
+    if (session.state === "running" && queue?.paused && queue.pauseReason === "stopped") {
+      return fail("停止受理中，引导已拒绝");
+    }
+    const queueBlocked = Boolean(
+      queue && (queue.paused || queue.entries.some((entry) => entry.status === "pending" || entry.status === "claimed" || entry.status === "uncertain")),
+    );
+    const deliverDirectIdle = session.state === "idle";
+    if (deliverDirectIdle) {
+      if (this.pendingQueueCount(runId, recipient) > 0 || queueBlocked) {
+        return fail("目标会话当前空闲但已有排队消息待处理");
+      }
+    } else if (session.state !== "running") {
+      return fail(`目标会话当前状态（${session.state}）不可直接引导`);
+    }
+    if (this.delivering.has(targetKey)) {
+      return fail("目标会话正在投递中，请稍后重试");
+    }
+
+    const ts = this.clock();
+    const mailId = id();
+    const subject = deliverDirectIdle
+      ? (needsFollowUp ? `跟进要求 · ${taskTitle}` : `补充说明 · ${taskTitle}`)
+      : `直接引导 · ${taskTitle}`;
+    let batchRequestId = `team-steer:${mailId}`;
+    let attempt = 1;
+    while (this.store.get("SELECT 1 FROM cli_agent_send_requests WHERE request_id=?", batchRequestId)) {
+      batchRequestId = `team-steer:${mailId}:r${attempt++}`;
+    }
+
+    const withdrawSteerOutbox = (outboxId?: string | null) => {
+      const row = outboxId
+        ? this.store.get("SELECT id, status, version, error_code, body FROM cli_agent_outbox WHERE id=?", outboxId)
+        : this.store.get("SELECT id, status, version, error_code, body FROM cli_agent_outbox WHERE client_message_id=? ORDER BY seq DESC LIMIT 1", batchRequestId);
+      if (!row) return { code: undefined as string | undefined, detail: undefined as string | undefined };
+      const st = String(row.status);
+      const code = row.error_code ? String(row.error_code) : undefined;
+      const detail = this.decryptJson<{ errorMessage?: string }>(row.body)?.errorMessage;
+      if (st === "pending" || st === "failed") {
+        try {
+          this.workbench.withdrawEntry({ entryId: String(row.id), expectedVersion: Number(row.version) });
+        } catch { /* ignore if already settled */ }
+        if (st === "failed") this.workbench.clearTeamPause(targetKey, "failed");
+      }
+      return { code, detail };
+    };
+
+    this.delivering.add(targetKey);
+    try {
+      // Stage a queued mail row while delivering so an oversized steer pointer can still resolve via `nex inbox`,
+      // and delete it immediately if steer is rejected so nothing is ever silently queued.
+      this.store.insert("cli_team_mail", {
+        id: mailId,
+        run_id: runId,
+        sender: "lead",
+        recipient,
+        type: "message",
+        subject,
+        body: this.store.encrypt(body),
+        payload_json: this.store.encrypt(JSON.stringify(payload)),
+        reply_to: null,
+        status: "queued",
+        hold_reason: null,
+        outbox_id: null,
+        delivery_request_id: batchRequestId,
+        created_at: ts,
+        delivered_at: null,
+        read_at: null,
+      });
+      const mailRow = this.store.get("SELECT * FROM cli_team_mail WHERE id=?", mailId)!;
+      const delivery = this.formatDelivery(run, session, [mailRow], false);
+      const submitted = await this.workbench.submit(`team:${runId}:worker`, targetKey, {
+        text: delivery.text,
+        delivery: deliverDirectIdle ? "send" : "steer",
+        noQueueFallback: true,
+        clientMessageId: batchRequestId,
+        requestId: batchRequestId,
+      });
+      const deliveredAt = this.clock();
+
+      if (submitted.status === "sent" || submitted.status === "confirmed") {
+        this.leadDispatchedAt.set(leadKey, deliveredAt);
+        this.store.transaction(() => {
+          if (needsFollowUp) {
+            this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec);
+          }
+          this.store.run(
+            "UPDATE cli_team_mail SET status='delivered', hold_reason=NULL, outbox_id=?, delivered_at=? WHERE id=? AND status='queued'",
+            submitted.messageId,
+            deliveredAt,
+            mailId,
+          );
+        });
+        this.store.audit("team.send", "cli_team_worker", workerId, {
+          actor: `team:${runId}:lead`,
+          ...link,
+          workerName,
+          followUp: needsFollowUp,
+          mode: "steer",
+          delivered: true,
+          ...(isNative ? { native: true } : {}),
+        });
+        this.notifyRun(runId);
+        const leadSession = this.hub.session(leadKey);
+        const pushable = Boolean(leadSession && this.leadPushable(leadSession));
+        return {
+          ok: true,
+          text: deliverDirectIdle
+            ? (pushable
+              ? `${workerName} 当前空闲，已直接投递${needsFollowUp ? "跟进任务" : "消息"}。请结束本轮等待对方汇报，不要轮询。`
+              : `${workerName} 当前空闲，已直接投递${needsFollowUp ? "跟进任务" : "消息"}。汇报不会自动唤醒本会话：启用钩子时下轮自动附带未读汇报，否则请运行 \`nex inbox\` 查看。`)
+            : (pushable
+              ? `已向运行中的 ${workerName} 发送直接引导。请结束本轮等待对方汇报，不要轮询。`
+              : `已向运行中的 ${workerName} 发送直接引导。汇报不会自动唤醒本会话：启用钩子时下轮自动附带未读汇报，否则请运行 \`nex inbox\` 查看。`),
+          data: { ...link, mailId, worker: workerName, followUp: needsFollowUp, mode: "steer", delivered: true },
+        };
+      }
+
+      if (submitted.status === "uncertain") {
+        this.leadDispatchedAt.set(leadKey, deliveredAt);
+        this.store.transaction(() => {
+          if (needsFollowUp) {
+            this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec);
+          }
+          this.store.run(
+            "UPDATE cli_team_mail SET hold_reason='uncertain', outbox_id=? WHERE id=? AND status='queued'",
+            submitted.messageId,
+            mailId,
+          );
+        });
+        this.store.audit("team.send", "cli_team_worker", workerId, {
+          actor: `team:${runId}:lead`,
+          ...link,
+          workerName,
+          followUp: needsFollowUp,
+          mode: "steer",
+          uncertain: true,
+          ...(isNative ? { native: true } : {}),
+        });
+        this.notifyRun(runId);
+        return {
+          ok: false,
+          status: "unknown",
+          uncertain: true,
+          error: `向 ${workerName} 发送直接引导的结果待确认，请稍后用 \`nex status\` 或 \`nex read ${workerName}\` 核对，不要重复发送。`,
+          data: { ...link, mailId, worker: workerName, mode: "steer" },
+        };
+      }
+
+      const info = withdrawSteerOutbox(submitted.messageId);
+      this.store.run("DELETE FROM cli_team_mail WHERE id=? AND status='queued'", mailId);
+      const reason = info.code || info.detail
+        ? this.describeSteerError(null, info.code, info.detail)
+        : submitted.status === "pending" || submitted.status === "claimed"
+          ? "目标会话正忙或状态已变化，未能实时引导"
+          : submitted.status === "withdrawn"
+            ? "引导请求已被取消"
+            : this.describeSteerError(null, submitted.status);
+      return fail(reason);
+    } catch (error) {
+      withdrawSteerOutbox();
+      this.store.run("DELETE FROM cli_team_mail WHERE id=? AND status='queued'", mailId);
+      return fail(this.describeSteerError(error));
+    } finally {
+      this.delivering.delete(targetKey);
+    }
   }
 
   private cmdReply(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false): TeamCallResult {
@@ -3630,6 +3910,8 @@ export class CliAgentTeamScheduler {
     if (worker.status === "stopped" || worker.status === "failed") {
       return { ok: false, error: `工人 ${String(worker.name)} 已停止，如需继续请使用 \`nex send ${String(worker.name)}\`` };
     }
+
+    this.enforceRecipientQueueLimit(runId, sender, String(worker.name), false);
 
     const ts = this.clock();
     this.leadDispatchedAt.set(leadKey, ts);
@@ -4292,6 +4574,7 @@ export class CliAgentTeamScheduler {
     const options = parseStringList(args.options, 10);
 
     this.enforceMailRateLimit(run);
+    this.enforceRecipientQueueLimit(runId, "lead", "主会话", false);
     this.recordWorkerAction(workerId, worker.session_key ? String(worker.session_key) : null);
 
     const body = options.length ? `${question}\n\n可选项：${options.join(" / ")}` : question;
@@ -4375,8 +4658,6 @@ export class CliAgentTeamScheduler {
       }
     }
     this.enforceMailRateLimit(run);
-    this.clearNudge(workerId);
-    this.clearStopped(workerId);
 
     const taskId = String(task.id);
     const taskTitle = String(worker.title || task.title || worker.name);
@@ -4472,6 +4753,7 @@ export class CliAgentTeamScheduler {
           readyDownstream = this.acceptReviewTx(gate);
         }
       }
+      this.enforceRecipientQueueLimit(runId, "lead", "主会话", false);
       mailId = this.enqueueMail({
         runId,
         sender: `worker:${workerId}`,
@@ -4500,6 +4782,8 @@ export class CliAgentTeamScheduler {
       if (!gate || outcome === "failed") readyDownstream = this.applyWorkerSettledTx(runId, String(worker.name), outcome);
     });
 
+    this.clearNudge(workerId);
+    this.clearStopped(workerId);
     this.refreshWorkerGit(worker, true);
     this.store.audit("team.report", "cli_team_worker", workerId, {
       actor: `team:${runId}:${String(worker.name)}`,
@@ -4534,6 +4818,7 @@ export class CliAgentTeamScheduler {
     const rawNeedsHelp = asStr(args.needsHelp ?? args.needs, 600).trim() || undefined;
 
     this.enforceMailRateLimit(run);
+    this.enforceRecipientQueueLimit(runId, "lead", "主会话", false);
     this.clearNudge(workerId);
     this.clearStopped(workerId);
     this.recordWorkerAction(workerId, worker.session_key ? String(worker.session_key) : null);
@@ -4997,13 +5282,9 @@ export class CliAgentTeamScheduler {
           if (changed) this.notifyRun(runId);
           return;
         }
-        // Lead has a writable push channel: refresh delivery grace after offline/stopped/pull recovery,
-        // and transition any un-acked pull-mode mails back to normal push delivery.
-        const wasUnavailable = this.leadUnavailable.delete(targetKey);
+        // Lead has a writable push channel: transition any un-acked pull-mode mails back to normal push delivery.
+        this.leadUnavailable.delete(targetKey);
         const pullMails = mails.filter((mail) => mail.hold_reason === "pull");
-        if (wasUnavailable || pullMails.length) {
-          this.pushRecoveredAt.set(targetKey, ts);
-        }
         if (pullMails.length) {
           this.store.transaction(() => {
             for (const mail of pullMails) {
@@ -5019,17 +5300,10 @@ export class CliAgentTeamScheduler {
         queue && (queue.paused || queue.entries.some((entry) => entry.status === "pending" || entry.status === "claimed" || entry.status === "uncertain")),
       );
 
-      // A worker's user prompt is not a delivery timeout. Resolution triggers another scan.
+      // Queued mails stay in the per-recipient bounded queue until the session is idle and unblocked;
+      // never expire them to `held/timeout` just because a turn runs long or the device is temporarily offline.
       const requests = this.hub.requests(targetKey, { includeHidden: true });
       if (!isLead && requests.some((request) => !this.leadHeldApprovals.has(request.id))) return;
-      const expired = mails.filter((m) => this.deliveryExpired(m, targetKey, ts));
-      if (expired.length && (!session || !session.online || session.state !== "idle" || requests.length > 0 || queueBlocked)) {
-        for (const m of expired) {
-          this.store.run("UPDATE cli_team_mail SET status='held', hold_reason='timeout' WHERE id=? AND status='pending'", String(m.id));
-        }
-        this.notifyRun(runId);
-        return;
-      }
 
       if (!session || !session.online) {
         this.scheduleRetryFor(targetKey);
@@ -5168,20 +5442,6 @@ export class CliAgentTeamScheduler {
     }
   }
 
-  private deliveryExpired(mail: Row, key: string, ts: number): boolean {
-    // Gate delivery uses the online-only stall clock, never wall time since enqueue.
-    if (String(mail.recipient).startsWith("worker:") && reviewFor(this.store, String(mail.recipient).slice(7))) return false;
-    return (
-      ts -
-      Math.max(
-        Number(mail.created_at),
-        this.automationResumedAt,
-        this.workerAnsweredAt.get(key) ?? 0,
-        this.pushRecoveredAt.get(key) ?? 0,
-      ) >= this.maxHoldMs
-    );
-  }
-
   private withdrawFailedOutboxAndClearPause(targetKey: string, outboxId: string | null): void {
     if (outboxId) {
       const failedEntry = this.store.get("SELECT id, status, version FROM cli_agent_outbox WHERE id=?", outboxId);
@@ -5197,6 +5457,7 @@ export class CliAgentTeamScheduler {
   }
 
   private canRequeue(mail: Row, key: string, code: string): boolean {
+    if (String(mail.delivery_request_id ?? "").startsWith("team-steer:")) return false;
     return code === "busy" || code === "device_offline" || code === "turn_changed" ||
       (mail.recipient !== "lead" && mail.hold_reason === null && code !== "unknown" && this.hub.requests(key).length > 0);
   }
@@ -5320,7 +5581,7 @@ export class CliAgentTeamScheduler {
     let stillPending = false;
     const runsTouched = new Set<string>();
     const outboxSnapshots = new Map<string, Row>();
-    const selfWithdrawnOutbox = new Map<string, "failed" | "requeue_lead" | "timeout">();
+    const selfWithdrawnOutbox = new Map<string, "failed" | "requeue_lead">();
     for (const mail of queued) {
       const mailId = String(mail.id);
       const runId = String(mail.run_id);
@@ -5433,20 +5694,8 @@ export class CliAgentTeamScheduler {
           } catch {
             stillPending = true;
           }
-        } else if (alreadyHandled === "timeout") {
-          this.store.run("UPDATE cli_team_mail SET status='held', hold_reason='timeout' WHERE id=? AND status='queued'", mailId);
-          runsTouched.add(runId);
         } else if (!isLeadMail && (this.hub.automationPaused() || this.hub.requests(targetKey).length)) {
           stillPending = true;
-        } else if (this.deliveryExpired(mail, targetKey, ts)) {
-          try {
-            this.workbench.withdrawEntry({ entryId: resolvedOutboxId, expectedVersion: Number(outbox.version) });
-            selfWithdrawnOutbox.set(resolvedOutboxId, "timeout");
-            this.store.run("UPDATE cli_team_mail SET status='held', hold_reason='timeout' WHERE id=? AND status='queued'", mailId);
-            runsTouched.add(runId);
-          } catch {
-            stillPending = true;
-          }
         } else {
           stillPending = true;
           this.workbench.pump(String(outbox.workbench_id));
@@ -5713,7 +5962,6 @@ export class CliAgentTeamScheduler {
       AND implementer IN (SELECT id FROM cli_team_workers WHERE device_id=?)`, deviceId);
     this.pushConfigToDevice(deviceId);
     this.reconcileUnknownDispatches(deviceId);
-    const ts = this.clock();
     for (const run of this.store.all(
       `SELECT r.id, r.device_id, r.lead_key FROM cli_team_runs r
        WHERE r.status='active'
@@ -5724,7 +5972,6 @@ export class CliAgentTeamScheduler {
       if (String(run.device_id) === deviceId) {
         const leadKey = String(run.lead_key);
         this.leadUnavailable.delete(leadKey);
-        this.pushRecoveredAt.set(leadKey, ts);
       }
       background(this.launchReadyTasks(String(run.id)));
     }
@@ -6091,7 +6338,6 @@ export class CliAgentTeamScheduler {
       if (!activeWorkersByKey.has(key)) activeWorkersByKey.set(key, row);
     }
 
-    const ts = this.clock();
     let shouldScan = false;
     for (const session of delta.upserts) {
       const isActiveLead = activeLeadKeys.has(session.key);
@@ -6101,9 +6347,7 @@ export class CliAgentTeamScheduler {
         if (!session.online || session.state === "stopped" || session.archived) {
           this.leadUnavailable.add(session.key);
         } else {
-          if (this.leadUnavailable.delete(session.key)) {
-            this.pushRecoveredAt.set(session.key, ts);
-          }
+          this.leadUnavailable.delete(session.key);
           if (session.state === "idle") {
             shouldScan = true;
           } else if (!this.leadPushable(session) && this.hasUnmarkedPendingLeadMail(session.key)) {
@@ -6347,9 +6591,7 @@ export class CliAgentTeamScheduler {
     );
     if (!worker) return;
     const runId = String(worker.live_run_id);
-    if (message.type === "request.resolved") {
-      this.workerAnsweredAt.set(message.key, this.clock());
-    } else {
+    if (message.type !== "request.resolved") {
       for (const req of message.requests) {
         if (this.seenApprovalRequests.has(req.id)) continue;
         this.seenApprovalRequests.add(req.id);
@@ -6457,12 +6699,6 @@ export class CliAgentTeamScheduler {
   private sweep(): void {
     if (this.closed) return;
     const ts = this.clock();
-    for (const [key, at] of this.workerAnsweredAt) {
-      if (ts - at >= this.maxHoldMs) this.workerAnsweredAt.delete(key);
-    }
-    for (const [key, at] of this.pushRecoveredAt) {
-      if (ts - at >= this.maxHoldMs) this.pushRecoveredAt.delete(key);
-    }
     const activeRuns = this.store.all("SELECT * FROM cli_team_runs WHERE status='active'");
     if (this.leadUnavailable.size > 0) {
       const activeLeadKeys = new Set(activeRuns.map((row) => String(row.lead_key)));
@@ -6584,6 +6820,29 @@ export class CliAgentTeamScheduler {
       this.clock(),
       workerId,
     );
+  }
+
+  private pendingQueueCount(runId: string, recipient: string): number {
+    return Number(
+      this.store.get(
+        "SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('pending','queued')",
+        runId,
+        recipient,
+      )?.n ?? 0,
+    );
+  }
+
+  private enforceRecipientQueueLimit(runId: string, recipient: string, recipientLabel: string, allowSteerHint: boolean): void {
+    const count = this.pendingQueueCount(runId, recipient);
+    if (count >= this.maxPendingPerRecipient) {
+      const hint = allowSteerHint
+        ? `，请等待对方处理后再发，或按需用 \`--steer\` 直接引导 / \`nex stop ${recipientLabel}\` 停止后重派`
+        : "，请等待对方处理或读取后再发";
+      throw new CliOpError(
+        "busy",
+        `${recipientLabel} 的待投递协作消息队列已满（${count}/${this.maxPendingPerRecipient} 条）${hint}`,
+      );
+    }
   }
 
   private enforceMailRateLimit(run: Row): void {

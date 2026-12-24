@@ -131,6 +131,7 @@ interface FakeDevice {
   msgs: Array<Record<string, any>>;
   seq: number;
   sentTexts: Array<{ ref: string; text: string }>;
+  steeredTexts: Array<{ ref: string; text: string }>;
   started: Array<{ engine: string; cwd: string; ref: string; team?: Record<string, unknown>; permissions?: string; model?: string; effort?: string; worktree?: Record<string, unknown> }>;
   archivedOps: Array<{ ref: string; archived: boolean }>;
   interruptedRefs: string[];
@@ -161,6 +162,7 @@ async function connectDevice(
     msgs: [],
     seq: 0,
     sentTexts: [],
+    steeredTexts: [],
     started: [],
     archivedOps: [],
     interruptedRefs: [],
@@ -241,6 +243,10 @@ async function connectDevice(
       if (message.op === "send") {
         device.sentTexts.push({ ref: String(message.args.ref), text: String(message.args.text) });
         return { ok: true, result: { turn: 1, started: true, delivery: "confirmed" } };
+      }
+      if (message.op === "steer") {
+        device.steeredTexts.push({ ref: String(message.args.ref), text: String(message.args.text) });
+        return { ok: true, result: { turn: 1, started: false, delivery: "confirmed" } };
       }
       if (message.op === "interrupt") {
         device.interruptedRefs.push(String(message.args.ref));
@@ -359,6 +365,13 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(isPureNexCommand("nex start claude --account A --account B --title \"实现\" --file .nex-team/plan.md")).toBe(false);
     expect(isPureNexCommand("nex models claude --account A --account B")).toBe(false);
     expect(isPureNexCommand("nex send claude-1 --account GLM")).toBe(false);
+    expect(isPureNexCommand("nex send agy-1 --steer --file fixes.md")).toBe(true);
+    expect(isPureNexCommand("nex send agy-1 --queue --text ok")).toBe(true);
+    expect(isPureNexCommand("nex send agy-1 --steer --queue --text ok")).toBe(false);
+    expect(isPureNexCommand("nex send agy-1 --steer --steer --text ok")).toBe(false);
+    expect(isPureNexCommand("nex send agy-1 --steer=1 --text ok")).toBe(false);
+    expect(isPureNexCommand("nex status --steer")).toBe(false);
+    expect(isPureNexCommand("nex start agy --queue --title t --file f.md")).toBe(false);
     expect(isPureNexCommand("nex start agy --cwd D:\\work\\other --title \"跨仓评审\" --file .nex-team\\review.md")).toBe(true);
     expect(isPureNexCommand("nex.cmd report --outcome=succeeded --file report.md")).toBe(true);
     expect(isPureNexCommand("nex --help")).toBe(true);
@@ -3776,7 +3789,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(plainLeadKey)).toMatchObject({ paused: true, pauseReason: "stopped" });
   });
 
-  it("preserves cross-device lead reports across disconnect/stopped/missing-session without timeout, never re-sends withdrawn outbox rows, keeps worker timeout, and resumes ready tasks on saveSettings reopen", async () => {
+  it("preserves cross-device lead and worker mails across disconnect/stopped/missing-session without timeout, never re-sends withdrawn outbox rows, and resumes ready tasks on saveSettings reopen", async () => {
     const f = await fixture();
     const devA = await connectDevice(f, "Win Lead");
     const devB = await connectDevice(f, "Mac Worker", CAP.features, "macos");
@@ -4001,20 +4014,18 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect((await devA.teamCall(plainCodexLeadRef, "inbox", {}, undefined, true)).text).toContain("没有未读");
     expect(devA.sentTexts.length).toBe(sentBeforeWithdrawn);
 
-    // 4. Worker delivery timeout semantics remain intact (offline worker mail STILL expires to `held/timeout` after maxHoldMs).
+    // 4. Offline worker mail stays queued in the per-recipient bounded queue (NEVER expires to `held/timeout` after maxHoldMs).
     await devB.disconnect();
-    await until(() => !f.app.cliHub.isDeviceOnline(devB.id), "devB offline for worker timeout");
+    await until(() => !f.app.cliHub.isDeviceOnline(devB.id), "devB offline for worker mail");
     const sendToOfflineWorker = await devA.teamCall(writableLeadRef, "send", { worker: "agy-1", body: "给离线工人的消息" }, undefined, true);
     expect(sendToOfflineWorker.ok).toBe(true);
     const workerMailId = String(sendToOfflineWorker.data.mailId);
     f.app.store.run("UPDATE cli_team_mail SET created_at=? WHERE id=?", Date.now() - 20 * 60_000, workerMailId);
     f.app.cliTeams.scheduleDeliveryScan(0);
-    await until(
-      () => f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", workerMailId)?.status === "held",
-      "worker mail timed out to held",
-    );
+    await wait(80);
     expect(f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", workerMailId))
-      .toEqual({ status: "held", hold_reason: "timeout" });
+      .toEqual({ status: "pending", hold_reason: null });
+    expect(f.app.cliTeams.runView(writableRunId)?.heldCount).toBeUndefined();
 
     // 5. saveSettings reopening `dispatchMode: "off" -> "prompt"` dispatches ready tasks on active runs without reconnect,
     //    and NEVER launches ready tasks on paused or cancelled runs!
@@ -4079,5 +4090,212 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const result = await target.teamCall(target.started[0]!.ref as CliSessionRef, "task");
     expect(result).toMatchObject({ ok: false, error: "当前任务已取消，请勿执行。" });
     expect(result.data).toBeUndefined();
+  });
+
+  it("parses --steer and --queue on nex send CLI and exposes mode enum on nex_send MCP tool", async () => {
+    const dir = tempDir();
+    const seen: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const server = new HookServer({
+      dir, emit: () => true, turns: new TurnTracker(() => true), active: () => true, isLive: () => true,
+      enableHttpFallback: true, socketDir: dir,
+      teamCall: async (_ref, command, args) => {
+        seen.push({ command, args });
+        return { ok: true, data: { command, ...args } };
+      },
+    });
+    cleanups.push(() => server.close());
+    await server.start();
+    const { binDir, mcpScript } = ensureTeamBin(dir, process.execPath);
+    const script = path.join(binDir, "nex.mjs");
+    const env = { ...process.env, NEX_SESSION: server.sessionTokenFor("claude:lead-cli-mode"), NEX_HTTP: server.httpUrl!, NEX_PIPE: undefined };
+
+    const steerRes = await runNode(script, ["send", "agy-1", "--steer", "--text", "立刻切换方案", "--json"], env);
+    expect(steerRes.code).toBe(0);
+    expect(seen.at(-1)).toEqual({ command: "send", args: { worker: "agy-1", body: "立刻切换方案", mode: "steer" } });
+
+    const queueRes = await runNode(script, ["send", "agy-1", "--queue", "--text", "本轮后处理", "--json"], env);
+    expect(queueRes.code).toBe(0);
+    expect(seen.at(-1)).toEqual({ command: "send", args: { worker: "agy-1", body: "本轮后处理", mode: "queue" } });
+
+    const conflictRes = await runNode(script, ["send", "agy-1", "--steer", "--queue", "--text", "冲突", "--json"], env);
+    expect(conflictRes.code).toBe(1);
+    expect(JSON.parse(conflictRes.stdout).error).toContain("--steer 与 --queue 不能同时使用");
+
+    const valueRes = await runNode(script, ["send", "agy-1", "--steer=1", "--text", "无效", "--json"], env);
+    expect(valueRes.code).toBe(1);
+
+    const wrongCmdRes = await runNode(script, ["status", "--steer", "--json"], env);
+    expect(wrongCmdRes.code).toBe(1);
+
+    const mcpList = await runNode(
+      mcpScript,
+      [],
+      env,
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) + "\n",
+    );
+    const tools = JSON.parse(mcpList.stdout).result.tools as Array<{ name: string; inputSchema: { properties?: Record<string, any> } }>;
+    const sendTool = tools.find((tool) => tool.name === "nex_send");
+    expect(sendTool?.inputSchema.properties?.mode).toMatchObject({ type: "string", enum: ["queue", "steer"] });
+  });
+
+  it("supports explicit steer vs queue delivery modes and enforces bounded per-recipient queues without idle timeout", async () => {
+    const f = await fixture();
+    const dev = await connectDevice(f, "LeadAndWorker");
+    const leadRef: CliSessionRef = "claude:mode-lead";
+    const leadKey = `${dev.id}:${leadRef}`;
+    dev.sessions([{
+      engine: "claude", nativeId: "mode-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "主控", state: "idle", liveIn: "nexbot", sendVia: "terminal", terminal: "hc://mode-lead", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.isSessionsSynced(dev.id), "device synced");
+
+    const started = await dev.teamCall(leadRef, "start", {
+      agent: "agy", title: "长任务实现", body: "开始实现",
+    });
+    expect(started.ok).toBe(true);
+    const runId = String(started.data.runId);
+    const workerRef = dev.started[0]!.ref as CliSessionRef;
+    const workerNativeId = workerRef.slice("agy:".length);
+    const workerKey = `${dev.id}:${workerRef}`;
+    const workerRow = f.app.store.get("SELECT id FROM cli_team_workers WHERE run_id=? AND name='agy-1'", runId)!;
+    const workerRecipient = `worker:${String(workerRow.id)}`;
+
+    // Wait for initial task delivery, then put worker into `running`.
+    await until(() => dev.sentTexts.some((entry) => entry.ref === workerRef), "initial task delivered");
+    const setWorkerState = async (state: "running" | "idle" | "waiting" | "stopped") => {
+      dev.sessions([{
+        engine: "agy", nativeId: workerNativeId, configDir: "C:/cfg", cwd: "C:/repo",
+        title: "长任务实现", state, liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+      }]);
+      await until(() => f.app.cliHub.session(workerKey)?.state === state, `worker ${state}`);
+    };
+    await setWorkerState("running");
+
+    // 1. Direct steer delivers immediately to a running worker via `op: "steer"` without waiting for idle.
+    const steerOk = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "立刻改为策略 B" });
+    expect(steerOk).toMatchObject({ ok: true, data: { mode: "steer", delivered: true } });
+    expect(dev.steeredTexts.some((entry) => entry.ref === workerRef && entry.text.includes("立刻改为策略 B"))).toBe(true);
+    expect(f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", String(steerOk.data.mailId)))
+      .toEqual({ status: "delivered", hold_reason: null });
+
+    // 2. Steer rejects explicitly (NEVER silently queues) when target is waiting/stopped/offline or device rejects steer.
+    const baseOnOp = dev.onOp;
+    dev.onOp = (message) => {
+      if (message.op === "steer") return { ok: false, error: { code: "turn_changed", message: "turn ended" } };
+      return baseOnOp(message);
+    };
+    const steerRejected = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "被设备拒绝的引导" });
+    expect(steerRejected.ok).toBe(false);
+    expect(String(steerRejected.error)).toContain("消息未入队");
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('pending','queued')", runId, workerRecipient)?.n ?? 0)).toBe(0);
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_outbox WHERE session_key=? AND status IN ('pending','failed')", workerKey)?.n ?? 0)).toBe(0);
+    dev.onOp = baseOnOp;
+
+    await setWorkerState("waiting");
+    const steerWaiting = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "等待中的引导" });
+    expect(steerWaiting.ok).toBe(false);
+    expect(String(steerWaiting.error)).toContain("等待确认");
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('pending','queued')", runId, workerRecipient)?.n ?? 0)).toBe(0);
+
+    await setWorkerState("stopped");
+    const steerStopped = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "已停止的引导" });
+    expect(steerStopped.ok).toBe(false);
+    expect(String(steerStopped.error)).toContain("已停止");
+
+    await setWorkerState("running");
+
+    // 3. Queue mode stays pending past 10 minutes (no held/timeout), enforces per-recipient bound, and delivers on idle.
+    const teams = f.app.cliTeams as unknown as { maxPendingPerRecipient: number };
+    expect(teams.maxPendingPerRecipient).toBe(10);
+    teams.maxPendingPerRecipient = 2;
+
+    const q1 = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "queue", body: "排队补充 1" });
+    expect(q1).toMatchObject({ ok: true, data: { mode: "queue", queued: 1, queueLimit: 2 } });
+    const q2 = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "排队补充 2" });
+    expect(q2).toMatchObject({ ok: true, data: { mode: "queue", queued: 2, queueLimit: 2 } });
+
+    // Backdate both queued mails by 20 minutes (> maxHoldMs): MUST stay `pending` with NO `heldCount`.
+    f.app.store.run("UPDATE cli_team_mail SET created_at=? WHERE id IN (?, ?)", Date.now() - 20 * 60_000, String(q1.data.mailId), String(q2.data.mailId));
+    f.app.cliTeams.scheduleDeliveryScan(0);
+    await wait(80);
+    expect(f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", String(q1.data.mailId)))
+      .toEqual({ status: "pending", hold_reason: null });
+    expect(f.app.cliTeams.runView(runId)?.heldCount).toBeUndefined();
+    const statusWhileQueued = await dev.teamCall(leadRef, "status");
+    expect(statusWhileQueued.text).toContain("待投递队列=2/2");
+
+    // 3rd queued message hits bounded queue limit and is rejected explicitly.
+    const qOverflow = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "queue", body: "超限消息 3" });
+    expect(qOverflow.ok).toBe(false);
+    expect(String(qOverflow.error)).toContain("待投递协作消息队列已满（2/2 条）");
+
+    // Steer while workspace automation is paused is rejected explicitly without queueing.
+    f.app.cliHub.setAutomationPaused(OWNER, true);
+    const steerPaused = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "暂停时引导" });
+    expect(steerPaused.ok).toBe(false);
+    expect(String(steerPaused.error)).toContain("当前自动化已暂停");
+    f.app.cliHub.setAutomationPaused(OWNER, false);
+
+    // Steer on an idle worker with existing queued mail must fail explicitly instead of bypassing the queue.
+    const manualQ = await f.app.cliWorkbench.submit("owner-session", workerKey, {
+      text: "人工排队", delivery: "queue", clientMessageId: "w-q-hold", requestId: "w-q-hold",
+    });
+    await f.app.cliWorkbench.stop("owner-session", workerKey);
+    await setWorkerState("idle");
+    const steerIdleBlocked = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "空闲有排队时引导" });
+    expect(steerIdleBlocked.ok).toBe(false);
+    expect(String(steerIdleBlocked.error)).toContain("已有排队消息待处理");
+    expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient=? AND status IN ('pending','queued')", runId, workerRecipient)?.n ?? 0)).toBe(2);
+
+    // Unblock the workbench queue -> both queued team mails deliver automatically on idle.
+    f.app.cliWorkbench.withdrawEntry({ entryId: manualQ.messageId, expectedVersion: manualQ.version });
+    f.app.cliWorkbench.resume("owner-session", workerKey);
+    f.app.cliTeams.scheduleDeliveryScan(0);
+    await until(
+      () => f.app.store.get("SELECT status FROM cli_team_mail WHERE id=?", String(q2.data.mailId))?.status === "delivered",
+      "queued mails delivered on idle",
+    );
+    expect(dev.sentTexts.some((entry) => entry.ref === workerRef && entry.text.includes("排队补充 1"))).toBe(true);
+    expect(dev.sentTexts.some((entry) => entry.ref === workerRef && entry.text.includes("排队补充 2"))).toBe(true);
+
+    // 4. Steer on an idle worker with an empty queue delivers directly and reopens follow-up after report.
+    const reported = await dev.teamCall(workerRef, "report", { outcome: "succeeded", brief: "第一轮完成", body: "正文" });
+    expect(reported.ok).toBe(true);
+    await until(() => f.app.store.get("SELECT status FROM cli_team_mail WHERE id=?", String(reported.data.mailId))?.status === "delivered", "report delivered");
+
+    const steerIdle = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "空闲直投跟进" });
+    expect(steerIdle).toMatchObject({ ok: true, data: { mode: "steer", delivered: true, followUp: true } });
+    expect(dev.sentTexts.some((entry) => entry.ref === workerRef && entry.text.includes("空闲直投跟进"))).toBe(true);
+
+    // 5. Worker -> lead bounded queue rejects overflow cleanly (including atomic rollback on report) and recovers once lead drains.
+    dev.sessions([{
+      engine: "claude", nativeId: "mode-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "主控", state: "running", liveIn: "nexbot", sendVia: "terminal", terminal: "hc://mode-lead", lastActivityAt: Date.now(),
+    }]);
+    await until(() => f.app.cliHub.session(leadKey)?.state === "running", "lead running");
+
+    expect((await dev.teamCall(workerRef, "ask", { text: "问题 1" })).ok).toBe(true);
+    expect((await dev.teamCall(workerRef, "ask", { text: "问题 2" })).ok).toBe(true);
+    const askOverflow = await dev.teamCall(workerRef, "ask", { text: "问题 3" });
+    expect(askOverflow.ok).toBe(false);
+    expect(String(askOverflow.error)).toContain("待投递协作消息队列已满（2/2 条）");
+
+    // Report while lead queue is full rejects atomically without settling the worker's dispatch.
+    const reportOverflow = await dev.teamCall(workerRef, "report", { outcome: "succeeded", brief: "满队列汇报", body: "正文" });
+    expect(reportOverflow.ok).toBe(false);
+    expect(String(reportOverflow.error)).toContain("待投递协作消息队列已满（2/2 条）");
+    expect(f.app.store.get("SELECT status FROM cli_team_dispatches WHERE worker_id=? ORDER BY created_at DESC LIMIT 1", String(workerRow.id))?.status).toBe("running");
+
+    // Once lead becomes idle and drains pending mails, the worker can report normally.
+    dev.sessions([{
+      engine: "claude", nativeId: "mode-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "主控", state: "idle", liveIn: "nexbot", sendVia: "terminal", terminal: "hc://mode-lead", lastActivityAt: Date.now(),
+    }]);
+    await until(
+      () => Number(f.app.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient='lead' AND status IN ('pending','queued')", runId)?.n ?? 0) === 0,
+      "lead queue drained",
+    );
+    const reportAfterDrain = await dev.teamCall(workerRef, "report", { outcome: "succeeded", brief: "清空后汇报", body: "正文" });
+    expect(reportAfterDrain.ok).toBe(true);
   });
 });

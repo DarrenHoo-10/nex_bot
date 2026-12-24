@@ -688,7 +688,7 @@
   --na-tcal-accent: var(--na-accent, #3569e8);
   --na-tcal-ring: rgba(53, 105, 232, 0.34);
   --na-tcal-0-bg: #f2f3f5;
-  --na-tcal-0-bd: rgba(26, 26, 23, 0.04);
+  --na-tcal-0-bd: rgba(19, 20, 23, 0.04);
   --na-tcal-1-bg: #e8f1ff;
   --na-tcal-1-fg: #2956b8;
   --na-tcal-1-bd: rgba(37, 99, 235, 0.10);
@@ -717,8 +717,8 @@
 :root[data-dark="1"] .na-tcal,
 [data-dark="1"] .na-tcal {
   --na-tcal-ring: rgba(96, 165, 250, 0.44);
-  --na-tcal-0-bg: rgba(240, 240, 236, 0.05);
-  --na-tcal-0-bd: rgba(240, 240, 236, 0.05);
+  --na-tcal-0-bg: rgba(237, 237, 240, 0.05);
+  --na-tcal-0-bd: rgba(237, 237, 240, 0.05);
   --na-tcal-1-bg: rgba(59, 130, 246, 0.15);
   --na-tcal-1-fg: #93c5fd;
   --na-tcal-1-bd: rgba(96, 165, 250, 0.16);

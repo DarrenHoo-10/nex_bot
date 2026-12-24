@@ -1,0 +1,60 @@
+.felt-task-mark {
+  --felt-back: #08725e;
+  --felt-paper: #bcdfd3;
+  --felt-line: #aac9bb;
+  --felt-front: #079978 url("/companions/plush/green.webp");
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 1em;
+  height: 1em;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 1.5px #0002);
+}
+.felt-task-mark::before, .felt-task-mark::after, .felt-task-mark > i {
+  content: "";
+  position: absolute;
+  inset: 23% 0 0;
+  background: var(--felt-back);
+  border-radius: .19em;
+}
+.felt-task-mark > i, .felt-task-mark::after {
+  width: 73%;
+  height: 71%;
+  inset: 11% 0 auto 17%;
+  border-radius: .1em;
+  background: var(--felt-paper);
+  transform: rotate(10deg);
+}
+.felt-task-mark::after {
+  inset: 6% 0 auto 9%;
+  transform: rotate(-8deg);
+  background: linear-gradient(var(--felt-line) 0 0) no-repeat .11em .11em / .4em .055em, #fffcf1;
+  box-shadow: inset 0 0 0 .6px #0002;
+}
+.felt-task-mark > b {
+  position: absolute;
+  z-index: 1;
+  inset: 37% 0 0;
+  border-radius: .19em;
+  box-shadow: inset 0 0 0 .7px #fff4, 0 -.6px 1px #0002;
+  background: var(--felt-front) center / 134% auto no-repeat;
+}
+.felt-task-mark > b::before {
+  content: "";
+  position: absolute;
+  left: 33%; top: 23%;
+  width: .30em; height: .15em;
+  border: solid white;
+  border-width: 0 0 .085em .085em;
+  box-sizing: content-box;
+  border-radius: .025em;
+  transform: rotate(-45deg);
+  filter: drop-shadow(0 .7px .8px #0004);
+}
+.felt-task-mark[data-tone="blue"] {
+  --felt-back: #173fae;
+  --felt-paper: #c3d2fa;
+  --felt-line: #afc0ec;
+  --felt-front: #2457dc url("/companions/plush/blue.webp");
+}

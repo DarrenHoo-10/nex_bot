@@ -97,6 +97,7 @@ targets:
     sources:
       - NexBotiOS
       - Activity
+      - Notification
       - path: Shared
         excludes:
           - Fonts
@@ -118,6 +119,10 @@ targets:
       - package: SwiftTerm
       - target: NexActivityWidget
         embed: true
+      - target: NexNotificationService
+        embed: true
+      - target: NexNotificationContent
+        embed: true
     info:
       path: NexBotiOS/Info.plist
       properties:
@@ -125,6 +130,7 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSSupportsLiveActivities: true
+        NSUserActivityTypes: [INSendMessageIntent]
         CFBundleURLTypes:
           - CFBundleURLName: NexAgentActivity
             CFBundleURLSchemes: [nexbot-activity]
@@ -196,6 +202,106 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(NEXBOT_IOS_BUNDLE_ID).activity"
         PROVISIONING_PROFILE_SPECIFIER: "$(NEXBOT_ACTIVITY_PROFILE)"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+  NexNotificationService:
+    type: app-extension
+    platform: iOS
+    configFiles:
+      Debug: Config/iOS.xcconfig
+      Release: Config/iOS.xcconfig
+    sources:
+      - Notification
+      - NexNotificationService
+      - path: ../../public/companions/plush/blue.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/green.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/apricot.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/iris.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/petal.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/slate.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/blue-eyes.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/green-eyes.webp
+        buildPhase: resources
+      - path: ../../src/personal/assets/external-bots/grok-bot.png
+        buildPhase: resources
+      - path: ../../src/personal/assets/external-bots/muse-jolly.png
+        buildPhase: resources
+      - path: ../../src/personal/assets/external-bots/openai-dot.png
+        buildPhase: resources
+    info:
+      path: NexNotificationService/Info.plist
+      properties:
+        CFBundleDisplayName: NexBot
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationService"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(NEXBOT_IOS_BUNDLE_ID).notification"
+        PROVISIONING_PROFILE_SPECIFIER: "$(NEXBOT_NOTIFICATION_PROFILE)"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+  NexNotificationContent:
+    type: app-extension
+    platform: iOS
+    configFiles:
+      Debug: Config/iOS.xcconfig
+      Release: Config/iOS.xcconfig
+    sources:
+      - Notification
+      - NexNotificationContent
+      - path: ../../public/companions/plush/blue.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/green.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/apricot.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/iris.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/petal.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/slate.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/blue-eyes.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/green-eyes.webp
+        buildPhase: resources
+      - path: ../../src/personal/assets/external-bots/grok-bot.png
+        buildPhase: resources
+      - path: ../../src/personal/assets/external-bots/muse-jolly.png
+        buildPhase: resources
+      - path: ../../src/personal/assets/external-bots/openai-dot.png
+        buildPhase: resources
+    info:
+      path: NexNotificationContent/Info.plist
+      properties:
+        CFBundleDisplayName: NexBot
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationViewController"
+          NSExtensionAttributes:
+            UNNotificationExtensionCategory: nexbot.message
+            UNNotificationExtensionDefaultContentHidden: true
+            UNNotificationExtensionInitialContentSizeRatio: 0.4
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(NEXBOT_IOS_BUNDLE_ID).notification-content"
+        PROVISIONING_PROFILE_SPECIFIER: "$(NEXBOT_NOTIFICATION_CONTENT_PROFILE)"
         APPLICATION_EXTENSION_API_ONLY: YES
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"

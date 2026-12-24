@@ -260,7 +260,7 @@ struct ContactsView: View {
         VStack(spacing: 0) {
             Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                 HStack {
-                    Image(systemName: "checklist").font(.system(size: 16)).accessibilityHidden(true)
+                    FeltTaskMark(size: 21, tone: .bot)
                     Text("待办")
                     Spacer(minLength: 8)
                     if let summary = workspace.state?.todoSummary {
@@ -695,7 +695,7 @@ struct ContactsView: View {
                 HStack(spacing: 6) {
                     Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "checklist").font(.system(size: 16)).accessibilityHidden(true)
+                            FeltTaskMark(size: 21, tone: .bot)
                             Text("待办").fixedSize(horizontal: true, vertical: false)
                             if let summary = workspace.state?.todoSummary, summary.total > 0 {
                                 TodoCountBadge(count: summary.total, attention: summary.attention)

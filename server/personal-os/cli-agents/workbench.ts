@@ -98,6 +98,8 @@ export interface WorkbenchSubmitInput extends WaitingSteer {
   revisesMessageId?: string;
   /** Never fall back to queueing an expired turn as an ordinary send. */
   regenerate?: boolean;
+  /** Never silently fall back to queueing when immediate delivery cannot run or fails. */
+  noQueueFallback?: boolean;
   /** attachment references recorded with the entry; delivery stays text-only */
   attachments?: string[];
 }
@@ -2121,7 +2123,8 @@ export class CliAgentWorkbench {
     const compact = outside ? undefined : this.compactEntry(workbenchId);
     const afterCompact = compact?.status === "failed" ? undefined : compact;
     if (input.delivery === "steer" && afterCompact?.status === "claimed") throw new CliOpError("busy");
-    const endedGuide = input.delivery === "steer" && session.state === "idle" && !input.questionId && !input.interruptWaiting && !this.pendingRequests(activeKey).length;
+    if (input.noQueueFallback && input.delivery === "send" && afterCompact) throw new CliOpError("busy");
+    const endedGuide = input.delivery === "steer" && !input.noQueueFallback && session.state === "idle" && !input.questionId && !input.interruptWaiting && !this.pendingRequests(activeKey).length;
     if (input.delivery === "steer") {
       if (queueState.paused && queueState.pauseReason === "stopped") throw new CliOpError("busy", "停止受理中，引导已拒绝");
       if (!endedGuide) this.requireSteering(session, input, input.text);
@@ -2186,13 +2189,13 @@ export class CliAgentWorkbench {
       if (ch > 0 && (input.delivery !== "steer" || this.headEntry(workbenchId))) this.pause(workbenchId, "uncertain");
       this.pushQueue(workbenchId);
       if (ch > 0) this.reconcileUncertainFromTranscript(activeKey, this.hub.recentItems(activeKey, 30));
-    } else if (input.regenerate) {
-      // A rejected revision is not a queued message. Never retry it on another turn.
+    } else if (input.regenerate || input.noQueueFallback) {
+      // A rejected revision or strict no-fallback steer/send is never silently queued or allowed to pause the queue.
       this.dispatchBaselines.delete(entryId);
       this.store.run("UPDATE cli_agent_outbox SET status='withdrawn',error_code=?,op_id=?,version=version+1,updated_at=? WHERE id=?", failure.code, failure.opId, now(), entryId);
       this.pushQueue(workbenchId);
       this.pump(workbenchId);
-      throw new CliOpError(failure.code);
+      throw new CliOpError(failure.code, input.regenerate ? undefined : failure.hint);
     } else if (!input.questionId && !input.interruptWaiting && (
       failure.code === "device_offline" || failure.code === "busy" || failure.code === "paused" ||
       (input.delivery === "steer" && failure.code === "turn_changed")

@@ -1,6 +1,6 @@
 import { publicTaskFailure } from "../../../shared/public-errors";
 // Task overview ("任务") pane: summarizes Bot dispatches and collaboration runs.
-import { FeltTaskMark } from "./FeltTaskMark";
+import { FeltTaskMark } from "../components/FeltTaskMark";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
@@ -1066,7 +1066,7 @@ export function TaskBoard({
           </button>
         ) : null}
         <div className="tb-title">
-          {narrow && <FeltTaskMark />}
+          <FeltTaskMark />
           <h2>任务</h2>
         </div>
         <div className="tb-tools">
@@ -1129,7 +1129,8 @@ export function TaskBoard({
             ) : "正在读取…"}
           </div>
         ) : !hasContent ? (
-          <div className="tb-state" role="status">
+          <div className="tb-state is-empty" role="status">
+            <FeltTaskMark size={64} />
             {tab === "active" ? "没有进行中的任务" : "24 小时内没有结束的任务"}
           </div>
         ) : (

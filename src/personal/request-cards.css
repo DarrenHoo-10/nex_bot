@@ -419,7 +419,7 @@
   border: 0;
   border-radius: 16px;
   background: var(--card);
-  box-shadow: 0 0 0 0.5px var(--border-strong), 0 1px 2px rgba(26, 26, 23, 0.05), 0 12px 32px -10px rgba(26, 26, 23, 0.12);
+  box-shadow: 0 0 0 0.5px var(--border-strong), 0 1px 2px rgba(19, 20, 23, 0.05), 0 12px 32px -10px rgba(19, 20, 23, 0.12);
   color: var(--foreground);
   animation: tone-rise 260ms var(--ease-out) both;
 }
@@ -504,7 +504,7 @@
   padding: 12px;
   border-radius: 14px;
   background: var(--card);
-  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 12%, transparent), 0 1px 2px rgba(26, 26, 23, 0.05), 0 8px 22px -12px rgba(26, 26, 23, 0.18);
+  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 12%, transparent), 0 1px 2px rgba(19, 20, 23, 0.05), 0 8px 22px -12px rgba(19, 20, 23, 0.18);
   animation: tone-pop-in 240ms var(--ease-out) both;
 }
 .rk-workspace .ask-card > header { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 13.5px; }
@@ -579,7 +579,7 @@
   height: 24px;
   border-radius: 0 0 14px 14px;
   background: var(--card);
-  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 12%, transparent), 0 4px 10px -6px rgba(26, 26, 23, 0.16);
+  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 12%, transparent), 0 4px 10px -6px rgba(19, 20, 23, 0.16);
 }
 .rk-workspace .ask-stack-cards[data-stacked]::before { bottom: calc(var(--ask-behind, 1) * 6px - 6px); }
 .rk-workspace .ask-stack-cards[data-stacked]::after { left: 20px; right: 20px; opacity: calc(var(--ask-behind, 1) - 1); }

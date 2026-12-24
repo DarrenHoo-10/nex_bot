@@ -1,12 +1,1 @@
-{
-  "images": [
-    { "filename": "NexBotMark.png", "idiom": "universal" },
-    {
-      "appearances": [{ "appearance": "luminosity", "value": "dark" }],
-      "filename": "NexBotMark-dark.png",
-      "idiom": "universal"
-    }
-  ],
-  "info": { "author": "xcode", "version": 1 },
-  "properties": { "template-rendering-intent": "original" }
-}
+{"images":[{"filename":"NexBotMark.png","idiom":"universal"}],"info":{"author":"xcode","version":1}}

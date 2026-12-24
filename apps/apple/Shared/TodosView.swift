@@ -531,7 +531,7 @@ struct TodosView: View {
         if filtered.isEmpty {
             if unscheduled.isEmpty && overdue.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "calendar").font(.system(size: 28)).foregroundStyle(Theme.muted)
+                    FeltTaskMark(size: 64, tone: .bot)
                     Text(workspace.todoSearch.isEmpty ? "这一天暂时没有匹配的待办" : "没有找到相关待办")
                         .font(.subheadline).foregroundStyle(Theme.muted)
                     Button { editing = TodoItem(date: anchorKey) } label: {
@@ -546,11 +546,6 @@ struct TodosView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 48)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Theme.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                )
             }
         } else {
             let statusGroups: [(key: String, title: String, icon: String, tint: Color)] = [

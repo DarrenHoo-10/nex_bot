@@ -7,7 +7,7 @@
 1. 在 Apple Developer 为正式 iOS App ID 开启 Push Notifications，更新签名描述文件。创建可用于目标团队、应用和环境的 APNs Auth Key，下载并妥善保管 `.p8`，记录 Key ID 和 Team ID。参见 Apple 的[注册说明](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns)和[令牌签名说明](https://developer.apple.com/documentation/UserNotifications/establishing-a-token-based-connection-to-apns)。
 2. 将私钥放在 Mac Air 生产 Core 的发布目录之外，仅限 Core 服务账号读取。由 `~/nexbot/run-core.py` 所在的 launchd 服务环境向 Core 进程提供下表中的变量。不要将私钥写入仓库、安装包、启动参数或日志。确认服务可以通过 HTTPS / HTTP/2 访问相应的 APNs 主机。
 3. 按仓库发布流程从已推送的 `release/*` 分支部署 Core。先在各工作区数据库的隔离副本上演练迁移 102、112、113、118 和 123。配置在进程启动时读取，更换密钥后需重启 Core。
-4. 用 XcodeGen 重新生成工程，为应用和 `<Bundle ID>.activity` Widget 扩展分别签名，再发布 iOS 客户端。使用手动签名时还需指定扩展的 `APPLE_IOS_ACTIVITY_PROVISIONING_PROFILE`。核对最终签名中的 `aps-environment` 与 Info.plist 的 `NexBotAPNsEnvironment` 一致。Debug 使用 development（sandbox），Release / TestFlight 使用 production。一个 Core 进程只配置一个 topic 和一把签名密钥，若密钥仅适用单个环境，应分别配置测试与生产 Core。
+4. 用 XcodeGen 重新生成工程，为应用和 `<Bundle ID>.activity`、`<Bundle ID>.notification`、`<Bundle ID>.notification-content` 三个扩展分别签名，再发布 iOS 客户端。使用手动签名时还需指定三个扩展各自的描述文件（变量见 `apps/apple/Config/Release.local.env.example`）；主应用的 App ID 要开启 Communication Notifications，并重新生成描述文件。核对最终签名中的 `aps-environment` 与 Info.plist 的 `NexBotAPNsEnvironment` 一致。Debug 使用 development（sandbox），Release / TestFlight 使用 production。一个 Core 进程只配置一个 topic 和一把签名密钥，若密钥仅适用单个环境，应分别配置测试与生产 Core。
 5. 用隔离账号和已签名的真机验证。首次登录后允许系统通知，核对「我的 → 消息通知」默认已开启且覆盖全部 Bot 与 Agent 主会话；验证 Agent 主会话完成、Bot 后台任务/定时汇报完成时锁屏实时活动更新并同时展示一条独立静音可见通知；验证长按单个 Bot 静音/恢复、关闭总开关（审批/完成/本地兜底全停且实时活动独立）、权限被拒提示、旧自定义白名单一键切全部、点击路由、令牌轮换、退出及换号。不要用生产会话制造测试审批。
 
 | 环境变量 | 内容 |
@@ -43,6 +43,12 @@
 - 普通通知附带简洁可认的标题和一段最多 140 个 Unicode 码点的脱敏结论摘要。Agent 主会话标题优先取未删除的工作台标题，其次对会话首条消息执行 `summarizeUserMessage`、去除冗长寒暄前缀并在句末或 28 字内截断；Bot 汇报标题复用 `Bot 名 · 任务标题` 投影，普通聊天与审批使用 `notification_title`，缺失或涉密时回退固定标题，不回退到原始名称。摘要优先从本轮完整答复（而非仅取 400 字尾截断的账本摘录）提取最终结论；仅有尾截断账本时先裁去开头残缺半句或半截代码围栏；跳过空洞的「已完成」首行，不可用时回退中性文字「查看最新回复」，不把未读一律标为成功。在移除代码块、链接目标和格式标记前后都检查保险库和常见凭据，最后截断。密钥卡仅发固定提示。通知可能显示在锁屏，敏感场景请在系统设置中限制预览。
 - 自定义字段使用 `cliSessionKey` 或 `botID` 和 `kind`，另带 `pushSession` 校验点击时的登录会话。正在查看对应会话或 Bot 时抑制本地及远程回复提醒。后台注册成功后由 APNs 展示，本地兜底按序列号与事件 ID 去重且在 APNs 注册成功时跳过，避免远端/本地重复。冷启动时暂存点击目标，恢复相同登录后进入会话或 Bot。
 - 进程共享按环境区分的 HTTP/2 连接和约 50 分钟更新一次的 ES256 JWT。按事件 ID 去重，`apns-collapse-id` 对 Agent 会话与 Bot 普通聊天使用会话线程哈希，对审批和 Bot 汇报使用事件哈希。410、BadDeviceToken、Unregistered 删除对应绑定。其他失败仅记 `last_error` 并暂停该设备后续发送 60 秒，5xx 暂停 15 分钟。旧响应不会清理新注册。参见 [Apple 返回码说明](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns)。
+
+## 通知样式
+
+横幅的外框和毛玻璃由 iOS 绘制，应用只能选择发送者头像。推送带 `mutable-content` 和可选的 `look`（毛绒形象或外部 Bot 标识，NexAgent 固定为 `green`），由 `NexNotificationService` 转成通信通知，左侧显示对应形象。用户上传的头像不离开 Core，这类 Bot 不带 `look`，仍显示应用图标。交给系统的意图不含消息正文，退出登录时清除。长按展开由 `NexNotificationContent` 绘制，类别固定为 `nexbot.message`。旧客户端忽略这些字段。
+
+锁屏卡使用 60% 不透明度的底色，由系统模糊壁纸；常亮显示和「降低透明度」下改为实色。
 
 ## 灵动岛与锁屏
 

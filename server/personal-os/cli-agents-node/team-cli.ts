@@ -740,7 +740,7 @@ function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
     "可用设备:   nex devices",
-    "主会话命令: devices | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send | reply | approve | read | stop | decide | done | guide",
+    "主会话命令: devices | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | guide",
     "跨设备派发: 先用 nex devices 查看在线电脑与设备 ID，再加 --device <设备名或ID> --cwd <目标目录>（目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
@@ -845,6 +845,13 @@ function parseCliArgs(argv) {
         flags[name] = true;
         continue;
       }
+      if (name === "steer" || name === "queue") {
+        if (positional[0] !== "send") throw new Error(\`选项 --\${name} 仅用于 nex send\`);
+        if (eq >= 0) throw new Error(\`选项 --\${name} 不接受参数值\`);
+        if (flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
+        flags[name] = true;
+        continue;
+      }
       const target =
         (["start", "decide"].includes(positional[0]) && ["review", "review-model", "review-effort"].includes(name)) ||
         (positional[0] === "start" && name === "review-rounds") ||
@@ -901,7 +908,12 @@ function buildPayload(command, positional, flags) {
     if (positional.length !== 2 || !flags.assignment) throw new Error("用法: nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>");
     args.worker = positional[0];
     args.decision = positional[1];
-  } else if (command === "send" || command === "read" || command === "stop") {
+  } else if (command === "send") {
+    if (positional[0]) args.worker = positional[0];
+    if (flags.steer && flags.queue) throw new Error("--steer 与 --queue 不能同时使用");
+    if (flags.steer) args.mode = "steer";
+    else if (flags.queue) args.mode = "queue";
+  } else if (command === "read" || command === "stop") {
     if (positional[0]) args.worker = positional[0];
   } else if (command === "reply") {
     if (positional[0]) args.mailId = positional[0];
@@ -2090,10 +2102,14 @@ const TOOLS = [
   { name: "nex_status", command: "status", description: "查看当前协作及所有工人状态。", inputSchema: { type: "object", properties: {} } },
   { name: "nex_inbox", command: "inbox", description: "读取未读协作消息并标记已读。", inputSchema: { type: "object", properties: {} } },
   {
-    name: "nex_send", command: "send", description: "向已有工人发送跟进或补充说明（仅主会话可用）。",
+    name: "nex_send", command: "send", description: "向已有工人发送跟进或补充说明（仅主会话可用）。由主控选择 mode：queue（默认，进入有界排队等工人本轮空闲后投递）或 steer（直接引导运行中的工人；不支持或无法实时引导时直接报错，不自动改排队）。",
     inputSchema: {
       type: "object",
-      properties: { worker: { type: "string" }, body: { type: "string", description: "消息正文（直接传 UTF-8 字符串）" } },
+      properties: {
+        worker: { type: "string" },
+        body: { type: "string", description: "消息正文（直接传 UTF-8 字符串）" },
+        mode: { type: "string", enum: ["queue", "steer"], description: "投递方式：queue（默认排队，等对方本轮结束后按序投递）| steer（直接引导运行中的工人；无法实时引导时直接报错，不自动转排队）" },
+      },
       required: ["worker", "body"],
     },
   },

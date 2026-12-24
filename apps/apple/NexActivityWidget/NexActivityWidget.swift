@@ -596,6 +596,7 @@ private struct NexLockScreenView: View {
     let stale: Bool
 
     @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
 
     private var scheme: ColorScheme {
@@ -639,7 +640,8 @@ private struct NexLockScreenView: View {
         .clipped()
         .dynamicTypeSize(...DynamicTypeSize.large)
         .environment(\.colorScheme, scheme)
-        .activityBackgroundTint(palette.background)
+        // iOS blurs the wallpaper behind a translucent tint. Enough tint stays for the text to read on any wallpaper.
+        .activityBackgroundTint(isLuminanceReduced || reduceTransparency ? palette.background : palette.background.opacity(0.6))
         .activitySystemActionForegroundColor(palette.text)
         .widgetURL(stale ? nil : state.link(scope: scope))
     }

@@ -138,7 +138,7 @@ describe("dark-mode structural CSS invariants (D2, D3, D4, D5)", () => {
     expect(themeCss).toContain(':root[data-dark="0"],');
     expect(themeCss).toContain(':root[data-dark="1"],');
     expect(themeCss).toMatch(/:root\[data-dark="0"\],[\s\S]*?--na-paper:\s*#ffffff;/);
-    expect(themeCss).toMatch(/:root\[data-dark="1"\],[\s\S]*?--na-paper:\s*#1e1e1c;/);
+    expect(themeCss).toMatch(/:root\[data-dark="1"\],[\s\S]*?--na-paper:\s*#1d1d21;/);
     expect(rakazoCss).toContain(':root[data-dark="0"],\n.rk-workspace[data-dark="0"]');
     expect(rakazoCss).toContain(':root[data-dark="1"],\n.rk-workspace[data-dark="1"]');
   });
@@ -156,8 +156,8 @@ describe("dark-mode structural CSS invariants (D2, D3, D4, D5)", () => {
     expect(homeCss).toContain(':root[data-dark="1"] .home,');
     expect(homeCss).toContain(':root[data-dark="1"] .home-splash');
 
-    expect(themeCss).toContain("--on-solid: #fdfdfc;");
-    expect(themeCss).toContain("--on-solid: #111110;");
+    expect(themeCss).toContain("--on-solid: #fcfdff;");
+    expect(themeCss).toContain("--on-solid: #101014;");
     expect(requestModalCss).toMatch(/\.na-request-minimized-cta\s*\{[^}]*background:\s*var\(--na-accent-solid\);[^}]*color:\s*var\(--on-solid\);/);
 
     expect(dictationCss).not.toContain("caret-color: #18181b;");

@@ -5,8 +5,8 @@
    Plan: docs/plans/2026-12-16-tone-ui-redesign.md §3. Components: src/personal/ui/motion.tsx
    ============================================================================ */
 
-:is(.workspace-stage, .rk-workspace)[data-dark="0"] { --done: #1a1a17; --on-done: #fdfdfc; --lens: rgba(255, 255, 255, 0.62); }
-:is(.workspace-stage, .rk-workspace)[data-dark="1"] { --done: #3dd68c; --on-done: #111110; --lens: rgba(255, 255, 255, 0.05); }
+:is(.workspace-stage, .rk-workspace)[data-dark="0"] { --done: #19191d; --on-done: #fcfdff; --lens: rgba(255, 255, 255, 0.62); }
+:is(.workspace-stage, .rk-workspace)[data-dark="1"] { --done: #3dd68c; --on-done: #101014; --lens: rgba(255, 255, 255, 0.05); }
 @property --comet { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
 
 /* ---------- Segmented control: recessed trough, one raised thumb that stretches across ---------- */
@@ -32,7 +32,7 @@
   pointer-events: none;
   transition: opacity 160ms var(--ease-out);
 }
-[data-dark="1"] .seg > .seg-thumb { background: #2a2a27; box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05); }
+[data-dark="1"] .seg > .seg-thumb { background: #29292d; box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05); }
 .seg > button {
   position: relative;
   display: inline-flex;
@@ -84,7 +84,7 @@
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-[data-dark="1"] .mode-badge { color: #111110; }
+[data-dark="1"] .mode-badge { color: #101014; }
 .rk-workspace .mode-switch.is-compact > button { width: 34px; height: 34px; padding: 0; }
 .rk-workspace .mode-switch.is-compact .mode-badge {
   position: absolute;
@@ -222,7 +222,7 @@
   z-index: -1;
   border-radius: 12px;
   background: var(--lens);
-  box-shadow: 0 0 0 0.5px rgba(26, 26, 23, 0.06);
+  box-shadow: 0 0 0 0.5px rgba(19, 20, 23, 0.06);
   opacity: 0;
   pointer-events: none;
   transition: transform 220ms var(--ease-out), width 220ms var(--ease-out), height 220ms var(--ease-out), opacity 160ms var(--ease-out);
