@@ -1,4 +1,4 @@
-import { onScreen } from "../ui/overlay";
+import { canHandleApprovalKey } from "../ui/overlay";
 // NexBot's plan card (docs/plans/2026-12-16-tone-ui-redesign.md §4.2): the assistant proposes every
 // step first; once approved, the same card follows the work, then folds into one result line.
 // Plans arrive in state.plans, folded by Core from the plan.propose and plan.update calls.
@@ -36,7 +36,8 @@ function WaitingPlan({ plan, onError }: { plan: NexBotPlanView; onError(message:
   // Esc and Enter answer the card, unless you are typing somewhere or the card is out of sight.
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.isComposing || event.defaultPrevented || editable(event.target) || !onScreen(approve.current) || document.querySelector('[aria-modal="true"], dialog[open]')) return;
+      if (event.key !== "Enter" && event.key !== "Escape") return;
+      if (event.isComposing || event.defaultPrevented || editable(event.target) || !canHandleApprovalKey(approve.current, event)) return;
       if (event.key === "Enter") { event.preventDefault(); decide(true); }
       else if (event.key === "Escape") { event.preventDefault(); decide(false); }
     };
@@ -48,7 +49,7 @@ function WaitingPlan({ plan, onError }: { plan: NexBotPlanView; onError(message:
       footer={<>
         <span className="plan-note"><ShieldCheck size={14} aria-hidden="true"/>{plan.note ?? "批准后才会开始执行"}</span>
         <button type="button" className="plan-secondary" disabled={!!deciding} onClick={() => decide(false)}>{deciding === "reject" ? "正在拒绝…" : "拒绝"}<kbd>Esc</kbd></button>
-        <button ref={approve} type="button" className="primary" disabled={!!deciding} onClick={() => decide(true)}>{deciding === "allow" ? "正在批准…" : "批准"}<kbd>↩</kbd></button>
+        <button ref={approve} data-approval-key="" type="button" className="primary" disabled={!!deciding} onClick={() => decide(true)}>{deciding === "allow" ? "正在批准…" : "批准"}<kbd>↩</kbd></button>
       </>}/>
   );
 }

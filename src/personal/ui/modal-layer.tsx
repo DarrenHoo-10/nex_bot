@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { onScreen } from "./overlay";
 
 const CONTROLS = 'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), details > summary:first-of-type, [tabindex="0"]';
 
@@ -11,8 +12,10 @@ export function useModalFocus(open: boolean | string, sheet: { current: HTMLElem
     if (node && !node.contains(document.activeElement)) node.focus({ preventScroll: true });
     const trap = (event: KeyboardEvent) => {
       const root = sheet.current;
-      if (event.key !== "Tab" || !root || document.querySelector("dialog[open]")) return;
-      const controls = [...root.querySelectorAll<HTMLElement>(CONTROLS)].filter((item) => item.tabIndex >= 0 && item.getClientRects().length);
+      if (event.key !== "Tab" || !root || !onScreen(root) || root.closest("[inert]") || document.querySelector("dialog[open]")) return;
+      const controls = [...root.querySelectorAll<HTMLElement>(CONTROLS)].filter((item) =>
+        item.tabIndex >= 0 && !item.matches(":disabled") && !item.closest("[inert]") && onScreen(item) && item.getClientRects().length);
+      if (!controls.length) return;
       const first = controls[0], last = controls.at(-1), current = document.activeElement;
       if (!root.contains(current) || (event.shiftKey && (current === first || current === root))) { event.preventDefault(); (event.shiftKey ? last : first)?.focus(); }
       else if (!event.shiftKey && current === last) { event.preventDefault(); first?.focus(); }

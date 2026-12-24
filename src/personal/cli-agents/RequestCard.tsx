@@ -1,5 +1,5 @@
 import { useModalFocus } from "../ui/modal-layer";
-import { onScreen } from "../ui/overlay";
+import { canHandleApprovalKey } from "../ui/overlay";
 // One permission or question request of a session.
 // Pending permission & question requests open as an independent modal (bottom sheet on mobile,
 // centered dialog on desktop) with a minimize pill to peek back at the transcript, and an
@@ -94,8 +94,7 @@ function useDialogKeys(enabled: boolean, card: RefObject<HTMLElement | null>, pr
     if (!enabled) return;
     const key = (event: KeyboardEvent) => {
       if (event.isComposing || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-      // The pane behind the phone list stays mounted, and a dialog may sit on top: neither may answer unseen.
-      if (!onScreen(card.current) || document.querySelector("dialog[open]")) return;
+      if ((event.key !== "Enter" && event.key !== "Escape") || !canHandleApprovalKey(card.current, event)) return;
       if (event.key === "Escape" && escape) { event.preventDefault(); escape(); }
       else if (event.key === "Enter" && !event.shiftKey && primary && !ownsEnter(event.target)) { event.preventDefault(); primary(); }
     };
@@ -168,7 +167,7 @@ function OptionChoiceRow({
   multi: boolean;
   disabled: boolean;
   onSelect(): void;
-  onInspect(): void;
+  onInspect(opener: HTMLButtonElement): void;
 }) {
   const { labelRef, descRef, overflows } = useTruncated(option.label, option.description, 32);
 
@@ -195,7 +194,7 @@ function OptionChoiceRow({
           className="na-island-detail-btn"
           aria-label={`查看第 ${index + 1} 个选项详情`}
           disabled={disabled}
-          onClick={onInspect}
+          onClick={(event) => onInspect(event.currentTarget)}
         >
           详情
         </button>
@@ -228,7 +227,7 @@ function AskQuestion({
   live: boolean;
   onPick(label: string): void;
   onOther(text: string): void;
-  onInspect(option: CliRequestQuestion["options"][number]): void;
+  onInspect(option: CliRequestQuestion["options"][number], opener: HTMLButtonElement): void;
   onTextEnter(event: ReactKeyboardEvent<HTMLInputElement>): void;
 }) {
   const multi = entry.multiSelect === true;
@@ -263,7 +262,7 @@ function AskQuestion({
               multi={multi}
               disabled={disabled}
               onSelect={() => onPick(option.label)}
-              onInspect={() => onInspect(option)}
+              onInspect={(opener) => onInspect(option, opener)}
             />
           ))}
           {allowOther ? (
@@ -437,13 +436,12 @@ export function RequestCard({
     : !question ? () => void run("allow")
     : multiQ && !isLast ? (canAdvance ? () => goTo(currentStep + 1) : undefined)
     : complete ? () => void run("allow") : undefined;
-  const overlayRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLElement>(null);
   const [overlayTop, setOverlayTop] = useState<number>();
   const modalOpen = pending && !secret && !(minimized && onExpand);
   useLayoutEffect(() => {
     if (!modalOpen) { setOverlayTop(undefined); return; }
-    const overlay = overlayRef.current;
-    const head = overlay?.closest(".cli-pane")?.querySelector<HTMLElement>(":scope > .cli-pane-head");
+    const head = cardRef.current?.closest(".cli-pane")?.querySelector<HTMLElement>(":scope > .cli-pane-head");
     if (!head) { setOverlayTop(undefined); return; }
     const measure = () => {
       const bottom = Math.ceil(head.getBoundingClientRect().bottom);
@@ -463,8 +461,8 @@ export function RequestCard({
   // Closing the full text hands the focus back: left on <body>, the next Enter would approve the request.
   const detailRef = useRef<HTMLDivElement>(null);
   const detailOpener = useRef<HTMLElement | null>(null);
-  const openDetail = (next: DetailSheetState) => {
-    detailOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const openDetail = (opener: HTMLButtonElement, next: DetailSheetState) => {
+    detailOpener.current = opener;
     setDetail(next);
   };
   useModalFocus(!!detail, detailRef);
@@ -473,7 +471,8 @@ export function RequestCard({
     detailOpener.current?.focus({ preventScroll: true });
     detailOpener.current = null;
   }, [detail]);
-  useDialogKeys(pending && !secret && !minimized && !!onMinimize, overlayRef, detail ? undefined : primary, detail ? () => setDetail(null) : onMinimize);
+  useDialogKeys(!!detail || (pending && !secret && !minimized && !!onMinimize), detail ? detailRef : cardRef,
+    detail ? undefined : primary, detail ? () => setDetail(null) : onMinimize);
 
   if (secret && view.secret) {
     return (
@@ -610,7 +609,6 @@ export function RequestCard({
     return (
       <>
         <div
-          ref={overlayRef}
           className="na-request-modal-overlay"
           style={overlayStyle}
           onClick={(event) => {
@@ -618,6 +616,8 @@ export function RequestCard({
           }}
         >
           <article
+            ref={cardRef}
+            data-approval-key={onMinimize && !detail ? "" : undefined}
             className="cli-request na-island is-permission is-modal na-ask"
             role="dialog"
             aria-modal="true"
@@ -640,7 +640,7 @@ export function RequestCard({
                 <PermissionCommandRow
                   summary={summary}
                   disabled={!!busy}
-                  onInspect={() => openDetail({ title: `${view.tool} 完整内容`, text: summary, mono: true })}
+                  onInspect={(opener) => openDetail(opener, { title: `${view.tool} 完整内容`, text: summary, mono: true })}
                 />
               ) : null}
               {view.reviewReason ? <small>转人工：{view.reviewReason}</small> : null}
@@ -678,7 +678,7 @@ export function RequestCard({
   }
 
   const onTextEnter = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== "Enter" || event.nativeEvent.isComposing || busy) return;
+    if (event.key !== "Enter" || event.nativeEvent.isComposing || busy || detail || !canHandleApprovalKey(cardRef.current, event.nativeEvent)) return;
     event.preventDefault();
     primary?.();
   };
@@ -697,7 +697,7 @@ export function RequestCard({
         live={live}
         onPick={(label) => pick(index, item, label)}
         onOther={(text) => typeOther(index, item, text)}
-        onInspect={(option) => openDetail({ title: "选项完整内容", text: option.label, description: option.description, pickLabel: option.label })}
+        onInspect={(option, opener) => openDetail(opener, { title: "选项完整内容", text: option.label, description: option.description, pickLabel: option.label })}
         onTextEnter={onTextEnter}
       />
     );
@@ -707,7 +707,6 @@ export function RequestCard({
   return (
     <>
       <div
-        ref={overlayRef}
         className="na-request-modal-overlay"
         style={overlayStyle}
         onClick={(event) => {
@@ -715,6 +714,8 @@ export function RequestCard({
         }}
       >
         <article
+          ref={cardRef}
+          data-approval-key={onMinimize && !detail ? "" : undefined}
           className="cli-request na-island is-question is-modal na-ask"
           role="dialog"
           aria-modal="true"
@@ -790,7 +791,7 @@ function PermissionCommandRow({
 }: {
   summary: string;
   disabled: boolean;
-  onInspect(): void;
+  onInspect(opener: HTMLButtonElement): void;
 }) {
   const { labelRef, overflows } = useTruncated(summary, undefined, 72);
   return (
@@ -804,7 +805,7 @@ function PermissionCommandRow({
           className="na-island-detail-btn"
           aria-label="查看完整命令详情"
           disabled={disabled}
-          onClick={onInspect}
+          onClick={(event) => onInspect(event.currentTarget)}
         >
           详情
         </button>

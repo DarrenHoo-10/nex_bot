@@ -17,7 +17,10 @@ export function installFocusReturn(doc: Document = document): () => void {
     if (target.closest(OVERLAY)) settle();
     else opener = target.closest<HTMLElement>(CONTROL);
   };
-  const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") settle(); };
+  // Esc with nothing open must leave the focus alone: the last clicked button could be 停止, one Enter away.
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && [...doc.querySelectorAll(OVERLAY)].some((layer) => layer.getClientRects().length)) settle();
+  };
   // Capture: overlays often stop propagation of the events they handle.
   doc.addEventListener("click", onClick, true);
   doc.addEventListener("keydown", onKeyDown, true);

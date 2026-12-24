@@ -58,7 +58,10 @@ export function useGroupData<T>(op: string, input: Input, options?: { keepPrevio
         .catch((e) => {
           if (!closed && !controller.signal.aborted) {
             setError(String(e.message ?? e));
-            if ([401, 403, 404].includes(e.status)) setResult(undefined);
+            if ([401, 403, 404].includes(e.status)) {
+              lastSigRef.current = { key: "", sig: "" };
+              setResult(undefined);
+            }
           }
         })
         .finally(() => {

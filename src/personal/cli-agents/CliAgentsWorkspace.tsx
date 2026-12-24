@@ -9,7 +9,7 @@ import { useWorkspaceTelemetry } from "./composer-telemetry";
 import { type CliAnswerDecision, type CliAttentionView, type CliDeviceView, type CliForkPoint, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
-import { closeTopLayer, type BackStep } from "../android-back";
+import { closeAbovePeek, closeTopLayer, type BackStep } from "../android-back";
 import { PlushTabMark } from "../components/WorkspaceTabs";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
@@ -1198,8 +1198,11 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     // while Settings is open on top of NexAgent, AgentDesktop owns back navigation through Settings.
     const back = () => {
       if (showingSettings) return;
+      if (peek) {
+        if (!closeAbovePeek()) setPeek(null);
+        return;
+      }
       if (closeTopLayer()) return;
-      if (peek) { setPeek(null); return; }
       if (pastePreview) { setPastePreview(null); return; }
       if (sideChats.selected) { collapseSide(); return; }
       if (paneBack.current?.()) return;

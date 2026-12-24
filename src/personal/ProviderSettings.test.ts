@@ -96,7 +96,7 @@ describe("Model and long-term memory settings", () => {
   it("lists 供应商设置 before 默认模型, omits 翻译模型, and keeps memory in library settings", async () => {
     await render("model");
     const entries = [...container.querySelectorAll<HTMLButtonElement>(".ms-root .ms-row")].map(el => el.querySelector(".ms-row-title")?.textContent);
-    expect(entries).toEqual(["供应商设置", "默认模型", "Bot 派发 NexAgent", "自动审批", "生图模型", "下一步指令提示"]);
+    expect(entries).toEqual(["供应商设置", "默认模型", "助手派发 NexAgent", "自动审批", "生图模型", "下一步指令提示"]);
     expect(container.textContent).not.toContain("翻译");
     expect(container.querySelector(".model-settings-tabs")).toBeNull();
     expect(fixture.listConnectionModels).not.toHaveBeenCalled();

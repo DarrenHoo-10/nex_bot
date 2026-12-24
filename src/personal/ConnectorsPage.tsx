@@ -9,6 +9,7 @@ import { FeishuCard, FeishuLogo, feishuStatusText } from "./FeishuCard";
 import { FeishuAppDetail, type FeishuGroupCache } from "./FeishuAppDetail";
 import { GmailConnect } from "./GmailConnect";
 import { GithubConnect } from "./GithubConnect";
+import { closePopoverOrMenu } from "./android-back";
 import { useModalFocus } from "./ui/modal-layer";
 import { FormSegmented } from "./ui/motion";
 const DELIVERY_OPTIONS = [{ value: "notify", label: "通知", title: "通知（直达话题）" }, { value: "task", label: "任务", title: "任务（助手处理）" }] as const;
@@ -156,6 +157,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const previousView = useRef(view);
   useEffect(() => {
     const back = (event: Event) => {
+      if (page.current && closePopoverOrMenu(page.current)) { event.stopImmediatePropagation(); return; }
       if (!editing && !monitorEditor && !webhookNote && !confirmRemove && !managedAccount && view === "catalog") return;
       event.stopImmediatePropagation();
       if (busy) return;
