@@ -207,9 +207,12 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
     private func drainLibraryDeletions(timeout: Duration = .seconds(2.5)) async {
         guard let queue = model?.workspace?.libraryDeletions, queue.hasPendingWork else { return }
         queue.flush()
+        let drainTask = Task { @MainActor in
+            await queue.drain()
+        }
         await withTaskGroup(of: Void.self) { group in
-            group.addTask { @MainActor in
-                await queue.drain()
+            group.addTask {
+                await drainTask.value
             }
             group.addTask {
                 try? await Task.sleep(for: timeout)
@@ -217,6 +220,7 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
             _ = await group.next()
             group.cancelAll()
         }
+        drainTask.cancel()
     }
 
     // Only enter this path once quitting is confirmed. Let a staged deletion
