@@ -647,21 +647,100 @@ describe('unified memory find — ranking parity, cache invalidation, optional r
     expect(rel.related.every((p) => pages.some((seed) => seed.slug === p.slug))).toBe(true);
   }, 60_000);
 
-  it('recomputes BM25 term cache when automatic memory content changes, backfills best=joint for memories, and supports opt-in top-20 rerank', async () => {
+  it('backfills best from joint for bot-scoped docs and un-segmented notes so an exact-title bot doc ranks in top 5, without changing relatedMatters', async () => {
     const { app, botA } = await fixture();
     const fake = await startFakeRetrieval();
     cleanups.push(() => fake.close());
     const { store, memory } = app.runtime;
     const cfg = memory.retrieval.config;
     await cfg.save({ kind: 'embedding', baseUrl: fake.origin, model: 'fake-embed', enabled: true, version: cfg.view().embedding.version });
-    await cfg.save({ kind: 'rerank', format: 'cohere', baseUrl: fake.origin, model: 'fake-rerank', enabled: true, version: cfg.view().rerank.version });
+
+    // Six segmented matter pages (each has both joint piece 0 and best piece 1 in matter_vectors)
+    const pages = Array.from({ length: 6 }, (_, i) => ({
+      slug: `release-${i}`,
+      title: `nex_bot 发布记录 ${i}`,
+      aliases: ['分支与发布'],
+      conclusion: `发布流程记录 ${i}`,
+      body: `nex_bot 分支与版本发布流程相关记录 ${i}`,
+      ongoing: false,
+      open: '',
+      turns: [],
+      absorbed: [],
+      concludedAt: now() - i * 1000,
+    }));
+    const imported = importMatters(store, { projectKey: 'nex_bot', coveredUntil: 0, pages });
+    imported.documents.forEach((docId, i) => {
+      const p = pages[i]!;
+      const jointText = `${p.title}\n${p.aliases[0]}\n${p.conclusion}`;
+      store.insert('matter_vectors', {
+        document_id: docId, model: 'fake-embed', dims: 8, piece: 0,
+        content_hash: hash(jointText), vector: packVector(Float32Array.of(0.7, 0, 0, 0, 0, 0, 0, 0)),
+      });
+      store.insert('matter_vectors', {
+        document_id: docId, model: 'fake-embed', dims: 8, piece: 1,
+        content_hash: hash(p.title), vector: packVector(Float32Array.of(0.7, 0, 0, 0, 0, 0, 0, 0)),
+      });
+    });
+
+    // Exact-title bot-scoped document: ONLY whole-item memory_vectors (no matter_vectors)
+    const botDoc = memory.write(botA, {
+      scope: 'bot',
+      title: 'nex_bot 分支与版本发布流程',
+      content: '从 dev 切 release/* 分支构建验收，通过后合入 main。',
+    });
+    const botDocId = String(botDoc.documentId);
+    const docRow = store.get('SELECT d.*, c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?', botDocId)!;
+    storeVector(
+      store,
+      { kind: 'document', refId: botDocId, hash: embeddingHash('document', docRow) },
+      'fake-embed',
+      Float32Array.of(1, 0, 0, 0, 0, 0, 0, 0),
+      now(),
+      botA,
+    );
+
+    // Un-segmented note: ONLY whole-item memory_vectors (no matter_vectors)
+    const note = memory.unified.createSync({ scope: 'workspace', title: '分支发布速查笔记', content: '发布前先做静态检查' }).item;
+    const noteHash = hash(`${note.title}\n${note.content}`);
+    store.insert('memory_vectors', {
+      kind: 'workspace_memory', ref_id: note.id, model: 'fake-embed', dims: 8,
+      vector: packVector(Float32Array.of(0.95, 0, 0, 0, 0, 0, 0, 0)), content_hash: noteHash, updated_at: now(),
+    });
+
+    // Without reranker configured: reranked is false and degraded does NOT include 'rerank'
+    const found = await findMemories(
+      { store, retrieval: memory.retrieval, personal: memory.personal },
+      { kind: 'bot', botId: botA, audience: 'private' },
+      'nex_bot 分支与版本发布流程',
+    );
+    expect(found.reranked).toBe(false);
+    expect(found.degraded).not.toContain('rerank');
+    expect(found.hits).toHaveLength(5);
+    expect(found.hits[0]).toMatchObject({
+      id: botDocId,
+      stages: ['bm25', 'vector', 'best'],
+    });
+    expect(found.hits.find((h) => h.id === note.id)?.stages).toEqual(expect.arrayContaining(['vector', 'best']));
+
+    // relatedMatters stays pages-only and ignores bot docs and notes
+    const rel = await relatedMatters(memory.retrieval, 'nex_bot', [{ prompt: 'nex_bot 分支与版本发布流程', reply: '' }]);
+    expect(rel.related.every((p) => imported.documents.includes(p.id))).toBe(true);
+  }, 60_000);
+
+  it('recomputes BM25 term cache on content change, reranks top 20 by default when configured (no threshold), and degrades cleanly on failure or 3 s timeout', async () => {
+    const { app, botA } = await fixture();
+    const fake = await startFakeRetrieval();
+    cleanups.push(() => fake.close());
+    const { store, memory } = app.runtime;
+    const cfg = memory.retrieval.config;
+    await cfg.save({ kind: 'embedding', baseUrl: fake.origin, model: 'fake-embed', enabled: true, version: cfg.view().embedding.version });
 
     const msg = publishMsg(app, botA, '原始内容与后续更新');
     const memId = putMemory(app, botA, '动态记忆', '初始内容包含甲骨文关键词', [msg.messageId], 'fact');
     const memRow = store.get('SELECT * FROM assistant_memories WHERE id=?', memId)!;
     storeVector(store, { kind: 'memory', refId: memId, hash: embeddingHash('memory', memRow) }, 'fake-embed', Float32Array.of(1, 0, 0, 0, 0, 0, 0, 0), now(), botA);
 
-    // Embed two matter pages into matter_vectors: page A wins BM25 for '部署', page B wins when opt-in rerank lifts it
+    // Embed two matter pages into matter_vectors: page A wins RRF for '部署', page B wins when reranker lifts it
     const imported = importMatters(store, {
       projectKey: 'nex_bot',
       coveredUntil: 0,
@@ -689,12 +768,14 @@ describe('unified memory find — ranking parity, cache invalidation, optional r
       });
     }
 
+    // 1. Rerank NOT configured: reranked=false, degraded has NO 'rerank', memory fills best=joint, BM25 cache invalidates on edit
     const before = await findMemories(
       { store, retrieval: memory.retrieval, personal: memory.personal },
       { kind: 'bot', botId: botA, audience: 'private' },
       '甲骨文',
     );
     expect(before.reranked).toBe(false);
+    expect(before.degraded).not.toContain('rerank');
     expect(fake.count('/rerank')).toBe(0);
     expect(before.hits.find((h) => h.id === memId)?.stages).toEqual(expect.arrayContaining(['bm25', 'vector', 'best']));
 
@@ -713,26 +794,70 @@ describe('unified memory find — ranking parity, cache invalidation, optional r
     );
     expect(oldWord.hits.find((h) => h.id === memId)?.stages ?? []).not.toContain('bm25');
 
-    // Without rerank: page A ('部署步骤') ranks #1; with opt-in rerank: page B ('上线清单') moves to #1 and bills usage
-    const unreranked = await findMemories(
+    // Without reranker configured: page A ('部署步骤') ranks #1 and degraded has NO 'rerank'
+    const noRerankCfg = await findMemories(
       { store, retrieval: memory.retrieval, personal: memory.personal },
       { kind: 'bot', botId: botA, audience: 'private' },
       '部署',
     );
-    expect(unreranked.reranked).toBe(false);
-    expect(unreranked.hits[0]?.id).toBe(imported.documents[0]);
+    expect(noRerankCfg.reranked).toBe(false);
+    expect(noRerankCfg.degraded).not.toContain('rerank');
+    expect(noRerankCfg.hits[0]?.id).toBe(imported.documents[0]);
 
-    fake.state.scores = (_query, docs) => docs.map((doc) => (doc.includes('上线清单') ? 0.99 : 0.2));
+    // 2. Enable reranker -> reranks top 20 by default, keeps even low scores (no threshold), and bills usage
+    await cfg.save({ kind: 'rerank', format: 'cohere', baseUrl: fake.origin, model: 'fake-rerank', enabled: true, version: cfg.view().rerank.version });
+    fake.state.scores = (_query, docs) => docs.map((doc) => (doc.includes('上线清单') ? 0.25 : 0.05));
     const reranked = await findMemories(
       { store, retrieval: memory.retrieval, personal: memory.personal },
       { kind: 'bot', botId: botA, audience: 'private', taskId: 'task-rerank' },
       '部署',
-      { rerank: true },
     );
     expect(reranked.reranked).toBe(true);
+    expect(reranked.degraded).not.toContain('rerank');
     expect(reranked.hits[0]?.id).toBe(imported.documents[1]);
+    expect(reranked.hits.map((h) => h.id)).toContain(imported.documents[0]);
     expect(fake.count('/rerank')).toBe(1);
     expect(Number(store.get("SELECT COUNT(*) n FROM assistant_usage WHERE task_id='task-rerank' AND purpose='rerank'")?.n)).toBe(1);
+
+    // 3. Reranker failure -> preserves original RRF order and records 'rerank' in degraded
+    fake.state.rerankStatus = 503;
+    const failed = await findMemories(
+      { store, retrieval: memory.retrieval, personal: memory.personal },
+      { kind: 'bot', botId: botA, audience: 'private' },
+      '部署步骤',
+    );
+    expect(failed.reranked).toBe(false);
+    expect(failed.degraded).toContain('rerank');
+    expect(failed.hits[0]?.id).toBe(imported.documents[0]);
+
+    // 4. Reranker timeout (> 3 s) -> preserves original RRF order and records 'rerank' in degraded
+    fake.state.rerankStatus = 200;
+    fake.state.rerankDelay = 3_500;
+    const timedOut = await findMemories(
+      { store, retrieval: memory.retrieval, personal: memory.personal },
+      { kind: 'bot', botId: botA, audience: 'private' },
+      '部署流程',
+    );
+    expect(timedOut.reranked).toBe(false);
+    expect(timedOut.degraded).toContain('rerank');
+    expect(timedOut.hits[0]?.id).toBe(imported.documents[0]);
+    fake.state.rerankDelay = 0;
+
+    // 5. Partial rerank scores -> scored items first, unscored items kept at the end in original order
+    const rerankSpy = vi.spyOn(memory.retrieval, 'scoreRerank').mockResolvedValueOnce({ scores: [undefined, 0.1] });
+    try {
+      const partial = await findMemories(
+        { store, retrieval: memory.retrieval, personal: memory.personal },
+        { kind: 'bot', botId: botA, audience: 'private' },
+        '部署步骤 预演',
+      );
+      expect(partial.reranked).toBe(true);
+      expect(partial.hits.map((h) => h.id)).toEqual([imported.documents[1], imported.documents[0]]);
+      expect(partial.hits[0]?.stages).toContain('rerank');
+      expect(partial.hits[1]?.stages).not.toContain('rerank');
+    } finally {
+      rerankSpy.mockRestore();
+    }
   }, 60_000);
 
   it('keeps matter_vectors hashes aligned when a matter page conclusion contains consecutive spaces', async () => {
@@ -760,18 +885,30 @@ describe('unified memory find — ranking parity, cache invalidation, optional r
       }],
     });
     await embedMatterPages(memory.retrieval, () => true);
-    // Keep only piece 0 (joint) and piece 3 (conclusion) so both vector and best depend on the spaced conclusion hash.
+    // Keep only piece 0 (joint) and piece 3 (conclusion) so piece 0's spaced conclusion hash is exercised.
     store.run('DELETE FROM matter_vectors WHERE document_id=? AND piece IN (1, 2)', imported.documents[0]);
-    const result = await findMemories(
+    const withJoint = await findMemories(
       { store, retrieval: memory.retrieval, personal: memory.personal },
       { kind: 'agent', scope: { key: 'nex_bot', others: true }, sessionKey: 'space-hash' },
       'completely-unrelated-query',
     );
-    expect(result.vector).toBe(true);
-    expect(result.hits[0]).toMatchObject({
+    expect(withJoint.vector).toBe(true);
+    expect(withJoint.hits[0]).toMatchObject({
       id: imported.documents[0],
       conclusion: '使用 副本 演练 迁移',
       stages: ['vector', 'best'],
+    });
+    // Also drop piece 0 so ONLY piece 3 (raw spaced conclusion) remains — proving piece 3 itself matches without backfill.
+    store.run('DELETE FROM matter_vectors WHERE document_id=? AND piece=0', imported.documents[0]);
+    const conclusionOnly = await findMemories(
+      { store, retrieval: memory.retrieval, personal: memory.personal },
+      { kind: 'agent', scope: { key: 'nex_bot', others: true }, sessionKey: 'space-hash-3' },
+      'completely-unrelated-query',
+    );
+    expect(conclusionOnly.vector).toBe(true);
+    expect(conclusionOnly.hits[0]).toMatchObject({
+      id: imported.documents[0],
+      stages: ['best'],
     });
   }, 60_000);
 

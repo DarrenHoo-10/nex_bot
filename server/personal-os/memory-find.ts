@@ -27,6 +27,7 @@ export const BOT_FIND_HINT = '看正文：memory.read(documentId="<标识>") 或
 
 const FIND_LIMIT = 5;
 const FIND_EMBED_TIMEOUT_MS = 600;
+const FIND_RERANK_TIMEOUT_MS = 3_000;
 const FIND_RERANK_TOP = 20;
 /** Between equally good matches the project at hand wins; a clearly better one from elsewhere still comes first. */
 const HOME_BOOST = 1.1;
@@ -52,8 +53,6 @@ export type MemoryFindCaller =
 export interface MemoryFindOptions {
   /** Max returned hits (default 5, capped at 5). */
   limit?: number;
-  /** Optional top-20 rerank using Retrieval's configured reranker (default false; for offline comparison). */
-  rerank?: boolean;
   signal?: AbortSignal;
 }
 
@@ -884,8 +883,7 @@ export function denseRanks(store: CoreStore, docs: FindCandidate[], model: strin
     }
   }
 
-  // 2. Automatic memories & episodes: existing memory_vectors (joint AND best filled from the same vector so they
-  //    do not lose a full RRF channel compared to multi-piece matter pages).
+  // 2. Automatic memories & episodes: existing memory_vectors (joint only; `findMemories` fills missing `best` uniformly).
   for (const kind of ['memory', 'episode'] as const) {
     const bucket = docs.filter((d) => d.kind === kind);
     if (!bucket.length) continue;
@@ -900,10 +898,8 @@ export function denseRanks(store: CoreStore, docs: FindCandidate[], model: strin
       const v = unpackVector(row.vector, dims);
       if (!v) continue;
       queries.forEach((query, index) => {
-        const { joint, best } = scores[index]!;
-        const dot = dotWith(v, query);
-        joint.set(doc.key, dot);
-        best.set(doc.key, dot);
+        const { joint } = scores[index]!;
+        joint.set(doc.key, dotWith(v, query));
       });
     }
   }
@@ -963,8 +959,9 @@ export function embedQueryVectors(
 
 /**
  * Unified memory lookup shared by coding Agents (`nex find` / `nex memory recall`) and NexBot Bots (`memory.search`).
- * Both callers share the same candidate collection, bigram BM25 + dual-channel dense RRF (k=30) ranking, lazy
- * post-ranking source validity verification, optional top-20 rerank (`options.rerank`), and summary-only output (max 5).
+ * Both callers share the same candidate collection, bigram BM25 + dual-channel dense RRF (k=30) ranking (filling
+ * missing `best` from `joint` for whole-vector items), lazy post-ranking source validity verification, default top-20
+ * rerank when a reranker is configured (3 s timeout), and summary-only output (max 5).
  */
 export async function findMemories(
   deps: { store: CoreStore; retrieval: Retrieval; personal?: AssistantMemory },
@@ -1008,12 +1005,21 @@ export async function findMemories(
   // 2. Re-read live visibility and versions after the network wait.
   const { candidates, pages } = collectCandidates(store, personal, caller);
   const scores = dense && trimmed ? denseRanks(store, candidates, dense.model, dense.vectors) : [];
+  // Any candidate with only a whole-item vector (bot docs, un-segmented notes, memories, episodes) fills `best` from `joint`
+  // so it does not lose a full RRF channel compared to segmented matter pages.
+  if (scores[0]) {
+    const { joint, best } = scores[0];
+    for (const [key, score] of joint) {
+      if (!best.has(key)) best.set(key, score);
+    }
+  }
   const vector = scores.some(({ joint, best }) => joint.size + best.size > 0);
   if (dense && !vector) degraded.push('embedding_pending');
   const ranked = trimmed ? scoreCandidates(store, candidates, homeProjectKey, trimmed, scores[0]) : [];
 
-  // 3. Lazy post-ranking validity verification (and optional top-20 rerank).
-  const targetCount = options.rerank ? FIND_RERANK_TOP : limit;
+  // 3. Lazy post-ranking validity verification and default top-20 rerank when configured (3 s timeout).
+  const rerankEnabled = Boolean(trimmed && retrieval.config.rerank() && !looksSecret(trimmed));
+  const targetCount = rerankEnabled ? FIND_RERANK_TOP : limit;
   const validated: RankedCandidate[] = [];
   for (const entry of ranked) {
     if (validated.length >= targetCount) break;
@@ -1023,52 +1029,58 @@ export async function findMemories(
     validated.push(entry);
   }
 
+  const revalidate = (entries: RankedCandidate[]): RankedCandidate[] => {
+    const liveMap = new Map(collectCandidates(store, personal, caller).candidates.map((c) => [c.key, c]));
+    return entries.filter(({ doc }) => {
+      const live = liveMap.get(doc.key);
+      if (!live || live.cacheStamp !== doc.cacheStamp) return false;
+      if (live.kind === 'memory') {
+        return Boolean(personal && personal.isMemoryValid(live.validationBotId!, live.rawRow!));
+      }
+      return true;
+    });
+  };
+
   let reranked = false;
   let finalEntries = validated;
-  if (options.rerank && validated.length && !options.signal?.aborted) {
+  if (rerankEnabled && validated.length && !options.signal?.aborted) {
+    const rerankTimeout = AbortSignal.timeout(FIND_RERANK_TIMEOUT_MS);
+    const rerankSignal = options.signal ? AbortSignal.any([rerankTimeout, options.signal]) : rerankTimeout;
     try {
       const documents = validated.map((entry) =>
         clipTokens(`${entry.doc.title}\n${entry.doc.conclusion}\n${entry.doc.body}`, RERANK_DOC_TOKENS),
       );
-      const scored = await retrieval.scoreRerank(trimmed, documents, {
-        botId: billingBotId,
-        taskId: caller.kind === 'bot' ? caller.taskId : undefined,
-        signal: options.signal,
-      });
+      const scored = await withDeadline(
+        retrieval.scoreRerank(trimmed, documents, {
+          botId: billingBotId,
+          taskId: caller.kind === 'bot' ? caller.taskId : undefined,
+          signal: rerankSignal,
+        }),
+        FIND_RERANK_TIMEOUT_MS,
+      );
       if (scored) {
-        const liveMap = new Map(collectCandidates(store, personal, caller).candidates.map((c) => [c.key, c]));
-        finalEntries = validated
-          .map((entry, index) => ({ entry, index, rerankScore: scored.scores[index] }))
-          .filter(({ entry }) => {
-            const live = liveMap.get(entry.doc.key);
-            if (!live || live.cacheStamp !== entry.doc.cacheStamp) return false;
-            if (live.kind === 'memory') {
-              return Boolean(personal && personal.isMemoryValid(live.validationBotId!, live.rawRow!));
-            }
-            return true;
-          })
-          .sort((a, b) => {
-            const sa = a.rerankScore ?? -Infinity, sb = b.rerankScore ?? -Infinity;
-            return sa !== sb ? sb - sa : a.index - b.index;
-          })
-          .map(({ entry, rerankScore }) => ({
-            ...entry,
-            score: rerankScore ?? entry.score,
-            stages: rerankScore !== undefined ? [...entry.stages, 'rerank'] : entry.stages,
-          }));
+        finalEntries = revalidate(
+          validated
+            .map((entry, index) => {
+              const raw = scored.scores[index];
+              const rerankScore = typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+              return { entry, index, rerankScore };
+            })
+            .sort((a, b) => {
+              const sa = a.rerankScore ?? -Infinity, sb = b.rerankScore ?? -Infinity;
+              return sa !== sb ? sb - sa : a.index - b.index;
+            })
+            .map(({ entry, rerankScore }) => ({
+              ...entry,
+              score: rerankScore ?? entry.score,
+              stages: rerankScore !== undefined ? [...entry.stages, 'rerank'] : entry.stages,
+            })),
+        );
         reranked = true;
       }
     } catch {
       degraded.push('rerank');
-      const liveMap = new Map(collectCandidates(store, personal, caller).candidates.map((c) => [c.key, c]));
-      finalEntries = validated.filter(({ doc }) => {
-        const live = liveMap.get(doc.key);
-        if (!live || live.cacheStamp !== doc.cacheStamp) return false;
-        if (live.kind === 'memory') {
-          return Boolean(personal && personal.isMemoryValid(live.validationBotId!, live.rawRow!));
-        }
-        return true;
-      });
+      finalEntries = revalidate(validated);
     }
   }
 
