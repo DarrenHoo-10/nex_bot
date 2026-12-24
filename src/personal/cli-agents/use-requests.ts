@@ -2,7 +2,7 @@
 // first HTTP read, and what this page answered.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CliAnswerDecision, CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
-import { dismissRequests, dropOpen, EMPTY_STORE, markAnswered, mergePending, nextExpiry, resolveRequest, setPending, type RequestStore } from "./requests";
+import { dismissRequests, dropOpen, EMPTY_STORE, inferRequestGone, markAnswered, mergePending, nextExpiry, resolveRequest, setPending, type RequestStore } from "./requests";
 import { answerRequest, CliApiError, fetchSnapshot } from "./api";
 import type { CliStream } from "./stream";
 import { WAITING_CLI_SYNC_EVENT } from "./use-waiting-queue";
@@ -23,11 +23,12 @@ export function useCliRequests(stream: CliStream) {
   // stream. Retire just that issuance so returning to the pane cannot resubmit it.
   useEffect(() => {
     const sync = (event: Event) => {
-      const detail = (event as CustomEvent<Pick<CliRequestView, "key" | "id" | "createdAt">>).detail;
+      const detail = (event as CustomEvent<Pick<CliRequestView, "key" | "id" | "createdAt"> & { inferredGone?: boolean }>).detail;
       if (!detail?.id) return;
       setStore(current => {
         const issue = current.get(detail.key)?.find(row => row.view.id === detail.id && row.view.createdAt === detail.createdAt);
         if (!issue) return current;
+        if (detail.inferredGone) return inferRequestGone(current, detail.key, detail.id);
         // The async tool can reconcile an unknown answer by reissuing the same ID.
         const by = issue.view.tool === "request_user_input_async" ? "nexbot" : "gone";
         return resolveRequest(current, detail.key, detail.id, by);
@@ -64,6 +65,7 @@ export function useCliRequests(stream: CliStream) {
       if (error instanceof CliApiError && (error.code === "not_found" || error.code === "unknown")) {
         setStore(current => {
           if (issued(current) !== original) return current;
+          if (error.code === "not_found") return inferRequestGone(current, key, id);
           if (error.code === "unknown" && decision === "allow" && id.startsWith("codex-ask:")) {
             return markAnswered(current, key, id, decision, always, "unknown");
           }
@@ -80,24 +82,28 @@ export function useCliRequests(stream: CliStream) {
 // The initial stream sends request frames only for sessions that still have
 // requests. Reconcile missing frames once, without replacing newer pushes.
 export function usePendingRequestKeys(stream: CliStream, replace: (keys: CliSessionKey[], views: CliRequestView[]) => void) {
-  const [pending, setPending] = useState<CliSessionKey[] | null>(null);
+  const [pendingKeys, setPending] = useState<CliSessionKey[] | null>(null);
+  const [exhausted, setExhausted] = useState(false);
+  const retryRef = useRef<() => void>(() => {});
+  const retry = useCallback(() => retryRef.current(), []);
   useEffect(() => {
     let keys: Set<CliSessionKey> | null = null;
     let timer: number | undefined;
     let read: AbortController | undefined;
-    let failed = false;
+    let failures = 0;
+    const retryDelays = [5_000, 15_000];
     const reset = () => {
       window.clearTimeout(timer);
       read?.abort();
       read = undefined;
-      failed = false;
+      failures = 0;
       keys = null;
     };
     const reconcile = async () => {
       if (!keys?.size || read) return;
       const controller = new AbortController();
       read = controller;
-      failed = false;
+      window.clearTimeout(timer);
       try {
         const snapshot = await fetchSnapshot(controller.signal);
         if (controller.signal.aborted || !keys?.size) return;
@@ -105,17 +111,28 @@ export function usePendingRequestKeys(stream: CliStream, replace: (keys: CliSess
         keys.clear();
         setPending([]);
       } catch {
-        if (!controller.signal.aborted) failed = true;
+        if (controller.signal.aborted || !keys?.size) return;
+        const delay = retryDelays[failures++];
+        if (delay === undefined) setExhausted(true);
+        else timer = window.setTimeout(() => void reconcile(), delay);
       } finally {
         if (read === controller) read = undefined;
       }
     };
+    const restart = () => {
+      if (!keys?.size) return;
+      failures = 0;
+      setExhausted(false);
+      void reconcile();
+    };
+    retryRef.current = restart;
     const visible = () => {
-      if (failed && document.visibilityState === "visible") void reconcile();
+      if (document.visibilityState === "visible" && failures) restart();
     };
     const off = stream.on(event => {
       if (event.type === "status" || (event.type === "message" && event.message.type === "list")) {
         reset();
+        setExhausted(false);
         setPending(null);
       } else if (event.type === "message") {
         const msg = event.message;
@@ -138,9 +155,10 @@ export function usePendingRequestKeys(stream: CliStream, replace: (keys: CliSess
     document.addEventListener("visibilitychange", visible);
     return () => {
       reset();
+      retryRef.current = () => {};
       off();
       document.removeEventListener("visibilitychange", visible);
     };
   }, [stream, replace]);
-  return pending;
+  return { pendingKeys, retry: exhausted && pendingKeys?.length ? retry : undefined };
 }

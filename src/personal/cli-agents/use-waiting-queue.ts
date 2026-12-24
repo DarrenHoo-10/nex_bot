@@ -51,6 +51,7 @@ export interface LiveAgentWaitingFeed {
   synced: boolean;
   closed: string[];
   pendingKeys?: CliSessionKey[];
+  retryWaiting?: () => void;
   scope: string;
   boardWaiting: readonly CliBoardWaitingItem[];
   requests: readonly CliRequestView[];
@@ -230,7 +231,7 @@ function agentIssue(row: CliBoardWaitingItem) {
 function sheetItemOf(entry: WaitingQueueItem, verifiedAgainst?: readonly CliBoardWaitingItem[]) {
   const kind = entry.side === "agent" && entry.boardItem.requestKind;
   return {
-    id: entry.id, createdAt: entry.since, entry, verifiedAgainst, lookup: entry.since === UNKNOWN_ISSUE_TIME,
+    id: entry.id, createdAt: entry.since, entry, verifiedAgainst, verified: !!verifiedAgainst, lookup: entry.since === UNKNOWN_ISSUE_TIME,
     signature: entry.side === "bot" ? botApprovalSignature(entry.approval) : entry.sessionKey,
     inline: entry.canHandleInSheet && kind !== "secret-fill" && kind !== "secret-reveal",
     needsContent: entry.side === "agent" && !!entry.boardItem.requestId
@@ -247,6 +248,7 @@ export interface WaitingQueueController {
   sheetItem: WaitingQueueItem | null;
   sheet: SheetState;
   snapshotFailed: boolean;
+  retryWaiting?: () => void;
   retryContent(): void;
   resetSheet(): void;
   beginSubmit(token: number, guidance: boolean): boolean;
@@ -548,11 +550,19 @@ export function useWaitingQueue({
     setHidden(next);
     refreshRef.current(true);
   }, [scope, account]);
-  const retire = useCallback((item: WaitingQueueItem) => {
-    hide(item.side === "bot" ? approvalIssue(item.approval) : agentIssue(item.boardItem));
+  const retire = useCallback((item: WaitingQueueItem, inferredGone = false) => {
+    if (item.side === "agent" && inferredGone) {
+      // Another device can release its claim. Only drop the stale board row,
+      // never blacklist that issue across authoritative refreshes.
+      const issue = agentIssue(item.boardItem);
+      setAgentData(previous => ({ ...previous, boardWaiting: previous.boardWaiting.filter(row => agentIssue(row) !== issue) }));
+      refreshRef.current(true);
+    } else {
+      hide(item.side === "bot" ? approvalIssue(item.approval) : agentIssue(item.boardItem));
+    }
     if (item.side === "agent") {
       window.dispatchEvent(new CustomEvent(WAITING_CLI_SYNC_EVENT, {
-        detail: { key: item.sessionKey, id: item.boardItem.requestId, createdAt: item.since },
+        detail: { key: item.sessionKey, id: item.boardItem.requestId, createdAt: item.since, inferredGone },
       }));
     }
   }, [hide]);
@@ -659,7 +669,7 @@ export function useWaitingQueue({
     const target = sheetItemOf(entry);
     const existing = targets.find(row => sameIssue(row, target));
     const item = existing ?? target;
-    if (!existing && entry.side === "agent" && entry.boardItem.requestId && !showingAgent && !boardComplete) {
+    if (!existing && entry.side === "agent" && entry.boardItem.requestId) {
       item.lookup = true;
       item.needsContent = true;
     }
@@ -691,7 +701,7 @@ export function useWaitingQueue({
   };
   const finishSubmit = (token: number, result: SubmitResult, discuss = false) => {
     if (!sheetItem || !machine.finish(token, result)) return false;
-    if (result === "submitOk" || result === "submitGone" || result === "submitUncertain") retire(sheetItem);
+    if (result === "submitOk" || result === "submitGone" || result === "submitUncertain") retire(sheetItem, result === "submitGone");
     if (result === "submitOk") {
       if (!queue.items.some(row => row.id !== sheetItem.id)) showTransientNotice({ kind: "done" });
       if (discuss) send({ type: "dismiss" });
@@ -727,6 +737,7 @@ export function useWaitingQueue({
   return {
     ...queue, trayItem, sheet, sheetOpen: sheet.open, sheetItem, transientNotice, approvals,
     openSheet, openBoardItem, openRequestItem, beginSubmit, finishSubmit, workspaceChanged,
+    retryWaiting: sheetItem?.side === "agent" && live?.pendingKeys?.includes(sheetItem.sessionKey) ? live.retryWaiting : undefined,
     snapshotFailed: sheet.open && failedToken === sheet.token,
     retryContent: () => { setFailedToken(undefined); retry(n => n + 1); },
     resetSheet: () => { openerRef.current = null; send({ type: "scope" }); },

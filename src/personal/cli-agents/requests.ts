@@ -18,6 +18,8 @@ const closedShowMs = (record: RequestRecord) => record.by === "timeout" ? Infini
 export interface RequestRecord {
   view: CliRequestView;
   closed: boolean;
+  /** A local not_found can be reversed by the next authoritative request list. */
+  inferredGone?: boolean;
   /** what this page answered, when it was this page */
   decision?: CliAnswerDecision;
   /** Local HTTP receipt, independent of the request.resolved push. */
@@ -61,7 +63,9 @@ function reissued(record: RequestRecord, view: CliRequestView): boolean {
  * A closed card requires an explicit reissue. */
 export function setPending(store: RequestStore, key: CliSessionKey, views: readonly CliRequestView[]): RequestStore {
   const current = store.get(key) ?? [];
-  const closed = current.filter((record) => record.closed && !views.some(view => reissued(record, view)));
+  const closed = current.filter(record => record.closed && !views.some(view =>
+    reissued(record, view) || (record.inferredGone && view.key === key && view.id === record.view.id
+      && view.createdAt >= record.view.createdAt)));
   const seen = new Set(closed.map((record) => record.view.id));
   const open = views.filter((view) => !seen.has(view.id) && view.key === key).map((view) => ({ view, closed: false }) as RequestRecord);
   const combined = [...closed, ...open];
@@ -108,7 +112,7 @@ export function dropOpen(store: RequestStore): RequestStore {
   return changed ? next : store;
 }
 
-function close(store: RequestStore, key: CliSessionKey, id: string, patch: Pick<RequestRecord, "by" | "decision" | "always" | "outcome">): RequestStore {
+function close(store: RequestStore, key: CliSessionKey, id: string, patch: Pick<RequestRecord, "by" | "decision" | "always" | "outcome" | "inferredGone">): RequestStore {
   const current = store.get(key);
   // The WebSocket close often arrives before the HTTP receipt.
   const record = current?.find(entry => entry.view.id === id && (!entry.closed ||
@@ -118,8 +122,15 @@ function close(store: RequestStore, key: CliSessionKey, id: string, patch: Pick<
   return put(store, key, [...rest, { ...record, closed: true, closedAt: Date.now(), ...patch }]);
 }
 
+export function inferRequestGone(store: RequestStore, key: CliSessionKey, id: string): RequestStore {
+  return close(store, key, id, { by: "gone", inferredGone: true });
+}
+
 export function resolveRequest(store: RequestStore, key: CliSessionKey, id: string, by: CliRequestResolvedBy): RequestStore {
   const record = store.get(key)?.find((entry) => entry.view.id === id);
+  if (record?.inferredGone) {
+    return put(store, key, store.get(key)!.map(row => row === record ? { ...row, by, inferredGone: false } : row));
+  }
   // an answer from this page already said who closed it and with what
   if (record?.closed) return store;
   return close(store, key, id, { by });

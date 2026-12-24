@@ -4428,7 +4428,7 @@
     --action-border: transparent;
     background: var(--action-surface);
   }
-  .na-stage .cli-app .cli-request-actions.na-island-pill button.conversation-action:disabled {
+  .na-stage .cli-app .cli-request-actions.na-island-pill button.conversation-action:is(:disabled, [aria-disabled="true"]) {
     opacity: 0.42;
     cursor: not-allowed;
   }

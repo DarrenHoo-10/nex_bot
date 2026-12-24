@@ -261,7 +261,8 @@
   transition: color 120ms var(--ease-out), background-color 120ms var(--ease-out);
 }
 .na-stage .cli-app .na-ask-nav:hover:enabled { background: var(--na-hover); color: var(--na-ink); }
-.na-stage .cli-app .na-ask-nav:disabled { opacity: 0.3; cursor: default; }
+.cli-request button[aria-disabled="true"], .plan-card button[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.na-stage .cli-app .na-ask-nav:is(:disabled, [aria-disabled="true"]) { opacity: 0.3; cursor: default; }
 .na-stage .cli-app .na-ask .na-island-q-step {
   /* inline, not flex: a flex box would drop the spaces around "/" */
   display: inline-block;

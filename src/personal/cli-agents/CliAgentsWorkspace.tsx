@@ -129,6 +129,7 @@ interface SelectedSessionPaneHostProps {
   launching: ReturnType<typeof useLaunches>["launches"][number] | null | undefined;
   statusConnected: boolean;
   waitingSynced: boolean;
+  retryWaiting?: () => void;
   dark: boolean;
   paneVisible: boolean;
   transcriptPaneVisible: boolean;
@@ -309,6 +310,7 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
       session={paneSession}
       attention={paneAttention}
       waitingSynced={props.waitingSynced}
+      retryWaiting={props.retryWaiting}
       bots={bots}
       onOpenBot={onOpenBot}
       onCancelDispatch={onCancelDispatch}
@@ -1191,7 +1193,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   // A fresh list clears open cards before its per-session request frames.
   // Until this connection's attention and corresponding frames arrive, an
   // empty store cannot establish that another device answered.
-  const pendingKeys = usePendingRequestKeys(stream, requests.replacePending);
+  const {pendingKeys, retry: retryWaiting} = usePendingRequestKeys(stream, requests.replacePending);
   const waitingSynced = status === "open" && serverLoaded && pendingKeys !== null;
   const lastSentLiveFeedSigRef = useRef("");
   const onLiveWaitingChangeRef = useRef(onLiveWaitingChange);
@@ -1216,7 +1218,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     });
     const closed: string[] = [];
     for (const records of requests.store.values()) {
-      for (const record of records) if (record.closed) closed.push("request:" + record.view.id);
+      for (const record of records) if (record.closed && !record.inferredGone) closed.push("request:" + record.view.id);
     }
     const waitingKeys = new Set<CliSessionKey>(boardWaiting.map((item) => item.sessionKey));
     const waitingRequests = livePendingRequests
@@ -1244,11 +1246,11 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       devices: waitingDevices,
       workbenchTitles: waitingTitles,
     });
-    const sig = JSON.stringify([scope, signature, waitingSynced, pendingKeys, closed, waitingRequests.map(row => row.createdAt)]);
+    const sig = JSON.stringify([scope, signature, waitingSynced, pendingKeys, !!retryWaiting, closed, waitingRequests.map(row => row.createdAt)]);
     if (sig === lastSentLiveFeedSigRef.current) return;
     lastSentLiveFeedSigRef.current = sig;
     publish({
-      synced: waitingSynced, pendingKeys: pendingKeys ?? [], closed,
+      synced: waitingSynced, pendingKeys: pendingKeys ?? [], retryWaiting, closed,
       scope,
       boardWaiting,
       requests: waitingRequests,
@@ -1256,7 +1258,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       devices: waitingDevices,
       workbenchTitles: waitingTitles,
     });
-  }, [active, sidebarList, loaded, accountScope, livePendingRequests, sessions, devices, attention, liveWorkbench, requests.now, requests.store, waitingSynced, pendingKeys]);
+  }, [active, sidebarList, loaded, accountScope, livePendingRequests, sessions, devices, attention, liveWorkbench, requests.now, requests.store, waitingSynced, pendingKeys, retryWaiting]);
   useEffect(() => () => {
     if (lastSentLiveFeedSigRef.current !== "") {
       lastSentLiveFeedSigRef.current = "";
@@ -1549,6 +1551,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   launching={launching}
                   statusConnected={status === "open"}
                   waitingSynced={waitingSynced && !pendingKeys?.includes(launching?.target ?? paneSession.key)}
+                  retryWaiting={pendingKeys?.includes(launching?.target ?? paneSession.key) ? retryWaiting : undefined}
                   dark={dark}
                   paneVisible={paneVisible}
                   transcriptPaneVisible={transcriptPaneVisible}
@@ -1690,6 +1693,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                       }}
                       requests={requests.store.get(side.key)}
                       waitingSynced={waitingSynced && !pendingKeys?.includes(side.key)}
+                      retryWaiting={pendingKeys?.includes(side.key) ? retryWaiting : undefined}
                       now={requests.now}
                       onAnswer={(id, d, a, al) => answer(side.key, id, d, a, al)}
                       onDismissRequests={(ids) => requests.dismiss(side.key, ids)}

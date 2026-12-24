@@ -438,7 +438,7 @@
     justify-content: center;
   }
 
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-step-btn:disabled {
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-step-btn:is(:disabled, [aria-disabled="true"]) {
     opacity: 0.35;
   }
 
@@ -546,7 +546,7 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-act:active:not(:disabled) {
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-act:active:not(:is(:disabled, [aria-disabled="true"])) {
     opacity: 0.75;
   }
 
@@ -560,8 +560,8 @@
     color: var(--primary-foreground);
   }
 
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-act:disabled,
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-opt:disabled {
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-act:is(:disabled, [aria-disabled="true"]),
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-opt:is(:disabled, [aria-disabled="true"]) {
     opacity: 0.45;
     cursor: default;
   }
@@ -605,7 +605,7 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-opt:active:not(:disabled) {
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-opt:active:not(:is(:disabled, [aria-disabled="true"])) {
     opacity: 0.75;
   }
 
@@ -695,7 +695,7 @@
     font-weight: 600;
   }
 
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-custom-send:disabled {
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-custom-send:is(:disabled, [aria-disabled="true"]) {
     opacity: 0.45;
   }
 
@@ -743,7 +743,7 @@
     white-space: nowrap;
   }
 
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-more-menu button:active:not(:disabled) {
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-more-menu button:active:not(:is(:disabled, [aria-disabled="true"])) {
     background: var(--sheet-inset);
   }
 
@@ -766,11 +766,11 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-links button:active:not(:disabled) {
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-links button:active:not(:is(:disabled, [aria-disabled="true"])) {
     opacity: 0.7;
   }
 
-  .na-stage .cli-app .is-mobile-sheet .na-sheet-links button:disabled {
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-links button:is(:disabled, [aria-disabled="true"]) {
     opacity: 0.4;
   }
 

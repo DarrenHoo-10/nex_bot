@@ -1,3 +1,4 @@
+import { approvalButton } from "../ui/overlay";
 // Lazy-loaded mobile "等你处理" bottom sheet shared across WaitingTray,
 // mobile TaskBoard waiting rows, and Android notification taps.
 // Reuses RequestCard for Agent requests and existing /api/approvals rules for Bot approvals.
@@ -175,7 +176,7 @@ function BotApprovalSheet({
           <button
             type="button"
             className="na-sheet-act is-no"
-            disabled={!!busy || locked}
+            {...approvalButton(!!busy || locked)}
             onClick={() => void submit("deny")}
           >
             {busy === "deny" ? "拒绝中…" : "拒绝"}
@@ -183,7 +184,7 @@ function BotApprovalSheet({
           <button
             type="button"
             className="na-sheet-act is-yes"
-            disabled={!!busy || locked}
+            {...approvalButton(!!busy || locked)}
             onClick={() => void submit("allow")}
           >
             {busy === "allow" ? "允许中…" : "允许一次"}
@@ -191,11 +192,11 @@ function BotApprovalSheet({
         </div>
 
         <div className="na-sheet-links">
-          <button type="button" disabled={!!busy} onClick={onSnooze}>稍后</button>
+          <button type="button" {...approvalButton(!!busy)} onClick={onSnooze}>稍后</button>
           <button type="button" onClick={() => { onClose(); onOpenBot(item.botId); }}>打开对话</button>
-          <button type="button" disabled={!!busy || locked} onClick={() => void submit("discuss")}>先聊两句</button>
+          <button type="button" {...approvalButton(!!busy || locked)} onClick={() => void submit("discuss")}>先聊两句</button>
           {!item.rememberDisabled ? (
-            <button type="button" disabled={!!busy || locked} onClick={() => void submit("remember")}>
+            <button type="button" {...approvalButton(!!busy || locked)} onClick={() => void submit("remember")}>
               {busy === "remember" ? "处理中…" : "始终允许"}
             </button>
           ) : null}
@@ -334,7 +335,7 @@ export default function WaitingSheet({
   queue, dark, bots, onOpenCliSession, onOpenBot, onReloadBotState,
 }: WaitingSheetProps) {
   const { sheet, sheetItem: item, closeSheet: onClose } = queue;
-  const locked = useSheetLock(sheet);
+  const locked = useSheetLock(sheet, !queue.retryWaiting);
   if (!sheet.open || !item) return null;
   const { token, status } = sheet;
   const remainingLabel = formatWaitingRemainingLabel(queue.items.length, queue.truncated);
@@ -381,6 +382,7 @@ export default function WaitingSheet({
           if (success && discuss) onOpenCliSession(item.sessionKey);
         }}
         sheetContext={{
+          retryWaiting: queue.retryWaiting,
           who: item.title, meta: item.meta, remainingLabel, heading: item.sheetTitle,
           locked, fullViewport: true, onClose, onSnooze, onOpenSession: onOpenTarget,
         }}

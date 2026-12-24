@@ -7,12 +7,13 @@ export interface SheetItem {
   needsContent: boolean;
   signature?: string;
   lookup?: boolean;
+  verified?: boolean;
 }
 export type SheetStatus = "loading" | "ready" | "submitting" | "uncertain" | "elsewhere" | "gone";
 export type SheetState =
   | { open: false; token?: number }
   | { open: true; token: number; item: SheetItem; status: SheetStatus; readyAt?: number;
-      closed?: boolean; until?: number; unknown?: boolean; guidance?: boolean };
+      closed?: boolean; confirmed?: boolean; until?: number; unknown?: boolean; guidance?: boolean };
 export type SheetEvent =
   | { type: "open"; item: SheetItem; at: number }
   | { type: "queue"; items: SheetItem[]; synced: boolean; closed: string[]; at: number }
@@ -58,14 +59,30 @@ export function reduceSheet(state: SheetState, event: SheetEvent, queue: SheetIt
       if (current && !sameIssue(current, state.item)) {
         return current.createdAt >= state.item.createdAt ? show(current, token + 1, event.at) : state;
       }
-      const closed = event.closed.includes(state.item.id) || (event.synced && !current);
-      if (state.status === "submitting") return closed && !state.closed ? { ...state, closed: true } : state;
+      const confirmed = event.closed.includes(state.item.id);
+      const closed = confirmed || (event.synced && !current);
+      if (state.status === "submitting") {
+        if (confirmed && !state.confirmed) return { ...state, closed: true, confirmed: true };
+        return closed && !state.closed ? { ...state, closed: true } : state;
+      }
       if (closed) {
         if (state.unknown) return { ...state, status: "uncertain", closed: true };
-        if (state.status === "elsewhere") return state;
-        return { ...state, status: "elsewhere", until: event.at + 1000 };
+        if (state.status === "elsewhere") {
+          if (confirmed && !state.confirmed) return { ...state, confirmed: true };
+          // After not_found, disregard the old list until it drops the row.
+          // A later list may restore it unless request.resolved was received.
+          if (!state.confirmed && state.closed && !current) return { ...state, closed: false };
+          return state;
+        }
+        return { ...state, status: "elsewhere", confirmed, until: event.at + 1000 };
       }
-      if (current && state.status === "elsewhere" && !state.closed) return show(current, token + 1, event.at);
+      // A partial reconnect is not a close. Keep the mounted card and its
+      // selection, but start a fresh action delay when its issue returns.
+      if (state.status === "ready" && !state.item.verified) {
+        if (!current && state.readyAt !== undefined) return { ...state, readyAt: undefined };
+        if (current && state.readyAt === undefined) return { ...state, item: current, readyAt: event.at };
+      }
+      if (current && state.status === "elsewhere" && !state.closed && !state.confirmed) return show(current, token + 1, event.at);
       if (current && state.status === "loading" && !current.needsContent) {
         return show(current, token, event.at);
       }

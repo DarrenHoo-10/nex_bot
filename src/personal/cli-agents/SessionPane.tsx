@@ -58,6 +58,7 @@ export interface SessionPaneProps extends DispatchActions {
   requests?: readonly RequestRecord[];
   now?: number;
   waitingSynced?: boolean;
+  retryWaiting?: () => void;
   onAnswer?(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
   /** persists dismissal of lapsed cards in the workspace store across session switches */
   onDismissRequests?(ids: readonly string[]): void;
@@ -146,7 +147,7 @@ function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessio
   return <TeamPanel runs={runs} {...props} devices={props.devices ?? liveDevices ?? undefined} />;
 }
 
-function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, waitingSynced = true, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, waitingSynced = true, retryWaiting, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -337,12 +338,12 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const isModalRequest = (record: RequestRecord) =>
     cardState(record, now) === "pending" && record.view.kind !== "secret-fill" && record.view.kind !== "secret-reveal";
   const phone = usePhoneWidth();
-  const sessionItems = pendingCards.map(record => ({
+  const sessionItems = (waitingSynced ? pendingCards : []).map(record => ({
     id: record.view.id, createdAt: record.view.createdAt, record,
     inline: isModalRequest(record), needsContent: false,
   }));
   const modal = useSheetMachine(session.key, sessionItems, () => waitingSynced,
-    requests.filter(record => record.closed).map(record => record.view.id), true);
+    requests.filter(record => record.closed && !record.inferredGone).map(record => record.view.id), true);
   const { state: sheet, send: sendSheet } = modal;
   const sheetStatus = sheet.open ? sheet.status : null;
   const liveModalCard = modal.item
@@ -351,13 +352,13 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const activeModalCard = sheetStatus === "submitting"
     ? modal.item?.record
     : sheetStatus === "ready"
-      ? liveModalCard
+      ? liveModalCard ?? modal.item?.record
       : undefined;
   const inlineCards = visibleCards.filter(record => !isModalRequest(record));
   const modalKey = String(sheet.token);
   const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
   const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === modalKey));
-  const locked = useSheetLock(sheet, paneVisible && !modalMinimized);
+  const locked = useSheetLock(sheet, paneVisible && !modalMinimized && waitingSynced && !!liveModalCard);
   // A hidden pane or the terminal view must not take the focus, Esc or the Android back press.
   const uncertainVisible = sheetStatus === "uncertain" && paneVisible && !inTerminal;
   const dismissUncertain = useCallback(() => {
@@ -1078,6 +1079,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
               onExpand={() => setMinimizedRequestId(null)}
               sheetContext={{
                 locked,
+                retryWaiting,
                 paneVisible,
                 who: heading,
                 meta: formatAgentSessionMeta(session, device),
