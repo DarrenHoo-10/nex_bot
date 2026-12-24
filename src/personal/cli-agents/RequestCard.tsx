@@ -20,7 +20,7 @@ import { diffFile, parsePatch, type DiffFile } from "../ui/text-diff";
 import { toolEdits } from "../../../shared/cli-tool-edits";
 import { cliErrorText, CliApiError } from "./api";
 import { usePhoneWidth } from "./use-phone-width";
-import { formatAgentSheetTitle, parsePermissionDetail, type ParsedPermissionDetail } from "./waiting-queue";
+import { formatAgentSheetTitle, parsePermissionDetail, splitQuestionHeading, type ParsedPermissionDetail } from "./waiting-queue";
 import {
   answersComplete,
   answersFor,
@@ -145,18 +145,16 @@ export function PermissionDetailBody({
     <>
       {hasStructuredEdits ? (
         <>
-          {fileOps.length > 0 ? (
-            <div className="na-sheet-file-ops">
-              {fileOps.map((op, idx) => (
-                <div key={idx} className={`na-sheet-file-op is-${op.kind}`}>{op.label}</div>
-              ))}
-            </div>
-          ) : null}
-          {effectiveDiffs && effectiveDiffs.length > 0 ? (
-            <div className="na-sheet-diff-wrap">
-              {effectiveDiffs.map((file, index) => <DiffBlock key={index} file={file} />)}
-            </div>
-          ) : null}
+          <div className="na-sheet-diff-wrap">
+            {fileOps.length > 0 ? (
+              <div className="na-sheet-file-ops">
+                {fileOps.map((op, idx) => (
+                  <div key={idx} className={`na-sheet-file-op is-${op.kind}`}>{op.label}</div>
+                ))}
+              </div>
+            ) : null}
+            {effectiveDiffs?.map((file, index) => <DiffBlock key={index} file={file} />)}
+          </div>
           {editAnalysis?.incomplete && editAnalysis.rawFallback ? (
             <pre className="na-sheet-code">{editAnalysis.rawFallback}</pre>
           ) : null}
@@ -1143,7 +1141,8 @@ export function RequestCard({
     const isTerminalPrompt = view.tool === "TerminalPrompt";
     const isSingleInstant = !multiQ && !isTerminalPrompt && Boolean(entry) && entry!.multiSelect !== true && entry!.options.length > 0;
     const allowOther = Boolean(entry && !isTerminalPrompt && entry.allowOther !== false);
-    const heading = entry?.question || view.summary || "Agent 提问";
+    const qHeading = splitQuestionHeading(entry?.question || view.summary || "Agent 提问");
+    const heading = qHeading.title || "Agent 提问";
     const whoName = sheetContext?.who || "Agent 会话";
     const customText = other[currentStep] ?? "";
     const showCustomBox = Boolean(entry && (entry.options.length === 0 || customOpen));
@@ -1198,6 +1197,13 @@ export function RequestCard({
                 </div>
               ) : null}
             </div>
+            {qHeading.subtitles.length > 0 ? (
+              <div className="na-sheet-q-sub">
+                {qHeading.subtitles.map((line, idx) => (
+                  <div key={idx} className={`na-sheet-q-subline${line.isPath ? " is-path" : ""}`}>{line.text}</div>
+                ))}
+              </div>
+            ) : null}
 
             <div className="na-sheet-body">
               {entry && entry.options.length > 0 ? (
@@ -1276,15 +1282,7 @@ export function RequestCard({
             ) : (
               <>
                 {!isSingleInstant ? (
-                  <div className="na-sheet-two">
-                    <button
-                      type="button"
-                      className="na-sheet-act is-no"
-                      disabled={!!busy || locked}
-                      onClick={() => void run("deny")}
-                    >
-                      {busy === "deny" ? "拒绝中…" : "拒绝"}
-                    </button>
+                  <div className="na-sheet-single">
                     {multiQ && !isLast ? (
                       <button
                         type="button"
@@ -1292,7 +1290,7 @@ export function RequestCard({
                         disabled={!!busy || locked || !canAdvance}
                         onClick={() => goTo(currentStep + 1)}
                       >
-                        {entry?.optional && !currentAnswered ? "跳过本题" : "继续"}
+                        {entry?.optional && !currentAnswered ? "跳过本题" : "下一题"}
                       </button>
                     ) : (
                       <button
@@ -1345,7 +1343,7 @@ export function RequestCard({
                         >
                           跳过
                         </button>
-                        {isSingleInstant ? (
+                        {!isTerminalPrompt ? (
                           <button
                             type="button"
                             role="menuitem"
