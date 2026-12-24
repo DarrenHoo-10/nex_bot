@@ -94,7 +94,7 @@
 .processing-message .nb-processing-row{display:inline-flex;align-items:center;gap:10px;min-width:0;max-width:100%;padding:6px 2px}
 .processing-message .nb-processing-cmd-viewport{position:relative;flex:0 1 auto;min-width:0;max-width:min(420px,calc(100vw - 110px));padding-right:18px;box-sizing:border-box;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,#000 0%,#000 calc(100% - 20px),transparent 100%);mask-image:linear-gradient(90deg,#000 0%,#000 calc(100% - 20px),transparent 100%)}
 .processing-message .nb-processing-cmd.processing-caption,
-.rk-workspace .processing-message .nb-processing-cmd.processing-caption{display:block;margin:0;white-space:nowrap;overflow:hidden;font-size:13px;font-weight:450;line-height:1.45;letter-spacing:.005em;color:transparent;background:linear-gradient(105deg,color-mix(in srgb,var(--muted-foreground,var(--muted,#647087)) 88%,transparent) 0%,color-mix(in srgb,var(--muted-foreground,var(--muted,#647087)) 88%,transparent) 38%,var(--foreground,var(--bt-fg,#171b24)) 50%,color-mix(in srgb,var(--muted-foreground,var(--muted,#647087)) 88%,transparent) 62%,color-mix(in srgb,var(--muted-foreground,var(--muted,#647087)) 88%,transparent) 100%);background-size:260% 100%;background-position:130% 0;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:nb-cmd-shimmer 2.4s linear infinite,nb-cmd-enter 180ms cubic-bezier(.22,1,.36,1) both;will-change:opacity,transform,background-position}
+.rk-workspace .processing-message .nb-processing-cmd.processing-caption{display:block;margin:0;white-space:nowrap;overflow:hidden;font-size:13px;font-weight:400;line-height:1.45;letter-spacing:.005em;color:transparent;background:linear-gradient(105deg,color-mix(in srgb,var(--muted-foreground,var(--muted,#647087)) 88%,transparent) 0%,color-mix(in srgb,var(--muted-foreground,var(--muted,#647087)) 88%,transparent) 38%,var(--foreground,var(--bt-fg,#171b24)) 50%,color-mix(in srgb,var(--muted-foreground,var(--muted,#647087)) 88%,transparent) 62%,color-mix(in srgb,var(--muted-foreground,var(--muted,#647087)) 88%,transparent) 100%);background-size:260% 100%;background-position:130% 0;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:nb-cmd-shimmer 2.4s linear infinite,nb-cmd-enter 180ms cubic-bezier(.22,1,.36,1) both;will-change:opacity,transform,background-position}
 @keyframes nb-cmd-shimmer{0%{background-position:130% 0}100%{background-position:-130% 0}}
 @keyframes nb-cmd-enter{from{opacity:0;transform:translate3d(0,5px,0)}to{opacity:1;transform:translate3d(0,0,0)}}
 @media(prefers-reduced-motion:reduce){.processing-dots>span{animation:none;opacity:.75}.processing-message .nb-processing-cmd.processing-caption,.rk-workspace .processing-message .nb-processing-cmd.processing-caption{animation:none!important;background:none!important;-webkit-background-clip:initial!important;background-clip:initial!important;-webkit-text-fill-color:initial!important;color:var(--muted-foreground,var(--muted,#647087))!important;opacity:1!important;transform:none!important}}
@@ -140,7 +140,7 @@ input:focus, textarea:focus, select:focus, .nb-select-trigger:focus-visible {
 }
 textarea { resize: vertical; line-height: 1.65; }
 h1, h2, p { margin-top: 0; }
-h1 { font-size: 24px; font-weight: 650; letter-spacing: -0.02em; }
+h1 { font-size: 24px; font-weight: 600; letter-spacing: -0.02em; }
 h2 { font-size: 13px; font-weight: 600; }
 p { line-height: 1.68; }
 small, .muted { color: var(--muted); font-size: 12px; }
@@ -235,14 +235,14 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 }
 .brand strong {
   font-size: 17px;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--bt-fg);
 }
 .brand small {
   display: block;
   margin-top: 1px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--bt-fg-4);
 }
 .brand-actions {
@@ -265,13 +265,13 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--bt-fg-3);
   margin-bottom: 8px;
 }
 .ds-dark-toggle {
-  font-size: 11px;
+  font-size: 12px;
   padding: 3px 9px;
   border-radius: 999px;
   background: var(--bt-card-alt);
@@ -303,7 +303,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   flex: none;
 }
 .ds-theme-chip strong { display: block; font-size: 12px; }
-.ds-theme-chip small { display: block; font-size: 10px; }
+.ds-theme-chip small { display: block; font-size: 12px; }
 
 .contact-search {
   display: flex;
@@ -330,8 +330,8 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 10px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   letter-spacing: 0.06em;
   color: var(--bt-fg-4);
   padding: 0 10px 8px;
@@ -341,7 +341,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   color: var(--bt-fg-3);
   padding: 1px 7px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .agents {
@@ -388,7 +388,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 }
 .steward-tag {
   font-style: normal;
-  font-size: 9.5px;
+  font-size: 12px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
@@ -398,7 +398,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 }
 .pin-tag {
   font-style: normal;
-  font-size: 9.5px;
+  font-size: 12px;
   font-weight: 500;
   padding: 1px 6px;
   border-radius: 999px;
@@ -408,7 +408,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 }
 .agents button > div > span {
   display: block;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--bt-fg-4);
   white-space: nowrap;
   overflow: hidden;
@@ -418,10 +418,10 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .agents button > div > span.active-phrase,
 .contact-heading div > span.active-phrase {
   color: var(--accent);
-  font-weight: 550;
+  font-weight: 500;
 }
 .agents button > small { align-self: flex-start; padding-top: 2px; }
-.contact-time { font-size: 10px; color: var(--bt-fg-4); }
+.contact-time { font-size: 12px; color: var(--bt-fg-4); }
 .unread {
   display: inline-grid;
   place-items: center;
@@ -430,7 +430,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   border-radius: 9px;
   background: var(--accent);
   color: white;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 600;
   padding: 0 5px;
 }
@@ -458,7 +458,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   justify-content: center;
   width: 100%;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   padding: 9px 10px;
   border-radius: 11px;
   color: var(--bt-fg-3);
@@ -475,12 +475,12 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   align-items: center;
   gap: 7px;
   color: var(--bt-fg-4);
-  font-size: 11px;
+  font-size: 12px;
   padding: 12px 8px 0;
 }
 .conn-model {
   margin-left: auto;
-  font-size: 10px;
+  font-size: 12px;
   color: var(--bt-fg-3);
   background: var(--bt-card);
   border: 1px solid var(--bt-border);
@@ -506,13 +506,13 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   align-items: center;
   gap: 5px;
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--accent);
   background: var(--accent-soft);
   border: 1px solid rgba(77, 107, 254, 0.24);
   border-radius: 999px;
   padding: 5px 10px 5px 12px;
-  font-weight: 550;
+  font-weight: 500;
   cursor: pointer;
   transition: background 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
 }
@@ -524,7 +524,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .ds-role-badge {
   display: inline-flex;
   align-items: center;
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
@@ -557,9 +557,9 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   gap: 8px;
   margin-bottom: 3px;
 }
-.ds-conv-hero-title strong { font-size: 14px; font-weight: 650; }
+.ds-conv-hero-title strong { font-size: 14px; font-weight: 600; }
 .ds-conv-hero-title span {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--bt-fg-4);
   background: var(--bt-card-alt);
   padding: 1px 8px;
@@ -579,7 +579,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   flex: none;
 }
 .ds-conv-hero-actions button {
-  font-size: 11px;
+  font-size: 12px;
   padding: 5px 10px;
   border-radius: 999px;
   background: var(--bt-card-alt);
@@ -599,8 +599,8 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   max-width: 820px;
 }
 .day-divider span {
-  font-size: 10.5px;
-  font-weight: 550;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--bt-fg-4);
   background: var(--bt-card-alt);
   border: 1px solid var(--bt-border);
@@ -612,15 +612,15 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .message .markdown { -webkit-user-select: text; user-select: text; cursor: text; }
 .notice.model-chooser-notice { display: block; max-height: 60vh; overflow-y: auto; }
 .ds-bot-author {
-  font-size: 11.5px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   margin: 0 0 5px 2px;
 }
 .tool-link {
   border: 0;
   background: transparent;
   padding: 2px 6px;
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--bt-fg-4);
   border-radius: 6px;
   gap: 3px;
@@ -629,7 +629,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   background: var(--bt-card-alt);
   color: var(--accent);
 }
-.processing-caption { display: block; margin: 6px 2px 0; font-size: 11px; }
+.processing-caption { display: block; margin: 6px 2px 0; font-size: 12px; }
 .markdown p { margin-bottom: 8px; }
 .markdown p:last-child { margin: 0; }
 .markdown ul, .markdown ol { padding-left: 20px; line-height: 1.75; }
@@ -659,7 +659,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   margin-top: 14px;
   padding: 3px 11px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 .welcome h1 {
@@ -701,7 +701,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   border-radius: 999px;
   padding: 5px 14px;
   color: var(--bt-fg-3);
-  font-size: 11px;
+  font-size: 12px;
   background: var(--bt-card);
 }
 
@@ -731,7 +731,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   border-radius: 12px;
   background: var(--accent-soft);
   border: 1px solid rgba(77, 107, 254, 0.22);
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--bt-fg-2);
 }
 .task-status-dot {
@@ -742,7 +742,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   flex: none;
 }
 .task-status > span:nth-child(2) { flex: 1; }
-.task-status button { font-size: 11px; padding: 4px 10px; border-radius: 8px; }
+.task-status button { font-size: 12px; padding: 4px 10px; border-radius: 8px; }
 .quote-bar {
   display: flex;
   align-items: center;
@@ -754,7 +754,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   border-radius: 12px;
   background: var(--bt-card-alt);
   border-left: 3px solid var(--accent);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .quote-bar > div { min-width: 0; flex: 1; }
 .quote-bar strong { display: block; color: var(--bt-fg); margin-bottom: 2px; }
@@ -784,7 +784,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .at-menu button.selected, .at-menu button:hover { background: var(--accent-soft); }
 .at-menu button > div { min-width: 0; flex: 1; }
 .at-menu strong { display: block; font-size: 12.5px; }
-.at-menu span { display: block; font-size: 11px; color: var(--bt-fg-4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.at-menu span { display: block; font-size: 12px; color: var(--bt-fg-4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .composer.ds-composer-card {
   display: flex;
@@ -827,7 +827,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   border: 1px solid var(--bt-border);
   background: var(--bt-card-alt);
   color: var(--bt-fg-2);
-  font-size: 11.5px;
+  font-size: 12px;
   padding: 4px 10px;
   border-radius: 999px;
   gap: 4px;
@@ -841,7 +841,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--bt-fg-3);
   padding: 3px 9px;
   border-radius: 999px;
@@ -854,7 +854,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   margin-left: auto;
 }
 .ds-composer-hint {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--bt-fg-4);
 }
 .send {
@@ -878,8 +878,8 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   border: 0;
   background: transparent;
   color: var(--accent);
-  font-size: 11.5px;
-  font-weight: 550;
+  font-size: 12px;
+  font-weight: 500;
   padding: 2px 0;
 }
 .text-button:hover { background: transparent; text-decoration: underline; }
@@ -941,8 +941,8 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   text-align: left;
 }
 .ds-look-label {
-  font-size: 10px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   color: var(--bt-fg-4);
   margin-bottom: 6px;
   text-transform: uppercase;
@@ -954,7 +954,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   margin-bottom: 10px;
 }
 .ds-shape-btn {
-  font-size: 10.5px;
+  font-size: 12px;
   padding: 4px 2px;
   border-radius: 7px;
   border: 1px solid var(--bt-border);
@@ -987,8 +987,8 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 /* Inspector Content & Structured Cards (bt-field-card) */
 .ds-field-group { margin-bottom: 14px; }
 .ds-field-label {
-  font-size: 10px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   letter-spacing: 0.05em;
   color: var(--bt-fg-4);
   margin: 0 4px 6px;
@@ -1017,10 +1017,10 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   align-items: center;
   gap: 6px;
   color: var(--bt-fg-3);
-  font-weight: 550;
+  font-weight: 500;
 }
 .ds-pill-btn {
-  font-size: 11px;
+  font-size: 12px;
   padding: 3px 10px;
   border-radius: 999px;
   background: var(--bt-card-alt);
@@ -1032,7 +1032,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   color: var(--accent);
 }
 .ds-folder-code {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--bt-fg-3);
   background: var(--bt-card-alt);
   padding: 2px 8px;
@@ -1048,7 +1048,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   gap: 6px;
   text-align: center;
 }
-.ds-usage-grid small { display: block; font-size: 10px; color: var(--bt-fg-4); }
+.ds-usage-grid small { display: block; font-size: 12px; color: var(--bt-fg-4); }
 .ds-usage-grid strong { display: block; font-size: 12.5px; color: var(--bt-fg); margin-top: 2px; }
 
 .profile-actions {
@@ -1071,7 +1071,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   margin-bottom: 12px;
 }
 .scope-pills button {
-  font-size: 10.5px;
+  font-size: 12px;
   padding: 4px 9px;
   border-radius: 999px;
   border-color: var(--bt-border);
@@ -1087,8 +1087,8 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   align-items: center;
   justify-content: space-between;
   color: var(--bt-fg-3);
-  font-size: 11px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   margin: 18px 4px 8px;
 }
 .inspector-content h2:first-child { margin-top: 0; }
@@ -1121,7 +1121,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 }
 .routine small, .memory small, .task small {
   display: block;
-  font-size: 10.5px;
+  font-size: 12px;
   margin-top: 4px;
   line-height: 1.5;
 }
@@ -1135,7 +1135,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   background: transparent;
   color: var(--accent);
   padding: 2px 0;
-  font-size: 11px;
+  font-size: 12px;
 }
 .switch {
   width: 30px;
@@ -1158,13 +1158,13 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   justify-content: flex-end;
 }
 .empty-small {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--bt-fg-3);
   line-height: 1.7;
   text-align: center;
 }
 .empty-small p { margin: 6px 0 10px; color: var(--bt-fg-3); }
-.empty-small button { font-size: 11.5px; color: var(--accent); }
+.empty-small button { font-size: 12px; color: var(--accent); }
 .resource {
   display: flex;
   gap: 8px;
@@ -1173,29 +1173,29 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 }
 .resource span {
   margin-left: auto;
-  font-size: 10px;
+  font-size: 12px;
   padding: 1px 7px;
   border-radius: 999px;
 }
 .status-on { background: rgba(16, 185, 129, 0.12); color: #059669; }
 .status-off { background: var(--bt-card-alt); color: var(--bt-fg-4); }
 .journal {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--bt-fg-2);
 }
-.journal summary { cursor: pointer; line-height: 1.6; font-weight: 550; }
+.journal summary { cursor: pointer; line-height: 1.6; font-weight: 500; }
 .journal p { white-space: pre-wrap; margin: 8px 0; }
 .tag {
   display: inline-block;
   padding: 3px 8px;
   background: var(--accent-soft);
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--accent);
   font-weight: 600;
 }
 .actions { display: flex; gap: 8px; margin-top: 12px; }
-.actions button { font-size: 11.5px; padding: 6px 12px; }
+.actions button { font-size: 12px; padding: 6px 12px; }
 .primary {
   background: var(--accent);
   border-color: var(--accent);
@@ -1231,7 +1231,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   color: var(--bt-fg-2);
   border: 1px solid rgba(77, 107, 254, 0.22);
 }
-.notice > button, .model-chooser-notice > div > button { font-size: 11.5px; background: transparent; border: 0; color: var(--accent); font-weight: 600; }
+.notice > button, .model-chooser-notice > div > button { font-size: 12px; background: transparent; border: 0; color: var(--accent); font-weight: 600; }
 
 .approval {
   max-width: 820px;
@@ -1246,7 +1246,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .approval strong { font-weight: 600; }
 .approval > small { display: block; margin-top: 4px; }
 .approval details { margin-top: 10px; }
-.approval summary { color: var(--accent); cursor: pointer; font-size: 11px; }
+.approval summary { color: var(--accent); cursor: pointer; font-size: 12px; }
 
 .content-page {
   padding: 34px 40px;
@@ -1258,9 +1258,9 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .content-page p { font-size: 13px; color: var(--bt-fg-3); }
 .page-heading { display: flex; justify-content: space-between; gap: 25px; align-items: flex-start; }
 .field { display: flex; flex-direction: column; font-size: 12px; margin-bottom: 18px; line-height: 1.7; gap: 6px; }
-.field small { font-size: 11px; }
+.field small { font-size: 12px; }
 .settings-page form { max-width: 620px; }
-.saved { display: inline-flex; gap: 5px; align-items: center; font-size: 11.5px; color: #10b981; margin-left: 15px; }
+.saved { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; color: #10b981; margin-left: 15px; }
 .settings-info {
   padding: 20px;
   border: 1px solid var(--bt-border);
@@ -1269,7 +1269,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   margin-top: 22px;
 }
 .settings-info code { display: block; color: var(--accent); margin: 12px 0; }
-.settings-info button { font-size: 11.5px; }
+.settings-info button { font-size: 12px; }
 .policy-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1289,7 +1289,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   padding: 14px 18px;
 }
 .device-list button { margin-left: auto; }
-.device-list p { margin: 4px 0 0; font-size: 11px; }
+.device-list p { margin: 4px 0 0; font-size: 12px; }
 .pair-card { padding: 20px; border: 1px solid rgba(77, 107, 254, 0.28); border-radius: 14px; background: var(--bt-card); margin-top: 16px; }
 
 .modal-backdrop {
@@ -1323,13 +1323,13 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .memory-update-detail .modal-heading h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .memory-update-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .memory-update-tags { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted-foreground, var(--bt-fg-3)); }
-.memory-update-badge { padding: 2px 8px; border-radius: 999px; background: var(--secondary, var(--bt-bg-2)); color: var(--foreground, var(--bt-fg)); font-size: 11px; font-weight: 500; }
+.memory-update-badge { padding: 2px 8px; border-radius: 999px; background: var(--secondary, var(--bt-bg-2)); color: var(--foreground, var(--bt-fg)); font-size: 12px; font-weight: 500; }
 .memory-update-version { font-variant-numeric: tabular-nums; font-weight: 500; }
 .memory-update-tabs { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--secondary, var(--bt-bg-2)); border: 1px solid var(--border, var(--bt-border)); }
-.memory-update-tabs button { border: 0; background: transparent; color: var(--muted-foreground, var(--bt-fg-3)); font-size: 11.5px; font-weight: 500; padding: 3px 11px; border-radius: 999px; cursor: pointer; }
+.memory-update-tabs button { border: 0; background: transparent; color: var(--muted-foreground, var(--bt-fg-3)); font-size: 12px; font-weight: 500; padding: 3px 11px; border-radius: 999px; cursor: pointer; }
 .memory-update-tabs button[aria-selected="true"] { background: var(--card, var(--bt-card)); color: var(--foreground, var(--bt-fg)); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
 .memory-update-title-change { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; padding: 8px 11px; border-radius: 10px; background: var(--secondary, var(--bt-bg-2)); font-size: 12px; }
-.memory-update-title-label { color: var(--muted-foreground, var(--bt-fg-3)); font-size: 11px; }
+.memory-update-title-label { color: var(--muted-foreground, var(--bt-fg-3)); font-size: 12px; }
 .memory-update-title-change del { color: var(--code-del, #d3423a); text-decoration: line-through; }
 .memory-update-title-change ins { color: var(--code-add, #1f8a5b); text-decoration: none; font-weight: 500; }
 .memory-update-body { max-height: min(56dvh, 460px); overflow: auto; min-width: 0; }
@@ -1354,7 +1354,7 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   gap: 7px;
   margin: 20px auto;
   color: var(--bt-fg-4);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.6;
 }
 .a2a-contact {
@@ -1363,13 +1363,13 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   padding: 2px 9px 2px 5px;
   border-radius: 999px;
   color: var(--bt-fg-2);
-  font-size: 11px;
+  font-size: 12px;
   max-width: 65%;
   min-width: 0;
 }
 .a2a-contact > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .a2a-contact:hover { background: var(--accent-soft); color: var(--accent); }
-.a2a-marker time { font-size: 10px; color: var(--bt-fg-4); margin-left: 4px; }
+.a2a-marker time { font-size: 12px; color: var(--bt-fg-4); margin-left: 4px; }
 .cli-dispatch-marker {
   flex-direction: column;
   gap: 6px;
@@ -1428,7 +1428,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
   line-height: 1.5;
   color: var(--muted-foreground, var(--bt-fg-3));
 }
-.a2a-reply .message-author { color: var(--bt-fg-3); font-size: 11px; }
+.a2a-reply .message-author { color: var(--bt-fg-3); font-size: 12px; }
 .a2a-reply .message-author strong { font-weight: 600; }
 .folded-content { min-width: 180px; }
 .folded-content summary {
@@ -1438,11 +1438,11 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
   cursor: pointer;
   list-style: none;
   color: var(--bt-fg-3);
-  font-size: 11px;
+  font-size: 12px;
   user-select: none;
 }
 .folded-content summary::-webkit-details-marker { display: none; }
-.reply-recipient { color: var(--bt-fg-2); font-weight: 550; overflow-wrap: anywhere; }
+.reply-recipient { color: var(--bt-fg-2); font-weight: 500; overflow-wrap: anywhere; }
 .folded-content summary svg { margin-left: auto; flex: none; }
 .folded-content:not([open]) .collapse-label { display: none; }
 .folded-content[open] .expand-label { display: none; }
@@ -1457,7 +1457,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
   background: var(--bt-card);
   border: 1px solid var(--bt-border);
   border-radius: 12px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--bt-fg-3);
 }
 .activity-trajectory summary {
@@ -1468,7 +1468,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
   cursor: pointer;
   list-style: none;
   user-select: none;
-  font-weight: 550;
+  font-weight: 500;
 }
 .activity-trajectory summary::-webkit-details-marker { display: none; }
 .activity-trajectory summary svg:last-child { margin-left: auto; transition: transform 0.14s; }
@@ -1481,14 +1481,14 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
   background: transparent;
   padding: 5px 8px;
   border-radius: 8px;
-  font-size: 11px;
+  font-size: 12px;
   gap: 7px;
   text-align: left;
 }
 .step-row:hover { background: var(--accent-soft); }
 .step-row strong { font-weight: 600; color: var(--bt-fg-2); flex: none; }
-.step-row code { font-size: 10px; color: var(--bt-fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
-.step-row small { font-size: 10px; flex: none; margin-left: auto; }
+.step-row code { font-size: 12px; color: var(--bt-fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.step-row small { font-size: 12px; flex: none; margin-left: auto; }
 .step-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--bt-fg-4); flex: none; }
 .step-dot.succeeded { background: #10b981; }
 .step-dot.failed, .step-dot.rejected { background: #ef4444; }
@@ -1503,7 +1503,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
   background: var(--accent-soft);
   color: var(--accent);
   font-family: Consolas, monospace;
-  font-size: 11px;
+  font-size: 12px;
   vertical-align: baseline;
 }
 .preview-card {
@@ -1515,12 +1515,12 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 }
 .preview-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .preview-header strong { display: block; font-size: 12px; color: var(--bt-fg); }
-.preview-header small { display: block; font-size: 10px; margin-top: 2px; }
+.preview-header small { display: block; font-size: 12px; margin-top: 2px; }
 .preview-actions { display: flex; gap: 4px; flex: none; }
-.preview-actions button { font-size: 10px; padding: 3px 7px; }
-.preview-card details { margin-bottom: 8px; font-size: 11px; color: var(--bt-fg-3); }
+.preview-actions button { font-size: 12px; padding: 3px 7px; }
+.preview-card details { margin-bottom: 8px; font-size: 12px; color: var(--bt-fg-3); }
 .preview-card details summary { cursor: pointer; }
-.preview-card pre { margin: 0; max-height: 220px; background: var(--bt-card-alt); border: 1px solid var(--bt-border); font-size: 11px; }
+.preview-card pre { margin: 0; max-height: 220px; background: var(--bt-card-alt); border: 1px solid var(--bt-border); font-size: 12px; }
 
 @media (max-width: 800px) {
   .sidebar { padding-left: 8px; padding-right: 8px; }
@@ -1535,8 +1535,8 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 
 .login-screen { min-height: 100dvh; display: grid; place-items: center; padding: 36px 24px; background: var(--bt-side); }
 .login-card { width: min(100%, 420px); padding: 34px; background: var(--bt-card); border: 1px solid var(--bt-border-strong); border-radius: 22px; box-shadow: 0 12px 40px rgba(15, 23, 42, 0.06); }
-.login-mark { display: grid; place-items: center; width: 48px; height: 48px; border-radius: 14px; background: var(--accent); color: white; font-size: 26px; font-weight: 650; }
-.login-eyebrow { font-size: 10px; letter-spacing: 0.16em; color: var(--muted); margin: 20px 0 14px; }
+.login-mark { display: grid; place-items: center; width: 48px; height: 48px; border-radius: 14px; background: var(--accent); color: white; font-size: 26px; font-weight: 600; }
+.login-eyebrow { font-size: 12px; letter-spacing: 0.16em; color: var(--muted); margin: 20px 0 14px; }
 .login-card h1 { font-size: 24px; }
 .login-card > p { color: var(--muted); }
 .login-form { margin: 24px 0 12px; }
@@ -1581,7 +1581,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
   background: linear-gradient(135deg, #4d6bfe 0%, #6366f1 100%);
   color: #ffffff;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 600;
   display: grid;
   place-items: center;
   flex: none;
@@ -1619,15 +1619,15 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 }
 .ds-user-name-row strong {
   font-size: 12.5px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--bt-fg);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .ds-user-status {
-  font-size: 9.5px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
   background: rgba(16, 185, 129, 0.12);
@@ -1639,7 +1639,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
   color: #d97706;
 }
 .ds-user-info small {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--bt-fg-3);
   white-space: nowrap;
   overflow: hidden;
@@ -1675,8 +1675,8 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 }
 .ds-page-eyebrow {
   display: inline-block;
-  font-size: 10px;
-  font-weight: 700;
+  font-size: 12px;
+  font-weight: 600;
   letter-spacing: 0.12em;
   color: var(--accent);
   margin-bottom: 6px;
@@ -1726,7 +1726,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
   flex: none;
 }
 .ds-badge-green, .ds-badge-muted {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   padding: 4px 10px;
   border-radius: 999px;
@@ -1764,7 +1764,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 .ds-account-name {
   display: block;
   font-size: 16px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--bt-fg);
   margin-bottom: 4px;
 }
@@ -1826,8 +1826,8 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 }
 .ds-current-pill {
   font-style: normal;
-  font-size: 10.5px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   padding: 1px 8px;
   border-radius: 999px;
   background: var(--accent);
@@ -1859,7 +1859,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 .job-card > header .job-card-title {
   flex: 0 1 auto; min-width: 0; padding: 3px 8px; border-radius: 6px;
   background: color-mix(in srgb, var(--job-accent) 16%, var(--card, white));
-  color: inherit; font-size: 14px; font-weight: 650; line-height: 1.5;
+  color: inherit; font-size: 14px; font-weight: 600; line-height: 1.5;
   white-space: normal; overflow-wrap: anywhere;
 }
 .job-card > header .job-card-title:hover {
@@ -1868,7 +1868,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 .job-card > header .job-stage {
   display: inline-flex; align-items: center; gap: 5px; margin-inline-start: auto;
   padding: 0; background: transparent; color: var(--job-status-ink, var(--muted-foreground, #647287));
-  font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  font-size: 12px; font-weight: 600; white-space: nowrap;
 }
 .job-card > header .job-stage::before {
   content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor;
@@ -1879,7 +1879,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 .job-stage.done { --job-status-ink: light-dark(#327663, #91cdb9); }
 .job-card-title, .job-entry-title { border: 0; background: transparent; padding: 0; color: inherit; font-weight: 600; text-align: left; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .job-card-title:hover, .job-entry-title:hover { color: var(--identity-accent, #4d6bfe); }
-.job-stage { flex: none; padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--identity-accent, #4d6bfe) 12%, transparent); color: var(--identity-accent, #4d6bfe); font-size: 11px; }
+.job-stage { flex: none; padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--identity-accent, #4d6bfe) 12%, transparent); color: var(--identity-accent, #4d6bfe); font-size: 12px; }
 .job-stage.blocked, .job-stage.failed { background: color-mix(in srgb, var(--destructive, #dc2626) 12%, transparent); color: var(--destructive, #dc2626); }
 .job-stage.done, .job-stage.dropped, .job-stage.stopped { background: color-mix(in srgb, var(--muted-foreground, #647287) 12%, transparent); color: var(--muted-foreground, #647287); }
 .job-card .actions { display: flex; gap: 8px; margin-top: 10px; }
@@ -1891,7 +1891,7 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 .job-card-detail { margin-top: 6px; font-size: 12px; color: var(--muted-foreground, #647287); }
 .job-card-detail summary { cursor: pointer; width: fit-content; }
 .job-card-detail p { margin: 6px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-.job-reply-label { font-size: 11px; color: var(--muted-foreground, var(--bt-fg-3)); margin-bottom: 3px; text-align: right; }
+.job-reply-label { font-size: 12px; color: var(--muted-foreground, var(--bt-fg-3)); margin-bottom: 3px; text-align: right; }
 .reply-job-bar strong { color: var(--identity-accent, #4d6bfe); }
 .job-chat-bar { display: flex; align-items: center; gap: 10px; min-width: 0; margin: 0 auto; padding: 4px max(24px, calc((100% - 780px) / 2)) 6px; width: 100%; box-sizing: border-box; }
 .job-chat-bar strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
@@ -1901,10 +1901,10 @@ button.cli-dispatch-link:hover > svg { opacity: 1; }
 .job-chat-brief summary { cursor: pointer; font-weight: 600; }
 .job-chat-brief p { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
 .job-chat-steps-wrap { margin: 2px 0 8px 36px; }
-.job-chat-steps { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted-foreground, #647287); user-select: none; }
+.job-chat-steps { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted-foreground, #647287); user-select: none; }
 .job-chat-steps::-webkit-details-marker { display: none; }
 .job-chat-steps:hover { color: var(--foreground, #202b3c); }
-.job-chat-step-list { list-style: none; margin: 6px 0 0; padding: 6px 10px; border-radius: 10px; background: var(--wash, rgba(110, 128, 152, .08)); font-size: 11.5px; color: var(--muted-foreground, #647287); display: flex; flex-direction: column; gap: 4px; max-width: 360px; }
+.job-chat-step-list { list-style: none; margin: 6px 0 0; padding: 6px 10px; border-radius: 10px; background: var(--wash, rgba(110, 128, 152, .08)); font-size: 12px; color: var(--muted-foreground, #647287); display: flex; flex-direction: column; gap: 4px; max-width: 360px; }
 .job-chat-step-list li { display: flex; justify-content: space-between; gap: 12px; }
 .job-chat-step-status.failed { color: var(--danger, #c43c3c); }
-.job-chat-notice { margin: 6px auto 10px; padding: 4px 10px; border-radius: 999px; background: var(--wash, rgba(110, 128, 152, .09)); font-size: 11.5px; color: var(--muted-foreground, #647287); text-align: center; width: fit-content; max-width: 85%; }
+.job-chat-notice { margin: 6px auto 10px; padding: 4px 10px; border-radius: 999px; background: var(--wash, rgba(110, 128, 152, .09)); font-size: 12px; color: var(--muted-foreground, #647287); text-align: center; width: fit-content; max-width: 85%; }

@@ -316,7 +316,7 @@ struct PastedTextCardStrip: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(muted)
                     .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle()).hitSlop()
             }
             .chatPress()
             .disabled(disabled)
@@ -401,7 +401,7 @@ struct PastedTextPreviewPane: View {
                             .font(.system(size: 12))
                             .foregroundStyle(muted)
                             .frame(width: 26, height: 26)
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle()).hitSlop()
                     }
                     .chatPress()
                     .disabled(actionsDisabled)
@@ -433,7 +433,7 @@ struct PastedTextPreviewPane: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(muted)
                         .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .chatPress()
                 .help("关闭预览")

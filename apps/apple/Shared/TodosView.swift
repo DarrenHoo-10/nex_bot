@@ -473,7 +473,7 @@ struct TodosView: View {
             Button { move(-1) } label: {
                 Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 28, height: 28).hitSlop()
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
             }.buttonStyle(.plain).accessibilityLabel("上一时段")
@@ -487,7 +487,7 @@ struct TodosView: View {
             Button { move(1) } label: {
                 Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 28, height: 28).hitSlop()
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
             }.buttonStyle(.plain).accessibilityLabel("下一时段")
@@ -617,7 +617,7 @@ struct TodosView: View {
                         Spacer(minLength: 0)
                         Button { anchor = day; editing = TodoItem(date: key) } label: {
                             Image(systemName: "plus").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted)
-                                .frame(width: 22, height: 22).background(Theme.secondary, in: Circle())
+                                .frame(width: 22, height: 22).hitSlop().background(Theme.secondary, in: Circle())
                         }
                         .buttonStyle(.plain).accessibilityLabel("在 \(key) 添加待办")
                     }
@@ -703,7 +703,7 @@ struct TodosView: View {
                             Spacer(minLength: 0)
                             Button { anchor = day; editing = TodoItem(date: key) } label: {
                                 Image(systemName: "plus").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.muted)
-                                    .frame(width: 18, height: 18)
+                                    .frame(width: 18, height: 18).hitSlop()
                             }
                             .buttonStyle(.plain).accessibilityLabel("在 \(key) 添加待办")
                         }
@@ -757,7 +757,7 @@ struct TodosView: View {
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(picked ? Theme.primary : Theme.muted)
                         .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .disabled(busy)
@@ -889,7 +889,7 @@ struct TodosView: View {
         return HStack(spacing: 8) {
             Button { editing = TodoItem(date: quickTarget) } label: {
                 Image(systemName: "plus").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.muted)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 30, height: 30).hitSlop()
                     .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             .buttonStyle(.plain)
@@ -934,7 +934,7 @@ struct TodosView: View {
             Button { Task { await addQuick() } } label: {
                 Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
                     .foregroundStyle(!trimmed.isEmpty ? Theme.primaryForeground : Theme.muted)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 30, height: 30).hitSlop()
                     .background(!trimmed.isEmpty ? Theme.primary : Theme.secondary, in: Circle())
             }
             .buttonStyle(.plain)
@@ -1047,7 +1047,7 @@ struct TodosView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.muted)
-                    .frame(width: 26, height: 26)
+                    .frame(width: 26, height: 26).hitSlop()
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)
@@ -1151,7 +1151,7 @@ struct TodosView: View {
     }
 
     private func ownerName(_ id: String) -> String {
-        id == "me" ? "我" : workspace.bot(id)?.name ?? "已归档 Agent"
+        id == "me" ? "我" : workspace.bot(id)?.name ?? "已归档助手"
     }
 
     private func dueText(_ date: String) -> String {
@@ -1395,7 +1395,7 @@ private struct TodoEditorSheet: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Theme.muted)
                         .frame(width: 26, height: 26)
-                        .contentShape(Circle())
+                        .contentShape(Circle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .disabled(busy)
@@ -1674,12 +1674,12 @@ struct TodoDetailsPane: View {
                 Spacer()
                 Button { deleting = true } label: {
                     Image(systemName: "trash").font(.system(size: 13)).foregroundStyle(Theme.danger)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 28, height: 28).hitSlop()
                 }
                 .buttonStyle(.plain).disabled(busy).accessibilityLabel("删除待办")
                 Button(action: onClose) {
                     Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.muted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 28, height: 28).hitSlop()
                 }
                 .buttonStyle(.plain).accessibilityLabel("关闭详情")
             }

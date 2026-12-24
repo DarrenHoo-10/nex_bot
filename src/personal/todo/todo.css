@@ -55,7 +55,7 @@
   flex: 1;
 }
 .todo-nav-item small {
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .todo-app .todo-nav-item.active {
@@ -89,7 +89,7 @@
   justify-content: space-between;
   gap: 4px;
   padding: 10px 8px;
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .todo-preview-label button {
@@ -127,7 +127,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted-foreground);
   white-space: nowrap;
 }
@@ -151,7 +151,7 @@
 }
 .todo-eyebrow {
   color: var(--muted-foreground);
-  font-size: 11.5px;
+  font-size: 12px;
   margin-bottom: 9px;
 }
 .todo-page-heading h1 {
@@ -173,7 +173,7 @@
   border-radius: 8px;
   background: var(--wash);
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   letter-spacing: 0;
 }
@@ -215,7 +215,7 @@
   background: transparent;
   padding: 7px 9px;
   border-radius: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   gap: 6px;
 }
@@ -225,7 +225,7 @@
   font-weight: 600;
 }
 .todo-tabs small {
-  font-size: 10px;
+  font-size: 12px;
   padding: 0 4px;
   border-radius: 4px;
   color: var(--identity-accent);
@@ -242,7 +242,7 @@
   border: 0;
   background: transparent;
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: 12px;
   width: 72px;
   padding: 2px;
 }
@@ -270,7 +270,7 @@
   color: var(--foreground);
 }
 .todo-group-heading > span {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted-foreground);
   padding-left: 2px;
 }
@@ -351,7 +351,7 @@
   gap: 13px;
   align-items: center;
   flex-wrap: wrap;
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .todo-row-meta > span {
@@ -372,7 +372,7 @@
   display: flex;
   gap: 6px;
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: 12px;
   flex-shrink: 0;
 }
 .todo-self {
@@ -451,7 +451,7 @@
   gap: 8px;
 }
 .todo-empty-column {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted-foreground);
   padding: 10px 4px;
 }
@@ -494,7 +494,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: 12px;
 }
 .todo-detail-scroll {
   padding: 5px 23px 24px;
@@ -536,7 +536,7 @@
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .todo-properties select,
@@ -547,7 +547,7 @@
   border-radius: 5px;
   background: transparent;
   padding: 4px 2px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .todo-owner-select {
   display: flex;
@@ -582,7 +582,7 @@
   font-weight: 600;
 }
 .todo-detail-tabs span {
-  font-size: 10px;
+  font-size: 12px;
 }
 .todo-section-title {
   display: flex;
@@ -592,15 +592,15 @@
 }
 .todo-section-title h3 {
   margin: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
 }
 .todo-section-title > span {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .todo-app .todo-section-title .text-button {
-  font-size: 10px;
+  font-size: 12px;
 }
 .todo-description p {
   margin: 0;
@@ -617,7 +617,7 @@
   display: flex;
   gap: 8px;
   align-items: flex-start;
-  font-size: 11.5px;
+  font-size: 12px;
   padding: 7px 0;
   line-height: 1.6;
 }
@@ -655,11 +655,11 @@
   gap: 3px;
 }
 .todo-delivery-by strong {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 .todo-delivery-by span {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .todo-delivery-by > svg {
@@ -687,11 +687,11 @@
   gap: 4px;
 }
 .todo-result strong {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
 }
 .todo-result small {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .todo-running {
@@ -708,11 +708,11 @@
 }
 .todo-running p {
   color: var(--muted-foreground);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.8;
 }
 .todo-app .todo-running .text-button {
-  font-size: 11px;
+  font-size: 12px;
 }
 .todo-activity > div {
   display: flex;
@@ -735,7 +735,7 @@
 }
 .todo-activity small {
   color: var(--muted-foreground);
-  font-size: 10px;
+  font-size: 12px;
 }
 .todo-detail-footer {
   display: flex;
@@ -932,7 +932,7 @@
     padding: 14px;
   }
   .todo-preview-label {
-    font-size: 10px;
+    font-size: 12px;
   }
 }
 @media (min-width: 721px) and (max-width: 900px) {
@@ -1100,7 +1100,7 @@
     0 3px 7px #113e3b19,
     0 7px 18px #28575018;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   transition:
     transform 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
     box-shadow 0.24s,
@@ -1262,7 +1262,7 @@
 }
 .glass-switch small {
   min-width: 14px;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--muted-foreground);
@@ -1280,7 +1280,7 @@
   width: min(410px, 100%);
 }
 .todo-app .status-switch button {
-  font-size: 11.5px;
+  font-size: 12px;
   padding: 7px 11px;
 }
 .todo-app .todo-send {
@@ -1325,7 +1325,7 @@
   font-size: 27px;
 }
 .todo-page-heading h1 > span {
-  font-size: 11px;
+  font-size: 12px;
   background: var(--glass-strong);
   border: 1px solid var(--glass-edge);
   border-radius: 999px;
@@ -1346,7 +1346,7 @@
 .calendar-range h2 {
   font-size: 16px;
   letter-spacing: -0.4px;
-  font-weight: 550;
+  font-weight: 500;
   margin: 0;
 }
 .date-jump {
@@ -1394,7 +1394,7 @@
 .todo-app .calendar-today {
   padding: 5px 12px;
   min-height: 30px;
-  font-size: 11px;
+  font-size: 12px;
 }
 .todo-toolbar {
   padding: 0 28px 19px;
@@ -1448,7 +1448,7 @@
   color: var(--muted-foreground);
 }
 .week-date > span {
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .week-date > strong {
   font-size: 21px;
@@ -1526,7 +1526,7 @@
   align-items: center;
 }
 .calendar-task-heading small {
-  font-size: 9px;
+  font-size: 12px;
   line-height: 1.5;
 }
 .calendar-task strong {
@@ -1555,7 +1555,7 @@
 }
 .week-free {
   padding: 14px 10px;
-  font-size: 11px;
+  font-size: 12px;
   color: color-mix(in srgb, var(--muted-foreground) 40%, transparent);
 }
 .calendar-month {
@@ -1566,7 +1566,7 @@
   grid-template-columns: repeat(7, minmax(0, 1fr));
   padding-bottom: 12px;
   color: var(--muted-foreground);
-  font-size: 10.5px;
+  font-size: 12px;
   text-align: center;
 }
 .month-grid {
@@ -1606,7 +1606,7 @@
   border: 0;
   background: transparent;
   padding: 3px 6px;
-  font-size: 11px;
+  font-size: 12px;
   border-radius: 999px;
   min-height: 24px;
 }
@@ -1631,7 +1631,7 @@
   border: 1px solid var(--glass-edge);
   background: var(--glass-strong);
   border-radius: 6px;
-  font-size: 10px;
+  font-size: 12px;
   text-align: left;
 }
 .month-event > i {
@@ -1657,7 +1657,7 @@
   border: 0;
   background: none;
   color: var(--muted-foreground);
-  font-size: 9px;
+  font-size: 12px;
   padding: 3px 5px;
   justify-content: flex-start;
 }
@@ -1684,7 +1684,7 @@
   gap: 12px;
   padding: 6px 4px;
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: 12px;
 }
 .unscheduled-tray > summary::-webkit-details-marker,
 .todo-activity-fold > summary::-webkit-details-marker {
@@ -1697,7 +1697,7 @@
 }
 .unscheduled-tray summary small,
 .todo-activity-fold summary small {
-  font-size: 10px;
+  font-size: 12px;
   padding: 2px 6px;
   border-radius: 5px;
   background: var(--wash);
@@ -1770,7 +1770,7 @@
     display: none;
   }
   .month-event > span {
-    font-size: 9px;
+    font-size: 12px;
   }
   .calendar-scroll {
     padding-inline: 14px;
@@ -1808,11 +1808,11 @@
   }
   .todo-app .status-switch button {
     padding: 8px 5px;
-    font-size: 11px;
+    font-size: 12px;
     gap: 4px;
   }
   .glass-switch small {
-    font-size: 9px;
+    font-size: 12px;
   }
   .month-events {
     display: none;
@@ -1824,14 +1824,14 @@
     color: var(--identity-accent);
     padding: 4px 3px;
     border-radius: 5px;
-    font-size: 10px;
+    font-size: 12px;
     width: 100%;
   }
   .month-day {
     min-height: 68px;
   }
   .month-date > span {
-    font-size: 10px;
+    font-size: 12px;
   }
   .calendar-scroll {
     padding-inline: 10px;
@@ -1840,7 +1840,7 @@
 @media (max-width: 720px) {
   .todo-app .header-actions .glow-button {
     padding: 8px 11px;
-    font-size: 11px;
+    font-size: 12px;
   }
   .todo-app .contact-heading.who {
     padding: 7px 10px;
@@ -1895,7 +1895,7 @@
 }
 .todo-app .calendar-task-heading small {
   color: inherit;
-  font-size: 10px;
+  font-size: 12px;
 }
 .todo-app .calendar-task.status-running .calendar-task-heading {
   color: var(--status-working);
@@ -1933,7 +1933,7 @@
 .todo-app .month-event {
   min-height: 18px;
   padding: 2px 4px;
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.3;
 }
 .todo-app .month-more {
@@ -2011,7 +2011,7 @@
 }
 @container (max-width:420px) {
   .month-date span {
-    font-size: 9px;
+    font-size: 12px;
     letter-spacing: -0.3px;
   }
 }
@@ -2142,7 +2142,7 @@
   font-size: 12px;
 }
 .todo-app .picker-option-copy small {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--muted-foreground);
   line-height: 1.4;
 }
@@ -2186,7 +2186,7 @@
   letter-spacing: 0.2px;
 }
 .picker-calendar-heading strong span {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 400;
   color: var(--muted-foreground);
   margin-left: 3px;
@@ -2218,7 +2218,7 @@
 }
 .picker-weekdays span {
   text-align: center;
-  font-size: 10px;
+  font-size: 12px;
   color: var(--muted-foreground);
   line-height: 24px;
 }
@@ -2278,7 +2278,7 @@
   border: 0;
   border-radius: 7px;
   padding: 6px 8px;
-  font-size: 10px;
+  font-size: 12px;
   cursor: pointer;
 }
 .todo-app .picker-shortcuts button:hover {
@@ -2295,7 +2295,7 @@
   box-shadow: none;
   min-height: 32px;
   padding: 5px 7px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .todo-app .todo-properties .picker-trigger:hover,
 .todo-app .todo-properties .picker-trigger[aria-expanded="true"] {
@@ -2683,7 +2683,7 @@
 }
 .todo-header-band .todo-page-heading h1 {
   font-size: 21px;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.45px;
   gap: 8px;
 }
@@ -2827,7 +2827,7 @@
   border-radius: 999px;
   background: var(--secondary);
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -2914,7 +2914,7 @@
 .todo-row-meta .review-label {
   padding: 1px 8px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--warning-ink);
   background: color-mix(in srgb, var(--warning) 13%, transparent);
@@ -2922,8 +2922,8 @@
 .todo-row-meta .todo-priority {
   padding: 1px 8px;
   border-radius: 999px;
-  font-size: 11px;
-  font-weight: 550;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--destructive);
   background: color-mix(in srgb, var(--destructive) 10%, transparent);
 }
@@ -3073,7 +3073,7 @@
   border-radius: 6px;
   background: var(--background);
   border: 1px solid var(--border);
-  font-size: 11px;
+  font-size: 12px;
 }
 .todo-app .month-event:hover {
   border-color: var(--border-strong);
@@ -3093,7 +3093,7 @@
 }
 .todo-app .month-more {
   align-self: flex-start;
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   padding: 1px 6px;
 }
@@ -3250,7 +3250,7 @@
 }
 .todo-modal-heading h2 {
   font-size: 16.5px;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.2px;
 }
 .todo-modal-body {
@@ -3567,8 +3567,8 @@
 .daily-todo-panel::backdrop { background: #10182866; }
 .daily-todo-content { display: flex; flex-direction: column; max-height: min(78dvh, 660px); }
 .daily-todo-content > header { position: relative; display: block; padding: 20px 56px 4px 20px; }
-.daily-todo-content > header small { font-size: 11px; font-weight: 600; letter-spacing: .08em; color: var(--brand-ink); }
-.daily-todo-content h2 { margin: 6px 0 0; font-size: 21px; font-weight: 650; letter-spacing: -.3px; font-variant-numeric: tabular-nums; }
+.daily-todo-content > header small { font-size: 12px; font-weight: 600; letter-spacing: .08em; color: var(--brand-ink); }
+.daily-todo-content h2 { margin: 6px 0 0; font-size: 21px; font-weight: 600; letter-spacing: -.3px; font-variant-numeric: tabular-nums; }
 .daily-todo-content > header .icon-button { position: absolute; top: 14px; right: 14px; }
 .daily-todo-counts { flex-wrap: wrap; gap: 6px; padding: 10px 20px 12px; }
 .daily-todo-counts span { padding: 3px 10px; border-radius: 999px; background: var(--wash); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
@@ -3791,7 +3791,7 @@
   margin-top: 4px;
   padding: 8px 10px 4px;
   border-top: 1px solid var(--border, var(--input));
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .todo-batch-date-custom input[type="date"] {
@@ -3836,11 +3836,20 @@
     padding: 6px 4px;
     flex-direction: column;
     gap: 3px;
-    font-size: 11px;
+    font-size: 12px;
   }
   .todo-batch-popover {
     left: 50%;
     right: auto;
     transform: translateX(-50%);
   }
+}
+
+/* The page sits directly on the canvas like 任务 and 设置: one title, one header line, no frame of its own. */
+.app.todo-app .todo-main > header { display: flex; justify-content: space-between; padding: 0 16px; }
+.app.todo-app .todo-content { margin: 0; border: 0; border-radius: 0; box-shadow: none; }
+.todo-heading-main h1 { display: flex; align-items: center; gap: 9px; }
+@media (max-width: 720px) {
+  .app.todo-app .todo-header-search { flex: 1; max-width: none; }
+  .app.todo-app .todo-main > header .header-side { flex: 1; }
 }

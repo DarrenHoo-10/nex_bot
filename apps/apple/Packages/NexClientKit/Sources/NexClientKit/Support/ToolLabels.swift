@@ -143,7 +143,7 @@ public enum ToolLabels {
         "cli.approve": "正在审批 Agent 权限",
     ]
     static let approvalTitles: [String: String] = [
-        "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明",
+        "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改助手的名字和身份说明",
         "user.avatar": "修改你的账号头像",
         "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件",
         "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑界面", "device.phone": "操作安卓手机", "connector.call": "调用连接器工具", "plan.propose": "提出任务计划",

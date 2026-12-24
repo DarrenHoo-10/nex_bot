@@ -559,7 +559,7 @@ function TodoCalendar({
   const ownerName = (id: string) =>
     id === "me"
       ? "我"
-      : String(state.bots.find((b) => b.id === id)?.name ?? "已归档 Agent");
+      : String(state.bots.find((b) => b.id === id)?.name ?? "已归档助手");
   const ownerOptions = [
     {
       value: "me",
@@ -783,10 +783,6 @@ function TodoCalendar({
                 )}
               </label>
             </div>
-            <div className="contact-heading who glass">
-              <FeltTaskMark tone="blue" size={22} />
-              <strong>统一待办</strong>
-            </div>
             <div className="header-actions">
               <GlowButton
                 disabled={busy}
@@ -833,6 +829,7 @@ function TodoCalendar({
                 <div className="todo-page-heading">
                   <div className="todo-heading-main">
                     <h1>
+                      <FeltTaskMark tone="blue" size={28} />
                       {title}
                       <span>{overdue.length + filtered.length + unscheduled.length}</span>
                     </h1>

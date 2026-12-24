@@ -220,7 +220,7 @@ struct MemoryEntryMenu: View {
                     Button("删除", systemImage: "trash", role: .destructive) { model.remove(entry) }
                 }
             } label: {
-                Image(systemName: "ellipsis").frame(width: 32, height: 32).contentShape(Rectangle())
+                Image(systemName: "ellipsis").frame(width: 32, height: 32).contentShape(Rectangle()).hitSlop()
             }
             .libraryMenuStyle().accessibilityLabel("更多").help("更多").disabled(model.writing)
         }

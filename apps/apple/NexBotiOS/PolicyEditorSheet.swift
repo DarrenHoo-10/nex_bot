@@ -23,7 +23,7 @@ struct PolicyEditorSheet: View {
                         )) {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(action.label).font(.subheadline)
-                                Text(action.id).font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted)
+                                Text(action.id).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.muted)
                             }
                         }
                         .tint(Theme.brand).disabled(PolicyCatalog.universalActions.contains(action.id))

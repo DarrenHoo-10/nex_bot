@@ -186,14 +186,14 @@
 }
 
 .workspace-tab-label {
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.15;
   white-space: nowrap;
 }
 
 .workspace-tab.is-active .workspace-tab-label {
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .workspace-tab-badge {
@@ -206,8 +206,8 @@
   border-radius: 999px;
   background: #3569e8;
   color: #ffffff;
-  font-size: 10px;
-  font-weight: 700;
+  font-size: 12px;
+  font-weight: 600;
   line-height: 14px;
   text-align: center;
   box-sizing: border-box;
@@ -232,15 +232,15 @@
   place-items: center;
   background: linear-gradient(135deg, #5285ff, #2859dc);
   color: #eef4ff;
-  font-size: 11.5px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   line-height: 1;
 }
 
 .workspace-tabs-bottom .workspace-tab-avatar {
   width: 22px;
   height: 22px;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .workspace-tab-avatar i {
@@ -282,7 +282,7 @@
 }
 
 .na-stage .cli-app .workspace-brand-title strong {
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.65px;
   font-size: 19px;
 }
@@ -400,7 +400,7 @@
 
 .me-profile-meta strong {
   font-size: 16px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--foreground);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -609,7 +609,7 @@
   flex: none;
 }
 .phone-dir-pill .todo-count {
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   padding: 0 5px;
@@ -684,7 +684,7 @@
   background: transparent;
   color: var(--muted-foreground);
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
 }
@@ -797,7 +797,7 @@
     width: 38px;
     height: 38px;
     font-size: 15px;
-    font-weight: 650;
+    font-weight: 600;
   }
   .workspace-top-user {
     display: inline-flex;
@@ -810,7 +810,7 @@
   }
   .workspace-top-nickname .nickname-value {
     font-size: 15.5px;
-    font-weight: 650;
+    font-weight: 600;
     letter-spacing: -0.015em;
     line-height: 1.25;
     padding: 2px 4px;
@@ -818,7 +818,7 @@
   }
   .workspace-top-heading {
     font-size: 19px;
-    font-weight: 700;
+    font-weight: 600;
     letter-spacing: -0.02em;
     margin-inline-end: auto;
     color: inherit;
@@ -829,7 +829,7 @@
     align-items: center;
     gap: 7px;
     font-size: 16px;
-    font-weight: 680;
+    font-weight: 600;
     letter-spacing: -0.02em;
   }
   .workspace-top-switch {
@@ -937,7 +937,7 @@
     min-width: 17px;
     height: 17px;
     padding: 0 5px;
-    font-size: 10.5px;
+    font-size: 12px;
   }
 
   /* Hide redundant per-page mobile headers now that WorkspaceTabs sits on top */
@@ -951,7 +951,7 @@
   /* Touch-sized overrides for unified toolbar on mobile */
   .phone-dir-toolbar { gap: 6px; min-height: 44px; padding: 4px 0 6px; }
   .phone-dir-pill { gap: 5px; min-height: 36px; padding: 6px 10px; font-size: 13px; font-weight: 500; }
-  .phone-dir-pill .todo-count { font-size: 11.5px; padding: 1px 6px; }
+  .phone-dir-pill .todo-count { font-size: 12px; padding: 1px 6px; }
   .phone-dir-search-btn { width: 38px; height: 38px; color: var(--foreground); }
   .phone-inline-search { height: 38px; padding: 0 10px 0 12px; gap: 8px; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); }
   .phone-inline-search input { font-size: 14px; }

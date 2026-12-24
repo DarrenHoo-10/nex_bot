@@ -594,7 +594,7 @@ struct FinanceTopicsView: View {
                 isKeyboardPrimary: approval.id == primaryKeyboardApprovalID
             )
             #else
-            let executingBotName = workspace.bot(approval.botID)?.name ?? (approval.botID == botID ? (bot?.name ?? "Agent") : "Agent")
+            let executingBotName = workspace.bot(approval.botID)?.name ?? (approval.botID == botID ? (bot?.name ?? "助手") : "Agent")
             ApprovalCard(approval: approval, botName: executingBotName, jobTitle: jobTitle) { decision in
                 do {
                     try await workspace.decide(approval, decision: decision)
@@ -813,7 +813,7 @@ struct FinanceTopicsView: View {
                         Button { Task { await stop(current.id) } } label: {
                             Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(Theme.onDanger)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 34, height: 34).hitSlop()
                                 .background(Theme.danger, in: Circle())
                         }
                         .buttonStyle(.plain)
@@ -825,7 +825,7 @@ struct FinanceTopicsView: View {
                             else { Image(systemName: pending == nil ? "arrow.up" : "arrow.clockwise").font(.system(size: 14, weight: .bold)) }
                         }
                         .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 34, height: 34).hitSlop()
                         .background(canSend ? Theme.primary : Theme.wash, in: Circle())
                     }
                     .buttonStyle(.plain)

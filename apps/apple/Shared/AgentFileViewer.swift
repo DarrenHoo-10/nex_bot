@@ -215,7 +215,7 @@ private struct AgentPageCard: View {
                 Image(systemName: "chevron.left.forwardslash.chevron.right")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentAccent)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 34, height: 34).hitSlop()
                     .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title.isEmpty ? name : title)
@@ -390,7 +390,7 @@ struct AgentFileViewer: View {
             Image(systemName: symbol).font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.nexAgentMuted)
                 .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
+                .contentShape(Rectangle()).hitSlop()
         }
         .buttonStyle(.plain)
         .help(label)
@@ -616,7 +616,7 @@ struct FileSaveButton: View {
             Group {
                 if loading { ProgressView().controlSize(.small) }
                 else { Image(systemName: "square.and.arrow.down") }
-            }.frame(width: 28, height: 28).contentShape(Rectangle())
+            }.frame(width: 28, height: 28).contentShape(Rectangle()).hitSlop()
         }
         .buttonStyle(.plain).disabled(loading).help("下载原文件").accessibilityLabel("下载原文件")
         .task(id: loading) {

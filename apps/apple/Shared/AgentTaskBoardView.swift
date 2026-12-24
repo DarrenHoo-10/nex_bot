@@ -455,7 +455,7 @@ struct AgentTaskBoardView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(expanded ? "收起内容" : "展开内容")

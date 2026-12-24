@@ -2305,7 +2305,7 @@ struct AgentSessionList: View {
                 .foregroundStyle(active ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                 .frame(width: 26, height: 26)
                 .background(active ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
+                .contentShape(Rectangle()).hitSlop()
         }
         .buttonStyle(.plain)
         .help(label)

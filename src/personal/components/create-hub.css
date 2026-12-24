@@ -127,7 +127,7 @@
   margin: 0;
   text-align: center;
   font-size: 14.5px;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.2px;
   color: var(--hub-ink);
 }
@@ -313,7 +313,7 @@
 
 .create-hub-tile strong {
   font-size: 15px;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.25px;
   margin-bottom: 4px;
 }
@@ -472,12 +472,12 @@
   align-items: baseline;
   padding: 0 2px;
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 500;
   color: var(--hub-muted);
 }
 
 .create-hub-cap small {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--hub-subtle);
   font-variant-numeric: tabular-nums;
 }
@@ -499,7 +499,7 @@
 
 .create-hub-input.is-hero {
   font-size: 15.5px;
-  font-weight: 580;
+  font-weight: 600;
   letter-spacing: -0.2px;
 }
 
@@ -649,7 +649,7 @@
   flex: 1;
   min-width: 0;
   font-size: 13.5px;
-  font-weight: 560;
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -663,8 +663,8 @@
   background: var(--hub-wash);
   color: var(--hub-muted);
   font: inherit;
-  font-size: 11px;
-  font-weight: 560;
+  font-size: 12px;
+  font-weight: 500;
   padding: 4px 9px;
   border-radius: 999px;
   cursor: pointer;
@@ -715,7 +715,7 @@
   color: var(--hub-ink-2);
   font: inherit;
   font-size: 13.5px;
-  font-weight: 580;
+  font-weight: 600;
   cursor: pointer;
   transition: all 160ms var(--hub-ease);
 }

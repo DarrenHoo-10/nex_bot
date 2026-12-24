@@ -65,7 +65,7 @@ struct MemoryUpdateDetailView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.muted)
                         .frame(width: 28, height: 28)
-                        .contentShape(Circle())
+                        .contentShape(Circle()).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .help("关闭")

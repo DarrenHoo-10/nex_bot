@@ -337,7 +337,7 @@ struct AgentTokenCalendarView: View {
                 HStack(spacing: 4) {
                     Button { chosenMonth = shiftMonth(month, by: -1); selectedDate = nil; hoveredDate = nil } label: {
                         Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 24, height: 24).hitSlop()
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain).foregroundStyle(canPrev ? Theme.nexAgentInk : Theme.nexAgentMuted.opacity(0.4))
@@ -345,7 +345,7 @@ struct AgentTokenCalendarView: View {
 
                     Button { chosenMonth = shiftMonth(month, by: 1); selectedDate = nil; hoveredDate = nil } label: {
                         Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 24, height: 24).hitSlop()
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain).foregroundStyle(canNext ? Theme.nexAgentInk : Theme.nexAgentMuted.opacity(0.4))

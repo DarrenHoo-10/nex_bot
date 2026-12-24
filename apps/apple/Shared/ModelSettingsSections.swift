@@ -211,7 +211,7 @@ struct ModelSettingsSections<Providers: View>: View {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Theme.muted)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 28, height: 28).hitSlop()
                     .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.foreground)
                 Spacer(minLength: 8)

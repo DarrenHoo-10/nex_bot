@@ -108,7 +108,7 @@ struct ExternalBotSheet: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Theme.foreground)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 30, height: 30).hitSlop()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("返回")
@@ -124,7 +124,7 @@ struct ExternalBotSheet: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(Theme.muted)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 30, height: 30).hitSlop()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭")

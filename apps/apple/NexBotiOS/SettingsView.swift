@@ -17,7 +17,7 @@ struct SettingsView: View {
                             Image(systemName: item.icon)
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(Theme.foreground)
-                                .frame(width: 32, height: 32)
+                                .frame(width: 32, height: 32).hitSlop()
                                 .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                             Text(item.rawValue)
                                 .font(.body)

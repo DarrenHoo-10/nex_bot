@@ -33,7 +33,7 @@
 
 .na-new .na-pick-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .na-new .na-pick-chip > svg { flex: none; color: var(--nn-muted); }
-.na-new .na-pick-chip em { flex: none; padding: 0 6px; border-radius: 999px; background: var(--nn-soft); color: var(--nn-accent); font-size: 10.5px; font-style: normal; line-height: 17px; }
+.na-new .na-pick-chip em { flex: none; padding: 0 6px; border-radius: 999px; background: var(--nn-soft); color: var(--nn-accent); font-size: 12px; font-style: normal; line-height: 17px; }
 .na-new .na-pick-chip[aria-expanded="true"] em { background: var(--na-paper, var(--card, #fff)); }
 
 /* the folder menu (base fallbacks; full themed layout & bottom-sheet live in theme.css @layer components) */

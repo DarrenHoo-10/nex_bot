@@ -35,7 +35,7 @@
   border-radius: 6px;
   background: var(--na-inset);
   color: var(--na-muted);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.5;
 }
@@ -129,7 +129,7 @@
 }
 .na-stage .cli-app .na-ask .na-island-opt-label {
   font-size: 14px;
-  font-weight: 450;
+  font-weight: 400;
   line-height: 1.4;
   color: color-mix(in srgb, var(--na-ink) 80%, transparent);
   transition: color 200ms var(--ease-out);
@@ -300,7 +300,7 @@
 .na-stage .cli-app .na-ask .cli-request-actions.na-island-pill button.conversation-action[data-tone="dark"]:hover:enabled { color: var(--na-ink); }
 .na-stage .cli-app .na-ask .cli-request-actions.na-island-pill button.conversation-action:last-child {
   padding: 0 14px;
-  font-weight: 550;
+  font-weight: 500;
   --action-surface: var(--na-accent-solid);
   --action-hover: var(--na-accent-solid-hover);
   --action-pressed: var(--na-accent-solid-active);
@@ -466,7 +466,7 @@
 .rk-workspace .composer-area > .approval .actions button.conversation-action[data-tone="dark"]:hover:enabled { color: var(--foreground); }
 .rk-workspace .composer-area > .approval .actions button.conversation-action:last-child {
   padding: 0 14px;
-  font-weight: 550;
+  font-weight: 500;
   --action-surface: var(--primary);
   --action-hover: color-mix(in srgb, var(--primary) 88%, var(--background));
   --action-pressed: var(--primary);
@@ -537,7 +537,7 @@
 .rk-workspace .ask-option.is-best { padding: 11px 12px; background: var(--trough, var(--secondary)); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 16%, transparent); }
 .rk-workspace .ask-option.is-best:not(:disabled):hover { box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 30%, transparent); background: var(--trough, var(--secondary)); }
 .rk-workspace .ask-option.is-best .ask-option-copy strong { font-size: 14px; font-weight: 600; }
-.rk-workspace .ask-best-tag { justify-self: start; margin-bottom: 2px; padding: 1px 7px; border-radius: 999px; background: var(--primary); color: var(--primary-foreground, #fff); font-size: 11px; font-weight: 500; }
+.rk-workspace .ask-best-tag { justify-self: start; margin-bottom: 2px; padding: 1px 7px; border-radius: 999px; background: var(--primary); color: var(--primary-foreground, #fff); font-size: 12px; font-weight: 500; }
 .rk-workspace .ask-option-go { flex: none; height: 28px; padding: 0 11px; border-radius: 8px; background: var(--primary); color: var(--primary-foreground, #fff); font-size: 12.5px; font-weight: 500; line-height: 28px; }
 .rk-workspace .ask-others { display: grid; gap: 1px; margin: 0 -4px; }
 .rk-workspace .ask-card[data-settled] .ask-option:not([data-chosen]) { opacity: 0.55; }
