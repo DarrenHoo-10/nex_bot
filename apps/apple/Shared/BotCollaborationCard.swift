@@ -193,7 +193,7 @@ struct BotCollaborationCard: View {
     var inputFocus: ((Bool) -> Void)? = nil
     @State private var toggled: Bool?
     @State private var showAll = false
-    @State private var conflict = false
+    @State private var conflict: BotCollaboration.Question.Key?
     @ScaledMetric private var scale: CGFloat = 1
 
     private var expanded: Bool { toggled ?? item.open }
@@ -216,14 +216,14 @@ struct BotCollaborationCard: View {
             }
             .buttonStyle(.plain).accessibilityHint(expanded ? "收起" : "展开")
             if expanded {
-                if item.steps.count > 1 { relay }
+                if !item.steps.isEmpty { relay }
                 else {
                     ForEach(item.members) { member in
                         row(member)
                         if !member.openIssues.isEmpty { CliReviewIssueList(issues: member.openIssues).padding(.leading, 36) }
                     }
                 }
-                if let answer = item.answer { CollaborationAnswer(text: answer.text) }
+                if let answer = item.visibleAnswer { CollaborationAnswer(text: answer.text) }
                 if !item.open { facts }
             }
             ForEach(item.requests) { request in
@@ -240,8 +240,9 @@ struct BotCollaborationCard: View {
                 .padding(14).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Theme.approval.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
             }
-            if conflict && item.decision?.key != workspace.collaborations.lastConflict {
-                Text("已经答过了").font(Theme.font(13 * scale)).foregroundStyle(Theme.muted)
+            if let conflict, item.decision?.key != conflict,
+               case .conflict(let message) = workspace.collaborations.submissions[conflict] {
+                Text(message).font(Theme.font(13 * scale)).foregroundStyle(Theme.muted)
             }
             if expanded && item.open { StopCollaboration(item: item, workspace: workspace) }
         }
@@ -253,12 +254,12 @@ struct BotCollaborationCard: View {
         .padding(.vertical, 6)
         .onChange(of: item.open) { toggled = nil; showAll = false }
         .onChange(of: workspace.collaborations.lastConflict) { _, key in
-            if key?.dispatchID == item.id { conflict = true }
+            if key?.dispatchID == item.id { conflict = key }
         }
         .task(id: conflict) {
-            if conflict {
+            if conflict != nil {
                 try? await Task.sleep(for: .seconds(4))
-                if !Task.isCancelled { conflict = false }
+                if !Task.isCancelled { conflict = nil }
             }
         }
     }

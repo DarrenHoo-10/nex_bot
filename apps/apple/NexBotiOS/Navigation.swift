@@ -203,6 +203,29 @@ final class Navigation {
         }
     }
 
+    /// A decision belongs to the originating chat, even when opened from the Agent board.
+    func openWaitingDispatch(_ item: WaitingItem) -> Bool {
+        guard let source = item.dispatchSource(workspace) else { return false }
+        let botID = source.bot.id
+        let feed = workspace.collaborations
+        selectTab(.bot, target: botID)
+        if let work = feed.byID[source.id] {
+            feed.jump = work
+            if let group = work.group { groupTarget = NativeGroupTarget(id: group.id) }
+        } else {
+            // Attention can arrive before the first collaboration snapshot.
+            let scope = workspace.agentWorkspaceScope
+            Task {
+                await feed.load(.bot(botID), client: workspace.client)
+                guard workspace.agentWorkspaceScope == scope, rootTab == .bot, currentBotID == botID,
+                      groupTarget == nil, let work = feed.byID[source.id], work.botId == botID else { return }
+                feed.jump = work
+                if let group = work.group { groupTarget = NativeGroupTarget(id: group.id) }
+            }
+        }
+        return true
+    }
+
     func closeTopic(botID: String) {
         openTopics.removeValue(forKey: botID)
     }

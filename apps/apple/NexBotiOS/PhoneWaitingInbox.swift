@@ -129,6 +129,8 @@ final class PhoneWaitingInbox {
             } else if discuss {
                 nav.composerFocusBotID = botID
             }
+        } else if nav.openWaitingDispatch(item) {
+            opening = nil
         } else if let boardOpen {
             boardOpen(item.board.sessionKey)
         } else {
@@ -139,13 +141,22 @@ final class PhoneWaitingInbox {
 }
 
 extension WaitingItem {
+    @MainActor func dispatchSource(_ workspace: WorkspaceStore) -> (bot: Bot, title: String, id: String)? {
+        guard board.kind == .decide, let id = board.dispatchId else { return nil }
+        let work = workspace.collaborations.byID[id]
+        guard let botID = dispatchBotID ?? work?.botId, let bot = workspace.bot(botID) else { return nil }
+        return (bot, dispatchTitle ?? work?.title ?? "", id)
+    }
+
     @MainActor func name(_ agents: CliAgentsModel, _ workspace: WorkspaceStore) -> String {
+        if let source = dispatchSource(workspace) { return source.bot.name }
         if let approval { return workspace.bot(approval.botID)?.name ?? "助手" }
         if let session = agents.displaySession(for: board.sessionKey) { return agents.displayTitle(for: session) }
         return request?.mobileTitle ?? agents.attention(for: board.sessionKey)?.mobileTitle ?? "Agent 会话"
     }
 
-    @MainActor func metadata(_ agents: CliAgentsModel) -> String {
+    @MainActor func metadata(_ agents: CliAgentsModel, _ workspace: WorkspaceStore) -> String {
+        if let source = dispatchSource(workspace) { return source.title }
         if approval != nil { return "助手" }
         guard let session = agents.displaySession(for: board.sessionKey) else { return request?.mobileSubtitle ?? "" }
         let project = session.cwd.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
@@ -153,7 +164,7 @@ extension WaitingItem {
     }
 
     @MainActor @ViewBuilder func avatar(_ workspace: WorkspaceStore, size: CGFloat) -> some View {
-        if let approval, let bot = workspace.bot(approval.botID) {
+        if let bot = dispatchSource(workspace)?.bot ?? approval.flatMap({ workspace.bot($0.botID) }) {
             workspace.avatar(of: bot, size: size, animated: false)
         } else {
             PlushTabIcon(agent: approval == nil, size: size)

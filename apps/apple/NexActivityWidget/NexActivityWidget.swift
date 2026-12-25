@@ -374,7 +374,7 @@ private enum Stage {
         switch self {
         case .error: "出错了"
         case .needsYou: "等你处理"
-        case .decide: "等你决定"
+        case .decide: "等你定"
         case .asked: "等你回答"
         case .working: "正在进行"
         case .unread: "有结果了"

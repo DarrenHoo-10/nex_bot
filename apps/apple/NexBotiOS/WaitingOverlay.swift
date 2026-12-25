@@ -56,7 +56,7 @@ struct WaitingOverlay: View {
                     Theme.shadowInk.opacity(0.34).ignoresSafeArea().contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
-                PhoneWaitingCard(name: item.name(agents, workspace), metadata: item.metadata(agents),
+                PhoneWaitingCard(name: item.name(agents, workspace), metadata: item.metadata(agents, workspace),
                                  remaining: items.filter { $0.id != item.id }.count, dismiss: close) {
                     item.avatar(workspace, size: 34)
                 } content: {
@@ -140,8 +140,8 @@ struct WaitingOverlay: View {
     }
 
     private var result: String {
-        if let decision = item.board.decision, workspace.collaborations.submissions[decision.key] == .conflict {
-            return "已经答过了"
+        if let decision = item.board.decision, case .conflict(let message) = workspace.collaborations.submissions[decision.key] {
+            return message
         }
         if let request = item.request,
            let record = agents.cards(request.key).first(where: { $0.view == request }) {
@@ -173,7 +173,7 @@ struct WaitingOverlay: View {
                 .id(decision.key)
             WaitingLinks {
                 Button("稍后", action: actions.later)
-                Button("打开会话", action: actions.open)
+                Button(item.dispatchSource(workspace) == nil ? "打开会话" : "打开对话", action: actions.open)
             }
         } else if let request = item.request {
             AgentRequestCard(model: agents, record: CliRequestRecord(view: request), isModal: true,

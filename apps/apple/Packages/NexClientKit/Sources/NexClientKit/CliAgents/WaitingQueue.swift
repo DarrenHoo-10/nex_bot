@@ -7,6 +7,10 @@ public struct WaitingItem: Identifiable, Hashable, Sendable {
     public let request: CliRequest?
     public let approval: Approval?
     public let line: String
+    /// Keep the identity shown on a waiting card even when its live attention
+    /// disappears while an answer is in flight.
+    public private(set) var dispatchBotID: String?
+    public private(set) var dispatchTitle: String?
     public var id: String { board.id }
 
     private static func clean(_ value: String?) -> String? {
@@ -82,6 +86,8 @@ public struct WaitingItem: Identifiable, Hashable, Sendable {
             line = "出错了：" + String(reason.prefix(while: { !$0.isNewline }))
         case .decide:
             guard let dispatch = view.dispatch, dispatch.status == .needsUser else { return nil }
+            dispatchBotID = dispatch.botId
+            dispatchTitle = Self.clean(dispatch.title)
             let text = Self.clean(dispatch.question) ?? Self.clean(dispatch.title) ?? "待你决定"
             board = .init(id: "decide:" + dispatch.id, sessionKey: view.key, kind: .decide,
                           text: Self.clip(text), since: view.since, dispatchId: dispatch.id,
