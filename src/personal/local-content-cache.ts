@@ -1,5 +1,5 @@
 import type { State } from "./api";
-import { isPrivacyUpdate } from "./workspace-sync";
+import { isPrivacyUpdate, syncWorkspaceId } from "./workspace-sync";
 
 type Row = { key: string; scope: string; size: number; used: number; value: unknown };
 type Write = { scope: string; key: string; value: unknown };
@@ -365,8 +365,9 @@ export function restoreLocalCacheScope(sessionId: string | undefined): string | 
 }
 
 export function authorizeLocalCache(sync: State["sync"], sessionId: string | undefined) {
-  if (!sessionId || !sync?.coreId || !Number.isSafeInteger(sync.privacyEpoch)) return;
-  const scope = JSON.stringify([sessionId, sync.coreId, sync.privacyEpoch]);
+  const workspaceId = syncWorkspaceId(sync);
+  if (!sessionId || !workspaceId || !Number.isSafeInteger(sync.privacyEpoch)) return;
+  const scope = JSON.stringify([sessionId, workspaceId, sync.privacyEpoch]);
   try { window.localStorage.setItem(lastScopeStorageKey, scope); } catch { /* ignore */ }
   if (scope === active) {
     authorization ??= { sync, sessionId, agentScope: scope };

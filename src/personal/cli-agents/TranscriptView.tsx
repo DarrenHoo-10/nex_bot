@@ -23,7 +23,7 @@ import { AnnotatedMessage } from "./AnnotatedMessage";
 import { useReview, type Note } from "./WorkbenchReview";
 import { cliErrorText, fetchItems, fetchTranslationPolicy } from "./api";
 import { useCoreReply, type CoreReply } from "./use-core-reply";
-import type { CliStream } from "./stream";
+import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
 import { agentWorkspaceScope, localCacheScope } from "../local-content-cache";
 import { cachedTranscript, persistOlderPage, persistTranscript, readOlderPage, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
@@ -891,7 +891,28 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (!promotedFromLaunch && !memory?.position) scroll.reset(true);
     const scope = localCacheScope(), workspace = agentWorkspaceScope();
     localTail.current = undefined;
-    let stopped = false, removed = false, release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false, removed = false, unauthorized = false, sawDisconnect = stream.status === "reconnecting", wasOnline: boolean | undefined;
+    let release: (() => void) | undefined, fallback: ReturnType<typeof setTimeout> | undefined;
+    const clearFallback = () => {
+      clearTimeout(fallback);
+      fallback = undefined;
+    };
+    const cancelPendingRead = () => {
+      generation.current++;
+      refreshDeltas.current = null;
+      if (loadingRef.current) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
+    };
+    const scheduleFallback = () => {
+      clearFallback();
+      if (stopped || removed || unauthorized || isLaunchKey(sessionKey)) return;
+      fallback = setTimeout(() => {
+        fallback = undefined;
+        if (!stopped && !removed && !unauthorized) void loadFirst();
+      }, 1200);
+    };
     const settingsController = new AbortController();
     const onSettingsChanged = (event: Event) => {
       const detail = (event as CustomEvent<boolean | null | { enabled?: boolean | null; auto?: boolean }>).detail;
@@ -905,7 +926,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     };
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
-      if (stopped || removed || release || workspace !== agentWorkspaceScope()) return;
+      if (stopped || removed || unauthorized || release || workspace !== agentWorkspaceScope()) return;
       // Call retention can rotate the disk cache while this same session is still mounted.
       if (scope !== localCacheScope()) cached = undefined;
       if (isLaunchKey(sessionKey)) { loadingRef.current = false; setLoading(false); return; }
@@ -931,15 +952,24 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           }
         }, () => { /* A transient failure keeps the cached preference. */ });
       }
-      fallback = setTimeout(() => void loadFirst(), 1200);
+      scheduleFallback();
     };
     if (memory || !scope) open(memory);
     else void readTail(scope, sessionKey).then(open);
     let batch: { items: CliItem[]; more?: boolean; nextBefore?: string; epoch?: number; view?: "conversation" } | undefined;
-    const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation", nextBefore?: string) => {
-      clearTimeout(fallback);
+    const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation", nextBefore?: string, fromSnapshot = false) => {
+      clearFallback();
       streamResets.current++;
       fetchedAt.current = Date.now();
+      if (!fromSnapshot && localTail.current) {
+        const tailEpoch = localTail.current.epoch ?? 0;
+        const epochChanged = epoch !== undefined && tailEpoch > 0 && epoch !== tailEpoch;
+        const viewChanged = view !== undefined && localTail.current.view !== undefined && view !== localTail.current.view;
+        if (epochChanged || viewChanged) {
+          localTail.current = undefined;
+          stream.updateSessionKnown(sessionKey, []);
+        }
+      }
       commitPreview(null);
       setError("");
       loadingRef.current = false;
@@ -959,19 +989,76 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       });
     };
     const off = stream.on((event) => {
-      if (event.type === "status") batch = undefined;
-      if (event.type !== "message") return;
+      if (event.type === "status") {
+        batch = undefined;
+        if (event.status === "closed" && event.code === CLOSE_UNAUTHORIZED) {
+          unauthorized = true;
+          sawDisconnect = false;
+          clearFallback();
+          cancelPendingRead();
+        } else if (event.status === "reconnecting") {
+          unauthorized = false;
+          sawDisconnect = true;
+          clearFallback();
+          // Discard pre-disconnect HTTP reads so a late pre-restart page cannot overwrite post-reconnect state.
+          cancelPendingRead();
+        } else if (event.status === "connecting") {
+          unauthorized = false;
+        } else if (event.status === "open") {
+          unauthorized = false;
+          if (sawDisconnect && release) {
+            sawDisconnect = false;
+            scheduleFallback();
+          }
+        }
+        return;
+      }
+      if (event.type !== "message" || unauthorized) return;
       const message = event.message;
-      if ((message.type === "list.delta" && message.removes.includes(sessionKey)) ||
-          (message.type === "list" && !message.sessions.some(row => row.key === sessionKey))) {
+      if (message.type === "list") {
+        const found = message.sessions.find(row => row.key === sessionKey);
+        if (found) {
+          const recovered = removed || (wasOnline === false && found.online);
+          removed = false;
+          wasOnline = found.online;
+          if (recovered && release) scheduleFallback();
+          return;
+        }
+        // Ignore an incomplete empty list push while this session already has transcript state.
+        if (message.devices.length === 0 && message.sessions.length === 0 && (liveTranscriptRef.current.items.length > 0 || localTail.current)) {
+          return;
+        }
         removed = true;
-        clearTimeout(fallback);
+        clearFallback();
+        cancelPendingRead();
+        return;
+      }
+      if (message.type === "list.delta") {
+        if (message.removes.includes(sessionKey)) {
+          removed = true;
+          clearFallback();
+          cancelPendingRead();
+          return;
+        }
+        const upserted = message.upserts.find(row => row.key === sessionKey);
+        if (upserted) {
+          const recovered = removed || (wasOnline === false && upserted.online);
+          removed = false;
+          wasOnline = upserted.online;
+          if (recovered && release) scheduleFallback();
+        }
+        return;
+      }
+      if (message.type === "error") {
+        if (!removed && release && message.message === sessionKey && fallback === undefined && !loadingRef.current) {
+          scheduleFallback();
+        }
         return;
       }
       if (removed || message.type !== "items" || message.key !== sessionKey) return;
       if (message.snapshot) {
         batch = undefined;
-        clearTimeout(fallback);
+        clearFallback();
         const previous = localTail.current;
         const byMark = new Map(previous?.marks.map((mark, index) => [mark, previous.items[index]]));
         const changed = new Map(message.items.map(item => [item.id, item]));
@@ -993,7 +1080,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         };
         localTail.current = tail;
         stream.updateSessionKnown(sessionKey, tail.marks);
-        acceptPage(rebuilt, message.more === true, message.epoch, message.view, message.nextBefore);
+        acceptPage(rebuilt, message.more === true, message.epoch, message.view, message.nextBefore, true);
         return;
       }
       if (message.reset) {
@@ -1027,7 +1114,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       stopped = true;
       settingsController.abort();
       window.removeEventListener("nex-translation-settings", onSettingsChanged);
-      clearTimeout(fallback);
+      clearFallback();
       off();
       release?.();
     };

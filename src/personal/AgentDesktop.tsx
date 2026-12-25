@@ -1,6 +1,6 @@
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
 import { useEventCallback } from "./use-event-callback";
-import { expireCallDetails, isCallRetention, isPrivacyUpdate, PRIVACY_CHANGE, refreshHistory, reuseWorkspaceRows, sameDurableHistory, sameHistory, type HistoryWindow } from "./workspace-sync";
+import { canAppendHistory, expireCallDetails, isCallRetention, isExplicitRewindEvent, isOlderSync, isPrivacyUpdate, mergeHistoryMessages, PRIVACY_CHANGE, refreshHistory, reuseWorkspaceRows, sameDurableHistory, sameHistory, syncWorkspaceId, type HistoryWindow } from "./workspace-sync";
 import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, type MessageQuote, MessageSelectionBar, quotePrefix, SelectableMessage, useMessageActions } from "./components/MessageSelection";
@@ -596,7 +596,7 @@ export function AgentDesktop() {
   };
   const [botId, setBotId] = useState(() => localStorage.getItem("nexbot.selectedAgent") ?? "");
   // The mounted UI belongs to this login, not to the current Core process or disk cache generation.
-  const workspaceScope = JSON.stringify([accountStatus?.sessionId, state?.sync.coreId]);
+  const workspaceScope = JSON.stringify([accountStatus?.sessionId, syncWorkspaceId(state?.sync)]);
   const [cacheGeneration, setCacheGeneration] = useState(0);
   const viewCacheScope = `${workspaceScope}:${cacheGeneration}`;
   // A successful create returns only the ID. Preview the submitted identity until
@@ -1375,7 +1375,8 @@ export function AgentDesktop() {
     if (!options?.preserveDirty || options?.resetGeneration) dirtyStreamRef.current.clear();
     setStreaming((current) => (current.length ? [] : current));
   }, [cancelDeltaRaf]);
-  const offline = useCallback(() => { ++serial.current; loaded.current = undefined; localHistory.current.clear(); readPositions.current.clear(); historySync.current = undefined; pendingSend.current = undefined; clearStreaming({ resetGeneration: true }); setConnected(false); setMessages([]); setSendingBotId(undefined); setExternalWait(null); setState(undefined); setDialog(null); setComputerPreview(null); setError("Core 连接中断，正在重新同步…"); }, [clearStreaming, setMessages]);
+  const pendingRewind = useRef<{ workspaceId: string; bootId: string; cursor: number; privacyEpoch: number } | undefined>(undefined);
+  const offline = useCallback(() => { ++serial.current; pendingRewind.current = undefined; loaded.current = undefined; localHistory.current.clear(); readPositions.current.clear(); historySync.current = undefined; pendingSend.current = undefined; clearStreaming({ resetGeneration: true }); setConnected(false); setMessages([]); setSendingBotId(undefined); setExternalWait(null); setState(undefined); setDialog(null); setComputerPreview(null); setError("Core 连接中断，正在重新同步…"); }, [clearStreaming, setMessages]);
   const drafts = useRef(new Map<string, string>()), readPositions = useRef(new Map<string, number>()), retries = useRef(new Map<string, { botId: string; text: string; id: string }>());
   selected.current = botId; pageRef.current = page;
   const markRead = useCallback((currentBot: string, key: string, topicConversation: string | undefined, history: RecordRow[]) => {
@@ -1438,6 +1439,7 @@ export function AgentDesktop() {
       return;
     }
     clearLocalCache();
+    pendingRewind.current = undefined;
     loaded.current = undefined;
     localHistory.current.clear();
     readPositions.current.clear();
@@ -1481,11 +1483,27 @@ export function AgentDesktop() {
       wantsTopics && topicMode ? api<{topics:FinanceTopic[]}>(`agents/topics?${topicQuery}`, undefined, signal).catch((error:Error)=>({topics:[],error})) : undefined,
     ]);
     if (!valid()) return;
+    const currentSync = historySync.current ?? publishedSync.current;
+    const rewindTarget = pendingRewind.current;
+    const verifiedRewind = Boolean(
+      rewindTarget
+      && syncWorkspaceId(next.sync) === rewindTarget.workspaceId
+      && next.sync.bootId === rewindTarget.bootId
+      && next.sync.privacyEpoch >= rewindTarget.privacyEpoch
+      && next.sync.cursor >= rewindTarget.cursor,
+    );
+    if (currentSync && isOlderSync(next.sync, currentSync) && !verifiedRewind) {
+      if (!deferChat) setHistoryLoading(false);
+      return;
+    }
+    if (verifiedRewind || (currentSync && !isOlderSync(next.sync, currentSync))) {
+      pendingRewind.current = undefined;
+    }
     const previous = historySync.current;
-    changeGeneration(next.sync, !!previous && previous.cursor > next.sync.cursor && previous.bootId !== next.sync.bootId);
+    changeGeneration(next.sync, verifiedRewind || (!!previous && previous.cursor > next.sync.cursor && previous.bootId !== next.sync.bootId));
     authorizeLocalCache(next.sync, accountStatus?.sessionId);
     const persistedScope = accountStatus?.sessionId ? localCacheScope() : undefined;
-    const nextScope = JSON.stringify([accountStatus?.sessionId, next.sync.coreId]);
+    const nextScope = JSON.stringify([accountStatus?.sessionId, syncWorkspaceId(next.sync)]);
     const nextSyncKey = JSON.stringify([next.sync.cursor, next.sync.revision ?? null]);
     if (current && !next.bots.some(bot=>bot.id===current)) {
       const replacement=next.bots.find(bot=>bot.replaces_id===current);
@@ -1533,7 +1551,7 @@ export function AgentDesktop() {
       const persisted = !available && !target ? await readLocalCache<HistoryWindow>(persistedScope, cacheKey, true) : undefined;
       if (!valid()) return;
       const cached = available ?? persisted;
-      const same = cached?.key === draftKey && sameDurableHistory(cached.sync, next.sync) && cached.sync.cursor <= next.sync.cursor;
+      const same = canAppendHistory(cached, draftKey, next);
       const refreshFrom = same ? cached.refreshFrom : undefined;
       let history = !same ? [] : refreshFrom === undefined ? cached.messages : cached.messages.filter(row => Number(row.seq) < refreshFrom);
       // A reconnect can miss reply deltas even when there were no durable writes.
@@ -1566,13 +1584,21 @@ export function AgentDesktop() {
         if (!sameHistory(feed.sync, next.sync)) {
           const retry = !feedRetry.current;
           feedRetry.current = true;
-          changeGeneration(feed.sync, feed.sync.cursor < next.sync.cursor);
+          const activeSync = historySync.current ?? publishedSync.current;
+          const staleFeed = isOlderSync(feed.sync, next.sync) || (!!activeSync && isOlderSync(feed.sync, activeSync));
+          if (!staleFeed) {
+            changeGeneration(feed.sync, feed.sync.cursor < next.sync.cursor);
+          }
           if (retry) setTimeout(() => { if (!signal?.aborted) void reload(true, signal).catch((error: unknown) => { setError(userErrorText(error, "操作失败")); setHistoryLoading(false); }); }, 0);
           return;
         }
-        history = [...history, ...feed.messages];
+        const beforeCount = history.length;
+        const beforeLastSeq = Number(history.at(-1)?.seq ?? 0);
+        history = mergeHistoryMessages(history, feed.messages);
         if (!feed.hasMore) break;
         if (!feed.messages.length) break;
+        const nextLastSeq = Number(history.at(-1)?.seq ?? 0);
+        if (history.length === beforeCount && nextLastSeq <= beforeLastSeq) break;
         feed = await loadPage(afterMessage(history.at(-1)));
       }
       if (!valid()) return;
@@ -1931,35 +1957,81 @@ export function AgentDesktop() {
     return () => { scope.abort(); clearTimeout(timer); };
   }, [workspaceScope, coreDate]);
   useEffect(() => {
-    const query = new URLSearchParams({ incremental: "1" });
-    if (publishedSync.current?.cursor) query.set("after", String(publishedSync.current.cursor));
-    if (chatVisible && botId) {
-      query.set("bot", botId);
-      if (conversation) query.set("conversationId", conversation);
-    }
-    const openEvents = () => {
-      const next = new EventSource(`/api/events?${query}`);
-      const capturedVersion = getSessionAuthVersion();
-      next.addEventListener("change", change as EventListener);
-      next.addEventListener("delta", delta as EventListener);
-      // Treat SSE `revoked` as a suspected auth signal bound to the stream's opening version; NEVER
-      // tear down the workspace until Daemon confirms invalidation (S2.34).
-      next.addEventListener("revoked", () => reportSuspectedAuthFailure(capturedVersion, "nex-session-expired"));
-      next.onopen = () => {
-        lastFrame = Date.now();
-        catchUpAfterOpen = opened;
-        if (opened) waitingQueueRef.current.workspaceChanged(true);
-        opened = true;
-      };
-      next.onerror = () => { if (document.visibilityState !== "hidden") refresh(true); };
-      return next;
+    const buildEventsUrl = () => {
+      const query = new URLSearchParams({ incremental: "1" });
+      const cursor = publishedSync.current?.cursor ?? historySync.current?.cursor;
+      if (cursor) query.set("after", String(cursor));
+      if (chatVisible && botId) {
+        query.set("bot", botId);
+        if (conversation) query.set("conversationId", conversation);
+      }
+      return `/api/events?${query}`;
     };
     let events!: EventSource;
     const scope = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let foregroundProbe: ReturnType<typeof setTimeout> | undefined;
+    let reopenTimer: ReturnType<typeof setTimeout> | undefined;
+    let reopenAttempt = 0;
     let running = false, stale = false, forceHistory = false, opened = false, catchUpAfterOpen = false, lastFrame = Date.now();
     let lastEvent: (State["sync"] & { reset?: boolean }) | undefined;
+    const clearReopen = () => {
+      if (reopenTimer !== undefined) {
+        clearTimeout(reopenTimer);
+        reopenTimer = undefined;
+      }
+    };
+    const reopenEventsNow = () => {
+      if (scope.signal.aborted) return;
+      clearReopen();
+      try { events?.close(); } catch { /* ignore */ }
+      events = openEvents();
+    };
+    const scheduleReopen = () => {
+      if (scope.signal.aborted || reopenTimer !== undefined) return;
+      const delay = Math.min(15_000, 1000 * 2 ** Math.min(reopenAttempt++, 4));
+      reopenTimer = setTimeout(() => {
+        reopenTimer = undefined;
+        if (scope.signal.aborted) return;
+        if (events.readyState === 2) reopenEventsNow();
+      }, delay);
+    };
+    const openEvents = () => {
+      const next = new EventSource(buildEventsUrl());
+      const capturedVersion = getSessionAuthVersion();
+      next.addEventListener("change", ((event: Event) => {
+        if (events !== next || scope.signal.aborted) return;
+        reopenAttempt = 0;
+        clearReopen();
+        change(event as MessageEvent);
+      }) as EventListener);
+      next.addEventListener("delta", ((event: Event) => {
+        if (events !== next || scope.signal.aborted) return;
+        delta(event as MessageEvent);
+      }) as EventListener);
+      // Treat SSE `revoked` as a suspected auth signal bound to the stream's opening version; NEVER
+      // tear down the workspace until Daemon confirms invalidation (S2.34).
+      next.addEventListener("revoked", () => {
+        if (events !== next || scope.signal.aborted) return;
+        clearReopen();
+        reportSuspectedAuthFailure(capturedVersion, "nex-session-expired");
+      });
+      next.onopen = () => {
+        if (events !== next || scope.signal.aborted) return;
+        lastFrame = Date.now();
+        reopenAttempt = 0;
+        clearReopen();
+        catchUpAfterOpen = opened;
+        if (opened) waitingQueueRef.current.workspaceChanged(true);
+        opened = true;
+      };
+      next.onerror = () => {
+        if (events !== next || scope.signal.aborted) return;
+        if (next.readyState === 2) scheduleReopen();
+        if (document.visibilityState !== "hidden") refresh(true);
+      };
+      return next;
+    };
     const needed = () => {
       const current = publishedSync.current;
       return !lastEvent || !current || !sameHistory(current, lastEvent) || current.cursor < lastEvent.cursor
@@ -1992,20 +2064,40 @@ export function AgentDesktop() {
     const change = (event: MessageEvent) => {
       lastFrame = Date.now();
       const value = JSON.parse(event.data) as State["sync"] & { reset?: boolean };
+      const previous = historySync.current ?? publishedSync.current;
+      const explicitRewind = Boolean(previous && isExplicitRewindEvent(value, previous));
+      if (!explicitRewind && previous && isOlderSync(value, previous)) {
+        const catchUp = catchUpAfterOpen;
+        catchUpAfterOpen = false;
+        if (catchUp || linkDownRef.current) refresh(catchUp);
+        return;
+      }
       lastEvent = value;
-      const previous = historySync.current;
-      const generationChanged = previous && !sameHistory(previous, value);
-      const cursorRewound = !!previous && (value.reset || previous.bootId !== value.bootId) && previous.cursor > value.cursor;
+      if (explicitRewind) {
+        // Record the rewind signaled by the active SSE connection and verify it via /api/state before wiping cached history.
+        pendingRewind.current = {
+          workspaceId: syncWorkspaceId(value),
+          bootId: value.bootId,
+          cursor: value.cursor,
+          privacyEpoch: value.privacyEpoch,
+        };
+        ++serial.current;
+        catchUpAfterOpen = false;
+        refresh(true);
+        return;
+      }
+      const generationChanged = Boolean(previous && !sameHistory(previous, value));
+      const cursorRewound = Boolean(previous && previous.bootId !== value.bootId && previous.cursor > value.cursor);
       if (generationChanged || cursorRewound) {
         ++serial.current;
         changeGeneration(value, cursorRewound);
       }
-      const changed = needed() || value.reset;
+      const changed = needed() || Boolean(value.reset);
       if (changed) waitingQueueRef.current.workspaceChanged();
-      const catchUp = catchUpAfterOpen && (changed || hasUnfinishedReply.current);
+      const catchUp = catchUpAfterOpen;
       catchUpAfterOpen = false;
       // The link is back but nothing changed meanwhile: one refresh still has to succeed to say so.
-      if (changed || catchUp || linkDownRef.current) refresh(!!value.reset || catchUp);
+      if (changed || catchUp || linkDownRef.current) refresh(Boolean(value.reset) || catchUp);
     };
     const delta = (event: MessageEvent) => {
       lastFrame = Date.now();
@@ -2037,20 +2129,32 @@ export function AgentDesktop() {
       texts.set(frame.taskId, (texts.get(frame.taskId) ?? "") + frame.text);
       if (chatInViewRef.current) scheduleDeltaFlush(draftKey);
     };
-    const expired = () => { scope.abort(); offline(); events.close(); setComputerPreview(null); setError("此设备的登录已过期或被撤销，请重新连接。"); };
+    const expired = () => { clearReopen(); scope.abort(); offline(); events.close(); setComputerPreview(null); setError("此设备的登录已过期或被撤销，请重新连接。"); };
     const rotated = () => {
       if (scope.signal.aborted) return;
+      clearReopen();
+      reopenAttempt = 0;
       try { events.close(); } catch { /* ignore */ }
       opened = false;
       catchUpAfterOpen = false;
       events = openEvents();
       refresh(true);
     };
+    const onOnline = () => {
+      if (scope.signal.aborted) return;
+      reopenAttempt = 0;
+      if (events.readyState === 2) reopenEventsNow();
+      if (document.visibilityState !== "hidden") refresh(true);
+    };
     const focused = () => {
       if (document.visibilityState === "hidden") return;
       if (chatInViewRef.current && botId && loaded.current?.key === draftKey) markRead(botId, draftKey, conversation, loaded.current.messages);
       if (stale) refresh();
-      if (events.readyState !== 1) refresh(true);
+      if (events.readyState === 2) {
+        reopenAttempt = 0;
+        reopenEventsNow();
+        refresh(true);
+      } else if (events.readyState !== 1) refresh(true);
       else if (!foregroundProbe && Date.now() - lastFrame > 20_000) {
         // A suspended renderer may have a heartbeat waiting to be delivered when it becomes visible.
         foregroundProbe = setTimeout(() => {
@@ -2067,6 +2171,7 @@ export function AgentDesktop() {
     events = openEvents();
     window.addEventListener("nex-session-expired", expired);
     window.addEventListener("nex-session-rotated", rotated);
+    window.addEventListener("online", onOnline);
     window.addEventListener("focus", focused);
     document.addEventListener("visibilitychange", visibilityChanged);
     const interval = setInterval(focused, 25_000);
@@ -2090,7 +2195,9 @@ export function AgentDesktop() {
       clearStreaming({ preserveDirty: stayingSameDraft });
       if (leavingChat && draftKey && hadActiveStream) markStreamDirty(draftKey);
       reloadOnEntry.current = undefined;
+      clearReopen();
       scope.abort(); clearTimeout(timer); clearTimeout(foregroundProbe); clearInterval(interval); events.close();
+      window.removeEventListener("online", onOnline);
       window.removeEventListener("focus", focused);
       window.removeEventListener("nex-session-expired", expired);
       window.removeEventListener("nex-session-rotated", rotated);
@@ -3369,13 +3476,13 @@ export function AgentDesktop() {
     const initial = state.sync;
     for (;;) {
       const feed = await api<HistoryFeed>(historyWindowPath(target, conversation, cursor));
-      if (destination.current !== draftKey || feed.sync.coreId !== initial.coreId || feed.sync.privacyEpoch !== initial.privacyEpoch) throw new Error("对话已变化，请重新导出");
+      if (destination.current !== draftKey || !sameDurableHistory(feed.sync, initial)) throw new Error("对话已变化，请重新导出");
       rows.push(...feed.messages);
       if (!feed.hasMore || !feed.messages.length) break;
       cursor = afterMessage(feed.messages.at(-1));
     }
     const current = await api<State>("state?view=workspace&page=tasks");
-    if (selected.current !== target || current.sync.coreId !== initial.coreId || current.sync.privacyEpoch !== initial.privacyEpoch) throw new Error("对话已变化，请重新导出");
+    if (selected.current !== target || !sameDurableHistory(current.sync, initial)) throw new Error("对话已变化，请重新导出");
     const content = rows.map((m) => `### ${senderLabel(m, bot, state.bots)} · ${formatTime(m.created_at)}\n\n${str(m.content)}`).join("\n\n---\n\n");
     const name = `${str(bot?.name).replace(/[\\/:*?"<>|]/g, "_") || "NexBot"}-对话.md`;
     if (desktop?.saveFile) { await desktop.saveFile(name, content); return; }

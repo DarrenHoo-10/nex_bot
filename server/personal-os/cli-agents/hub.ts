@@ -130,6 +130,8 @@ export interface CliHubTuning {
   requestSweepMs: number;
   /** How long a `nex secret` call waits for the device's first full session list after a (re)connect. */
   secretSyncMs?: number;
+  /** How long an active collaboration worker's pending device requests survive an implicit omission during syncProtocol=2 handshake. */
+  syncAbsenceGraceMs?: number;
 }
 
 /** A turn that ended on a device, as the supervisor and other listeners see it. */
@@ -418,8 +420,15 @@ export class CliAgentHub {
   /** Bumped on every device (re)connect, so a `nex secret` answer never crosses to a newer connection. */
   private readonly linkGens = new Map<string, number>();
   private nextLinkGen = 1;
+  /** Sessions reported by their device in `cli.sessions` on the current connection, keyed by connection generation. */
+  private readonly sessionSyncedGen = new Map<string, number>();
   /** Devices whose first full session list on the current connection has arrived. */
   private readonly sessionsSynced = new Set<string>();
+  /** Bounded set of recently resolved unknown request IDs (`deviceId\0requestId`) so out-of-order stale `cli.request` frames cannot resurrect them. */
+  private readonly recentlyResolvedRequests = new Map<string, number>();
+  /** Active collaboration worker sessions whose pending device requests are briefly deferred after an implicit omission during syncProtocol=2 handshake. */
+  private readonly deferredSyncAbsentRequests = new Map<string, { deviceId: string; linkGen: number; requestIds: Set<string>; timer: NodeJS.Timeout | null }>();
+  private syncAbsenceRequestGuard: ((key: string) => boolean) | null = null;
   /** `cli.secret.call`s that came before that list: replayed once it lands, answered "not ready" on timeout. */
   private readonly heldSecretCalls = new Map<string, Array<{ message: SecretCallMessage; timer: NodeJS.Timeout }>>();
   /** `cli.todo.call`s that came before that list: replayed once it lands, answered "not ready" on timeout. */
@@ -449,6 +458,7 @@ export class CliAgentHub {
   private readonly transcriptListeners = new Set<(key: string) => void>();
   private readonly transcriptItemsListeners = new Set<(key: string, items: readonly CliItem[]) => void>();
   private readonly deviceOnlineListeners = new Set<(deviceId: string) => void>();
+  private readonly sessionsSyncedListeners = new Set<(deviceId: string) => void>();
   private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
   // A terminal cancellation can arrive while the claim temporarily hides the card.
   private readonly answeringTrust = new Set<string>();
@@ -528,6 +538,7 @@ export class CliAgentHub {
     store.run("UPDATE cli_agent_ops SET status='unknown',finished_at=? WHERE status='sent'", now());
     store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,min(?,(SELECT last_activity_at
       FROM cli_agent_sessions WHERE key=session_key))) WHERE ended_at IS NULL`, now());
+    this.expireRequests();
     this.prune();
     this.hydrateSessionSettings();
     this.paused = this.loadAutomationPaused();
@@ -573,6 +584,14 @@ export class CliAgentHub {
     this.opSettledListeners.clear();
     this.startRequests.clear();
     this.liveNexbotSessions.clear();
+    this.sessionSyncedGen.clear();
+    this.sessionsSyncedListeners.clear();
+    this.recentlyResolvedRequests.clear();
+    for (const entry of this.deferredSyncAbsentRequests.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    this.deferredSyncAbsentRequests.clear();
+    this.syncAbsenceRequestGuard = null;
     this.sessionPermissions.clear();
     this.sessionEfforts.clear();
     this.reportedEfforts.clear();
@@ -766,6 +785,13 @@ export class CliAgentHub {
       state.batchInvalidIds.clear();
       state.batchRetryCount = 0;
       state.reconcileDone = true;
+      // The initial directory can beat a start receipt replayed from disk.
+      // Only a session now proven to belong to a live run gets relink grace.
+      for (const [key, entry] of this.deferredSyncAbsentRequests) {
+        if (entry.deviceId === deviceId && !this.syncAbsenceRequestGuard?.(key)) {
+          this.flushSyncAbsenceGrace(key);
+        }
+      }
     }
   }
 
@@ -789,6 +815,8 @@ export class CliAgentHub {
     if (!state || state.syncRoundId !== syncRoundId || !state.cliDone || state.synced) return;
     state.synced = true;
     state.syncTurnSnapshots.clear();
+    this.expireRequests();
+    this.rearmDeferredSyncAbsentRequests(deviceId);
     // Notify online listeners (e.g. workbench reconciliation & deferred turn-error replay) BEFORE
     // publishing any idle session list delta that can trigger queue pumping (S1.04).
     for (const listener of [...this.deviceOnlineListeners]) {
@@ -803,6 +831,7 @@ export class CliAgentHub {
     this.rollbackUnsyncedTurns(deviceId);
     this.syncStates.delete(deviceId);
     this.reconciledUnknownOps.delete(deviceId);
+    this.clearDeferredSyncAbsentRequestsForDevice(deviceId);
     if (!cap) { this.deviceOffline(deviceId); return; }
     for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) {
       this.liveNexbotSessions.delete(key);
@@ -812,11 +841,15 @@ export class CliAgentHub {
       this.activeSessions.delete(key);
       this.activeSessionGens.delete(key);
     }
+    for (const key of [...this.sessionSyncedGen.keys()]) if (key.startsWith(deviceId + ":")) {
+      this.sessionSyncedGen.delete(key);
+    }
     this.linkGens.set(deviceId, this.nextLinkGen++);
     this.sessionsSynced.delete(deviceId);
     this.caps.set(deviceId, cap);
     this.lastCaps.set(deviceId, cap);
     this.seqs.delete(deviceId);
+    this.expireRequests();
     if (syncOptions) {
       const state: DeviceCliSyncState = {
         syncRoundId: syncOptions.syncRoundId,
@@ -866,6 +899,7 @@ export class CliAgentHub {
     this.rollbackUnsyncedTurns(deviceId);
     this.syncStates.delete(deviceId);
     this.reconciledUnknownOps.delete(deviceId);
+    this.clearDeferredSyncAbsentRequestsForDevice(deviceId);
     this.store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,?) WHERE ended_at IS NULL AND
       session_key IN (SELECT key FROM cli_agent_sessions WHERE device_id=?)`, now(), deviceId);
     const wasOnline = this.caps.delete(deviceId);
@@ -878,6 +912,9 @@ export class CliAgentHub {
     for (const key of [...this.activeSessions.keys()]) if (key.startsWith(deviceId + ":")) {
       this.activeSessions.delete(key);
       this.activeSessionGens.delete(key);
+    }
+    for (const key of [...this.sessionSyncedGen.keys()]) if (key.startsWith(deviceId + ":")) {
+      this.sessionSyncedGen.delete(key);
     }
     this.linkGens.delete(deviceId);
     this.sessionsSynced.delete(deviceId);
@@ -924,6 +961,7 @@ export class CliAgentHub {
   /** Closes pending approval cards belonging to a superseded device credential without erasing sessions or future cards (S2.35). */
   deviceCredentialSuperseded(deviceId: string): number {
     if (this.closed) return 0;
+    this.clearDeferredSyncAbsentRequestsForDevice(deviceId);
     let closed = 0;
     for (const row of this.store.all(
       "SELECT id,session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending'",
@@ -939,6 +977,9 @@ export class CliAgentHub {
     if (this.closed) return;
     this.deviceOffline(deviceId);
     this.lastCaps.delete(deviceId);
+    for (const key of [...this.recentlyResolvedRequests.keys()]) {
+      if (key.startsWith(deviceId + "\0")) this.recentlyResolvedRequests.delete(key);
+    }
     for (const key of [...this.archivedKeys]) if (key.startsWith(deviceId + ":")) this.archivedKeys.delete(key);
     for (const key of [...this.sessionPermissions.keys()]) if (key.startsWith(deviceId + ":")) this.sessionPermissions.delete(key);
     for (const key of [...this.sessionEfforts.keys()]) if (key.startsWith(deviceId + ":")) this.sessionEfforts.delete(key);
@@ -1500,13 +1541,16 @@ export class CliAgentHub {
     const last = this.seqs.get(deviceId);
     if (!message.full && last !== undefined && message.seq <= last) return;
     this.seqs.set(deviceId, message.seq);
-    const upserts: CliSessionKey[] = [], removes: CliSessionKey[] = [];
+    const upserts: CliSessionKey[] = [], removes = new Set<CliSessionKey>();
     const telemetryUpdates: Array<{ key: CliSessionKey; telemetry?: CliSessionTelemetry }> = [];
     const droppedManagedKeys = new Set<string>();
+    const seen = new Set<string>();
+    const explicitRemoves = new Set<string>(message.removes.map((ref) => cliKey(deviceId, ref)));
+    const syncingImplicitFull = message.full && this.isDeviceSyncing(deviceId);
+    const reappearedWithRequests: string[] = [];
     this.store.transaction(() => {
       const existing = new Map<string, Row>();
       for (const row of this.store.all("SELECT * FROM cli_agent_sessions WHERE device_id=?", deviceId)) existing.set(String(row.key), row);
-      const seen = new Set<string>();
       let deleted: Set<CliSessionKey> | undefined;
       for (const wire of message.upserts) {
         const key = cliKey(deviceId, cliRef(wire.engine, wire.nativeId));
@@ -1549,6 +1593,7 @@ export class CliAgentHub {
         const archivedChanged = archived !== this.archivedKeys.has(key);
         if (archived) this.archivedKeys.add(key); else this.archivedKeys.delete(key);
         const currentLinkGen = this.linkGens.get(deviceId) ?? 0;
+        this.sessionSyncedGen.set(key, currentLinkGen);
         if (wire.state !== "stopped" && !archived) {
           if (!this.activeSessions.has(key)) this.activeSessionGens.set(key, this.nextSessionLiveGen++);
           this.activeSessions.set(key, currentLinkGen);
@@ -1600,20 +1645,27 @@ export class CliAgentHub {
           this.activeSessions.delete(key);
           this.activeSessionGens.delete(key);
         }
-        for (const key of existing.keys()) if (!seen.has(key)) removes.push(asKey(key));
+        for (const key of [...this.sessionSyncedGen.keys()]) if (key.startsWith(deviceId + ":") && !seen.has(key)) {
+          this.sessionSyncedGen.delete(key);
+        }
+        for (const key of existing.keys()) if (!seen.has(key)) removes.add(asKey(key));
       }
       for (const ref of message.removes) {
         const key = cliKey(deviceId, ref);
         this.activeSessions.delete(key);
         this.activeSessionGens.delete(key);
+        this.sessionSyncedGen.delete(key);
         if (this.liveNexbotSessions.delete(key)) {
           this.sessionLiveGens.delete(key);
           droppedManagedKeys.add(key);
         }
-        if (existing.has(key) && !removes.includes(asKey(key))) removes.push(asKey(key));
+        if (existing.has(key)) removes.add(asKey(key));
       }
-      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.reportedEfforts.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); this.sessionLiveGens.delete(key); this.activeSessions.delete(key); this.activeSessionGens.delete(key); this.freshAutoContextKeys.delete(key); }
+      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.reportedEfforts.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); this.sessionLiveGens.delete(key); this.activeSessions.delete(key); this.activeSessionGens.delete(key); this.sessionSyncedGen.delete(key); this.freshAutoContextKeys.delete(key); }
     });
+    for (const key of seen) {
+      if (this.clearDeferredSyncAbsentRequests(key)) reappearedWithRequests.push(key);
+    }
     for (const key of droppedManagedKeys) {
       this.freshAutoContextKeys.delete(key);
       this.closeCoreRequests(key, "gone", "nexbot:memory:");
@@ -1624,25 +1676,50 @@ export class CliAgentHub {
       this.conversation.forget(key);
       this.itemEpochs.delete(key);
       this.tailRefreshAt.delete(key);
-      this.resolveRequests(key, "gone");
+      this.handleAbsentSessionRequests(deviceId, key, syncingImplicitFull && !explicitRemoves.has(key));
+    }
+    // A previous full sync may already have removed the session row while its
+    // approval is still waiting for the worker. An explicit delta ends that wait.
+    for (const key of explicitRemoves) {
+      if (!removes.has(asKey(key))) this.handleAbsentSessionRequests(deviceId, key, false);
+    }
+    if (message.full) {
+      // Close any orphaned pending requests for sessions omitted from a complete snapshot,
+      // even when no cached `cli_agent_sessions` row existed before this snapshot.
+      for (const row of this.store.all(
+        "SELECT DISTINCT session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending'",
+        deviceId.length + 1,
+        deviceId + ":",
+      )) {
+        const orphanKey = String(row.session_key);
+        if (!seen.has(orphanKey) && !removes.has(asKey(orphanKey))) {
+          this.handleAbsentSessionRequests(deviceId, orphanKey, syncingImplicitFull && !explicitRemoves.has(orphanKey));
+        }
+      }
+      this.sessionsSynced.add(deviceId);
     }
     const folded = this.foldedKeys();
     const views = upserts
       .filter((key) => !folded.has(key))
       .map((key) => this.viewOf(key))
       .filter((view): view is CliSessionView => view !== null);
-    if (views.length || removes.length) this.emitList({ upserts: views, removes });
+    if (views.length || removes.size) this.emitList({ upserts: views, removes: [...removes] });
+    for (const key of reappearedWithRequests) this.emitRequests(key);
     for (const update of telemetryUpdates) {
       this.notify(update.key, { type: "telemetry", key: update.key, ...(update.telemetry ? { telemetry: update.telemetry } : {}) });
     }
     this.refreshSummary();
     if (message.full) {
-      this.sessionsSynced.add(deviceId);
       this.releaseHeldSecretCalls(deviceId, true);
       this.releaseHeldTodoCalls(deviceId, true);
       this.releaseHeldMemoryCalls(deviceId, true);
       this.releaseHeldKbCalls(deviceId, true);
       this.link.retireSupersededBy?.(deviceId);
+      if (!this.isDeviceSyncing(deviceId)) {
+        for (const listener of [...this.sessionsSyncedListeners]) {
+          try { listener(deviceId); } catch { /* a broken listener must not stop the others */ }
+        }
+      }
     }
   }
 
@@ -1879,9 +1956,20 @@ export class CliAgentHub {
     const at = now();
     const expiresAt = Math.min(message.expiresAt, at + MAX_REQUEST_MS);
     if (expiresAt <= at) return;
-    const existing = this.store.get("SELECT session_key FROM cli_agent_requests WHERE id=?", message.id);
+    const existing = this.store.get("SELECT session_key, status FROM cli_agent_requests WHERE id=?", message.id);
     // A repeat is harmless; an id that belongs to another session is not ours to take over.
-    if (existing) { if (existing.session_key !== key) this.invalidMessages++; return; }
+    // Already answered/resolved/expired ids must never reappear on reconnect.
+    if (existing) {
+      if (existing.session_key !== key) {
+        this.invalidMessages++;
+      } else if (existing.status === "pending" && this.syncStates.get(deviceId)?.reconcileDone !== false
+        && this.confirmDeferredSyncAbsentRequest(key, message.id)) {
+        this.emitRequests(key);
+        this.refreshSummary();
+      }
+      return;
+    }
+    if (this.recentlyResolvedRequests.has(`${deviceId}\0${message.id}`)) return;
     const pending = Number(this.store.get("SELECT COUNT(*) n FROM cli_agent_requests WHERE session_key=? AND status='pending'", key)?.n ?? 0);
     if (pending >= CLI_LIMITS.requestsPerSession) return;
     const extra = message.options !== undefined || message.questions !== undefined || message.detail !== undefined || message.always === true
@@ -1922,7 +2010,17 @@ export class CliAgentHub {
 
   private onRequestResolved(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.request.resolved" }>) {
     const row = this.store.get("SELECT session_key,status,tool,decision_json FROM cli_agent_requests WHERE id=?", message.id);
-    if (!row || parseCliKey(String(row.session_key))?.deviceId !== deviceId) return;
+    if (!row) {
+      const resolvedKey = `${deviceId}\0${message.id}`;
+      this.recentlyResolvedRequests.delete(resolvedKey);
+      this.recentlyResolvedRequests.set(resolvedKey, now());
+      if (this.recentlyResolvedRequests.size > 512) {
+        const oldest = this.recentlyResolvedRequests.keys().next().value;
+        if (oldest !== undefined) this.recentlyResolvedRequests.delete(oldest);
+      }
+      return;
+    }
+    if (parseCliKey(String(row.session_key))?.deviceId !== deviceId) return;
     if (row.status === "answered" && this.answeringCodex.has(message.id)) this.answeringCodex.set(message.id, message.by);
     if (row.status === "answered" && row.tool === "request_user_input_async" && row.decision_json) {
       // Cancellation may precede a delayed failure receipt, even after Core restarted.
@@ -1939,12 +2037,142 @@ export class CliAgentHub {
   private closeRequest(requestId: string, key: string, status: "resolved" | "expired", by: CliRequestResolvedBy): boolean {
     const changes = Number(this.store.run("UPDATE cli_agent_requests SET status=?,decided_by=? WHERE id=? AND status='pending'", status, by, requestId).changes);
     if (!changes) return false;
+    this.confirmDeferredSyncAbsentRequest(key, requestId);
     this.emitRequestResolved(asKey(key), requestId, by);
     this.refreshSummary();
     for (const listener of [...this.requestClosedListeners]) {
       try { listener(requestId, key, by); } catch { /* ignore */ }
     }
     return true;
+  }
+
+  private clearDeferredSyncAbsentRequests(key: string): boolean {
+    const entry = this.deferredSyncAbsentRequests.get(key);
+    if (!entry) return false;
+    if (entry.timer) clearTimeout(entry.timer);
+    this.deferredSyncAbsentRequests.delete(key);
+    return true;
+  }
+
+  private clearDeferredSyncAbsentRequestsForDevice(deviceId: string): void {
+    for (const [key, entry] of [...this.deferredSyncAbsentRequests.entries()]) {
+      if (entry.deviceId !== deviceId) continue;
+      if (entry.timer) clearTimeout(entry.timer);
+      this.deferredSyncAbsentRequests.delete(key);
+    }
+  }
+
+  private confirmDeferredSyncAbsentRequest(key: string, requestId: string): boolean {
+    const entry = this.deferredSyncAbsentRequests.get(key);
+    if (!entry || !entry.requestIds.delete(requestId)) return false;
+    if (entry.requestIds.size === 0) this.clearDeferredSyncAbsentRequests(key);
+    return true;
+  }
+
+  private armDeferredSyncAbsentTimer(
+    key: string,
+    entry: { deviceId: string; linkGen: number; requestIds: Set<string>; timer: NodeJS.Timeout | null },
+    postSync = false,
+  ): void {
+    if (entry.timer) clearTimeout(entry.timer);
+    const graceMs = this.tuning.syncAbsenceGraceMs ?? 15_000;
+    const delayMs = postSync ? graceMs : Math.max(graceMs, 30_000);
+    entry.timer = setTimeout(() => {
+      if (this.deferredSyncAbsentRequests.get(key) !== entry) return;
+      this.deferredSyncAbsentRequests.delete(key);
+      if (this.closed || this.linkGens.get(entry.deviceId) !== entry.linkGen || this.sessionRow(key)) return;
+      for (const reqId of entry.requestIds) {
+        this.closeRequest(reqId, key, "resolved", "gone");
+      }
+    }, delayMs);
+    entry.timer.unref?.();
+  }
+
+  private deferSyncAbsentRequests(deviceId: string, key: string, requestIds: readonly string[]): void {
+    const linkGen = this.linkGens.get(deviceId);
+    if (linkGen === undefined || !requestIds.length) {
+      for (const reqId of requestIds) this.closeRequest(reqId, key, "resolved", "gone");
+      return;
+    }
+    const existing = this.deferredSyncAbsentRequests.get(key);
+    if (existing && existing.deviceId === deviceId && existing.linkGen === linkGen) {
+      for (const reqId of requestIds) existing.requestIds.add(reqId);
+      this.armDeferredSyncAbsentTimer(key, existing, false);
+      return;
+    }
+    if (existing?.timer) clearTimeout(existing.timer);
+    const entry = { deviceId, linkGen, requestIds: new Set(requestIds), timer: null as NodeJS.Timeout | null };
+    this.deferredSyncAbsentRequests.set(key, entry);
+    this.armDeferredSyncAbsentTimer(key, entry, false);
+  }
+
+  private rearmDeferredSyncAbsentRequests(deviceId: string): void {
+    const linkGen = this.linkGens.get(deviceId);
+    for (const [key, entry] of [...this.deferredSyncAbsentRequests.entries()]) {
+      if (entry.deviceId !== deviceId) continue;
+      if (linkGen === undefined || entry.linkGen !== linkGen || this.sessionRow(key)) {
+        this.clearDeferredSyncAbsentRequests(key);
+      } else {
+        this.armDeferredSyncAbsentTimer(key, entry, true);
+      }
+    }
+  }
+
+  private handleAbsentSessionRequests(deviceId: string, key: string, canDefer: boolean): void {
+    if (!canDefer) {
+      this.clearDeferredSyncAbsentRequests(key);
+      this.resolveRequests(key, "gone");
+      return;
+    }
+    // Always close Core internal sensitive cards (`nexbot:*`) immediately even during syncProtocol=2 handshake.
+    this.closeCoreRequests(key, "gone");
+    const at = now();
+    const rows = this.store.all(
+      "SELECT id, expires_at FROM cli_agent_requests WHERE session_key=? AND status='pending'",
+      key,
+    );
+    const liveDeviceIds: string[] = [];
+    for (const row of rows) {
+      const reqId = String(row.id);
+      if (Number(row.expires_at) <= at) {
+        this.closeRequest(reqId, key, "expired", "timeout");
+      } else {
+        liveDeviceIds.push(reqId);
+      }
+    }
+    if (!liveDeviceIds.length) {
+      this.clearDeferredSyncAbsentRequests(key);
+      return;
+    }
+    // Until the last reconciliation page, an unresolved start can still bind
+    // one of these cards. Delay only the decision to close, never grant access.
+    const round = this.syncStates.get(deviceId);
+    const awaitingStarts = round && !round.reconcileDone && round.batchOpIds.size > 0 &&
+      this.store.get("SELECT 1 FROM cli_agent_ops WHERE device_id=? AND op='start' AND status='unknown' LIMIT 1", deviceId);
+    if (!awaitingStarts && !this.syncAbsenceRequestGuard?.(key)) {
+      this.clearDeferredSyncAbsentRequests(key);
+      for (const reqId of liveDeviceIds) this.closeRequest(reqId, key, "resolved", "gone");
+      return;
+    }
+    this.deferSyncAbsentRequests(deviceId, key, liveDeviceIds);
+  }
+
+  /** Registers the narrow predicate for active collaboration worker sessions whose pending device requests
+   * should not be immediately closed as `gone` upon implicit omission during syncProtocol=2 handshake. */
+  setSyncAbsenceRequestGuard(guard: (key: string) => boolean): () => void {
+    this.syncAbsenceRequestGuard = guard;
+    return () => { if (this.syncAbsenceRequestGuard === guard) this.syncAbsenceRequestGuard = null; };
+  }
+
+  /** Immediately converges any deferred sync-absence pending requests for a session once its worker terminates or completes. */
+  flushSyncAbsenceGrace(key: string): void {
+    const entry = this.deferredSyncAbsentRequests.get(key);
+    if (!entry) return;
+    this.clearDeferredSyncAbsentRequests(key);
+    if (this.closed || this.sessionRow(key)) return;
+    for (const reqId of entry.requestIds) {
+      this.closeRequest(reqId, key, "resolved", "gone");
+    }
   }
 
   private resolveRequests(key: string, by: CliRequestResolvedBy) {
@@ -2048,9 +2276,10 @@ export class CliAgentHub {
   /** Pending requests, oldest first; one session's when `key` is given.
    * Requests held for lead-session or Bot review are hidden unless `includeHidden` is set. */
   requests(key?: string, options?: { includeHidden?: boolean }): CliRequestView[] {
+    const at = now();
     const rows = key
-      ? this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' AND session_key=? ORDER BY created_at,id", key)
-      : this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' ORDER BY created_at,id");
+      ? this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' AND expires_at>? AND session_key=? ORDER BY created_at,id", at, key)
+      : this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' AND expires_at>? ORDER BY created_at,id", at);
     const checkHidden = options?.includeHidden !== true && this.requestHiders.size > 0;
     const dbViews = checkHidden
       ? rows.map((row) => this.requestView(row)).filter((view) => !this.isRequestHidden(view))
@@ -2105,7 +2334,7 @@ export class CliAgentHub {
   /** Answers a pending request on the device. The request is claimed first, so
    * two answers cannot both reach the device; a definite failure gives it back,
    * an unknown outcome keeps it closed (the device may have acted). */
-  async answer(actor: string, requestId: string, decision: CliAnswerDecision, answers?: Record<string, string>, message?: string, always?: boolean): Promise<{ outcome: string }> {
+  async answer(actor: string, requestId: string, decision: CliAnswerDecision, answers?: Record<string, string>, message?: string, always?: boolean, onOpId?: (opId: string) => void): Promise<{ outcome: string }> {
     const row = this.store.get("SELECT * FROM cli_agent_requests WHERE id=?", requestId);
     if (!row) throw new CliOpError("not_found");
     const key = String(row.session_key);
@@ -2165,7 +2394,7 @@ export class CliAgentHub {
         ? await coreHandler!(view, nativeDecision, chosen, actor)
         : await this.beginOp(actor, parsed.deviceId, key, "answer", {
           id: requestId, decision: nativeDecision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(reason ? { message: reason } : {}),
-        }, undefined, view).promise;
+        }, onOpId, view).promise;
       if (directoryTrust) {
         // The screen prompt uses "allow" for *both* options. A claim alone is not a receipt.
         const question = view.questions![0];
@@ -2201,6 +2430,7 @@ export class CliAgentHub {
         }
       } else {
         if (directoryTrust) this.answeringTrust.delete(requestId);
+        this.confirmDeferredSyncAbsentRequest(key, requestId);
         this.emitRequestResolved(asKey(key), requestId, "nexbot");
         this.refreshSummary();
         if (asyncAnswer) throw new CliOpError("unknown", "回答送达待确认，请勿重复发送。");
@@ -2211,6 +2441,7 @@ export class CliAgentHub {
       if (asyncAnswer) this.answeringCodex.delete(requestId);
     }
     // Once declined, even a failed follow-up must never make this grant available again.
+    this.confirmDeferredSyncAbsentRequest(key, requestId);
     this.emitRequestResolved(asKey(key), requestId, "nexbot");
     this.refreshSummary();
     const needsMessage = core || parsed.engine === "codex" || parsed.engine === "agy" || view.tool === "TerminalPrompt" || result.outcome === "denied_without_reason";
@@ -2338,6 +2569,15 @@ export class CliAgentHub {
     return !this.closed && this.caps.has(deviceId) && this.sessionsSynced.has(deviceId);
   }
 
+  /** Whether `key` has been reported by its device on the current connection and syncProtocol=2 sync is not still in progress. */
+  isSessionSyncedOnCurrentLink(key: string): boolean {
+    if (this.closed) return false;
+    const parsed = parseCliKey(key);
+    if (!parsed || !this.caps.has(parsed.deviceId) || this.isDeviceSyncing(parsed.deviceId)) return false;
+    const gen = this.linkGens.get(parsed.deviceId);
+    return gen !== undefined && this.sessionSyncedGen.get(key) === gen;
+  }
+
   deviceCapability(deviceId: string): CliAgentsCapability | undefined {
     return this.caps.get(deviceId);
   }
@@ -2451,6 +2691,11 @@ export class CliAgentHub {
   onDeviceOnline(listener: (deviceId: string) => void): () => void {
     this.deviceOnlineListeners.add(listener);
     return () => { this.deviceOnlineListeners.delete(listener); };
+  }
+
+  onSessionsSynced(listener: (deviceId: string) => void): () => void {
+    this.sessionsSyncedListeners.add(listener);
+    return () => { this.sessionsSyncedListeners.delete(listener); };
   }
 
   /** Fires whenever a late `cli.reply` settles a previously `unknown` mutating op. */
@@ -3349,6 +3594,7 @@ export class CliAgentHub {
     this.conversation.forget(key);
     this.tailRefreshAt.delete(key);
     this.lastTurns.delete(key);
+    this.clearDeferredSyncAbsentRequests(key);
     this.resolveRequests(key, "gone");
     if (existed) this.emitList({ upserts: [], removes: [asKey(key)] });
     this.refreshSummary();

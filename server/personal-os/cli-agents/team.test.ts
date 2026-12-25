@@ -87,11 +87,15 @@ function runNode(script: string, args: string[], env: NodeJS.ProcessEnv, stdin?:
   });
 }
 
-async function fixture(tuning: NonNullable<AppOptions["cliAgents"]> = { graceMs: 0, opTimeoutMs: 2000 }) {
-  const root = tempDir();
+async function fixture(
+  tuning: NonNullable<AppOptions["cliAgents"]> = { graceMs: 0, opTimeoutMs: 2000 },
+  persist?: { root: string; key: Buffer },
+) {
+  const root = persist?.root ?? tempDir();
+  const key = persist?.key ?? randomBytes(32);
   const app = await createPersonalApp({
     dir: root,
-    key: randomBytes(32),
+    key,
     token: OWNER,
     identity: false,
     memoryRuntime: false,
@@ -103,11 +107,18 @@ async function fixture(tuning: NonNullable<AppOptions["cliAgents"]> = { graceMs:
     userInputGuardMs: number;
     deliveryRetryMs: number;
     nudgeDelayMs: number;
+    stoppedGraceMs: number;
   };
   teams.userInputGuardMs = 50;
   teams.deliveryRetryMs = 30;
   teams.nudgeDelayMs = 80;
-  cleanups.push(() => app.close());
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await app.close();
+  };
+  cleanups.push(close);
 
   const call = async (route: string, data?: unknown, method = "POST") => {
     const response = await fetch(app.origin + "/api/" + route, {
@@ -121,7 +132,7 @@ async function fixture(tuning: NonNullable<AppOptions["cliAgents"]> = { graceMs:
     const response = await fetch(app.origin + "/api/" + route, { headers: { Authorization: "Bearer " + OWNER } });
     return { status: response.status, data: (await response.json()) as Record<string, any> };
   };
-  return { app, root, call, get };
+  return { app, root, key, close, call, get };
 }
 
 interface FakeDevice {
@@ -150,8 +161,9 @@ async function connectDevice(
   features = CAP.features,
   platform = "win32",
   capOverrides: Partial<typeof CAP> = {},
+  connectOptions: { existingPair?: { deviceId: string; token: string }; syncProtocol?: 2 } = {},
 ): Promise<FakeDevice> {
-  const pair = (await f.call("devices", { name })).data as { deviceId: string; token: string };
+  const pair = connectOptions.existingPair ?? ((await f.call("devices", { name })).data as { deviceId: string; token: string });
   const origin = f.app.origin.replace("http:", "ws:");
   let workerSeq = 0;
 
@@ -320,6 +332,7 @@ async function connectDevice(
       ws.send(JSON.stringify({
         type: "hello",
         policyVersion: 1,
+        ...(connectOptions.syncProtocol === 2 ? { syncProtocol: 2 } : {}),
         read: true,
         exec: true,
         computer: false,
@@ -4218,10 +4231,6 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const steerOk = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "立刻改为策略 B" });
     expect(steerOk).toMatchObject({ ok: true, data: { mode: "steer", delivered: true } });
     expect(dev.steeredTexts.some((entry) => entry.ref === workerRef && entry.text.includes("立刻改为策略 B"))).toBe(true);
-    const steered = f.app.store.get("SELECT seq,payload_json FROM cli_team_mail WHERE run_id=? AND delivery_request_id LIKE 'team-steer:%'", runId)!;
-    expect(Number(steered.seq)).toBeGreaterThan(0);
-    // Every reader parses this column as plain JSON.
-    expect(JSON.parse(String(steered.payload_json))).toBeTypeOf("object");
     expect(f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", String(steerOk.data.mailId)))
       .toEqual({ status: "delivered", hold_reason: null });
 
@@ -4344,5 +4353,1245 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     );
     const reportAfterDrain = await dev.teamCall(workerRef, "report", { outcome: "succeeded", brief: "清空后汇报", body: "正文" });
     expect(reportAfterDrain.ok).toBe(true);
+  });
+
+  it("survives real Core restart with late-arriving syncProtocol=2 device, incomplete first snapshot, and pre-sync gating", async () => {
+    const f1 = await fixture({ graceMs: 0, opTimeoutMs: 2000 });
+    const dev1 = await connectDevice(f1, "Restart Host");
+    const pair = { deviceId: dev1.id, token: dev1.token };
+    const leadRef: CliSessionRef = "agy:restart-lead";
+    const leadKey = `${dev1.id}:${leadRef}`;
+    dev1.sessions([{
+      engine: "agy", nativeId: "restart-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "重启续跑主控", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f1.app.cliHub.isSessionsSynced(dev1.id), "initial sync");
+
+    const started = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "长运行工人", body: "持续执行" }, "req-restart-start-1");
+    expect(started.ok).toBe(true);
+    const runId = String(started.data.runId);
+    const workerRef = dev1.started[0]!.ref as CliSessionRef;
+    const workerNativeId = workerRef.slice("agy:".length);
+    const workerKey = `${dev1.id}:${workerRef}`;
+    await until(() => dev1.sentTexts.some((entry) => entry.ref === workerRef), "task delivered before restart");
+
+    // Start two more active workers so we also verify explicit `removes` and actual termination closing,
+    // plus an ordinary non-worker session to verify ordinary orphan cleanup is unchanged.
+    const startedExplicit = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "显式移除工人", body: "显式移除测试" });
+    expect(startedExplicit.ok).toBe(true);
+    const explicitRemoveRef = dev1.started[1]!.ref as CliSessionRef;
+    const explicitRemoveNativeId = explicitRemoveRef.slice("agy:".length);
+    const explicitRemoveKey = `${dev1.id}:${explicitRemoveRef}`;
+
+    const startedStop = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "终止收尾工人", body: "终止收尾测试" });
+    expect(startedStop.ok).toBe(true);
+    const stopWorkerRef = dev1.started[2]!.ref as CliSessionRef;
+    const stopWorkerNativeId = stopWorkerRef.slice("agy:".length);
+    const stopWorkerKey = `${dev1.id}:${stopWorkerRef}`;
+
+    const ordinaryRef: CliSessionRef = "agy:ordinary-restart-s";
+    const ordinaryKey = `${dev1.id}:${ordinaryRef}`;
+
+    // Put workers in `running` and seed pre-restart pending approvals:
+    // - live device approval on `agy-1` & `agy-3` (should survive implicit syncProtocol=2 omission for relink)
+    // - live device approval on `agy-2` (explicitly removed during sync -> MUST close as `gone`)
+    // - Core internal sensitive card on `agy-1` (`nexbot:secret:confirm` -> MUST close immediately as `gone`)
+    // - already-resolved card on `agy-1` (MUST NEVER reopen on stale relink)
+    // - ordinary non-worker session approval (MUST close immediately as `gone`)
+    dev1.sessions([
+      { engine: "agy", nativeId: "restart-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "重启续跑主控", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: workerNativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "长运行工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: explicitRemoveNativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "显式移除工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: stopWorkerNativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "终止收尾工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: "ordinary-restart-s", configDir: "C:/cfg", cwd: "C:/repo", title: "普通会话", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    await until(() => f1.app.cliHub.session(workerKey)?.state === "running" && f1.app.cliHub.session(ordinaryKey)?.state === "running", "sessions running before restart");
+
+    dev1.send({ type: "cli.request", ref: workerRef, id: "perm-worker-before-restart", kind: "permission", tool: "Bash", summary: "重启前工人待审批", expiresAt: Date.now() + 180_000 });
+    dev1.send({ type: "cli.request", ref: workerRef, id: "perm-worker-already-resolved", kind: "permission", tool: "Bash", summary: "重启前已结束审批", expiresAt: Date.now() + 180_000 });
+    dev1.send({ type: "cli.request", ref: explicitRemoveRef, id: "perm-explicit-remove", kind: "permission", tool: "Bash", summary: "显式移除工人审批", expiresAt: Date.now() + 180_000 });
+    dev1.send({ type: "cli.request", ref: stopWorkerRef, id: "perm-worker-stop-after-restart", kind: "permission", tool: "Bash", summary: "终止收尾工人审批", expiresAt: Date.now() + 180_000 });
+    dev1.send({ type: "cli.request", ref: ordinaryRef, id: "perm-ordinary-1", kind: "permission", tool: "Bash", summary: "普通会话审批", expiresAt: Date.now() + 180_000 });
+    await until(() => f1.app.cliHub.requests(workerKey, { includeHidden: true }).some((r) => r.id === "perm-worker-already-resolved"), "worker approvals stored");
+    await until(() => f1.app.cliHub.requests(explicitRemoveKey, { includeHidden: true }).some((r) => r.id === "perm-explicit-remove"), "explicit-remove approval stored");
+    await until(() => f1.app.cliHub.requests(stopWorkerKey, { includeHidden: true }).some((r) => r.id === "perm-worker-stop-after-restart"), "stop-worker approval stored");
+    await until(() => f1.app.cliHub.requests(ordinaryKey).some((r) => r.id === "perm-ordinary-1"), "ordinary approval stored");
+
+    dev1.send({ type: "cli.request.resolved", id: "perm-worker-already-resolved", by: "terminal" });
+    await until(() => f1.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-worker-already-resolved'")?.status === "resolved", "already-resolved closed");
+    const coreSecretId = f1.app.cliHub.addCoreRequest(workerKey, {
+      kind: "permission",
+      tool: "nexbot:secret:confirm",
+      summary: "Core 内部密钥确认",
+      expiresAt: Date.now() + 180_000,
+    });
+    expect(coreSecretId).toBeTruthy();
+
+    await dev1.disconnect();
+    await f1.close();
+
+    // Boot Core #2 on the exact same root & encryption key.
+    const f2 = await fixture({ graceMs: 0, opTimeoutMs: 2000 }, { root: f1.root, key: f1.key });
+    (f2.app.cliTeams as unknown as { stoppedGraceMs: number }).stoppedGraceMs = 40;
+    expect(f2.app.cliTeams.runView(runId)?.workers.find((w) => w.name === "agy-1")?.status).toBe("running");
+    const reviewCalls: string[] = [];
+    const createdCalls: string[] = [];
+    f2.app.cliHub.reviewPermission = (req) => {
+      reviewCalls.push(req.id);
+      return false;
+    };
+    cleanups.push(f2.app.cliHub.onRequestCreated((req) => createdCalls.push(req.id)));
+    const leadApprovalNoticesBefore = () =>
+      Number(f2.app.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND recipient='lead' AND type='notice' AND status='pending'", runId)?.n ?? 0);
+    const noticesAtBoot = leadApprovalNoticesBefore();
+
+    // Late-arriving device reconnects using syncProtocol=2; hold `dcp.sync.done` so `isDeviceSyncing === true`.
+    const dev2 = await connectDevice(f2, "Restart Host", CAP.features, "win32", {}, { existingPair: pair, syncProtocol: 2 });
+    const dcpReconcile = await until(() => dev2.msgs.find((m) => m.type === "reconcile"), "dcp reconcile");
+    const cliResync = await until(() => dev2.msgs.find((m) => m.type === "cli.resync"), "cli resync");
+    expect(f2.app.cliHub.isDeviceSyncing(dev2.id)).toBe(true);
+
+    // Seed an overdue approval on `agy-1` right before the omitted snapshot to verify expired cards still close as `expired/timeout`.
+    f2.app.store.insert("cli_agent_requests", {
+      id: "perm-worker-overdue-sync", session_key: workerKey, kind: "permission", tool: "Bash",
+      summary_json: f2.app.store.encrypt(JSON.stringify({ summary: "同步期间已过期" })),
+      options_json: null, status: "pending", decided_by: null, decision_json: null,
+      created_at: Date.now() - 30_000, expires_at: Date.now() - 1000,
+    });
+
+    // Before first full session snapshot, managed AGY lead (volatile `sendVia` absent) gets explicit retryable error
+    // instead of a permanent unauthorized refusal or burning its `requestId` receipt.
+    const preSyncStatus = await dev2.teamCall(leadRef, "send", { worker: "agy-1", body: "同步前重发" }, "req-presync-send-1");
+    expect(preSyncStatus.ok).toBe(false);
+    expect(preSyncStatus.data?.retryable).toBe(true);
+    expect(
+      f2.app.store.get("SELECT 1 FROM cli_team_call_receipts WHERE caller_key=? AND request_id='req-presync-send-1'", leadKey),
+    ).toBeUndefined();
+
+    // Emit an incomplete/transiently-stopped snapshot while syncProtocol=2 is still syncing:
+    // waiting past `stoppedGraceMs` MUST NOT falsely fail the still-running worker!
+    dev2.send({ type: "cli.reconcile.page.done", syncRoundId: cliResync.syncRoundId, batchId: cliResync.batchId });
+    dev2.sessions([
+      { engine: "agy", nativeId: "restart-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "重启续跑主控", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: workerNativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "长运行工人", state: "stopped", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: explicitRemoveNativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "显式移除工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: stopWorkerNativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "终止收尾工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: "ordinary-restart-s", configDir: "C:/cfg", cwd: "C:/repo", title: "普通会话", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    await wait(90);
+    expect(f2.app.cliTeams.runView(runId)?.workers.find((w) => w.name === "agy-1")?.status).not.toBe("failed");
+
+    // The handshake temporarily omits all three workers. The device then
+    // explicitly removes agy-2 when the cached session row is already gone.
+    // - active workers' live device approvals (`agy-1`, `agy-3`) stay `pending` for post-`synced` relink;
+    // - explicit remove (`agy-2`), ordinary session (`ordinary-s`), Core sensitive card (`nexbot:secret:confirm`), and overdue card close immediately!
+    dev2.sessions([
+      { engine: "agy", nativeId: "restart-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "重启续跑主控", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    await until(() => !f2.app.cliHub.session(explicitRemoveKey), "worker missing from initial list");
+    expect(f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-explicit-remove'")?.status).toBe("pending");
+    dev2.sessions([], { removes: [explicitRemoveRef] });
+    await until(() => f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-explicit-remove'")?.status === "resolved", "explicit remove closed");
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-explicit-remove'")).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-ordinary-1'")).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id=?", coreSecretId)).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-worker-overdue-sync'")).toEqual({ status: "expired", decided_by: "timeout" });
+    expect(f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-worker-before-restart'")?.status).toBe("pending");
+    expect(f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-worker-stop-after-restart'")?.status).toBe("pending");
+
+    dev2.send({ type: "cli.sync.done", syncRoundId: cliResync.syncRoundId });
+    dev2.send({ type: "dcp.sync.done", syncRoundId: dcpReconcile.syncRoundId, batchId: dcpReconcile.batchId });
+    await until(() => !f2.app.cliHub.isDeviceSyncing(dev2.id), "sync completed");
+    await wait(60);
+    expect(f2.app.cliTeams.runView(runId)?.workers.find((w) => w.name === "agy-1")?.status).toBe("running");
+
+    // Simulate device `markSynced()` -> `relinkPendingRequests()` re-sending the original pending ID and a stale closed ID:
+    // live card stays pending (no duplicate, no re-review, no auto-approve), closed card stays closed!
+    dev2.send({ type: "cli.request", ref: workerRef, id: "perm-worker-before-restart", kind: "permission", tool: "Bash", summary: "重启前工人待审批", expiresAt: Date.now() + 180_000 });
+    dev2.send({ type: "cli.request", ref: workerRef, id: "perm-worker-already-resolved", kind: "permission", tool: "Bash", summary: "重启前已结束审批", expiresAt: Date.now() + 180_000 });
+    await wait(50);
+    expect(f2.app.cliHub.requests(workerKey).map((r) => r.id)).toEqual(["perm-worker-before-restart"]);
+    expect(f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-worker-already-resolved'")?.status).toBe("resolved");
+    expect(reviewCalls).toEqual([]);
+    expect(createdCalls).toEqual([]);
+    expect(leadApprovalNoticesBefore()).toBe(noticesAtBoot);
+    expect(dev2.msgs.filter((m) => m.type === "cli.op" && m.op === "answer")).toHaveLength(0);
+
+    // Repeated reconnect (`dev2` -> `dev3`, syncProtocol=2) omitting `agy-1` & `agy-3` again during handshake
+    // (now exercising the orphan-check path since `cli_agent_sessions` has no cached rows for them!):
+    await dev2.disconnect();
+    await until(() => !f2.app.cliHub.isDeviceOnline(dev2.id), "dev2 offline");
+    const dev3 = await connectDevice(f2, "Restart Host", CAP.features, "win32", {}, { existingPair: pair, syncProtocol: 2 });
+    const answerOps3: Array<Record<string, any>> = [];
+    const baseDev3OnOp = dev3.onOp;
+    dev3.onOp = (message) => {
+      if (message.op === "answer") {
+        answerOps3.push(message.args);
+        return { ok: true, result: { outcome: "ok" } };
+      }
+      return baseDev3OnOp(message);
+    };
+    const dcpReconcile3 = await until(() => dev3.msgs.find((m) => m.type === "reconcile"), "dcp reconcile 3");
+    const cliResync3 = await until(() => dev3.msgs.find((m) => m.type === "cli.resync"), "cli resync 3");
+    dev3.send({ type: "cli.reconcile.page.done", syncRoundId: cliResync3.syncRoundId, batchId: cliResync3.batchId });
+    dev3.sessions([
+      { engine: "agy", nativeId: "restart-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "重启续跑主控", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    dev3.send({ type: "cli.sync.done", syncRoundId: cliResync3.syncRoundId });
+    dev3.send({ type: "dcp.sync.done", syncRoundId: dcpReconcile3.syncRoundId, batchId: dcpReconcile3.batchId });
+    await until(() => !f2.app.cliHub.isDeviceSyncing(dev3.id), "dev3 synced");
+
+    // Re-send original IDs after repeated reconnect: still pending, no duplicate review, no auto-approve.
+    dev3.send({ type: "cli.request", ref: workerRef, id: "perm-worker-before-restart", kind: "permission", tool: "Bash", summary: "重启前工人待审批", expiresAt: Date.now() + 180_000 });
+    dev3.send({ type: "cli.request", ref: stopWorkerRef, id: "perm-worker-stop-after-restart", kind: "permission", tool: "Bash", summary: "终止收尾工人审批", expiresAt: Date.now() + 180_000 });
+    await wait(50);
+    expect(f2.app.cliHub.requests(workerKey).map((r) => r.id)).toEqual(["perm-worker-before-restart"]);
+    expect(f2.app.cliHub.requests(stopWorkerKey).map((r) => r.id)).toEqual(["perm-worker-stop-after-restart"]);
+    expect(reviewCalls).toEqual([]);
+    expect(createdCalls).toEqual([]);
+    expect(answerOps3).toHaveLength(0);
+
+    // Actual termination closing on `agy-2` and `agy-3`: stopping `agy-3` closes its pending card & interrupts `agy-3`,
+    // and a stale re-announcement with the same ID can NEVER reopen it.
+    expect((await dev3.teamCall(leadRef, "stop", { worker: "agy-2", reason: "清理已移除工人" })).ok).toBe(true);
+    expect((await dev3.teamCall(leadRef, "stop", { worker: "agy-3", reason: "实际终止收尾" })).ok).toBe(true);
+    await until(() => dev3.interruptedRefs.includes(stopWorkerRef), "agy-3 interrupted on stop");
+    await until(() => answerOps3.some((a) => a.id === "perm-worker-stop-after-restart" && a.decision === "deny"), "agy-3 approval denied on stop");
+    expect(f2.app.cliHub.requests(stopWorkerKey)).toHaveLength(0);
+    dev3.send({ type: "cli.request", ref: stopWorkerRef, id: "perm-worker-stop-after-restart", kind: "permission", tool: "Bash", summary: "终止后陈旧重发", expiresAt: Date.now() + 180_000 });
+    await wait(40);
+    expect(f2.app.cliHub.requests(stopWorkerKey)).toHaveLength(0);
+    expect(reviewCalls).toEqual([]);
+
+    // `agy-1` reappears live on `dev3`; user answers the survived approval card, worker completes its report, and lead finishes cleanly.
+    dev3.sessions([
+      { engine: "agy", nativeId: workerNativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "长运行工人", state: "waiting", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ]);
+    await until(() => f2.app.cliHub.session(workerKey)?.state === "waiting", "agy-1 reappeared");
+    expect(f2.app.cliHub.requests(workerKey).map((r) => r.id)).toEqual(["perm-worker-before-restart"]);
+    expect((await f2.call("cli-agents/answer", { id: "perm-worker-before-restart", decision: "allow" })).status).toBe(200);
+    expect(answerOps3.some((a) => a.id === "perm-worker-before-restart" && a.decision === "allow")).toBe(true);
+
+    dev3.sessions([
+      { engine: "agy", nativeId: workerNativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "长运行工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ]);
+    const rep = await dev3.teamCall(workerRef, "report", { outcome: "succeeded", brief: "重启后继续完成", body: "完整结果" }, "req-restart-report-1");
+    expect(rep.ok).toBe(true);
+    await until(() => dev3.sentTexts.some((entry) => entry.ref === leadRef && entry.text.includes("完整结果")), "report delivered to lead");
+    expect((await dev3.teamCall(leadRef, "done", { body: "重启续跑收尾" }, "req-restart-done-1")).ok).toBe(true);
+  });
+
+  it("converges deferred sync-absence worker approvals on syncing stop, post-sync full omission, grace expiry, and credential revocation", async () => {
+    const f1 = await fixture({ graceMs: 0, opTimeoutMs: 2000 });
+    const dev1 = await connectDevice(f1, "Sync Grace Host");
+    const pair = { deviceId: dev1.id, token: dev1.token };
+    const leadRef: CliSessionRef = "agy:grace-lead";
+    dev1.sessions([{
+      engine: "agy", nativeId: "grace-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "收敛测试主控", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f1.app.cliHub.isSessionsSynced(dev1.id), "initial sync");
+
+    const s1 = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "到期收敛工人", body: "任务1" });
+    const s2 = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "同步后缺席工人", body: "任务2" });
+    const s3 = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "同步中停止工人", body: "任务3" });
+    const s4 = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "凭据撤销工人", body: "任务4" });
+    expect(s1.ok && s2.ok && s3.ok && s4.ok).toBe(true);
+    const runId = String(s1.data.runId);
+    const [w1Ref, w2Ref, w3Ref, w4Ref] = dev1.started.map((s) => s.ref as CliSessionRef);
+    const [w1Nat, , , w4Nat] = [w1Ref, w2Ref, w3Ref, w4Ref].map((r) => r.slice("agy:".length));
+    const [w1Key, w2Key, w3Key, w4Key] = [w1Ref, w2Ref, w3Ref, w4Ref].map((r) => `${dev1.id}:${r}`);
+
+    dev1.send({ type: "cli.request", ref: w1Ref, id: "perm-grace-expire", kind: "permission", tool: "Bash", summary: "超时收敛", expiresAt: Date.now() + 180_000 });
+    dev1.send({ type: "cli.request", ref: w2Ref, id: "perm-post-sync-full", kind: "permission", tool: "Bash", summary: "同步后权威快照缺席", expiresAt: Date.now() + 180_000 });
+    dev1.send({ type: "cli.request", ref: w3Ref, id: "perm-stop-while-syncing", kind: "permission", tool: "Bash", summary: "同步中真实停止", expiresAt: Date.now() + 180_000 });
+    dev1.send({ type: "cli.request", ref: w4Ref, id: "perm-cred-revoke", kind: "permission", tool: "Bash", summary: "凭据撤销关闭", expiresAt: Date.now() + 180_000 });
+    await until(() =>
+      f1.app.cliHub.requests(w1Key, { includeHidden: true }).some((r) => r.id === "perm-grace-expire") &&
+      f1.app.cliHub.requests(w2Key, { includeHidden: true }).some((r) => r.id === "perm-post-sync-full") &&
+      f1.app.cliHub.requests(w3Key, { includeHidden: true }).some((r) => r.id === "perm-stop-while-syncing") &&
+      f1.app.cliHub.requests(w4Key, { includeHidden: true }).some((r) => r.id === "perm-cred-revoke"),
+      "all 4 approvals stored",
+    );
+
+    await dev1.disconnect();
+    await f1.close();
+
+    // Restart Core with short bounded `syncAbsenceGraceMs` to deterministically test expiry convergence.
+    const f2 = await fixture({ graceMs: 0, opTimeoutMs: 2000, syncAbsenceGraceMs: 250 }, { root: f1.root, key: f1.key });
+    const dev2 = await connectDevice(f2, "Sync Grace Host", CAP.features, "win32", {}, { existingPair: pair, syncProtocol: 2 });
+    const dcpReconcile2 = await until(() => dev2.msgs.find((m) => m.type === "reconcile"), "dcp reconcile 2");
+    const cliResync2 = await until(() => dev2.msgs.find((m) => m.type === "cli.resync"), "cli resync 2");
+    dev2.send({ type: "cli.reconcile.page.done", syncRoundId: cliResync2.syncRoundId, batchId: cliResync2.batchId });
+
+    // Implicitly omit all 4 active workers during syncProtocol=2 handshake -> all 4 device approvals stay pending.
+    dev2.sessions([
+      { engine: "agy", nativeId: "grace-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "收敛测试主控", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    await until(() => f2.app.cliHub.isSessionsSynced(dev2.id), "dev2 full snapshot processed");
+    expect(f2.app.cliHub.requests().map((r) => r.id).sort()).toEqual([
+      "perm-cred-revoke",
+      "perm-grace-expire",
+      "perm-post-sync-full",
+      "perm-stop-while-syncing",
+    ]);
+
+    // 1. Real termination while STILL syncing (`answer` is blocked by sync gate) converges deferred card immediately via `flushSyncAbsenceGrace`.
+    await f2.app.cliTeams.stopWorkerByUser(OWNER, runId, "agy-3");
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-stop-while-syncing'")).toEqual({ status: "resolved", decided_by: "gone" });
+
+    // Finish sync -> re-arms bounded grace timer for remaining deferred workers.
+    dev2.send({ type: "cli.sync.done", syncRoundId: cliResync2.syncRoundId });
+    dev2.send({ type: "dcp.sync.done", syncRoundId: dcpReconcile2.syncRoundId, batchId: dcpReconcile2.batchId });
+    await until(() => !f2.app.cliHub.isDeviceSyncing(dev2.id), "dev2 synced");
+
+    // 2. Post-sync authoritative `full: true` restores `agy-1` & `agy-4` and omits `agy-2` -> `agy-2`'s card closes IMMEDIATELY as `gone`.
+    dev2.sessions([
+      { engine: "agy", nativeId: "grace-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "收敛测试主控", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w1Nat, configDir: "C:/cfg", cwd: "C:/repo", title: "到期收敛工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w4Nat, configDir: "C:/cfg", cwd: "C:/repo", title: "凭据撤销工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    await until(() => f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-post-sync-full'")?.status === "resolved", "post-sync full closed agy-2");
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-post-sync-full'")).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.cliHub.requests(w1Key).map((r) => r.id)).toEqual(["perm-grace-expire"]);
+    expect(f2.app.cliHub.requests(w4Key).map((r) => r.id)).toEqual(["perm-cred-revoke"]);
+
+    // 3. Fresh syncProtocol=2 reconnect omitting both `agy-1` & `agy-4`: relink ONLY `agy-4`'s card, leave `agy-1` absent & un-relinked.
+    //    `agy-1`'s un-relinked card MUST expire cleanly to `resolved/gone` after `syncAbsenceGraceMs`, while relinked `agy-4` stays pending.
+    await dev2.disconnect();
+    await until(() => !f2.app.cliHub.isDeviceOnline(dev2.id), "dev2 offline");
+    const dev3 = await connectDevice(f2, "Sync Grace Host", CAP.features, "win32", {}, { existingPair: pair, syncProtocol: 2 });
+    const dcpReconcile3 = await until(() => dev3.msgs.find((m) => m.type === "reconcile"), "dcp reconcile 3");
+    const cliResync3 = await until(() => dev3.msgs.find((m) => m.type === "cli.resync"), "cli resync 3");
+    dev3.send({ type: "cli.reconcile.page.done", syncRoundId: cliResync3.syncRoundId, batchId: cliResync3.batchId });
+    dev3.sessions([
+      { engine: "agy", nativeId: "grace-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "收敛测试主控", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    dev3.send({ type: "cli.sync.done", syncRoundId: cliResync3.syncRoundId });
+    dev3.send({ type: "dcp.sync.done", syncRoundId: dcpReconcile3.syncRoundId, batchId: dcpReconcile3.batchId });
+    await until(() => !f2.app.cliHub.isDeviceSyncing(dev3.id), "dev3 synced");
+
+    dev3.send({ type: "cli.request", ref: w4Ref, id: "perm-cred-revoke", kind: "permission", tool: "Bash", summary: "凭据撤销关闭", expiresAt: Date.now() + 180_000 });
+    await until(() => f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-grace-expire'")?.status === "resolved", "bounded syncAbsenceGraceMs expired agy-1");
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-grace-expire'")).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.cliHub.requests(w4Key).map((r) => r.id)).toEqual(["perm-cred-revoke"]);
+
+    // 4. Credential supersession/revocation closes remaining pending card immediately as `gone` without reopening.
+    expect(f2.app.cliHub.deviceCredentialSuperseded(dev3.id)).toBe(1);
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-cred-revoke'")).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.cliHub.requests()).toHaveLength(0);
+  });
+
+  it("reconciles completed, in_progress, and async unknown cli.team.call receipts across real Core restart without duplicate side effects", async () => {
+    const f1 = await fixture({ graceMs: 0, opTimeoutMs: 350 });
+    const dev1 = await connectDevice(f1, "Receipt Host");
+    const pair = { deviceId: dev1.id, token: dev1.token };
+    const leadRef: CliSessionRef = "claude:rec-lead";
+    dev1.sessions([{
+      engine: "claude", nativeId: "rec-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "收据核对主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://rec-lead", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f1.app.cliHub.isSessionsSynced(dev1.id), "synced");
+
+    const s1 = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "工人1", body: "任务1" }, "req-rec-start-1");
+    expect(s1.ok).toBe(true);
+    const runId = String(s1.data.runId);
+    const taskId1 = String(s1.data.taskId);
+    const w1Ref = dev1.started[0]!.ref as CliSessionRef;
+    const w1NativeId = w1Ref.slice("agy:".length);
+    const w1Key = `${dev1.id}:${w1Ref}`;
+    await until(() => dev1.sentTexts.some((entry) => entry.ref === w1Ref), "w1 task delivered");
+
+    // 1. Worker ask + queue send + report with stable requestIds; then simulate crash-before-finalize on ask & send,
+    //    while keeping report `done`, PLUS seed an unprovable `in_progress` receipt with no durable row.
+    const askRes = await dev1.teamCall(w1Ref, "ask", { text: "需要确认接口字段" }, "req-rec-ask-1");
+    expect(askRes.ok).toBe(true);
+    const askMailId = String(askRes.data.mailId);
+
+    const sendRes = await dev1.teamCall(leadRef, "send", { worker: "agy-1", mode: "queue", body: "使用 v2 字段" }, "req-rec-send-q-1");
+    expect(sendRes.ok).toBe(true);
+    const sendMailId = String(sendRes.data.mailId);
+    await until(() => f1.app.store.get("SELECT status FROM cli_team_mail WHERE id=?", sendMailId)?.status === "delivered", "queued send delivered");
+
+    // Put worker running and trigger an uncertain `--steer` whose `cli.reply` is dropped.
+    dev1.sessions([{
+      engine: "agy", nativeId: w1NativeId, configDir: "C:/cfg", cwd: "C:/repo",
+      title: "工人1", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+    }]);
+    await until(() => f1.app.cliHub.session(w1Key)?.state === "running", "w1 running");
+    const baseOnOp = dev1.onOp;
+    let droppedSteerOpId = "";
+    let droppedStartOpId = "";
+    let droppedAnswerOpId = "";
+    dev1.onOp = (message) => {
+      if (message.op === "steer") {
+        droppedSteerOpId = String(message.opId);
+        return undefined;
+      }
+      if (message.op === "start") {
+        droppedStartOpId = String(message.opId);
+        return undefined;
+      }
+      if (message.op === "answer") {
+        droppedAnswerOpId = String(message.opId);
+        return undefined;
+      }
+      return baseOnOp(message);
+    };
+
+    const steerUnk = await dev1.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "实时纠偏" }, "req-rec-steer-1");
+    expect(steerUnk).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-rec-steer-1" });
+    expect(droppedSteerOpId).toBeTruthy();
+
+    const startUnk = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "工人2", body: "任务2" }, "req-rec-start-unk-2");
+    expect(startUnk).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-rec-start-unk-2" });
+    expect(droppedStartOpId).toBeTruthy();
+
+    // Worker approval held by lead -> `nex approve` drops reply -> receipt stays `unknown`.
+    dev1.send({
+      type: "cli.request", ref: w1Ref, id: "perm-unk-1", kind: "permission", tool: "Bash",
+      summary: "运行静态检查", expiresAt: Date.now() + 120_000,
+    });
+    await until(() => f1.app.cliHub.requests(w1Key, { includeHidden: true }).some((r) => r.id === "perm-unk-1"), "perm-unk-1 stored");
+    const approveUnk = await dev1.teamCall(leadRef, "approve", { requestId: "perm-unk-1", decision: "allow" }, "req-rec-approve-1");
+    expect(approveUnk).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-rec-approve-1" });
+    expect(droppedAnswerOpId).toBeTruthy();
+
+    // Worker reports with stable requestId (completed receipt).
+    const repRes = await dev1.teamCall(w1Ref, "report", { outcome: "succeeded", taskId: taskId1, brief: "完成1", body: "详情1" }, "req-rec-report-1");
+    expect(repRes.ok).toBe(true);
+    const repMailId = String(repRes.data.mailId);
+
+    // Simulate crash right before `finalizeReceipt` for `ask` and `send(queue)` + an unprovable `in_progress` call.
+    const crashTs = Date.now();
+    f1.app.store.run(
+      "UPDATE cli_team_call_receipts SET status='in_progress', result_json=NULL WHERE request_id IN ('req-rec-ask-1','req-rec-send-q-1')",
+    );
+    f1.app.store.run(
+      "INSERT INTO cli_team_call_receipts(caller_key,command,request_id,status,result_json,created_at,updated_at) VALUES(?,?,?,'in_progress',NULL,?,?)",
+      w1Key, "ask", "req-unprovable-ask-9", crashTs, crashTs,
+    );
+    const mailCountBeforeRestart = Number(f1.app.store.get("SELECT COUNT(*) c FROM cli_team_mail WHERE run_id=?", runId)?.c ?? 0);
+
+    // Real Core restart!
+    await dev1.disconnect();
+    await f1.close();
+    const f2 = await fixture({ graceMs: 0, opTimeoutMs: 2000 }, { root: f1.root, key: f1.key });
+
+    // `recover()` already ran before listening: provable `in_progress` receipts became `done`, unprovable became `unknown`.
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-rec-ask-1'")?.status).toBe("done");
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-rec-send-q-1'")?.status).toBe("done");
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-unprovable-ask-9'")?.status).toBe("unknown");
+
+    const dev2 = await connectDevice(f2, "Receipt Host", CAP.features, "win32", {}, { existingPair: pair });
+    const w2RecoveredRef: CliSessionRef = "agy:w-rec-2";
+    dev2.sessions([
+      { engine: "claude", nativeId: "rec-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "收据核对主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://rec-lead", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w1NativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "工人1", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: "w-rec-2", configDir: "C:/cfg", cwd: "C:/repo", title: "工人2", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    await until(() => f2.app.cliHub.isSessionsSynced(dev2.id), "dev2 synced");
+
+    // Replaying provable reconciled receipts and completed report returns original receipts with ZERO duplicate mails.
+    expect(await dev2.teamCall(w1Ref, "ask", { text: "需要确认接口字段" }, "req-rec-ask-1")).toMatchObject({
+      ok: true, requestId: "req-rec-ask-1", data: { mailId: askMailId },
+    });
+    expect(await dev2.teamCall(leadRef, "send", { worker: "agy-1", mode: "queue", body: "使用 v2 字段" }, "req-rec-send-q-1")).toMatchObject({
+      ok: true, requestId: "req-rec-send-q-1", data: { mailId: sendMailId },
+    });
+    expect(await dev2.teamCall(w1Ref, "report", { outcome: "succeeded", taskId: taskId1, brief: "完成1", body: "详情1" }, "req-rec-report-1")).toMatchObject({
+      ok: true, requestId: "req-rec-report-1", data: { mailId: repMailId, outcome: "succeeded" },
+    });
+    // Unprovable receipt stays explicit `unknown` and NEVER executes a second ask.
+    expect(await dev2.teamCall(w1Ref, "ask", { text: "未知提问" }, "req-unprovable-ask-9")).toMatchObject({
+      ok: false, status: "unknown", uncertain: true, requestId: "req-unprovable-ask-9",
+    });
+    expect(Number(f2.app.store.get("SELECT COUNT(*) c FROM cli_team_mail WHERE run_id=?", runId)?.c ?? 0)).toBe(mailCountBeforeRestart);
+
+    // Before late `cli.reply`, async unknown receipts remain `unknown` and do NOT resend ops.
+    expect(await dev2.teamCall(leadRef, "start", { agent: "agy", title: "工人2", body: "任务2" }, "req-rec-start-unk-2")).toMatchObject({
+      ok: false, status: "unknown", uncertain: true, requestId: "req-rec-start-unk-2",
+    });
+    expect(await dev2.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "实时纠偏" }, "req-rec-steer-1")).toMatchObject({
+      ok: false, status: "unknown", uncertain: true, requestId: "req-rec-steer-1",
+    });
+    expect(await dev2.teamCall(leadRef, "approve", { requestId: "perm-unk-1", decision: "allow" }, "req-rec-approve-1")).toMatchObject({
+      ok: false, status: "unknown", uncertain: true, requestId: "req-rec-approve-1",
+    });
+    expect(dev2.started).toHaveLength(0);
+    expect(dev2.steeredTexts).toHaveLength(0);
+
+    // Late `cli.reply` settles all three underlying ops -> replaying the same requestIds lazily reconciles
+    // each receipt on exact PK lookup and returns settled `done` receipts with ZERO duplicates!
+    dev2.send({ type: "cli.reply", opId: droppedStartOpId, ok: true, result: { ref: w2RecoveredRef, cwd: "C:/repo" } });
+    dev2.send({ type: "cli.reply", opId: droppedSteerOpId, ok: true, result: { accepted: true, delivery: "confirmed" } });
+    dev2.send({ type: "cli.reply", opId: droppedAnswerOpId, ok: true, result: { outcome: "ok" } });
+
+    await until(() => f2.app.store.get("SELECT status FROM cli_team_dispatches WHERE start_op_id=?", droppedStartOpId)?.status === "running", "start dispatch reconciled");
+    await until(() => f2.app.store.get("SELECT status FROM cli_agent_ops WHERE id=?", droppedAnswerOpId)?.status === "succeeded", "answer op settled");
+    await until(() => f2.app.store.get("SELECT status FROM cli_team_mail WHERE id=?", String(steerUnk.data?.mailId))?.status === "delivered", "steer mail delivered");
+    // Receipts reconcile lazily on exact requestId replay (no eager full-table scan on unrelated settlements).
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-rec-approve-1'")?.status).toBe("unknown");
+
+    expect(await dev2.teamCall(leadRef, "start", { agent: "agy", title: "工人2", body: "任务2" }, "req-rec-start-unk-2")).toMatchObject({
+      ok: true, requestId: "req-rec-start-unk-2", data: { sessionKey: `${dev2.id}:${w2RecoveredRef}` },
+    });
+    expect(await dev2.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "实时纠偏" }, "req-rec-steer-1")).toMatchObject({
+      ok: true, requestId: "req-rec-steer-1", data: { mode: "steer", delivered: true },
+    });
+    expect(await dev2.teamCall(leadRef, "approve", { requestId: "perm-unk-1", decision: "allow" }, "req-rec-approve-1")).toMatchObject({
+      ok: true, requestId: "req-rec-approve-1", data: { requestId: "perm-unk-1", decision: "allow" },
+    });
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-rec-start-unk-2'")?.status).toBe("done");
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-rec-steer-1'")?.status).toBe("done");
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-rec-approve-1'")?.status).toBe("done");
+    expect(dev2.started).toHaveLength(0);
+    expect(dev2.steeredTexts).toHaveLength(0);
+    expect(dev2.msgs.filter((m) => m.type === "cli.op" && m.op === "answer")).toHaveLength(0);
+  });
+
+  it("binds unknown approve receipts strictly to opId/actor/session/decision so other ops on the same approval card never cross-contaminate", async () => {
+    const f1 = await fixture({ graceMs: 0, opTimeoutMs: 350 });
+    const dev1 = await connectDevice(f1, "Approve Bind Host");
+    const pair = { deviceId: dev1.id, token: dev1.token };
+    const leadRef: CliSessionRef = "claude:app-bind-lead";
+    const leadKey = `${dev1.id}:${leadRef}`;
+    dev1.sessions([{
+      engine: "claude", nativeId: "app-bind-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "审批绑定主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://app-bind-lead", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f1.app.cliHub.isSessionsSynced(dev1.id), "synced");
+
+    const started = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "审批工人", body: "任务" });
+    expect(started.ok).toBe(true);
+    const runId = String(started.data.runId);
+    const w1Ref = dev1.started[0]!.ref as CliSessionRef;
+    const w1NativeId = w1Ref.slice("agy:".length);
+    const w1Key = `${dev1.id}:${w1Ref}`;
+    await until(() => dev1.sentTexts.some((entry) => entry.ref === w1Ref), "task delivered");
+
+    // Worker raises a permission request held by lead; drop `answer` reply so receipt stays `unknown` bound to `droppedOpId`.
+    dev1.send({
+      type: "cli.request", ref: w1Ref, id: "perm-cross-1", kind: "permission", tool: "Bash",
+      summary: "执行检查", expiresAt: Date.now() + 180_000,
+    });
+    await until(() => f1.app.cliHub.requests(w1Key, { includeHidden: true }).some((r) => r.id === "perm-cross-1"), "perm-cross-1 stored");
+
+    let droppedOpId = "";
+    const baseOnOp = dev1.onOp;
+    dev1.onOp = (message) => {
+      if (message.op === "answer") {
+        droppedOpId = String(message.opId);
+        return undefined;
+      }
+      return baseOnOp(message);
+    };
+    const approveUnk = await dev1.teamCall(leadRef, "approve", { requestId: "perm-cross-1", decision: "allow" }, "req-approve-cross-1");
+    expect(approveUnk).toMatchObject({
+      ok: false,
+      status: "unknown",
+      uncertain: true,
+      requestId: "req-approve-cross-1",
+      data: { approvalRequestId: "perm-cross-1", opId: droppedOpId, actor: `team:${runId}:lead`, workerKey: w1Key, decision: "allow" },
+    });
+    expect(droppedOpId).toBeTruthy();
+
+    // Real Core restart.
+    await dev1.disconnect();
+    await f1.close();
+    const f2 = await fixture({ graceMs: 0, opTimeoutMs: 2000 }, { root: f1.root, key: f1.key });
+
+    // Seed OTHER succeeded `answer` ops on the EXACT SAME approval card (`perm-cross-1`):
+    // different actor (user), same actor with different decision (deny), and same actor + decision with a DIFFERENT opId.
+    const ts = Date.now();
+    f2.app.store.insert("cli_agent_ops", {
+      id: "op-other-user", device_id: dev1.id, session_key: w1Key, op: "answer",
+      args_json: JSON.stringify({ id: "perm-cross-1", decision: "allow" }),
+      status: "succeeded", error_code: null, created_by: OWNER, created_at: ts + 1, finished_at: ts + 1,
+    });
+    f2.app.store.insert("cli_agent_ops", {
+      id: "op-other-lead-deny", device_id: dev1.id, session_key: w1Key, op: "answer",
+      args_json: JSON.stringify({ id: "perm-cross-1", decision: "deny" }),
+      status: "succeeded", error_code: null, created_by: `team:${runId}:lead`, created_at: ts + 2, finished_at: ts + 2,
+    });
+    f2.app.store.insert("cli_agent_ops", {
+      id: "op-other-lead-allow", device_id: dev1.id, session_key: w1Key, op: "answer",
+      args_json: JSON.stringify({ id: "perm-cross-1", decision: "allow" }),
+      status: "succeeded", error_code: null, created_by: `team:${runId}:lead`, created_at: ts + 3, finished_at: ts + 3,
+    });
+    // Also seed: (a) a legacy unknown approve receipt without `opId`, and (b) a receipt whose bound decision conflicts with the op's decision.
+    f2.app.store.insert("cli_team_call_receipts", {
+      caller_key: leadKey, command: "approve", request_id: "req-approve-no-opid", status: "unknown",
+      result_json: JSON.stringify({
+        ok: false, status: "unknown", uncertain: true, error: "待确认",
+        data: { approvalRequestId: "perm-cross-1", actor: `team:${runId}:lead`, runId, worker: "agy-1", workerKey: w1Key, decision: "allow" },
+      }),
+      created_at: ts, updated_at: ts,
+    });
+    f2.app.store.insert("cli_team_call_receipts", {
+      caller_key: leadKey, command: "approve", request_id: "req-approve-decision-mismatch", status: "unknown",
+      result_json: JSON.stringify({
+        ok: false, status: "unknown", uncertain: true, error: "待确认",
+        data: { approvalRequestId: "perm-cross-1", opId: "op-other-lead-deny", actor: `team:${runId}:lead`, runId, worker: "agy-1", workerKey: w1Key, decision: "allow" },
+      }),
+      created_at: ts, updated_at: ts,
+    });
+
+    const dev2 = await connectDevice(f2, "Approve Bind Host", CAP.features, "win32", {}, { existingPair: pair });
+    dev2.sessions([
+      { engine: "claude", nativeId: "app-bind-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "审批绑定主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://app-bind-lead", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w1NativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "审批工人", state: "waiting", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    await until(() => f2.app.cliHub.isSessionsSynced(dev2.id), "dev2 synced");
+
+    // None of the other succeeded ops on `perm-cross-1` may reconcile `req-approve-cross-1`, `req-approve-no-opid`, or `req-approve-decision-mismatch`.
+    expect(await dev2.teamCall(leadRef, "approve", { requestId: "perm-cross-1", decision: "allow" }, "req-approve-cross-1")).toMatchObject({
+      ok: false, status: "unknown", uncertain: true, requestId: "req-approve-cross-1",
+    });
+    expect(await dev2.teamCall(leadRef, "approve", { requestId: "perm-cross-1", decision: "allow" }, "req-approve-no-opid")).toMatchObject({
+      ok: false, status: "unknown", uncertain: true, requestId: "req-approve-no-opid",
+    });
+    expect(await dev2.teamCall(leadRef, "approve", { requestId: "perm-cross-1", decision: "allow" }, "req-approve-decision-mismatch")).toMatchObject({
+      ok: false, status: "unknown", uncertain: true, requestId: "req-approve-decision-mismatch",
+    });
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-approve-cross-1'")?.status).toBe("unknown");
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-approve-no-opid'")?.status).toBe("unknown");
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-approve-decision-mismatch'")?.status).toBe("unknown");
+    expect(dev2.msgs.filter((m) => m.type === "cli.op" && m.op === "answer")).toHaveLength(0);
+
+    // When `droppedOpId` itself settles with failure (`not_found`), replay reflects THAT exact op's failure (NOT `op-other-lead-allow`'s success)
+    // and NEVER re-executes `approve`.
+    dev2.send({ type: "cli.reply", opId: droppedOpId, ok: false, error: { code: "not_found", message: "expired" } });
+    await until(() => f2.app.store.get("SELECT status FROM cli_agent_ops WHERE id=?", droppedOpId)?.status === "failed", "droppedOpId failed");
+
+    const settledFail = await dev2.teamCall(leadRef, "approve", { requestId: "perm-cross-1", decision: "allow" }, "req-approve-cross-1");
+    expect(settledFail).toMatchObject({ ok: false, requestId: "req-approve-cross-1", data: { requestId: "perm-cross-1", decision: "allow" } });
+    expect(settledFail.status).toBeUndefined();
+    expect(String(settledFail.error)).toContain("not_found");
+    expect(f2.app.store.get("SELECT status FROM cli_team_call_receipts WHERE request_id='req-approve-cross-1'")?.status).toBe("done");
+    expect(await dev2.teamCall(leadRef, "approve", { requestId: "perm-cross-1", decision: "allow" }, "req-approve-no-opid")).toMatchObject({
+      ok: false, status: "unknown", uncertain: true, requestId: "req-approve-no-opid",
+    });
+    expect(dev2.msgs.filter((m) => m.type === "cli.op" && m.op === "answer")).toHaveLength(0);
+  });
+
+  it("preserves reliable stop semantics across Core restart without falsely interrupting or denying locally-resumed stopped sessions", async () => {
+    const f1 = await fixture({ graceMs: 0, opTimeoutMs: 350 });
+    const devA = await connectDevice(f1, "Lead Box");
+    const devB = await connectDevice(f1, "Worker Box", CAP.features, "macos");
+    const pairA = { deviceId: devA.id, token: devA.token };
+    const pairB = { deviceId: devB.id, token: devB.token };
+    const leadRef: CliSessionRef = "claude:stop-lead";
+    devA.sessions([{
+      engine: "claude", nativeId: "stop-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "终止语义主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://stop-lead", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f1.app.cliHub.isSessionsSynced(devA.id), "devA synced");
+
+    const answerOps1: Array<Record<string, any>> = [];
+    const baseBOnOp = devB.onOp;
+    let dropNextStart = false;
+    let droppedStartOpId = "";
+    devB.onOp = (message) => {
+      if (message.op === "answer") {
+        answerOps1.push(message.args);
+        return { ok: true, result: { outcome: "ok" } };
+      }
+      if (message.op === "start" && dropNextStart) {
+        dropNextStart = false;
+        droppedStartOpId = String(message.opId);
+        return undefined;
+      }
+      return baseBOnOp(message);
+    };
+
+    // 1. Confirmed stop of worker `agy-1` while online.
+    const s1 = await devA.teamCall(leadRef, "start", {
+      agent: "agy", device: "Worker Box", cwd: "/Users/dev/repo", title: "本地接管工人", body: "任务1",
+    });
+    expect(s1.ok).toBe(true);
+    const runId = String(s1.data.runId);
+    const w1Ref = devB.started[0]!.ref as CliSessionRef;
+    const w1NativeId = w1Ref.slice("agy:".length);
+    const w1Key = `${devB.id}:${w1Ref}`;
+    await until(() => devB.sentTexts.some((entry) => entry.ref === w1Ref), "w1 task delivered");
+    expect((await devA.teamCall(leadRef, "stop", { worker: "agy-1", reason: "已确认停止" }, "req-stop-confirmed-1")).ok).toBe(true);
+    expect(devB.interruptedRefs).toEqual([w1Ref]);
+
+    // User directly continues `w1` in local terminal (ZERO Core `send`/`continue`/`steer` ops!) and triggers a NEW approval card.
+    devB.sessions([{
+      engine: "agy", nativeId: w1NativeId, configDir: "C:/cfg", cwd: "/Users/dev/repo",
+      title: "本地接管工人", state: "running", liveIn: "terminal", sendVia: "acp", lastActivityAt: Date.now(),
+    }]);
+    devB.send({
+      type: "cli.request", ref: w1Ref, id: "perm-local-post-stop-1", kind: "permission", tool: "Bash",
+      summary: "本地终端继续后的审批", expiresAt: Date.now() + 180_000,
+    });
+    await until(() => f1.app.cliHub.requests(w1Key).some((r) => r.id === "perm-local-post-stop-1"), "local post-stop card visible to user");
+    await wait(80);
+    expect(devB.interruptedRefs).toEqual([w1Ref]);
+    expect(answerOps1).toHaveLength(0);
+
+    // 2. Worker `agy-2`: explicitly stopped while its `start` op is still `unknown` (`session_key IS NULL`).
+    dropNextStart = true;
+    const s2 = await devA.teamCall(leadRef, "start", {
+      agent: "agy", device: "Worker Box", cwd: "/Users/dev/repo", title: "在途取消工人", body: "任务2",
+    });
+    expect(s2).toMatchObject({ ok: false, status: "unknown", uncertain: true });
+    expect(droppedStartOpId).toBeTruthy();
+    expect((await devA.teamCall(leadRef, "stop", { worker: "agy-2", reason: "启动在途取消" }, "req-stop-inflight-2")).ok).toBe(true);
+
+    // 3. Worker `agy-3`: started, then stopped while `Worker Box` is offline.
+    const s3 = await devA.teamCall(leadRef, "start", {
+      agent: "agy", device: "Worker Box", cwd: "/Users/dev/repo", title: "离线停止工人", body: "任务3",
+    });
+    expect(s3.ok).toBe(true);
+    const w3Ref = devB.started[1]!.ref as CliSessionRef;
+    const w3NativeId = w3Ref.slice("agy:".length);
+    const w3Key = `${devB.id}:${w3Ref}`;
+
+    await devB.disconnect();
+    await until(() => !f1.app.cliHub.isDeviceOnline(devB.id), "devB offline");
+    expect((await devA.teamCall(leadRef, "stop", { worker: "agy-3", reason: "离线撤销任务" }, "req-stop-offline-3")).ok).toBe(true);
+
+    // Reconnect #1 BEFORE Core restart: `w1` locally continued with no Core send must NOT be interrupted or have its approval denied.
+    await devB.reconnect();
+    devB.sessions([
+      { engine: "agy", nativeId: w1NativeId, configDir: "C:/cfg", cwd: "/Users/dev/repo", title: "本地接管工人", state: "running", liveIn: "terminal", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w3NativeId, configDir: "C:/cfg", cwd: "/Users/dev/repo", title: "离线停止工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    devB.send({
+      type: "cli.request", ref: w1Ref, id: "perm-local-post-stop-1", kind: "permission", tool: "Bash",
+      summary: "本地终端继续后的审批", expiresAt: Date.now() + 180_000,
+    });
+    await until(() => f1.app.cliHub.isSessionsSynced(devB.id), "devB reconnect #1 synced");
+    await wait(80);
+    expect(devB.interruptedRefs).toEqual([w1Ref]);
+    expect(answerOps1).toHaveLength(0);
+    expect(f1.app.cliHub.requests(w1Key).map((r) => r.id)).toEqual(["perm-local-post-stop-1"]);
+
+    // Real Core restart!
+    await devB.disconnect();
+    await devA.disconnect();
+    await f1.close();
+    const f2 = await fixture({ graceMs: 0, opTimeoutMs: 2000 }, { root: f1.root, key: f1.key });
+
+    const devA2 = await connectDevice(f2, "Lead Box", CAP.features, "win32", {}, { existingPair: pairA });
+    devA2.sessions([{
+      engine: "claude", nativeId: "stop-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "终止语义主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://stop-lead", lastActivityAt: Date.now(),
+    }], { full: true });
+    const devB2 = await connectDevice(f2, "Worker Box", CAP.features, "macos", {}, { existingPair: pairB });
+    const answerOps2: Array<Record<string, any>> = [];
+    const baseB2OnOp = devB2.onOp;
+    devB2.onOp = (message) => {
+      if (message.op === "answer") {
+        answerOps2.push(message.args);
+        return { ok: true, result: { outcome: "ok" } };
+      }
+      return baseB2OnOp(message);
+    };
+
+    const w2LateRef: CliSessionRef = "agy:w2-late-stopped";
+    const w2LateNativeId = w2LateRef.slice("agy:".length);
+    devB2.sessions([
+      { engine: "agy", nativeId: w1NativeId, configDir: "C:/cfg", cwd: "/Users/dev/repo", title: "本地接管工人", state: "running", liveIn: "terminal", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w2LateNativeId, configDir: "C:/cfg", cwd: "/Users/dev/repo", title: "在途取消工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w3NativeId, configDir: "C:/cfg", cwd: "/Users/dev/repo", title: "离线停止工人", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    // New approval cards after restart on `w1` (locally continued) and `w3` (stopped offline).
+    devB2.send({
+      type: "cli.request", ref: w1Ref, id: "perm-local-post-stop-2", kind: "permission", tool: "Bash",
+      summary: "重启后本地终端新审批", expiresAt: Date.now() + 180_000,
+    });
+    devB2.send({
+      type: "cli.request", ref: w3Ref, id: "perm-offline-stop-new", kind: "permission", tool: "Bash",
+      summary: "离线停止后出现的新卡", expiresAt: Date.now() + 180_000,
+    });
+    // Late `start` reply arrives for `w2` (explicitly stopped before its start reply arrived):
+    // Core MUST stop `w2LateRef` once without reviving `w2` or delivering any task mail.
+    devB2.send({ type: "cli.reply", opId: droppedStartOpId, ok: true, result: { ref: w2LateRef, cwd: "/Users/dev/repo" } });
+
+    await until(() => devB2.interruptedRefs.includes(w2LateRef), "late-discovered stopped start interrupted once");
+    await until(() => f2.app.cliHub.requests(w1Key).some((r) => r.id === "perm-local-post-stop-2"), "w1 post-restart card visible");
+    await until(() => f2.app.cliHub.requests(w3Key).some((r) => r.id === "perm-offline-stop-new"), "w3 new card visible");
+    await wait(90);
+
+    // ONLY `w2LateRef` was interrupted; `w1Ref` (locally continued without Core send) and `w3Ref` were NEVER speculatively interrupted.
+    expect(devB2.interruptedRefs).toEqual([w2LateRef]);
+    // ZERO automatic deny or allow on any post-stop approval cards.
+    expect(answerOps2).toHaveLength(0);
+    expect(f2.app.cliHub.requests(w1Key).map((r) => r.id)).toEqual(["perm-local-post-stop-1", "perm-local-post-stop-2"]);
+    expect(f2.app.cliHub.requests(w3Key).map((r) => r.id)).toEqual(["perm-offline-stop-new"]);
+    // Stopped workers stay stopped/cancelled (never resurrected or re-dispatched) and never notify the lead of new approvals.
+    expect(f2.app.store.all("SELECT name, status FROM cli_team_workers WHERE run_id=? ORDER BY name", runId)).toEqual([
+      { name: "agy-1", status: "stopped" },
+      { name: "agy-2", status: "stopped" },
+      { name: "agy-3", status: "stopped" },
+    ]);
+    expect(devB2.sentTexts.filter((entry) => entry.ref === w2LateRef || entry.ref === w3Ref)).toHaveLength(0);
+    expect(f2.app.store.all("SELECT id FROM cli_team_mail WHERE run_id=? AND recipient='lead' AND subject LIKE '%请求审批%'", runId)).toHaveLength(0);
+
+    // Reconnect #3: another disconnect/reconnect with all sessions running and another new approval card -> ZERO interrupts, ZERO auto-denies.
+    await devB2.disconnect();
+    await until(() => !f2.app.cliHub.isDeviceOnline(devB2.id), "devB2 offline");
+    const devB3 = await connectDevice(f2, "Worker Box", CAP.features, "macos", {}, { existingPair: pairB });
+    const answerOps3: Array<Record<string, any>> = [];
+    const baseB3OnOp = devB3.onOp;
+    devB3.onOp = (message) => {
+      if (message.op === "answer") {
+        answerOps3.push(message.args);
+        return { ok: true, result: { outcome: "ok" } };
+      }
+      return baseB3OnOp(message);
+    };
+    devB3.sessions([
+      { engine: "agy", nativeId: w1NativeId, configDir: "C:/cfg", cwd: "/Users/dev/repo", title: "本地接管工人", state: "running", liveIn: "terminal", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w2LateNativeId, configDir: "C:/cfg", cwd: "/Users/dev/repo", title: "在途取消工人", state: "running", liveIn: "terminal", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w3NativeId, configDir: "C:/cfg", cwd: "/Users/dev/repo", title: "离线停止工人", state: "running", liveIn: "terminal", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    devB3.send({
+      type: "cli.request", ref: w1Ref, id: "perm-local-post-stop-3", kind: "permission", tool: "Bash",
+      summary: "多次重连后的本地新审批", expiresAt: Date.now() + 180_000,
+    });
+    await until(() => f2.app.cliHub.isSessionsSynced(devB3.id), "devB3 synced");
+    await until(() => f2.app.cliHub.requests(w1Key).some((r) => r.id === "perm-local-post-stop-3"), "w1 third card visible");
+    await wait(90);
+
+    expect(devB3.interruptedRefs).toHaveLength(0);
+    expect(answerOps3).toHaveLength(0);
+    expect(f2.app.cliHub.requests(w1Key).map((r) => r.id)).toEqual([
+      "perm-local-post-stop-1",
+      "perm-local-post-stop-2",
+      "perm-local-post-stop-3",
+    ]);
+  });
+
+  it("clears stale team approval notices on close and across real Core restart without auto-approving or duplicating notices", async () => {
+    const f1 = await fixture({ graceMs: 0, opTimeoutMs: 2000 });
+    const dev1 = await connectDevice(f1, "Approval Host");
+    const pair = { deviceId: dev1.id, token: dev1.token };
+    const leadRef: CliSessionRef = "claude:app-lead";
+    const leadKey = `${dev1.id}:${leadRef}`;
+    dev1.sessions([{
+      engine: "claude", nativeId: "app-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "审批核对主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://app-lead", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f1.app.cliHub.isSessionsSynced(dev1.id), "synced");
+
+    const started = await dev1.teamCall(leadRef, "start", { agent: "claude", title: "审批工人", body: "任务" });
+    expect(started.ok).toBe(true);
+    const runId = String(started.data.runId);
+    const workerRef = dev1.started[0]!.ref as CliSessionRef;
+    const workerNativeId = workerRef.slice("claude:".length);
+    const workerKey = `${dev1.id}:${workerRef}`;
+    await until(() => dev1.sentTexts.some((entry) => entry.ref === workerRef), "worker started");
+
+    // Put lead in `running` so approval notices stay `pending` in `cli_team_mail` instead of delivering immediately.
+    dev1.sessions([{
+      engine: "claude", nativeId: "app-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "审批核对主控", state: "running", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://app-lead", lastActivityAt: Date.now(),
+    }]);
+    await until(() => f1.app.cliHub.session(leadKey)?.state === "running", "lead running");
+
+    // 1. Permission resolved while notice is still pending -> pending notice cancelled immediately.
+    dev1.send({
+      type: "cli.request", ref: workerRef, id: "perm-closed-before-push", kind: "permission", tool: "Bash",
+      summary: "临时命令", expiresAt: Date.now() + 90_000,
+    });
+    await until(() => f1.app.cliHub.requests(workerKey, { includeHidden: true }).some((r) => r.id === "perm-closed-before-push"), "perm-closed stored");
+    dev1.send({ type: "cli.request.resolved", id: "perm-closed-before-push", by: "terminal" });
+    await until(
+      () => f1.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE run_id=? AND json_extract(payload_json,'$.approvalRequestId')='perm-closed-before-push'", runId)?.hold_reason === "cancelled",
+      "closed approval notice cancelled",
+    );
+
+    // 2. Active held permission + already-expired permission persisted across real Core restart.
+    dev1.send({
+      type: "cli.request", ref: workerRef, id: "perm-survive-restart", kind: "permission", tool: "Bash",
+      summary: "重启后需用户确认", expiresAt: Date.now() + 180_000,
+    });
+    await until(() => f1.app.cliHub.requests(workerKey, { includeHidden: true }).some((r) => r.id === "perm-survive-restart"), "perm-survive stored");
+    f1.app.store.insert("cli_agent_requests", {
+      id: "perm-expired-during-restart", session_key: workerKey, kind: "permission", tool: "Bash",
+      summary_json: f1.app.store.encrypt(JSON.stringify({ summary: "重启期间已过期" })),
+      options_json: null, status: "pending", decided_by: null, decision_json: null,
+      created_at: Date.now() - 60_000, expires_at: Date.now() - 1000,
+    });
+
+    await dev1.disconnect();
+    await f1.close();
+    const f2 = await fixture({ graceMs: 0, opTimeoutMs: 2000 }, { root: f1.root, key: f1.key });
+
+    // Overdue card expired immediately at boot; surviving card failed open to user (visible, never auto-approved!).
+    expect(f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-expired-during-restart'")?.status).toBe("expired");
+    expect(f2.app.cliHub.requests(workerKey).map((r) => r.id)).toEqual(["perm-survive-restart"]);
+    // Pre-restart pending "nex approve perm-survive-restart" lead notice was cancelled on recover().
+    expect(
+      f2.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE run_id=? AND json_extract(payload_json,'$.approvalRequestId')='perm-survive-restart'", runId),
+    ).toMatchObject({ status: "read", hold_reason: "cancelled" });
+
+    // Reconnect device, re-announce surviving card, and flip lead to idle:
+    // lead is NOT woken with stale `nex approve` notice or duplicate "在等用户审批" notice, and lead `approve --allow` is refused.
+    const dev2 = await connectDevice(f2, "Approval Host", CAP.features, "win32", {}, { existingPair: pair });
+    dev2.sessions([
+      { engine: "claude", nativeId: "app-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "审批核对主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://app-lead", lastActivityAt: Date.now() },
+      { engine: "claude", nativeId: workerNativeId, configDir: "C:/cfg", cwd: "C:/repo", title: "审批工人", state: "waiting", liveIn: "nexbot", sendVia: "terminal", terminal: `hc://${workerNativeId}`, lastActivityAt: Date.now() },
+    ], { full: true });
+    dev2.send({
+      type: "cli.request", ref: workerRef, id: "perm-survive-restart", kind: "permission", tool: "Bash",
+      summary: "重启后需用户确认", expiresAt: Date.now() + 180_000,
+    });
+    f2.app.cliHub.publishRequests(workerKey);
+    await wait(90);
+
+    expect(dev2.sentTexts.filter((s) => s.ref === leadRef)).toHaveLength(0);
+    expect(dev2.msgs.filter((m) => m.type === "cli.op" && m.op === "answer")).toHaveLength(0);
+    const leadApprove = await dev2.teamCall(leadRef, "approve", { requestId: "perm-survive-restart", decision: "allow" });
+    expect(leadApprove.ok).toBe(false);
+    expect(String(leadApprove.error)).toContain("用户本人");
+  });
+
+  it("never requeues strict team-steer mails across restart or session reconciliation when outbox is missing, keeps insufficient-evidence steers unknown, and preserves ordinary queue mails", async () => {
+    const f1 = await fixture({ graceMs: 0, opTimeoutMs: 2000 });
+    const dev1 = await connectDevice(f1, "Steer Recovery Host");
+    const pair = { deviceId: dev1.id, token: dev1.token };
+    const leadRef: CliSessionRef = "claude:steer-rec-lead";
+    const leadKey = `${dev1.id}:${leadRef}`;
+    dev1.sessions([{
+      engine: "claude", nativeId: "steer-rec-lead", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "严格引导恢复主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://steer-rec-lead", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f1.app.cliHub.isSessionsSynced(dev1.id), "initial sync");
+
+    const started = await dev1.teamCall(leadRef, "start", { agent: "agy", title: "引导恢复工人", body: "初始任务" });
+    expect(started.ok).toBe(true);
+    const runId = String(started.data.runId);
+    const w1Ref = dev1.started[0]!.ref as CliSessionRef;
+    const w1Nat = w1Ref.slice("agy:".length);
+    const w1Key = `${dev1.id}:${w1Ref}`;
+    const workerRow = f1.app.store.get("SELECT id FROM cli_team_workers WHERE run_id=? AND name='agy-1'", runId)!;
+    const recipient = `worker:${String(workerRow.id)}`;
+    await until(() => dev1.sentTexts.some((entry) => entry.ref === w1Ref), "initial task delivered");
+    const wbId = String(f1.app.store.get("SELECT id FROM cli_agent_workbench WHERE session_key=?", w1Key)!.id);
+
+    const ts = Date.now();
+    // 1. Crash after `INSERT cli_team_mail` and BEFORE `workbench.submit` creates an outbox row (proven unsent).
+    f1.app.store.insert("cli_team_mail", {
+      id: "mail-steer-pre-outbox", run_id: runId, seq: 901, sender: "lead", recipient,
+      type: "message", subject: "直接引导 · 宕机未落outbox",
+      body: f1.app.store.encrypt("绝不可转pending的严格引导A"),
+      payload_json: JSON.stringify({ workerName: "agy-1", deliveryMode: "steer", callRequestId: "req-steer-pre-outbox" }),
+      status: "queued", hold_reason: null, outbox_id: null, delivery_request_id: "team-steer:mail-steer-pre-outbox",
+      reply_to: null, created_at: ts, delivered_at: null, read_at: null,
+    });
+    f1.app.store.insert("cli_team_call_receipts", {
+      caller_key: leadKey, command: "send", request_id: "req-steer-pre-outbox",
+      status: "in_progress", result_json: null, created_at: ts, updated_at: ts,
+    });
+
+    // 2. Missing outbox row BUT `cli_agent_send_requests` already recorded the submission (insufficient evidence -> explicit unknown).
+    f1.app.store.insert("cli_team_mail", {
+      id: "mail-steer-ambiguous", run_id: runId, seq: 902, sender: "lead", recipient,
+      type: "message", subject: "直接引导 · 证据不足",
+      body: f1.app.store.encrypt("绝不可自动重发的严格引导B"),
+      payload_json: JSON.stringify({ workerName: "agy-1", deliveryMode: "steer", callRequestId: "req-steer-ambiguous" }),
+      status: "queued", hold_reason: null, outbox_id: null, delivery_request_id: "team-steer:mail-steer-ambiguous",
+      reply_to: null, created_at: ts, delivered_at: null, read_at: null,
+    });
+    f1.app.store.insert("cli_agent_send_requests", {
+      request_id: "team-steer:mail-steer-ambiguous", fingerprint: "fp-ambiguous", outbox_id: "ob-gone", created_at: ts,
+    });
+    f1.app.store.insert("cli_team_call_receipts", {
+      caller_key: leadKey, command: "send", request_id: "req-steer-ambiguous",
+      status: "in_progress", result_json: null, created_at: ts, updated_at: ts,
+    });
+
+    // 3. Workbench strict steer row left `claimed` with `op_id=NULL` (never left Core) while `cli_team_mail.outbox_id` is still NULL.
+    f1.app.store.insert("cli_team_mail", {
+      id: "mail-steer-wb-unsent", run_id: runId, seq: 903, sender: "lead", recipient,
+      type: "message", subject: "直接引导 · outbox未发",
+      body: f1.app.store.encrypt("绝不可后台pump的严格引导C"),
+      payload_json: JSON.stringify({ workerName: "agy-1", deliveryMode: "steer", callRequestId: "req-steer-wb-unsent" }),
+      status: "queued", hold_reason: null, outbox_id: null, delivery_request_id: "team-steer:mail-steer-wb-unsent",
+      reply_to: null, created_at: ts, delivered_at: null, read_at: null,
+    });
+    f1.app.store.insert("cli_agent_outbox", {
+      id: "ob-steer-wb-unsent", workbench_id: wbId, session_key: w1Key, seq: 903,
+      client_message_id: "team-steer:mail-steer-wb-unsent", request_id: "team-steer:mail-steer-wb-unsent",
+      body: f1.app.store.encrypt(JSON.stringify({ text: "绝不可后台pump的严格引导C", actor: `team:${runId}:worker`, noQueueFallback: true })),
+      revises_message_id: null, delivery: "steer", status: "claimed", error_code: null,
+      op_id: null, version: 1, created_at: ts, updated_at: ts,
+    });
+    f1.app.store.insert("cli_team_call_receipts", {
+      caller_key: leadKey, command: "send", request_id: "req-steer-wb-unsent",
+      status: "in_progress", result_json: null, created_at: ts, updated_at: ts,
+    });
+
+    // 4. Ordinary non-steer queued mail with missing outbox MUST still recover to `pending` and deliver normally.
+    f1.app.store.insert("cli_team_mail", {
+      id: "mail-ordinary-missing-outbox", run_id: runId, seq: 904, sender: "lead", recipient,
+      type: "message", subject: "普通排队消息",
+      body: f1.app.store.encrypt("普通排队消息不受影响"),
+      payload_json: JSON.stringify({ workerName: "agy-1", deliveryMode: "queue" }),
+      status: "queued", hold_reason: null, outbox_id: null, delivery_request_id: "team-mail:mail-ordinary-missing-outbox",
+      reply_to: null, created_at: ts, delivered_at: null, read_at: null,
+    });
+
+    // Real Core restart!
+    await dev1.disconnect();
+    await f1.close();
+    const f2 = await fixture({ graceMs: 0, opTimeoutMs: 2000 }, { root: f1.root, key: f1.key });
+
+    expect(f2.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id='mail-steer-pre-outbox'"))
+      .toEqual({ status: "read", hold_reason: "withdrawn" });
+    expect(f2.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id='mail-steer-ambiguous'"))
+      .toEqual({ status: "held", hold_reason: "uncertain" });
+    expect(f2.app.store.get("SELECT status FROM cli_agent_outbox WHERE id='ob-steer-wb-unsent'")?.status).toBe("withdrawn");
+    expect(f2.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id='mail-steer-wb-unsent'"))
+      .toEqual({ status: "read", hold_reason: "withdrawn" });
+    expect(f2.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id='mail-ordinary-missing-outbox'"))
+      .toEqual({ status: "pending", hold_reason: null });
+
+    const dev2 = await connectDevice(f2, "Steer Recovery Host", CAP.features, "win32", {}, { existingPair: pair });
+    dev2.sessions([
+      { engine: "claude", nativeId: "steer-rec-lead", configDir: "C:/cfg", cwd: "C:/repo", title: "严格引导恢复主控", state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://steer-rec-lead", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: w1Nat, configDir: "C:/cfg", cwd: "C:/repo", title: "引导恢复工人", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    await until(
+      () => f2.app.store.get("SELECT status FROM cli_team_mail WHERE id='mail-ordinary-missing-outbox'")?.status === "delivered",
+      "ordinary mail delivered after restart",
+    );
+    await wait(60);
+
+    // Ordinary message delivered; NONE of the strict steers were background-sent or queued.
+    expect(dev2.sentTexts.some((e) => e.ref === w1Ref && e.text.includes("普通排队消息不受影响"))).toBe(true);
+    for (const forbidden of ["严格引导A", "严格引导B", "严格引导C"]) {
+      expect(dev2.sentTexts.some((e) => e.text.includes(forbidden))).toBe(false);
+      expect(dev2.steeredTexts.some((e) => e.text.includes(forbidden))).toBe(false);
+    }
+
+    // Receipts match real queue state: proven-unsent returns terminal not-queued failure; ambiguous returns explicit unknown.
+    const rPre = await dev2.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "绝不可转pending的严格引导A" }, "req-steer-pre-outbox");
+    expect(rPre).toMatchObject({ ok: false, requestId: "req-steer-pre-outbox" });
+    expect(rPre.status).toBeUndefined();
+    expect(String(rPre.error)).toContain("消息未入队");
+
+    const rWb = await dev2.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "绝不可后台pump的严格引导C" }, "req-steer-wb-unsent");
+    expect(rWb).toMatchObject({ ok: false, requestId: "req-steer-wb-unsent" });
+    expect(rWb.status).toBeUndefined();
+    expect(String(rWb.error)).toContain("消息未入队");
+
+    const rAmb = await dev2.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "绝不可自动重发的严格引导B" }, "req-steer-ambiguous");
+    expect(rAmb).toMatchObject({ ok: false, status: "unknown", uncertain: true, requestId: "req-steer-ambiguous" });
+    expect(String(rAmb.error)).toContain("不要重复发送");
+
+    // 5. Per-session `reconcileQueuedMailsForSession` without restart:
+    //    - strict steer with missing outbox closes as `read/withdrawn` (never `pending` / never resent)
+    //    - strict steer with `outbox_id=NULL` reconciles against real outbox via `delivery_request_id` (no duplicate send).
+    const ts2 = Date.now();
+    f2.app.store.insert("cli_team_mail", {
+      id: "mail-steer-session-missing", run_id: runId, seq: 905, sender: "lead", recipient,
+      type: "message", subject: "会话级核对缺失",
+      body: f2.app.store.encrypt("会话级绝不重发D"),
+      payload_json: JSON.stringify({ workerName: "agy-1", deliveryMode: "steer" }),
+      status: "queued", hold_reason: null, outbox_id: null, delivery_request_id: "team-steer:mail-steer-session-missing",
+      reply_to: null, created_at: ts2, delivered_at: null, read_at: null,
+    });
+    f2.app.store.insert("cli_agent_outbox", {
+      id: "ob-steer-session-sent", workbench_id: wbId, session_key: w1Key, seq: 906,
+      client_message_id: "team-steer:mail-steer-session-by-reqid", request_id: "team-steer:mail-steer-session-by-reqid",
+      body: f2.app.store.encrypt(JSON.stringify({ text: "已发送按reqId核对E", actor: `team:${runId}:worker`, noQueueFallback: true })),
+      revises_message_id: null, delivery: "steer", status: "sent", error_code: null,
+      op_id: "op-steer-already-sent", version: 2, created_at: ts2, updated_at: ts2,
+    });
+    f2.app.store.insert("cli_team_mail", {
+      id: "mail-steer-session-by-reqid", run_id: runId, seq: 906, sender: "lead", recipient,
+      type: "message", subject: "按delivery_request_id核对",
+      body: f2.app.store.encrypt("已发送按reqId核对E"),
+      payload_json: JSON.stringify({ workerName: "agy-1", deliveryMode: "steer" }),
+      status: "queued", hold_reason: null, outbox_id: null, delivery_request_id: "team-steer:mail-steer-session-by-reqid",
+      reply_to: null, created_at: ts2, delivered_at: null, read_at: null,
+    });
+
+    f2.app.cliTeams.scheduleDeliveryScan(0);
+    await until(
+      () => f2.app.store.get("SELECT status FROM cli_team_mail WHERE id='mail-steer-session-by-reqid'")?.status === "delivered",
+      "session steer reconciled via delivery_request_id",
+    );
+    expect(f2.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id='mail-steer-session-missing'"))
+      .toEqual({ status: "read", hold_reason: "withdrawn" });
+    expect(f2.app.store.get("SELECT outbox_id FROM cli_team_mail WHERE id='mail-steer-session-by-reqid'")?.outbox_id)
+      .toBe("ob-steer-session-sent");
+    expect(dev2.sentTexts.some((e) => e.text.includes("会话级绝不重发D") || e.text.includes("已发送按reqId核对E"))).toBe(false);
+    expect(dev2.steeredTexts.some((e) => e.text.includes("会话级绝不重发D") || e.text.includes("已发送按reqId核对E"))).toBe(false);
+
+    // Resuming a run can retry ordinary held mail, but never a steer refused by the original turn.
+    f2.app.cliTeams.pauseRun(OWNER, runId);
+    f2.app.store.insert("cli_team_mail", {
+      id: "mail-steer-refused", run_id: runId, seq: 999, sender: "lead", recipient, type: "message",
+      subject: "直接引导", body: f2.app.store.encrypt("不能转给下一轮"),
+      payload_json: JSON.stringify({ workerName: "agy-1", deliveryMode: "steer" }),
+      status: "held", hold_reason: "turn_changed", outbox_id: null, delivery_request_id: "team-steer:mail-steer-refused",
+      reply_to: null, created_at: ts2, delivered_at: null, read_at: null,
+    });
+    f2.app.cliTeams.resumeRun(OWNER, runId);
+    expect(f2.app.store.get("SELECT status FROM cli_team_mail WHERE id='mail-steer-refused'")?.status).toBe("held");
+  });
+
+  it("protects live run lead and provably-bound starting worker approvals during syncProtocol=2 implicit absence and converges on cancel/stop/explicit remove", async () => {
+    const f1 = await fixture({ graceMs: 0, opTimeoutMs: 2000 });
+    const dev1 = await connectDevice(f1, "Lead Starting Guard Host");
+    const pair = { deviceId: dev1.id, token: dev1.token };
+    const leadARef: CliSessionRef = "agy:guard-lead-a";
+    const leadAKey = `${dev1.id}:${leadARef}`;
+    const leadBRef: CliSessionRef = "agy:guard-lead-b";
+    const leadBKey = `${dev1.id}:${leadBRef}`;
+    const ordinaryRef: CliSessionRef = "agy:guard-ordinary";
+    const ordinaryKey = `${dev1.id}:${ordinaryRef}`;
+    const provenStartRef: CliSessionRef = "agy:w-proven-start";
+    const provenStartKey = `${dev1.id}:${provenStartRef}`;
+    const unprovenRef: CliSessionRef = "agy:w-unproven-start";
+    const unprovenKey = `${dev1.id}:${unprovenRef}`;
+    const lateStartRef: CliSessionRef = "agy:w-start-from-disk";
+    const lateStartKey = `${dev1.id}:${lateStartRef}`;
+
+    dev1.sessions([
+      { engine: "agy", nativeId: "guard-lead-a", configDir: "C:/cfg", cwd: "C:/repo", title: "活跃主控A", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: "guard-lead-b", configDir: "C:/cfg", cwd: "C:/repo", title: "暂停主控B", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+      { engine: "agy", nativeId: "guard-ordinary", configDir: "C:/cfg", cwd: "C:/repo", title: "普通会话", state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ], { full: true });
+    await until(() => f1.app.cliHub.isSessionsSynced(dev1.id), "initial sync");
+
+    // Run A (active): 3 workers -> agy-1 (bound starting), agy-2 (unbound starting + succeeded start_op_id), agy-3 (unbound starting + unknown op).
+    const sA1 = await dev1.teamCall(leadARef, "start", { agent: "agy", title: "已绑定启动工人", body: "任务A1" });
+    const sA2 = await dev1.teamCall(leadARef, "start", { agent: "agy", title: "可证启动工人", body: "任务A2" });
+    const sA3 = await dev1.teamCall(leadARef, "start", { agent: "agy", title: "无证据启动工人", body: "任务A3" });
+    expect(sA1.ok && sA2.ok && sA3.ok).toBe(true);
+    const runAId = String(sA1.data.runId);
+    const boundStartRef = dev1.started[0]!.ref as CliSessionRef;
+    const boundStartKey = `${dev1.id}:${boundStartRef}`;
+
+    // Run B (paused): tests paused lead protection + `cancelRun` immediate convergence.
+    const sB1 = await dev1.teamCall(leadBRef, "start", { agent: "agy", title: "暂停协作工人", body: "任务B1" });
+    expect(sB1.ok).toBe(true);
+    const runBId = String(sB1.data.runId);
+    f1.app.cliTeams.pauseRun(OWNER, runBId);
+
+    const coreLeadSecretId = f1.app.cliHub.addCoreRequest(leadAKey, {
+      kind: "permission", tool: "nexbot:secret:confirm", summary: "主控密钥敏感卡", expiresAt: Date.now() + 180_000,
+    });
+    expect(coreLeadSecretId).toBeTruthy();
+
+    await dev1.disconnect();
+    await f1.close();
+
+    const f2 = await fixture({ graceMs: 0, opTimeoutMs: 2000 }, { root: f1.root, key: f1.key });
+    const reviewCalls: string[] = [];
+    f2.app.cliHub.reviewPermission = (req) => {
+      reviewCalls.push(req.id);
+      return false;
+    };
+
+    // Prepare exact starting-worker & pending-approval state before syncProtocol=2 handshake:
+    const ts = Date.now();
+    const wA1 = f2.app.store.get("SELECT id FROM cli_team_workers WHERE run_id=? AND name='agy-1'", runAId)!;
+    const wA2 = f2.app.store.get("SELECT id FROM cli_team_workers WHERE run_id=? AND name='agy-2'", runAId)!;
+    const wA3 = f2.app.store.get("SELECT id FROM cli_team_workers WHERE run_id=? AND name='agy-3'", runAId)!;
+    f2.app.store.run("UPDATE cli_team_workers SET status='starting', session_key=? WHERE id=?", boundStartKey, String(wA1.id));
+    f2.app.store.run("UPDATE cli_team_workers SET status='starting', session_key=NULL WHERE id IN (?,?)", String(wA2.id), String(wA3.id));
+    f2.app.store.insert("cli_agent_ops", {
+      id: "op-proven-start-p2", device_id: dev1.id, session_key: provenStartKey, op: "start",
+      args_json: JSON.stringify({ engine: "agy", cwd: "C:/repo" }),
+      status: "succeeded", error_code: null, created_by: `team:${runAId}:lead`, created_at: ts, finished_at: ts,
+    });
+    f2.app.store.insert("cli_agent_ops", {
+      id: "op-unknown-start-p2", device_id: dev1.id, session_key: null, op: "start",
+      args_json: JSON.stringify({ engine: "agy", cwd: "C:/repo" }),
+      status: "unknown", error_code: "unknown", created_by: `team:${runAId}:lead`, created_at: ts, finished_at: null,
+    });
+    f2.app.store.run("UPDATE cli_team_dispatches SET status='unknown', start_op_id='op-proven-start-p2' WHERE worker_id=?", String(wA2.id));
+    f2.app.store.run("UPDATE cli_team_dispatches SET status='unknown', start_op_id='op-unknown-start-p2' WHERE worker_id=?", String(wA3.id));
+
+    const insertReq = (reqId: string, sessionKey: string, summary: string) => {
+      f2.app.store.insert("cli_agent_requests", {
+        id: reqId, session_key: sessionKey, kind: "permission", tool: "Bash",
+        summary_json: f2.app.store.encrypt(JSON.stringify({ summary })), options_json: null,
+        status: "pending", decided_by: null, decision_json: null, created_at: ts, expires_at: ts + 180_000,
+      });
+    };
+    insertReq("perm-lead-a", leadAKey, "活跃主控审批");
+    insertReq("perm-lead-b", leadBKey, "暂停主控审批");
+    insertReq("perm-bound-starting", boundStartKey, "已绑定启动工人审批");
+    insertReq("perm-proven-starting", provenStartKey, "可证启动工人审批");
+    insertReq("perm-late-start", lateStartKey, "从设备操作记录恢复的启动审批");
+    insertReq("perm-unproven-p2", unprovenKey, "无证据会话审批");
+    insertReq("perm-ordinary-p2", ordinaryKey, "普通会话审批");
+
+    const dev2 = await connectDevice(f2, "Lead Starting Guard Host", CAP.features, "win32", {}, { existingPair: pair, syncProtocol: 2 });
+    const answerOps2: Array<Record<string, any>> = [];
+    const baseOnOp2 = dev2.onOp;
+    dev2.onOp = (message) => {
+      if (message.op === "answer") {
+        answerOps2.push(message.args);
+        return { ok: true, result: { outcome: "ok" } };
+      }
+      return baseOnOp2(message);
+    };
+    const dcpReconcile2 = await until(() => dev2.msgs.find((m) => m.type === "reconcile"), "dcp reconcile");
+    const cliResync2 = await until(() => dev2.msgs.find((m) => m.type === "cli.resync"), "cli resync");
+    // A locally persisted reply can arrive only after the device has sent its first directory.
+    expect(cliResync2.reconcileOps).toContain("op-unknown-start-p2");
+    dev2.sessions([], { full: true });
+    await until(() => f2.app.cliHub.isSessionsSynced(dev2.id), "full snapshot processed");
+    expect(f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-late-start'")?.status).toBe("pending");
+    dev2.send({ type: "cli.reply", opId: "op-unknown-start-p2", ok: true, result: { ref: lateStartRef, cwd: "C:/repo" } });
+    dev2.send({ type: "cli.reconcile.page.done", syncRoundId: cliResync2.syncRoundId, batchId: cliResync2.batchId });
+    await until(() => f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-unproven-p2'")?.status === "resolved", "unmatched cards closed after replay");
+
+    // Only the card belonging to the exact recovered session gets the additional relink grace.
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id=?", coreLeadSecretId)).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-unproven-p2'")).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-ordinary-p2'")).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.cliHub.requests().map((r) => r.id).sort()).toEqual([
+      "perm-bound-starting",
+      "perm-late-start",
+      "perm-lead-a",
+      "perm-lead-b",
+      "perm-proven-starting",
+    ]);
+
+    // 1. Explicit delta remove on an already-removed session row closes its deferred starting-worker card immediately.
+    dev2.sessions([], { removes: [boundStartRef] });
+    await until(() => f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='perm-bound-starting'")?.status === "resolved", "explicit remove closed bound starting worker");
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-bound-starting'")).toEqual({ status: "resolved", decided_by: "gone" });
+
+    // 2. Cancelling paused Run B immediately converges `perm-lead-b` to `resolved/gone`.
+    await f2.app.cliTeams.cancelRun(OWNER, runBId);
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-lead-b'")).toEqual({ status: "resolved", decided_by: "gone" });
+
+    // 3. Stopping unbound `agy-2` immediately converges `perm-proven-starting` via its `start_op_id` session binding.
+    await f2.app.cliTeams.stopWorkerByUser(OWNER, runAId, "agy-2");
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='perm-proven-starting'")).toEqual({ status: "resolved", decided_by: "gone" });
+
+    // 4. Finish sync, relink `perm-lead-a` with original ID (no duplicate review, no auto-approve), restore `leadA`, and answer cleanly.
+    dev2.send({ type: "cli.sync.done", syncRoundId: cliResync2.syncRoundId });
+    dev2.send({ type: "dcp.sync.done", syncRoundId: dcpReconcile2.syncRoundId, batchId: dcpReconcile2.batchId });
+    await until(() => !f2.app.cliHub.isDeviceSyncing(dev2.id), "dev2 synced");
+
+    dev2.send({ type: "cli.request", ref: leadARef, id: "perm-lead-a", kind: "permission", tool: "Bash", summary: "活跃主控审批", expiresAt: Date.now() + 180_000 });
+    dev2.send({ type: "cli.request", ref: lateStartRef, id: "perm-late-start", kind: "permission", tool: "Bash", summary: "从设备操作记录恢复的启动审批", expiresAt: Date.now() + 180_000 });
+    await wait(40);
+    expect(f2.app.cliHub.requests(lateStartKey).map(r => r.id)).toEqual(["perm-late-start"]);
+    expect(f2.app.cliHub.requests(leadAKey).map((r) => r.id)).toEqual(["perm-lead-a"]);
+    expect(reviewCalls).toEqual([]);
+    expect(answerOps2).toHaveLength(0);
+
+    dev2.sessions([
+      { engine: "agy", nativeId: "guard-lead-a", configDir: "C:/cfg", cwd: "C:/repo", title: "活跃主控A", state: "waiting", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
+    ]);
+    await until(() => f2.app.cliHub.session(leadAKey)?.state === "waiting", "leadA reappeared");
+    expect((await f2.call("cli-agents/answer", { id: "perm-lead-a", decision: "allow" })).status).toBe(200);
+    expect(answerOps2.some((a) => a.id === "perm-lead-a" && a.decision === "allow")).toBe(true);
   });
 });

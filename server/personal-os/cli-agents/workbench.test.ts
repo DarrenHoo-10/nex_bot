@@ -1475,7 +1475,7 @@ describe("notes", () => {
     const at = Date.now();
 
     // Seed: (1) already-sent legacy team:open row, (2) pending legacy team:open row,
-    // (3) pending real user message, (4) pending real user message whose request_id happens to start with `nex-open:`.
+    // (3-4) pending user messages whose request IDs happen to have internal-looking prefixes.
     f.app.store.insert("cli_agent_outbox", {
       id: "legacy-open-sent",
       workbench_id: wbId,
@@ -1516,7 +1516,7 @@ describe("notes", () => {
       delivery: "queue",
       status: "pending",
       client_message_id: "user-msg-1",
-      request_id: "user-req-1",
+      request_id: "team-steer:user-req-1",
       body: f.app.store.encrypt(JSON.stringify({ text: "用户的正常排队消息", actor: "owner-session" })),
       op_id: null,
       revises_message_id: null,

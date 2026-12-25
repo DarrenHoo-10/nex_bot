@@ -174,6 +174,16 @@ import { refreshWindowsPath, windowsCodexShellPath } from "./windows-path.ts";
 import { FileReadError, readDeviceFile } from "./file-read.ts";
 import { TermStreams, hcErrorCode, type TermStream } from "./streams.ts";
 import { StreamObserver, type StreamObserverEndpointStatus } from "./stream-observer.ts";
+import {
+  DEFAULT_TEAM_CALL_TIMEOUT_MS,
+  TeamCallQueue,
+  buildTeamNotSentResult,
+  buildTeamUnknownResult,
+  isOfflineStageableTeamCommand,
+  snapshotTeamArgs,
+  type TeamCallDeliveryState,
+  type TeamCallQueueLimits,
+} from "./team-call-queue.ts";
 import type { ZcodeHostChannel, ZcodeLaunchSpec } from "./zcode.ts";
 import { ZcodeError, ZcodeRuntime } from "./zcode-runtime.ts";
 
@@ -331,6 +341,14 @@ export interface CliAgentBridgeOptions {
   createHookServer?: (options: HookServerOptions) => HookServer;
   /** Test seam: process table snapshot reader for local native caller identity verification. */
   nativeProcessTable?: ProcessTableReader;
+  /** Total wait timeout (ms) for a `cli.team.call` including offline staging/replay. Default 60_000. */
+  teamCallTimeoutMs?: number;
+  /** Bounds for the offline `cli.team.call` staging queue (tests may tighten limits). */
+  teamOfflineQueue?: TeamCallQueueLimits;
+  /** Bounded grace window (ms) after v2 `markSynced` to wait for `cli.team.config` before failing closed. Default 3_000. */
+  teamConfigGraceMs?: number;
+  /** Injectable clock for deterministic offline-queue and approval-expiry tests. */
+  now?: () => number;
 }
 
 export interface StopAllOwnedResult {
@@ -439,6 +457,33 @@ interface SessionLane {
   queue: SessionOperation[];
 }
 
+interface PendingTeamCall {
+  readonly callId: string;
+  readonly seq: number;
+  readonly linkGen: number;
+  readonly scopeKey: string;
+  readonly scopeEpoch: number;
+  readonly ref: CliSessionRef;
+  readonly command: string;
+  readonly args: Record<string, unknown>;
+  readonly payloadBytes: number;
+  readonly requestId: string | undefined;
+  readonly native: boolean;
+  readonly stageable: boolean;
+  readonly deliveryState: TeamCallDeliveryState;
+  readonly sentWithReceiptSupport: boolean;
+  readonly verifiedLiveAtEnqueue: boolean;
+  readonly terminalLaunchId: string | null;
+  readonly enqueuedAt: number;
+  readonly deadlineAt: number;
+  readonly retryableAttempts: number;
+  readonly fromQueue: boolean;
+  readonly signal?: AbortSignal;
+  readonly resolve: (result: HookTeamResult) => void;
+  readonly timer: NodeJS.Timeout;
+  cleanupAbort?: () => void;
+}
+
 interface PendingClaim {
   address: string;
   launchId: string;
@@ -487,6 +532,8 @@ const HC_LABELS = { nexbot: "1" } as const;
 const FIRST_CODEX_INPUT = "nexbot.codex-first-input";
 const TEAM_RUN_LABEL = "nexbot.team-run";
 const READ_ONLY_TEAM_COMMANDS = new Set(["guide", "devices", "agents", "models", "status", "inbox", "read", "task", "pull"]);
+/** Bounded wait after v2 `markSynced` for Core's `notifyDeviceSynced` -> `cli.team.config` frame before failing closed. */
+const DEFAULT_TEAM_CONFIG_GRACE_MS = 3_000;
 /** The model relay port a terminal's CLI was launched with ("off": none). It lives on the terminal, so a
  * restarted client knows which running sessions it still serves. */
 const RELAY_LABEL = "nexbot.relay";
@@ -616,8 +663,11 @@ export class CliAgentBridge {
   private expiryTimer: NodeJS.Timeout | null = null;
   private graceTimer: NodeJS.Timeout | null = null;
   private link_: BridgeLink | null = null;
+  private linkGeneration = 0;
   private linkSyncRoundId: string | null = null;
   private syncedForRound = true;
+  private requestsRelinkedForLinkGen = -1;
+  private hooksRelinkedForLinkGen = -1;
   private fullSessionsSentForLink = false;
   private reconcilePagesDoneForRound = false;
   private cliSyncDoneSentForRound = false;
@@ -649,6 +699,10 @@ export class CliAgentBridge {
   private goneDurableUnverified = false;
   private pluginDir: string | null | undefined;
   private teamConfig: CliTeamDeviceConfig = { ...DEFAULT_TEAM_DEVICE_CONFIG };
+  /** True once the current link received an authoritative `cli.team.config` frame from Core. */
+  private teamConfigReceivedForLink = false;
+  /** Timestamp when v2 `markSynced` completed for the current link (bounds config wait grace). */
+  private syncedAtForLink: number | null = null;
   private readonly activeLeadRefs = new Set<CliSessionRef>();
   /** True once the current link received an authoritative `cli.team.config.activeLeadRefs` list from Core. */
   private activeLeadRefsKnown = false;
@@ -669,7 +723,10 @@ export class CliAgentBridge {
   private readonly workerRefs = new Set<CliSessionRef>();
   private revokeNativeNex?: () => void;
   private readonly processTableCache: ProcessTableCache;
-  private readonly pendingTeamCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout; requestId?: string }>();
+  private readonly pendingTeamCalls = new Map<string, PendingTeamCall>();
+  private readonly teamCallQueue: TeamCallQueue;
+  private teamRetryTimer: NodeJS.Timeout | null = null;
+  private teamRetryTimerAt = 0;
   private readonly pendingSecretCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingTodoCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingMemoryCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
@@ -702,6 +759,11 @@ export class CliAgentBridge {
 
   constructor(private readonly options: CliAgentBridgeOptions) {
     this.platform = options.platform ?? process.platform;
+    this.teamCallQueue = new TeamCallQueue({
+      ...options.teamOfflineQueue,
+      ...(options.now ? { now: options.now } : {}),
+      onSizeChange: () => { this.options.onActivityChange?.(); },
+    });
     this.processTableCache = new ProcessTableCache({
       platform: this.platform,
       ...(options.nativeProcessTable ? { reader: options.nativeProcessTable } : {}),
@@ -778,7 +840,9 @@ export class CliAgentBridge {
       executable: () => this.cliPath("agy"),
       origin: () => this.scope.origin,
       changed: () => this.discovery.reapply({ flush: true }),
-      emit: (message) => { this.sendJson(message); },
+      emit: (message) => this.emitRequestMessage(message),
+      linked: () => this.isReadyToEmitRequests(),
+      ...(options.now ? { now: options.now } : {}),
       verifyIsolatedDir: async (dir, accountId) => {
         if (accountId) {
           const resolved = this.accounts.resolveById(accountId, "agy");
@@ -837,7 +901,9 @@ export class CliAgentBridge {
       nexBin: options.nativeNex ? () => this.ensureTeamBinPaths().binDir : undefined,
       origin: () => this.scope.origin,
       changed: () => this.discovery.reapply({ flush: true }),
-      emit: (message) => { this.sendJson(message); },
+      emit: (message) => this.emitRequestMessage(message),
+      linked: () => this.isReadyToEmitRequests(),
+      ...(options.now ? { now: options.now } : {}),
       ended: (id, turn, reason, error) => {
         this.regenerationStops.get(cliRef("zcode", id))?.(reason);
         this.streamObserver.finishExternalStream(cliRef("zcode", id), { persistToDisk: false });
@@ -857,7 +923,9 @@ export class CliAgentBridge {
     });
     this.codexDaemons = new CodexDaemons({
       connect: proxyConnector({ codexPath: () => this.findCli("codex"), ...(options.env ? { env: options.env } : {}), platform: this.platform }),
-      emit: (message) => this.sendJson(message),
+      emit: (message) => (message.type === "cli.request" || message.type === "cli.request.resolved" ? this.emitRequestMessage(message) : this.sendJson(message)),
+      linked: () => this.isReadyToEmitRequests(),
+      ...(options.now ? { now: options.now } : {}),
       onLost: () => this.discovery.reapply({ flush: true }),
       onTurnCompleted: (ref, reason, endedAt) => { this.turns.report(ref, reason, "codex", { endedAt }); },
       log: (level, message) => this.log(level, `codex daemon: ${message}`),
@@ -865,8 +933,9 @@ export class CliAgentBridge {
     });
     this.codexDesktopQueue = options.codexDesktopQueue ?? (options.codexHomes ? undefined : new CodexDesktopQueue({ platform: this.platform, env: options.env, homedir: options.homedir }));
     this.codexQuestions = new CodexQuestions({
-      emit: (message) => this.sendJson(message),
-      linked: () => this.link_ !== null && !this.detached,
+      emit: (message) => this.emitRequestMessage(message),
+      linked: () => this.isReadyToEmitRequests(),
+      ...(options.now ? { now: options.now } : {}),
       log: (message) => this.log("warn", message),
     });
     this.screens = new ScreenPrompts({
@@ -920,8 +989,9 @@ export class CliAgentBridge {
         }
         await hc.keys(address, keys);
       },
-      emit: (message) => this.sendJson(message),
-      linked: () => this.link_ !== null && !this.detached,
+      emit: (message) => this.emitRequestMessage(message),
+      linked: () => this.isReadyToEmitRequests(),
+      ...(options.now ? { now: options.now } : {}),
       graceMs: (engine, ref) =>
         options.screenPromptGraceMs !== undefined
           ? options.screenPromptGraceMs
@@ -1100,6 +1170,20 @@ export class CliAgentBridge {
         const info = this.terminals.get(address);
         if (info && info.launchId === ctx.launchId && info.hcGeneration === ctx.hcGeneration) {
           this.terminals.delete(address);
+          if (info.nativeId) {
+            try {
+              const endedRef = cliRef(info.engine, info.nativeId);
+              this.cancelAllTeamCalls(
+                {
+                  notSentError: "原会话已停止，暂存请求已取消（未送达）",
+                  unknownError: "原会话已停止，此前发出的请求结果未知，请运行 `nex status` 或 `nex inbox` 核对",
+                },
+                { scopeKey: ctx.scopeKey, ref: endedRef },
+              );
+            } catch {
+              // ignore non-session native id
+            }
+          }
           this.discovery.reapply({ flush: true });
           this.scheduleRefresh();
         }
@@ -1450,17 +1534,60 @@ export class CliAgentBridge {
     }
     this.cancelTerminalGuards();
     this.streams.closeAll("detached");
+    this.closeWatches();
     this.screens.clear();
+    this.codexQuestions.clear();
+    this.codexQuestionReads.clear();
+    this.agy.clearRequestsForScopeSwitch();
+    this.codexDaemons.clearRequests();
+    this.zcode.clearRequestsForScopeSwitch();
     this.ledger?.close();
     this.ledger = undefined;
     this.transcriptEpochs.clear();
     this.terminals.clear();
+    this.pendingReplies.clear();
     for (const claim of this.pending.splice(0)) claim.waiter?.(null);
+    this.link_ = null;
+    this.linkSyncRoundId = null;
+    this.inFlightGoneFlush = null;
+    this.syncedForRound = false;
+    this.syncedAtForLink = null;
+    this.requestsRelinkedForLinkGen = -1;
+    this.hooksRelinkedForLinkGen = -1;
+    this.fullSessionsSentForLink = false;
+    this.reconcilePagesDoneForRound = false;
+    this.cliSyncDoneSentForRound = false;
+    this.discoveryRetryAttempt = 0;
+    if (this.discoveryRetryTimer) {
+      clearTimeout(this.discoveryRetryTimer);
+      this.discoveryRetryTimer = null;
+    }
+    if (this.accountProbeTimer) {
+      clearInterval(this.accountProbeTimer);
+      this.accountProbeTimer = null;
+    }
+    this.linkGeneration += 1;
+    this.clearTeamRetryTimer();
+    this.cancelAllTeamCalls({
+      notSentError: "账号或设备绑定已变更，暂存请求已取消（未送达）",
+      unknownError: "账号或设备绑定已变更，操作结果未知，请运行 `nex status` 或 `nex inbox` 核对状态",
+    });
+    this.failPendingSecretCalls("账号或设备绑定已变更");
+    this.failPendingTodoCalls("账号或设备绑定已变更");
+    this.failPendingMemoryCalls("账号或设备绑定已变更");
+    this.failPendingKbCalls("账号或设备绑定已变更");
     this.scopeEpoch += 1;
     this.hcGeneration += 1;
     this.scope = nextScope;
     this.teamConfig = { ...DEFAULT_TEAM_DEVICE_CONFIG };
+    this.teamConfigReceivedForLink = false;
+    this.syncedAtForLink = null;
     this.activeLeadRefsKnown = false;
+    this.activeLeadRefs.clear();
+    this.activeWorkerRefs.clear();
+    this.workerRefs.clear();
+    this.workerTeamRunByRef.clear();
+    this.activeTeamRuns = null;
     this.revokeNativeNex?.();
     this.revokeNativeNex = undefined;
     this.hooks?.revokeNativeToken();
@@ -1727,7 +1854,7 @@ export class CliAgentBridge {
   activeSessionCount(): number {
     let activeLaunches = 0;
     for (const bucket of this.activeLaunchesByScope.values()) activeLaunches += bucket.size;
-    return this.activeSessionRefs.size + this.inflight.size + this.lateInflight.size + this.pendingTeamCalls.size + activeLaunches;
+    return this.activeSessionRefs.size + this.inflight.size + this.lateInflight.size + this.pendingTeamCalls.size + this.teamCallQueue.size + activeLaunches;
   }
 
   /** Active NexBot-managed CLI sessions/operations count (drives update draining safepoint; ignores external desktop/terminal apps). */
@@ -1741,7 +1868,7 @@ export class CliAgentBridge {
         managedSessions += 1;
       }
     }
-    return managedSessions + this.inflight.size + this.lateInflight.size + this.pendingTeamCalls.size + activeLaunches;
+    return managedSessions + this.inflight.size + this.lateInflight.size + this.pendingTeamCalls.size + this.teamCallQueue.size + activeLaunches;
   }
 
   /** Whether this scope currently has live or persisted herdr-core managed terminals that rely on fixed relay/hook endpoints (R09). */
@@ -1787,14 +1914,32 @@ export class CliAgentBridge {
     return this.endpointStatus();
   }
 
-  /** Pending approval card count across hooks, screen prompts and Codex questions. */
+  /** Pending approval card count across hooks, screen prompts, Codex questions, and managed runtimes. */
   pendingApprovalCount(): number {
-    return (this.hooks?.pendingCount ?? 0) + this.screens.openCount + this.codexQuestions.openCount;
+    return (
+      (this.hooks?.pendingCount ?? 0) +
+      this.screens.openCount +
+      this.codexQuestions.openCount +
+      this.agy.pendingRequestCount +
+      this.codexDaemons.openCount +
+      this.zcode.pendingRequestCount
+    );
   }
 
   /** Live in-memory approval count that blocks update handoff (excludes stateless file-backed `codexQuestions` from disk rollouts). */
   handoffPendingApprovalCount(): number {
-    return (this.hooks?.pendingCount ?? 0) + this.screens.openCount;
+    return (
+      (this.hooks?.pendingCount ?? 0) +
+      this.screens.openCount +
+      this.agy.pendingRequestCount +
+      this.codexDaemons.openCount +
+      this.zcode.pendingRequestCount
+    );
+  }
+
+  /** Number of locally staged `cli.team.call` submissions awaiting reconnect/replay. */
+  queuedTeamCallCount(): number {
+    return this.teamCallQueue.size;
   }
 
   /** Closes all pending approval cards as `gone` and persists closures until Core confirms delivery (R06 / F01 / S2.35). */
@@ -1803,6 +1948,9 @@ export class CliAgentBridge {
       ...(this.hooks?.resolveAllAsGoneIds() ?? []),
       ...this.screens.resolveAllAsGoneIds(),
       ...this.codexQuestions.resolveAllAsGoneIds(),
+      ...this.agy.resolveAllAsGoneIds(),
+      ...this.codexDaemons.resolveAllAsGoneIds(),
+      ...this.zcode.resolveAllAsGoneIds(),
     ];
     if (ids.length > 0) {
       // Always persist regardless of `this.link_`: `sendJson` can return false on a dying socket, or the
@@ -1836,16 +1984,56 @@ export class CliAgentBridge {
 
   private resetCrossDeviceCapability(): void {
     this.activeLeadRefsKnown = false;
+    this.teamConfigReceivedForLink = false;
     if (this.teamConfig.crossDevice !== undefined) {
       const { crossDevice: _drop, ...rest } = this.teamConfig;
       this.teamConfig = rest;
     }
   }
 
+  private now(): number {
+    return (this.options.now ?? Date.now)();
+  }
+
+  private isReadyToEmitRequests(): boolean {
+    return !this.detached && this.link_ !== null && this.syncedForRound;
+  }
+
+  private emitRequestMessage(message: DeviceCliMessage): boolean {
+    if (message.type === "cli.request") {
+      return this.isReadyToEmitRequests() && this.sendJson(message);
+    }
+    if (message.type === "cli.request.resolved") {
+      if (message.by === "gone") return !this.detached && this.sendJson(message);
+      return this.isReadyToEmitRequests() && this.sendJson(message);
+    }
+    return this.sendJson(message);
+  }
+
+  private relinkPendingRequests(): void {
+    if (!this.isReadyToEmitRequests()) return;
+    if (this.requestsRelinkedForLinkGen === this.linkGeneration) return;
+    this.requestsRelinkedForLinkGen = this.linkGeneration;
+    // Core dropped its copies of open approvals with the old link
+    for (const driver of this.drivers.values()) driver.relink?.();
+    if (this.hooks && this.hooksRelinkedForLinkGen !== this.linkGeneration) {
+      this.hooksRelinkedForLinkGen = this.linkGeneration;
+      this.hooks.relink();
+    }
+    this.screens.relink();
+    this.codexQuestions.relink();
+  }
+
   /** Core accepted the device: report every session and start watching terminals. */
   link(link: BridgeLink, options?: { syncRoundId?: string | null }): void {
     if (this.detached) return;
-    if (this.link_ && this.link_ !== link) this.cancelTerminalGuards();
+    const replacingExistingLink = this.link_ !== null && this.link_ !== link;
+    if (replacingExistingLink) this.cancelTerminalGuards();
+    this.linkGeneration += 1;
+    this.clearTeamRetryTimer();
+    if (this.pendingTeamCalls.size > 0) {
+      this.handleTeamCallsOnLinkLoss();
+    }
     this.resetCrossDeviceCapability();
     this.hooks?.revokeNativeToken();
     this.revokeNativeNex?.();
@@ -1855,6 +2043,9 @@ export class CliAgentBridge {
     this.link_ = link;
     this.linkSyncRoundId = options?.syncRoundId ?? null;
     this.syncedForRound = this.linkSyncRoundId === null;
+    this.syncedAtForLink = null;
+    this.requestsRelinkedForLinkGen = -1;
+    this.hooksRelinkedForLinkGen = -1;
     this.fullSessionsSentForLink = false;
     this.reconcilePagesDoneForRound = false;
     this.cliSyncDoneSentForRound = false;
@@ -1864,8 +2055,10 @@ export class CliAgentBridge {
       this.discoveryRetryTimer = null;
     }
     this.seq = 0;
-    this.resync();
+    // A worker waiting at its first prompt may have no transcript yet. Let
+    // Core bind its start receipt before discovery sends a full list without it.
     this.flushPendingReplies();
+    this.resync();
     void this.warm();
     if (!this.options.claudeDirs) {
       this.sendJson({ type: "cli.accounts", accounts: this.accounts.listViews() });
@@ -1878,14 +2071,17 @@ export class CliAgentBridge {
       }, 30 * 60_000);
       this.accountProbeTimer.unref?.();
     }
-    // Core dropped its copies of open approvals with the old link
-    for (const driver of this.drivers.values()) driver.relink?.();
-    // The hook listener comes up with the link, so terminals that survived a client restart keep forwarding;
-    // prompts that came while the link was down are announced now.
     this.flushPersistedGoneRequests();
+    if (this.syncedForRound) {
+      this.relinkPendingRequests();
+    }
+    const currentLinkGen = this.linkGeneration;
     void this.ensureHooks().then((hooks) => {
-      if (!hooks || this.detached || this.link_ !== link) return;
-      hooks.relink();
+      if (!hooks || this.detached || this.link_ !== link || this.linkGeneration !== currentLinkGen) return;
+      if (this.syncedForRound && this.hooksRelinkedForLinkGen !== currentLinkGen) {
+        this.hooksRelinkedForLinkGen = currentLinkGen;
+        hooks.relink();
+      }
       if (!this.options.nativeNex) return;
       const token = hooks.issueNativeToken();
       try {
@@ -1908,28 +2104,32 @@ export class CliAgentBridge {
         this.log("warn", `native nex launcher unavailable: ${String(error)}`);
       }
     });
-    this.screens.relink();
-    this.codexQuestions.relink();
     this.armScreens();
     this.armHibernation();
     this.armHousekeeping();
   }
 
-  /** Core confirmed both DCP and CLI sync completed for `syncRoundId`; unblocks new dispatches and writable streams (S1.05). */
+  /** Core confirmed both DCP and CLI sync completed for `syncRoundId`; unblocks new dispatches, writable streams, approval relink, and queued team replay (S1.05). */
   markSynced(syncRoundId: string): void {
     if (this.detached || !this.link_ || !syncRoundId) return;
     if (this.linkSyncRoundId !== syncRoundId) return;
-    this.syncedForRound = true;
+    if (!this.syncedForRound) {
+      this.syncedForRound = true;
+      this.syncedAtForLink = this.now();
+    }
     const pendingGone = this.inFlightGoneFlush;
     if (pendingGone && pendingGone.syncRoundId === syncRoundId && pendingGone.scopeKey === this.getScopeKey()) {
       this.inFlightGoneFlush = null;
       this.prunePersistedGoneRequestIds(pendingGone.scopeKey, pendingGone.ids);
     }
+    this.relinkPendingRequests();
+    this.flushQueuedTeamCalls();
   }
 
-  /** The socket dropped. Streams and watches die with it (Core re-opens what it needs); scanning and herdr-core carry on. */
+  /** The socket dropped. Streams and watches die with it (Core re-opens what it needs); scanning, herdr-core, and staged collaboration submissions carry on. */
   unlink(): void {
     this.installingHarness?.abort();
+    this.linkGeneration += 1;
     this.resetCrossDeviceCapability();
     this.ledger?.close();
     this.ledger = undefined;
@@ -1939,6 +2139,9 @@ export class CliAgentBridge {
     this.linkSyncRoundId = null;
     this.inFlightGoneFlush = null;
     this.syncedForRound = false;
+    this.syncedAtForLink = null;
+    this.requestsRelinkedForLinkGen = -1;
+    this.hooksRelinkedForLinkGen = -1;
     this.fullSessionsSentForLink = false;
     this.reconcilePagesDoneForRound = false;
     this.cliSyncDoneSentForRound = false;
@@ -1951,7 +2154,8 @@ export class CliAgentBridge {
     this.streams.closeAll("link_lost");
     this.closeWatches();
     this.hooks?.linkLost();
-    this.failPendingTeamCalls("设备与 Core 断开连接，操作结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态");
+    this.clearTeamRetryTimer();
+    this.handleTeamCallsOnLinkLoss();
     this.failPendingSecretCalls("设备与 Core 断开连接");
     this.failPendingTodoCalls("设备与 Core 断开连接");
     this.failPendingMemoryCalls("设备与 Core 断开连接");
@@ -2071,7 +2275,12 @@ export class CliAgentBridge {
     this.hooksStarting = null;
     this.hooksStartingEpoch = -1;
     this.inFlightGoneFlush = null;
-    this.failPendingTeamCalls("本机控制已停止，操作结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态");
+    this.linkGeneration += 1;
+    this.clearTeamRetryTimer();
+    this.cancelAllTeamCalls({
+      notSentError: "本机控制已停止，暂存请求已取消（未送达）",
+      unknownError: "本机控制已停止，操作结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态",
+    });
     this.failPendingSecretCalls("本机控制已停止");
     this.failPendingTodoCalls("本机控制已停止");
     this.failPendingMemoryCalls("本机控制已停止");
@@ -2150,6 +2359,7 @@ export class CliAgentBridge {
           if (this.linkSyncRoundId === null) {
             this.linkSyncRoundId = message.syncRoundId;
             this.syncedForRound = false;
+            this.syncedAtForLink = null;
           }
           if (this.linkSyncRoundId !== message.syncRoundId) return;
           if (message.batchId) {
@@ -2173,8 +2383,8 @@ export class CliAgentBridge {
           }
           return;
         }
-        this.resync();
         if (message.reconcileOps?.length) this.reconcileOps(message.reconcileOps);
+        this.resync();
         return;
       case "cli.op": {
         const allowDuringDrain = (() => {
@@ -2230,6 +2440,7 @@ export class CliAgentBridge {
         return;
       case "cli.team.config": {
         this.teamConfig = message.config;
+        if (this.link_ !== null) this.teamConfigReceivedForLink = true;
         try { writeTeamGuardMode(this.options.dir, this.teamConfig.dispatchMode); } catch { /* best effort */ }
         let leadsChanged = false;
         if (message.config.activeLeadRefs !== undefined) {
@@ -2253,6 +2464,9 @@ export class CliAgentBridge {
         }
         if (leadsChanged && this.discoveryStarted) {
           this.discovery.reapply();
+        }
+        if (this.isReadyToFlushTeamCalls()) {
+          this.flushQueuedTeamCalls();
         }
         return;
       }
@@ -2358,13 +2572,139 @@ export class CliAgentBridge {
     }
   }
 
+  private supportsTeamCallReceipts(): boolean {
+    if (!this.link_ || this.detached) return false;
+    // Durable fail-closed `cli_team_call_receipts` shipped with `syncProtocol=2` (migration 116)
+    // and is also present on all Cores advertising `crossDevice: true`.
+    return this.linkSyncRoundId !== null || this.teamConfig.crossDevice === true;
+  }
+
+  private isReadyToFlushTeamCalls(): boolean {
+    if (this.detached || !this.link_ || !this.syncedForRound) return false;
+    if (this.linkSyncRoundId === null && !this.fullSessionsSentForLink) return false;
+    return true;
+  }
+
+  private clearTeamRetryTimer(): void {
+    if (this.teamRetryTimer) {
+      clearTimeout(this.teamRetryTimer);
+      this.teamRetryTimer = null;
+    }
+    this.teamRetryTimerAt = 0;
+  }
+
+  private scheduleTeamRetryFlush(targetAt: number): void {
+    if (this.detached || !this.link_ || !Number.isFinite(targetAt)) return;
+    if (this.teamRetryTimer && this.teamRetryTimerAt <= targetAt) return;
+    this.clearTeamRetryTimer();
+    const delayMs = Math.max(1, targetAt - this.now());
+    this.teamRetryTimerAt = targetAt;
+    this.teamRetryTimer = setTimeout(() => {
+      this.teamRetryTimer = null;
+      this.teamRetryTimerAt = 0;
+      this.flushQueuedTeamCalls();
+    }, delayMs);
+    this.teamRetryTimer.unref?.();
+  }
+
   private onTeamResult(message: Extract<CoreCliMessage, { type: "cli.team.result" }>): void {
     const entry = this.pendingTeamCalls.get(message.callId);
     if (!entry) return;
+    // Ignore stale replies from a previous connection/scope or mismatched requestId.
+    if (
+      entry.linkGen !== this.linkGeneration ||
+      entry.scopeEpoch !== this.scopeEpoch ||
+      entry.scopeKey !== this.getScopeKey() ||
+      (entry.requestId && message.requestId && message.requestId !== entry.requestId)
+    ) {
+      return;
+    }
     this.pendingTeamCalls.delete(message.callId);
     clearTimeout(entry.timer);
-    this.options.onActivityChange?.();
+    entry.cleanupAbort?.();
+    entry.cleanupAbort = undefined;
+    this.teamCallQueue.clearSessionInFlight(entry.scopeKey, entry.ref, message.callId);
+
+    // An `ack_lost` receipt verification reply without `requestId` echo cannot prove receipt match.
+    if (entry.deliveryState === "ack_lost" && entry.requestId && !message.requestId) {
+      this.options.onActivityChange?.();
+      entry.resolve(
+        buildTeamUnknownResult(
+          entry.requestId,
+          "Core 回执缺少 requestId 校验，无法确认原操作是否已完成，请运行 `nex status` 或 `nex inbox` 核对，不要盲目重试",
+        ),
+      );
+      this.flushQueuedTeamCalls();
+      return;
+    }
+
     const requestId = message.requestId ?? entry.requestId;
+    const isCoreRetryable =
+      entry.fromQueue &&
+      message.ok === false &&
+      !message.uncertain &&
+      message.status !== "unknown" &&
+      message.data?.retryable === true;
+    if (
+      isCoreRetryable &&
+      entry.retryableAttempts < 2 &&
+      !this.detached &&
+      this.link_ !== null &&
+      !entry.signal?.aborted &&
+      entry.deadlineAt - this.now() > 400
+    ) {
+      // Preserve `entry.deliveryState`: a pre-execution `retryable: true` on a replay hop proves
+      // only that THIS attempt did not execute; it never proves an earlier `ack_lost` hop was unsent.
+      const now = this.now();
+      const delayMs = Math.min(entry.retryableAttempts === 0 ? 300 : 800, Math.max(50, entry.deadlineAt - now - 50));
+      const notBefore = now + delayMs;
+      const requeued = this.teamCallQueue.enqueue({
+        seq: entry.seq,
+        scopeKey: entry.scopeKey,
+        scopeEpoch: entry.scopeEpoch,
+        ref: entry.ref,
+        command: entry.command,
+        args: entry.args,
+        payloadBytes: entry.payloadBytes,
+        requestId: entry.requestId,
+        deliveryState: entry.deliveryState,
+        verifiedLiveAtEnqueue: entry.verifiedLiveAtEnqueue,
+        terminalLaunchId: entry.terminalLaunchId,
+        enqueuedAt: entry.enqueuedAt,
+        deadlineAt: entry.deadlineAt,
+        notBefore,
+        retryableAttempts: entry.retryableAttempts + 1,
+        ...(entry.signal ? { signal: entry.signal } : {}),
+        resolve: entry.resolve,
+      });
+      if (requeued.ok) {
+        this.scheduleTeamRetryFlush(notBefore);
+        this.options.onActivityChange?.();
+        return;
+      }
+    }
+
+    // Never allow an `ack_lost` call to downgrade to ordinary `retryable` or `notSent` when retries
+    // exhaust, re-enqueue fails, or Core returns a non-definitive retryable failure.
+    if (
+      entry.deliveryState === "ack_lost" &&
+      message.ok === false &&
+      !message.uncertain &&
+      message.status !== "unknown" &&
+      (message.data?.retryable === true || message.data?.notSent === true)
+    ) {
+      this.options.onActivityChange?.();
+      entry.resolve(
+        buildTeamUnknownResult(
+          requestId,
+          "Core 暂不可用且无法核对原请求收据，结果未知，请运行 `nex status` 或 `nex inbox` 核对，不要盲目重试",
+        ),
+      );
+      this.flushQueuedTeamCalls();
+      return;
+    }
+
+    this.options.onActivityChange?.();
     entry.resolve({
       ok: message.ok,
       ...(message.text !== undefined ? { text: message.text } : {}),
@@ -2374,27 +2714,403 @@ export class CliAgentBridge {
       ...(requestId ? { requestId } : {}),
       ...(message.error !== undefined ? { error: message.error } : {}),
     });
+    this.flushQueuedTeamCalls();
   }
 
-  private failPendingTeamCalls(error: string, uncertain = true): void {
-    const hadAny = this.pendingTeamCalls.size > 0;
-    for (const [callId, entry] of Array.from(this.pendingTeamCalls)) {
+  /** Handles in-flight `cli.team.call` entries when the Core link drops:
+   * - Stageable managed commands sent with confirmed Core receipt support and a stable `requestId`
+   *   move to the scoped queue as `ack_lost` (preserving FIFO seq and original deadline) for receipt-backed replay.
+   * - All other calls (`start`, `approve`, `stop`, `decide`, `done`, `send --steer`, native, legacy Core without receipts,
+   *   missing `requestId`, or full/expired queue) settle immediately as explicit `unknown`. */
+  private handleTeamCallsOnLinkLoss(): void {
+    const entries = Array.from(this.pendingTeamCalls.values());
+    this.pendingTeamCalls.clear();
+    this.teamCallQueue.clearAllInFlight();
+    if (entries.length === 0) return;
+
+    const currentScopeKey = this.getScopeKey();
+    const currentScopeEpoch = this.scopeEpoch;
+    const disconnectUnknown = "设备与 Core 断开连接，操作结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态";
+
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      entry.cleanupAbort?.();
+      entry.cleanupAbort = undefined;
+      const canReplayViaReceipt =
+        !this.detached &&
+        !this.stoppingScopes.has(entry.scopeKey) &&
+        entry.scopeKey === currentScopeKey &&
+        entry.scopeEpoch === currentScopeEpoch &&
+        entry.stageable &&
+        entry.sentWithReceiptSupport &&
+        Boolean(entry.requestId) &&
+        !entry.signal?.aborted &&
+        entry.deadlineAt > this.now();
+      if (canReplayViaReceipt) {
+        const queued = this.teamCallQueue.enqueue({
+          seq: entry.seq,
+          scopeKey: entry.scopeKey,
+          scopeEpoch: entry.scopeEpoch,
+          ref: entry.ref,
+          command: entry.command,
+          args: entry.args,
+          payloadBytes: entry.payloadBytes,
+          requestId: entry.requestId,
+          deliveryState: "ack_lost",
+          verifiedLiveAtEnqueue: entry.verifiedLiveAtEnqueue,
+          terminalLaunchId: entry.terminalLaunchId,
+          enqueuedAt: entry.enqueuedAt,
+          deadlineAt: entry.deadlineAt,
+          retryableAttempts: entry.retryableAttempts,
+          ...(entry.signal ? { signal: entry.signal } : {}),
+          resolve: entry.resolve,
+        });
+        if (queued.ok) continue;
+      }
+      entry.resolve(buildTeamUnknownResult(entry.requestId, disconnectUnknown));
+    }
+    this.options.onActivityChange?.();
+  }
+
+  private cancelAllTeamCalls(
+    reason: { notSentError: string; unknownError: string; notSentData?: Record<string, unknown> },
+    predicate?: { scopeKey?: string; ref?: CliSessionRef },
+  ): void {
+    let hadPending = false;
+    for (const [callId, entry] of Array.from(this.pendingTeamCalls.entries())) {
+      if (predicate?.scopeKey && entry.scopeKey !== predicate.scopeKey) continue;
+      if (predicate?.ref && entry.ref !== predicate.ref) continue;
       this.pendingTeamCalls.delete(callId);
       clearTimeout(entry.timer);
-      const withId = entry.requestId ? `${error}（requestId: ${entry.requestId}）` : error;
-      entry.resolve({
-        ok: false,
-        ...(uncertain ? { status: "unknown" as const, uncertain: true } : {}),
-        ...(entry.requestId ? { requestId: entry.requestId } : {}),
-        error: withId,
-      });
+      entry.cleanupAbort?.();
+      entry.cleanupAbort = undefined;
+      this.teamCallQueue.clearSessionInFlight(entry.scopeKey, entry.ref, callId);
+      hadPending = true;
+      entry.resolve(buildTeamUnknownResult(entry.requestId, reason.unknownError));
     }
-    if (hadAny) this.options.onActivityChange?.();
+    if (predicate?.scopeKey && predicate?.ref) {
+      this.teamCallQueue.cancelBySession(predicate.scopeKey, predicate.ref, reason);
+    } else if (predicate?.scopeKey) {
+      this.teamCallQueue.cancelByScope(predicate.scopeKey, reason);
+    } else {
+      this.teamCallQueue.clearAllInFlight();
+      this.teamCallQueue.cancelAll(reason);
+    }
+    if (this.teamCallQueue.size === 0) this.clearTeamRetryTimer();
+    if (hadPending) this.options.onActivityChange?.();
+  }
+
+  private flushQueuedTeamCalls(): void {
+    if (!this.isReadyToFlushTeamCalls() || this.teamCallQueue.size === 0) return;
+    const scopeKey = this.getScopeKey();
+    const scopeEpoch = this.scopeEpoch;
+    const linkGen = this.linkGeneration;
+
+    this.teamCallQueue.cancelExceptScope(scopeKey, scopeEpoch, {
+      notSentError: "账号或设备绑定已变更，暂存请求已取消（未送达）",
+      unknownError: "账号或设备绑定已变更，操作结果未知，请运行 `nex status` 或 `nex inbox` 核对状态",
+    });
+
+    if (
+      this.stoppingScopes.has(scopeKey) ||
+      (this.options.canAcceptNewWork?.() === false && this.options.canContinueActiveTurn?.() !== true)
+    ) {
+      this.clearTeamRetryTimer();
+      this.teamCallQueue.cancelAll({
+        notSentError: "设备正在停止后台，暂存请求已取消（未送达）",
+        unknownError: "设备正在停止后台，操作结果未知，请运行 `nex status` 或 `nex inbox` 核对状态",
+      });
+      return;
+    }
+
+    const draining = this.options.canAcceptNewWork?.() === false && this.options.canContinueActiveTurn?.() === true;
+    const now = this.now();
+    const blockedSessions = new Set<CliSessionRef>();
+    let nextNotBefore = Infinity;
+
+    for (const candidate of this.teamCallQueue.snapshot()) {
+      if (
+        this.detached ||
+        !this.link_ ||
+        !this.syncedForRound ||
+        this.linkGeneration !== linkGen ||
+        this.scopeEpoch !== scopeEpoch ||
+        this.getScopeKey() !== scopeKey
+      ) {
+        break;
+      }
+
+      if (candidate.deadlineAt <= now) {
+        const taken = this.teamCallQueue.take(candidate.seq);
+        if (!taken) continue;
+        taken.resolve(
+          taken.deliveryState === "ack_lost"
+            ? buildTeamUnknownResult(taken.requestId, "等待 Core 重连核对超时，结果未知，请运行 `nex status` 或 `nex inbox` 核对，不要盲目重试")
+            : buildTeamNotSentResult(taken.requestId, "等待 Core 重连超时，请求未送达，请稍后重试", { timedOut: true }),
+        );
+        continue;
+      }
+
+      if (candidate.signal?.aborted) {
+        const taken = this.teamCallQueue.take(candidate.seq);
+        if (!taken) continue;
+        taken.resolve(
+          taken.deliveryState === "ack_lost"
+            ? buildTeamUnknownResult(taken.requestId, "请求已取消，但之前已发出且未收到确认，结果未知，请运行 `nex status` 或 `nex inbox` 核对")
+            : buildTeamNotSentResult(taken.requestId, "请求已取消（未送达）", { cancelled: true }),
+        );
+        continue;
+      }
+
+      const localLive = this.isTeamSessionLive(candidate.ref);
+      const launchChanged =
+        candidate.terminalLaunchId != null &&
+        this.terminalLaunchIdFor(candidate.ref) !== candidate.terminalLaunchId;
+      // Trust locally verified owned runtimes/terminals over a transient discovery `stopped` cache
+      // on restart; reject if the terminal truly exited or was replaced by a different launch.
+      const sessionStopped =
+        launchChanged ||
+        (candidate.verifiedLiveAtEnqueue
+          ? !localLive
+          : !localLive && this.discovery.get(candidate.ref)?.state === "stopped");
+      if (sessionStopped) {
+        const taken = this.teamCallQueue.take(candidate.seq);
+        if (!taken) continue;
+        taken.resolve(
+          taken.deliveryState === "ack_lost"
+            ? buildTeamUnknownResult(taken.requestId, "原会话已停止，此前发出的请求结果未知，请运行 `nex status` 或 `nex inbox` 核对")
+            : buildTeamNotSentResult(taken.requestId, "原会话已停止，暂存请求已取消（未送达）"),
+        );
+        continue;
+      }
+
+      if (draining && !this.hasActiveTeamOwnershipForDraining(candidate.ref, candidate.command)) {
+        const taken = this.teamCallQueue.take(candidate.seq);
+        if (!taken) continue;
+        taken.resolve(
+          taken.deliveryState === "ack_lost"
+            ? buildTeamUnknownResult(taken.requestId, "设备正在更新排空，此前发出的请求结果未知，请运行 `nex status` 或 `nex inbox` 核对")
+            : buildTeamNotSentResult(taken.requestId, "设备正在更新排空，已拒绝非活跃会话的协作写入", { retryable: true }),
+        );
+        continue;
+      }
+
+      if (candidate.deliveryState === "ack_lost" && (!candidate.requestId || !this.supportsTeamCallReceipts())) {
+        const taken = this.teamCallQueue.take(candidate.seq);
+        if (!taken) continue;
+        taken.resolve(
+          buildTeamUnknownResult(
+            taken.requestId,
+            "当前 Core 未确认支持幂等收据校验，操作结果未知，请勿重复提交，请运行 `nex status` 或 `nex inbox` 核对状态",
+          ),
+        );
+        continue;
+      }
+
+      if (this.teamCallQueue.hasSessionInFlight(scopeKey, candidate.ref) || blockedSessions.has(candidate.ref)) {
+        continue;
+      }
+
+      if (candidate.notBefore > now) {
+        // Hold this session in FIFO order until backoff elapses without blocking other sessions.
+        blockedSessions.add(candidate.ref);
+        if (candidate.notBefore < nextNotBefore) nextNotBefore = candidate.notBefore;
+        continue;
+      }
+
+      const taken = this.teamCallQueue.take(candidate.seq);
+      if (!taken) continue;
+      const sent = this.transmitTeamCall({
+        seq: taken.seq,
+        scopeKey: taken.scopeKey,
+        scopeEpoch: taken.scopeEpoch,
+        ref: taken.ref,
+        command: taken.command,
+        args: taken.args,
+        payloadBytes: taken.payloadBytes,
+        requestId: taken.requestId,
+        native: false,
+        stageable: true,
+        deliveryState: taken.deliveryState,
+        verifiedLiveAtEnqueue: taken.verifiedLiveAtEnqueue,
+        terminalLaunchId: taken.terminalLaunchId ?? null,
+        enqueuedAt: taken.enqueuedAt,
+        deadlineAt: taken.deadlineAt,
+        retryableAttempts: taken.retryableAttempts,
+        fromQueue: true,
+        ...(taken.signal ? { signal: taken.signal } : {}),
+        resolve: taken.resolve,
+      });
+      if (!sent) break;
+    }
+
+    if (Number.isFinite(nextNotBefore)) {
+      this.scheduleTeamRetryFlush(nextNotBefore);
+    }
+  }
+
+  private transmitTeamCall(input: {
+    seq: number;
+    scopeKey: string;
+    scopeEpoch: number;
+    ref: CliSessionRef;
+    command: string;
+    args: Record<string, unknown>;
+    payloadBytes: number;
+    requestId: string | undefined;
+    native: boolean;
+    stageable: boolean;
+    deliveryState: TeamCallDeliveryState;
+    verifiedLiveAtEnqueue: boolean;
+    terminalLaunchId: string | null;
+    enqueuedAt: number;
+    deadlineAt: number;
+    retryableAttempts: number;
+    fromQueue: boolean;
+    signal?: AbortSignal;
+    resolve: (result: HookTeamResult) => void;
+  }): boolean {
+    const remainingMs = Math.max(1, input.deadlineAt - this.now());
+    // `callId` is strictly a per-hop DCP correlation ID; durable deduplication uses the caller's invariant `requestId` (R09).
+    const callId = randomUUID();
+    const linkGen = this.linkGeneration;
+    const sentWithReceiptSupport = input.stageable && Boolean(input.requestId) && this.supportsTeamCallReceipts();
+
+    const timer = setTimeout(() => {
+      const active = this.pendingTeamCalls.get(callId);
+      if (!active) return;
+      this.pendingTeamCalls.delete(callId);
+      active.cleanupAbort?.();
+      active.cleanupAbort = undefined;
+      this.teamCallQueue.clearSessionInFlight(active.scopeKey, active.ref, callId);
+      this.options.onActivityChange?.();
+      const hint = active.requestId
+        ? `Core 响应超时，结果未知（requestId: ${active.requestId}），请运行 \`nex status\` 或 \`nex inbox\` 核对，不要盲目重试`
+        : "Core 响应超时，请运行 `nex status` 确认状态";
+      active.resolve({ ok: false, status: "unknown", uncertain: true, ...(active.requestId ? { requestId: active.requestId } : {}), error: hint });
+      this.flushQueuedTeamCalls();
+    }, remainingMs);
+    timer.unref?.();
+
+    const entry: PendingTeamCall = {
+      callId,
+      seq: input.seq,
+      linkGen,
+      scopeKey: input.scopeKey,
+      scopeEpoch: input.scopeEpoch,
+      ref: input.ref,
+      command: input.command,
+      args: input.args,
+      payloadBytes: input.payloadBytes,
+      requestId: input.requestId,
+      native: input.native,
+      stageable: input.stageable,
+      deliveryState: input.deliveryState,
+      sentWithReceiptSupport,
+      verifiedLiveAtEnqueue: input.verifiedLiveAtEnqueue,
+      terminalLaunchId: input.terminalLaunchId,
+      enqueuedAt: input.enqueuedAt,
+      deadlineAt: input.deadlineAt,
+      retryableAttempts: input.retryableAttempts,
+      fromQueue: input.fromQueue,
+      ...(input.signal ? { signal: input.signal } : {}),
+      resolve: input.resolve,
+      timer,
+    };
+
+    if (input.signal) {
+      const onAbort = () => {
+        const active = this.pendingTeamCalls.get(callId);
+        if (!active) return;
+        this.pendingTeamCalls.delete(callId);
+        clearTimeout(active.timer);
+        active.cleanupAbort = undefined;
+        this.teamCallQueue.clearSessionInFlight(active.scopeKey, active.ref, callId);
+        this.options.onActivityChange?.();
+        active.resolve(
+          buildTeamUnknownResult(
+            active.requestId,
+            "请求已取消，但之前已发出且未收到确认，结果未知，请运行 `nex status` 或 `nex inbox` 核对",
+          ),
+        );
+        this.flushQueuedTeamCalls();
+      };
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      entry.cleanupAbort = () => input.signal!.removeEventListener("abort", onAbort);
+    }
+
+    this.pendingTeamCalls.set(callId, entry);
+    if (input.fromQueue) {
+      this.teamCallQueue.markSessionInFlight(input.scopeKey, input.ref, callId);
+    }
+    this.options.onActivityChange?.();
+
+    const sent = this.sendJson({
+      type: "cli.team.call",
+      callId,
+      ...(input.requestId ? { requestId: input.requestId } : {}),
+      ref: input.ref,
+      command: input.command,
+      args: input.args,
+      ...(input.native ? { native: true } : {}),
+    });
+
+    if (!sent) {
+      this.pendingTeamCalls.delete(callId);
+      clearTimeout(timer);
+      entry.cleanupAbort?.();
+      entry.cleanupAbort = undefined;
+      this.teamCallQueue.clearSessionInFlight(input.scopeKey, input.ref, callId);
+      this.options.onActivityChange?.();
+      if (input.stageable) {
+        const deliveryState = input.deliveryState;
+        const queued = this.teamCallQueue.enqueue({
+          seq: input.seq,
+          scopeKey: input.scopeKey,
+          scopeEpoch: input.scopeEpoch,
+          ref: input.ref,
+          command: input.command,
+          args: input.args,
+          payloadBytes: input.payloadBytes,
+          requestId: input.requestId,
+          deliveryState,
+          verifiedLiveAtEnqueue: input.verifiedLiveAtEnqueue,
+          terminalLaunchId: input.terminalLaunchId,
+          enqueuedAt: input.enqueuedAt,
+          deadlineAt: input.deadlineAt,
+          retryableAttempts: input.retryableAttempts,
+          ...(input.signal ? { signal: input.signal } : {}),
+          resolve: input.resolve,
+        });
+        if (!queued.ok) {
+          input.resolve(
+            deliveryState === "ack_lost"
+              ? buildTeamUnknownResult(input.requestId, "当前电脑未连接到 Core，此前发出的请求结果未知，请运行 `nex status` 或 `nex inbox` 核对状态")
+              : buildTeamNotSentResult(input.requestId, "离线暂存队列已满，请求未送达，请稍后重试", { queueFull: true }),
+          );
+        }
+        return false;
+      }
+      if (READ_ONLY_TEAM_COMMANDS.has(input.command)) {
+        input.resolve(buildTeamNotSentResult(input.requestId, "当前电脑未连接到 Core", { retryable: true }));
+      } else {
+        input.resolve(buildTeamNotSentResult(input.requestId, "当前电脑未连接到 Core，命令未发出，请重连后显式重试"));
+      }
+      return false;
+    }
+    return true;
+  }
+
+  private terminalLaunchIdFor(ref: CliSessionRef): string | null {
+    const address = this.addressFor(ref);
+    if (!address) return null;
+    return this.terminals.get(address)?.launchId ?? null;
   }
 
   private isTeamSessionLive(ref: CliSessionRef): boolean {
     if (this.nexbotTerminals().has(ref)) return true;
     if (ref.startsWith("agy:") && this.agy.hasManagedSession(ref.slice(4))) return true;
+    if (ref.startsWith("zcode:") && this.zcode.hasManagedSession(ref.slice(6))) return true;
     return false;
   }
 
@@ -2475,6 +3191,61 @@ export class CliAgentBridge {
     return { managedTerminalRefs, workerTerminalRefs };
   }
 
+  private isAwaitingTeamConfigForLink(): boolean {
+    if (this.detached || !this.link_) return false;
+    // Only syncProtocol=2 (`linkSyncRoundId !== null`) defers `cli.team.config` behind `bound` -> `synced`;
+    // legacy v1 links retain immediate fail-closed compatibility.
+    if (this.linkSyncRoundId === null) return false;
+    if (this.teamConfigReceivedForLink) return false;
+    if (!this.syncedForRound) return true;
+    const graceMs = Math.max(0, this.options.teamConfigGraceMs ?? DEFAULT_TEAM_CONFIG_GRACE_MS);
+    return this.syncedAtForLink !== null && this.now() - this.syncedAtForLink < graceMs;
+  }
+
+  private teamSyncNotReadyResult(command: string, requestId: string | undefined, awaitingConfig = false): HookTeamResult {
+    const phase = awaitingConfig ? "设备正在同步协作配置" : "设备正在同步状态";
+    if (READ_ONLY_TEAM_COMMANDS.has(command)) {
+      return buildTeamNotSentResult(requestId, `${phase}，请求未发出，请稍后重试`, { retryable: true });
+    }
+    return buildTeamNotSentResult(requestId, `${phase}，命令未发出，请同步完成后显式重试`);
+  }
+
+  private gateCrossDeviceReady(
+    command: string,
+    kind: "native" | "device",
+    requestId: string | undefined,
+  ): HookTeamResult | null {
+    if (this.detached) {
+      return { ok: false, error: "本机控制已停止", ...(requestId ? { requestId } : {}) };
+    }
+    if (!this.link_) {
+      return READ_ONLY_TEAM_COMMANDS.has(command)
+        ? buildTeamNotSentResult(requestId, "当前电脑未连接到 Core", { retryable: true })
+        : buildTeamNotSentResult(requestId, "当前电脑未连接到 Core，命令未发出，请重连后显式重试");
+    }
+    const unsupportedError =
+      kind === "native"
+        ? "Core 尚未启用统一协作能力或版本过旧，暂不支持原生会话协作，请先升级 Core。"
+        : "Core 版本过旧，不支持跨设备 `--device`，请先升级 Core。";
+    // Authoritative config already arrived for this link and explicitly does not enable `crossDevice`:
+    // fail closed immediately without pointless retries.
+    if (this.teamConfigReceivedForLink && this.teamConfig.crossDevice !== true) {
+      return { ok: false, error: unsupportedError, ...(requestId ? { requestId } : {}) };
+    }
+    // v2 link still completing handshake (`bound` -> `synced`) or within bounded grace awaiting `cli.team.config`:
+    // return explicit not-sent sync state (retryable ONLY for read-only / hook queries, never for mutating writes).
+    if (!this.syncedForRound) {
+      return this.teamSyncNotReadyResult(command, requestId, false);
+    }
+    if (this.teamConfig.crossDevice !== true) {
+      if (this.isAwaitingTeamConfigForLink()) {
+        return this.teamSyncNotReadyResult(command, requestId, true);
+      }
+      return { ok: false, error: unsupportedError, ...(requestId ? { requestId } : {}) };
+    }
+    return null;
+  }
+
   private async handleNativeTeamCall(
     command: string,
     args: Record<string, unknown>,
@@ -2497,13 +3268,8 @@ export class CliAgentBridge {
     if (!isStillValid()) {
       return { ok: false, error: "NexBot 连接或登录状态已变更，请求未发出", ...(requestId ? { requestId } : {}) };
     }
-    if (this.teamConfig.crossDevice !== true) {
-      return {
-        ok: false,
-        error: "Core 尚未启用统一协作能力或版本过旧，暂不支持原生会话协作，请先升级 Core。",
-        ...(requestId ? { requestId } : {}),
-      };
-    }
+    const gateBefore = this.gateCrossDeviceReady(command, "native", requestId);
+    if (gateBefore) return gateBefore;
 
     // Cheap no-active-run short-circuit for UserPromptSubmit pull/pull-ack:
     // avoids full OS process-table scans, AGY/discovery refreshes, and Core RPCs on everyday sessions
@@ -2557,13 +3323,8 @@ export class CliAgentBridge {
     if (!isStillValid()) {
       return { ok: false, error: "NexBot 连接或登录状态已变更，请求未发出", ...(requestId ? { requestId } : {}) };
     }
-    if (this.teamConfig.crossDevice !== true) {
-      return {
-        ok: false,
-        error: "Core 尚未启用统一协作能力或版本过旧，暂不支持原生会话协作，请先升级 Core。",
-        ...(requestId ? { requestId } : {}),
-      };
-    }
+    const gateAfter = this.gateCrossDeviceReady(command, "native", requestId);
+    if (gateAfter) return gateAfter;
     if (!resolved.ok) {
       return { ok: false, error: resolved.error, ...(requestId ? { requestId } : {}) };
     }
@@ -2576,17 +3337,27 @@ export class CliAgentBridge {
     command: string,
     args: Record<string, unknown>,
     requestId?: string,
-    options?: { native?: boolean },
+    options?: { native?: boolean; signal?: AbortSignal },
   ): Promise<HookTeamResult> {
     const native = options?.native === true;
+    const signal = options?.signal;
+    if (this.detached) {
+      return Promise.resolve({
+        ok: false,
+        error: "本机控制已停止",
+        ...(requestId ? { requestId } : {}),
+      });
+    }
+    const scopeKey = this.getScopeKey();
+    const scopeEpoch = this.scopeEpoch;
+    if (this.stoppingScopes.has(scopeKey)) {
+      return Promise.resolve({
+        ok: false,
+        error: "设备正在停止后台，已拒绝协作请求",
+        ...(requestId ? { requestId } : {}),
+      });
+    }
     if (native) {
-      if (this.teamConfig.crossDevice !== true) {
-        return Promise.resolve({
-          ok: false,
-          error: "Core 尚未启用统一协作能力或版本过旧，暂不支持原生会话协作，请先升级 Core。",
-          ...(requestId ? { requestId } : {}),
-        });
-      }
       if ("ref" in args || "native" in args) {
         return Promise.resolve({
           ok: false,
@@ -2594,17 +3365,12 @@ export class CliAgentBridge {
           ...(requestId ? { requestId } : {}),
         });
       }
+      const nativeGate = this.gateCrossDeviceReady(command, "native", requestId);
+      if (nativeGate) return Promise.resolve(nativeGate);
     }
-    if (
-      (command === "start" || command === "agents" || command === "models") &&
-      args.device !== undefined &&
-      this.teamConfig.crossDevice !== true
-    ) {
-      return Promise.resolve({
-        ok: false,
-        error: "Core 版本过旧，不支持跨设备 `--device`，请先升级 Core。",
-        ...(requestId ? { requestId } : {}),
-      });
+    if ((command === "start" || command === "agents" || command === "models") && args.device !== undefined) {
+      const deviceGate = this.gateCrossDeviceReady(command, "device", requestId);
+      if (deviceGate) return Promise.resolve(deviceGate);
     }
     const isReadOnlyCommand = READ_ONLY_TEAM_COMMANDS.has(command);
     if (this.options.canAcceptNewWork?.() === false) {
@@ -2627,48 +3393,117 @@ export class CliAgentBridge {
         });
       }
     }
-    if (this.detached || !this.link_) {
-      return Promise.resolve({
-        ok: false,
-        error: "当前电脑未连接到 Core",
-        data: { retryable: true },
-        ...(requestId ? { requestId } : {}),
-      });
+    if (signal?.aborted) {
+      return Promise.resolve(buildTeamNotSentResult(requestId, "请求已取消（未送达）", { cancelled: true }));
     }
-    // `callId` is strictly a per-hop DCP correlation ID; durable deduplication uses the caller's invariant `requestId` (R09).
-    const callId = randomUUID();
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (!this.pendingTeamCalls.delete(callId)) return;
-        this.options.onActivityChange?.();
-        const hint = requestId
-          ? `Core 响应超时，结果未知（requestId: ${requestId}），请运行 \`nex status\` 或 \`nex inbox\` 核对，不要盲目重试`
-          : "Core 响应超时，请运行 `nex status` 确认状态";
-        resolve({ ok: false, status: "unknown", uncertain: true, ...(requestId ? { requestId } : {}), error: hint });
-      }, 60_000);
-      timer.unref?.();
-      this.pendingTeamCalls.set(callId, { resolve, timer, requestId });
-      this.options.onActivityChange?.();
-      const sent = this.sendJson({
-        type: "cli.team.call",
-        callId,
-        ...(requestId ? { requestId } : {}),
-        ref,
-        command,
-        args,
-        ...(native ? { native: true } : {}),
-      });
-      if (!sent) {
-        this.pendingTeamCalls.delete(callId);
-        clearTimeout(timer);
-        this.options.onActivityChange?.();
-        resolve({
+
+    const stageable = isOfflineStageableTeamCommand(command, args, { native });
+    const timeoutMs = Math.max(50, this.options.teamCallTimeoutMs ?? DEFAULT_TEAM_CALL_TIMEOUT_MS);
+    const now = this.now();
+    const deadlineAt = now + timeoutMs;
+    const canTransmitNow = this.link_ !== null && this.syncedForRound;
+    const mustQueueForOrder = stageable && this.teamCallQueue.hasPendingWorkForSession(scopeKey, ref);
+
+    if (!canTransmitNow || mustQueueForOrder) {
+      if (!stageable) {
+        if (isReadOnlyCommand) {
+          return Promise.resolve(
+            buildTeamNotSentResult(
+              requestId,
+              this.link_ ? "设备正在同步状态，请稍后重试" : "当前电脑未连接到 Core",
+              { retryable: true },
+            ),
+          );
+        }
+        return Promise.resolve(
+          buildTeamNotSentResult(
+            requestId,
+            this.link_
+              ? "设备正在同步状态，命令未发出，请同步完成后显式重试"
+              : "当前电脑未连接到 Core，命令未发出，请重连后显式重试",
+          ),
+        );
+      }
+      const snap = snapshotTeamArgs(args);
+      if (!snap) {
+        return Promise.resolve({
           ok: false,
-          error: "当前电脑未连接到 Core",
-          data: { retryable: true },
+          error: "协作命令参数无效",
           ...(requestId ? { requestId } : {}),
         });
       }
+      return new Promise((resolve) => {
+        const queued = this.teamCallQueue.enqueue({
+          scopeKey,
+          scopeEpoch,
+          ref,
+          command,
+          args: snap.args,
+          payloadBytes: snap.bytes,
+          requestId,
+          deliveryState: "not_sent",
+          verifiedLiveAtEnqueue: this.isTeamSessionLive(ref),
+          terminalLaunchId: this.terminalLaunchIdFor(ref),
+          enqueuedAt: now,
+          deadlineAt,
+          ...(signal ? { signal } : {}),
+          resolve,
+        });
+        if (!queued.ok) {
+          if (queued.reason === "aborted") {
+            resolve(buildTeamNotSentResult(requestId, "请求已取消（未送达）", { cancelled: true }));
+          } else if (queued.reason === "expired") {
+            resolve(buildTeamNotSentResult(requestId, "等待 Core 重连超时，请求未送达，请稍后重试", { timedOut: true }));
+          } else if (queued.reason === "invalid_args") {
+            resolve({ ok: false, error: "协作命令参数无效", ...(requestId ? { requestId } : {}) });
+          } else {
+            resolve(buildTeamNotSentResult(requestId, "离线暂存队列已满，请求未送达，请稍后重试", { queueFull: true }));
+          }
+          return;
+        }
+        if (this.isReadyToFlushTeamCalls()) {
+          this.flushQueuedTeamCalls();
+        }
+      });
+    }
+
+    let wireArgs = args;
+    let payloadBytes = 0;
+    if (stageable) {
+      const snap = snapshotTeamArgs(args);
+      if (!snap) {
+        return Promise.resolve({
+          ok: false,
+          error: "协作命令参数无效",
+          ...(requestId ? { requestId } : {}),
+        });
+      }
+      wireArgs = snap.args;
+      payloadBytes = snap.bytes;
+    }
+
+    return new Promise((resolve) => {
+      this.transmitTeamCall({
+        seq: this.teamCallQueue.nextSeq(),
+        scopeKey,
+        scopeEpoch,
+        ref,
+        command,
+        args: wireArgs,
+        payloadBytes,
+        requestId,
+        native,
+        stageable,
+        deliveryState: "not_sent",
+        verifiedLiveAtEnqueue: this.isTeamSessionLive(ref),
+        terminalLaunchId: this.terminalLaunchIdFor(ref),
+        enqueuedAt: now,
+        deadlineAt,
+        retryableAttempts: 0,
+        fromQueue: false,
+        ...(signal ? { signal } : {}),
+        resolve,
+      });
     });
   }
 
@@ -2990,6 +3825,9 @@ export class CliAgentBridge {
         if (diff.full && diff.ok) {
           this.fullSessionsSentForLink = true;
           this.maybeSendCliSyncDone();
+          if (this.linkSyncRoundId === null && this.syncedForRound) {
+            this.flushQueuedTeamCalls();
+          }
         }
         // An unmarked reply can become final on idle without another byte on disk.
         for (const row of diff.upserts) {
@@ -3215,10 +4053,11 @@ export class CliAgentBridge {
         }
         const hookOpts: HookServerOptions = {
           dir: this.options.dir,
-          emit: (message) => this.sendJson(message),
+          emit: (message) => this.emitRequestMessage(message),
           turns: this.turns,
           active: () => !this.detached && this.scopeEpoch === startEpoch,
-          linked: () => this.link_ !== null && !this.detached && this.scopeEpoch === startEpoch,
+          linked: () => this.isReadyToEmitRequests() && this.scopeEpoch === startEpoch,
+          nativeLinked: () => !this.detached && this.link_ !== null && this.scopeEpoch === startEpoch,
           isLive: (ref) => this.scopeEpoch === startEpoch && this.nexbotTerminals().has(ref),
           isTeamLive: (ref) => this.scopeEpoch === startEpoch && this.isTeamSessionLive(ref),
           sessionCwd: (ref) => {
@@ -3229,7 +4068,7 @@ export class CliAgentBridge {
           allowNexInAsk: () => this.teamConfig.allowNexInAsk,
           teamGuard: () => this.teamConfig.dispatchMode !== "off",
           isWorker: (ref) => this.isWorkerSession(ref),
-          teamCall: (ref, command, args, requestId) => this.callCoreTeam(ref, command, args, requestId),
+          teamCall: (ref, command, args, requestId, callOptions) => this.callCoreTeam(ref, command, args, requestId, callOptions),
           nativeCall: (command, args, caller, context) => this.handleNativeTeamCall(command, args, caller, context),
           secretCall: (ref, command, args, requestId) => this.callCoreSecret(ref, command, args, requestId),
           todoCall: (ref, command, args, requestId) => this.callCoreTodo(ref, command, args, requestId),
@@ -3239,6 +4078,7 @@ export class CliAgentBridge {
           scopeKey: startScopeKey,
           ...(this.options.hookSocketDir ? { socketDir: this.options.hookSocketDir } : {}),
           ...(this.options.hookTtlMs ? { ttlMs: this.options.hookTtlMs } : {}),
+          ...(this.options.now ? { now: this.options.now } : {}),
           log: (level, message) => this.log(level, message),
         };
         server = this.options.createHookServer ? this.options.createHookServer(hookOpts) : new HookServer(hookOpts);
@@ -3735,6 +4575,20 @@ export class CliAgentBridge {
       }
       this.rememberLostTerminal(info);
       this.terminals.delete(address);
+      if (info.nativeId) {
+        try {
+          const endedRef = cliRef(info.engine, info.nativeId);
+          this.cancelAllTeamCalls(
+            {
+              notSentError: "原会话已停止，暂存请求已取消（未送达）",
+              unknownError: "原会话已停止，此前发出的请求结果未知，请运行 `nex status` 或 `nex inbox` 核对",
+            },
+            { scopeKey: activeScopeKey, ref: endedRef },
+          );
+        } catch {
+          // ignore non-session native id
+        }
+      }
       if (info.launchId) {
         this.finalizeVanishedProvenance(address, info.launchId, activeScopeKey);
       }
@@ -3888,6 +4742,20 @@ export class CliAgentBridge {
       if (exitCode) this.rememberLostTerminal(info);
       else this.lostTerminals.delete(address);
       this.terminals.delete(address);
+      if (info.nativeId) {
+        try {
+          const endedRef = cliRef(info.engine, info.nativeId);
+          this.cancelAllTeamCalls(
+            {
+              notSentError: "原会话已停止，暂存请求已取消（未送达）",
+              unknownError: "原会话已停止，此前发出的请求结果未知，请运行 `nex status` 或 `nex inbox` 核对",
+            },
+            { scopeKey: effectiveScopeKey, ref: endedRef },
+          );
+        } catch {
+          // ignore non-session native id
+        }
+      }
       this.discovery.reapply({ flush: true });
       this.scheduleRefresh();
     }
@@ -4526,6 +5394,13 @@ export class CliAgentBridge {
             if (!stopped && row && row.state !== "stopped") {
               throw new OpFailure("unknown", "无法结束 Antigravity 会话");
             }
+            this.cancelAllTeamCalls(
+              {
+                notSentError: "原会话已停止，暂存请求已取消（未送达）",
+                unknownError: "原会话已停止，此前发出的请求结果未知，请运行 `nex status` 或 `nex inbox` 核对",
+              },
+              { scopeKey: this.getScopeKey(), ref: q.ref },
+            );
             return { stopped: true };
           }
           const scopeKey = this.getScopeKey();
@@ -4575,6 +5450,13 @@ export class CliAgentBridge {
               preRefreshLaunchId,
               preRefreshAddress,
             });
+            this.cancelAllTeamCalls(
+              {
+                notSentError: "原会话已停止，暂存请求已取消（未送达）",
+                unknownError: "原会话已停止，此前发出的请求结果未知，请运行 `nex status` 或 `nex inbox` 核对",
+              },
+              { scopeKey, ref: q.ref },
+            );
             return { stopped: true };
           }
           if (!hc) throw new OpFailure("hc_unavailable", "终端管理器不可用");
@@ -4592,6 +5474,13 @@ export class CliAgentBridge {
               observedAddress: address,
               excludeLaunchId: expectedLaunchId,
             });
+            this.cancelAllTeamCalls(
+              {
+                notSentError: "原会话已停止，暂存请求已取消（未送达）",
+                unknownError: "原会话已停止，此前发出的请求结果未知，请运行 `nex status` 或 `nex inbox` 核对",
+              },
+              { scopeKey, ref: q.ref },
+            );
             return { stopped: true };
           }
           if (ended.outcome === "skipped") {
@@ -5327,6 +6216,13 @@ export class CliAgentBridge {
     const targetScopeKey = this.getScopeKey();
     const targetScopeEpoch = this.scopeEpoch;
     this.stoppingScopes.add(targetScopeKey);
+    this.cancelAllTeamCalls(
+      {
+        notSentError: "设备正在停止后台，暂存请求已取消（未送达）",
+        unknownError: "设备正在停止后台，操作结果未知，请运行 `nex status` 或 `nex inbox` 核对状态",
+      },
+      { scopeKey: targetScopeKey },
+    );
 
     // Pin target scope's HC & terminals snapshot BEFORE any await so a mid-cleanup setScope(B) can NEVER redirect cleanup to B (P1.03 / S2.03).
     const hcAcquire = this.acquireHcForCleanup();
