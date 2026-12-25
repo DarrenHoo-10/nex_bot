@@ -340,13 +340,25 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
   }, [running]);
 
   const [relayExpanded, setRelayExpanded] = useState(false);
-  const [optimisticAnswer, setOptimisticAnswer] = useState<{ questionId: string; text: string } | null>(null);
+  const [optimisticAnswer, setOptimisticAnswer] = useState<{ questionId: string; text: string; prevAnswerAt?: number } | null>(null);
 
-  // Clear local optimistic answer once Core reflects it or advances past that questionId.
-  const activeOptimistic = optimisticAnswer && item.questionId === optimisticAnswer.questionId && !item.answer?.text
+  // Clear local optimistic answer once Core reflects a new answer, changes questionId, or ends.
+  useEffect(() => {
+    if (!optimisticAnswer) return;
+    const coreUpdated = Boolean(item.answer?.pending) || item.answer?.at !== optimisticAnswer.prevAnswerAt;
+    if (!running || item.questionId !== optimisticAnswer.questionId || coreUpdated) {
+      setOptimisticAnswer(null);
+    }
+  }, [optimisticAnswer, running, item.answer?.pending, item.answer?.at, item.questionId]);
+
+  const activeOptimistic = optimisticAnswer
+    && running
+    && item.questionId === optimisticAnswer.questionId
+    && !item.answer?.pending
+    && item.answer?.at === optimisticAnswer.prevAnswerAt
     ? optimisticAnswer
     : null;
-  const shownAnswer = item.answer?.text || activeOptimistic?.text || null;
+  const shownAnswer = activeOptimistic?.text || item.answer?.text || null;
   const answerPending = Boolean(item.answer?.pending || activeOptimistic);
 
   const effectiveItem = activeOptimistic
@@ -375,10 +387,12 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
     return member ? memberLabel(member.engine) : undefined;
   };
 
-  const showDecisionBlock = item.status === "needs_user"
+  const showDecisionBlock = running
+    && item.status === "needs_user"
     && Boolean(item.question)
     && item.requests.length === 0
     && !answerPending;
+  const showChosenAnswer = Boolean(shownAnswer) && !showDecisionBlock;
 
   const showEndedSummaryOnly = !running && !expanded;
 
@@ -405,7 +419,7 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
 
       {showEndedSummaryOnly ? (
         <>
-          {shownAnswer ? (
+          {showChosenAnswer ? (
             <p className="collab-chosen">
               <Check size={15} className="collab-chosen-icon" aria-hidden="true" />
               <span>你定的：{shownAnswer}</span>
@@ -472,7 +486,7 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
             )
           ) : null}
 
-          {shownAnswer ? (
+          {showChosenAnswer ? (
             <p className="collab-chosen">
               <Check size={15} className="collab-chosen-icon" aria-hidden="true" />
               <span>你定的：{shownAnswer}</span>
@@ -492,7 +506,7 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
                   options={item.options}
                   onSubmit={async (answer) => {
                     await store.decide!({ id: item.id, questionId: item.questionId!, answer });
-                    setOptimisticAnswer({ questionId: item.questionId!, text: answer });
+                    setOptimisticAnswer({ questionId: item.questionId!, text: answer, prevAnswerAt: item.answer?.at });
                   }}
                   onConflict={() => store.reload?.()}
                 />

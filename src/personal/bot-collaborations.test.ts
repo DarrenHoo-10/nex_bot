@@ -8,10 +8,12 @@ import {
   collaborationState,
   collaborationStatusLine,
   contactJobs,
+  currentStep,
   decisionConflictMessage,
   elapsed,
   formatCollaborationDuration,
   jobEngines,
+  memberState,
   requestChoices,
   requestDetail,
   requestTitle,
@@ -84,10 +86,10 @@ describe("answering in the card", () => {
 });
 
 describe("relay bar helpers", () => {
-  it("hides relay when steps are absent or only 1 step", () => {
+  it("shows relay whenever Core supplies steps (including 1 step) and falls back only when absent or empty", () => {
     expect(shouldShowRelay({ steps: undefined })).toBe(false);
     expect(shouldShowRelay({ steps: [] })).toBe(false);
-    expect(shouldShowRelay({ steps: [step("1")] })).toBe(false);
+    expect(shouldShowRelay({ steps: [step("1")] })).toBe(true);
     expect(shouldShowRelay({ steps: [step("1"), step("2")] })).toBe(true);
   });
 
@@ -138,20 +140,56 @@ describe("duration and status line helpers", () => {
     expect(elapsed(18 * 60_000)).toBe("18 分钟");
   });
 
-  it("builds one-line status with next step and hides it while waiting or ended", () => {
+  it("builds one-line status prioritizing real activity over fixed review round text", () => {
     expect(collaborationStatusLine(collab({ next: "AGY 补压测" }))).toBe("Codex 在重跑切换测试 · 接下来 AGY 补压测");
     expect(collaborationStatusLine(collab())).toBe("Codex 在重跑切换测试");
     expect(collaborationStatusLine(collab({ status: "needs_user", question: "先放行吗？" }))).toBeNull();
     expect(collaborationStatusLine(collab({ status: "needs_user", question: "先放行吗？", answer: { text: "先放行", at: 2000, pending: true } }))).toBe("Codex 在重跑切换测试");
     expect(collaborationStatusLine(collab({ status: "accepted", endedAt: 5000 }))).toBeNull();
+
+    // Reviewing gate member uses real activity, or falls back to 进行中 when empty or identical to title.
+    const reviewing = collab({
+      title: "登录接口限流",
+      members: [
+        member({ name: "lead", engine: "claude", role: "把关", status: "running", activity: "盯进度" }),
+        member({ name: "codex-1", lead: false, engine: "codex", role: "审查", phase: "reviewing", reviewRound: 2, status: "running", activity: "在重跑切换那段测试" }),
+      ],
+    });
+    expect(currentStep(reviewing)).toBe("Codex 在重跑切换那段测试");
+    expect(currentStep(collab({
+      ...reviewing,
+      members: [reviewing.members[0], { ...reviewing.members[1], activity: "登录接口限流" }],
+    }))).toBe("Codex 进行中");
+    expect(currentStep(collab({
+      ...reviewing,
+      members: [reviewing.members[0], { ...reviewing.members[1], activity: "" }],
+    }))).toBe("Codex 进行中");
+    // Adjudication lines stay unchanged.
+    expect(currentStep(collab({
+      ...reviewing,
+      members: [reviewing.members[0], { ...reviewing.members[1], phase: "needs_decision", reviewIssues: [{ severity: "P1", issue: "竞态" }] }],
+    }))).toBe("Claude 裁决剩下的问题");
+    expect(currentStep(collab({
+      ...reviewing,
+      members: [reviewing.members[0], { ...reviewing.members[1], phase: "needs_decision", reviewIssues: [] }],
+    }))).toBe("Claude 决定怎么审");
+    // Single-member running falls back to 进行中 when activity matches title.
+    expect(currentStep(collab({
+      title: "修登录超时",
+      members: [member({ name: "lead", engine: "claude", status: "running", activity: "修登录超时" })],
+    }))).toBe("Claude 进行中");
   });
 
-  it("maps collaboration states including answer.pending and failure", () => {
+  it("maps collaboration states including answer.pending on running status and failure", () => {
     expect(collaborationState(collab({ status: "needs_user", question: "怎么办" }))).toEqual({ label: "等你定", tone: "wait" });
     expect(collaborationState(collab({ status: "needs_user", question: "怎么办", answer: { text: "先放行", at: 2000, pending: true } }))).toEqual({ label: "继续做", tone: "run" });
+    expect(collaborationState(collab({ status: "running", answer: { text: "先放行", at: 2000, pending: true } }))).toEqual({ label: "继续做", tone: "run" });
+    expect(collaborationState(collab({ status: "needs_user", question: "怎么办", answer: { text: "先放行", at: 2000, pending: false } }))).toEqual({ label: "等你定", tone: "wait" });
     expect(collaborationState(collab({ status: "accepted", endedAt: 5000 }))).toEqual({ label: "做完了", tone: "done" });
     expect(collaborationState(collab({ status: "cancelled", endedAt: 5000, steps: [step("1"), step("2", { state: "failed" })] }))).toEqual({ label: "失败", tone: "fail" });
     expect(collaborationState(collab({ status: "cancelled", endedAt: 5000 }))).toEqual({ label: "已停止", tone: "idle" });
+    expect(memberState(member({ status: "waiting" }), false)).toEqual({ label: "等你定", tone: "wait" });
+    expect(memberState(member({ status: "running" }), true)).toEqual({ label: "等你定", tone: "wait" });
   });
 
   it("summarizes outcome and groups contact jobs by owner", () => {

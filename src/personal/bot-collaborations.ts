@@ -139,7 +139,7 @@ export type CollaborationTone = "run" | "wait" | "done" | "fail" | "idle";
 export interface CollaborationState { label: string; tone: CollaborationTone }
 
 export function memberState(member: BotCollaborationMember, waiting: boolean, alone = false): CollaborationState {
-  if (waiting || member.status === "waiting") return { label: "等你决定", tone: "wait" };
+  if (waiting || member.status === "waiting") return { label: "等你定", tone: "wait" };
   const review = member.status === "failed" || member.status === "stopped" ? undefined : reviewState(member);
   if (review) return review;
   if (member.status === "starting") return { label: "准备中", tone: "idle" };
@@ -168,13 +168,12 @@ export function isCollaborationFailed(item: BotCollaboration): boolean {
 
 export function collaborationState(item: BotCollaboration): CollaborationState {
   if (item.requests.length) return { label: "等你定", tone: "wait" };
-  if (item.status === "needs_user") {
-    return item.answer?.pending ? { label: "继续做", tone: "run" } : { label: "等你定", tone: "wait" };
-  }
   if (item.status === "accepted") return { label: "做完了", tone: "done" };
   if (item.status === "cancelled") {
     return isCollaborationFailed(item) ? { label: "失败", tone: "fail" } : { label: "已停止", tone: "idle" };
   }
+  if (item.answer?.pending) return { label: "继续做", tone: "run" };
+  if (item.status === "needs_user") return { label: "等你定", tone: "wait" };
   if (item.status === "reviewing") return { label: "验收中", tone: "run" };
   // With one piece under review the card can say exactly where it is. Several at once are just a collaboration.
   const gates = item.members.filter((member) => member.phase && !isGateReviewer(member));
@@ -206,20 +205,29 @@ export function currentStep(item: BotCollaboration): string {
   const [request] = item.requests;
   if (request) return requestTitle(request);
   if (item.status === "needs_user" && !item.answer?.pending && item.question) return item.question;
+  const title = item.title.trim();
+  const describe = (member: BotCollaborationMember) => {
+    const activity = member.activity.trim();
+    return activity && activity !== title
+      ? `${memberLabel(member.engine)} ${activity}`
+      : `${memberLabel(member.engine)} 进行中`;
+  };
   const gated = item.members.filter((member) => member.phase && isGateReviewer(member));
   if (gated.length === 1) {
     const [reviewer] = gated, issues = reviewer.reviewIssues?.length ?? 0;
-    if (reviewer.phase === "reviewing") return `${memberLabel(reviewer.engine)} 第 ${reviewer.reviewRound ?? 1} 轮审查`;
+    if (reviewer.phase === "reviewing") return describe(reviewer);
     if (reviewer.phase === "needs_decision") return `${memberLabel(item.members[0].engine)} ${issues ? "裁决剩下的问题" : "决定怎么审"}`;
     const writer = item.members.find((member) => member.phase === "fixing" && !isGateReviewer(member));
-    if (writer) return `${memberLabel(writer.engine)} ${issues ? `修改 ${issues} 个问题` : "按审查意见修改"}`;
+    if (writer) {
+      const activity = writer.activity.trim();
+      return activity && activity !== title
+        ? `${memberLabel(writer.engine)} ${activity}`
+        : `${memberLabel(writer.engine)} ${issues ? `修改 ${issues} 个问题` : "按审查意见修改"}`;
+    }
   }
   const running = item.members.filter((member) => member.status === "running");
   const member = running.filter((entry) => !entry.lead).at(-1) ?? running[0];
-  if (member) {
-    const activity = member.activity.trim();
-    return activity ? `${memberLabel(member.engine)} ${activity}` : `${memberLabel(member.engine)} 进行中`;
-  }
+  if (member) return describe(member);
   return collaborationState(item).label;
 }
 
@@ -246,9 +254,9 @@ export interface RelayView {
   total: number;
 }
 
-/** Relay bar is drawn only when Core supplies more than one step. */
+/** Relay bar is drawn whenever Core supplies steps (even 1 step); member rows are only for older Core without steps. */
 export const shouldShowRelay = (item: Pick<BotCollaboration, "steps">): boolean =>
-  Boolean(item.steps && item.steps.length > 1);
+  Boolean(item.steps && item.steps.length > 0);
 
 /** Computes which steps are visible and how many earlier steps fold into "前 N 步". */
 export function buildRelayView(
