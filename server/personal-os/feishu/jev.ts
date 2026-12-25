@@ -13,11 +13,7 @@ export interface FeishuJevCriteria {
   banterFalse?: string;
 }
 
-export type InteractionStyle = "quiet" | "natural" | "lively";
-
 export interface FeishuJevConfig {
-  interactionStyle: InteractionStyle;
-  observeSocial: boolean;
   aliases: string[];
   directThreshold: number;
   banterThreshold: number;
@@ -50,8 +46,6 @@ export const DEFAULT_JEV_CRITERIA: Required<FeishuJevCriteria> = {
 };
 
 export const DEFAULT_JEV_CONFIG: FeishuJevConfig = {
-  interactionStyle: "natural",
-  observeSocial: false,
   aliases: [],
   directThreshold: 0.35,
   banterThreshold: 0.81,
@@ -93,8 +87,6 @@ export function sanitizeJevPatch(raw: unknown): FeishuJevConfigPatch {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
   const patch: FeishuJevConfigPatch = {};
-  if (obj.interactionStyle === "quiet" || obj.interactionStyle === "natural" || obj.interactionStyle === "lively") patch.interactionStyle = obj.interactionStyle;
-  if (typeof obj.observeSocial === "boolean") patch.observeSocial = obj.observeSocial;
   const aliases = cleanStringList(obj.aliases, 20, 40);
   if (aliases !== undefined) patch.aliases = aliases;
   if (obj.directThreshold !== undefined) patch.directThreshold = clampNumber(obj.directThreshold, 0.05, 0.99, DEFAULT_JEV_CONFIG.directThreshold);
@@ -122,8 +114,6 @@ export function resolveJevConfig(globalRaw?: unknown, groupRaw?: unknown): Feish
   const g = sanitizeJevPatch(globalRaw);
   const o = sanitizeJevPatch(groupRaw);
   return {
-    interactionStyle: o.interactionStyle ?? g.interactionStyle ?? DEFAULT_JEV_CONFIG.interactionStyle,
-    observeSocial: o.observeSocial ?? g.observeSocial ?? DEFAULT_JEV_CONFIG.observeSocial,
     aliases: o.aliases ?? g.aliases ?? [],
     directThreshold: o.directThreshold ?? g.directThreshold ?? DEFAULT_JEV_CONFIG.directThreshold,
     banterThreshold: o.banterThreshold ?? g.banterThreshold ?? DEFAULT_JEV_CONFIG.banterThreshold,
@@ -180,9 +170,12 @@ export interface PreGateInput {
   config: FeishuJevConfig;
 }
 
+export type PreGateAllowReason = "mention" | "reply_to_bot" | "name_prefix";
+export type PreGateIgnoreReason = "self_message" | "other_bot" | "mention_other" | "short_ack";
+
 export type PreGateResult =
-  | { decision: "allow"; reason: "mention" | "reply_to_bot" | "name_prefix" }
-  | { decision: "ignore"; reason: "self_message" | "other_bot" | "mention_other" | "short_ack" }
+  | { decision: "allow"; reason: PreGateAllowReason }
+  | { decision: "ignore"; reason: PreGateIgnoreReason }
   | { decision: "jev" };
 
 /** Deterministic code-first gate before asking TypeSafe Jev. */
@@ -199,81 +192,71 @@ export function evaluatePreGate(input: PreGateInput): PreGateResult {
   return { decision: "jev" };
 }
 
-export interface JevGateScores {
-  named: number;
-  followup: number;
-  banter: number;
-}
-
-export interface JevGateDecision {
-  allow: boolean;
-  reason: "named" | "followup" | "banter" | "below_threshold";
-  scores: JevGateScores;
-}
-
-/** Truth-table decision in code from Jev's calibrated probabilities. */
-export function evaluateJevScores(scores: JevGateScores, config: FeishuJevConfig): JevGateDecision {
-  const direct = Math.max(scores.named, scores.followup);
-  if (direct >= config.directThreshold) {
-    return { allow: true, reason: scores.named >= scores.followup ? "named" : "followup", scores };
-  }
-  if (config.banterEnabled && scores.banter >= config.banterThreshold) {
-    return { allow: true, reason: "banter", scores };
-  }
-  return { allow: false, reason: "below_threshold", scores };
-}
-
 const recipients = {
   assistant: "The sender addresses this assistant or continues an exchange with it.",
   group: "An invitation, joke, or update shared with the group as a whole.",
   others: "An exchange directed specifically at other participants, including an unmentioned person identified by a quote or the recent conversation.",
   unclear: "The available context does not establish the audience.",
 } as const;
-const reactions = {
-  HEART: "The assistant is being thanked, appreciated or shown affection.",
-  THUMBSUP: "A participant shares progress or agreement that invites acknowledgment from the assistant.",
-  LAUGH: "The assistant is included in a friendly, genuinely funny exchange.",
-  none: "No simple reaction fits, someone else is being addressed, or the message needs practical help.",
-} as const;
-type Emoji = Exclude<keyof typeof reactions, "none">;
-export type JevAssessment = JevGateScores & {
-  recipient: { value: keyof typeof recipients; probability: number };
+
+export type JevRecipient = keyof typeof recipients;
+
+export interface JevAssessment {
+  named: number;
+  followup: number;
+  banter: number;
   needsAnswer: number;
   wantsSilence: number;
-  reaction: { value: keyof typeof reactions; probability: number };
-  sticker?: { value: string; probability: number };
-};
-export type GroupInteraction =
-  | { action: "text" | "silence"; reason: string }
-  | { action: "react"; reason: string; emoji: Emoji }
-  | { action: "sticker"; reason: string; stickerId: string };
+  recipient: { value: JevRecipient; probability: number };
+}
 
-export function chooseGroupInteraction(scores: JevAssessment, config: FeishuJevConfig, explicit: boolean): GroupInteraction {
-  const gate = evaluateJevScores(scores, config);
-  if (scores.wantsSilence >= 0.85 && scores.needsAnswer < 0.35) return { action: "silence", reason: "no_reply_requested" };
-  const recipient = scores.recipient;
-  if (!explicit && recipient.value === "others" && recipient.probability >= 0.65)
-    return { action: "silence", reason: "other_participants" };
-  const addressed = explicit || (gate.allow && gate.reason !== "banter") ||
-    (recipient.value === "assistant" && recipient.probability >= Math.max(0.7, config.directThreshold));
+export type JevWakeReason =
+  | PreGateAllowReason
+  | "named"
+  | "followup"
+  | "addressed"
+  | "group_help"
+  | "banter";
+
+export type JevIgnoreReason =
+  | "no_reply_requested"
+  | "other_participants"
+  | "below_threshold";
+
+export type JevWakeDecision =
+  | { wake: true; reason: JevWakeReason }
+  | { wake: false; reason: JevIgnoreReason };
+
+/** Truth-table wake decision in code from Jev's calibrated probabilities. */
+export function decideGroupWake(
+  scores: JevAssessment,
+  config: FeishuJevConfig,
+  explicit?: PreGateAllowReason,
+): JevWakeDecision {
+  if (scores.wantsSilence >= 0.85 && scores.needsAnswer < 0.35) {
+    return { wake: false, reason: "no_reply_requested" };
+  }
+  if (explicit) {
+    return { wake: true, reason: explicit };
+  }
+  const { recipient } = scores;
+  if (recipient.value === "others" && recipient.probability >= 0.65) {
+    return { wake: false, reason: "other_participants" };
+  }
+  if (Math.max(scores.named, scores.followup) >= config.directThreshold) {
+    return { wake: true, reason: scores.named >= scores.followup ? "named" : "followup" };
+  }
+  if (recipient.value === "assistant" && recipient.probability >= Math.max(0.7, config.directThreshold)) {
+    return { wake: true, reason: "addressed" };
+  }
   const openToGroup = recipient.value === "group" && recipient.probability >= 0.65;
-  if ((addressed && scores.needsAnswer >= 0.35) || (openToGroup && scores.needsAnswer >= 0.8))
-    return { action: "text", reason: "needs_answer" };
-  if (scores.needsAnswer >= 0.35) return { action: "silence", reason: "uncertain_recipient" };
-
-  if (!addressed && !openToGroup) return { action: "silence", reason: gate.allow ? "uncertain_recipient" : "below_threshold" };
-  const style = config.interactionStyle;
-  const playful = config.banterEnabled && scores.banter >= config.banterThreshold;
-  const sticker = scores.sticker;
-  if (style !== "quiet" && playful && sticker && sticker.value !== "none" && sticker.probability >= (style === "lively" ? 0.75 : 0.88))
-    return { action: "sticker", reason: "matching_sticker", stickerId: sticker.value };
-  const reaction = scores.reaction;
-  const threshold = { quiet: 0.93, natural: 0.82, lively: 0.72 }[style];
-  if (reaction.value !== "none" && reaction.probability >= threshold && (style !== "quiet" || addressed) &&
-      (reaction.value !== "LAUGH" || playful))
-    return { action: "react", reason: "social_ack", emoji: reaction.value };
-  if (explicit) return { action: "text", reason: "direct_address" };
-  return { action: "silence", reason: gate.allow ? "no_fitting_response" : "below_threshold" };
+  if (openToGroup && scores.needsAnswer >= 0.8) {
+    return { wake: true, reason: "group_help" };
+  }
+  if (config.banterEnabled && scores.banter >= config.banterThreshold) {
+    return { wake: true, reason: "banter" };
+  }
+  return { wake: false, reason: "below_threshold" };
 }
 
 export interface JevMessageContextItem {
@@ -289,7 +272,6 @@ export interface JevJudgeInput {
   assistantName: string;
   aliases: string[];
   recentMessages: JevMessageContextItem[];
-  stickers?: Array<{ id: string; name: string; tags: string[]; usage: string }>;
   currentMessage: {
     sender: string;
     text: string;
@@ -347,16 +329,6 @@ export function buildJevGatePayload(input: JevJudgeInput) {
       instructions: "Is the assistant being asked for an answer, correction, clarification or action? Consider the addressee, quoted message and thread. A joking tone does not cancel a request. A short reply can answer the assistant’s question and require it to continue its task.",
       criteria: { yes:"Someone expects substantive help or continuation from this assistant or explicitly invites the group to help.", no:"A purely social acknowledgement, people talking among themselves, or an announcement." },
     },
-    reaction: {
-      type: "choice",
-      instructions: "Which social meaning fits this message in relation to the assistant? Consider who spoke to whom and whether others have already acknowledged it. Choose none if uncertain.",
-      options: reactions,
-    },
-    ...(input.stickers?.length ? { sticker: {
-      type: "choice" as const,
-      instructions: "Which available sticker naturally responds to this particular joke in context? Judge the name, tags and usage, including tone. Pick none for a poor fit, a serious request, or an exchange between other people.",
-      options: { none: "No appropriate sticker", ...Object.fromEntries(input.stickers.map(s => [s.id, { name: s.name, tags: s.tags, usage: s.usage }])) },
-    } } : {}),
     named: {
       type: "yesno",
       instructions: "Is `current_message` directly naming, calling, or giving an instruction or question to `assistant`?",
@@ -389,11 +361,13 @@ export async function judgeGroupMessageWithJev(store: CoreStore, input: JevJudge
   const { body } = buildJevGatePayload(input);
   const result = await askDecision(store, "feishuInteraction", body, { signal });
   if (!result.ok) throw new Error(`Jev: ${result.reason}`);
-  const { named, followup, banter, needsAnswer, wantsSilence, recipient, reaction, sticker } = result.answers;
+  const { named, followup, banter, needsAnswer, wantsSilence, recipient } = result.answers;
   return {
-    named: named.p, followup: followup.p, banter: banter.p, needsAnswer: needsAnswer.p, wantsSilence: wantsSilence.p,
+    named: named.p,
+    followup: followup.p,
+    banter: banter.p,
+    needsAnswer: needsAnswer.p,
+    wantsSilence: wantsSilence.p,
     recipient: { value: recipient.choice, probability: recipient.pTop },
-    reaction: { value: reaction.choice, probability: reaction.pTop },
-    ...(sticker ? { sticker: { value: sticker.choice, probability: sticker.pTop } } : {}),
   };
 }

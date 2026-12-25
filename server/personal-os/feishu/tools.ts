@@ -70,7 +70,7 @@ export const feishuTools = [
   },
   {
     name: "feishu_silence",
-    description: "显式决定本次在飞书保持沉默、不发任何消息（例如插科打诨触发但觉得没好梗时）。调用后本轮不会向飞书发送任何回复。",
+    description: "显式决定本次在飞书保持沉默、不发任何消息（例如不适合插话或无需回复时）。调用后本轮不会向飞书发送任何回复。",
     inputSchema: {
       type: "object",
       properties: {
@@ -97,7 +97,7 @@ export const feishuTools = [
   },
   {
     name: "feishu_group_config",
-    description: "动态查看或调整飞书群聊触发规则与 Jev 门禁参数（别名、阈值、上下文条数、停用词、互动风格、观察模式和近期回应记录），修改实时生效无需重启。仅限主人私聊或 NexBot 内操作。",
+    description: "动态查看或调整飞书群聊触发规则与 Jev 门禁参数（别名、阈值、上下文条数、停用词、插科打诨开关及近期 Jev 判定记录），修改实时生效无需重启。仅限主人私聊或 NexBot 内操作。",
     inputSchema: {
       type: "object",
       properties: {
@@ -106,7 +106,7 @@ export const feishuTools = [
         trigger: { type: "string", enum: ["always", "topic", "ambient", "never", "jev"] },
         reply_in_thread: { type: "boolean" },
         context: { type: "string" },
-        jev_config: { type: "object", additionalProperties: true, properties: { interactionStyle: { type: "string", enum: ["quiet", "natural", "lively"] }, observeSocial: { type: "boolean", description: "仅记录自动点赞和表情包建议，文字求助照常处理" } } },
+        jev_config: { type: "object", additionalProperties: true },
         limit: { type: "integer" },
       },
       required: ["operation"],
