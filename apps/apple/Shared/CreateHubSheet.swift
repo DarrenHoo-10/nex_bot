@@ -11,10 +11,18 @@ enum CreateHubMode: Hashable {
     case group
 }
 
+/// A finished helper about to become a lasting assistant: same form, but what it does is already known.
+struct KeepHelper {
+    let name: String
+    let appearance: AgentAppearance
+    let save: (String, AgentAppearance) async throws -> String
+}
+
 /// Unified Liquid Glass modal for creating an assistant or a group in place.
 struct CreateHubSheet: View {
     let workspace: WorkspaceStore
     var initialMode: CreateHubMode = .menu
+    let keep: KeepHelper?
     var onBotCreated: (String) -> Void
     var onGroupCreated: (String) -> Void
 
@@ -50,11 +58,15 @@ struct CreateHubSheet: View {
     init(
         workspace: WorkspaceStore,
         initialMode: CreateHubMode = .menu,
+        keep: KeepHelper? = nil,
         onBotCreated: @escaping (String) -> Void,
         onGroupCreated: @escaping (String) -> Void
     ) {
         self.workspace = workspace
         self.initialMode = initialMode
+        self.keep = keep
+        _botName = State(initialValue: keep?.name ?? "")
+        _appearance = State(initialValue: keep?.appearance ?? .plush(.blue))
         self.onBotCreated = onBotCreated
         self.onGroupCreated = onGroupCreated
         _mode = State(initialValue: initialMode)
@@ -145,7 +157,7 @@ struct CreateHubSheet: View {
                     .padding(.bottom, 16)
                 case .bot:
                     botBody
-                    footer(submitTitle: saving ? "创建中…" : "创建助手", disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    footer(submitTitle: keep != nil ? (saving ? "正在留下…" : "留下") : saving ? "创建中…" : "创建助手", disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                         Task { await createBot() }
                     }
                 case .group:
@@ -230,7 +242,7 @@ struct CreateHubSheet: View {
             Spacer()
 
             if mode != .menu {
-                Text(mode == .bot ? "创建助手" : "新建群组")
+                Text(mode == .bot ? (keep != nil ? "留下它" : "创建助手") : "新建群组")
                     .font(Theme.font(15, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
             }
@@ -406,7 +418,7 @@ struct CreateHubSheet: View {
                                     .foregroundStyle(Theme.muted.opacity(0.75))
                             }
                         }
-                        TextField("给新助手起个名字", text: $botName)
+                        TextField(keep != nil ? "以后怎么叫它" : "给新助手起个名字", text: $botName)
                             .textFieldStyle(.plain)
                             .font(Theme.font(15, weight: .medium))
                             .padding(.horizontal, 14)
@@ -419,24 +431,26 @@ struct CreateHubSheet: View {
                             .accessibilityLabel("名字")
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("身份与职责").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
-                            Spacer()
-                            Text("选填").font(Theme.font(11)).foregroundStyle(Theme.muted.opacity(0.75))
+                    if keep == nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("身份与职责").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
+                                Spacer()
+                                Text("选填").font(Theme.font(11)).foregroundStyle(Theme.muted.opacity(0.75))
+                            }
+                            MultilinePlaceholderEditor(
+                                placeholder: "角色、职责或偏好的沟通方式",
+                                text: $botInstructions,
+                                fontSize: 13.5,
+                                placeholderColor: Theme.muted.opacity(0.65),
+                                horizontalInset: 14,
+                                verticalInset: 11,
+                                accessibilityLabelText: "身份与职责"
+                            )
+                            .frame(minHeight: 88, maxHeight: 130)
+                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
                         }
-                        MultilinePlaceholderEditor(
-                            placeholder: "角色、职责或偏好的沟通方式",
-                            text: $botInstructions,
-                            fontSize: 13.5,
-                            placeholderColor: Theme.muted.opacity(0.65),
-                            horizontalInset: 14,
-                            verticalInset: 11,
-                            accessibilityLabelText: "身份与职责"
-                        )
-                        .frame(minHeight: 88, maxHeight: 130)
-                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
                     }
                 }
 
@@ -748,11 +762,13 @@ struct CreateHubSheet: View {
         errorText = nil
         defer { saving = false }
         do {
-            let id = try await workspace.createAgent(
-                name: String(trimmed.prefix(80)),
-                instructions: botInstructions,
-                appearance: appearance
-            )
+            let name = String(trimmed.prefix(80))
+            let id: String
+            if let keep {
+                id = try await keep.save(name, appearance)
+            } else {
+                id = try await workspace.createAgent(name: name, instructions: botInstructions, appearance: appearance)
+            }
             dismiss()
             onBotCreated(id)
         } catch {

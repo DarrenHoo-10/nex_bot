@@ -69,7 +69,7 @@ struct MessageRow: View {
     private var parsed: (links: [AttachmentLink], body: String) { AttachmentLink.parse(message.content) }
     private var quotableText: String? {
         guard ["user", "assistant", "peer"].contains(message.role), message.secretCard == nil,
-              !message.isJobStart, !message.isJobReport, !isMarker, !replied else { return nil }
+              !message.isSplitRow, message.keptBotID == nil, !message.isJobStart, !message.isJobReport, !isMarker, !replied else { return nil }
         let text = parsed.body
         guard text.contains(where: { !$0.isWhitespace }) else { return nil }
         if !message.isFromUser, text.contains("](/api/attachments/"), AttachmentLink.stripped(text).isEmpty { return nil }
@@ -91,7 +91,12 @@ struct MessageRow: View {
 
     private var messageBody: some View {
         Group {
-            if message.isJobStart {
+            if let split = message.split {
+                JobSplitCard(split: split, workspace: workspace, appearance: bot.map(workspace.appearance(of:)) ?? .plush(.blue),
+                             actions: JobSplitActions(details: onOpenJob, reply: onReplyJob, quote: { onQuote(bot?.name ?? "助手", $0) }, openBot: onOpenPeer))
+            } else if let kept = message.keptBotID.flatMap({ workspace.bot($0) }) {
+                KeptBotCard(kept: kept, from: bot.map(workspace.appearance(of:)) ?? .plush(.blue), to: workspace.appearance(of: kept), at: message.createdAt) { onOpenPeer(kept.id) }
+            } else if message.isJobStart {
                 JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { if let id = message.jobID { onOpenJob(id) } }
             } else if message.isCliDispatch {
                 BotDispatchRow(message: message, workspace: workspace, reply: onReplyCollaboration, inputFocus: onInlineInputFocusChange) { AgentNotifier.shared.onOpenCliSession?($0) }

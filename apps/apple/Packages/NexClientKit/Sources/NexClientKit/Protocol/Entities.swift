@@ -157,6 +157,13 @@ public struct Job: RowBacked {
     public var canRestore: Bool { row["canRestore"]?.boolValue == true }
     /// True when this job originated inside a silent external group chat (Feishu / WeCom group).
     public var isExternalGroup: Bool { row.bool("externalGroup") ?? (row.int("externalGroup") == 1) }
+    /// Set when this job is one part of a request that was split up.
+    public var splitID: String? { row.string("splitId") }
+    /// Its latest picture, for the split's card.
+    public var visualID: String? { row.string("visualId") }
+    /// The lasting assistant the user made of this helper; it may have been removed since.
+    public var keptBotID: String? { row.string("keptBotId") }
+    public var isFinished: Bool { stage == "done" || stage == "review" }
     public var stageText: String { Job.stageText(stage) }
     public static func stageText(_ stage: String) -> String {
         switch stage {
@@ -173,6 +180,42 @@ public struct Job: RowBacked {
         default: stage
         }
     }
+}
+
+/// One request split into parts that run at the same time (`split` on its message). A single card shows them all.
+public struct JobSplit: Sendable, Hashable, Identifiable {
+    public enum Tone: Sendable { case running, waiting, done, idle }
+    public let id: String
+    public let title: String
+    public let stopped: Bool
+    public let parts: [Job]
+    public init?(row: Row?) {
+        guard let row, let id = row.string("id"), let parts = row["parts"]?.arrayValue else { return nil }
+        self.init(id: id, title: row.string("title") ?? "", stopped: row["stopped"]?.boolValue == true, parts: parts.compactMap(\.objectValue).map(Job.init))
+    }
+    public init(id: String, title: String, stopped: Bool, parts: [Job]) {
+        self.id = id; self.title = title; self.stopped = stopped; self.parts = parts
+    }
+    /// The message holds the parts as of its last load; the workspace's live jobs win.
+    public func live(_ job: (String) -> Job?) -> JobSplit {
+        JobSplit(id: id, title: title, stopped: stopped, parts: parts.map { job($0.id) ?? $0 })
+    }
+    public var state: (label: String, tone: Tone) {
+        let busy = parts.filter(\.isBusy).count, done = parts.filter(\.isFinished).count
+        if parts.contains(where: { $0.stage == "question" || $0.stage == "approval" }) { return ("等你定", .waiting) }
+        if busy > 0 { return ("\(busy) 份在做", .running) }
+        if done == parts.count { return ("做好了", .done) }
+        if done > 0 { return ("做好 \(done) 份", .done) }
+        return (stopped || parts.allSatisfy { $0.stage == "stopped" } ? "停了" : "没做成", .idle)
+    }
+    public var canStop: Bool { !stopped && parts.contains(where: \.isBusy) }
+}
+
+/// `GET /api/jobs/visual`: a self-contained page or the path of a generated image.
+public struct JobVisual: Decodable, Sendable {
+    public let html: String?
+    public let image: String?
+    public var imageID: String? { image?.split(separator: "/").last.map(String.init) }
 }
 
 /// A job's latest report as part of ``Job``.

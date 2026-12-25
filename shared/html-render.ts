@@ -9,6 +9,12 @@ export function htmlRenderContent(value: unknown): string {
   return value;
 }
 
+/** The document inside a message written by `htmlRenderMessage`. */
+export function htmlRenderSource(message: string): string | undefined {
+  const match = /^(`{3,})html-preview\n([\s\S]*)\n\1$/.exec(message.trim());
+  return match?.[2];
+}
+
 /** A generated code sample must never close its enclosing preview fence. */
 export function htmlRenderMessage(value: unknown): string {
   const content = htmlRenderContent(value);

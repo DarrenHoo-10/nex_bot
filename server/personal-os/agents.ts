@@ -286,7 +286,7 @@ export class AgentModule {
   }
   /** Appends a deduplicated system activity input to wake an assistant's conversation (e.g. after a secret fill card).
    * `display` is what the chat shows when the model needs more than the user should read; pass `null` to wake silently without adding a chat bubble. */
-  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session, display?: string | null): { taskId: string; conversationId: string } | null {
+  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session, display?: string | null, model?: TaskModelSelection): { taskId: string; conversationId: string } | null {
     this.requireLocalBot(botId);
     content = text(content);
     sourceKey = text(sourceKey, 200);
@@ -307,7 +307,7 @@ export class AgentModule {
     if (!targetConv) return null;
     if (this.store.get("SELECT id FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", targetConv, sourceKey)) return null;
     const taskId = this.store.transaction(() => {
-      const acceptedTaskId = this.store.accept(targetConv, content, sourceKey, sessionId, undefined, "system");
+      const acceptedTaskId = this.store.accept(targetConv, content, sourceKey, sessionId, model, "system");
       this.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", acceptedTaskId, botId, "owner", `owner-task:${acceptedTaskId}`);
       if (!this.store.get("SELECT conversation_id FROM agent_topics WHERE conversation_id=?", targetConv)) {
         this.store.run("UPDATE agent_inboxes SET active_task_id=? WHERE bot_id=?", acceptedTaskId, botId);
@@ -598,6 +598,19 @@ export class AgentModule {
     this.runtime.changed();
     return { marked };
   }
+  /** Creates an assistant on behalf of another one. It never receives more capabilities than its creator. */
+  recruit(creatorId: string, data: { name: string; instructions: string; expertise: string[]; appearance?: unknown }) {
+    const botId = this.store.createBot(data.name, data.instructions, data.appearance);
+    const creator = this.store.get("SELECT * FROM bot_policies WHERE bot_id=?", creatorId);
+    const granted = creator ? policyTools(creator) : [];
+    const inheritDefaults = creator && JSON.parse(String(creator.policy_json)).inheritDefaults === true;
+    this.store.run("UPDATE bot_policies SET policy_json=? WHERE bot_id=?", JSON.stringify({ tools: actions.filter((tool) => granted.includes(tool)), ...(inheritDefaults ? { inheritDefaults: true } : {}) }), botId);
+    // Nor does it skip approvals its creator has to wait for.
+    this.store.run("UPDATE agent_approval_settings SET mode=(SELECT mode FROM agent_approval_settings WHERE bot_id=?) WHERE bot_id=? AND EXISTS(SELECT 1 FROM agent_approval_settings WHERE bot_id=?)", creatorId, botId, creatorId);
+    this.ensure(botId);
+    if (data.expertise.length) this.store.run("UPDATE bot_public_profiles SET expertise_json=? WHERE bot_id=?", JSON.stringify(data.expertise), botId);
+    return botId;
+  }
   tool(call: Row, args: Record<string, unknown>) {
     const action = text(args.action, 40);
     const prior = this.store.get("SELECT details_json FROM audit_records WHERE action=? AND entity_id=?", `steward.${action}`, String(call.id));
@@ -606,14 +619,7 @@ export class AgentModule {
       const name = text(args.name, 80), instructions = optionalText(args.instructions, 8000);
       const expertise = Array.isArray(args.expertise) ? [...new Set(args.expertise.map((item) => text(item, 80)))] : [];
       return this.store.transaction(() => {
-        const botId = this.store.createBot(name, instructions);
-        // A new Agent never receives more capabilities than the Agent that created it.
-        const creator = this.store.get("SELECT * FROM bot_policies WHERE bot_id=?", String(call.bot_id));
-        const granted = creator ? policyTools(creator) : [];
-        const inheritDefaults = creator && JSON.parse(String(creator.policy_json)).inheritDefaults === true;
-        this.store.run("UPDATE bot_policies SET policy_json=? WHERE bot_id=?", JSON.stringify({ tools: actions.filter((tool) => granted.includes(tool)), ...(inheritDefaults ? { inheritDefaults: true } : {}) }), botId);
-        this.ensure(botId);
-        if (expertise.length) this.store.run("UPDATE bot_public_profiles SET expertise_json=? WHERE bot_id=?", JSON.stringify(expertise), botId);
+        const botId = this.recruit(String(call.bot_id), { name, instructions, expertise });
         const result = { created: true, botId, name, instructions, expertise };
         this.store.audit("steward.agent.create", "tool_call", String(call.id), { byBotId: call.bot_id, botId, result });
         this.publish(String(call.bot_id), "system", "activity", `已招募新同伴：${name}`, `steward-create:${call.id}`, call.task_id);
@@ -666,7 +672,10 @@ export class AgentModule {
     this.store.run("UPDATE agent_topic_inputs SET status='cancelled' WHERE bot_id=? AND status='pending'",botId);
     this.store.run("UPDATE routine_occurrences SET status='cancelled',reason=?,retry_at=NULL,finished_at=? WHERE status='retrying' AND routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)", reason, now(), botId);
     // Finished jobs keep their outcome; only open ones (running, waiting for an answer, blocked...) are stopped.
-    for (const job of this.jobs?.openFor(botId) ?? []) this.jobs?.stop(job.id, reason);
+    // Read before their split closes: a part waiting for a device counts as history from then on.
+    const open = this.jobs?.openFor(botId) ?? [];
+    this.jobs?.closeSplits(botId);
+    for (const job of open) this.jobs?.stop(job.id, reason);
     for (const task of this.store.all("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL ORDER BY created_at", botId)) this.runtime.cancel(String(task.id), reason);
     this.runtime.changed();
     return { stopped: true };
@@ -706,6 +715,11 @@ export class AgentModule {
     return this.store.all("SELECT content FROM transcript WHERE task_id=? AND source_key LIKE 'image:%' ORDER BY created_at,rowid", taskId).map((row) => String(row.content))
       .filter((content) => ![...content.matchAll(/\/api\/attachments\/([\w-]+)/g)].some((match) => text.includes(match[0])));
   }
+  /** The last page a background run drew with html.render, delivered with its report so the user sees it in the chat. */
+  reportPage(taskId: string): string[] {
+    const row = this.store.get("SELECT content FROM transcript WHERE task_id=? AND source_key LIKE 'html:%' ORDER BY created_at DESC,rowid DESC LIMIT 1", taskId);
+    return row ? [String(row.content)] : [];
+  }
   /** Publishes a background run's report once and binds the attachments it shows to it, so attachment authorization works. Returns the message id. */
   publishReport(botId: string, role: string, kind: string, content: string, source: string, taskId: string): string | undefined {
     return this.store.transaction(() => {
@@ -728,6 +742,9 @@ export class AgentModule {
       const detail = link.result ? JSON.parse(String(link.result)).result : "任务已取消";
       const result = link.status === "failed" ? publicModelFailure(String(detail ?? "")) : detail;
       this.publish(sender, "peer", "result", String(result ?? "任务已结束"), `a2a-returned:${link.id}`, link.parent_task_id, receiver, Number(link.finished_at));
+      // What the peer drew belongs in the chat the user asked in, not only in the peer's own.
+      if (link.status === "succeeded" && link.child_task_id && !this.runtime.isExternalTask(String(link.parent_task_id ?? ""))) for (const page of this.reportPage(String(link.child_task_id)))
+        this.publish(sender, "assistant", "message", page, `a2a-page:${link.id}`, link.parent_task_id, null, Number(link.finished_at));
       this.publish(receiver, link.status === "succeeded" ? "assistant" : "system", link.status === "succeeded" ? "result" : "error", String(result ?? "任务已结束"), `a2a-replied:${link.id}`, link.child_task_id, null, Number(link.finished_at));
     }
   }
@@ -740,7 +757,7 @@ export class AgentModule {
     if (!this.store.get("SELECT 1 FROM bots WHERE id=? AND status='active' AND id NOT IN (SELECT bot_id FROM external_bots)", botId)) return undefined;
     if (
       this.store.get("SELECT 1 FROM agent_jobs WHERE origin_task_id=? LIMIT 1", taskId)
-      || this.store.get("SELECT 1 FROM tool_calls WHERE task_id=? AND tool_name='job.start' AND status IN ('ready','executing','succeeded') LIMIT 1", taskId)
+      || this.store.get("SELECT 1 FROM tool_calls WHERE task_id=? AND tool_name IN ('job.start','job.split') AND status IN ('ready','executing','succeeded') LIMIT 1", taskId)
     ) return undefined;
     const count = Number(
       this.store.get(
@@ -948,6 +965,12 @@ export class AgentModule {
         const row = jobId ? this.store.get("SELECT title FROM agent_jobs WHERE id=?", String(jobId)) : undefined;
         if (row) projected = { ...projected, job_id: jobId, job_title: row.title, ...(job[1] === "report" ? { job_state: report!.state } : {}) };
       }
+      if (String(message.source_key).startsWith("job-split:") && message.content !== "[已遗忘]") {
+        const split = this.jobs?.splitView(String(message.source_key).slice("job-split:".length));
+        if (split) projected = { ...projected, split };
+      }
+      const kept = /^job-keep:([^:]+)/.exec(String(message.source_key))?.[1];
+      if (kept) projected = { ...projected, kept_bot_id: kept };
       const dispatch = /^cli-dispatch(?:-(start|accepted|cancelled|question|recovery|approval|escalated))?:([^:]+)/.exec(String(message.source_key));
       if (dispatch) {
         const row = this.store.get(`SELECT d.id,d.session_key,d.title,d.status,d.result_reason,${decisionColumns} FROM bot_cli_dispatches d WHERE d.id=?`, dispatch[2]);
