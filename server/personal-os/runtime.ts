@@ -6,7 +6,7 @@ import { mkdirSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts";
-import { executionOrigin } from "./group-dispatch.ts";
+import { executionOrigin, isDiscussion } from "./group-dispatch.ts";
 import { groupActions } from "../../shared/personal-groups.ts";
 import { MemoryModule } from "./memory.ts";
 import { ProjectionStore } from "./projection.ts";
@@ -612,7 +612,8 @@ export class TaskRuntime {
     const openingGap = this.episodes.openingGap(taskId);
     const prepared = getPreparedHandover(this.store, String(task.conversation_id));
     const taskInputIds = this.store.all("SELECT id FROM conversation_inputs WHERE task_id=?", taskId).map(input => String(input.id));
-    const extensionPaths = discoverPiExtensionPaths(this.store.dir, this.piExtensionPaths);
+    // Third-party Pi extensions execute in the worker, outside the broker's group tool guard.
+    const extensionPaths = isDiscussion(this.store, taskId) ? [] : discoverPiExtensionPaths(this.store.dir, this.piExtensionPaths);
     const cal = this.store.calibration.state(scope);
     const config: WorkerConfig = {
       taskId, taskInputIds, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model,
@@ -1184,6 +1185,8 @@ export class TaskRuntime {
     const peerStatus = { directory_version: others[0]?.directory_version ?? allDirectory[0]?.directory_version ?? null, peers: others.map((peer) => ({ id: peer.id, availability: peer.availability })) };
     // The origin of a conversation's tasks never changes, so the role block keeps the cached prefix stable.
     const group = this.groupPrompt?.(taskId);
+    if (group && isDiscussion(this.store, taskId))
+      return { systemPrompt: [JSON.stringify(profile), group].join("\n"), volatilePrompt: "" };
     if (group) return { systemPrompt: [group, SECRET_SYSTEM_RULE, JSON.stringify(profile),
       commonToolPrompt(allDirectory.find(peer => peer.id === bot.id)?.capabilities ?? [], "group")].join("\n"), volatilePrompt: "" };
     // A descendant has no delivery of its own. A recall or working note cached

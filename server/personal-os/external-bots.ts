@@ -1031,7 +1031,7 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
     );
     if (!member) throw new IdentityError(403, "无权访问此群聊");
     const rows = this.store.all(
-      `SELECT m.id,m.seq,m.sender_id,m.author,m.content,m.created_at,m.mentions,m.note,
+      `SELECT m.id,m.seq,m.group_id,m.sender_id,m.author,m.content,m.created_at,m.mentions,m.note,m.quote_id,m.route,
               d.id delivery_id,d.stage
        FROM group_messages m LEFT JOIN group_deliveries d ON d.message_id=m.id AND d.bot_id=?
          AND d.status='running' AND d.external_unread=1
@@ -1065,7 +1065,8 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
         return {
           seq: Number(row.seq), createdAt: Number(row.created_at), new: !!row.delivery_id || row.sender_id !== botId,
           text: row.stage === "return" ? this.groups.returnMaterial(row.id) + "\n" + row.content
-            : row.stage === "fallback" ? row.note + "\n" + row.content : String(row.content),
+            : row.stage === "fallback" ? row.note + "\n" + row.content
+            : row.delivery_id ? this.groups.externalMaterial(row, botId) : String(row.content),
           mentions: JSON.parse(String(row.mentions)), deliveryId: row.delivery_id,
           ...(files.length ? { attachments: files } : {}),
           author: row.sender_id ? { id: String(row.sender_id), name: String(row.author), human: false, you: row.sender_id === botId }

@@ -64,6 +64,177 @@ function fixture() {
 
 const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
 
+describe("owner group discussions", () => {
+  function discussion() {
+    const f = fixture(), groupId = f.groupId, c = f.store.createBot("工程", "评估工期。兼顾部署。");
+    f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, c], rules: { angles: { [f.a]: "核对证据" } } });
+    const ask = (fields: Record<string, unknown> = {}) =>
+      f.mutate("send", { groupId, content: "试试周报？", discuss: "opinion", ...fields });
+    const again = (quoteId: string) => ask({ quoteId, content: "再碰一轮", discuss: "respond" });
+    const summary = (message: string) => String(f.store.get(
+      "SELECT task_id FROM group_deliveries WHERE message_id=? AND stage='summary'", message)?.task_id ?? "");
+    const objective = (task: string) => String(f.store.get("SELECT objective FROM tasks WHERE id=?", task)?.objective);
+    return { ...f, c, ask, again, summary, objective };
+  }
+
+  it("keeps sparse overrides, validates membership and falls back to the first sentence", async () => {
+    const f = discussion(), groupId = f.groupId;
+    const patch = (angles: unknown, version = 2) => f.mutate("update", { groupId, version, rules: { angles } });
+    const stored = () => JSON.parse(String(f.store.get("SELECT rules FROM native_groups WHERE id=?", groupId)!.rules));
+    expect(stored()).toEqual({ angles: { [f.a]: "核对证据" } });
+    for (const angles of [[], null, { stranger: "用户" }, { [f.c]: 42 }, { [f.c]: "字".repeat(41) }])
+      expect(() => patch(angles)).toThrow();
+    patch({ [f.c]: "算成本" });
+    expect(stored().angles).toEqual({ [f.a]: "核对证据", [f.c]: "算成本" });
+    patch({ [f.c]: "" }, 3);
+    f.mutate("update-defaults", { version: 1, rules: { history: 17, instructions: "继续继承" } });
+    expect(f.history().group).toMatchObject({ inheritsRules: true, rules: { history: 17, instructions: "继续继承" } });
+    const round = f.ask();
+    await drain();
+    expect(f.service.prompt(f.deliveryTask(round.id, f.c))).toContain("只从「评估工期」");
+    expect(f.service.prompt(f.deliveryTask(round.id, f.a))).toContain("只从「核对证据」");
+    f.mutate("update", { groupId, version: 4, memberIds: [f.b, f.c] });
+    expect(stored()).toEqual({});
+    expect(f.history().group.rules.angles).toEqual({});
+  });
+
+  it("uses only explicit mentions, rejects invalid requests and never turns an ordinary quote into a round", () => {
+    const f = discussion(), groupId = f.groupId, clientId = randomUUID();
+    const fields = { mentions: [f.c, f.c], clientId };
+    expect(f.ask(fields)).toEqual(f.ask(fields));
+    expect(f.history().deliveries.map(d => [d.stage, d.botId])).toEqual([["opinion", f.c], ["summary", f.b]]);
+    expect(() => f.ask({ discuss: "invented" })).toThrow();
+    expect(() => f.ask({ mentions: ["left"] })).toThrow();
+    expect(() => f.again(f.send("普通消息").id)).toThrow();
+    expect(() => f.service.handle("send", { groupId, clientId: randomUUID(), discuss: "opinion", content: "讨论" },
+      { ...f.actor, bot: f.c })).toThrow(/仅主人/);
+    f.mutate("update", { groupId, version: 2, memberIds: [f.b] });
+    expect(() => f.ask()).toThrow(/发言/);
+    f.mutate("update", { groupId, version: 3, memberIds: [] });
+    expect(() => f.ask()).toThrow(/负责助手/);
+  });
+
+  it("delivers each opinion immediately, permits one response round and preserves a long quote on assignment", async () => {
+    const f = discussion(), groupId = f.groupId;
+    const check = (task: string, action: string, extra = {}) => f.service.checkToolScope(task, action, { groupId, ...extra });
+    const readOnly = (task: string) => {
+      for (const action of ["cli.start", "cli.send", "job.start", "agent.delegate", "group.send", "group.update",
+        "device.exec", "device.linux_command", "device.computer", "todo.save", "memory.write", "connector.call", "unknown"])
+        expect(() => check(task, action)).toThrow(/只讨论/);
+      expect(() => check(task, "web.fetch", { method: "POST" })).toThrow(/只讨论/);
+      for (const action of ["web.fetch", "group.history", "group.file", "tool.search"])
+        expect(() => check(task, action)).not.toThrow();
+    };
+    const first = f.ask();
+    await drain();
+    expect(f.history().messages[0].discuss).toBe("opinion");
+    expect(f.history().deliveries.map(d => d.botId)).toEqual([f.a, f.c, f.b]);
+    readOnly(f.deliveryTask(first.id, f.a));
+    f.finish(f.deliveryTask(first.id, f.c), "能做");
+    await drain();
+    expect(f.history().messages.at(-1)?.part).toBe("opinion");
+    expect(f.summary(first.id)).toBe("");
+    f.finish(f.deliveryTask(first.id, f.a), "样本还少");
+    await drain();
+    readOnly(f.summary(first.id));
+    expect(f.objective(f.summary(first.id))).toContain("能做");
+    expect(f.service.prompt(f.summary(first.id))).toContain("没谈拢");
+    const conclusion = "**先试一周**" + "材料".repeat(1700) + "末尾";
+    f.finish(f.summary(first.id), conclusion);
+    const closing = f.history().messages.at(-1)!;
+    expect(closing.part).toBe("summary");
+    const second = f.again(closing.id);
+    expect(f.again(closing.id)).toEqual(second);
+    await drain();
+    expect(f.history().messages.at(-1)?.discuss).toBe("respond");
+    for (const bot of [f.a, f.c]) {
+      const task = f.deliveryTask(second.id, bot);
+      readOnly(task);
+      for (const text of ["能做", "样本还少", conclusion]) expect(f.objective(task)).toContain(text);
+      f.finish(task, "赞成试用");
+    }
+    await drain();
+    expect(f.history().messages.at(-1)?.part).toBe("respond");
+    f.finish(f.summary(second.id), "试用一周");
+    expect(() => f.again(f.history().messages.at(-1)!.id)).toThrow();
+    expect(f.history().deliveries.filter(d => d.stage === "summary")).toHaveLength(2);
+    const job = f.mutate("send", { groupId, quoteId: closing.id, content: "就按这个做，做完告诉我", mentions: [f.c] });
+    await drain();
+    const assigned = f.deliveryTask(job.id, f.c);
+    expect(f.objective(assigned)).toContain(conclusion);
+    expect(f.service.prompt(assigned)).toContain("写代码");
+    expect(() => check(assigned, "group.send")).not.toThrow();
+    expect(() => check(assigned, "cli.start")).toThrow(/负责助手/);
+  });
+
+  it.each(["failed", "left", "timeout"])("summarizes without %s speakers and excludes them from follow-up", async mode => {
+    const f = discussion(), groupId = f.groupId;
+    const other = mode === "timeout" ? f.external("dot") : f.c;
+    if (mode === "timeout") f.mutate("update", { groupId, version: 2, memberIds: [f.b, f.a, other] });
+    const round = f.ask();
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "可以试");
+    if (mode === "failed") f.finish(f.deliveryTask(round.id, other), "出错", "failed");
+    if (mode === "left") f.mutate("update", { groupId, version: 2, memberIds: [f.b, f.a] });
+    if (mode === "timeout") f.service.expireExternalDeliveries(-1);
+    await drain();
+    expect(f.objective(f.summary(round.id))).toContain(mode === "timeout" ? "缺席：dot" : "缺席：工程");
+    f.finish(f.summary(round.id), "试一下");
+    const next = f.again(f.history().messages.at(-1)!.id);
+    expect(f.history().deliveries.filter(d => d.messageId === next.id).map(d => d.botId)).toEqual([f.a, f.b]);
+  });
+
+  it("transfers waiting summaries on retirement and keeps prior replies from departed speakers as context only", async () => {
+    const f = discussion(), groupId = f.groupId, round = f.ask();
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.c), "工程建议");
+    f.service.retireLead(f.b);
+    f.store.run("UPDATE bots SET status='archived' WHERE id=?", f.b);
+    f.finish(f.deliveryTask(round.id, f.a), "研究建议");
+    await drain();
+    expect(f.history().deliveries.at(-1)).toMatchObject({ botId: f.a, stage: "summary" });
+    f.finish(f.summary(round.id), "综合结论");
+    f.mutate("update", { groupId, version: f.history().group.version, memberIds: [f.a] });
+    const second = f.again(f.history().messages.at(-1)!.id);
+    await drain();
+    expect(f.deliveryTask(second.id, f.c)).toBe("");
+    expect(f.objective(f.deliveryTask(second.id, f.a))).toContain("工程建议");
+  });
+
+  it("reopens a summary on retry after all failed and fences the old lead's late result", async () => {
+    const f = discussion(), groupId = f.groupId, round = f.ask({ mentions: [f.a] });
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "失败", "failed");
+    await drain();
+    expect(f.history().deliveries.at(-1)?.status).toBe("stopped");
+    f.mutate("retry", { groupId, messageId: round.id, deliveryId: f.history().deliveries[0].id });
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "有依据");
+    await drain();
+    const old = f.summary(round.id);
+    f.mutate("update", { groupId, version: 2, memberIds: [f.c, f.a], leadId: f.c });
+    f.finish(old, "迟到");
+    await drain();
+    expect(f.history().deliveries.at(-1)).toMatchObject({ botId: f.c, stage: "summary" });
+    expect(f.summary(round.id)).not.toBe(old);
+    f.finish(f.summary(round.id), "收到");
+    expect(f.history().messages.filter(m => m.part === "summary").map(m => m.content)).toEqual(["收到"]);
+  });
+
+  it.each(["stop", "archive"])("does not resume after %s", async action => {
+    const f = discussion(), groupId = f.groupId, round = f.ask();
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "可以试");
+    if (action === "stop") f.mutate("stop", { groupId, messageId: round.id });
+    else f.mutate("update", { groupId, version: 2, archived: true });
+    f.finish(f.deliveryTask(round.id, f.c), "迟到");
+    f.service.recover();
+    await drain();
+    expect(f.history().deliveries.map(d => d.status)).toEqual(["done", "stopped", "stopped"]);
+    expect(f.history().messages.map(m => m.content)).toEqual(["试试周报？", "可以试"]);
+  });
+});
+
 describe("native group routing", () => {
   it("serializes a pair across recovery, isolates other pairs and gives retries fresh task IDs", async () => {
     const f = fixture();
@@ -389,6 +560,7 @@ describe("native group routing", () => {
       "SELECT t.objective FROM group_deliveries d JOIN tasks t ON t.id=d.task_id WHERE d.stage='summary'",
     );
     expect(summary?.objective).toContain("研究意见");
+    expect(f.history().messages.every(m => !m.discuss && !m.part)).toBe(true);
     f.service.recover();
     expect(f.history().deliveries.filter((d) => d.stage === "summary")).toHaveLength(1);
   });
