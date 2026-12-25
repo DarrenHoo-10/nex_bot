@@ -38,6 +38,7 @@ function state(card: Card) {
 }
 
 function current(card: Card) {
+  if (card.endedAt !== null || card.question || card.status === "reviewing") return card.members[0];
   const step = card.steps?.findLast(s => s.state === "active" || s.state === "waiting");
   return card.members.find(m => m.name === step?.member) ?? card.members.find(m => m.status === "failed") ?? card.members[0];
 }
@@ -108,9 +109,12 @@ export class DispatchStatusReader {
       const progress = card.steps?.findLast(s => s.member === m.name);
       const phase = m.reviewRound ? `审查第${m.reviewRound}轮` : `第${m.round}轮`;
       const waiting = card.question ? line(card.question) : card.requests.length ? `等用户${card.requests.length}项` : line(m.activity);
-      const head = `${card.id} ${source}${line(card.title).slice(0, 10)} ${state(card)} ${this.offline(m) ? "离线 " : ""}${ago(m, at)} ${m.engine} ${phase}${progress?.label ?? roles[m.status]}`;
-      const entry = `${head} ${waiting}`.slice(0, Math.floor(380 / selected.length));
-      if (JSON.stringify([...lines, entry]).length <= 400) lines.push(entry);
+      const head = `${card.id} ${source}${Array.from(line(card.title)).slice(0, 10).join("")} ${state(card)} ${this.offline(m) || this.offline(card.members[0]) ? "离线 " : ""}${ago(m, at)} ${m.engine} ${phase}${progress?.label ?? roles[m.status]}`;
+      const remaining = selected.length - lines.length;
+      const budget = Math.floor((400 - JSON.stringify(lines).length) / remaining) - 3;
+      const text = Array.from(`${head} ${waiting}`).slice(0, budget);
+      while (text.length && JSON.stringify(text.join("")).length > budget + 2) text.pop();
+      lines.push(text.join(""));
     }
     return lines;
   }
@@ -122,7 +126,7 @@ export class DispatchStatusReader {
     for (const { card, source } of snapshots.slice(0, 5)) {
       const focus = current(card);
       const members = detail ? card.members.slice(0, 8) : [focus];
-      if (members.length < card.members.length) result.truncated = true;
+      if (members.length < card.members.length || (card.question?.length ?? 0) > 60) result.truncated = true;
       const entry = {
         dispatchId: card.id, key: card.members[0].sessionKey, title: line(card.title), ...(source && { source }),
         status: state(card), startedAt: card.createdAt,
@@ -138,7 +142,7 @@ export class DispatchStatusReader {
         members: members.map(m => ({
           name: line(m.name), role: line(m.role), engine: m.engine, status: roles[m.status], round: m.round,
           activity: line(m.activity), seen: ago(m, at), ...(this.offline(m) && { offline: true }),
-          ...(m.phase && { phase: m.phase, reviewRound: m.reviewRound, reviewRounds: m.reviewRounds }),
+          ...(m.phase && { reviewPhase: m.phase, reviewRound: m.reviewRound, reviewRounds: m.reviewRounds }),
           ...(m.findings !== undefined && { lastReportedFindings: m.findings }),
         })),
       };

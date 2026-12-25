@@ -1,4 +1,4 @@
-import { BOT_DECISION_MAX } from "../../../shared/bot-collaboration.ts";
+import { BOT_DECISION_MAX, type BotCollaborationDecision } from "../../../shared/bot-collaboration.ts";
 import type { AskOption } from "../../../shared/task-asks.ts";
 import { IdentityError } from "../identity-provider.ts";
 import { hash, id, now, text, type CoreStore, type Row } from "../store.ts";
@@ -31,8 +31,10 @@ export function decisionView(row: Row) {
 }
 
 export function decideDispatch(store: CoreStore, data: Record<string, unknown>, session: string,
-  agents: Pick<AgentModule, "send">, jobs: Pick<JobModule, "input">, groups: Pick<GroupChats, "handle">) {
-  const dispatchId = text(data.id, 128), questionId = text(data.questionId, 128), answer = text(data.answer, BOT_DECISION_MAX);
+  agents: Pick<AgentModule, "send" | "active">, jobs: Pick<JobModule, "input">, groups: Pick<GroupChats, "handle">) {
+  const { id: dispatchId, questionId, answer }: BotCollaborationDecision = {
+    id: text(data.id, 128), questionId: text(data.questionId, 128), answer: text(data.answer, BOT_DECISION_MAX),
+  };
   return store.transaction(() => {
     const row = store.get(`SELECT d.*, ${decisionColumns} FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
       WHERE d.id=? AND b.workspace_id=? AND b.owner_user_id=? AND b.status='active'`, dispatchId, store.workspace, store.owner);
@@ -58,8 +60,14 @@ export function decideDispatch(store: CoreStore, data: Record<string, unknown>, 
       else if (store.get("SELECT 1 FROM agent_topics WHERE conversation_id=? AND bot_id=?", conversation, bot)) {
         ref = agents.send(bot, content, clientId, session, { conversationId: String(conversation) }).taskId ?? clientId;
       } else {
-        if (conversation && !store.get("SELECT 1 FROM assistant_conversations WHERE bot_id=? AND conversation_id=?", bot, conversation)
-          && !store.get("SELECT 1 FROM a2a_messages a JOIN tasks t ON t.id=a.child_task_id WHERE t.conversation_id=? AND t.bot_id=?", conversation, bot)) throw conflict;
+        // As for dispatch collection, a delegated child has no owner inbox of
+        // its own. Its Bot receives the decision in its main conversation.
+        if (conversation && !store.get("SELECT 1 FROM a2a_messages WHERE child_conversation_id=? AND receiver_bot_id=?", conversation, bot)) {
+          const active = agents.active(bot);
+          if ((active && active.conversation_id !== conversation) || !store.get(`SELECT 1 FROM assistant_conversations a
+            JOIN conversations c ON c.id=a.conversation_id AND c.status='open'
+            WHERE a.bot_id=? AND a.conversation_id=?`, bot, conversation)) throw conflict;
+        }
         ref = agents.send(bot, content, clientId, session).taskId;
       }
     }

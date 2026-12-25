@@ -1124,8 +1124,12 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     }
   });
 
-  async function singleRound() {
-    const { f, dev, leadRef } = await launchFixture();
+  async function singleRound(dispatch = false) {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    if (dispatch) {
+      const bot_id = f.app.store.createBot("带队");
+      await f.app.botLinks.send({ bot_id, task_id: null }, leadKey, { title: "协作", text: "实现" }, async () => {});
+    }
     const { cliTeams: teams, store } = f.app;
     const { worker, runId } = (await dev.teamCall(leadRef, "start", { ...gated, reviewRounds: 1 })).data;
     const gate = () => store.get("SELECT * FROM cli_team_reviews WHERE run_id=?", runId)!;
@@ -1187,6 +1191,30 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(gate().phase).toBe("needs_decision");
     expect((await decide("accept")).ok).toBe(true);
     expect(gate().phase).toBe("accepted");
+  });
+
+  it("projects a first-round pass independently of dispatch acceptance", async () => {
+    const { f, sends, report } = await singleRound(true);
+    await report(0);
+    await until(() => sends(1) === 1);
+    await report(1, { verdict: "pass" });
+    const { store, cliHub, cliTeams } = f.app;
+    const card = readBotCollaborations(store, cliHub, cliTeams).collaborations[0];
+    expect(card.steps?.at(-1)).toMatchObject({ kind: "review", label: "通过" });
+    expect(card.status).toBe("running");
+  });
+
+  it("retains the old reviewer's findings when another engine takes over", async () => {
+    const { f, sends, report, decide } = await singleRound(true);
+    await report(0);
+    await until(() => sends(1) === 1);
+    const previous = await report(1, { verdict: "fail", findings: issues });
+    expect((await decide("extend", { review: "claude" })).ok).toBe(true);
+    await until(() => sends(2) === 1);
+    const { store, cliHub, cliTeams } = f.app;
+    const steps = readBotCollaborations(store, cliHub, cliTeams).collaborations[0].steps!;
+    expect(steps.find(s => s.id === previous)).toMatchObject({ engine: "codex", label: "提了 6 处" });
+    expect(steps.at(-1)).toMatchObject({ engine: "claude", label: "复查中" });
   });
 
   it("replaces the reviewer atomically, handles quota errors and limits extensions across replacements", async () => {

@@ -2266,7 +2266,7 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
         -- Retain 100–102 and their unrelated tables and columns from the fixture.
         ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
         ${undoGroupDispatch}
-        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105);
+        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105,137);
       `);
       preStore.db.exec(preMergeBotLinkSchema);
       preStore.insert("schema_migrations", { version: 97, checksum: hash(preMergeBotLinkSchema), applied_at: at });

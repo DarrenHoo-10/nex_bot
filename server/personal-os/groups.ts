@@ -507,6 +507,7 @@ export class GroupChats {
     const conversations = `SELECT conversation_id FROM tasks WHERE id IN (${tasks})`;
     const redacted = "[群已解散]";
     this.store.run(`UPDATE bot_cli_dispatches SET title=?,question=NULL,result_text=NULL,result_error=NULL,
+      question_id=NULL,options_json=NULL,answered_id=NULL,answer_text=NULL,answer_at=NULL,answer_ref=NULL,
       git_base=NULL,done_when_json='[]',checks_json='[]' WHERE group_id=?`, redacted, group);
     this.store.run(`DELETE FROM task_recall WHERE task_id IN (${tasks})`, group);
     this.store.run(
@@ -986,7 +987,7 @@ export class GroupChats {
           || (d.stage === "return" && this.store.get("SELECT 1 FROM tasks WHERE id=? AND conversation_id=?", message.source_task, conversation));
         const sender = message.sender_id ? "Bot " + message.author : "主人";
         const material = [repeated ? "接续群消息 " + message.id : `发言人 ${sender}，消息 ID ${message.id}\n${message.content}`];
-        const decision = !message.sender_id && message.quote_id && this.store.get(`SELECT id,session_key,question FROM bot_cli_dispatches
+        const decision = !message.sender_id && message.quote_id && this.store.get(`SELECT id AS dispatchId,session_key AS key,question FROM bot_cli_dispatches
           WHERE group_id=? AND group_message_id=? AND bot_id=? AND answer_ref=? AND status='needs_user'`,
           group.id, message.quote_id, d.bot_id, message.id);
         if (decision) material.unshift(`主人答复了派活问题（仅供内部参考）：${JSON.stringify(decision)}。用 cli.send 带 dispatchId 和 key、不带 title 继续。`);

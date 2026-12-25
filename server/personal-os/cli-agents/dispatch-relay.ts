@@ -39,6 +39,7 @@ export function relayData(store: CoreStore, groups: Map<string, Row[]>) {
     }
     if (!mail.payload) continue;
     const payload = JSON.parse(String(mail.payload));
+    if (!payload || typeof payload !== "object") continue;
     if (mail.type === "report") {
       // Older mail lacks an assignment ID. A lone report is unambiguous only with one reported attempt.
       const matches = assignments.get(worker)?.filter(a => a.assignment_status === "reported");
@@ -77,8 +78,9 @@ export function dispatchRelay(store: CoreStore, data: Relay, row: Row, workers: 
     const key = String(w.id), member = String(w.name);
     const attempts = data.assignments.get(key) ?? [];
     const task = data.tasks.get(key);
-    const reviewer = w.reviewer === w.id || !!w.review_replaced_by || /审查|复审|review/i.test(String(w.role || task?.role || ""));
-    const coding = /实现|开发|编程|写代码|implement|coding/i.test(String(w.role || task?.role || ""));
+    const role = String(w.role || task?.role || "");
+    const reviewer = w.reviewer === w.id || !!w.review_replaced_by || /审查|复审|review/i.test(role);
+    const coding = /实现|开发|编程|写代码|implement|coding/i.test(role) || (!role && w.title === "实现");
     const live = !ended && isRunLive(w.run_status as CliTeamRunStatus);
     if (live && !next && !w.review_replaced_by) {
       const planned = task?.status === "waiting" || task?.status === "ready";
@@ -88,7 +90,7 @@ export function dispatchRelay(store: CoreStore, data: Relay, row: Row, workers: 
         if (action) next = Array.from(`${member} ${action}`).slice(0, 40).join("");
       }
     }
-    for (const a of attempts) {
+    for (const a of attempts.toReversed()) {
       const report = reportFor(store, data, a);
       const open = ["starting", "running", "unknown"].includes(String(a.assignment_status));
       const state: Step["state"] = a.assignment_status === "failed" || report?.outcome === "failed"
@@ -96,8 +98,9 @@ export function dispatchRelay(store: CoreStore, data: Relay, row: Row, workers: 
         : a.assignment_status === "stopped" || (open && !live) ? "stopped"
         : !open ? "done" : members.get(member)?.status === "waiting" ? "waiting" : "active";
       const review = reviewer || report?.phase === "reviewing" || report?.cardKind === "review";
-      const fix = !review && (report?.phase === "fixing" || (a.followup && w.implementer === w.id));
-      const repeat = !!a.followup || Number(report?.round ?? w.review_round) > 1;
+      const fix = !review && (report?.phase === "fixing" || (a.followup && w.implementer === w.id)
+        || /^(修改|修复|fix)$/i.test(role));
+      const repeat = !!a.followup || /复审|复查/.test(role) || Number(report?.round ?? w.review_round) > 1;
       const count = Array.isArray(report?.findings) ? report.findings.length : Array.isArray(report?.findingCounts)
         ? report.findingCounts.reduce((n, entry) => n + Number(entry.count), 0) : 0;
       const active = review ? repeat ? "复查中" : "审查中" : fix ? "在改" : coding ? "在写" : "在做";
@@ -119,11 +122,12 @@ export function dispatchRelay(store: CoreStore, data: Relay, row: Row, workers: 
     }
   }
   const reworks: { round: number; at: number; previous?: number; reason?: string }[] = JSON.parse(String(row.relay_json ?? "[]"));
-  const solo = !steps.length;
+  const solo = !steps.length && (row.status !== "reviewing" || !!row.result_at);
   const rounds = [...(solo && (!row.rework_count || reworks[0]?.round === 1) ? [{ round: 0, at: Number(row.created_at) }] : []), ...reworks];
   for (const turn of rounds) {
     const following = reworks.find(r => r.round === turn.round + 1);
-    const result = following ? following.previous : row.status !== "running" ? row.result_at : null;
+    const result = following ? following.previous
+      : row.status !== "running" && Number(row.result_at) >= Number(row.sent_at) ? row.result_at : null;
     const reason = following ? following.reason : row.result_reason;
     const state = result && reason === "error" ? "failed" : row.status === "cancelled" && !following || result && reason === "interrupted" ? "stopped"
       : following || result || row.status === "accepted" ? "done" : lead.status === "waiting" ? "waiting" : "active";

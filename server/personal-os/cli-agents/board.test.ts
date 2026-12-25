@@ -1249,6 +1249,12 @@ describe("Bot collaborations", () => {
     expect(summary("`code`。 ，无新增依赖。导出 `fn`，满足条件！已通过复审。另有建议")).toBe("已通过复审");
     expect(summary("只剩 `fn`。检查，，遇到问题？/repo/ui.ts")).toBe("review");
     expect(open.changes).toEqual({ files: 3, additions: 11, deletions: 2 });
+    for (const [id, worker, start] of [["first", "z", 1], ["parallel", "a", 2]] as const) {
+      insertTask(store, { ...stamp, runId: "run1", id, workerId: worker, status: "succeeded", title: "跟进", rounds: 1 });
+      store.insert("cli_team_dispatches", { id, worker_id: worker, task_id: id, status: "reported", created_at: NOW + start,
+        updated_at: NOW + 3, settled_at: NOW + 3 });
+    }
+    expect(read()[0].steps).toMatchObject([{ id: "first", label: "写好了" }, { id: "parallel", parallel: true, label: "做完了" }]);
     expect(git).not.toHaveBeenCalled();
     expect(items).not.toHaveBeenCalled();
     expect(() => teams.assertBotTeam("dev-1", "claude", [], writer)).toThrow("工人");
