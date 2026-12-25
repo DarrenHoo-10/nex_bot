@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createPersonalApp } from "../index.ts";
-import { CoreStore } from "../store.ts";
+import { CoreStore, hash } from "../store.ts";
 import { readBoard } from "./board.ts";
 import { readBotCollaborations } from "./bot-collaborations.ts";
 import { decideDispatch } from "./dispatch-decision.ts";
@@ -164,6 +164,27 @@ it("notifies a worker only after the answer receipt commits, never on rollback",
   store.db.exec("DROP TRIGGER reject_answer");
   decide(choice);
   expect(notify).toHaveBeenCalledExactlyOnceWith(main.conversationId, main.taskId);
+});
+
+it("keeps a committed answer successful and runs later callbacks if a notification throws", async () => {
+  const { app, store, ask, decide, cards } = await fixture();
+  const choice = await ask("notify");
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const notify = vi.spyOn(app.runtime, "notifyAcceptedInput");
+  const last = vi.fn();
+  try {
+    const result = store.transaction(() => {
+      store.afterCommit(() => { throw new Error("通知失败"); });
+      const receipt = decide(choice);
+      store.afterCommit(last);
+      return receipt;
+    });
+    expect(result).toEqual({ ok: true });
+    expect(cards()[0].answer?.pending).toBe(true);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenCalledOnce();
+    expect(last).toHaveBeenCalledOnce();
+  } finally { warn.mockRestore(); }
 });
 
 it.each(["paused", "needs_reconciliation"])("restores attention while an answer task is %s", async status => {
@@ -341,6 +362,65 @@ it.each(["queued", "running"])("moves a %s group answer without another owner me
   expect(notify).toHaveBeenCalled();
   expect(cards()[0].answer?.pending).toBe(false);
   expect(store.all("SELECT id FROM group_messages WHERE sender_id IS NULL AND content='放行'")).toHaveLength(1);
+});
+
+it.each(["waiting", "queued", "running", "overlap"])("keeps a group answer through a %s consent transfer", async phase => {
+  const { app, store, bot, other, groupId, actor, task, choice, cards, messageId, transfer, delivery } = await groupAnswer();
+  const external = store.createBot("外部");
+  store.insert("external_bots", { bot_id: external, platform: "dot", ...store.scope(), token_hash: hash(randomUUID()),
+    created_at: Date.now(), updated_at: Date.now() });
+  app.groups.handle("update", { groupId, memberIds: [bot, other, external], clientId: randomUUID(),
+    version: store.get("SELECT version FROM native_groups WHERE id=?", groupId)!.version }, actor);
+  app.runtime.finishTask(task, "succeeded", "");
+  await drain();
+  const original = String(delivery().task_id);
+  expect(() => app.groups.checkToolScope(original, "cli.send", { key: choice.key, dispatchId: choice.id })).toThrow(/等主人确认/);
+  const consent = () => app.groups.handle("dispatch-consent", { groupId, allow: true }, actor);
+  const continuation = () => store.get("SELECT * FROM group_deliveries WHERE message_id=? AND stage LIKE 'consent:%'", messageId);
+  if (phase !== "overlap") app.runtime.finishTask(original, "succeeded", "");
+  expect(cards()[0]).toMatchObject({ question: null, answer: { pending: true } });
+  expect(app.botLinks.attentionData().pendingAnswers.has(choice.id)).toBe(true);
+  if (phase !== "waiting") consent();
+  if (phase === "running") await drain();
+  const oldTask = phase === "overlap" ? original : continuation()?.task_id;
+  if (phase === "running") expect(oldTask).toBeTruthy();
+  transfer();
+  if (oldTask) expect(store.get("SELECT status FROM tasks WHERE id=?", oldTask)?.status).toBe("cancelled");
+  expect(cards()[0]).toMatchObject({ botId: other, question: null, answer: { pending: true } });
+  if (phase === "waiting") {
+    expect(store.get("SELECT bot_id FROM group_dispatch_waits WHERE message_id=?", messageId)?.bot_id).toBe(other);
+    expect(continuation()).toBeUndefined();
+    consent();
+  }
+  expect(continuation()).toMatchObject({ bot_id: other, status: "queued", task_id: null });
+  await drain();
+  const resumed = continuation()!;
+  expect(resumed.status).toBe("running");
+  const prompt = String(store.get("SELECT objective FROM tasks WHERE id=?", resumed.task_id)!.objective);
+  for (const part of ["已允许", choice.id, choice.key, "npm 依赖升级", choice.answer]) expect(prompt).toContain(part);
+  expect(prompt).not.toContain("sk-12345");
+  expect(store.all("SELECT id FROM group_deliveries WHERE message_id=? AND status IN ('queued','running')", messageId)).toHaveLength(1);
+  expect(store.all("SELECT id FROM group_messages WHERE sender_id IS NULL AND content='放行'")).toHaveLength(1);
+});
+
+it("drains the old lead's queue when its detached task finally settles", async () => {
+  const { app, bot, store, task, groupId, actor, transfer, delivery } = await groupAnswer();
+  app.runtime.finishTask(task, "succeeded", "");
+  await drain();
+  const oldTask = String(delivery().task_id);
+  vi.spyOn(app.runtime, "cancel").mockImplementationOnce(id => {
+    store.run("UPDATE tasks SET status='cancelling' WHERE id=?", id);
+  });
+  transfer();
+  const next = app.groups.handle("send", { groupId, mentions: [bot], content: "后续问题", clientId: randomUUID() }, actor) as { id: string };
+  const status = () => store.get("SELECT status FROM group_deliveries WHERE message_id=?", next.id)?.status;
+  await drain();
+  expect(status()).toBe("queued");
+  expect(store.get("SELECT id FROM group_deliveries WHERE task_id=?", oldTask)).toBeUndefined();
+  app.runtime.finishTask(oldTask, "cancelled", "群任务已停止");
+  await drain();
+  expect(status()).toBe("running");
+  expect(store.get("SELECT id FROM group_messages WHERE source_task=?", oldTask)).toBeUndefined();
 });
 
 it.each(["stop", "failure"])("refreshes an unstarted group answer on %s and clears it on transfer", async action => {

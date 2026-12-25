@@ -1514,7 +1514,12 @@ CREATE TABLE personal_connector_deliveries (
     this.commitActions = actions;
     let result: T;
     try { result = fn(); this.db.exec("COMMIT"); } catch (error) { this.db.exec("ROLLBACK"); throw error; } finally { this.commitActions = undefined; }
-    for (const action of actions) action();
+    // The write is durable. A notification failure must neither invite a retry
+    // of the committed write nor suppress other notifications.
+    for (const action of actions) {
+      try { action(); }
+      catch (error) { console.warn("After-commit notification failed", error instanceof Error ? error.name : "Unknown error"); }
+    }
     return result;
   }
   /** Nested writes share the outer commit. A rollback discards their notifications. */
