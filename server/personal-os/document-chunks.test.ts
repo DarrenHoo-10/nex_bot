@@ -234,12 +234,13 @@ describe('long-document passage retrieval, permissions, incremental vectors, and
     });
   }, 60_000);
 
-  it('enforces group share scope strictly and revokes visibility immediately on unshare or delete', async () => {
+  it('enforces L1/L2/L3 document access levels strictly in group chats and applies downgrades immediately', async () => {
     const { app, bot } = await createFixture();
     const doc = app.runtime.memory.write(bot, {
       title: '虚构群资料',
       content: '## 列表\n- 虚构测试金句｜有人问今天下不下雨',
       scope: 'workspace',
+      accessLevel: 'L3',
     });
     const docId = String(doc.documentId);
     const groupA = { channel: 'feishu', appId: APP, chatId: GROUP_A };
@@ -252,19 +253,23 @@ describe('long-document passage retrieval, permissions, incremental vectors, and
         query,
       );
 
-    // Unshared -> neither group can find it
+    // L3 (owner-only) -> no group can find it
     expect((await findAsGroup(groupA, '今天下不下雨')).hits).toEqual([]);
     expect((await findAsGroup(groupB, '今天下不下雨')).hits).toEqual([]);
 
-    // Share with group A only
-    setDocumentShare(app.store, { documentId: docId, appId: APP, chatId: GROUP_A, shared: true }, 'app');
+    // L2 (internal / group) -> group chats can find it directly
+    setDocumentShare(app.store, { documentId: docId, accessLevel: 'L2' }, 'app');
     const hitA = await findAsGroup(groupA, '今天下不下雨');
     expect(hitA.hits[0]?.id).toBe(docId);
     expect(hitA.botHits[0]?.excerpt).toContain('虚构测试金句');
-    expect((await findAsGroup(groupB, '今天下不下雨')).hits).toEqual([]);
+    expect((await findAsGroup(groupB, '今天下不下雨')).hits[0]?.id).toBe(docId);
 
-    // Withdraw share -> immediately invisible
-    setDocumentShare(app.store, { documentId: docId, appId: APP, chatId: GROUP_A, shared: false }, 'app');
+    // L1 (everyone) -> group chats can find it
+    setDocumentShare(app.store, { documentId: docId, accessLevel: 'L1' }, 'app');
+    expect((await findAsGroup(groupA, '今天下不下雨')).hits[0]?.id).toBe(docId);
+
+    // Downgrade to L3 -> immediately invisible to groups
+    setDocumentShare(app.store, { documentId: docId, accessLevel: 'L3' }, 'app');
     expect((await findAsGroup(groupA, '今天下不下雨')).hits).toEqual([]);
   }, 60_000);
 
