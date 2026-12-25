@@ -15,6 +15,7 @@ import { policyTools } from './policy.ts';
 import { documentVisibleSql, embeddingHash, poolRows, sourceRow, unpackVector } from './retrieval-index.ts';
 import { RERANK_DOC_TOKENS, RERANK_THRESHOLD, type Retrieval } from './retrieval.ts';
 import {
+  CHUNK_MAX_PER_DOC,
   CHUNK_VECTOR_MIN_SIMILARITY,
   searchDocumentChunks,
   sliceDocument,
@@ -100,6 +101,14 @@ export interface FindCandidate {
   validationBotId?: string;
 }
 
+export interface DocumentChunkMatch {
+  location: string;
+  excerpt: string;
+  startLine?: number;
+  endLine?: number;
+  headingPath?: string;
+}
+
 export interface BotFindHit {
   ref: string;
   title: string;
@@ -108,6 +117,7 @@ export interface BotFindHit {
   conclusion: string;
   location?: string;
   excerpt?: string;
+  matches?: Array<{ location: string; excerpt: string }>;
 }
 
 export type AgentFindHit = WorkspaceMemoryRecallHit & {
@@ -123,6 +133,7 @@ export type AgentFindHit = WorkspaceMemoryRecallHit & {
   startLine?: number;
   endLine?: number;
   headingPath?: string;
+  matches?: DocumentChunkMatch[];
   botId?: string;
   botName?: string;
 };
@@ -141,6 +152,7 @@ export interface MemoryFindHit {
   startLine?: number;
   endLine?: number;
   headingPath?: string;
+  matches?: DocumentChunkMatch[];
   score: number;
   stages: string[];
   version: number;
@@ -1073,12 +1085,16 @@ export async function findMemories(
     ? searchDocumentChunks(store, visibleDocs, trimmed, {
         queryVector: dense?.vectors[0],
         model: dense?.model,
-        maxPerDoc: 3,
+        maxPerDoc: CHUNK_MAX_PER_DOC,
       })
     : [];
+  const chunksByDocKey = new Map<string, ChunkSearchHit[]>();
   const bestChunkByDocKey = new Map<string, ChunkSearchHit>();
   for (const ch of chunkHits) {
     const key = `document:${ch.documentId}`;
+    const list = chunksByDocKey.get(key) ?? [];
+    list.push(ch);
+    chunksByDocKey.set(key, list);
     if (!bestChunkByDocKey.has(key)) bestChunkByDocKey.set(key, ch);
   }
   if (scores[0]) {
@@ -1180,9 +1196,9 @@ export async function findMemories(
     validated.forEach((entry, index) => {
       const fullText = `${entry.doc.title}\n${entry.doc.conclusion}\n${entry.doc.body}`;
       if (!looksSecret(fullText)) {
-        const chunkHit = entry.doc.kind === 'document' ? bestChunkByDocKey.get(entry.doc.key) : undefined;
-        const rerankBody = chunkHit
-          ? `${entry.doc.title}\n${chunkHit.headingPath ? `${chunkHit.headingPath}\n` : ''}${chunkHit.content}`
+        const docChunks = entry.doc.kind === 'document' ? chunksByDocKey.get(entry.doc.key) : undefined;
+        const rerankBody = docChunks?.length
+          ? `${entry.doc.title}\n${docChunks.map((ch) => `${ch.headingPath ? `${ch.headingPath}\n` : ''}${ch.content}`).join('\n')}`
           : fullText;
         rerankInputs.push({ index, document: clipTokens(rerankBody, RERANK_DOC_TOKENS) });
       } else if (entry.doc.title.trim() && !looksSecret(entry.doc.title)) {
@@ -1256,7 +1272,17 @@ export async function findMemories(
     const title = oneLine(doc.title, 200);
     const date = shanghaiDate(doc.concludedAt);
     const source = sourceLabelFor(doc);
-    const chunkHit = doc.kind === 'document' ? bestChunkByDocKey.get(doc.key) : undefined;
+    const docChunks = doc.kind === 'document' ? chunksByDocKey.get(doc.key) : undefined;
+    const chunkHit = docChunks?.[0];
+    const matches: DocumentChunkMatch[] | undefined = docChunks && docChunks.length > 1
+      ? docChunks.map((ch) => ({
+          location: ch.location,
+          excerpt: ch.content,
+          startLine: ch.startLine,
+          endLine: ch.endLine,
+          ...(ch.headingPath ? { headingPath: ch.headingPath } : {}),
+        }))
+      : undefined;
     const conclusion = chunkHit
       ? (firstSentenceConclusion(chunkHit.content, doc.title) || oneLine(chunkHit.content, MAX_CONCLUSION_CHARS))
       : oneLine(doc.conclusion, MAX_CONCLUSION_CHARS);
@@ -1280,6 +1306,7 @@ export async function findMemories(
             ...(chunkHit.headingPath ? { headingPath: chunkHit.headingPath } : {}),
           }
         : {}),
+      ...(matches ? { matches } : {}),
       score,
       stages,
       version: doc.version,
@@ -1315,6 +1342,7 @@ export async function findMemories(
     conclusion: h.conclusion,
     ...(h.location ? { location: h.location } : {}),
     ...(h.excerpt ? { excerpt: h.excerpt } : {}),
+    ...(h.matches ? { matches: h.matches.map((m) => ({ location: m.location, excerpt: m.excerpt })) } : {}),
   }));
 
   const agentHits: AgentFindHit[] = hits.map((h) => ({
@@ -1343,6 +1371,7 @@ export async function findMemories(
     ...(h.excerpt ? { excerpt: h.excerpt } : {}),
     ...(h.startLine !== undefined ? { startLine: h.startLine, endLine: h.endLine } : {}),
     ...(h.headingPath ? { headingPath: h.headingPath } : {}),
+    ...(h.matches ? { matches: h.matches } : {}),
     ...(h.botId ? { botId: h.botId, botName: h.botName } : {}),
   }));
 
@@ -1352,6 +1381,11 @@ export async function findMemories(
       if (h.projectKey && h.projectKey !== homeProjectKey) sourcePart = `项目 ${h.source}`;
     } else {
       sourcePart = h.source;
+    }
+    if (h.matches && h.matches.length > 1) {
+      const meta = [h.date, sourcePart, h.open].filter(Boolean).join('，');
+      const body = h.matches.map((m) => `- [${m.location}] ${m.excerpt}`).join('\n');
+      return `${h.title}（${meta}）[${h.agentRef}]\n${body}`;
     }
     const meta = [h.date, sourcePart, h.location, h.open].filter(Boolean).join('，');
     return `${h.title}（${meta}）[${h.agentRef}]\n${h.excerpt ?? h.conclusion}`;

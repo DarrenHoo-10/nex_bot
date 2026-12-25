@@ -234,6 +234,44 @@ describe('long-document passage retrieval, permissions, incremental vectors, and
     });
   }, 60_000);
 
+  it('returns up to 5 matched passages with exact locations when a long document has multiple hits', async () => {
+    const { app, bot } = await createFixture();
+    const lines = [
+      '虚构条目集合说明。',
+      '',
+      '## 场景甲',
+      '- 虚构回应甲一｜有人抱怨加班太晚',
+      '- 虚构回应甲二｜有人抱怨加班没调休',
+      ...Array.from({ length: 30 }, (_, i) => `- 虚构无关填充${i}｜常规天气闲聊${i}`),
+      '',
+      '## 场景乙',
+      '- 虚构回应乙一｜有人抱怨加班改需求',
+      '- 虚构回应乙二｜有人抱怨加班周末不休',
+      '- 虚构回应乙三｜有人抱怨加班盒饭难吃',
+      '- 虚构回应乙四｜有人抱怨加班打不到车',
+      '- 虚构回应乙五｜有人抱怨加班没补贴',
+    ];
+    const doc = app.runtime.memory.write(bot, { title: '虚构多命中长文档', content: lines.join('\n'), scope: 'workspace' });
+    const docId = String(doc.documentId);
+
+    const res = await findMemories(
+      { store: app.store, retrieval: app.runtime.memory.retrieval, personal: app.runtime.memory.personal },
+      { kind: 'bot', botId: bot, audience: 'private' },
+      '有人抱怨加班',
+    );
+    expect(res.hits[0]?.id).toBe(docId);
+    expect(res.botHits[0]?.matches).toHaveLength(5);
+    expect(res.hits[0]?.matches).toHaveLength(5);
+    expect(res.botHits[0]?.excerpt).toBe(res.botHits[0]?.matches?.[0]?.excerpt);
+    for (const match of res.botHits[0]?.matches ?? []) {
+      expect(match.excerpt).toContain('有人抱怨加班');
+      expect(match.location).toMatch(/L\d+/);
+    }
+    expect(res.agentText).toContain('有人抱怨加班');
+    const matchedInText = (res.botHits[0]?.matches ?? []).filter((m) => res.agentText.includes(m.excerpt));
+    expect(matchedInText).toHaveLength(5);
+  }, 60_000);
+
   it('enforces L1/L2/L3 document access levels strictly in group chats and applies downgrades immediately', async () => {
     const { app, bot } = await createFixture();
     const doc = app.runtime.memory.write(bot, {
