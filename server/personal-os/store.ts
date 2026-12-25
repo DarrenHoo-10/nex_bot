@@ -41,6 +41,7 @@ import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
 import { matterProjectSchema, matterSchema } from "./matter-schema.ts";
 import { memorySharesSchema } from "./memory-shares-schema.ts";
+import { documentChunksSchema } from "./document-chunks-schema.ts";
 
 export type Row = Record<string, string | number | null>;
 export class NicknameRateLimitError extends Error {
@@ -1473,6 +1474,10 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec("PRAGMA foreign_keys=ON");
       }
     }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=137")) this.transaction(() => {
+      this.db.exec(documentChunksSchema);
+      this.insert("schema_migrations", { version: 137, checksum: hash(documentChunksSchema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

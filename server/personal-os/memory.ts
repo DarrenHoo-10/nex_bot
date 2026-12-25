@@ -4,6 +4,7 @@ import { MemoryPrivacy, type ForgetPlan } from "./memory-privacy.ts";
 import { AssistantMemory } from './assistant-memory.ts';
 import { reviewDeletionSources } from './deleted-message-sources.ts';
 import { documentVisibleSql, dropVectors, lexicalHits, sourceRow } from './retrieval-index.ts';
+import { dropDocumentChunksTx, syncDocumentChunksTx } from './document-chunks.ts';
 import { CoreMemory } from './core-memory.ts';
 import { invalidateTaskRecalls } from './recall-schema.ts';
 import type { Retrieval, RetrievalResult } from './retrieval.ts';
@@ -156,6 +157,7 @@ export class MemoryModule {
       this.store.run("DELETE FROM memory_search WHERE document_id=?", documentId);
       this.store.run("INSERT INTO memory_search(document_id,title,content) VALUES(?,?,?)", documentId, title, content);
       dropVectors(this.store, "document", documentId);
+      syncDocumentChunksTx(this.store, documentId, content);
       const result = { documentId, version: expectedVersion + 1, saved: true };
       this.store.insert("memory_document_versions", { document_id: documentId, version: result.version, title, content, content_hash: contentHash });
       if (old?.book_id) this.kb.syncBookAfterDocumentChange(String(old.book_id), documentId, false);
@@ -173,6 +175,7 @@ export class MemoryModule {
       if (this.store.run("UPDATE memory_documents SET status='deleted',version=version+1,updated_at=? WHERE id=? AND version=? AND status='active'", now(), documentId, expectedVersion).changes !== 1) throw new Error("记忆版本已变化");
       this.store.run("DELETE FROM memory_search WHERE document_id=?", documentId);
       dropVectors(this.store, "document", documentId);
+      dropDocumentChunksTx(this.store, documentId);
       this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", documentId);
       this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", documentId);
       if (existing?.book_id) this.kb.syncBookAfterDocumentChange(String(existing.book_id), documentId, true);

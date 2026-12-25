@@ -31,6 +31,7 @@ import {
   type SavedMatter,
 } from './memory-find.ts';
 import { Retrieval } from './retrieval.ts';
+import { embedPendingChunkLines, pendingChunkLineEmbeddings } from './document-chunks.ts';
 import { documentVisibleSql, packVector } from './retrieval-index.ts';
 import { hash, now, type CoreStore, type Row } from './store.ts';
 import { createMatterBook, matterBook } from './matter-projects.ts';
@@ -193,6 +194,17 @@ export async function embedMatterPages(retrieval: Retrieval, current: () => bool
           doc.id, piece, cfg.model, vector.length, packVector(vector), digest);
       });
     });
+  }
+  if (valid()) {
+    const chunkPending = pendingChunkLineEmbeddings(store, cfg.model, cfg.dimensions, 512);
+    if (chunkPending.length) {
+      await embedPendingChunkLines(retrieval, cfg, chunkPending, {
+        botId: bot ? String(bot) : undefined,
+        signal,
+        expectedFingerprint: fingerprint,
+        shouldContinue: current,
+      });
+    }
   }
 }
 
