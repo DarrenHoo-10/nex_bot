@@ -1190,7 +1190,17 @@ private struct MessageRow: View {
     }
 
     @ViewBuilder private var messageBody: some View {
-        if message.isJobStart {
+        if let split = message.split {
+            JobSplitCard(split: split, workspace: workspace, appearance: bot.map { workspace.appearance($0) } ?? .plush(.blue),
+                         actions: JobSplitActions(details: { AgentUI.shared.job = JobSheetItem(id: $0) }, reply: replyTo, quote: { text in
+                             AgentUI.shared.quotes[botID] = QuoteDraft(author: bot?.name ?? "助手", text: text)
+                             ui.composerFocusTick += 1
+                         }, openBot: { ui.closeTopic(botID: $0); workspace.select($0) }))
+        } else if let kept = message.keptBotID.flatMap({ workspace.bot($0) }) {
+            KeptBotCard(kept: kept, from: bot.map { workspace.appearance($0) } ?? .plush(.blue), to: workspace.appearance(kept), at: message.createdAt) {
+                ui.closeTopic(botID: kept.id); workspace.select(kept.id)
+            }
+        } else if message.isJobStart {
             JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { openJob() }
         } else if message.isCliDispatch {
             BotDispatchRow(message: message, workspace: workspace, reply: { item in

@@ -253,6 +253,13 @@ extension WorkspaceStore {
     /// Stops a background job for good (its running round is cancelled; it takes no more input).
     public func stopJob(_ jobID: String) async throws { try await act { try await client.stopJob(jobID: jobID) } }
     public func stopJob(_ job: Job) async throws { try await act { try await client.stopJob(jobID: job.id, expected: job) } }
+    public func stopSplit(_ split: JobSplit) async throws { try await act { try await client.stopSplit(id: split.id) } }
+    public func keepHelper(_ job: Job, name: String, appearance: AppearanceChoice) async throws -> String {
+        let id = try await act { try await client.keepJob(jobID: job.id, name: name, appearance: appearance) }
+        if !ended, bot(id) == nil, !Task.isCancelled { await refresh() }
+        return id
+    }
+    public func jobVisual(id: String) async throws -> JobVisual { try await act(refresh: false) { try await client.jobVisual(id: id) } }
     public func jobHistory(botID: String, offset: Int) async throws -> JobHistoryPage {
         try await act(refresh: false) {
             try await client.get("/api/jobs/history", query: [("botId", botID), ("offset", String(offset))])

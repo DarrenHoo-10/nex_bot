@@ -295,7 +295,8 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
           const chat = chats.get(bot.id);
           const job = chat ? undefined : background.get(bot.id);
           const task = chat ?? (job ? { id: job.taskId ?? job.id, bot_id: bot.id, status: job.stage === "approval" ? "awaiting_approval" : job.stage } : undefined);
-          const phrase = job ? `后台任务：${job.title}` : taskPhrase(task);
+          const parts = job?.splitId ? (state.jobs ?? []).filter((entry) => entry.splitId === job.splitId && busyJob(entry)).length : 0;
+          const phrase = parts > 1 ? `${parts} 份同时在做` : job ? `后台任务：${job.title}` : taskPhrase(task);
           const approvalLine = approvalLines.get(bot.id)?.line;
           const work = props.work?.get(str(bot.id));
           const ownerJobs = !railCollapsed ? props.jobsByOwner?.get(str(bot.id)) : undefined;

@@ -261,6 +261,7 @@ export class AssistantLifecycle {
         s.run("DELETE FROM job_archive_batches WHERE bot_id=?",bot);
         s.run("DELETE FROM agent_job_reports WHERE job_id IN (SELECT id FROM agent_jobs WHERE bot_id=?)",bot);
         s.run("DELETE FROM agent_jobs WHERE bot_id=?",bot);
+        s.run("DELETE FROM job_splits WHERE bot_id=?",bot);
         s.run("DELETE FROM job_tool_receipts WHERE call_id IN (SELECT id FROM tool_calls WHERE bot_id=?)",bot);
         s.run("DELETE FROM agent_topic_children WHERE root_conversation_id IN (SELECT id FROM conversations WHERE bot_id=?)",bot);
         s.run("DELETE FROM stock_history_compactions WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=?)",bot);
