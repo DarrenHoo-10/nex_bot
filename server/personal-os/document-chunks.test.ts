@@ -265,7 +265,7 @@ describe('long-document passage retrieval, permissions, incremental vectors, and
     expect(res.botHits[0]?.excerpt).toBe(res.botHits[0]?.matches?.[0]?.excerpt);
     for (const match of res.botHits[0]?.matches ?? []) {
       expect(match.excerpt).toContain('有人抱怨加班');
-      expect(match.location).toMatch(/第 \d+ 行/);
+      expect(match.location).toMatch(/L\d+/);
     }
     expect(res.agentText).toContain('有人抱怨加班');
     const matchedInText = (res.botHits[0]?.matches ?? []).filter((m) => res.agentText.includes(m.excerpt));
