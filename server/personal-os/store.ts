@@ -41,6 +41,8 @@ import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
 import { matterProjectSchema, matterSchema } from "./matter-schema.ts";
 import { memorySharesSchema } from "./memory-shares-schema.ts";
+import { documentChunksSchema } from "./document-chunks-schema.ts";
+import { applyDocumentAccessMigration, documentAccessMigrationSql } from "./document-access.ts";
 
 export type Row = Record<string, string | number | null>;
 export class NicknameRateLimitError extends Error {
@@ -1276,9 +1278,11 @@ CREATE TABLE personal_connector_deliveries (
       }
     }
     // Two features merged with the number 122: a database that took it from the platform rebuild above never got the share table.
-    const sharesReady = Boolean(this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_document_shares'"));
+    // Once migration 138 retires memory_document_shares in favor of access_level, never recreate the legacy table.
+    const accessLevelMigrated = Boolean(this.get("SELECT version FROM schema_migrations WHERE version=138"));
+    const sharesReady = accessLevelMigrated || Boolean(this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_document_shares'"));
     if (!this.get("SELECT version FROM schema_migrations WHERE version=123") || !sharesReady) this.transaction(() => {
-      this.db.exec(memorySharesSchema);
+      if (!accessLevelMigrated) this.db.exec(memorySharesSchema);
       if (!this.get("SELECT version FROM schema_migrations WHERE version=123")) {
         this.insert("schema_migrations", { version: 123, checksum: hash(memorySharesSchema), applied_at: now() });
       }
@@ -1473,6 +1477,14 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec("PRAGMA foreign_keys=ON");
       }
     }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=137")) this.transaction(() => {
+      this.db.exec(documentChunksSchema);
+      this.insert("schema_migrations", { version: 137, checksum: hash(documentChunksSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=138")) this.transaction(() => {
+      applyDocumentAccessMigration(this.db);
+      this.insert("schema_migrations", { version: 138, checksum: hash(documentAccessMigrationSql), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

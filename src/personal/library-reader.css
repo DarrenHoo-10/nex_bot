@@ -221,6 +221,8 @@
 .lib-share li > div > span, .lib-share li small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lib-share li > div > span { font-size: 14px; color: var(--foreground); }
 .lib-share li small, .lib-share p:not([role="alert"]) { font-size: 12px; color: var(--muted-foreground); }
+.lib-share li.is-selected > div > span { font-weight: 600; }
+.lib-share-active { flex: none; font-size: 12px; font-weight: 600; color: var(--primary); padding-inline: 8px; }
 .lib-editor-notice {
   position: absolute; z-index: 1; top: var(--bar); inset-inline: 0;
   display: flex; align-items: center; justify-content: space-between; gap: 10px;

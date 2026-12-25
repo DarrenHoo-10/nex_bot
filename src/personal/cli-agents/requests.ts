@@ -94,6 +94,24 @@ export function mergePending(store: RequestStore, views: readonly CliRequestView
   return next;
 }
 
+/** Replaces every session's open cards with an authoritative full HTTP pending snapshot while
+ * preserving closed/answered cards and reissue tracking. Callers only invoke this when no newer
+ * stream request event arrived while the HTTP snapshot was in flight. */
+export function reconcilePending(store: RequestStore, views: readonly CliRequestView[]): RequestStore {
+  const byKey = new Map<CliSessionKey, CliRequestView[]>();
+  for (const view of views) {
+    const list = byKey.get(view.key);
+    if (list) list.push(view);
+    else byKey.set(view.key, [view]);
+  }
+  const keys = new Set<CliSessionKey>([...store.keys(), ...byKey.keys()]);
+  let next = store;
+  for (const key of keys) {
+    next = setPending(next, key, byKey.get(key) ?? []);
+  }
+  return next;
+}
+
 /** A fresh list subscription follows with the pending cards of every session
  * that has any, so what was open before is stale. */
 export function dropOpen(store: RequestStore): RequestStore {

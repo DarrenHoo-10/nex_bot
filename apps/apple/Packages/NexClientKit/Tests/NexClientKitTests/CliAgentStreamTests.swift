@@ -318,6 +318,30 @@ final class CliAgentStreamTests: XCTestCase {
         await stream.start()
         await eventually { await stream.currentStatus() == .closed(code: 4401) }
     }
+
+    func testSubscribeSessionAndUpdateKnownCapAtMaxKnownMarks() async {
+        let first = FakeSocket(), second = FakeSocket()
+        let (stream, supply, gate, _) = makeStream([first, second])
+        let initialMarks = (0..<(CliAgentStream.maxKnownMarks + 5)).map { "m\($0)" }
+        await stream.subscribeList()
+        await stream.subscribeSession("k1", known: initialMarks)
+        await stream.start()
+        await eventually { await stream.currentStatus() == .open }
+
+        let firstSub = first.sentJSON.first { $0["type"] as? String == "sub.session" }
+        XCTAssertEqual(firstSub?["known"] as? [String], Array(initialMarks.suffix(CliAgentStream.maxKnownMarks)))
+
+        let updatedMarks = (0..<(CliAgentStream.maxKnownMarks + 8)).map { "u\($0)" }
+        await stream.updateSessionKnown("k1", known: updatedMarks)
+        first.finish(code: 1001)
+        await eventually { await gate.reconnectWaits().count == 1 }
+        await gate.releaseReconnect()
+        await eventually { await stream.currentStatus() == .open && supply.count == 2 }
+
+        let secondSub = second.sentJSON.first { $0["type"] as? String == "sub.session" }
+        XCTAssertEqual(secondSub?["known"] as? [String], Array(updatedMarks.suffix(CliAgentStream.maxKnownMarks)))
+        await stream.stop()
+    }
 }
 
 final class Clock: @unchecked Sendable {
@@ -1304,5 +1328,456 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertEqual(r.core.recorded("/api/cli-agents/pause").last?.json["paused"] as? Bool, false)
         r.model.stop()
         XCTAssertFalse(r.model.automationPaused)
+    }
+
+    func testReconnectResubscribesOpenSessionCatchesUpTranscriptQueueTeamsAndRequests() async {
+        let key = "d1:claude:s1"
+        let workerKey = "d1:codex:w1"
+        let expires = CliAgentsModel.currentMs() + 60_000
+        let core = StubCore()
+        core.handle { req in
+            switch req.path {
+            case "/api/cli-agents":
+                return .json([
+                    "devices": [["id": "d1", "name": "办公室", "online": true]],
+                    "sessions": [cliSessionJSON(key, state: "running"), cliSessionJSON(workerKey, state: "running")],
+                    "requests": [["id": "req-before", "key": key, "kind": "permission", "tool": "Bash", "summary": "重启前审批", "createdAt": 1, "expiresAt": expires]],
+                    "teams": [[
+                        "id": "run-1", "leadKey": key, "title": "协作联调", "status": "active", "limit": 5, "createdAt": 100, "updatedAt": 200,
+                        "workers": [[
+                            "id": "wk-1", "runId": "run-1", "name": "codex-1", "engine": "codex", "sessionKey": workerKey,
+                            "cwd": "/work/app", "title": "补齐测试", "permissions": "full", "status": "running", "createdAt": 100, "updatedAt": 200,
+                        ]],
+                    ]],
+                ])
+            case "/api/cli-agents/items" where req.query.contains("before=t2"):
+                return .json([
+                    "epoch": 1, "view": "conversation", "more": false,
+                    "items": [[
+                        "id": "u1", "ts": 10, "seq": 100, "kind": "user", "text": "更早的问题", "turnId": "t1",
+                        "turnInfo": ["state": "ended", "startedAt": 10, "endedAt": 15, "hasDetails": false, "revision": "r1"],
+                    ]],
+                ])
+            case "/api/cli-agents/items":
+                return .json([
+                    "epoch": 1, "view": "conversation", "more": true,
+                    "items": [
+                        [
+                            "id": "u2", "ts": 20, "seq": 200, "kind": "user", "text": "重启前提问", "turnId": "t2",
+                            "turnInfo": ["state": "ended", "startedAt": 20, "endedAt": 25, "hasDetails": false, "revision": "r2"],
+                        ],
+                        ["id": "a2", "ts": 25, "seq": 250, "kind": "assistant", "text": "重启前回复", "turnId": "t2", "replyPhase": "final"],
+                    ],
+                ])
+            case "/api/cli-agents/queue":
+                return .json(["queue": ["sessionKey": key, "paused": false, "entries": [
+                    ["id": "q1", "version": 1, "text": "排队追问", "status": "pending"],
+                ]]])
+            default:
+                return .json([:])
+            }
+        }
+
+        let s1 = FakeSocket(), s2 = FakeSocket()
+        let supply = SocketSupply([s1, s2])
+        let gate = SleepGate()
+        let defaults = UserDefaults(suiteName: "cli-reconnect-\(UUID().uuidString)")!
+        let client = core.client()
+        let model = CliAgentsModel(client: { client }, defaults: defaults, streamFactory: { _ in
+            CliAgentStream(
+                requestProvider: { URLRequest(url: URL(string: "wss://core.test/x")!) },
+                makeSocket: { supply.next($0) },
+                sleep: { try await gate.sleep($0) },
+                random: { 0 }
+            )
+        })
+        model.reconnectCatchUpDelay = .milliseconds(30)
+        defer { model.stop() }
+
+        model.start()
+        await eventually { model.connected && model.loaded }
+        model.select(key)
+        model.openSession(key)
+        await eventually { model.transcript(key).loaded }
+        await model.loadOlder(key)
+        XCTAssertEqual(model.transcript(key).items.map(\.id), ["u1", "u2", "a2"])
+
+        s1.push(["type": "queue", "queue": ["sessionKey": key, "paused": false, "entries": [
+            ["id": "q1", "version": 1, "text": "排队追问", "status": "pending"],
+        ]]])
+        await eventually { model.queues[key]?.entries.map(\.id) == ["q1"] }
+        XCTAssertEqual(model.pendingCounts[key], 1)
+
+        // Prepare post-restart Core state: missed turn u3/a3, drained queue, updated worker status, and fresh pending request.
+        core.handle { req in
+            switch req.path {
+            case "/api/cli-agents":
+                return .json([
+                    "devices": [["id": "d1", "name": "办公室", "online": true]],
+                    "sessions": [cliSessionJSON(key, state: "running"), cliSessionJSON(workerKey, state: "idle")],
+                    "requests": [["id": "req-after", "key": key, "kind": "permission", "tool": "Bash", "summary": "重启后审批", "createdAt": 2, "expiresAt": expires]],
+                    "teams": [[
+                        "id": "run-1", "leadKey": key, "title": "协作联调", "status": "active", "limit": 5, "createdAt": 100, "updatedAt": 500,
+                        "workers": [[
+                            "id": "wk-1", "runId": "run-1", "name": "codex-1", "engine": "codex", "sessionKey": workerKey,
+                            "cwd": "/work/app", "title": "补齐测试", "permissions": "full", "status": "reported", "summary": "已汇报", "createdAt": 100, "updatedAt": 500,
+                        ]],
+                    ]],
+                ])
+            case "/api/cli-agents/items":
+                return .json([
+                    "epoch": 1, "view": "conversation", "more": true,
+                    "items": [
+                        [
+                            "id": "u2", "ts": 20, "seq": 200, "kind": "user", "text": "重启前提问", "turnId": "t2",
+                            "turnInfo": ["state": "ended", "startedAt": 20, "endedAt": 25, "hasDetails": false, "revision": "r2"],
+                        ],
+                        ["id": "a2", "ts": 25, "seq": 250, "kind": "assistant", "text": "重启前回复", "turnId": "t2", "replyPhase": "final"],
+                        [
+                            "id": "u3", "ts": 30, "seq": 300, "kind": "user", "text": "断线期追问", "turnId": "t3",
+                            "turnInfo": ["state": "ended", "startedAt": 30, "endedAt": 35, "hasDetails": false, "revision": "r3"],
+                        ],
+                        ["id": "a3", "ts": 35, "seq": 350, "kind": "assistant", "text": "断线期补齐回复", "turnId": "t3", "replyPhase": "final"],
+                    ],
+                ])
+            case "/api/cli-agents/queue":
+                return .json(["queue": ["sessionKey": key, "paused": false, "entries": []]])
+            default:
+                return .json([:])
+            }
+        }
+
+        // Core restarts: socket drops with 1001; open session, selection and loaded history stay intact.
+        s1.finish(code: 1001)
+        await eventually { model.link == .reconnecting }
+        XCTAssertEqual(model.selectedKey, key)
+        XCTAssertEqual(model.transcript(key).items.map(\.id), ["u1", "u2", "a2"])
+        XCTAssertTrue(core.recorded("/api/cli-agents/answer").isEmpty)
+
+        // Reconnect: resubscribes list + open session and catches up transcript, drained queue, teams and requests.
+        await gate.releaseReconnect()
+        await eventually { model.connected && supply.count == 2 }
+        XCTAssertTrue(s2.sentTypes().contains("sub.list"))
+        XCTAssertTrue(s2.sentJSON.contains { $0["type"] as? String == "sub.session" && $0["key"] as? String == key })
+
+        await eventually { model.transcript(key).items.map(\.id) == ["u1", "u2", "a2", "u3", "a3"] }
+        await eventually { model.queues[key]?.entries.isEmpty == true }
+        await eventually { model.teams.first?.workers.first?.status == .reported }
+        await eventually { model.cards(key).filter { !$0.closed }.map(\.id) == ["req-after"] }
+        XCTAssertEqual(model.selectedKey, key)
+        XCTAssertTrue(core.recorded("/api/cli-agents/answer").isEmpty, "disconnect must never auto-approve pending requests")
+    }
+
+    func testReconnectRejectsStaleResponsesAndEmptySnapshotsWhileHonoringDeletionAndAuthFailure() async {
+        let key1 = "d1:claude:s1"
+        let key2 = "d1:claude:s2"
+        let expires = CliAgentsModel.currentMs() + 60_000
+        let core = StubCore()
+        core.handle { req in
+            switch req.path {
+            case "/api/cli-agents":
+                return .json([
+                    "devices": [["id": "d1", "name": "办公室", "online": true]],
+                    "sessions": [cliSessionJSON(key1), cliSessionJSON(key2)],
+                    "requests": [["id": "req-1", "key": key1, "kind": "permission", "tool": "Bash", "summary": "保留待审批", "createdAt": 1, "expiresAt": expires]],
+                ])
+            case "/api/cli-agents/items":
+                return .json([
+                    "epoch": 1, "view": "conversation", "more": false,
+                    "items": [
+                        [
+                            "id": "u1", "ts": 10, "seq": 100, "kind": "user", "text": "初始提问", "turnId": "t1",
+                            "turnInfo": ["state": "ended", "startedAt": 10, "endedAt": 15, "hasDetails": false, "revision": "r1"],
+                        ],
+                        ["id": "a1", "ts": 15, "seq": 150, "kind": "assistant", "text": "初始回复", "turnId": "t1", "replyPhase": "final"],
+                    ],
+                ])
+            default:
+                return .json([:])
+            }
+        }
+
+        let s1 = FakeSocket(), s2 = FakeSocket()
+        let supply = SocketSupply([s1, s2])
+        let gate = SleepGate()
+        let defaults = UserDefaults(suiteName: "cli-isolation-\(UUID().uuidString)")!
+        let client = core.client()
+        let model = CliAgentsModel(client: { client }, defaults: defaults, streamFactory: { _ in
+            CliAgentStream(
+                requestProvider: { URLRequest(url: URL(string: "wss://core.test/x")!) },
+                makeSocket: { supply.next($0) },
+                sleep: { try await gate.sleep($0) },
+                random: { 0 }
+            )
+        })
+        model.reconnectCatchUpDelay = .milliseconds(30)
+        var unauthorizedCount = 0
+        model.onUnauthorized = { unauthorizedCount += 1 }
+        defer { model.stop() }
+
+        model.start()
+        await eventually { model.connected && model.loaded && model.sessions.count == 2 }
+        model.openSession(key1)
+        await eventually { model.transcript(key1).items.map(\.id) == ["u1", "a1"] }
+        XCTAssertEqual(model.pendingCounts[key1], 1)
+
+        // 1. Suspicious empty WS list push preserves state and verifies over HTTP.
+        s1.push(["type": "list", "devices": [], "sessions": []])
+        await eventually { core.recorded("/api/cli-agents").count >= 2 }
+        XCTAssertEqual(model.sessions.map(\.key), [key1, key2])
+        XCTAssertEqual(model.transcript(key1).items.map(\.id), ["u1", "a1"])
+        XCTAssertEqual(model.pendingCounts[key1], 1)
+
+        // 2. Late pre-disconnect HTTP snapshot and transcript reads are discarded after disconnect.
+        core.handle { req in
+            switch req.path {
+            case "/api/cli-agents":
+                return .json(["devices": [], "sessions": [], "requests": []], delay: 0.25)
+            case "/api/cli-agents/items":
+                return .json(["epoch": 2, "view": "conversation", "items": [], "more": false], delay: 0.25)
+            default:
+                return .json([:])
+            }
+        }
+        let snapshotsBefore = core.recorded("/api/cli-agents").count
+        let itemsBefore = core.recorded("/api/cli-agents/items").count
+        Task { await model.refresh() }
+        model.reloadTranscript(key1)
+        await eventually { core.recorded("/api/cli-agents").count > snapshotsBefore && core.recorded("/api/cli-agents/items").count > itemsBefore }
+
+        s1.finish(code: 1001)
+        await eventually { model.link == .reconnecting }
+        try? await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(model.sessions.map(\.key), [key1, key2], "stale pre-disconnect HTTP snapshot must be ignored")
+        XCTAssertEqual(model.transcript(key1).items.map(\.id), ["u1", "a1"], "stale pre-disconnect HTTP transcript must be ignored")
+
+        // 3. Authoritative real deletion via deletedKeys + list.delta remove cleans up session, transcript and requests.
+        core.handle { req in
+            switch req.path {
+            case "/api/cli-agents":
+                return .json([
+                    "devices": [["id": "d1", "name": "办公室", "online": true]],
+                    "sessions": [cliSessionJSON(key2)],
+                    "requests": [],
+                    "deletedKeys": [key1],
+                ])
+            default:
+                return .json([:])
+            }
+        }
+        await gate.releaseReconnect()
+        await eventually { model.connected && model.deletedKeys.contains(key1) && model.sessions.map(\.key) == [key2] }
+        XCTAssertTrue(model.transcript(key1).items.isEmpty)
+        XCTAssertNil(model.pendingCounts[key1])
+
+        s2.push(["type": "list.delta", "upserts": [], "removes": [key2]])
+        await eventually { model.sessions.isEmpty }
+
+        // 4. 4401 Unauthorized closes permanently and notifies auth handler without reconnecting.
+        s2.finish(code: CliAgentStream.unauthorizedCode)
+        await eventually { model.link == .closed(code: CliAgentStream.unauthorizedCode) }
+        XCTAssertEqual(unauthorizedCount, 1)
+        await gate.releaseReconnect()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(supply.count, 2, "must not reconnect after 4401")
+    }
+
+    func testReconnectOfflineToOnlineListDeltaPreservesQueueCatchUpAndIsNotBlockedBySlowTranscript() async {
+        let key = "d1:claude:s1"
+        let core = StubCore()
+        core.handle { req in
+            switch req.path {
+            case "/api/cli-agents":
+                return .json([
+                    "devices": [["id": "d1", "name": "办公室", "online": true]],
+                    "sessions": [cliSessionJSON(key, state: "running", online: true)],
+                    "requests": [],
+                ])
+            case "/api/cli-agents/items":
+                return .json([
+                    "epoch": 1, "view": "conversation", "more": false,
+                    "items": [
+                        [
+                            "id": "u1", "ts": 10, "seq": 100, "kind": "user", "text": "初始问题", "turnId": "t1",
+                            "turnInfo": ["state": "ended", "startedAt": 10, "endedAt": 15, "hasDetails": false, "revision": "r1"],
+                        ],
+                        ["id": "a1", "ts": 15, "seq": 150, "kind": "assistant", "text": "初始回复", "turnId": "t1", "replyPhase": "final"],
+                    ],
+                ])
+            case "/api/cli-agents/queue":
+                return .json(["queue": ["sessionKey": key, "paused": false, "entries": [
+                    ["id": "q1", "version": 1, "text": "离线前排队消息", "status": "pending"],
+                ]]])
+            default:
+                return .json([:])
+            }
+        }
+
+        let s1 = FakeSocket(), s2 = FakeSocket()
+        let supply = SocketSupply([s1, s2])
+        let gate = SleepGate()
+        let defaults = UserDefaults(suiteName: "cli-queue-decouple-\(UUID().uuidString)")!
+        let client = core.client()
+        let model = CliAgentsModel(client: { client }, defaults: defaults, streamFactory: { _ in
+            CliAgentStream(
+                requestProvider: { URLRequest(url: URL(string: "wss://core.test/x")!) },
+                makeSocket: { supply.next($0) },
+                sleep: { try await gate.sleep($0) },
+                random: { 0 }
+            )
+        })
+        model.reconnectCatchUpDelay = .milliseconds(30)
+        defer { model.stop() }
+
+        model.start()
+        await eventually { model.connected && model.loaded }
+        model.openSession(key)
+        await eventually { model.transcript(key).items.map(\.id) == ["u1", "a1"] }
+        s1.push(["type": "queue", "queue": ["sessionKey": key, "paused": false, "entries": [
+            ["id": "q1", "version": 1, "text": "离线前排队消息", "status": "pending"],
+        ]]])
+        await eventually { model.queues[key]?.entries.map(\.id) == ["q1"] }
+
+        // Post-restart Core: transcript read is slow (350ms), while queue drained to empty and responds immediately.
+        core.handle { req in
+            switch req.path {
+            case "/api/cli-agents":
+                return .json([
+                    "devices": [["id": "d1", "name": "办公室", "online": false]],
+                    "sessions": [cliSessionJSON(key, state: "running", online: false)],
+                    "requests": [],
+                ])
+            case "/api/cli-agents/items":
+                return .json([
+                    "epoch": 1, "view": "conversation", "more": false,
+                    "items": [
+                        [
+                            "id": "u1", "ts": 10, "seq": 100, "kind": "user", "text": "初始问题", "turnId": "t1",
+                            "turnInfo": ["state": "ended", "startedAt": 10, "endedAt": 15, "hasDetails": false, "revision": "r1"],
+                        ],
+                        ["id": "a1", "ts": 15, "seq": 150, "kind": "assistant", "text": "初始回复", "turnId": "t1", "replyPhase": "final"],
+                        [
+                            "id": "u2", "ts": 20, "seq": 200, "kind": "user", "text": "离线前排队消息", "turnId": "t2",
+                            "turnInfo": ["state": "ended", "startedAt": 20, "endedAt": 25, "hasDetails": false, "revision": "r2"],
+                        ],
+                        ["id": "a2", "ts": 25, "seq": 250, "kind": "assistant", "text": "重连后慢返回回复", "turnId": "t2", "replyPhase": "final"],
+                    ],
+                ], delay: 0.35)
+            case "/api/cli-agents/queue":
+                return .json(["queue": ["sessionKey": key, "paused": false, "entries": []]])
+            default:
+                return .json([:])
+            }
+        }
+
+        s1.finish(code: 1001)
+        await eventually { model.link == .reconnecting }
+        await gate.releaseReconnect()
+        await eventually { model.connected && supply.count == 2 }
+
+        // Exact race: .open armed transcript + queue catch-up, then offline -> online listDelta arrives right away without a WS queue push.
+        s2.push(["type": "list", "devices": [["id": "d1", "name": "办公室", "online": false]], "sessions": [cliSessionJSON(key, state: "running", online: false)]])
+        s2.push(["type": "list.delta", "upserts": [cliSessionJSON(key, state: "running", online: true)], "removes": []])
+
+        // Queue catch-up must survive the offline -> online listDelta and complete BEFORE the slow 350ms transcript read finishes.
+        await eventually(timeout: 0.25) { model.queues[key]?.entries.isEmpty == true }
+        XCTAssertEqual(model.transcript(key).items.map(\.id), ["u1", "a1"], "queue refresh must not wait on slow loadTranscript")
+
+        // Slow transcript catch-up still completes independently afterward.
+        await eventually { model.transcript(key).items.map(\.id) == ["u1", "a1", "u2", "a2"] }
+    }
+
+    func testUnauthorized4401DiscardsInFlightSnapshotTranscriptAndQueueReads() async {
+        let key = "d1:claude:s1"
+        let core = StubCore()
+        core.handle { req in
+            switch req.path {
+            case "/api/cli-agents":
+                return .json([
+                    "devices": [["id": "d1", "name": "办公室", "online": true]],
+                    "sessions": [cliSessionJSON(key, title: "初始会话")],
+                    "requests": [],
+                ])
+            case "/api/cli-agents/items":
+                return .json([
+                    "epoch": 1, "view": "conversation", "more": false,
+                    "items": [
+                        [
+                            "id": "u1", "ts": 10, "seq": 100, "kind": "user", "text": "初始问题", "turnId": "t1",
+                            "turnInfo": ["state": "ended", "startedAt": 10, "endedAt": 15, "hasDetails": false, "revision": "r1"],
+                        ],
+                        ["id": "a1", "ts": 15, "seq": 150, "kind": "assistant", "text": "初始回复", "turnId": "t1", "replyPhase": "final"],
+                    ],
+                ])
+            default:
+                return .json([:])
+            }
+        }
+
+        let s1 = FakeSocket()
+        let supply = SocketSupply([s1])
+        let gate = SleepGate()
+        let defaults = UserDefaults(suiteName: "cli-4401-inflight-\(UUID().uuidString)")!
+        let client = core.client()
+        let model = CliAgentsModel(client: { client }, defaults: defaults, streamFactory: { _ in
+            CliAgentStream(
+                requestProvider: { URLRequest(url: URL(string: "wss://core.test/x")!) },
+                makeSocket: { supply.next($0) },
+                sleep: { try await gate.sleep($0) },
+                random: { 0 }
+            )
+        })
+        var unauthorizedCount = 0
+        model.onUnauthorized = { unauthorizedCount += 1 }
+        defer { model.stop() }
+
+        model.start()
+        await eventually { model.connected && model.loaded }
+        model.openSession(key)
+        await eventually { model.transcript(key).items.map(\.id) == ["u1", "a1"] }
+        s1.push(["type": "queue", "queue": ["sessionKey": key, "paused": false, "entries": [
+            ["id": "q-keep", "version": 1, "text": "原排队项", "status": "pending"],
+        ]]])
+        await eventually { model.queues[key]?.entries.map(\.id) == ["q-keep"] }
+
+        // Start delayed HTTP snapshot, transcript and queue reads right before 4401 closes the stream.
+        core.handle { req in
+            switch req.path {
+            case "/api/cli-agents":
+                return .json(["devices": [], "sessions": [cliSessionJSON(key, title: "4401后过期标题")], "requests": []], delay: 0.2)
+            case "/api/cli-agents/items":
+                return .json([
+                    "epoch": 2, "view": "conversation", "more": false,
+                    "items": [["id": "u-stale", "ts": 99, "seq": 999, "kind": "user", "text": "过期转录", "turnId": "t9"]],
+                ], delay: 0.2)
+            case "/api/cli-agents/queue":
+                return .json(["queue": ["sessionKey": key, "paused": false, "entries": []]], delay: 0.2)
+            default:
+                return .json([:])
+            }
+        }
+
+        let snapBefore = core.recorded("/api/cli-agents").count
+        let itemsBefore = core.recorded("/api/cli-agents/items").count
+        let queueBefore = core.recorded("/api/cli-agents/queue").count
+        Task { await model.refresh() }
+        model.reloadTranscript(key)
+        Task { _ = await model.refreshQueueAuthoritative(key) }
+        await eventually {
+            core.recorded("/api/cli-agents").count > snapBefore
+                && core.recorded("/api/cli-agents/items").count > itemsBefore
+                && core.recorded("/api/cli-agents/queue").count > queueBefore
+        }
+
+        // 4401 arrives while all three HTTP reads are in flight.
+        s1.finish(code: CliAgentStream.unauthorizedCode)
+        await eventually { model.link == .closed(code: CliAgentStream.unauthorizedCode) }
+        XCTAssertEqual(unauthorizedCount, 1)
+
+        // Wait for all three delayed HTTP responses to return and verify none of them overwrote model state.
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(model.sessions.first?.title, "初始会话")
+        XCTAssertEqual(model.transcript(key).items.map(\.id), ["u1", "a1"])
+        XCTAssertEqual(model.queues[key]?.entries.map(\.id), ["q-keep"])
     }
 }

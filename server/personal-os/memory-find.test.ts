@@ -18,6 +18,7 @@ import {
   openNoteForBotSearch,
 } from './memory-find.ts';
 import { evaluateTool, normalizeMemoryAction } from './policy.ts';
+import { setDocumentShare } from './memory-shares.ts';
 import { taskReferences } from './task-references.ts';
 import { embeddingHash, packVector, storeVector } from './retrieval-index.ts';
 import { hash, id, now } from './store.ts';
@@ -335,7 +336,7 @@ describe('unified memory find — Bot private/group visibility, memory.read, pol
       ],
     });
     const [privateMatterId, sharedMatterId] = imported.documents;
-    store.insert('memory_document_shares', { document_id: sharedMatterId, channel: 'feishu', app_id: APP_ID, chat_id: CHAT_ID, created_at: now() });
+    setDocumentShare(store, { documentId: sharedMatterId, accessLevel: 'L2' }, 'app');
 
     // Notes: workspace (normal + restricted), botA own, botB private (hidden from botA)
     const wsNote = memory.unified.createSync({ scope: 'workspace', title: '蓝鲸全局笔记', content: '蓝鲸全局笔记正文详情' }).item;

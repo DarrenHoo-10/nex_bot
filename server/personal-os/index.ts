@@ -2780,6 +2780,15 @@ export async function createPersonalApp(options: AppOptions) {
     }
     response.writeHead(200, { "Content-Type": types[path.extname(file)] ?? "application/octet-stream", "Content-Length": content.length, "Cache-Control": cacheControl, ...encoding, ...(isAppEntry ? { "Referrer-Policy": "same-origin" } : {}) }); response.end(content);
   }
+  // Reconcile pre-restart collaboration runs, receipts, dispatches, and queued mail BEFORE
+  // opening the listening socket so reconnecting devices never race with startup recovery.
+  // A process exit after the group transaction but before the device interrupt
+  // must not restart workers of a cancelled collaboration.
+  for (const run of store.all(`SELECT r.id FROM bot_cli_dispatches d JOIN json_each(d.team_runs_json) j
+      JOIN cli_team_runs r ON r.id=json_extract(j.value,'$.id')
+      WHERE d.group_id IS NOT NULL AND d.status='cancelled' AND r.status IN ('active','paused')`))
+    await cliTeams.cancelRun(store.session, String(run.id));
+  cliTeams.recover();
   const listen = (port: number) => new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(port, options.host ?? "127.0.0.1", () => { server.off("error", reject); resolve(); }); });
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
@@ -2806,13 +2815,6 @@ export async function createPersonalApp(options: AppOptions) {
   jobs.recover();
   groups.recover();
   externalBots.drainDelegations();
-  // A process exit after the group transaction but before the device interrupt
-  // must not restart workers of a cancelled collaboration.
-  for (const run of store.all(`SELECT r.id FROM bot_cli_dispatches d JOIN json_each(d.team_runs_json) j
-      JOIN cli_team_runs r ON r.id=json_extract(j.value,'$.id')
-      WHERE d.group_id IS NOT NULL AND d.status='cancelled' AND r.status IN ('active','paused')`))
-    await cliTeams.cancelRun(store.session, String(run.id));
-  cliTeams.recover();
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) { jobs.recover(); groups.recover(); } }, 60_000); jobRecovery.unref();
   const archiveJobs = () => {

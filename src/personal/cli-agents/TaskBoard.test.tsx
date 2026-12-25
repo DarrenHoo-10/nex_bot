@@ -908,4 +908,65 @@ describe("TaskBoard", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
     expect(fetchBoard).toHaveBeenCalledTimes(4);
   });
+
+  it("preserves visible collaboration progress on disconnect, aborts stale reads, and reloads immediately on reconnect", async () => {
+    vi.useFakeTimers();
+    let staleSignal: AbortSignal | undefined;
+    let resolveStale!: (board: CliBoard) => void;
+    const recoveredBoard: CliBoard = {
+      at: NOW + 5_000,
+      dispatches: sampleBoard().dispatches,
+      runs: [
+        {
+          id: "run-recovered",
+          leadKey: LEAD_KEY,
+          title: "重连后最新协作",
+          status: "active",
+          createdAt: NOW + 1_000,
+          updatedAt: NOW + 5_000,
+          tasks: [],
+        },
+      ],
+    };
+    vi.mocked(fetchBoard)
+      .mockResolvedValueOnce(sampleBoard())
+      .mockImplementationOnce((signal) => {
+        staleSignal = signal;
+        return new Promise<CliBoard>((resolve) => { resolveStale = resolve; });
+      })
+      .mockResolvedValueOnce(recoveredBoard);
+
+    const { fakeStream } = await renderBoard();
+    expect(fetchBoard).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".tb-run-title")?.textContent).toBe("任务总览联调");
+
+    // Start an in-flight refresh before Core restarts.
+    fakeStream.emit({ type: "message", message: { type: "cli.team", runs: [] } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    expect(fetchBoard).toHaveBeenCalledTimes(2);
+    expect(staleSignal?.aborted).toBe(false);
+
+    // Transient disconnect aborts the pre-disconnect read without wiping the visible board.
+    await act(async () => {
+      fakeStream.emit({ type: "status", status: "reconnecting" });
+    });
+    expect(staleSignal?.aborted).toBe(true);
+    expect(container.querySelector(".tb-run-title")?.textContent).toBe("任务总览联调");
+    expect(container.querySelectorAll(".tb-dispatch-item")).toHaveLength(2);
+
+    // A late empty resolution from the aborted pre-disconnect request must not overwrite the screen.
+    await act(async () => {
+      resolveStale({ at: NOW + 100, dispatches: [], runs: [] });
+      await Promise.resolve();
+    });
+    expect(container.querySelector(".tb-run-title")?.textContent).toBe("任务总览联调");
+
+    // Reconnect immediately triggers a fresh authoritative board load without waiting for the 15s poll.
+    await act(async () => {
+      fakeStream.emit({ type: "status", status: "open" });
+      await Promise.resolve();
+    });
+    expect(fetchBoard).toHaveBeenCalledTimes(3);
+    expect(container.querySelector(".tb-run-title")?.textContent).toBe("重连后最新协作");
+  });
 });

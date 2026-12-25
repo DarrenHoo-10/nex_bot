@@ -61,13 +61,15 @@ interface Pool {
   scope(store: CoreStore, botId: string): { where: string; args: string[] };
 }
 /** Excludes documents whose originating chat turn has a pending deletion review (shared by retrieval-index & wiki-kb). */
-export const documentVisibleSql = (alias = 'r') => `NOT EXISTS (
+export function documentVisibleSql(alias = 'r') {
+  return `NOT EXISTS (
   SELECT 1 FROM tool_calls tc
   JOIN message_deletion_jobs mdj ON mdj.completed_at IS NULL
   JOIN json_each(mdj.message_ids) mdjr
   JOIN agent_messages mdm ON mdm.id = mdjr.value AND mdm.task_id = tc.task_id
   WHERE tc.id = json_extract(${alias}.source_json, '$.callId')
 )`;
+}
 
 const POOLS: Record<PoolKind, Pool> = {
   memory: {

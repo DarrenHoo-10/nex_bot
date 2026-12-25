@@ -430,6 +430,7 @@ interface Open {
   prompt: ScreenPrompt;
   answering?: boolean;
   message: Extract<DeviceCliMessage, { type: "cli.request" }>;
+  announced: boolean;
 }
 
 export class ScreenPromptError extends Error {
@@ -443,8 +444,8 @@ const ANSWERED_COOLDOWN_MS = 2500;
 
 export class ScreenPrompts {
   private readonly open = new Map<CliSessionRef, Open>();
-  /** closes Core did not hear because the link was down; sent by relink() */
-  private readonly unsent: Array<{ id: string; by: "terminal" | "gone" | "timeout" }> = [];
+  /** closes Core did not hear because the link was down; deduped by id and flushed on relink() */
+  private readonly unsent = new Map<string, "terminal" | "gone" | "timeout">();
   /** when each dialog was first seen, by session */
   private readonly seen = new Map<CliSessionRef, { terminal: ScreenTerminal; fingerprint: string; at: number }>();
   /** cooldown after answering via hook/daemon so a stale terminal frame does not raise a duplicate card */
@@ -564,24 +565,36 @@ export class ScreenPrompts {
           expiresAt: now + (this.options.ttlMs ?? SCREEN_TTL_MS),
         };
     if (this.clearGeneration !== scanGen) return;
-    this.open.set(terminal.ref, { id: message.id, terminal, prompt, message });
-    if (this.options.linked()) this.options.emit(message);
+    const entry: Open = { id: message.id, terminal, prompt, message, announced: false };
+    this.open.set(terminal.ref, entry);
+    if (this.options.linked() && this.options.emit(message)) entry.announced = true;
+  }
+
+  private recordUnsent(id: string, by: "terminal" | "gone" | "timeout"): void {
+    if (this.unsent.has(id) || this.unsent.size < 200) this.unsent.set(id, by);
   }
 
   private close(open: Open, by: "terminal" | "gone" | "timeout"): void {
     if (this.open.get(open.terminal.ref) !== open) return;
     this.open.delete(open.terminal.ref);
-    if (!this.options.emit({ type: "cli.request.resolved", id: open.id, by }) && this.unsent.length < 200) this.unsent.push({ id: open.id, by });
+    if (open.announced || by === "gone") {
+      const sent = (this.options.linked() || by === "gone") && this.options.emit({ type: "cli.request.resolved", id: open.id, by });
+      if (!sent) this.recordUnsent(open.id, by);
+    }
   }
 
-  /** Core came back: announce the open cards again. */
+  /** Core came back: flush buffered closures, expire stale cards, and announce the live open cards again. */
   relink(): void {
     if (!this.options.linked()) return;
-    for (const closed of this.unsent.splice(0)) this.options.emit({ type: "cli.request.resolved", ...closed });
+    for (const [id, by] of Array.from(this.unsent.entries())) {
+      if (this.options.emit({ type: "cli.request.resolved", id, by })) {
+        this.unsent.delete(id);
+      }
+    }
     const now = this.now();
     for (const open of Array.from(this.open.values())) {
       if (open.message.expiresAt <= now) this.close(open, "timeout");
-      else this.options.emit(open.message);
+      else if (this.options.emit(open.message)) open.announced = true;
     }
   }
 
@@ -667,7 +680,7 @@ export class ScreenPrompts {
     this.clearGeneration += 1;
     this.open.clear();
     this.seen.clear();
-    this.unsent.length = 0;
+    this.unsent.clear();
     this.cooldown.clear();
   }
 }

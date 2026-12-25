@@ -13,7 +13,14 @@ import { isPermissionMemory, publicItem, type Audience, type ChatGroup } from '.
 import { createPublicFetch } from './net-guard.ts';
 import { policyTools } from './policy.ts';
 import { documentVisibleSql, embeddingHash, poolRows, sourceRow, unpackVector } from './retrieval-index.ts';
-import { RERANK_DOC_TOKENS, type Retrieval } from './retrieval.ts';
+import { RERANK_DOC_TOKENS, RERANK_THRESHOLD, type Retrieval } from './retrieval.ts';
+import {
+  CHUNK_VECTOR_MIN_SIMILARITY,
+  searchDocumentChunks,
+  sliceDocument,
+  type ChunkSearchHit,
+  type DocumentOpenOptions,
+} from './document-chunks.ts';
 import { hash, id, now, type CoreStore, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
 import { publicRestrictedBlocked, visibility } from './topic-access.ts';
@@ -99,6 +106,8 @@ export interface BotFindHit {
   date: string;
   source: string;
   conclusion: string;
+  location?: string;
+  excerpt?: string;
 }
 
 export type AgentFindHit = WorkspaceMemoryRecallHit & {
@@ -109,6 +118,11 @@ export type AgentFindHit = WorkspaceMemoryRecallHit & {
   conclusion: string;
   concludedAt: number;
   open: string;
+  location?: string;
+  excerpt?: string;
+  startLine?: number;
+  endLine?: number;
+  headingPath?: string;
   botId?: string;
   botName?: string;
 };
@@ -122,6 +136,11 @@ export interface MemoryFindHit {
   date: string;
   source: string;
   conclusion: string;
+  location?: string;
+  excerpt?: string;
+  startLine?: number;
+  endLine?: number;
+  headingPath?: string;
   score: number;
   stages: string[];
   version: number;
@@ -639,7 +658,7 @@ function collectCandidates(
       const sources = new Map(
         rawPages.length
           ? store.all(
-              'SELECT id, source_json FROM memory_documents WHERE id IN (SELECT value FROM json_each(?))',
+              'SELECT id, access_level, source_json FROM memory_documents WHERE id IN (SELECT value FROM json_each(?))',
               JSON.stringify(rawPages.map((p) => p.id)),
             ).map((r) => [String(r.id), r])
           : [],
@@ -1045,17 +1064,89 @@ export async function findMemories(
   // 2. Re-read live visibility and versions after the network wait.
   const { candidates, pages } = collectCandidates(store, personal, caller);
   const scores = dense && trimmed ? denseRanks(store, candidates, dense.model, dense.vectors) : [];
-  // Any candidate with only a whole-item vector (bot docs, un-segmented notes, memories, episodes) fills `best` from `joint`
-  // so it does not lose a full RRF channel compared to segmented matter pages.
+
+  // 2b. Chunk-level & per-line retrieval strictly over the permission-filtered visible documents.
+  const visibleDocs = candidates
+    .filter((c) => c.kind === 'document')
+    .map((c) => ({ id: c.id, content: c.body }));
+  const chunkHits = trimmed && visibleDocs.length
+    ? searchDocumentChunks(store, visibleDocs, trimmed, {
+        queryVector: dense?.vectors[0],
+        model: dense?.model,
+        maxPerDoc: 3,
+      })
+    : [];
+  const bestChunkByDocKey = new Map<string, ChunkSearchHit>();
+  for (const ch of chunkHits) {
+    const key = `document:${ch.documentId}`;
+    if (!bestChunkByDocKey.has(key)) bestChunkByDocKey.set(key, ch);
+  }
   if (scores[0]) {
     const { joint, best } = scores[0];
+    for (const [key, ch] of bestChunkByDocKey) {
+      if (ch.vectorSimilarity !== undefined) {
+        best.set(key, Math.max(best.get(key) ?? -Infinity, ch.vectorSimilarity));
+        if (!joint.has(key)) joint.set(key, ch.vectorSimilarity);
+      }
+    }
+    // Any candidate with only a whole-item vector (bot docs, un-segmented notes, memories, episodes) fills `best` from `joint`
+    // so it does not lose a full RRF channel compared to segmented matter pages.
     for (const [key, score] of joint) {
       if (!best.has(key)) best.set(key, score);
     }
   }
   const vector = scores.some(({ joint, best }) => joint.size + best.size > 0);
   if (dense && !vector) degraded.push('embedding_pending');
-  const ranked = trimmed ? scoreCandidates(store, candidates, homeProjectKey, trimmed, scores[0]) : [];
+
+  const rawRanked = trimmed ? scoreCandidates(store, candidates, homeProjectKey, trimmed, scores[0]) : [];
+  // Merge chunk stages and ensure chunk-matched documents enter ranking even when whole-doc BM25/vector missed them;
+  // also filter vector-only document hits whose similarity is below CHUNK_VECTOR_MIN_SIMILARITY so unrelated queries return empty.
+  const rankedByKey = new Map(rawRanked.map((entry) => [entry.doc.key, entry]));
+  for (const [key, ch] of bestChunkByDocKey) {
+    const mappedStages = ch.stages.map((s) => (s === 'chunk_bm25' ? 'bm25' : s === 'chunk_vector' ? 'best' : s));
+    const existing = rankedByKey.get(key);
+    if (existing) {
+      for (const stage of mappedStages) if (!existing.stages.includes(stage)) existing.stages.push(stage);
+      existing.score += ch.score;
+    } else {
+      const doc = candidates.find((c) => c.key === key);
+      if (doc) rankedByKey.set(key, { doc, score: ch.score, stages: [...new Set(mappedStages)] });
+    }
+  }
+  const multiChunkDocIds = new Set<string>(
+    visibleDocs.length
+      ? store.all(
+          'SELECT document_id FROM document_chunks WHERE document_id IN (SELECT value FROM json_each(?)) GROUP BY document_id HAVING COUNT(*) > 1',
+          JSON.stringify(visibleDocs.map((d) => d.id)),
+        ).map((r) => String(r.document_id))
+      : [],
+  );
+  const ranked = [...rankedByKey.values()]
+    .filter((entry) => {
+      if (entry.doc.kind !== 'document') return true;
+      const chunkHit = bestChunkByDocKey.get(entry.doc.key);
+      // Multi-chunk documents must match at least one qualified chunk (or the title itself) rather than falling back to
+      // incidental single-bigram whole-body noise and displaying the document's opening line.
+      if (multiChunkDocIds.has(entry.doc.id) && !chunkHit) {
+        const queryLower = trimmed.toLowerCase();
+        const titleLower = entry.doc.title.toLowerCase();
+        const titleHit = titleLower.includes(queryLower) || bigramTerms(trimmed).filter((bg) => titleLower.includes(bg)).length >= 2;
+        const denseBest = scores[0]?.best.get(entry.doc.key) ?? -Infinity;
+        const denseJoint = scores[0]?.joint.get(entry.doc.key) ?? -Infinity;
+        if (!titleHit && Math.max(denseBest, denseJoint) < CHUNK_VECTOR_MIN_SIMILARITY) return false;
+      }
+      const hasLexical = entry.stages.includes('bm25');
+      if (hasLexical) return true;
+      const chunkSim = chunkHit?.vectorSimilarity ?? -Infinity;
+      const denseBest = scores[0]?.best.get(entry.doc.key) ?? -Infinity;
+      const denseJoint = scores[0]?.joint.get(entry.doc.key) ?? -Infinity;
+      return Math.max(chunkSim, denseBest, denseJoint) >= CHUNK_VECTOR_MIN_SIMILARITY;
+    })
+    .sort((a, b) => {
+      const wa = homeProjectKey && a.doc.projectKey === homeProjectKey ? a.score * HOME_BOOST : a.score;
+      const wb = homeProjectKey && b.doc.projectKey === homeProjectKey ? b.score * HOME_BOOST : b.score;
+      return wb - wa;
+    });
 
   // 3. Lazy post-ranking validity verification and default top-20 rerank when configured (3 s timeout).
   const rerankEnabled = Boolean(trimmed && retrieval.config.rerank() && !looksSecret(trimmed));
@@ -1089,7 +1180,11 @@ export async function findMemories(
     validated.forEach((entry, index) => {
       const fullText = `${entry.doc.title}\n${entry.doc.conclusion}\n${entry.doc.body}`;
       if (!looksSecret(fullText)) {
-        rerankInputs.push({ index, document: clipTokens(fullText, RERANK_DOC_TOKENS) });
+        const chunkHit = entry.doc.kind === 'document' ? bestChunkByDocKey.get(entry.doc.key) : undefined;
+        const rerankBody = chunkHit
+          ? `${entry.doc.title}\n${chunkHit.headingPath ? `${chunkHit.headingPath}\n` : ''}${chunkHit.content}`
+          : fullText;
+        rerankInputs.push({ index, document: clipTokens(rerankBody, RERANK_DOC_TOKENS) });
       } else if (entry.doc.title.trim() && !looksSecret(entry.doc.title)) {
         rerankInputs.push({ index, document: clipTokens(entry.doc.title, RERANK_DOC_TOKENS) });
       }
@@ -1115,6 +1210,11 @@ export async function findMemories(
           finalEntries = revalidate(
             validated
               .map((entry, index) => ({ entry, index, rerankScore: scoreByIndex.get(index) }))
+              .filter(({ entry, rerankScore }) => {
+                if (entry.doc.kind !== 'document' || rerankScore === undefined) return true;
+                const hasLexical = entry.stages.includes('bm25');
+                return hasLexical || rerankScore >= RERANK_THRESHOLD;
+              })
               .sort((a, b) => {
                 const sa = a.rerankScore ?? -Infinity, sb = b.rerankScore ?? -Infinity;
                 return sa !== sb ? sb - sa : a.index - b.index;
@@ -1156,7 +1256,10 @@ export async function findMemories(
     const title = oneLine(doc.title, 200);
     const date = shanghaiDate(doc.concludedAt);
     const source = sourceLabelFor(doc);
-    const conclusion = oneLine(doc.conclusion, MAX_CONCLUSION_CHARS);
+    const chunkHit = doc.kind === 'document' ? bestChunkByDocKey.get(doc.key) : undefined;
+    const conclusion = chunkHit
+      ? (firstSentenceConclusion(chunkHit.content, doc.title) || oneLine(chunkHit.content, MAX_CONCLUSION_CHARS))
+      : oneLine(doc.conclusion, MAX_CONCLUSION_CHARS);
     const ref = doc.kind === 'episode' ? `episode:${doc.id}` : `memory:${doc.id}`;
     const agentRef = agentAddress(doc);
     return {
@@ -1168,6 +1271,15 @@ export async function findMemories(
       date,
       source,
       conclusion,
+      ...(chunkHit
+        ? {
+            location: chunkHit.location,
+            excerpt: chunkHit.content,
+            startLine: chunkHit.startLine,
+            endLine: chunkHit.endLine,
+            ...(chunkHit.headingPath ? { headingPath: chunkHit.headingPath } : {}),
+          }
+        : {}),
       score,
       stages,
       version: doc.version,
@@ -1201,6 +1313,8 @@ export async function findMemories(
     date: h.date,
     source: h.source,
     conclusion: h.conclusion,
+    ...(h.location ? { location: h.location } : {}),
+    ...(h.excerpt ? { excerpt: h.excerpt } : {}),
   }));
 
   const agentHits: AgentFindHit[] = hits.map((h) => ({
@@ -1210,8 +1324,8 @@ export async function findMemories(
     projectKey: h.projectKey,
     kind: h.subKind,
     title: h.title,
-    content: h.conclusion,
-    snippet: h.conclusion,
+    content: h.excerpt ?? h.conclusion,
+    snippet: h.excerpt ?? h.conclusion,
     tags: h.tags,
     score: h.score,
     stages: h.stages,
@@ -1225,6 +1339,10 @@ export async function findMemories(
     conclusion: h.conclusion,
     concludedAt: h.concludedAt,
     open: h.open,
+    ...(h.location ? { location: h.location } : {}),
+    ...(h.excerpt ? { excerpt: h.excerpt } : {}),
+    ...(h.startLine !== undefined ? { startLine: h.startLine, endLine: h.endLine } : {}),
+    ...(h.headingPath ? { headingPath: h.headingPath } : {}),
     ...(h.botId ? { botId: h.botId, botName: h.botName } : {}),
   }));
 
@@ -1235,8 +1353,8 @@ export async function findMemories(
     } else {
       sourcePart = h.source;
     }
-    const meta = [h.date, sourcePart, h.open].filter(Boolean).join('，');
-    return `${h.title}（${meta}）[${h.agentRef}]\n${h.conclusion}`;
+    const meta = [h.date, sourcePart, h.location, h.open].filter(Boolean).join('，');
+    return `${h.title}（${meta}）[${h.agentRef}]\n${h.excerpt ?? h.conclusion}`;
   });
   const hint = caller.kind === 'bot' ? BOT_FIND_HINT : caller.kind === 'external' ? EXTERNAL_FIND_HINT : FIND_HINT;
 
@@ -1285,6 +1403,7 @@ export function openForBot(
   episodes: Episodes,
   caller: { botId: string; audience: Audience; group?: ChatGroup; taskId?: string },
   rawRef: string,
+  openOptions: DocumentOpenOptions = {},
 ): Record<string, unknown> {
   const { store, personal } = memory;
   const { botId, audience, group, taskId } = caller;
@@ -1324,11 +1443,43 @@ export function openForBot(
     if (!docRow.visible) { log([]); throw new Error('这条记忆正在删除复核中，不能在这里看'); }
     if (!canBotAccessDocument(store, docRow, audience, group)) {
       log([]);
-      throw new Error('群聊中不能读取私人记忆，不能在这里看；主人可以在私聊或 NexBot 里把文档授权给本群');
+      throw new Error('群聊中不能读取私人记忆（该文档权限为 L3 仅对自己开放）；主人可以在私聊或 NexBot 知识库里调整文档权限级别');
     }
     const opened = memory.read(botId, ident);
     if (taskId) memory.consume(taskId, [ident]);
     log([ident]);
+    const hasSliceOption = Boolean(
+      openOptions.toc ||
+      (openOptions.section !== undefined && openOptions.section !== '') ||
+      openOptions.chunk !== undefined ||
+      openOptions.startLine !== undefined ||
+      openOptions.endLine !== undefined,
+    );
+    const sliced = sliceDocument(String(opened.content ?? ''), openOptions);
+    if (hasSliceOption) {
+      const { content: _fullContent, ...meta } = opened;
+      return {
+        ...meta,
+        mode: sliced.mode,
+        ...(sliced.content !== undefined ? { content: sliced.content } : {}),
+        totalChars: sliced.totalChars,
+        totalLines: sliced.totalLines,
+        totalChunks: sliced.totalChunks,
+        ...(sliced.sections ? { sections: sliced.sections } : {}),
+        ...(sliced.section ? { section: sliced.section } : {}),
+        ...(sliced.chunk !== undefined ? { chunk: sliced.chunk } : {}),
+        ...(sliced.startLine !== undefined ? { startLine: sliced.startLine, endLine: sliced.endLine } : {}),
+      };
+    }
+    if (sliced.sections?.length || sliced.totalChunks > 1) {
+      return {
+        ...opened,
+        totalChars: sliced.totalChars,
+        totalLines: sliced.totalLines,
+        totalChunks: sliced.totalChunks,
+        ...(sliced.sections?.length ? { sections: sliced.sections } : {}),
+      };
+    }
     return opened;
   }
 
@@ -1422,6 +1573,7 @@ export function openForAgent(
   deps: { store: CoreStore; personal?: AssistantMemory },
   caller: { scope: MatterScope; sessionKey: string },
   rawRef: string,
+  openOptions: DocumentOpenOptions = {},
 ) {
   const { store, personal } = deps;
   const { scope, sessionKey } = caller;
@@ -1455,8 +1607,14 @@ export function openForAgent(
       ? { id: page.id, slug: page.slug, title: page.title, conclusion: page.conclusion, body: page.body, version: page.version, concludedAt: page.concludedAt, open: page.open, ongoing: page.ongoing, turns: page.turns, projectKey: page.projectKey }
       : { id: docCandidate!.id, slug: docCandidate!.slug, title: docCandidate!.title, conclusion: docCandidate!.conclusion, body: docCandidate!.body, version: docCandidate!.version, concludedAt: docCandidate!.concludedAt, open: '', ongoing: false, turns: [] as MatterTurn[], projectKey: scope.key };
     recordMemoryLookup(store, sessionKey, scope.key, 'open', rawRef, [target.id], at);
+    const sliced = sliceDocument(target.body, openOptions);
+    const bodyText = sliced.mode === 'toc'
+      ? (sliced.sections?.length
+          ? sliced.sections.map((s) => `${s.index}. ${s.headingPath}（L${s.startLine}-L${s.endLine}，${s.chars}字）`).join('\n')
+          : `共 ${sliced.totalLines} 行、${sliced.totalChunks} 块（${sliced.totalChars} 字）`)
+      : (sliced.content ?? target.body);
     const text = [
-      REFERENCE, target.title, target.conclusion, target.body,
+      REFERENCE, target.title, target.conclusion, bodyText,
       `状态：${page ? (page.ongoing ? '进行中' : '已记录') : '有效'}（${shanghaiDate(target.concludedAt)}）`,
       ...(target.open ? [`还差：${target.open}`] : []),
       '来源轮次（nex find --source <轮次>）：',
@@ -1464,9 +1622,14 @@ export function openForAgent(
       RELEASE_NOTE,
     ].join('\n');
     const item = {
-      id: target.id, slug: target.slug, title: target.title, content: target.body, version: target.version,
+      id: target.id, slug: target.slug, title: target.title, content: sliced.content ?? '', version: target.version,
       conclusion: target.conclusion, concludedAt: target.concludedAt, status: 'active', open: target.open,
       ongoing: target.ongoing, turns: target.turns.slice(-1000), turnsTotal: target.turns.length,
+      totalChars: sliced.totalChars, totalLines: sliced.totalLines, totalChunks: sliced.totalChunks,
+      ...(sliced.sections ? { sections: sliced.sections } : {}),
+      ...(sliced.section ? { section: sliced.section } : {}),
+      ...(sliced.chunk !== undefined ? { chunk: sliced.chunk } : {}),
+      ...(sliced.startLine !== undefined ? { startLine: sliced.startLine, endLine: sliced.endLine } : {}),
     };
     return { ok: true, text, data: { item, projectKey: target.projectKey } };
   }
@@ -1553,7 +1716,12 @@ export function openForAgent(
  * Enforces the same visibility boundary as `findMemories` with `kind: 'external'`: never opens restricted notes,
  * bot-scoped items, automatic memories, episode archives, or original messages/turns, and never reveals hidden titles.
  */
-export function openForExternal(store: CoreStore, botId: string, rawRef: string): Record<string, unknown> {
+export function openForExternal(
+  store: CoreStore,
+  botId: string,
+  rawRef: string,
+  openOptions: DocumentOpenOptions = {},
+): Record<string, unknown> {
   const at = now();
   const sessionKey = `ext-bot:${botId}`;
   const log = (results: string[]) => recordMemoryLookup(store, sessionKey, '', 'open', rawRef, results, at);
@@ -1611,6 +1779,7 @@ export function openForExternal(store: CoreStore, botId: string, rawRef: string)
   );
   if (docRow) {
     log([String(docRow.id)]);
+    const sliced = sliceDocument(String(docRow.content ?? ''), openOptions);
     return {
       id: String(docRow.id),
       ref: `memory:${docRow.id}`,
@@ -1618,7 +1787,15 @@ export function openForExternal(store: CoreStore, botId: string, rawRef: string)
       ...(docRow.page_slug ? { pageSlug: String(docRow.page_slug) } : {}),
       title: String(docRow.title),
       summary: String(docRow.summary ?? ''),
-      content: String(docRow.content),
+      ...(sliced.content !== undefined ? { content: sliced.content } : {}),
+      mode: sliced.mode,
+      totalChars: sliced.totalChars,
+      totalLines: sliced.totalLines,
+      totalChunks: sliced.totalChunks,
+      ...(sliced.sections ? { sections: sliced.sections } : {}),
+      ...(sliced.section ? { section: sliced.section } : {}),
+      ...(sliced.chunk !== undefined ? { chunk: sliced.chunk } : {}),
+      ...(sliced.startLine !== undefined ? { startLine: sliced.startLine, endLine: sliced.endLine } : {}),
       version: Number(docRow.version),
       updatedAt: Number(docRow.updated_at),
       source: '知识库',

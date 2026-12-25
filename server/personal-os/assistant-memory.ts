@@ -6,6 +6,7 @@ import { episodeText } from './episodes.ts';
 import { Retrieval, type RetrievalResult } from './retrieval.ts';
 import { invalidateTaskRecalls } from './recall-schema.ts';
 import { dropVectors, indexBody } from './retrieval-index.ts';
+import { embedPendingChunkLines, pendingChunkLineEmbeddings } from './document-chunks.ts';
 import { EMBED_BATCH, embedRequests } from './embeddings.ts';
 import { TopicMemory, sourceRefs, type Source } from './topic-memory.ts';
 import { TOPIC_TREE_FROZEN, TopicTree, leaveContainers } from './topic-tree.ts';
@@ -756,6 +757,23 @@ export class AssistantMemory {
       this.requests.set(controller, { botId, job });
       try { await job; } finally { this.requests.delete(controller); }
       if (controller.signal.aborted) throw new Error('记忆请求已取消');
+    }
+    const remainingBudget = Math.max(0, EMBED_BATCH * EMBED_BATCHES_PER_PASS - pending.length);
+    if (remainingBudget > 0 && this.retrieval.config.embeddingFingerprint() === startFingerprint) {
+      const pendingLines = pendingChunkLineEmbeddings(this.store, embedding.model, embedding.dimensions, remainingBudget);
+      if (pendingLines.length) {
+        this.check(settings, signal);
+        if (!MEMORY_DAILY_BUDGET_UNLIMITED && this.retrieval.embeddedToday(botId) >= EMBED_DAILY_TOKENS) throw new Error(EMBED_BUDGET_EXHAUSTED);
+        const controller = new AbortController();
+        const job = embedPendingChunkLines(this.retrieval, embedding, pendingLines, {
+          botId,
+          signal: AbortSignal.any([signal, controller.signal]),
+          expectedFingerprint: startFingerprint,
+        });
+        this.requests.set(controller, { botId, job });
+        try { await job; } finally { this.requests.delete(controller); }
+        if (controller.signal.aborted) throw new Error('记忆请求已取消');
+      }
     }
   }
   async retainPending(settings: Row, signal: AbortSignal, onProgress?: () => void, resetProgress?: () => void) {

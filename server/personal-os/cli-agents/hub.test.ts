@@ -2484,4 +2484,42 @@ describe("search, launch options and attachments", () => {
       warn.mockRestore();
     }
   });
+
+  it("tracks per-session current-link sync freshness across reconnect and notifies onSessionsSynced even when rows are unchanged", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "sync-fresh-dev");
+    const key = keyOf(device, "s1");
+    const syncedDevices: string[] = [];
+    const seenSyncedInList: boolean[] = [];
+    cleanups.push(f.app.cliHub.onSessionsSynced((deviceId) => syncedDevices.push(deviceId)));
+    cleanups.push(f.app.cliHub.onList((delta) => {
+      if (delta.upserts.some((u) => u.key === key)) {
+        seenSyncedInList.push(f.app.cliHub.isSessionsSynced(device.id));
+      }
+    }));
+
+    device.sessions([wire("s1", { state: "idle" })], { full: true });
+    await until(() => syncedDevices.length === 1, "initial full sync notified");
+    expect(f.app.cliHub.isSessionSyncedOnCurrentLink(key)).toBe(true);
+    expect(seenSyncedInList.at(-1)).toBe(true);
+
+    device.kill();
+    await until(() => !f.app.cliHub.isDeviceOnline(device.id), "offline");
+    expect(f.app.cliHub.isSessionSyncedOnCurrentLink(key)).toBe(false);
+
+    // Reconnect: before the device sends fresh `cli.sessions`, cached DB row is online but NOT fresh on the current link.
+    const reconnected = await dial(
+      f.app.origin.replace("http:", "ws:"),
+      { deviceId: device.id, token: device.token },
+      CAP,
+      "sync-fresh-dev",
+    );
+    expect(f.app.cliHub.session(key)?.online).toBe(true);
+    expect(f.app.cliHub.isSessionSyncedOnCurrentLink(key)).toBe(false);
+
+    // Sending an identical `full: true` snapshot (zero DB column diff) still marks session fresh and triggers `onSessionsSynced`.
+    reconnected.sessions([wire("s1", { state: "idle" })], { full: true });
+    await until(() => syncedDevices.length === 2, "reconnect full sync notified without column diff");
+    expect(f.app.cliHub.isSessionSyncedOnCurrentLink(key)).toBe(true);
+  });
 });

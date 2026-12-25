@@ -322,17 +322,32 @@ export class CliAgentWorkbench {
     // The terminal may already have received the command when Core stopped.
     // Only return ordinary `send`/`queue` rows with no `op_id` to `pending`; `steer` (e.g. questionId answers
     // sent without an outbox `op_id`), revisions (`revises_message_id`), and `compact` must move to `uncertain`
-    // so they are never re-sent as plain text.
+    // so they are never re-sent as plain text. Strict no-fallback team steers (`team-steer:`) are never queued
+    // on restart: without `op_id` they never left Core (`withdrawn`), with `op_id` they stay `uncertain`.
+    const retiredStrictWorkbenches = new Set<string>();
     for (const row of store.all(
-      `SELECT id,workbench_id,seq,op_id,delivery,revises_message_id FROM cli_agent_outbox
+      `SELECT id,workbench_id,seq,op_id,delivery,revises_message_id,request_id,body FROM cli_agent_outbox
        WHERE status='claimed'
          AND (
            seq=? OR revises_message_id IS NOT NULL OR op_id IS NOT NULL
+           OR delivery NOT IN ('send','queue')
+           OR request_id LIKE 'team-steer:%'
            OR EXISTS (SELECT 1 FROM cli_agent_workbench w WHERE w.id=cli_agent_outbox.workbench_id AND w.pending_handoff_json IS NOT NULL)
          )`,
       COMPACT_SEQ,
     )) {
       const wbId = String(row.workbench_id);
+      if (this.isStrictTeamSteer(row)) {
+        if (row.op_id !== null) {
+          store.run("UPDATE cli_agent_outbox SET status='uncertain',version=version+1,updated_at=? WHERE id=?", now(), row.id);
+          if (row.delivery !== "steer" || this.headEntry(wbId)) this.pause(wbId, "uncertain");
+          this.reconcileUncertain(wbId);
+        } else {
+          store.run("UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=?", now(), row.id);
+          retiredStrictWorkbenches.add(wbId);
+        }
+        continue;
+      }
       if (row.seq === COMPACT_SEQ || row.revises_message_id !== null || row.op_id !== null || (row.delivery !== "send" && row.delivery !== "queue")) {
         store.run("UPDATE cli_agent_outbox SET status='uncertain',version=version+1,updated_at=? WHERE id=?", now(), row.id);
         if (!isCompact(row) || !this.queueState(wbId).paused) this.pause(wbId, "uncertain");
@@ -341,6 +356,24 @@ export class CliAgentWorkbench {
         // Never left Core (ordinary send/queue with no op_id recorded): return safely to pending.
         store.run("UPDATE cli_agent_outbox SET status='pending',version=version+1,updated_at=? WHERE id=?", now(), row.id);
       }
+    }
+    for (const row of store.all("SELECT id,workbench_id,op_id,delivery,version,request_id,body FROM cli_agent_outbox WHERE status='pending' AND request_id LIKE 'team-steer:%'")) {
+      if (!this.isStrictTeamSteer(row)) continue;
+      const wbId = String(row.workbench_id);
+      if (row.op_id !== null) {
+        store.run("UPDATE cli_agent_outbox SET status='uncertain',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?", now(), row.id, row.version);
+        if (row.delivery !== "steer" || this.headEntry(wbId)) this.pause(wbId, "uncertain");
+        this.reconcileUncertain(wbId);
+      } else {
+        const ch = Number(store.run(
+          "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",
+          now(), row.id, row.version,
+        ).changes);
+        if (ch > 0) retiredStrictWorkbenches.add(wbId);
+      }
+    }
+    for (const wbId of retiredStrictWorkbenches) {
+      this.clearStaleStoppedPause(wbId);
     }
     // Safely withdraw any pre-upgrade pending `nex open` first-prompt entries (`actor === "team:open"`).
     // Pre-filter by the legacy `nex-open:%` request_id prefix to avoid decrypting unrelated pending user entries at boot,
@@ -2170,7 +2203,7 @@ export class CliAgentWorkbench {
       throw new CliOpError("busy", "设备正在同步状态，请稍后重试");
     }
     const op = input.delivery === "steer" ? ("steer" as const) : ("send" as const);
-    if (!input.regenerate && (input.delivery === "steer" || !outside)) {
+    if (!input.regenerate && (input.delivery === "steer" || input.noQueueFallback || !outside)) {
       const claimed = Number(this.store.run(
         "UPDATE cli_agent_outbox SET status='claimed',version=version+1,updated_at=? WHERE id=? AND status='pending'",
         now(), entryId,
@@ -2474,6 +2507,7 @@ export class CliAgentWorkbench {
           ...(extra.trustRequestId ? { trustRequestId: extra.trustRequestId } : {}),
           ...(extra.recoverTerminal ? { recoverTerminal: extra.recoverTerminal } : {}),
           ...(input.regenerate ? { regenerate: true } : {}),
+          ...(input.noQueueFallback ? { noQueueFallback: true } : {}),
           ...(input.attachments?.length ? { attachments: input.attachments } : {}),
         })),
         revises_message_id: input.revisesMessageId ?? null,
@@ -2853,6 +2887,14 @@ export class CliAgentWorkbench {
     return this.entryActor(row) === "team:open";
   }
 
+  private isStrictTeamSteer(row: Row): boolean {
+    // Clients supply request IDs. Only the scheduler can set the delivery flag
+    // or the worker actor used on rows written before the flag was persisted.
+    if (!String(row.request_id ?? "").startsWith("team-steer:")) return false;
+    const { actor, noQueueFallback } = this.entryBody(row);
+    return noQueueFallback === true || (typeof actor === "string" && /^team:[^:]+:worker$/.test(actor));
+  }
+
   private entryText(row: Row): string {
     const { text } = this.entryBody(row);
     return typeof text === "string" ? text : "";
@@ -2970,6 +3012,29 @@ export class CliAgentWorkbench {
     if (!head) return;
     const review = this.reviewDelivery(head);
     if (review === "hold") return;
+    if (this.isStrictTeamSteer(head)) {
+      if (head.op_id !== null) {
+        const ch = Number(this.store.run(
+          "UPDATE cli_agent_outbox SET status='uncertain',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",
+          now(), head.id, head.version,
+        ).changes);
+        if (ch > 0) {
+          this.pause(workbenchId, "uncertain");
+          this.pushQueue(workbenchId);
+        }
+      } else {
+        const ch = Number(this.store.run(
+          "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",
+          now(), head.id, head.version,
+        ).changes);
+        if (ch > 0) {
+          this.clearStaleStoppedPause(workbenchId);
+          this.pushQueue(workbenchId);
+          if (!this.queueState(workbenchId).paused && this.headEntry(workbenchId)) this.repump.add(workbenchId);
+        }
+      }
+      return;
+    }
     if (review === "withdraw" || this.isLegacyOpenEntry(head)) {
       const ch = Number(this.store.run(
         "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status='pending' AND version=?",

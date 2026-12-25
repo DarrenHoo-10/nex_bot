@@ -50,7 +50,7 @@ import {
   type WaitingSnoozeMap,
 } from "./board";
 import { sessionTitle } from "./session-model";
-import type { CliStream } from "./stream";
+import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import { usePhoneWidth } from "./use-phone-width";
 import "./task-board.css";
 
@@ -833,7 +833,36 @@ export function TaskBoard({
       }, waitMs);
     };
 
+    let needsReconnectRefresh = false;
     const off = stream.on((event) => {
+      if (event.type === "status") {
+        if (event.status !== "open") {
+          needsReconnectRefresh = true;
+          lastAttentionSig.current = null;
+          lastRequestsSig.current.clear();
+          if (debounceTimer !== undefined) {
+            clearTimeout(debounceTimer);
+            debounceTimer = undefined;
+          }
+          if (event.status === "closed" && event.code === CLOSE_UNAUTHORIZED) {
+            stopPoll();
+          }
+          // Discard pre-disconnect / pre-4401 board reads without clearing the visible board.
+          inFlight.current?.abort();
+          inFlight.current = null;
+          return;
+        }
+        if (needsReconnectRefresh) {
+          needsReconnectRefresh = false;
+          if (debounceTimer !== undefined) {
+            clearTimeout(debounceTimer);
+            debounceTimer = undefined;
+          }
+          void load();
+          startPoll();
+        }
+        return;
+      }
       if (event.type !== "message") return;
       const message = event.message;
       const msgType: string = message.type;

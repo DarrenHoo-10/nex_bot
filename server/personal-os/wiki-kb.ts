@@ -13,6 +13,8 @@ import { invalidateTaskRecalls } from "./recall-schema.ts";
 import { rerankDocuments } from "./rerank.ts";
 import { RetrievalConfig } from "./retrieval-config.ts";
 import { EMBED_CHARS, documentVisibleSql, dropVectors, indexBody, matchExpression, queryTerms, storeVector, unpackVector } from "./retrieval-index.ts";
+import { dropDocumentChunksTx, embedSingleDocumentChunks, searchDocumentChunks, syncDocumentChunksTx } from "./document-chunks.ts";
+import { defaultAccessLevelForDocument, parseDocumentAccessLevel, type DocumentAccessLevel } from "./document-access.ts";
 import { RRF_K, RERANK_DOC_TOKENS, RERANK_THRESHOLD, VECTOR_ONLY_MIN_SIMILARITY } from "./retrieval.ts";
 import { hash, id, now, text, type CoreStore, type Row } from "./store.ts";
 import { clipTokens } from "./token-estimate.ts";
@@ -378,6 +380,13 @@ export class WikiKnowledgeService {
         created_at: ts,
         updated_at: ts,
       });
+      const accessLevel = defaultAccessLevelForDocument({
+        id: docId,
+        title: indexTitle,
+        content: indexContent,
+        bookCover: cover,
+        sourceJson,
+      });
       this.store.insert("memory_documents", {
         id: docId,
         ...this.store.scope(),
@@ -387,6 +396,7 @@ export class WikiKnowledgeService {
         storage_key: `memory/${docId}`,
         content_hash: contentHash,
         source_json: sourceJson,
+        access_level: accessLevel,
         status: "active",
         created_at: ts,
         updated_at: ts,
@@ -404,6 +414,7 @@ export class WikiKnowledgeService {
       this.store.run("DELETE FROM memory_search WHERE document_id=?", docId);
       this.store.run("INSERT INTO memory_search(document_id, title, content) VALUES (?, ?, ?)", docId, indexTitle, indexContent);
       dropVectors(this.store, "document", docId);
+      syncDocumentChunksTx(this.store, docId, indexContent, ts);
       this.store.insert("memory_document_versions", {
         document_id: docId,
         version: 1,
@@ -445,6 +456,7 @@ export class WikiKnowledgeService {
     scope?: "workspace" | "bot";
     requiredScope?: "workspace" | "bot";
     botId?: string | null;
+    accessLevel?: DocumentAccessLevel;
     actor?: string;
     syncEmbed?: boolean;
   }): { page: KbPageDetail; book: KbBookSummary } & KbMutationWarning {
@@ -562,6 +574,15 @@ export class WikiKnowledgeService {
                 )?.n ?? 10,
               );
 
+      const explicitLevel = input.accessLevel !== undefined ? parseDocumentAccessLevel(input.accessLevel) : undefined;
+      const accessLevel = explicitLevel ?? defaultAccessLevelForDocument({
+        id: docId,
+        title: pageTitle,
+        content,
+        bookCover: bookRow.cover ? String(bookRow.cover) : null,
+        isMatter: actor === "nexagent-matters",
+        sourceJson,
+      });
       this.store.insert("memory_documents", {
         id: docId,
         ...this.store.scope(),
@@ -571,6 +592,7 @@ export class WikiKnowledgeService {
         storage_key: `memory/${docId}`,
         content_hash: contentHash,
         source_json: sourceJson,
+        access_level: accessLevel,
         status: "active",
         created_at: ts,
         updated_at: ts,
@@ -588,6 +610,7 @@ export class WikiKnowledgeService {
       this.store.run("DELETE FROM memory_search WHERE document_id=?", docId);
       this.store.run("INSERT INTO memory_search(document_id, title, content) VALUES (?, ?, ?)", docId, pageTitle, content);
       dropVectors(this.store, "document", docId);
+      syncDocumentChunksTx(this.store, docId, content, ts);
       this.store.insert("memory_document_versions", {
         document_id: docId,
         version: 1,
@@ -743,6 +766,7 @@ export class WikiKnowledgeService {
       this.store.run("DELETE FROM memory_search WHERE document_id=?", docId);
       this.store.run("INSERT INTO memory_search(document_id, title, content) VALUES (?, ?, ?)", docId, nextTitle, nextContent);
       dropVectors(this.store, "document", docId);
+      syncDocumentChunksTx(this.store, docId, nextContent, ts);
       this.store.insert("memory_document_versions", {
         document_id: docId,
         version: nextVersion,
@@ -1151,6 +1175,7 @@ export class WikiKnowledgeService {
     const bm25Rows = this.lexicalDocRows(terms, filterSql, filterArgs, 40);
     const degraded: string[] = [];
     let vectorUsed = false;
+    let queryVec: Float32Array | undefined;
     const vectorRanked: Array<{ row: Row; similarity: number }> = [];
     const embeddingCfg = this.retrievalConfig.embedding();
     if (embeddingCfg) {
@@ -1158,6 +1183,7 @@ export class WikiKnowledgeService {
         const { vectors } = await embedTexts(embeddingCfg, [cleanQuery], signal);
         const qVec = vectors[0];
         if (qVec) {
+          queryVec = qVec;
           vectorUsed = true;
           const stored = this.store.all(
             `SELECT v.ref_id, v.vector, v.content_hash AS v_hash
@@ -1259,10 +1285,25 @@ export class WikiKnowledgeService {
     };
 
     let candidates = revalidateDocs([...fused.values()].sort((a, b) => b.score - a.score).slice(0, 20));
+    const bestChunkByDoc = new Map<string, ReturnType<typeof searchDocumentChunks>[number]>();
+    if (candidates.length) {
+      const chunkHits = searchDocumentChunks(
+        this.store,
+        candidates.map(({ row }) => ({ id: String(row.id), content: String(row.content ?? "") })),
+        cleanQuery,
+        { queryVector: queryVec, model: embeddingCfg?.model, maxPerDoc: 1 },
+      );
+      for (const ch of chunkHits) {
+        if (!bestChunkByDoc.has(ch.documentId)) bestChunkByDoc.set(ch.documentId, ch);
+      }
+    }
     let reranked = false;
     if (rerankCfg && candidates.length > 0) {
       try {
-        const docs = candidates.map(({ row }) => clipTokens(`${row.title}\n${row.content}`, RERANK_DOC_TOKENS));
+        const docs = candidates.map(({ row }) => {
+          const hit = bestChunkByDoc.get(String(row.id));
+          return clipTokens(hit ? `${row.title}\n${hit.headingPath ? `${hit.headingPath}\n` : ""}${hit.content}` : `${row.title}\n${row.content}`, RERANK_DOC_TOKENS);
+        });
         const { scores } = await rerankDocuments(rerankCfg, cleanQuery, docs, signal);
         reranked = true;
         candidates = revalidateDocs(
@@ -1286,20 +1327,23 @@ export class WikiKnowledgeService {
       );
     }
 
-    const hits: KbSearchHit[] = candidates.slice(0, topK).map(({ row, score, stages }) => ({
-      bookId: String(row.book_id ?? row.id),
-      bookSlug: String(row.book_slug ?? slugify(String(row.title), "doc")),
-      bookTitle: String(row.book_title ?? row.title),
-      documentId: String(row.id),
-      pageSlug: String(row.page_slug ?? slugify(String(row.title), "page")),
-      pageTitle: String(row.title),
-      summary: String(row.summary ?? ""),
-      snippet: makeSnippet(String(row.content ?? ""), cleanQuery),
-      score: Number(score.toFixed(4)),
-      stages: [...stages],
-      version: Number(row.version ?? 1),
-      updatedAt: Number(row.updated_at ?? 0),
-    }));
+    const hits: KbSearchHit[] = candidates.slice(0, topK).map(({ row, score, stages }) => {
+      const chunkHit = bestChunkByDoc.get(String(row.id));
+      return {
+        bookId: String(row.book_id ?? row.id),
+        bookSlug: String(row.book_slug ?? slugify(String(row.title), "doc")),
+        bookTitle: String(row.book_title ?? row.title),
+        documentId: String(row.id),
+        pageSlug: String(row.page_slug ?? slugify(String(row.title), "page")),
+        pageTitle: String(row.title),
+        summary: String(row.summary ?? ""),
+        snippet: chunkHit ? chunkHit.content : makeSnippet(String(row.content ?? ""), cleanQuery),
+        score: Number(score.toFixed(4)),
+        stages: [...stages],
+        version: Number(row.version ?? 1),
+        updatedAt: Number(row.updated_at ?? 0),
+      };
+    });
 
     return { hits, vector: vectorUsed, reranked, degraded };
   }
@@ -1404,6 +1448,7 @@ export class WikiKnowledgeService {
   private cleanupDeletedDocArtifactsTx(docId: string): void {
     this.store.run("DELETE FROM memory_search WHERE document_id=?", docId);
     dropVectors(this.store, "document", docId);
+    dropDocumentChunksTx(this.store, docId);
     this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", docId);
     this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", docId);
     retractWorkspaceMemoriesTx(this.store, findDocMirrorMemoryIds(this.store, docId), "delete");
@@ -1667,6 +1712,7 @@ export class WikiKnowledgeService {
       // Write through shared storeVector so vectorCache(store) is invalidated for all assistants.
       storeVector(this.store, { kind: "document", refId: docId, hash: digest }, cfg.model, vec, now());
     });
+    await embedSingleDocumentChunks(this.store, this.retrievalConfig, docId, expectedVersion).catch(() => {});
   }
 
   private lexicalDocRows(

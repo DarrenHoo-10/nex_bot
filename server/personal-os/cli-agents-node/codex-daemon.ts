@@ -452,6 +452,8 @@ export interface CodexDaemonOptions {
   /** Whether a control socket exists for the home. Default: `controlSocketExists`. */
   detect?: (home: string) => Promise<boolean>;
   emit: (message: DeviceCliMessage) => boolean;
+  /** Whether Core is linked and sync-ready to receive approval/question cards. Defaults to true. */
+  linked?: () => boolean;
   now?: () => number;
   ttlMs?: number;
   rpcTimeoutMs?: number;
@@ -509,6 +511,7 @@ interface Tracked {
   expiresAt: number;
   timer: NodeJS.Timeout;
   rpc: Rpc;
+  announced: boolean;
 }
 
 const APPROVALS: Record<string, ApprovalKind> = {
@@ -520,6 +523,8 @@ const APPROVALS: Record<string, ApprovalKind> = {
 export class CodexDaemons {
   private readonly homes = new Map<string, Home>();
   private readonly requests = new Map<string, Tracked>();
+  /** Closures Core missed while disconnected; deduped by id and flushed on relink(). */
+  private readonly unsent = new Map<string, "terminal" | "timeout" | "gone">();
   private closed = false;
 
   constructor(private readonly options: CodexDaemonOptions) {}
@@ -940,9 +945,17 @@ export class CodexDaemons {
     const ttl = this.options.ttlMs ?? REQUEST_TTL_MS;
     const timer = setTimeout(() => this.resolve(tracked, "timeout"), ttl);
     timer.unref?.();
-    const tracked: Tracked = { id, home, rpcId, threadId, kind, params, ...(questions ? { questions } : {}), expiresAt: this.now() + ttl, timer, rpc };
+    const tracked: Tracked = { id, home, rpcId, threadId, kind, params, ...(questions ? { questions } : {}), expiresAt: this.now() + ttl, timer, rpc, announced: false };
     this.requests.set(id, tracked);
-    this.announce(tracked);
+    if (this.isLinked() && this.announce(tracked)) tracked.announced = true;
+  }
+
+  private isLinked(): boolean {
+    return this.options.linked ? this.options.linked() : true;
+  }
+
+  private recordUnsent(id: string, by: "terminal" | "timeout" | "gone"): void {
+    if (this.unsent.has(id) || this.unsent.size < 200) this.unsent.set(id, by);
   }
 
   private announce(tracked: Tracked): boolean {
@@ -978,12 +991,55 @@ export class CodexDaemons {
     if (this.requests.get(tracked.id) !== tracked) return;
     clearTimeout(tracked.timer);
     this.requests.delete(tracked.id);
-    this.options.emit({ type: "cli.request.resolved", id: tracked.id, by });
+    if (tracked.announced || by === "gone") {
+      const sent = (this.isLinked() || by === "gone") && this.options.emit({ type: "cli.request.resolved", id: tracked.id, by });
+      if (!sent) this.recordUnsent(tracked.id, by);
+    }
   }
 
-  /** Core came back: its copies were closed with the old link, so announce the open ones again. */
+  /** Core came back: flush buffered closures, expire stale cards, and announce live open ones again. */
   relink(): void {
-    for (const tracked of this.requests.values()) this.announce(tracked);
+    if (this.closed || !this.isLinked()) return;
+    for (const [id, by] of Array.from(this.unsent.entries())) {
+      if (this.options.emit({ type: "cli.request.resolved", id, by })) {
+        this.unsent.delete(id);
+      }
+    }
+    const now = this.now();
+    for (const tracked of Array.from(this.requests.values())) {
+      if (now >= tracked.expiresAt) {
+        this.resolve(tracked, "timeout");
+        continue;
+      }
+      if (!tracked.rpc.open || this.homes.get(tracked.home)?.rpc !== tracked.rpc) {
+        this.resolve(tracked, "gone");
+        continue;
+      }
+      if (this.announce(tracked)) tracked.announced = true;
+    }
+  }
+
+  get openCount(): number {
+    return this.requests.size;
+  }
+
+  /** Resolves all open daemon approval/question cards as `gone` (never auto-approving) and returns their IDs. */
+  resolveAllAsGoneIds(): string[] {
+    const ids: string[] = [];
+    for (const tracked of Array.from(this.requests.values())) {
+      ids.push(tracked.id);
+      this.resolve(tracked, "gone");
+    }
+    return ids;
+  }
+
+  /** Drops tracked requests and buffered closures on scope switch without emitting to the new scope. */
+  clearRequests(): void {
+    this.unsent.clear();
+    for (const tracked of Array.from(this.requests.values())) {
+      clearTimeout(tracked.timer);
+      this.requests.delete(tracked.id);
+    }
   }
 
   /** Whether an approval of this thread is open. */
@@ -1047,6 +1103,7 @@ export class CodexDaemons {
   /** Ends every proxy connection (the daemon itself is untouched). */
   close(): void {
     this.closed = true;
+    this.unsent.clear();
     for (const tracked of this.requests.values()) {
       clearTimeout(tracked.timer);
       this.requests.delete(tracked.id);

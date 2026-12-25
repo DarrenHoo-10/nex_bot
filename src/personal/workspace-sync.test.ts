@@ -2,7 +2,7 @@
 import { expect, it } from "vitest";
 import type { Job, State } from "./api";
 import { indexContactActivity } from "./components/ContactSidebar";
-import { refreshHistory, reuseWorkspaceRows } from "./workspace-sync";
+import { canAppendHistory, isExplicitRewindEvent, isOlderSync, isPrivacyUpdate, mergeHistoryMessages, refreshHistory, reuseWorkspaceRows, sameDurableHistory, syncWorkspaceId } from "./workspace-sync";
 
 const sync = { coreId: "core", bootId: "boot", cursor: 7, privacyEpoch: 1 };
 const job: Job = {
@@ -63,4 +63,69 @@ it("keeps the first eligible task and job and excludes external group activity",
   expect(chats.get("a")).toBe(task);
   expect(background.get("a")).toBe(job);
   expect(pending).toEqual(new Set(["b"]));
+});
+
+it("detects stale sync snapshots while allowing Core restarts with a new bootId", () => {
+  const current = { coreId: "core-a", bootId: "boot-2", cursor: 12, revision: 4, privacyEpoch: 2 };
+  // Older privacy epoch, older cursor (even on another boot), or older same-boot revision are stale.
+  expect(isOlderSync({ ...current, privacyEpoch: 1, cursor: 99 }, current)).toBe(true);
+  expect(isOlderSync({ ...current, bootId: "boot-1", cursor: 11, revision: 99 }, current)).toBe(true);
+  expect(isOlderSync({ ...current, revision: 3 }, current)).toBe(true);
+  // Same snapshot or newer revision/cursor/privacyEpoch are not stale.
+  expect(isOlderSync(current, current)).toBe(false);
+  expect(isOlderSync({ ...current, revision: 5 }, current)).toBe(false);
+  expect(isOlderSync({ ...current, cursor: 13, revision: 0 }, current)).toBe(false);
+  expect(isOlderSync({ ...current, privacyEpoch: 3, cursor: 0 }, current)).toBe(false);
+  // Single Core restart: new bootId resets revision to 0 while preserving coreId, privacyEpoch and cursor >= previous.
+  expect(isOlderSync({ coreId: "core-a", bootId: "boot-3", cursor: 12, revision: 0, privacyEpoch: 2 }, current)).toBe(false);
+  // Different Core, different workspaceCoreId under shared public coreId, or missing id never compares as older.
+  expect(isOlderSync({ ...current, coreId: "core-b", cursor: 0, privacyEpoch: 0 }, current)).toBe(false);
+  expect(isOlderSync({ ...current, coreId: "" }, current)).toBe(false);
+  const wsA = { coreId: "shared-public", workspaceCoreId: "ws-a", bootId: "b1", cursor: 12, revision: 4, privacyEpoch: 2 };
+  const wsB = { coreId: "shared-public", workspaceCoreId: "ws-b", bootId: "b1", cursor: 1, revision: 0, privacyEpoch: 1 };
+  expect(syncWorkspaceId(wsA)).toBe("ws-a");
+  expect(sameDurableHistory(wsA, wsB)).toBe(false);
+  expect(isOlderSync(wsB, wsA)).toBe(false);
+  expect(isPrivacyUpdate(wsB, wsA)).toBe(false);
+});
+
+it("recognizes explicit SSE rewind on a new bootId while rejecting stale same-boot or non-reset frames", () => {
+  const current = { coreId: "shared-public", workspaceCoreId: "ws-a", bootId: "boot-1", cursor: 12, revision: 4, privacyEpoch: 2 };
+  // Legal DB restore rewind: new bootId + reset:true + revision present (ClientSync.event) with lower cursor or privacyEpoch.
+  expect(isExplicitRewindEvent({ ...current, bootId: "boot-2", cursor: 3, revision: 0, reset: true }, current)).toBe(true);
+  expect(isExplicitRewindEvent({ ...current, bootId: "boot-2", privacyEpoch: 1, cursor: 15, revision: 0, reset: true }, current)).toBe(true);
+  // Same bootId with revision defined is NOT a legal rewind even if reset:true.
+  expect(isExplicitRewindEvent({ ...current, cursor: 3, revision: 1, reset: true }, current)).toBe(false);
+  // Missing reset:true on another bootId is treated as stale, not an explicit rewind.
+  expect(isExplicitRewindEvent({ ...current, bootId: "boot-2", cursor: 3, revision: 0 }, current)).toBe(false);
+  // Different workspaceCoreId under shared public coreId is never a rewind of ws-a.
+  expect(isExplicitRewindEvent({ ...current, workspaceCoreId: "ws-b", bootId: "boot-2", cursor: 1, revision: 0, reset: true }, current)).toBe(false);
+});
+
+it("merges catch-up history messages without duplicating existing seqs or ids", () => {
+  const existing = [{ id: "m1", seq: 1, text: "a" }, { id: "m2", seq: 2, text: "b" }];
+  expect(mergeHistoryMessages(existing, [])).toBe(existing);
+  expect(mergeHistoryMessages(existing, [{ id: "m1", seq: 1 }, { id: "m2", seq: 2 }])).toBe(existing);
+  const merged = mergeHistoryMessages(existing, [
+    { id: "m2", seq: 2, text: "dup" },
+    { id: "m-old", seq: 1, text: "stale-seq" },
+    { id: "m3", seq: 3, text: "c" },
+    { id: "m3", seq: 3, text: "dup-in-batch" },
+    { id: "m3-copy", seq: 3, text: "overlapping sequence" },
+    { id: "m4", seq: 4, text: "d" },
+  ]);
+  expect(merged.map((row) => row.id)).toEqual(["m1", "m2", "m3", "m4"]);
+  const unsequenced = mergeHistoryMessages([{ id: "a" }], [{ id: "a" }, { id: "b" }]);
+  expect(unsequenced.map((row) => row.id)).toEqual(["a", "b"]);
+});
+
+it("rejects a cached tail after deletion or a workspace change, and keeps it on a normal restart", () => {
+  const current = { ...sync, workspaceCoreId: "ws-a" };
+  const cached = { botId: "bot", key: "chat", sync: current, messages: [{ id: "m1", seq: 5 }] };
+  expect(canAppendHistory(cached, "chat", { sync: current, historySeq: 0 })).toBe(false);
+  expect(canAppendHistory(cached, "chat", { sync: current, historySeq: 4 })).toBe(false);
+  expect(canAppendHistory(cached, "chat", { sync: { ...current, bootId: "new" }, historySeq: 5 })).toBe(true);
+  expect(canAppendHistory(cached, "chat", { sync: { ...current, privacyEpoch: 2 } })).toBe(false);
+  expect(canAppendHistory(cached, "chat", { sync: { ...current, workspaceCoreId: "ws-b" } })).toBe(false);
+  expect(canAppendHistory(cached, "chat", { sync: { ...current, coreId: "other" } })).toBe(false);
 });

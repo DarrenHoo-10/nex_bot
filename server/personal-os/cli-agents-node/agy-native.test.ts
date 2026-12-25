@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { SUMMARY_MAX, parseCliItems } from "../../../shared/cli-agents.ts";
+import { MAX_SESSIONS, SUMMARY_MAX, parseCliItems } from "../../../shared/cli-agents.ts";
 import { agyRecordItems, agyUserText, deleteAgyConversation, isAgyArchived, scanAgyHistory, setAgyArchived } from "./agy-native.ts";
 import { agyOptionValues, modelsFromOutput } from "./agy.ts";
 
@@ -171,6 +171,62 @@ describe("AGY user input", () => {
       const rows = await scanAgyHistory(dir, "linux", true);
       expect(rows.map((entry) => entry.row.nativeId)).toEqual([parentId]);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("filters parentless workflow children before the history limit and prevents stale cache re-entry", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agy-native-workflow-"));
+    const file = path.join(dir, "conversation_summaries.db");
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY, status TEXT DEFAULT 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle INTEGER DEFAULT 0, killed INTEGER DEFAULT 0, title TEXT DEFAULT '',
+        workspace_uris TEXT DEFAULT '["/work/project"]', last_modified_time TEXT,
+        agent_name TEXT DEFAULT 'research', parent_conversation_id TEXT DEFAULT '',
+        nesting_depth INTEGER DEFAULT 0, raw_summary BLOB
+      )`);
+      // Synthetic protobuf fields, including multi-byte tags and lengths.
+      const uint = (n: number) => Buffer.from(n < 128 ? [n] : [(n & 127) | 128, n >>> 7]);
+      const field = (n: number, value: string | Buffer) => {
+        const bytes = Buffer.from(value);
+        return Buffer.concat([uint(n * 8 + 2), uint(bytes.length), bytes]);
+      };
+      const summary = (caller: string, tool = "run_workflow") => {
+        const call = Buffer.concat([field(1, "call_" + "a".repeat(19)), field(2, tool)]);
+        const origin = Buffer.concat([field(1, caller), Buffer.from([16, 145, 1]), field(3, call)]);
+        const link = Buffer.concat([Buffer.from([24, 1]), field(1, origin)]);
+        return Buffer.concat([field(1, "run_workflow"), field(17, Buffer.concat([field(6, caller), field(12, link)]))]);
+      };
+      const lead = "13999189-5ebb-42c4-b607-318731696631";
+      const other = "8bc68352-5ed3-4b1f-b1a4-f62e76d9b3a0";
+      const malformed = "4af8c856-fb1c-4470-86c7-3a335a0366cc";
+      const child = (i: number) => `2473e129-72b0-49fe-9df8-${String(i).padStart(12, "0")}`;
+      const add = db.prepare("INSERT INTO conversation_summaries (conversation_id, last_modified_time, raw_summary) VALUES (?, ?, ?)");
+      const raw = summary(lead);
+      db.exec("BEGIN");
+      add.run(lead, "2026-11-01T01:00:00Z", raw); // self reference
+      add.run(other, "2026-11-01T02:00:00Z", summary(lead, "another_tool"));
+      add.run(malformed, "2026-11-01T03:00:00Z", raw.subarray(0, -1));
+      for (let i = 0; i < MAX_SESSIONS; i++) add.run(child(i), "2026-11-01T04:00:00Z", i === 0 ? null : raw);
+      db.exec("COMMIT");
+
+      const log = path.join(dir, "brain", child(0), ".system_generated", "logs");
+      mkdirSync(log, { recursive: true });
+      writeFileSync(path.join(log, "transcript.jsonl"), "");
+      mkdirSync(path.join(dir, "cache"));
+      writeFileSync(path.join(dir, "cache", "conversation_metadata.json"), JSON.stringify({
+        conversations: { [child(0)]: { summary: { WorkspaceURIs: ["/work/project"], UpdatedAt: "2026-11-01T04:00:00Z" } } },
+      }));
+      const visible = async () => (await scanAgyHistory(dir, "linux")).map(({ row }) => row.nativeId);
+      expect(await visible()).toEqual([child(0), malformed, other, lead]);
+      db.prepare("UPDATE conversation_summaries SET raw_summary = ? WHERE conversation_id = ?").run(raw, child(0));
+      expect(await visible()).toEqual([malformed, other, lead]);
+      expect(existsSync(path.join(log, "transcript.jsonl"))).toBe(true);
+      expect(db.prepare("SELECT count(*) AS n FROM conversation_summaries").get()?.n).toBe(MAX_SESSIONS + 3);
+    } finally {
+      db.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
