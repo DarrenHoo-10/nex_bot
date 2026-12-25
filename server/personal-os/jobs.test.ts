@@ -179,7 +179,12 @@ describe('Background jobs in disposable Core fixtures', () => {
     expect(app.jobs.keep({ jobId: second.id, name: '再来一个' })).toMatchObject({ botId: kept.botId, alreadyKept: true });
     const row = app.store.get('SELECT * FROM bots WHERE id=?', kept.botId)!;
     expect(row.name).toBe('画页面');
-    for (const known of ['每周回顾两版 · 七天', '七天：画一张竖屏成品', '七天做好了', '颜色少']) expect(row.instructions).toContain(known);
+    // The public profile says what it is for; what it was asked and delivered stays private and goes with the job.
+    for (const known of ['每周回顾两版 · 七天', '七天：画一张竖屏成品', '七天做好了', '颜色少']) {
+      expect(row.instructions).not.toContain(known);
+      expect(app.jobs.keptMaterial(kept.botId)).toContain(known);
+    }
+    expect(app.jobs.keptMaterial(bot)).toContain('画页面');
     expect(row.model_connection_id).toBe(app.store.get('SELECT model_connection_id FROM bots WHERE id=?', bot)!.model_connection_id);
     expect(chat(app, kept.botId)[0].content).toContain('七天成品');
     expect(chat(app, bot).at(-1)!.source_key).toBe(`job-keep:${kept.botId}`);
@@ -188,6 +193,50 @@ describe('Background jobs in disposable Core fixtures', () => {
     const { id: chosen } = await response.json() as { id: string };
     expect(JSON.parse(String(app.store.get('SELECT appearance_json FROM bot_appearance WHERE bot_id=?', chosen)!.appearance_json))).toEqual({ kind: 'plush', id: 'petal' });
     expect(app.store.all("SELECT id FROM bots WHERE status='active'")).toHaveLength(3);
+    const plan = app.runtime.memory.privacy.preview(bot, { query: '每周回顾' });
+    app.runtime.memory.forget(bot, { query: '每周回顾' }, plan.revision);
+    expect(app.jobs.keptMaterial(kept.botId)).toBe('');
+    expect(chat(app, kept.botId).every(message => message.content === '[已遗忘]')).toBe(true);
+  }, 60_000);
+
+  it('gives a kept helper the approval mode of its creator', async () => {
+    const f = await fixture(), { app, bot, model } = f;
+    await model.lane('整理', tool('ready', { action: 'job.report', state: 'ready', summary: '好了' }), say('好了'));
+    model.main.scripts.push(tool('start', { action: 'job.start', title: '整理' }), say('交给后台'));
+    app.agents.send(bot, '整理一下', 'approval-input');
+    await wait(() => app.jobs.list()[0]?.stage === 'done' && idle(app), () => app);
+    app.store.run("UPDATE agent_approval_settings SET mode='standard' WHERE bot_id=?", bot);
+    const kept = app.jobs.keep({ jobId: app.jobs.list()[0].id });
+    expect(app.store.get('SELECT mode FROM agent_approval_settings WHERE bot_id=?', kept.botId)!.mode).toBe('standard');
+  }, 60_000);
+
+  it('never merges after stopping everything, and a part that only claims to wait holds nobody up', async () => {
+    const f = await fixture(), { app, bot, model } = f, held = f.gate();
+    await model.lane('一个数', ...drawn('一个数'));
+    await model.lane('七天', say('还在做', held));
+    model.main.scripts.push(tool('split', { action: 'job.split', title: '每周回顾两版', parts }), say('分两份同时画'));
+    app.agents.send(bot, '给每周回顾画两版', 'stop-all');
+    await wait(() => splits(app).length === 1 && app.jobs.splitView(String(splits(app)[0].id))!.parts.map(part => part.stage).join() === 'done,running', () => app);
+    app.agents.stopAll(bot);
+    await wait(() => idle(app), () => app);
+    app.jobs.recover();
+    expect(splits(app)[0].merged_at).toBeNull();
+
+    await model.lane('一个数', ...drawn('一个数'));
+    await model.lane('七天', tool('claims', { action: 'job.report', state: 'blocked', summary: '电脑被占用', waitingFor: 'resource:none:computer' }), say('先这样'));
+    model.main.scripts.push(tool('again', { action: 'job.split', title: '每周回顾两版', parts }), say('分两份同时画'), say('七天没做成'));
+    app.agents.send(bot, '再画两版', 'claimed-wait');
+    await wait(() => splits(app)[1]?.merged_at != null && idle(app), () => app);
+    expect(chat(app, bot).at(-1)!.content).toBe('七天没做成');
+  }, 60_000);
+
+  it("does not split work at an external Bot's request", async () => {
+    const f = await fixture(), { app, bot, model } = f;
+    model.main.scripts.push(tool('split', { action: 'job.split', title: '每周回顾两版', parts }), say('不能拆'));
+    const { taskId } = app.agents.send(bot, '[来自外部助手]\n画两版', 'ext-bot:peer:1');
+    await wait(() => task(app, taskId).status === 'succeeded' && idle(app), () => app);
+    expect(splits(app)).toHaveLength(0);
+    expect(app.runtime.ownerPrivateAllowed(taskId)).toBe(false);
   }, 60_000);
 
   it('dispatches from the main chat into an isolated job that reports back once', async () => {

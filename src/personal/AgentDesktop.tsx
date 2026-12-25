@@ -3225,7 +3225,8 @@ export function AgentDesktop() {
   const [splitFocus, setSplitFocus] = useState<{ split: JobSplit; jobId: string; opener?: HTMLElement | null }>();
   const [pendingCollabJump, setPendingCollabJump] = useState<{ id: string; botId: string; member: string; nonce: number } | null>(null);
   const [groupCollabJump, setGroupCollabJump] = useState<{ id: string; groupId: string; member: string; nonce: number } | null>(null);
-  useEffect(() => { setCollabFocus(undefined); setSplitFocus(undefined); }, [botId, page]);
+  useEffect(() => { setCollabFocus(undefined); }, [botId, page]);
+  useEffect(() => { setSplitFocus(undefined); }, [botId, page, conversation]);
   useEffect(() => {
     if (!pendingCollabJump) return;
     if (page !== "agent" || botId !== pendingCollabJump.botId || conversation || jobView) return;
@@ -3255,8 +3256,9 @@ export function AgentDesktop() {
     open: (split, jobId, opener) => { setCollabFocus(undefined); setSplitFocus({ split, jobId, opener }); },
     stop: async (split) => { await api("jobs/split/stop", { splitId: split.id }); await reload(true); },
   }), [splitFocus, reload]);
-  // The panel follows the message, which knows the parts even after they left the workspace's recent jobs.
-  const splitItem = splitFocus && ((messages.find((m) => (m as { split?: JobSplit }).split?.id === splitFocus.split.id) as { split?: JobSplit } | undefined)?.split ?? splitFocus.split);
+  // The panel follows its message: it knows the parts after they left the workspace's recent jobs, and when it is gone
+  // from the chat on screen (another topic, or forgotten) nothing of it stays open.
+  const splitItem = splitFocus && (messages.find((m) => (m as { split?: JobSplit }).split?.id === splitFocus.split.id) as { split?: JobSplit } | undefined)?.split;
   const reloadCollaborations = collaborations.reload;
   const collaborationStore = useMemo<CollaborationStore>(() => ({
     byId: collaborations.byId, placed: placedDispatches,
@@ -3831,7 +3833,7 @@ export function AgentDesktop() {
       copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
     {page === "agent" && splitItem && splitFocus && bot ? (() => {
       const panel = <Suspense fallback={null}><JobSplitPanel split={splitItem} jobs={jobById} jobId={splitFocus.jobId} opener={splitFocus.opener} select={(jobId) => setSplitFocus({ split: splitItem, jobId })} actions={jobActions}
-        ask={(part) => { bumpDraftRevision(destination.current); setQuote({ author: str(bot.name), text: `${splitItem.title} · ${part.title}`, isSelection: false }); if (!wide) setSplitFocus(undefined); composerRef.current?.focus(); }}
+        ask={(part) => { const key = destination.current; bumpDraftRevision(key); replyJobDrafts.current.delete(key); setReplyJob(undefined); setQuote({ author: str(bot.name), text: `${splitItem.title} · ${part.title}`, isSelection: false }); if (!wide) setSplitFocus(undefined); composerRef.current?.focus(); }}
         keep={setKeeping} bots={state.bots} openBot={select} close={() => setSplitFocus(undefined)}/></Suspense>;
       return wide ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`拆开做：${splitItem.title}`}>{panel}</aside> : panel;
     })() : page === "agent" && collabItem && collabFocus ? (wide ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`协作：${collabItem.title}`}>

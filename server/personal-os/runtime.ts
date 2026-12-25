@@ -377,9 +377,15 @@ export class TaskRuntime {
     signal?: AbortSignal;
   }) => Promise<Record<string, unknown>>;
   isExternalTask(taskId: string) { return !!this.externalChannel?.(taskId); }
+  /** An external Bot's message to a local assistant is filed like the owner's own; its input ID tells them apart. */
+  private fromExternalBot(taskId: string) {
+    return !!this.store.get("SELECT 1 FROM conversation_inputs WHERE task_id=? AND client_message_id LIKE 'ext-bot:%' LIMIT 1", this.taskRoot(taskId));
+  }
+  /** What the owner's kept helpers know from the job they were kept from; see JobModule.keptMaterial. */
+  keptPrompt?: (botId: string) => string;
   /** Owner private NexBot chat only (aligned with jobs.ts managementAllowed). */
   ownerPrivateAllowed(taskId: string): boolean {
-    return this.taskOrigin(taskId) === "owner" && !this.isExternalTask(taskId)
+    return this.taskOrigin(taskId) === "owner" && !this.isExternalTask(taskId) && !this.fromExternalBot(taskId)
       && !this.groupPrompt?.(taskId) && this.isTopicTask(taskId)?.audience !== "public";
   }
   private readonly starting = new Set<string>();
@@ -1188,6 +1194,7 @@ export class TaskRuntime {
     const granted = allDirectory.find((peer) => peer.id === bot.id)?.capabilities ?? [];
     const capabilities = [...new Set([...granted, "job.start", "job.list", "job.message", "job.stop", ...(origin === "owner" && audience === "private" ? ["job.split","job.keep","job.archive","job.restore"] : []), ...(origin === "job" ? ["job.report", "job.progress"] : [])])];
     const role = origin === "owner" ? OWNER_ROLE : origin === "job" ? JOB_ROLE : "";
+    const kept = audience === "private" && !this.isExternalTask(taskId) && !this.fromExternalBot(taskId) ? this.keptPrompt?.(String(bot.id)) : "";
     const devices = JSON.stringify(this.deviceDirectory?.() ?? []);
     const topic = this.isTopicTask(taskId);
     const feishuMessage = this.feishuMessageContext(taskId);
@@ -1208,7 +1215,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 可用连接器：${JSON.stringify(this.connectorDirectory?.(String(bot.id)) ?? [])}。需要时查询 connector 工具用法。
 内置通用技能目录：${JSON.stringify(skillList())}。用 skill.list 查找自己的自定义技能，与任务相关时用 skill.read 阅读操作说明。
 可求助的 Agent 最新公开目录（传稳定 id 作为 botId）：\n${JSON.stringify(peers)}
-长期记忆（只包含核心记忆摘要，全部可用记忆、文档和历史均由你按需检索；用户要求记住或整理时可用 memory.save / memory.core.update / memory.topic，用户要求删除时用 memory.delete（ref 填搜到的 ref 或完整标题，任何助手的都能删），不要主动归组，需要过去的细节或已授权文档时先用 memory.find 查，不要猜；文档命中直接返回相关段落与位置，需要整篇或更多章节时用 memory.open 按章节/分块拉取）：\n${this.memory.prompt(String(bot.id), audience)}`;
+长期记忆（只包含核心记忆摘要，全部可用记忆、文档和历史均由你按需检索；用户要求记住或整理时可用 memory.save / memory.core.update / memory.topic，用户要求删除时用 memory.delete（ref 填搜到的 ref 或完整标题，任何助手的都能删），不要主动归组，需要过去的细节或已授权文档时先用 memory.find 查，不要猜；文档命中直接返回相关段落与位置，需要整篇或更多章节时用 memory.open 按章节/分块拉取）：\n${this.memory.prompt(String(bot.id), audience)}${kept ? `\n${kept}` : ""}`;
     // Topic working notes are rendered once by agents.ts context() (never duplicated here, and never leaked whole to topic jobs).
     const topicVolatile = topic ? `\n当前话题上下文：${JSON.stringify({
       conversationId: topic.conversation_id,

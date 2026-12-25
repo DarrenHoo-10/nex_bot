@@ -98,7 +98,7 @@ export class MemoryPrivacy {
       }
     }
     const allTasks = this.store.all("SELECT id,bot_id,ended_at FROM tasks"), dependencies = this.store.all("SELECT * FROM memory_task_dependencies");
-    const jobs = this.store.all("SELECT id,origin_task_id,conversation_id FROM agent_jobs").map((job) => ({ origin_task_id: job.origin_task_id, tasks: this.store.all("SELECT id FROM tasks WHERE conversation_id=?", job.conversation_id).map((task) => String(task.id)) }));
+    const jobs = this.store.all("SELECT id,origin_task_id,conversation_id,kept_bot_id FROM agent_jobs").map((job) => ({ origin_task_id: job.origin_task_id, kept: job.kept_bot_id, tasks: this.store.all("SELECT id FROM tasks WHERE conversation_id=?", job.conversation_id).map((task) => String(task.id)) }));
     for (const message of messages) if (messageIds.has(String(message.id)) && message.task_id) tasks.add(String(message.task_id));
     // Conservative causal closure: a mixed-source answer is removed whole.
     let changed = true;
@@ -117,6 +117,11 @@ export class MemoryPrivacy {
       changed = before !== tasks.size + documents.size;
     }
     for (const message of this.store.all("SELECT id,bot_id,task_id FROM agent_messages")) if (tasks.has(String(message.task_id))) { messageIds.add(String(message.id)); bots.add(String(message.bot_id)); }
+    // A helper the user kept opened its chat with that job's result.
+    for (const job of jobs) if (job.kept && job.tasks.some((task) => tasks.has(task))) {
+      for (const message of this.store.all("SELECT id FROM agent_messages WHERE source_key IN (?,?)", `job-kept:${job.kept}`, `job-kept-page:${job.kept}`)) messageIds.add(String(message.id));
+      bots.add(String(job.kept));
+    }
     for (const task of allTasks) if (tasks.has(String(task.id))) bots.add(String(task.bot_id));
     // Stop current work of affected contacts: its live Pi context may contain
     // raw history even if it hasn't reached a model-request boundary yet.

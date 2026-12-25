@@ -59,7 +59,7 @@ struct JobSplitCard: View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .topLeading) {
                 Theme.card
-                if let id = part.visualID { JobPicture(id: id, workspace: workspace) } else {
+                if let id = part.visualID { JobPicture(id: id, workspace: workspace).id(id) } else {
                     Text(part.isBusy ? part.progress ?? (part.stage == "queued" ? "排队中" : "刚开始") : JobSplitText.body(part) ?? part.stageText)
                         .font(Theme.font(12.5 * scale)).foregroundStyle(part.isBusy ? Theme.muted : Theme.foreground)
                         .multilineTextAlignment(.leading).lineLimit(part.isBusy ? 4 : 7).padding(12)

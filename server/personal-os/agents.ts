@@ -605,6 +605,8 @@ export class AgentModule {
     const granted = creator ? policyTools(creator) : [];
     const inheritDefaults = creator && JSON.parse(String(creator.policy_json)).inheritDefaults === true;
     this.store.run("UPDATE bot_policies SET policy_json=? WHERE bot_id=?", JSON.stringify({ tools: actions.filter((tool) => granted.includes(tool)), ...(inheritDefaults ? { inheritDefaults: true } : {}) }), botId);
+    // Nor does it skip approvals its creator has to wait for.
+    this.store.run("UPDATE agent_approval_settings SET mode=(SELECT mode FROM agent_approval_settings WHERE bot_id=?) WHERE bot_id=? AND EXISTS(SELECT 1 FROM agent_approval_settings WHERE bot_id=?)", creatorId, botId, creatorId);
     this.ensure(botId);
     if (data.expertise.length) this.store.run("UPDATE bot_public_profiles SET expertise_json=? WHERE bot_id=?", JSON.stringify(data.expertise), botId);
     return botId;
@@ -670,6 +672,7 @@ export class AgentModule {
     this.store.run("UPDATE agent_topic_inputs SET status='cancelled' WHERE bot_id=? AND status='pending'",botId);
     this.store.run("UPDATE routine_occurrences SET status='cancelled',reason=?,retry_at=NULL,finished_at=? WHERE status='retrying' AND routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)", reason, now(), botId);
     // Finished jobs keep their outcome; only open ones (running, waiting for an answer, blocked...) are stopped.
+    this.jobs?.closeSplits(botId);
     for (const job of this.jobs?.openFor(botId) ?? []) this.jobs?.stop(job.id, reason);
     for (const task of this.store.all("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL ORDER BY created_at", botId)) this.runtime.cancel(String(task.id), reason);
     this.runtime.changed();

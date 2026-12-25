@@ -46,7 +46,7 @@ const facts = `WITH facts AS (
 ), jobs AS (
   -- The merged answer already told the user about a part that failed, so it is not open work any more.
   SELECT *, (stage IN ('done','dropped','stopped') OR archived_at IS NOT NULL
-    OR (stage IN ('failed','blocked') AND coalesce(coalesce(split_merged,split_stopped)>=round_end,0))) history FROM stages
+    OR (stage IN ('failed','blocked') AND restored_at IS NULL AND coalesce(coalesce(split_merged,split_stopped)>=round_end,0))) history FROM stages
 )`;
 
 function project(row: Row, running: (taskId: string) => boolean) {
