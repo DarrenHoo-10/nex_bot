@@ -441,6 +441,53 @@ describe("buildWaitingQueue sorting, filtering, snoozes, and badges", () => {
     expect(nextAutoAdvanceSheetItem(onlyNonSheet.items)).toBeNull();
   });
 
+  it("handles decide items with options in-sheet and skips them once answered or without options", () => {
+    const decideWithOptions = makeBoardItem({
+      id: "decide:d-opt",
+      kind: "decide",
+      dispatchId: "d-opt",
+      requestId: undefined,
+      requestKind: undefined,
+      since: 150,
+    });
+    const perm = makeBoardItem({ id: "request:p1", requestId: "p1", since: 300 });
+    const collabWithOptions = {
+      id: "d-opt",
+      botId: "bot-1",
+      title: "登录接口限流",
+      status: "needs_user" as const,
+      lead: { type: "session" as const, sessionKey: KEY_1 },
+      members: [],
+      requests: [],
+      question: "Redis 断开的那几秒怎么办？",
+      questionId: "q-1",
+      options: [
+        { label: "先放行", detail: "用户无感，短时间没有限流" },
+        { label: "先拦住", detail: "更安全，这几秒登不上" },
+      ],
+      changes: null,
+      createdAt: 100,
+      endedAt: null,
+    };
+
+    const withOptions = buildWaitingQueue({
+      boardWaiting: [decideWithOptions, perm],
+      collaborations: [collabWithOptions],
+      snoozes: {},
+      now: 5000,
+    });
+    expect(withOptions.items[0]?.canHandleInSheet).toBe(true);
+    expect(nextAutoAdvanceSheetItem(withOptions.items)?.id).toBe("decide:d-opt");
+
+    const answered = buildWaitingQueue({
+      boardWaiting: [decideWithOptions, perm],
+      collaborations: [{ ...collabWithOptions, answer: { text: "先放行", at: 4000, pending: true } }],
+      snoozes: {},
+      now: 5000,
+    });
+    expect(answered.items.map((item) => item.id)).toEqual(["request:p1"]);
+  });
+
   it("derives bot approval since from expires_at - 24h when created_at is absent", () => {
     const ttl = 24 * 60 * 60 * 1000;
     const withoutCreated = makeApproval({ id: "a-exp", created_at: undefined, expires_at: 10_000 + ttl });

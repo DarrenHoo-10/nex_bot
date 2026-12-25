@@ -12,6 +12,7 @@ import {
   type CliSessionKey,
   type CliSessionView,
 } from "../../../shared/cli-agents";
+import type { BotCollaboration } from "../../../shared/bot-collaboration";
 import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli-board";
 import { toolEdits } from "../../../shared/cli-tool-edits";
 import { publicTaskFailure } from "../../../shared/public-errors";
@@ -1873,6 +1874,7 @@ export interface AgentWaitingEntry {
   sessionKey: CliSessionKey;
   boardItem: CliBoardWaitingItem;
   request?: CliRequestView;
+  collaboration?: BotCollaboration;
   canHandleInSheet: boolean;
 }
 
@@ -1904,6 +1906,7 @@ export interface BuildWaitingQueueInput {
   approvals?: readonly RecordRow[];
   bots?: readonly RecordRow[];
   jobs?: readonly Job[];
+  collaborations?: readonly BotCollaboration[];
   snoozes: WaitingSnoozeMap;
   now: number;
 }
@@ -1916,11 +1919,27 @@ export interface WaitingQueueResult {
   truncated: boolean;
 }
 
+/** True when a dispatch decision has options and a questionId so it can be answered directly in WaitingSheet. */
+export function canHandleDecideCollaboration(collaboration: BotCollaboration | undefined): boolean {
+  return Boolean(
+    collaboration
+    && collaboration.status === "needs_user"
+    && collaboration.questionId
+    && collaboration.options
+    && collaboration.options.length > 0
+    && !collaboration.answer?.pending,
+  );
+}
+
 /** True when an Agent waiting item can be handled directly inside the action sheet. */
 function canHandleAgentItemInSheet(
   item: CliBoardWaitingItem,
   request: CliRequestView | undefined,
+  collaboration: BotCollaboration | undefined,
 ): boolean {
+  if (item.kind === "decide") {
+    return canHandleDecideCollaboration(collaboration);
+  }
   if (item.kind !== "request" || !item.requestId) return false;
   if (item.requestKind === "permission" || item.requestKind === "question") return true;
   if (item.requestKind === "secret-fill" || item.requestKind === "secret-reveal") {
@@ -1940,6 +1959,7 @@ export function buildWaitingQueue(input: BuildWaitingQueueInput): WaitingQueueRe
     approvals = [],
     bots = [],
     jobs = [],
+    collaborations = [],
     snoozes,
     now,
   } = input;
@@ -1963,12 +1983,22 @@ export function buildWaitingQueue(input: BuildWaitingQueueInput): WaitingQueueRe
     if (job.taskId) jobByTaskId.set(job.taskId, job);
   }
 
+  const collaborationById = new Map<string, BotCollaboration>();
+  for (const collab of collaborations) collaborationById.set(collab.id, collab);
+
   const items: WaitingQueueItem[] = [];
   let snoozedCount = 0;
 
   for (const boardItem of boardWaiting) {
     if (isWaitingSnoozed(boardItem, snoozes, now)) {
       snoozedCount += 1;
+      continue;
+    }
+    const collaboration = boardItem.kind === "decide" && boardItem.dispatchId
+      ? collaborationById.get(boardItem.dispatchId)
+      : undefined;
+    // Once the user answered a dispatch question through the card/sheet, stop showing it as waiting.
+    if (boardItem.kind === "decide" && collaboration?.answer?.pending) {
       continue;
     }
     const request = boardItem.requestId ? requestById.get(boardItem.requestId) : undefined;
@@ -1980,8 +2010,10 @@ export function buildWaitingQueue(input: BuildWaitingQueueInput): WaitingQueueRe
       || wbTitle?.trim()
       || "Agent 会话";
     const meta = formatAgentSessionMeta(session, device);
-    const summaryLine = formatAgentWaitingLine(boardItem, request);
-    const sheetTitle = formatAgentSheetTitle(boardItem, request);
+    const summaryLine = (boardItem.kind === "decide" && collaboration?.question?.trim())
+      || formatAgentWaitingLine(boardItem, request);
+    const sheetTitle = (boardItem.kind === "decide" && collaboration?.question?.trim())
+      || formatAgentSheetTitle(boardItem, request);
 
     items.push({
       id: boardItem.id,
@@ -1994,7 +2026,8 @@ export function buildWaitingQueue(input: BuildWaitingQueueInput): WaitingQueueRe
       sessionKey: boardItem.sessionKey,
       boardItem,
       ...(request ? { request } : {}),
-      canHandleInSheet: canHandleAgentItemInSheet(boardItem, request),
+      ...(collaboration ? { collaboration } : {}),
+      canHandleInSheet: canHandleAgentItemInSheet(boardItem, request, collaboration),
     });
   }
 

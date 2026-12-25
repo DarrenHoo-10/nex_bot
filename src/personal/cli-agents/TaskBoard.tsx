@@ -1246,12 +1246,17 @@ export function TaskBoard({
                       const summaryLine = formatAgentWaitingLine(item, req);
                       const canOpenSheet = Boolean(
                         onOpenWaitingItem
-                        && item.kind === "request"
-                        && item.requestId
                         && (
-                          item.requestKind === "permission"
-                          || item.requestKind === "question"
-                          || ((item.requestKind === "secret-fill" || item.requestKind === "secret-reveal") && Boolean(req?.secret))
+                          (item.kind === "decide" && Boolean(item.dispatchId))
+                          || (
+                            item.kind === "request"
+                            && item.requestId
+                            && (
+                              item.requestKind === "permission"
+                              || item.requestKind === "question"
+                              || ((item.requestKind === "secret-fill" || item.requestKind === "secret-reveal") && Boolean(req?.secret))
+                            )
+                          )
                         ),
                       );
                       return (

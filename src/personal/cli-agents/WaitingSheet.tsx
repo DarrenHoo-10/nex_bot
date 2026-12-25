@@ -3,12 +3,15 @@ import { approvalButton } from "../ui/overlay";
 // mobile TaskBoard waiting rows, and Android notification taps.
 // Reuses RequestCard for Agent requests and existing /api/approvals rules for Bot approvals.
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { BotCollaboration } from "../../../shared/bot-collaboration";
 import type { CliAnswerDecision, CliSessionKey } from "../../../shared/cli-agents";
 import { api, str, type RecordRow } from "../api";
 import { userErrorText } from "../../lib/http-errors";
 import { addBackStep } from "../android-back";
+import { decideCollaboration, isDecisionConflict } from "../bot-collaborations";
 import { useModalFocus } from "../ui/modal-layer";
 import { AgentAvatar } from "../components/AgentAvatar";
+import { CollaborationDecisionOptions } from "../components/BotCollaborationCard";
 import { PlushTabMark } from "../components/WorkspaceTabs";
 import { answerRequest } from "./api";
 import { PermissionDetailBody, RequestCard, useSheetSwipeDown } from "./RequestCard";
@@ -16,6 +19,7 @@ import { submitErrorResult, submitSheetAnswer, uncertainText, useSheetLock, type
 import {
   formatWaitingRemainingLabel,
   parsePermissionDetail,
+  type AgentWaitingEntry,
   type BotWaitingEntry,
   type WaitingQueueItem,
 } from "./waiting-queue";
@@ -27,6 +31,7 @@ export interface WaitingSheetProps {
   onOpenCliSession(key: CliSessionKey): void;
   onOpenBot(botId: string, focusComposer?: boolean): void;
   onReloadBotState(): Promise<unknown>;
+  onReloadCollaborations?(): void;
 }
 
 function formatBotApprovalArguments(approval: RecordRow): string {
@@ -331,8 +336,135 @@ function StatusFallbackSheet({
   );
 }
 
+function CollaborationDecideSheet({
+  item,
+  collaboration,
+  bots,
+  remainingLabel,
+  locked,
+  onClose,
+  onSnooze,
+  onBegin,
+  onFinish,
+  onOpenBot,
+  onReloadCollaborations,
+}: {
+  item: AgentWaitingEntry;
+  collaboration: BotCollaboration;
+  bots: readonly RecordRow[];
+  remainingLabel: string;
+  locked: boolean;
+  onClose(): void;
+  onSnooze(): void;
+  onBegin(guidance: boolean): boolean;
+  onFinish(result: SubmitResult, discuss?: boolean): boolean;
+  onOpenBot(botId: string, focusComposer?: boolean): void;
+  onReloadCollaborations?(): void;
+}) {
+  const cardRef = useRef<HTMLElement>(null);
+  const swipe = useSheetSwipeDown(onClose);
+  useModalFocus(true, cardRef);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing) {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => addBackStep(() => { onClose(); return true; }), [onClose]);
+
+  const bot = bots.find((entry) => str(entry.id) === collaboration.botId);
+  const who = str(bot?.name).trim() || item.title;
+  const meta = collaboration.title || item.meta;
+
+  return (
+    <div
+      className="na-request-modal-overlay"
+      data-full-viewport="1"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <article
+        ref={cardRef}
+        tabIndex={-1}
+        className={`cli-request na-island is-modal na-ask is-mobile-sheet${locked ? " is-locked" : ""}`}
+        data-state="pending"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${who} 等你定`}
+        style={swipe.sheetStyle}
+      >
+        <div className="na-sheet-drag" {...swipe.dragHandlers}>
+          <span className="na-request-grabber" aria-hidden="true" />
+          <div className="na-sheet-who">
+            <span className="na-sheet-avatar" aria-hidden="true">
+              {bot ? (
+                <AgentAvatar bot={bot} allBots={bots as RecordRow[]} size={34} showBadge={false} />
+              ) : (
+                <PlushTabMark variant="agent" size={34} />
+              )}
+            </span>
+            <div className="na-sheet-who-copy">
+              <strong>{who}</strong>
+              {meta ? <small>{meta}</small> : null}
+            </div>
+            {remainingLabel ? <em className="na-sheet-more">{remainingLabel}</em> : null}
+          </div>
+        </div>
+
+        <h2 className="na-sheet-title">{collaboration.question || item.sheetTitle}</h2>
+
+        <div className="na-sheet-body">
+          <CollaborationDecisionOptions
+            questionId={collaboration.questionId!}
+            options={collaboration.options}
+            locked={locked}
+            onSubmit={async (answer) => {
+              if (locked || !onBegin(false)) return;
+              try {
+                await decideCollaboration({
+                  id: collaboration.id,
+                  questionId: collaboration.questionId!,
+                  answer,
+                });
+                onFinish("submitOk");
+                onReloadCollaborations?.();
+              } catch (cause) {
+                if (isDecisionConflict(cause)) {
+                  onFinish("submitGone");
+                  onReloadCollaborations?.();
+                  return;
+                }
+                const result = submitErrorResult(cause);
+                onFinish(result);
+                if (result === "submitGone" || result === "submitUncertain") {
+                  onReloadCollaborations?.();
+                  return;
+                }
+                throw cause;
+              }
+            }}
+            onConflict={() => onReloadCollaborations?.()}
+          />
+        </div>
+
+        <div className="na-sheet-links">
+          <button type="button" onClick={onSnooze}>稍后</button>
+          <button type="button" onClick={() => { onClose(); onOpenBot(collaboration.botId); }}>打开对话</button>
+        </div>
+      </article>
+    </div>
+  );
+}
+
 export default function WaitingSheet({
-  queue, dark, bots, onOpenCliSession, onOpenBot, onReloadBotState,
+  queue, dark, bots, onOpenCliSession, onOpenBot, onReloadBotState, onReloadCollaborations,
 }: WaitingSheetProps) {
   const { sheet, sheetItem: item, closeSheet: onClose } = queue;
   const locked = useSheetLock(sheet, !queue.retryWaiting);
@@ -364,6 +496,27 @@ export default function WaitingSheet({
         key={token} item={item} bots={bots} remainingLabel={remainingLabel} locked={locked}
         onClose={onClose} onSnooze={onSnooze} onBegin={onBegin} onFinish={onFinish}
         onOpenBot={onOpenBot} onReloadBotState={onReloadBotState}
+      />
+    );
+  } else if (
+    item.boardItem.kind === "decide"
+    && item.collaboration?.questionId
+    && item.collaboration.options?.length
+  ) {
+    content = (
+      <CollaborationDecideSheet
+        key={token}
+        item={item}
+        collaboration={item.collaboration}
+        bots={bots}
+        remainingLabel={remainingLabel}
+        locked={locked}
+        onClose={onClose}
+        onSnooze={onSnooze}
+        onBegin={onBegin}
+        onFinish={onFinish}
+        onOpenBot={onOpenBot}
+        onReloadCollaborations={onReloadCollaborations}
       />
     );
   } else if (item.request) {

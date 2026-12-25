@@ -1,11 +1,68 @@
 import { describe, expect, it } from "vitest";
-import type { CliRequestView } from "../../shared/cli-agents";
-import { requestChoices, requestDetail, requestTitle } from "./bot-collaborations";
+import type { BotCollaboration, BotCollaborationMember, BotCollaborationStep } from "../../shared/bot-collaboration";
+import type { CliEngine, CliRequestView, CliSessionKey } from "../../shared/cli-agents";
+import {
+  activeMemberName,
+  buildRelayView,
+  collaborationOutcomeParts,
+  collaborationState,
+  collaborationStatusLine,
+  contactJobs,
+  elapsed,
+  formatCollaborationDuration,
+  jobEngines,
+  requestChoices,
+  requestDetail,
+  requestTitle,
+  shouldShowRelay,
+} from "./bot-collaborations";
 
 const ask = (header: string, question: string, options: string[]) => ({
   id: "r", key: "d:claude:s", kind: "question", tool: "TerminalPrompt", summary: "", createdAt: 1, expiresAt: 2,
   questions: [{ header, question, options: options.map((label) => ({ label })), multiSelect: false }],
 }) as unknown as CliRequestView;
+
+const member = (overrides: Partial<BotCollaborationMember> = {}): BotCollaborationMember => ({
+  name: "lead",
+  lead: true,
+  engine: "agy",
+  role: "实现",
+  sessionKey: "dev:agy:s1" as CliSessionKey,
+  status: "running",
+  activity: "正在实现接口限流",
+  round: 1,
+  ...overrides,
+});
+
+const step = (id: string, overrides: Partial<BotCollaborationStep> = {}): BotCollaborationStep => ({
+  id,
+  member: "lead",
+  engine: "agy",
+  kind: "work",
+  state: "done",
+  label: `步骤 ${id}`,
+  startedAt: 1000,
+  endedAt: 2000,
+  ...overrides,
+});
+
+const collab = (overrides: Partial<BotCollaboration> = {}): BotCollaboration => ({
+  id: "c1",
+  botId: "bot-work",
+  title: "登录接口限流",
+  status: "running",
+  lead: { type: "session", sessionKey: "dev:agy:s1" as CliSessionKey },
+  members: [
+    member({ name: "agy-1", lead: false, engine: "agy", status: "reported", activity: "改好了" }),
+    member({ name: "codex-1", lead: false, engine: "codex", role: "审查", sessionKey: "dev:codex:s2" as CliSessionKey, status: "running", activity: "在重跑切换测试", round: 2, findings: 0 }),
+  ],
+  requests: [],
+  question: null,
+  changes: null,
+  createdAt: 1_000,
+  endedAt: null,
+  ...overrides,
+});
 
 describe("answering in the card", () => {
   it("never fills the button that backs out of a folder dialog", () => {
@@ -22,5 +79,102 @@ describe("answering in the card", () => {
     expect(requestTitle(own)).toBe("超限返回 429 还是排队？");
     expect(requestDetail(own)).toBeUndefined();
     expect(requestChoices(own)?.map((choice) => choice.primary)).toEqual([true, false]);
+  });
+});
+
+describe("relay bar helpers", () => {
+  it("hides relay when steps are absent or only 1 step", () => {
+    expect(shouldShowRelay({ steps: undefined })).toBe(false);
+    expect(shouldShowRelay({ steps: [] })).toBe(false);
+    expect(shouldShowRelay({ steps: [step("1")] })).toBe(false);
+    expect(shouldShowRelay({ steps: [step("1"), step("2")] })).toBe(true);
+  });
+
+  it("folds running relay to last 4 steps and expands all on demand", () => {
+    const members = [
+      member({ name: "m1", sessionKey: "dev:agy:1" as CliSessionKey }),
+      member({ name: "m2", sessionKey: null }),
+    ];
+    const steps = Array.from({ length: 12 }, (_, idx) =>
+      step(`s${idx + 1}`, {
+        member: idx === 10 ? "m2" : "m1",
+        parallel: idx === 9,
+        state: idx === 11 ? "active" : "done",
+      }),
+    );
+
+    const folded = buildRelayView(steps, members, { ended: false, expanded: false });
+    expect(folded.hiddenCount).toBe(8);
+    expect(folded.visible.map((v) => v.step.id)).toEqual(["s9", "s10", "s11", "s12"]);
+    expect(folded.visible.map((v) => v.showArrowBefore)).toEqual([true, false, true, true]);
+    expect(folded.visible.map((v) => v.clickable)).toEqual([true, true, false, true]);
+
+    const expanded = buildRelayView(steps, members, { ended: false, expanded: true });
+    expect(expanded.hiddenCount).toBe(0);
+    expect(expanded.visible).toHaveLength(12);
+    expect(expanded.visible[0].showArrowBefore).toBe(false);
+    expect(expanded.visible[9].showArrowBefore).toBe(false);
+  });
+
+  it("folds ended relay to last 1 step", () => {
+    const members = [member({ name: "m1" })];
+    const steps = Array.from({ length: 6 }, (_, idx) => step(`s${idx + 1}`, { member: "m1" }));
+    const ended = buildRelayView(steps, members, { ended: true, expanded: false });
+    expect(ended.hiddenCount).toBe(5);
+    expect(ended.visible.map((v) => v.step.id)).toEqual(["s6"]);
+    expect(ended.visible[0].showArrowBefore).toBe(true);
+  });
+});
+
+describe("duration and status line helpers", () => {
+  it("formats duration in human words instead of mm:ss", () => {
+    expect(formatCollaborationDuration(0, false)).toBe("刚开始");
+    expect(formatCollaborationDuration(45_000, false)).toBe("刚开始");
+    expect(formatCollaborationDuration(45_000, true)).toBe("不到 1 分钟");
+    expect(formatCollaborationDuration(18 * 60_000, false)).toBe("18 分钟");
+    expect(formatCollaborationDuration(60 * 60_000, false)).toBe("1 小时");
+    expect(formatCollaborationDuration(80 * 60_000, true)).toBe("1 小时 20 分");
+    expect(elapsed(18 * 60_000)).toBe("18 分钟");
+  });
+
+  it("builds one-line status with next step and hides it while waiting or ended", () => {
+    expect(collaborationStatusLine(collab({ next: "AGY 补压测" }))).toBe("Codex 在重跑切换测试 · 接下来 AGY 补压测");
+    expect(collaborationStatusLine(collab())).toBe("Codex 在重跑切换测试");
+    expect(collaborationStatusLine(collab({ status: "needs_user", question: "先放行吗？" }))).toBeNull();
+    expect(collaborationStatusLine(collab({ status: "needs_user", question: "先放行吗？", answer: { text: "先放行", at: 2000, pending: true } }))).toBe("Codex 在重跑切换测试");
+    expect(collaborationStatusLine(collab({ status: "accepted", endedAt: 5000 }))).toBeNull();
+  });
+
+  it("maps collaboration states including answer.pending and failure", () => {
+    expect(collaborationState(collab({ status: "needs_user", question: "怎么办" }))).toEqual({ label: "等你定", tone: "wait" });
+    expect(collaborationState(collab({ status: "needs_user", question: "怎么办", answer: { text: "先放行", at: 2000, pending: true } }))).toEqual({ label: "继续做", tone: "run" });
+    expect(collaborationState(collab({ status: "accepted", endedAt: 5000 }))).toEqual({ label: "做完了", tone: "done" });
+    expect(collaborationState(collab({ status: "cancelled", endedAt: 5000, steps: [step("1"), step("2", { state: "failed" })] }))).toEqual({ label: "失败", tone: "fail" });
+    expect(collaborationState(collab({ status: "cancelled", endedAt: 5000 }))).toEqual({ label: "已停止", tone: "idle" });
+  });
+
+  it("summarizes outcome and groups contact jobs by owner", () => {
+    const done = collab({
+      status: "accepted",
+      endedAt: 5000,
+      changes: { files: 6, additions: 184, deletions: 32 },
+      members: [member({ name: "codex-1", engine: "codex", round: 3, findings: 0 })],
+    });
+    expect(collaborationOutcomeParts(done)).toEqual({
+      facts: ["6 个文件", "审了 3 轮"],
+      additions: 184,
+      deletions: 32,
+      hasDiff: true,
+      hasAny: true,
+    });
+
+    const a = collab({ id: "a", botId: "b1", createdAt: 100 });
+    const b = collab({ id: "b", botId: "b1", status: "needs_user", question: "选哪个", createdAt: 50 });
+    const g = collab({ id: "g", botId: "b1", group: { id: "g1", messageId: "m1" }, createdAt: 200 });
+    const map = contactJobs([a, b, g, done]);
+    expect(map.get("b1")?.map((item) => item.id)).toEqual(["b", "a"]);
+    expect(map.get("group:g1")?.map((item) => item.id)).toEqual(["g"]);
+    expect(jobEngines(collab({ steps: [step("1", { engine: "claude" }), step("2", { engine: "agy" }), step("3", { engine: "codex" })] }))).toEqual(["agy", "codex"] as CliEngine[]);
+    expect(activeMemberName(collab())).toBe("codex-1");
   });
 });
