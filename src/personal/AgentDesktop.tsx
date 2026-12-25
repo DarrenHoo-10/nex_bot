@@ -2298,11 +2298,10 @@ export function AgentDesktop() {
   const askHandlers = useRef({ answerAsk, connectAsk });
   askHandlers.current = { answerAsk, connectAsk };
   const askActions = useMemo<AskActions>(() => ({ answer: (text, card) => askHandlers.current.answerAsk(text, card), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
-  const sendMessage = (overrideAttachments?: Attachment[]) => {
-    const sendAttachments = overrideAttachments ?? attachments;
-    const isUploadingNow = overrideAttachments ? (pendingDrafts.current.get(draftKey)?.length ?? 0) > 0 : uploading;
+  const send = (event: FormEvent) => {
+    event.preventDefault();
     const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), savedNotes = notes, bodyWithNotes = [raw, ...formatNotesForSend(savedNotes)].filter(Boolean).join("\n\n"), target = botId;
-    if ((!bodyWithNotes && !sendAttachments.length) || dictating || busy || isUploadingNow || modelSelection.isSaving() || !bot) return;
+    if ((!bodyWithNotes && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
     if (replyJob) {
       sendJobReply(bodyWithNotes, currentDraft, pasteCards, savedNotes, target, draftKey, replyJob);
@@ -2312,7 +2311,7 @@ export function AgentDesktop() {
     const originKey = draftKey;
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => !isExternalGroupTopic(t) && t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
     const prefix = quote ? quotePrefix(quote) : "";
-    const content = prefix + bodyWithNotes, attachmentIds = sendAttachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, content, attachmentIds]);
+    const content = prefix + bodyWithNotes, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, content, attachmentIds]);
     const existingRetry = retries.current.get(originKey);
     const retryEntry = existingRetry && existingRetry.botId === target && existingRetry.text === requestKey
       ? existingRetry
@@ -2333,8 +2332,8 @@ export function AgentDesktop() {
     if (destination.current === originKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setNotes([]); setQuote(undefined); }
     if (keepFocus) composerRef.current?.focus({ preventScroll: true });
     setSendingBotId(target);
-    const fileLinks = sendAttachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
-    const optimisticMedia: MessageImage[] = sendAttachments
+    const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
+    const optimisticMedia: MessageImage[] = attachments
       .filter((file): file is Attachment & { previewUrl: string; mediaKind: "image" | "video" } => Boolean(file.mediaKind && file.previewUrl))
       .map((file) => ({
         id: file.id,
@@ -2400,10 +2399,6 @@ export function AgentDesktop() {
       }
     });
   };
-  const send = (event: FormEvent) => {
-    event.preventDefault();
-    sendMessage();
-  };
   useEffect(() => { setPhotoTrayOpen(false); }, [draftKey, page, replyJob]);
   const openPhotoPicker = () => {
     if (replyJob) {
@@ -2417,20 +2412,12 @@ export function AgentDesktop() {
     }
     imageInput.current?.click();
   };
-  const uploadAndSendPhotos = async (files: File[]) => {
-    if (!files.length) return;
+  const attachPhotos = (files: File[]) => {
     if (replyJob) {
       setError("回复后台任务时不能附带文件");
       return;
     }
-    const target = draftKey;
-    await upload(files);
-    if (destination.current !== target) return;
-    if ((pendingDrafts.current.get(target)?.length ?? 0) > 0) return;
-    const latestAttachments = attachmentDrafts.current.get(target) ?? [];
-    if (latestAttachments.length > 0 && !dictating && !busy && !modelSelection.isSaving() && modelReady && bot) {
-      sendMessage(latestAttachments);
-    }
+    return upload(files);
   };
   /** A reply to a background job: no attachments, the job gets it as input; the draft comes back to the originating conversation if Core refuses it and the composer was not repurposed. */
   const sendJobReply = (
@@ -3593,7 +3580,7 @@ export function AgentDesktop() {
             <PhotoTray
               maxCount={Math.max(0, 5 - attachments.length - pending.length)}
               disabled={busy || !connected || !bot || uploading}
-              onSendFiles={uploadAndSendPhotos}
+              onConfirm={attachPhotos}
               onError={setError}
               onClose={() => setPhotoTrayOpen(false)}
             />

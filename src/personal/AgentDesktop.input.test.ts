@@ -684,6 +684,42 @@ it("keeps the new assistant visible through a stale directory read and a delayed
 });
 
 describe("Personal composer (Web, Electron and Android WebView)", () => {
+  it("confirms photos into the current draft and only sends them with the final caption", async () => {
+    const photos = {
+      platform: "android",
+      recentPhotos: vi.fn(async () => ({ permission: "granted", items: [{ id: "1", name: "photo.png", thumbUrl: "/thumb" }] })),
+      readPhotos: vi.fn(async () => [{ name: "photo.png", mime: "image/png", base64: "iVBORw==" }]),
+    };
+    fixture.desktop = photos;
+    state.modelStatusDefault = { ready: true };
+    fixture.api.mockImplementation(async (route: string) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) return { sync, messages: [], streaming: [], hasMore: false };
+      if (route === "attachments") return { id: "photo-1", name: "photo.png", mime: "image/png", size: 4 };
+      return {};
+    });
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "photo-confirm" })); });
+    const click = (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    const sent = () => fixture.api.mock.calls.filter(([route]) => route === "agents/input");
+    await type("这张图");
+    await click(".composer-photo-trigger");
+    await click(".photo-tray-tile");
+    expect(container.querySelector(".photo-tray-confirm")?.textContent).toBe("确认 (1)");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".photo-tray-confirm")!.click();
+      await vi.waitFor(() => expect(fixture.api.mock.calls.some(([route]) => route === "attachments")).toBe(true));
+    });
+    expect(photos.readPhotos).toHaveBeenCalledWith(["1"], false);
+    expect(container.querySelector(".photo-tray")).toBeNull();
+    expect(container.querySelector(".attachment-image-preview")).not.toBeNull();
+    expect(composer().value).toBe("这张图");
+    expect(sent()).toHaveLength(0);
+    await type("这张图里有什么？");
+    await click('button[aria-label="发送消息"]');
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0][1]).toMatchObject({ text: "这张图里有什么？", attachments: ["photo-1"] });
+  });
+
   it("updates the selected model before Core confirms it, then rolls back a rejected choice", async () => {
     HTMLElement.prototype.showPopover ??= function () {};
     HTMLElement.prototype.hidePopover ??= function () {};
