@@ -216,14 +216,14 @@ struct BotCollaborationCard: View {
             }
             .buttonStyle(.plain).accessibilityHint(expanded ? "收起" : "展开")
             if expanded {
-                if item.steps.count > 1 { relay }
+                if !item.steps.isEmpty { relay }
                 else {
                     ForEach(item.members) { member in
                         row(member)
                         if !member.openIssues.isEmpty { CliReviewIssueList(issues: member.openIssues).padding(.leading, 36) }
                     }
                 }
-                if let answer = item.answer { CollaborationAnswer(text: answer.text) }
+                if let answer = item.visibleAnswer { CollaborationAnswer(text: answer.text) }
                 if !item.open { facts }
             }
             ForEach(item.requests) { request in

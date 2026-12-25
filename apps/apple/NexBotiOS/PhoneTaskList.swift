@@ -179,9 +179,7 @@ struct PhoneTaskList: View {
 
     private func compactRow(_ row: CliBoardWaitingItem, dispatch: CliBoardDispatch?) -> some View {
         let live = nav.inbox.items.first { $0.id == row.id }
-        let source = live?.dispatchSource(workspace)
         let name = live?.name(model, workspace) ?? row.sessionTitle
-        let title = source?.title ?? ""
         return Button {
             if let live, live.board.decision != nil, model.waitingReady {
                 nav.inbox.show(live, nav: nav, fromBoard: open)
@@ -190,7 +188,7 @@ struct PhoneTaskList: View {
             else { open(row.sessionKey) }
         } label: {
             PhoneWaitingRow(name: name, time: CliBoard.relativeTime(row.since, now: PhoneWaitingInbox.now),
-                            line: title.isEmpty ? live?.line ?? row.text : title, failed: row.kind == .error, bot: source?.bot)
+                            line: live?.line ?? row.text, failed: row.kind == .error)
         }
         .chatPress(.row)
         .focused($keyboardRow, equals: row.id)

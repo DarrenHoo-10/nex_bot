@@ -94,13 +94,14 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     }
 
     public var needsDecision: Bool { open && status == "needs_user" && answer?.pending != true }
+    /// Core retains the previous answer even when it reopens a question.
+    public var visibleAnswer: Answer? { needsDecision || !requests.isEmpty ? nil : answer }
     public var decision: Question? {
         guard needsDecision, let question, let questionId, !questionId.isEmpty else { return nil }
         return Question(dispatchID: id, questionID: questionId, text: question, options: options)
     }
 
     public func relay(showAll: Bool) -> (hidden: Int, steps: ArraySlice<Step>) {
-        guard steps.count > 1 else { return (0, []) }
         let cut = showAll ? 0 : max(0, steps.count - (open ? 4 : 1))
         return (cut, steps.dropFirst(cut))
     }
@@ -170,7 +171,7 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         }
     }
     public func state(of member: Member) -> (label: String, tone: Tone) {
-        if member.status == "waiting" || requests.contains(where: { $0.key == member.sessionKey }) { return ("等你决定", .waiting) }
+        if member.status == "waiting" || requests.contains(where: { $0.key == member.sessionKey }) { return ("等你定", .waiting) }
         if member.lead, member.status == "running", members.contains(where: { $0.phase == "needs_decision" }) { return ("裁决中", .running) }
         if member.status != "failed", member.status != "stopped", let review = member.gate?.state { return review }
         switch member.status {
@@ -191,7 +192,7 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         let reviewers = members.filter { $0.gate?.isReviewer == true }
         if reviewers.count == 1, let reviewer = reviewers.first, let gate = reviewer.gate {
             switch gate.phase {
-            case "reviewing": return "\(reviewer.label) 第 \(max(1, gate.round)) 轮审查"
+            case "reviewing": return activityLine(for: reviewer)
             case "needs_decision": return "\(members[0].label) " + (gate.issues.isEmpty ? "决定怎么审" : "裁决剩下的问题")
             case "fixing":
                 if let writer = members.first(where: { $0.phase == "fixing" && $0.gate?.isReviewer == false }) {
@@ -202,8 +203,13 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         }
         let running = members.filter { $0.status == "running" }
         guard let member = running.last(where: { !$0.lead }) ?? running.first else { return state.label }
+        return activityLine(for: member)
+    }
+
+    private func activityLine(for member: Member) -> String {
         let activity = member.activity.trimmingCharacters(in: .whitespacesAndNewlines)
-        return member.label + " " + (activity.isEmpty ? "进行中" : activity)
+        let repeatsTitle = activity == title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return member.label + " " + (activity.isEmpty || repeatsTitle ? "进行中" : activity)
     }
     /// "6 个文件 · 审了 2 轮"
     public var facts: String {

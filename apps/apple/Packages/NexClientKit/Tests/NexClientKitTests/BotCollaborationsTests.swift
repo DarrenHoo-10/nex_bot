@@ -17,7 +17,7 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertTrue(item.open)
         XCTAssertEqual(item.state.label, "等你定")
         XCTAssertEqual(item.members.map(\.label), ["Claude", "AGY", "Codex"])
-        XCTAssertEqual(item.members.map { item.state(of: $0).label }, ["带队中", "等你决定", "2 个问题"])
+        XCTAssertEqual(item.members.map { item.state(of: $0).label }, ["带队中", "等你定", "2 个问题"])
         // Findings return to the worker by themselves, so they never use the colour that asks for the user.
         XCTAssertEqual(item.state(of: item.members[2]).tone, .running)
         XCTAssertEqual(item.currentStep, "429 还是排队？")
@@ -80,7 +80,8 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertNil(done.progressLine)
         XCTAssertEqual(done.elapsed(now: 999_999), "不到 1 分钟")
         let single = try decode(#""steps":[\#(steps[0])]"#)
-        XCTAssertTrue(single.relay(showAll: true).steps.isEmpty)
+        XCTAssertEqual(single.relay(showAll: false).steps.map(\.id), ["0"])
+        XCTAssertEqual(single.relay(showAll: true).steps.count, 1)
     }
 
     func testMemberWithoutKnownIconAndFailedLastStep() throws {
@@ -106,6 +107,19 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertEqual(live.elapsed(now: 4_801_000), "1 小时 20 分")
     }
 
+    func testReviewActivityAndTitleFallback() throws {
+        for (activity, expected) in [(" 重跑测试 ", "重跑测试"), ("", "进行中"), (" 限流 ", "进行中")] {
+            let json = #"""
+            {"id":"d","botId":"b","title":"限流","status":"running","createdAt":1000,"members":[
+              {"name":"lead","engine":"agy","lead":true,"role":"把关","status":"running","activity":"限流","round":1},
+              {"name":"reviewer","engine":"codex","lead":false,"role":"审查","status":"running","activity":"\#(activity)",
+               "round":2,"phase":"reviewing","reviewRound":2,"reviewRounds":3}]}
+            """#
+            let item = try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
+            XCTAssertEqual(item.progressLine, "Codex " + expected)
+        }
+    }
+
     func testDecisionAndPendingAnswer() throws {
         let old = try decode(#""question":"怎么处理？""#, status: "needs_user")
         XCTAssertNil(old.decision)
@@ -115,11 +129,16 @@ final class BotCollaborationsTests: XCTestCase {
         let live = try decode(ask, status: "needs_user")
         XCTAssertEqual(live.decision?.options.first?.detail, "不拦截")
         XCTAssertEqual(live.decision?.questionID, "q")
-        let pending = try decode(ask + #","answer":{"at":900,"pending":true,"text":"放行"}"#, status: "needs_user")
-        XCTAssertNil(pending.decision)
-        XCTAssertEqual(pending.state.label, "继续做")
-        XCTAssertEqual(pending.progressLine, "AGY 补测试")
-        XCTAssertEqual(pending.answer?.text, "放行")
+        for status in ["running", "needs_user"] {
+            let pending = try decode(ask + #","answer":{"at":900,"pending":true,"text":"放行"}"#, status: status)
+            XCTAssertNil(pending.decision)
+            XCTAssertEqual(pending.state.label, "继续做")
+            XCTAssertEqual(pending.progressLine, "AGY 补测试")
+            XCTAssertEqual(pending.visibleAnswer?.text, "放行")
+        }
+        let reopened = try decode(ask + #","answer":{"at":900,"pending":false,"text":"放行"}"#, status: "needs_user")
+        XCTAssertNotNil(reopened.decision)
+        XCTAssertNil(reopened.visibleAnswer)
     }
 
     func testWaitingDecisionUsesStructuredOptionsWithoutChangingCLIRequests() throws {
@@ -131,6 +150,7 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertTrue(item.canHandleInline)
         XCTAssertEqual(item.dispatchBotID, "b")
         XCTAssertEqual(item.dispatchTitle, "限流")
+        XCTAssertEqual(item.line, "断开时？")
         let row = #"{"id":"decide:d","sessionKey":"dev:agy:w","kind":"decide","text":"断开时？","dispatchId":"d",\#(choices)}"#
         let board = try JSONDecoder().decode(CliBoardWaitingItem.self, from: Data(row.utf8))
         XCTAssertEqual(board.decision, item.board.decision)

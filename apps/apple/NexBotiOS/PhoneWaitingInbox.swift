@@ -228,8 +228,7 @@ struct WaitingBarHost: View {
         let item = visible ? inbox.first : nil
         VStack(spacing: 0) {
             if let item {
-                let title = item.dispatchSource(workspace)?.title ?? ""
-                PhoneWaitingBar(name: item.name(agents, workspace), line: title.isEmpty ? item.line : title, count: inbox.items.count) {
+                PhoneWaitingBar(name: item.name(agents, workspace), line: item.line, count: inbox.items.count) {
                     item.avatar(workspace, size: 38)
                 } open: {
                     inbox.show(item, nav: nav)
