@@ -361,7 +361,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const selectedQuotaId = quotaChoice?.key === key ? quotaChoice.id : undefined;
   const [extra,setExtra]=useState(()=>getExtras(key));
   const [photoTrayOpen, setPhotoTrayOpen] = useState(false);
-  const pendingPhotoSubmitRef = useRef(false);
   const picker=useRef<HTMLInputElement>(null),imagePicker=useRef<HTMLInputElement>(null),goalField=useRef<HTMLInputElement>(null);
   const editVersion = useRef(0);
   const changeExtra = useCallback((next: ComposerExtras) => {
@@ -842,13 +841,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (pending.scrollEnd) el.scrollTop = el.scrollHeight;
   }, [text, draftRef]);
 
-  const submitRef = useRef(submit);
-  submitRef.current = submit;
-  useEffect(() => {
-    if (!pendingPhotoSubmitRef.current) return;
-    pendingPhotoSubmitRef.current = false;
-    void submitRef.current();
-  }, [extra.files]);
   const handleTogglePhoto = useCallback(() => {
     setPanel(null);
     if (isAndroidPhotoTraySupported()) {
@@ -860,11 +852,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     }
     imagePicker.current?.click();
   }, [draftRef]);
-  const handleSendPhotos = useCallback((files: File[]) => {
-    if (!addFilesRef.current(files)) return;
-    setPhotoTrayOpen(false);
-    pendingPhotoSubmitRef.current = true;
-  }, []);
 
   const toggleAdd = useCallback(() => { setPhotoTrayOpen(false); setPanel((current) => (current === "add" ? null : "add")); }, []);
   const toggleModel = useCallback(() => { setPhotoTrayOpen(false); setPanel((current) => (current === "model" ? null : "model")); }, []);
@@ -1233,7 +1220,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
             - extra.restored.filter((entry) => entry.kind === "image" || entry.kind === "video").length,
         )}
         disabled={busy || Boolean(draft?.busy) || sending}
-        onSendFiles={handleSendPhotos}
+        onConfirm={(files) => { addFiles(files); }}
         onError={setError}
         onClose={() => setPhotoTrayOpen(false)}
       />

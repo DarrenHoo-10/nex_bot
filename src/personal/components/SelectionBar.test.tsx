@@ -118,6 +118,31 @@ it("keeps touch long-press and handle adjustments out of whole-message selection
   expect(menu()).toBeNull();
 });
 
+it("hands the Android toolbar back to the annotation editor and to cross-message selections", () => {
+  const platform = document.documentElement.dataset.platform;
+  const visibility: boolean[] = [];
+  const changed = (event: Event) => { visibility.push((event as CustomEvent<boolean>).detail); };
+  document.documentElement.dataset.platform = "android";
+  window.addEventListener("nex-android-message-menu", changed);
+  try {
+    act(() => select(bubble.firstChild!, 0, bubble.firstChild!, 2));
+    act(() => select(bubble.firstChild!, 0, bubble.firstChild!, 4));
+    expect(visibility).toEqual([true]);
+    expect(menu()?.querySelector("button")?.textContent).toBe("复制");
+    act(() => menu()!.querySelectorAll("button")[1]!.click());
+    expect(menu()?.querySelector(".na-note-input")).not.toBeNull();
+    expect(visibility).toEqual([true, false]);
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    act(() => select(bubble.firstChild!, 1, bubble.firstChild!, 3));
+    act(() => select(bubble.firstChild!, 0, doc.lastChild!, 1));
+    expect(visibility).toEqual([true, false, true, false]);
+  } finally {
+    window.removeEventListener("nex-android-message-menu", changed);
+    if (platform === undefined) delete document.documentElement.dataset.platform;
+    else document.documentElement.dataset.platform = platform;
+  }
+});
+
 it("does not trigger message selection on long-press outside markdown text", () => {
   const article = host.querySelector<HTMLElement>('[data-message-id="user"]')!;
   act(() => {

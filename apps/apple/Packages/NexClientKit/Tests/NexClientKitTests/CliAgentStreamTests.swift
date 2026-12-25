@@ -1030,6 +1030,33 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertTrue(r.model.transcripts.isEmpty)
     }
 
+    func testNotificationRefreshesAnOpenTranscriptWithoutWaitingForSocketTraffic() async {
+        let r = await rig()
+        r.core.handle { request in
+            switch request.path {
+            case "/api/cli-agents/items":
+                return .json(["items": [["id": "1", "ts": 1, "kind": "user", "text": "问题"]], "more": false])
+            case "/api/cli-agents/requests": return .json(["requests": []])
+            default: return .json(["devices": [], "sessions": [], "requests": []])
+            }
+        }
+        r.model.openSession("k")
+        await eventually { r.model.transcript("k").loaded }
+        r.core.handle { request in
+            if request.path == "/api/cli-agents/items" {
+                return .json(["items": [
+                    ["id": "1", "ts": 1, "kind": "user", "text": "问题"],
+                    ["id": "2", "ts": 2, "kind": "assistant", "text": "最新回复"]
+                ], "more": false])
+            }
+            return .json(["requests": []])
+        }
+        r.model.refreshForNotification("k")
+        await eventually { r.model.transcript("k").items.last?.text == "最新回复" }
+        XCTAssertEqual(r.core.recorded("/api/cli-agents/items").count, 2)
+        r.model.stop()
+    }
+
     func testTranscriptSubscriptionAndPaging() async {
         let r = await rig()
         r.core.handle { req in

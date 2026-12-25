@@ -199,6 +199,18 @@ export function installAndroidBridge() {
     streamBinary: (...args) => send('streamBinary', args),
     streamClose: (...args) => send('streamClose', args),
   };
+  // Only send the current menu state. Never queue past selections or send selected text.
+  let messageMenuVisible = false;
+  const syncMessageMenu = () => {
+    if (!port) return;
+    try { send("messageMenu", [messageMenuVisible ? "1" : "0"]); } catch { /* Replayed on reattach. */ }
+  };
+  window.addEventListener("nex-android-message-menu", event => {
+    const visible = (event as CustomEvent).detail === true;
+    if (messageMenuVisible === visible) return;
+    messageMenuVisible = visible;
+    syncMessageMenu();
+  });
   window.addEventListener('message', event => {
     if (event.source !== null || event.data !== 'nex-workspace-port' || (event.ports.length !== 1 && event.ports.length !== 2)) return;
     const [next, control] = event.ports;
@@ -219,6 +231,7 @@ export function installAndroidBridge() {
     next.onmessage = (incoming) => {
       if (port === next) dispatchNative(incoming.data);
     };
+    if (messageMenuVisible) syncMessageMenu();
     while (queued.length > 0 && port === next) {
       const item = queued[0];
       try {

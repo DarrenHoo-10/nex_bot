@@ -113,6 +113,7 @@ function teamProjectionKey(value: unknown): string {
 }
 
 interface SelectedSessionPaneHostProps {
+  notificationNonce?: number;
   paneSession: CliSessionView;
   rawPaneAttention: CliAttentionView | undefined;
   selectedDevice: CliDeviceView | undefined;
@@ -308,6 +309,7 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
   return (
     <SessionPane
       session={paneSession}
+      notificationNonce={props.notificationNonce}
       attention={paneAttention}
       waitingSynced={props.waitingSynced}
       retryWaiting={props.retryWaiting}
@@ -449,7 +451,7 @@ export interface CliAgentsWorkspaceProps {
   /** Allow background hot-session prefetch while hidden. */
   prefetch?: boolean;
   /** Optional session target to open immediately when navigating from another pane (e.g. a Bot chat notice). */
-  openSession?: { key: CliSessionKey; nonce: number } | null;
+  openSession?: { key: CliSessionKey; nonce: number; fromNotification?: boolean } | null;
   stream?: CliStream;
   /** Optional handle letting the outer mobile top bar trigger 新建会话. */
   createRef?: MutableRefObject<(() => void) | null>;
@@ -676,8 +678,10 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const teamsIndexRef = useRef(teams.index);
   teamsIndexRef.current = teams.index;
 
-  const select = useCallback((key: CliSessionKey | null, keepComposerFocus = false) => {
+  const [notificationOpen, setNotificationOpen] = useState<{ key: CliSessionKey; nonce: number }>();
+  const select = useCallback((key: CliSessionKey | null, keepComposerFocus = false, notificationNonce?: number) => {
     navGenRef.current += 1;
+    setNotificationOpen(key && notificationNonce ? { key, nonce: notificationNonce } : undefined);
     didSelect.current=true;
     setOrigin(null);
     setCreating(null);
@@ -691,7 +695,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   useEffect(() => {
     if (!active || !openSession?.key || handledOpenNonce.current === openSession.nonce) return;
     handledOpenNonce.current = openSession.nonce;
-    select(openSession.key);
+    select(openSession.key, false, openSession.fromNotification ? openSession.nonce : undefined);
   }, [active, openSession, select]);
   const openBoardSession = (key: CliSessionKey) => {
     select(key);
@@ -1536,6 +1540,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                 <SelectedSessionPaneHost
                   key={logicalPaneKey(paneSession.key)}
                   paneSession={paneSession}
+                  notificationNonce={notificationOpen?.key === paneSession.key ? notificationOpen.nonce : undefined}
                   rawPaneAttention={paneAttention}
                   selectedDevice={selectedDevice}
                   selectedWorker={selectedWorker}

@@ -660,7 +660,7 @@ export function EchoMessage({ text, images, messageKey, pasteRanges }: MessageEc
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, hidden = false, paneVisible = true, teamRuns, onStop, onScrollPillChange }: { onStop?(): Promise<unknown>; onScrollPillChange?(visible: boolean): void; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; paneVisible?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string>; /** a queued message is on its way to the CLI */ handingOver?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, notificationNonce, active = false, running = active, compact = false, hidden = false, paneVisible = true, teamRuns, onStop, onScrollPillChange }: { onStop?(): Promise<unknown>; onScrollPillChange?(visible: boolean): void; scrollPinNonce?: number; notificationNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; paneVisible?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string>; /** a queued message is on its way to the CLI */ handingOver?: boolean }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): index touched paths lazily on bare-name click.
@@ -770,6 +770,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const fetchedAt = useRef(0);
   const streamResets = useRef(0);
   const refreshDeltas = useRef<TranscriptDelta[] | null>(null);
+  const refreshFromNotification = useRef<(() => void) | undefined>(undefined);
+  const handledNotification = useRef<number | undefined>(undefined);
+  const latestNotification = useRef(notificationNonce);
+  latestNotification.current = notificationNonce;
   const generation = useRef(0);
   const localTail = useRef<StoredTail | undefined>(undefined);
   const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -905,13 +909,34 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         setLoading(false);
       }
     };
+    let priorityRead = false;
+    let openingNonce = latestNotification.current;
+    const readNow = () => {
+      const read = loadFirst();
+      const request = generation.current;
+      void read.then(() => { if (generation.current === request) priorityRead = false; });
+    };
     const scheduleFallback = () => {
       clearFallback();
       if (stopped || removed || unauthorized || isLaunchKey(sessionKey)) return;
+      if (priorityRead) {
+        if (!refreshDeltas.current) readNow();
+        return;
+      }
       fallback = setTimeout(() => {
         fallback = undefined;
         if (!stopped && !removed && !unauthorized) void loadFirst();
       }, 1200);
+    };
+    // A notification is evidence of a newer reply even when the cached tail is warm.
+    // Keep the socket subscription and its reset/delta guards while HTTP catches up.
+    refreshFromNotification.current = () => {
+      if (stopped || removed || unauthorized || stream.status === "closed" || isLaunchKey(sessionKey)) return;
+      clearFallback();
+      priorityRead = true;
+      // Reuse the cold read begun on this tap, never one started before the tap.
+      if (release && (!refreshDeltas.current || openingNonce !== latestNotification.current)) readNow();
+      openingNonce = undefined;
     };
     const settingsController = new AbortController();
     const onSettingsChanged = (event: Event) => {
@@ -940,8 +965,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         setTranslationVerdicts(cached.translationVerdicts ?? {});
       }
       release = stream.subscribeSession(sessionKey, scope ? cached?.marks.filter(Boolean) ?? [] : undefined);
-      if (!cached) {
-        void loadFirst();
+      if (!cached || priorityRead) {
+        readNow();
         return;
       }
       if (!memory || memory.translationEnabled === undefined || Date.now() - memory.refreshedAt >= 30_000) {
@@ -959,6 +984,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     let batch: { items: CliItem[]; more?: boolean; nextBefore?: string; epoch?: number; view?: "conversation" } | undefined;
     const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation", nextBefore?: string, fromSnapshot = false) => {
       clearFallback();
+      priorityRead = false;
       streamResets.current++;
       fetchedAt.current = Date.now();
       if (!fromSnapshot && localTail.current) {
@@ -993,6 +1019,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         batch = undefined;
         if (event.status === "closed" && event.code === CLOSE_UNAUTHORIZED) {
           unauthorized = true;
+          priorityRead = false;
           sawDisconnect = false;
           clearFallback();
           cancelPendingRead();
@@ -1112,6 +1139,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       }
       generation.current++;
       stopped = true;
+      refreshDeltas.current = null;
+      refreshFromNotification.current = undefined;
       settingsController.abort();
       window.removeEventListener("nex-translation-settings", onSettingsChanged);
       clearFallback();
@@ -1119,6 +1148,12 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       release?.();
     };
   }, [stream, sessionKey, memory, loadFirst, scroll.reset, commitPreview, commitTranscript]);
+
+  useEffect(() => {
+    if (!notificationNonce || notificationNonce === handledNotification.current || !paneVisible) return;
+    handledNotification.current = notificationNonce;
+    refreshFromNotification.current?.();
+  }, [notificationNonce, paneVisible, sessionKey]);
 
   useEffect(() => {
     schedulePersist();
@@ -1186,6 +1221,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   useLayoutEffect(() => {
     if (scrollPinNonce > 0) scroll.pinToBottom("auto");
   }, [scrollPinNonce, scroll.pinToBottom]);
+
+  useLayoutEffect(() => {
+    if (notificationNonce && paneVisible && notificationNonce !== handledNotification.current) scroll.pinToBottom("auto");
+  }, [notificationNonce, paneVisible, scroll.pinToBottom]);
 
   const olderBusy = useRef(false);
   const nextBeforeRef = useRef<string | undefined>(undefined);
