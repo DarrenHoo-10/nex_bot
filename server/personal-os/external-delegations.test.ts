@@ -182,13 +182,12 @@ it("instructs external speakers in their inbox and disallows discussion handoffs
   const f = fixture(), { store, groups, bots } = f.current;
   const act = (op: string, input: Record<string, unknown>) =>
     groups.handle(op, { clientId: randomUUID(), ...input }, { session: store.session }) as { id: string };
-  const groupId = act("create", { name: "讨论", memberIds: [f.senderBotId, f.targetBotId],
-    rules: { angles: { [f.targetBotId]: "用户体验" } } }).id;
+  const groupId = act("create", { name: "讨论", memberIds: [f.senderBotId, f.targetBotId] }).id;
   act("send", { groupId, content: "周报怎么样？", discuss: "opinion" });
   await new Promise<void>(resolve => setImmediate(resolve));
   const chat = "group:" + groupId;
   expect(bots.readMessages(f.ext, chat).messages).toMatchObject([
-    { text: expect.stringMatching(/用户体验.*一条意见[\s\S]*周报怎么样/), deliveryId: expect.any(String) },
+    { text: expect.stringMatching(/做过的事.*一条意见[\s\S]*周报怎么样/), deliveryId: expect.any(String) },
   ]);
   expect(() => bots.sendMessage(f.ext, chat, { text: "转交", mentions: [f.senderBotId] })).toThrow(/点名/);
   bots.sendMessage(f.ext, chat, { text: "可以试" });

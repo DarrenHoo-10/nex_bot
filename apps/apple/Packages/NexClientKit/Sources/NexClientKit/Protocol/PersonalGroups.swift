@@ -9,47 +9,6 @@ public struct NativeGroupRules: Decodable, Equatable, Sendable {
     public let instructions: String
     public let minimum, margin: Double
     public let history: Int
-    private let rawAngles: JSONValue?
-
-    private enum CodingKeys: String, CodingKey {
-        case instructions, minimum, margin, history
-        case rawAngles = "angles"
-    }
-
-    public var supportsAngles: Bool { rawAngles?.objectValue != nil }
-    public var angles: [String: String] {
-        rawAngles?.objectValue?.compactMapValues { value in
-            guard case .string(let angle) = value else { return nil }
-            return angle
-        } ?? [:]
-    }
-
-    public static let angleIdeas = ["有没有依据", "做不做得到，要多久", "替用户想", "专挑毛病", "算算值不值"]
-
-    public static func limitAngle(_ text: String) -> String {
-        var length = 0
-        return String(text.prefix { character in
-            length += character.unicodeScalars.count
-            return length <= 40
-        })
-    }
-
-    public static func firstSentence(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let end = trimmed.firstIndex { $0.isNewline || "。！？!?".contains($0) } ?? trimmed.endIndex
-        let sentence = trimmed[..<end].components(separatedBy: ". ").first ?? ""
-        return limitAngle(sentence.trimmingCharacters(in: .whitespaces))
-    }
-
-    /// Only send edited members. An empty string clears a prior override without pinning inherited rules.
-    public static func changes(members: [String], angles: [String: String], original: [String: String] = [:]) -> JSONValue? {
-        var changed: Row = [:]
-        for id in members {
-            let value = (angles[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if value != (original[id] ?? "") { changed[id] = .string(value) }
-        }
-        return changed.isEmpty ? nil : .object(["angles": .object(changed)])
-    }
 }
 
 public struct NativeGroup: Decodable, Identifiable, Equatable, Sendable {
@@ -205,8 +164,4 @@ public enum GroupAnswer: Hashable, Sendable {
         if let quoted { return Plan(responders: [quoted], mentions: [], discuss: nil) }
         return Plan(responders: members.filter { $0 == lead }, mentions: [], discuss: nil)
     }
-}
-
-extension Bot {
-    public var groupAngle: String { NativeGroupRules.firstSentence(instructions) }
 }

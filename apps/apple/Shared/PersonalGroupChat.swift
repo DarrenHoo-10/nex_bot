@@ -362,11 +362,9 @@ struct NativeGroupPanel: View {
         let bubble = VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
             if !mine && !joined {
                 HStack(spacing: 6) {
-                    if let part = m.part, let sender = m.senderId {
-                        let angle = page.group.rules.angles[sender] ?? bot(sender)?.groupAngle ?? ""
+                    if let part = m.part {
                         Text(m.author).font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
-                        Text(part == .summary ? "收尾" : angle)
-                            .font(Theme.font(13)).foregroundStyle(Theme.muted).lineLimit(2)
+                        if part == .summary { Text("收尾").font(Theme.font(13)).foregroundStyle(Theme.muted) }
                     } else {
                         Text(m.author).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                         if m.senderId == page.group.leadId { leadBadge }

@@ -1,5 +1,4 @@
-import type { GroupDelivery, GroupDiscuss, GroupMessage, GroupRules } from "../../shared/personal-groups";
-import { str, type RecordRow } from "./api";
+import type { GroupDelivery, GroupDiscuss, GroupMessage } from "../../shared/personal-groups";
 
 export const HANDOFF_MESSAGE = "就按这个做，做完告诉我";
 export const RESPOND_MESSAGE = "再碰一轮";
@@ -31,36 +30,6 @@ export interface SummaryActionsPlan {
   summaryId: string;
   canRespond: boolean;
   handoffIds: string[];
-}
-
-/** First sentence of a Bot's description/instructions, matching Core's fallback angle rule. */
-export function firstSentence(text: string): string {
-  return text.trim().split(/[。！？!?\n]|\.\s/u)[0]?.trim() ?? "";
-}
-
-export function defaultMemberAngle(bot: RecordRow | undefined): string {
-  if (!bot) return "";
-  return firstSentence(str(bot.description) || str(bot.instructions));
-}
-
-export function memberAngle(botId: string | null, angles: GroupRules["angles"], bot?: RecordRow): string {
-  const custom = botId ? angles?.[botId]?.trim() : "";
-  return custom || defaultMemberAngle(bot);
-}
-
-/** Only keys whose trimmed angle changed for current members; empty string deletes a saved angle. */
-export function diffAngles(
-  initial: Readonly<Record<string, string>> | undefined,
-  draft: Readonly<Record<string, string>>,
-  memberIds: readonly string[],
-): Record<string, string> | undefined {
-  const patch: Record<string, string> = {};
-  for (const id of memberIds) {
-    const before = (initial?.[id] ?? "").trim();
-    const after = (draft[id] ?? "").trim();
-    if (after !== before) patch[id] = after;
-  }
-  return Object.keys(patch).length ? patch : undefined;
 }
 
 /** Who will actually answer the next message, matching Core's routing and `canDiscuss`. */

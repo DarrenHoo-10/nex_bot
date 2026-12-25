@@ -19,7 +19,6 @@ import { DictationButton } from "./dictation/DictationButton";
 import {
   cleanGroupPreview,
   handoffContent,
-  memberAngle,
   resolveAnswerers,
   RESPOND_MESSAGE,
   SUMMARY_PICK_LIMIT,
@@ -471,7 +470,6 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
     const showQuote = !!m.quoteId && m.quoteId !== previous?.id && !suppressDiscussQuote;
     const unwritten = m.mentions.filter((member) => !m.content.includes(`@${nameOf(member)}`));
     const item = workAt.get(m.id);
-    const angle = m.part === "opinion" || m.part === "respond" ? memberAngle(m.senderId, group.rules.angles, bot) : "";
     const showSummaryActions = summaryActions?.summaryId === m.id;
     return <div key={m.id} id={`group-message-${m.id}`}>
       {day && day !== dayOf(previous?.createdAt ?? 0) ? <div className="day-divider"><span>{day}</span></div> : null}
@@ -486,8 +484,7 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
             {!mine && !joined ? <div className="group-sender">
               <strong>{m.author}</strong>
               {m.part === "summary" ? <span className="group-sender-note">收尾</span>
-                : m.part === "opinion" || m.part === "respond" ? (angle ? <span className="group-sender-note" title={angle}>{angle}</span> : null)
-                : m.senderId === group.leadId ? <span className="group-lead">负责</span> : null}
+                : !m.part && m.senderId === group.leadId ? <span className="group-lead">负责</span> : null}
             </div> : null}
             {showQuote ? <button type="button" className="group-quote" onClick={() => void jump(m.quoteId!)}><CornerUpLeft size={11} aria-hidden="true"/><span>{quoted ? `${quoted.senderId ? quoted.author : "我"}：${cleanGroupPreview(quoted.content).slice(0, 80)}` : "查看引用"}</span></button> : null}
             {item ? <BotCollaborationCard item={item}/> : <div className="bubble">

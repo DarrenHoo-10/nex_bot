@@ -169,8 +169,6 @@
   margin: 0;
 }
 .group-roster { display: grid; gap: 6px; }
-.group-roster-item { display: grid; gap: 6px; border-radius: 14px; background: transparent; }
-.group-roster-item.is-selected { padding-bottom: 6px; }
 .group-roster-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; border-radius: 14px; background: transparent; cursor: pointer; user-select: none; transition: background-color 150ms ease; }
 .group-roster-row:hover { background: var(--wash); }
 .group-roster-check { width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--border-strong); display: grid; place-items: center; flex: none; }
@@ -179,19 +177,6 @@
 .group-mgr-chip { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 11px; border: 0; border-radius: 999px; background: transparent; color: var(--muted-foreground); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; flex: none; transition: background-color 140ms ease, color 140ms ease; }
 .group-mgr-chip:hover { background: var(--wash); color: var(--foreground); }
 .group-mgr-chip.is-on { background: var(--brand-soft); color: var(--foreground); }
-.group-angle-field.is-editor { display: grid; gap: 6px; padding: 0 10px 0 40px; }
-.group-editor .group-angle-input { width: 100%; box-sizing: border-box; height: 34px; padding: 0 11px; border: 0; border-radius: 10px; background: var(--secondary); color: var(--foreground); font: inherit; font-size: 14px; transition: background-color 150ms ease; }
-.group-editor .group-angle-input:hover:not(:disabled) { background: var(--accent); }
-.group-editor .group-angle-input:is(:focus, :focus:hover) { background: color-mix(in srgb, var(--brand) 9%, var(--secondary)); outline: 0; }
-.group-editor .group-angle-input::placeholder { color: var(--muted-foreground); }
-.group-angle-ideas { display: flex; flex-wrap: wrap; gap: 6px; }
-.rk-workspace .group-angle-idea { min-height: 30px; padding: 0 11px; border: 0; border-radius: 999px; background: var(--secondary); color: var(--muted-foreground); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
-.rk-workspace .group-angle-idea:hover { background: var(--brand-soft); color: var(--foreground); }
-@media (max-width: 720px) {
-  .group-angle-field.is-editor { padding: 0 10px; }
-  .group-editor .group-angle-input { height: 38px; font-size: 16px; }
-  .rk-workspace .group-angle-idea { min-height: 36px; }
-}
 @media (prefers-reduced-motion: reduce) {
   .group-whom-caret, .rk-workspace .group-pick, .rk-workspace .composer .group-whom, .rk-workspace .group-thinking { transition: none; }
 }

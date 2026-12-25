@@ -2,11 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { GroupDelivery, GroupMessage } from "../../shared/personal-groups";
 import {
   cleanGroupPreview,
-  defaultMemberAngle,
-  diffAngles,
-  firstSentence,
   handoffContent,
-  memberAngle,
   resolveAnswerers,
   summaryActionState,
   thinkingState,
@@ -33,24 +29,6 @@ function delivery(overrides: Partial<GroupDelivery> & Pick<GroupDelivery, "id" |
 }
 
 describe("group discuss helpers", () => {
-  it("extracts the first sentence for default angles and prefers saved group angles", () => {
-    expect(firstSentence("关注实现成本和工期。第二句不要。")).toBe("关注实现成本和工期");
-    expect(firstSentence("Look for user friction! Second sentence.")).toBe("Look for user friction");
-    expect(firstSentence("第一行\n第二行")).toBe("第一行");
-    expect(defaultMemberAngle({ id: "code", instructions: "评估可行性。给出工期。" })).toBe("评估可行性");
-    expect(memberAngle("code", { code: "做不做得到，要多久" }, { id: "code", instructions: "评估可行性" })).toBe("做不做得到，要多久");
-    expect(memberAngle("code", { code: "  " }, { id: "code", instructions: "评估可行性" })).toBe("评估可行性");
-  });
-
-  it("diffs only changed member angles and drops removed members", () => {
-    expect(diffAngles({ a: "有没有依据", b: "替用户想" }, { a: "有没有依据", b: "替用户想" }, ["a", "b"])).toBeUndefined();
-    expect(diffAngles({ a: "有没有依据", b: "替用户想" }, { a: "", b: "替用户想", c: "专挑毛病" }, ["a", "b", "c"])).toEqual({
-      a: "",
-      c: "专挑毛病",
-    });
-    expect(diffAngles({ a: "有没有依据" }, { a: "新角度", gone: "已移除" }, ["b"])).toBeUndefined();
-  });
-
   it("resolves answerers across lead, discuss, @mentions, quotes, explicit picks, and old Core", () => {
     const base = { memberIds: ["work", "study", "code"], leadId: "work", canDiscuss: true };
     expect(resolveAnswerers({ ...base, target: "auto", written: [] })).toEqual({

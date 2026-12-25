@@ -249,7 +249,6 @@ struct NativeGroupEditor: View {
     @State private var name: String
     @State private var members: [String]
     @State private var managers: [String]
-    @State private var angles: [String: String]
     @State private var chosenLead: String?
     @State private var mutation = NativeGroupMutation()
     @State private var busy = false
@@ -263,7 +262,6 @@ struct NativeGroupEditor: View {
         _name = State(initialValue: group?.name ?? "")
         _members = State(initialValue: group?.memberIds ?? [])
         _managers = State(initialValue: group?.managerIds ?? [])
-        _angles = State(initialValue: group?.rules.angles ?? [:])
         _chosenLead = State(initialValue: group?.leadId)
     }
 
@@ -302,8 +300,6 @@ struct NativeGroupEditor: View {
                 ForEach(workspace.bots) { bot in
                     GroupMemberRosterRow(
                         bot: bot,
-                        angles: $angles,
-                        canEditAngle: group?.rules.supportsAngles ?? true,
                         appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                         selected: members.contains(bot.id),
                         isLead: lead == bot.id,
@@ -326,9 +322,7 @@ struct NativeGroupEditor: View {
                     "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)),
                 ]
                 if let lead { fields["leadId"] = .string(lead) }
-                if let patch = NativeGroupRules.changes(members: members, angles: angles, original: group?.rules.angles ?? [:]) {
-                    fields["rules"] = patch
-                } else if group == nil { fields["rules"] = .null }
+                if group == nil { fields["rules"] = .null }
                 change(group == nil ? "create" : "update", fields)
             }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             groupActions

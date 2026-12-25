@@ -1,17 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
-import { Check, ChevronLeft, Plus, Shield, Upload, Users, X } from "lucide-react";
+import { Check, ChevronLeft, Plus, Upload, Users, X } from "lucide-react";
 import { plushArt } from "../../../shared/plush-art";
 import { userErrorText } from "../../lib/http-errors";
 import { api, str, type RecordRow } from "../api";
 import { plushIds, type Appearance } from "../avatars/appearance";
 import { AgentAvatar } from "./AgentAvatar";
 import { uploadCustomAvatar } from "./AvatarPicker";
-import { MemberAngleField } from "./MemberAngleField";
 import { EXTERNAL_BOT_PLATFORMS, type ExternalBotPlatform } from "../../../shared/external-bots";
 import { EXTERNAL_BOT_AVATARS } from "./external-bot-avatars";
-import { diffAngles } from "../group-discuss";
 
 export type CreateHubMode = "menu" | "bot" | "group";
+/** A group is for work that several lasting Bots follow together; with one Bot there is nothing to put together. */
+const GROUP_MIN_BOTS = 2;
 
 export interface CreateHubDialogProps {
   initialMode?: CreateHubMode;
@@ -52,8 +52,6 @@ export function CreateHubDialog({
   // Group form state
   const [groupName, setGroupName] = useState("");
   const [members, setMembers] = useState<string[]>([]);
-  const [managers, setManagers] = useState<string[]>([]);
-  const [angles, setAngles] = useState<Record<string, string>>({});
   // Shared submission state
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -142,12 +140,11 @@ export function CreateHubDialog({
     event.preventDefault();
     const trimmed = groupName.trim();
     if (busy || !trimmed) return;
-    const changedAngles = diffAngles(undefined, angles, members);
     const body = {
       name: trimmed,
       memberIds: members,
-      managerIds: managers.filter((m) => members.includes(m)),
-      rules: changedAngles ? { angles: changedAngles } : null,
+      managerIds: [],
+      rules: null,
     };
     const digest = JSON.stringify(body);
     if (groupOpKey.current?.digest !== digest) {
@@ -174,18 +171,7 @@ export function CreateHubDialog({
 
   const toggleMember = (id: string) => {
     if (busy) return;
-    setMembers((prev) => {
-      if (prev.includes(id)) {
-        setManagers((mgrs) => mgrs.filter((m) => m !== id));
-        return prev.filter((item) => item !== id);
-      }
-      return [...prev, id];
-    });
-  };
-
-  const toggleManager = (id: string) => {
-    if (busy) return;
-    setManagers((prev) => (prev.includes(id) ? prev.filter((m) => m !== id) : [...prev, id]));
+    setMembers((prev) => prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]);
   };
 
   const botTint = appearance.kind === "plush" ? plushArt[appearance.id].tint : "#4579ff";
@@ -256,7 +242,7 @@ export function CreateHubDialog({
 
         {mode === "menu" ? (
           <div className="create-hub-body" key="menu">
-            <div className="create-hub-bento">
+            <div className="create-hub-bento" data-solo={bots.length < GROUP_MIN_BOTS || undefined}>
               <button type="button" className="create-hub-tile is-bot" onClick={() => switchMode("bot")}>
                 <div className="create-hub-art" aria-hidden="true">
                   <div className="create-hub-solo">
@@ -266,7 +252,7 @@ export function CreateHubDialog({
                 <strong>创建助手</strong>
                 <span className="create-hub-sub">独立对话与记忆</span>
               </button>
-              <button type="button" className="create-hub-tile is-group" onClick={() => switchMode("group")}>
+              {bots.length < GROUP_MIN_BOTS ? null : <button type="button" className="create-hub-tile is-group" onClick={() => switchMode("group")}>
                 <div className="create-hub-art" aria-hidden="true">
                   <div className="create-hub-constellation">
                     <span className="orb o1">
@@ -281,8 +267,8 @@ export function CreateHubDialog({
                   </div>
                 </div>
                 <strong>新建群组</strong>
-                <span className="create-hub-sub">多助手协作</span>
-              </button>
+                <span className="create-hub-sub">几个 Bot 一起跟</span>
+              </button>}
             </div>
             {onConnectExternal ? (
               <div className="create-hub-external" role="group" aria-label="外部 Bot">
@@ -510,52 +496,27 @@ export function CreateHubDialog({
                   {bots.map((bot) => {
                     const id = str(bot.id);
                     const selected = members.includes(id);
-                    const isManager = selected && managers.includes(id);
                     return (
-                      <div key={id} className={`create-hub-roster-item${selected ? " is-selected" : ""}`}>
-                        <div
-                          className={`create-hub-roster-row${selected ? " is-selected" : ""}`}
-                          role="checkbox"
-                          aria-checked={selected}
-                          tabIndex={0}
-                          onClick={() => toggleMember(id)}
-                          onKeyDown={(event) => {
-                            if (event.target !== event.currentTarget) return;
-                            if (event.key === " " || event.key === "Enter") {
-                              event.preventDefault();
-                              toggleMember(id);
-                            }
-                          }}
-                        >
-                          <span className="create-hub-check" aria-hidden="true">
-                            {selected ? <Check size={12} strokeWidth={3} /> : null}
-                          </span>
-                          <AgentAvatar bot={bot} allBots={bots} size={34} />
-                          <span className="create-hub-roster-name">{str(bot.name)}</span>
-                          {selected ? (
-                            <button
-                              type="button"
-                              className={`create-hub-mgr-chip${isManager ? " is-on" : ""}`}
-                              aria-pressed={isManager}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                toggleManager(id);
-                              }}
-                            >
-                              <Shield size={11} />
-                              <span>{isManager ? "管理员" : "管理"}</span>
-                            </button>
-                          ) : null}
-                        </div>
-                        {selected ? (
-                          <MemberAngleField
-                            bot={bot}
-                            value={angles[id] ?? ""}
-                            disabled={saving}
-                            variant="hub"
-                            onChange={(next) => setAngles((current) => ({ ...current, [id]: next }))}
-                          />
-                        ) : null}
+                      <div
+                        key={id}
+                        className={`create-hub-roster-row${selected ? " is-selected" : ""}`}
+                        role="checkbox"
+                        aria-checked={selected}
+                        tabIndex={0}
+                        onClick={() => toggleMember(id)}
+                        onKeyDown={(event) => {
+                          if (event.target !== event.currentTarget) return;
+                          if (event.key === " " || event.key === "Enter") {
+                            event.preventDefault();
+                            toggleMember(id);
+                          }
+                        }}
+                      >
+                        <span className="create-hub-check" aria-hidden="true">
+                          {selected ? <Check size={12} strokeWidth={3} /> : null}
+                        </span>
+                        <AgentAvatar bot={bot} allBots={bots} size={34} />
+                        <span className="create-hub-roster-name">{str(bot.name)}</span>
                       </div>
                     );
                   })}

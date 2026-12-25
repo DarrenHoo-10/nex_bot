@@ -28,22 +28,9 @@ final class GroupDiscussionTests: XCTestCase {
         XCTAssertTrue(plan(.member("a"), quote: "a").mentions.isEmpty)
     }
 
-    func testAngles() {
-        XCTAssertEqual(NativeGroupRules.firstSentence("  做产品。第二句"), "做产品")
-        XCTAssertEqual(NativeGroupRules.firstSentence("A v1.2 idea. Next."), "A v1.2 idea")
-        XCTAssertEqual(NativeGroupRules.limitAngle(String(repeating: "💡", count: 45)).count, 40)
-        let old = ["lead": "依据", "a": "预算"]
-        XCTAssertNil(NativeGroupRules.changes(members: ["lead", "a"], angles: old, original: old))
-        let changes = NativeGroupRules.changes(members: ["lead", "a", "b"],
-                                               angles: ["lead": "依据", "a": " ", "b": " 进度 ", "gone": "忽略"],
-                                               original: old)
-        XCTAssertEqual(changes, .object(["angles": .object(["a": "", "b": "进度"])]))
-    }
-
-    private func history(angles: JSONValue? = .object([:]), discuss: JSONValue? = "opinion", part: JSONValue? = "summary",
+    private func history(discuss: JSONValue? = "opinion", part: JSONValue? = "summary",
                          canDiscuss: JSONValue? = true, archived: Bool = false, speaker: JSONValue = "a", deliveries: [Row] = []) throws -> NativeGroupHistory {
-        var rules: Row = ["instructions": "", "minimum": 0.7, "margin": 0.1, "history": 8]
-        rules["angles"] = angles
+        let rules: Row = ["instructions": "", "minimum": 0.7, "margin": 0.1, "history": 8]
         let group: Row = [
             "id": "g", "name": "G", "preview": "", "memberIds": .array(["lead", "a", "b"]),
             "managerIds": .array([]), "leadId": "lead", "rules": .object(rules), "inheritsRules": true,
@@ -72,27 +59,25 @@ final class GroupDiscussionTests: XCTestCase {
     }
 
     func testOlderAndFutureFieldsAreHarmless() throws {
-        let old = try history(angles: nil, discuss: nil, part: nil, canDiscuss: nil)
+        let old = try history(discuss: nil, part: nil, canDiscuss: nil)
         XCTAssertFalse(old.canDiscuss)
         XCTAssertNil(old.latestSummary())
         XCTAssertTrue(old.activeRounds().isEmpty)
-        let unknown = try history(angles: .array([]), discuss: 42, part: "review")
-        XCTAssertTrue(unknown.group.rules.angles.isEmpty)
+        let unknown = try history(discuss: 42, part: "review")
         XCTAssertNil(unknown.messages.first?.discuss)
         XCTAssertNil(unknown.messages.last?.part)
-        let mixed = try history(angles: .object(["a": "预算", "b": .bool(false)]), part: "respond")
-        XCTAssertEqual(mixed.group.rules.angles, ["a": "预算"])
+        let mixed = try history(part: "respond")
         XCTAssertEqual(mixed.messages.last?.part, .respond)
     }
 
     func testOnlyExplicitTrueAllowsDiscussionAndAnotherRound() throws {
-        let available = try history(angles: nil, canDiscuss: true)
+        let available = try history(canDiscuss: true)
         XCTAssertTrue(available.canDiscuss)
         XCTAssertEqual(available.latestSummary()?.canRespond, true)
 
         let unavailable: [JSONValue?] = [nil, false, .null, "true", 1]
         for flag in unavailable {
-            let page = try history(angles: .object(["a": "预算"]), canDiscuss: flag)
+            let page = try history(canDiscuss: flag)
             XCTAssertFalse(page.canDiscuss)
             let summary = try XCTUnwrap(page.latestSummary())
             XCTAssertEqual(summary.id, "end")

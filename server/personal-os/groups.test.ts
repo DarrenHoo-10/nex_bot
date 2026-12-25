@@ -67,7 +67,7 @@ const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
 describe("owner group discussions", () => {
   function discussion() {
     const f = fixture(), groupId = f.groupId, c = f.store.createBot("工程", "评估工期。兼顾部署。");
-    f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, c], rules: { angles: { [f.a]: "核对证据" } } });
+    f.mutate("update", { groupId, version: 1, memberIds: [f.b, f.a, c] });
     const ask = (fields: Record<string, unknown> = {}) =>
       f.mutate("send", { groupId, content: "试试周报？", discuss: "opinion", ...fields });
     const again = (quoteId: string) => ask({ quoteId, content: "再碰一轮", discuss: "respond" });
@@ -102,25 +102,15 @@ describe("owner group discussions", () => {
     expect(() => f.ask()).toThrow(/归档/);
   });
 
-  it("keeps sparse overrides, validates membership and falls back to the first sentence", async () => {
+  it("asks every member to speak from what it is and has done, without assigning parts", async () => {
     const f = discussion(), groupId = f.groupId;
-    const patch = (angles: unknown, version = 2) => f.mutate("update", { groupId, version, rules: { angles } });
-    const stored = () => JSON.parse(String(f.store.get("SELECT rules FROM native_groups WHERE id=?", groupId)!.rules));
-    expect(stored()).toEqual({ angles: { [f.a]: "核对证据" } });
-    for (const angles of [[], null, { stranger: "用户" }, { [f.c]: 42 }, { [f.c]: "字".repeat(41) }])
-      expect(() => patch(angles)).toThrow();
-    patch({ [f.c]: "算成本" });
-    expect(stored().angles).toEqual({ [f.a]: "核对证据", [f.c]: "算成本" });
-    patch({ [f.c]: "" }, 3);
     f.mutate("update-defaults", { version: 1, rules: { history: 17, instructions: "继续继承" } });
     expect(f.history().group).toMatchObject({ inheritsRules: true, rules: { history: 17, instructions: "继续继承" } });
     const round = f.ask();
     await drain();
-    expect(f.service.prompt(f.deliveryTask(round.id, f.c))).toContain("只从「评估工期」");
-    expect(f.service.prompt(f.deliveryTask(round.id, f.a))).toContain("只从「核对证据」");
-    f.mutate("update", { groupId, version: 4, memberIds: [f.b, f.c] });
-    expect(stored()).toEqual({});
-    expect(f.history().group.rules.angles).toEqual({});
+    for (const bot of [f.a, f.c]) expect(f.service.prompt(f.deliveryTask(round.id, bot))).toContain("结合你自己的介绍和做过的事，独立给一条意见");
+    expect(f.service.prompt(f.deliveryTask(round.id, f.c))).toContain("评估工期");
+    expect(f.store.get("SELECT rules FROM native_groups WHERE id=?", groupId)!.rules).toBe("{}");
   });
 
   it("uses only explicit mentions, rejects invalid requests and never turns an ordinary quote into a round", () => {

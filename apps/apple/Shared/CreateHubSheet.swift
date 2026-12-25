@@ -41,8 +41,6 @@ struct CreateHubSheet: View {
     // Group draft
     @State private var groupName = ""
     @State private var members: [String] = []
-    @State private var managers: [String] = []
-    @State private var angles: [String: String] = [:]
     @State private var groupMutation = NativeGroupMutation()
     // Shared status
     @State private var saving = false
@@ -272,22 +270,25 @@ struct CreateHubSheet: View {
                 switchMode(.bot)
             }
 
-            entryTile(
-                title: "新建群组",
-                subtitle: "多助手协作",
-                tint: Color(hex: 0x23C590)
-            ) {
-                ZStack {
-                    AgentAvatar(appearance: .plush(.apricot), size: 52)
-                        .offset(x: -26, y: 4)
-                    AgentAvatar(appearance: .plush(.iris), size: 52)
-                        .offset(x: 26, y: 4)
-                    AgentAvatar(appearance: .plush(.green), size: 62, animated: !reduceMotion)
-                        .offset(y: -4)
+            // A group is for work that several lasting Bots follow together.
+            if workspace.bots.count >= 2 {
+                entryTile(
+                    title: "新建群组",
+                    subtitle: "几个 Bot 一起跟",
+                    tint: Color(hex: 0x23C590)
+                ) {
+                    ZStack {
+                        AgentAvatar(appearance: .plush(.apricot), size: 52)
+                            .offset(x: -26, y: 4)
+                        AgentAvatar(appearance: .plush(.iris), size: 52)
+                            .offset(x: 26, y: 4)
+                        AgentAvatar(appearance: .plush(.green), size: 62, animated: !reduceMotion)
+                            .offset(y: -4)
+                    }
+                    .frame(width: 112, height: 80)
+                } action: {
+                    switchMode(.group)
                 }
-                .frame(width: 112, height: 80)
-            } action: {
-                switchMode(.group)
             }
         }
         .padding(.horizontal, 18)
@@ -634,13 +635,10 @@ struct CreateHubSheet: View {
                         ForEach(workspace.bots) { bot in
                             GroupMemberRosterRow(
                                 bot: bot,
-                                angles: $angles,
                                 appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                                 selected: members.contains(bot.id),
-                                isManager: members.contains(bot.id) && managers.contains(bot.id),
                                 disabled: busy,
-                                onToggleMember: { toggleMember(bot.id) },
-                                onToggleManager: { toggleManager(bot.id) }
+                                onToggleMember: { toggleMember(bot.id) }
                             )
                         }
                         if workspace.bots.isEmpty {
@@ -713,17 +711,8 @@ struct CreateHubSheet: View {
     private func toggleMember(_ id: String) {
         if let idx = members.firstIndex(of: id) {
             members.remove(at: idx)
-            managers.removeAll { $0 == id }
         } else {
             members.append(id)
-        }
-    }
-
-    private func toggleManager(_ id: String) {
-        if let idx = managers.firstIndex(of: id) {
-            managers.remove(at: idx)
-        } else {
-            managers.append(id)
         }
     }
 
@@ -771,8 +760,8 @@ struct CreateHubSheet: View {
         let fields: GroupFields = [
             "name": .string(String(trimmed.prefix(100))),
             "memberIds": .array(members.map(JSONValue.string)),
-            "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)),
-            "rules": NativeGroupRules.changes(members: members, angles: angles) ?? .null,
+            "managerIds": .array([]),
+            "rules": .null,
         ]
         let request = groupMutation.body("create", fields)
         do {
@@ -788,54 +777,17 @@ struct CreateHubSheet: View {
 /// Shared unified member + inline admin shield row used by CreateHubSheet and NativeGroupEditor.
 struct GroupMemberRosterRow: View {
     let bot: Bot
-    @Binding var angles: [String: String]
-    var canEditAngle = true
-    @FocusState private var editingAngle: Bool
     let appearance: AgentAppearance
     let selected: Bool
     var isLead = false
-    let isManager: Bool
+    var isManager = false
     var disabled = false
     var onLead: (() -> Void)?
     let onToggleMember: () -> Void
-    let onToggleManager: () -> Void
+    /// Left out while creating: a new group needs a name and members, nothing else.
+    var onToggleManager: (() -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            member
-            if selected && canEditAngle { angleField.padding(.leading, 30) }
-        }
-        .padding(.vertical, 4)
-    }
-
-    private var angleField: some View {
-        let example = bot.groupAngle
-        let angle = Binding(get: { angles[bot.id] ?? "" }, set: { angles[bot.id] = NativeGroupRules.limitAngle($0) })
-        return VStack(alignment: .leading, spacing: 4) {
-            TextField(example.isEmpty ? "从哪个角度看" : example, text: angle)
-                .focused($editingAngle)
-                .textFieldStyle(.plain)
-                .font(Theme.font(14)).lineLimit(1)
-                .padding(.horizontal, 10).frame(minHeight: 36)
-                .background(Theme.inset, in: RoundedRectangle(cornerRadius: 10))
-                .chatHitTarget()
-                .accessibilityLabel("\(bot.name) 从哪个角度看")
-            if editingAngle && angle.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                CollaborationFlow {
-                    ForEach(NativeGroupRules.angleIdeas, id: \.self) { idea in
-                        Button { angle.wrappedValue = idea } label: {
-                            Text(idea).font(Theme.font(13)).foregroundStyle(Theme.foreground)
-                                .padding(.horizontal, 10).padding(.vertical, 7)
-                                .background(Theme.brandSoft, in: Capsule()).chatHitTarget()
-                        }.buttonStyle(TonePressStyle(.button))
-                    }
-                }
-            }
-        }
-        .disabled(disabled)
-    }
-
-    private var member: some View {
         HStack(spacing: 8) {
             Button(action: onToggleMember) {
                 HStack(spacing: 10) {
@@ -867,8 +819,10 @@ struct GroupMemberRosterRow: View {
                     chip("负责", on: isLead, action: onLead)
                         .accessibilityLabel(isLead ? "\(bot.name)，负责" : "由\(bot.name)负责")
                 }
-                chip(isManager ? "管理员" : "管理", symbol: "shield", on: isManager, action: onToggleManager)
-                    .accessibilityLabel(isManager ? "取消\(bot.name)管理员权限" : "设为管理员")
+                if let onToggleManager {
+                    chip(isManager ? "管理员" : "管理", symbol: "shield", on: isManager, action: onToggleManager)
+                        .accessibilityLabel(isManager ? "取消\(bot.name)管理员权限" : "设为管理员")
+                }
             }
         }
         .frame(minHeight: 44)

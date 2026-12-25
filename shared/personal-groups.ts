@@ -14,12 +14,7 @@ export interface GroupRules {
   minimum: number;
   margin: number;
   history: number;
-  /** From which side each member looks at an idea in this group, by Bot ID. A member without one goes by its own description. */
-  angles?: Record<string, string>;
 }
-export const GROUP_ANGLE_MAX = 40;
-/** Ready-made angles to tap. They only fill the field: no Bot is created or changed. */
-export const GROUP_ANGLE_IDEAS = ["有没有依据", "做不做得到，要多久", "替用户想", "专挑毛病", "算算值不值"] as const;
 
 /** `discuss` on `POST /api/groups/send`, owner only. Every member but the lead says one thing on its own, or only the
  * mentioned ones, then the lead sums up. `respond` asks the same members to answer each other and quotes the summary. */
