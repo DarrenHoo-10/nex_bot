@@ -71,6 +71,18 @@ describe("group discuss helpers", () => {
       mentions: ["study", "code"],
       displayIds: ["study", "code"],
     });
+    // The lead only closes: named with others it stays silent, named alone it gets a plain question.
+    expect(resolveAnswerers({ ...base, target: "all", written: ["work", "code"] })).toEqual({
+      mode: "members",
+      discuss: "opinion",
+      mentions: ["code"],
+      displayIds: ["code"],
+    });
+    expect(resolveAnswerers({ ...base, target: "all", written: ["work"] })).toEqual({
+      mode: "members",
+      mentions: ["work"],
+      displayIds: ["work"],
+    });
     // Old Core or canDiscuss=false falls back to lead and never emits discuss.
     expect(resolveAnswerers({ ...base, canDiscuss: false, target: "all", written: [] })).toEqual({
       mode: "members",
@@ -163,6 +175,8 @@ describe("group discuss helpers", () => {
       canRespond: false,
       handoffIds: ["study", "code", "ux", "work"],
     });
+    // Nobody but the new lead is left from the first round.
+    expect(summaryActionState({ ...base, memberIds: ["study", "ux"], leadId: "study" })?.canRespond).toBe(false);
     // Round 2 summary has no 再碰一轮.
     const round2: GroupMessage[] = [
       ...round1,

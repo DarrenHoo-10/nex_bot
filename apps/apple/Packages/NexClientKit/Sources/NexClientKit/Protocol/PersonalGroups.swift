@@ -153,7 +153,9 @@ public struct NativeGroupHistory: Decodable, Equatable, Sendable {
               let owner = messages.last(where: { $0.senderId == nil }),
               owner.rootId == root, owner.seq < summary.seq, let kind = owner.discuss,
               !deliveries.contains(where: { $0.rootId == root && $0.open }) else { return nil }
-        return (summary.id, kind == .opinion && canDiscuss)
+        let speakers = Set(messages.filter { $0.rootId == root && $0.part == .opinion }.compactMap(\.senderId))
+        let canSpeak = group.memberIds.contains { $0 != group.leadId && speakers.contains($0) }
+        return (summary.id, kind == .opinion && canDiscuss && canSpeak)
     }
 
     public struct Round: Identifiable, Sendable {
@@ -190,15 +192,17 @@ public enum GroupAnswer: Hashable, Sendable {
     /// The menu label and the request use the same routing. Only explicit picks and
     /// written mentions become @s. Core resolves a quote and the default lead itself.
     public func plan(members: [String], lead: String?, written: [String], quoted: String?) -> Plan {
-        if self == .everyone {
-            let speakers = written.isEmpty ? members.filter { $0 != lead } : written
-            return Plan(responders: speakers, mentions: written, discuss: .opinion)
+        // The lead closes a round and never opens one. Naming only the lead is a plain question.
+        let named = written.filter { $0 != lead }
+        if self == .everyone, written.isEmpty || !named.isEmpty {
+            return Plan(responders: named.isEmpty ? members.filter { $0 != lead } : named, mentions: named, discuss: .opinion)
         }
         if !written.isEmpty { return Plan(responders: written, mentions: written, discuss: nil) }
-        if let quoted, members.contains(quoted) { return Plan(responders: [quoted], mentions: [], discuss: nil) }
+        let quoted = quoted.flatMap { members.contains($0) ? $0 : nil }
         if case .member(let id) = self, members.contains(id) {
-            return Plan(responders: [id], mentions: id == lead ? [] : [id], discuss: nil)
+            return Plan(responders: [id], mentions: id == (quoted ?? lead) ? [] : [id], discuss: nil)
         }
+        if let quoted { return Plan(responders: [quoted], mentions: [], discuss: nil) }
         return Plan(responders: members.filter { $0 == lead }, mentions: [], discuss: nil)
     }
 }

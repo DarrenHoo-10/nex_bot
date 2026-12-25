@@ -80,10 +80,10 @@ export function resolveAnswerers(input: {
   const target: WhoTarget = input.target === "all" && !allowDiscuss ? "auto" : input.target;
 
   if (target === "all") {
-    if (written.length) {
-      return { mode: "members", discuss: "opinion", mentions: written, displayIds: written };
-    }
-    return { mode: "all", discuss: "opinion", mentions: [], displayIds: [...input.memberIds] };
+    // The lead closes a round and never opens one. Naming only the lead is a plain question.
+    const speakers = written.filter((id) => id !== validLead);
+    if (speakers.length) return { mode: "members", discuss: "opinion", mentions: speakers, displayIds: speakers };
+    if (!written.length) return { mode: "all", discuss: "opinion", mentions: [], displayIds: [...input.memberIds] };
   }
   if (written.length) {
     return { mode: "members", mentions: written, displayIds: written };
@@ -148,10 +148,11 @@ export function summaryActionState(input: {
     input.deliveries.some((d) => d.rootId === summary.rootId && d.stage === "respond");
   const alreadyResponded = input.messages.some((m) => m.quoteId === summary.id && m.discuss === "respond");
   const memberSet = new Set(input.memberIds);
+  const canSpeak = (id: string) => memberSet.has(id) && id !== input.leadId;
   const opinionDeliveries = input.deliveries.filter((d) => d.rootId === summary.rootId && d.stage === "opinion");
   const hasActiveSpeaker = opinionDeliveries.length > 0
-    ? opinionDeliveries.some((d) => d.status === "done" && memberSet.has(d.botId))
-    : input.messages.some((m) => m.rootId === summary.rootId && m.part === "opinion" && !!m.senderId && memberSet.has(m.senderId));
+    ? opinionDeliveries.some((d) => d.status === "done" && canSpeak(d.botId))
+    : input.messages.some((m) => m.rootId === summary.rootId && m.part === "opinion" && !!m.senderId && canSpeak(m.senderId));
   const canRespond = input.canDiscuss === true && !isSecondRound && !alreadyResponded && hasActiveSpeaker;
 
   const others = input.memberIds.filter((id) => id !== input.leadId);

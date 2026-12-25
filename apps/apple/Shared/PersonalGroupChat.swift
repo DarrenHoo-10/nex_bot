@@ -481,7 +481,8 @@ struct NativeGroupPanel: View {
                 return
             }
             fields["mentions"] = .array([.string(member)])
-            fields["content"] = "就按这个做，做完告诉我"
+            fields["content"] = .string("@\(name(member)) 就按这个做，做完告诉我")
+            fields["assign"] = true
         } else {
             guard summary.canRespond else { return }
             fields["discuss"] = .string(GroupDiscuss.respond.rawValue)
@@ -847,7 +848,6 @@ struct NativeGroupPanel: View {
         Binding(get: { selected }, set: { _ in
             // An open native menu can deliver a selection from an older snapshot.
             answer = value.resolved(canDiscuss: history?.canDiscuss == true)
-            reply = nil
             composerFocused = true
         })
     }

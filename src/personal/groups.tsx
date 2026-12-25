@@ -159,7 +159,7 @@ function GroupEditor({
                       </button>
                     ) : null}
                   </div>
-                  {selected ? (
+                  {selected && (!group || group.rules.angles) ? (
                     <MemberAngleField
                       bot={bot}
                       value={angles[id] ?? ""}

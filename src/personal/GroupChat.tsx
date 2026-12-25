@@ -366,7 +366,9 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
     deliver(item);
   };
   const sendSummaryAction = async (body: Input) => {
-    await groupApi<{ id: string }>("send", { ...body, groupId: id });
+    // Refresh on refusal too: another device may have moved this round on.
+    try { await groupApi<{ id: string }>("send", { ...body, groupId: id }); }
+    catch (failure) { refreshGroups(); throw failure; }
     newest();
     setSendPin((n) => n + 1);
     refreshGroups();
@@ -648,6 +650,7 @@ function SummaryActions({ summary, plan, bots, botOf, nameOf, onSendAction }: {
     content: handoffContent(nameOf(botId)),
     mentions: [botId],
     quoteId: summary.id,
+    assign: true,
   });
   const respond = () => void run("respond", {
     content: RESPOND_MESSAGE,

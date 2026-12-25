@@ -19,6 +19,13 @@ final class GroupDiscussionTests: XCTestCase {
         XCTAssertEqual(plan(.everyone, written: ["b"]).mentions, ["b"])
         XCTAssertEqual(plan(.everyone, written: ["b"]).responders, ["b"])
         XCTAssertNil(plan(.automatic).discuss)
+        XCTAssertEqual(plan(.everyone, written: ["lead", "b"]).responders, ["b"])
+        XCTAssertEqual(plan(.everyone, written: ["lead", "b"]).mentions, ["b"])
+        XCTAssertNil(plan(.everyone, written: ["lead"]).discuss)
+        XCTAssertEqual(plan(.everyone, written: ["lead"]).responders, ["lead"])
+        XCTAssertEqual(plan(.member("b"), quote: "a").mentions, ["b"])
+        XCTAssertEqual(plan(.member("lead"), quote: "a").mentions, ["lead"])
+        XCTAssertTrue(plan(.member("a"), quote: "a").mentions.isEmpty)
     }
 
     func testAngles() {
@@ -34,7 +41,7 @@ final class GroupDiscussionTests: XCTestCase {
     }
 
     private func history(angles: JSONValue? = .object([:]), discuss: JSONValue? = "opinion", part: JSONValue? = "summary",
-                         canDiscuss: JSONValue? = true, archived: Bool = false, deliveries: [Row] = []) throws -> NativeGroupHistory {
+                         canDiscuss: JSONValue? = true, archived: Bool = false, speaker: JSONValue = "a", deliveries: [Row] = []) throws -> NativeGroupHistory {
         var rules: Row = ["instructions": "", "minimum": 0.7, "margin": 0.1, "history": 8]
         rules["angles"] = angles
         let group: Row = [
@@ -46,12 +53,18 @@ final class GroupDiscussionTests: XCTestCase {
                           "note": "", "mentions": .array([]), "files": .array([])]
         var reply = owner
         owner["discuss"] = discuss
+        var opinion = owner
+        opinion["discuss"] = nil
+        opinion["senderId"] = speaker
+        opinion["id"] = "say"
+        opinion["seq"] = 2
+        opinion["part"] = "opinion"
         reply["senderId"] = "lead"
         reply["id"] = "end"
-        reply["seq"] = 2
+        reply["seq"] = 3
         reply["part"] = part
         var page: Row = [
-            "group": .object(group), "messages": .array([.object(owner), .object(reply)]),
+            "group": .object(group), "messages": .array([.object(owner), .object(opinion), .object(reply)]),
             "deliveries": .array(deliveries.map(JSONValue.object)), "hasMore": false, "manualOnly": false,
         ]
         page["canDiscuss"] = canDiscuss
@@ -104,6 +117,8 @@ final class GroupDiscussionTests: XCTestCase {
         XCTAssertEqual(first.latestSummary()?.id, "end")
         XCTAssertEqual(first.latestSummary()?.canRespond, true)
         XCTAssertEqual(try history(discuss: "respond").latestSummary()?.canRespond, false)
+        XCTAssertEqual(try history(speaker: "departed").latestSummary()?.canRespond, false)
+        XCTAssertEqual(try history(speaker: "lead").latestSummary()?.canRespond, false)
         XCTAssertNil(try history(archived: true).latestSummary())
         XCTAssertNil(try history(deliveries: [delivery("a", "running")]).latestSummary())
         first.messages.append(.init(sending: "later", content: "下一条", quoteId: nil, mentions: [], files: [], discuss: nil))

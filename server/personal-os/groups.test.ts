@@ -128,6 +128,9 @@ describe("owner group discussions", () => {
     const fields = { mentions: [f.c, f.c], clientId };
     expect(f.ask(fields)).toEqual(f.ask(fields));
     expect(f.history().deliveries.map(d => [d.stage, d.botId])).toEqual([["opinion", f.c], ["summary", f.b]]);
+    f.ask({ mentions: [f.b, f.a] });
+    expect(f.history().deliveries.slice(2).map(d => [d.stage, d.botId])).toEqual([["opinion", f.a], ["summary", f.b]]);
+    expect(() => f.ask({ mentions: [f.b] })).toThrow(/发言成员/);
     expect(() => f.ask({ discuss: "invented" })).toThrow();
     expect(() => f.ask({ mentions: ["left"] })).toThrow();
     expect(() => f.again(f.send("普通消息").id)).toThrow();
@@ -186,6 +189,13 @@ describe("owner group discussions", () => {
     f.finish(f.summary(second.id), "试用一周");
     expect(() => f.again(f.history().messages.at(-1)!.id)).toThrow();
     expect(f.history().deliveries.filter(d => d.stage === "summary")).toHaveLength(2);
+    const last = f.history().messages.at(-1)!;
+    const assign = (bot: string, quoteId = last.id) =>
+      f.mutate("send", { groupId, quoteId, content: "就按这个做，做完告诉我", mentions: [bot], assign: true });
+    const taken = assign(f.a);
+    expect(assign(f.a)).toEqual(taken);
+    expect(() => assign(f.c)).toThrow(/已经有后续/);
+    expect(() => assign(f.c, closing.id)).toThrow(/已经有后续/);
     const job = f.mutate("send", { groupId, quoteId: closing.id, content: "就按这个做，做完告诉我", mentions: [f.c] });
     await drain();
     const assigned = f.deliveryTask(job.id, f.c);
@@ -228,6 +238,8 @@ describe("owner group discussions", () => {
     expect(() => f.again(closing)).toThrow(/发言成员/);
     const newcomer = f.store.createBot("新成员");
     f.mutate("update", { groupId, version: f.history().group.version, memberIds: [f.a, newcomer] });
+    expect(() => f.again(closing)).toThrow(/发言成员/);
+    f.mutate("update", { groupId, version: f.history().group.version, memberIds: [f.a, newcomer], leadId: newcomer });
     const second = f.again(closing);
     await drain();
     expect(f.deliveryTask(second.id, f.c)).toBe("");
@@ -253,6 +265,19 @@ describe("owner group discussions", () => {
     expect(f.summary(round.id)).not.toBe(old);
     f.finish(f.summary(round.id), "收到");
     expect(f.history().messages.filter(m => m.part === "summary").map(m => m.content)).toEqual(["收到"]);
+  });
+
+  it("refuses to retry a speaker who left, also when nobody can close the round", async () => {
+    const f = discussion(), groupId = f.groupId, round = f.ask({ mentions: [f.a] });
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "失败", "failed");
+    await drain();
+    const retry = () => f.mutate("retry", { groupId, messageId: round.id, deliveryId: f.history().deliveries[0].id });
+    f.mutate("update", { groupId, version: 2, memberIds: [f.b, f.c] });
+    expect(retry).toThrow(/已离群/);
+    f.mutate("update", { groupId, version: 3, memberIds: [] });
+    expect(retry).toThrow(/已离群/);
+    expect(f.history().deliveries.map(d => d.status)).toEqual(["failed", "stopped"]);
   });
 
   it.each(["stop", "archive"])("does not resume after %s", async action => {

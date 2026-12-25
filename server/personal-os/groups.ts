@@ -758,6 +758,14 @@ export class GroupChats {
       quote, group, this.joined(group, actor.bot),
     ) : undefined;
     if (quote && !quoted) throw new Error("引用消息不在本群");
+    if (input.assign === true && !actor.bot && quoted) {
+      // Every device offers 「交给」 under the latest summary; only the first tap may start work.
+      const later = this.store.get(`SELECT id,root_id,quote_id,mentions FROM group_messages
+        WHERE group_id=? AND sender_id IS NULL AND deleted_at IS NULL AND seq>? ORDER BY seq LIMIT 1`, group, quoted.seq);
+      if (later?.quote_id === quote && later.mentions === JSON.stringify(mentions))
+        return { id: String(later.id), rootId: String(later.root_id) };
+      if (later) throw new IdentityError(409, "这条收尾已经有后续了，请看最新消息");
+    }
     const members = this.members(group);
     const room = this.store.get("SELECT lead_bot_id,archived FROM native_groups WHERE id=?", group)!;
     const lead = this.lead(members, room.lead_bot_id);
@@ -786,12 +794,11 @@ export class GroupChats {
       const activeIds = members.map(m => String(m.id));
       const blocker = this.discussionBlocker(!!room.archived, lead, activeIds);
       if (blocker) throw new Error(blocker);
-      if (discuss === "respond" || !mentions.length) {
-        const selected = discuss === "respond" ? targets : activeIds.filter(bot => bot !== lead);
-        targets = selected.filter(bot => this.canSpeak(bot));
-      } else if (mentions.some(bot => !activeIds.includes(bot) || !this.canSpeak(bot))) {
+      // The lead only closes a round, even when named or promoted since the first one.
+      const selected = (discuss === "respond" || mentions.length ? targets : activeIds).filter(bot => bot !== lead);
+      if (discuss === "opinion" && mentions.length && selected.some(bot => !activeIds.includes(bot) || !this.canSpeak(bot)))
         throw new IdentityError(409, "被点名的助手已离群或暂不可用，请重新选择");
-      }
+      targets = selected.filter(bot => this.canSpeak(bot));
       if (!targets.length) throw new Error("至少需要一位可用的发言成员");
       summary = lead;
     } else this.candidates(group, summary ? [...targets, summary] : targets);
@@ -1084,6 +1091,10 @@ export class GroupChats {
         if (!d) throw new Error("仅可继续已暂停的回复");
         this.runtime.resume(String(d.task_id));
       } else if (op === "retry") {
+        const members = this.members(group);
+        const failed = this.store.get("SELECT bot_id FROM group_deliveries WHERE id=? AND message_id=? AND status='failed'",
+          text(input.deliveryId, 100), message.id);
+        if (failed && !members.some(member => member.id === failed.bot_id)) throw new IdentityError(409, "这位助手已离群，不能重试");
         const result = this.store.run(
           "UPDATE group_deliveries SET status='queued',attempt=attempt+1,task_id=NULL,detail='' WHERE id=? AND message_id=? AND status='failed'",
           text(input.deliveryId, 100),
@@ -1091,8 +1102,8 @@ export class GroupChats {
         );
         if (!result.changes) throw new Error("该投递不能重试");
         if (message.route === "discuss") this.store.run(`UPDATE group_deliveries SET status='waiting',detail='',
-          bot_id=(SELECT lead_bot_id FROM native_groups WHERE id=?)
-          WHERE message_id=? AND stage='summary' AND status='stopped' AND detail=?`, group, message.id, noOpinions);
+          bot_id=? WHERE message_id=? AND stage='summary' AND status='stopped' AND detail=?`,
+          this.lead(members, this.store.get("SELECT lead_bot_id FROM native_groups WHERE id=?", group)!.lead_bot_id), message.id, noOpinions);
       } else if (op === "summarize") {
         if (
           !this.store.get(
