@@ -31,6 +31,7 @@ import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { isHumanSendActor, type CliInputGuard } from "./attention.ts";
 import { CORE_REQUEST_PREFIX, CliOpError, gitChanges, isDirectoryTrust, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
 import { LEADING_BOT_SENDER_HEADER, prependBotSenderHeader } from "./sender-label.ts";
+import { askForShots, collectShots, mergeShots, shotIds, SHOTS_AGAIN, splitShots, storedShots } from "./dispatch-shots.ts";
 import { UNCLAIMED_TEAM_RUN } from "./team-links.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX, type ApproveVerdict } from "./tool-args.ts";
 
@@ -70,6 +71,8 @@ export interface BotLinkHooks {
   inputGuard?: CliInputGuard;
   groupResult?(row: Row): void;
   withdrawGroupResult?(dispatchId: string): void;
+  /** Keeps a picture a session took; it is swept unless the dispatch it belongs to is saved with it. */
+  storeImage?(deviceId: string, bytes: Buffer): Promise<{ path: string }>;
   /** AgentModule.systemInput: a deduplicated system input that wakes the Agent in a conversation. */
   systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId?: string, display?: string): { taskId: string; conversationId: string } | null;
   /** Returns or creates the Agent's open main conversation (AgentModule.mainConversation). */
@@ -236,11 +239,13 @@ export function dispatchWakeText(row: Row, facts = ""): string {
   const checkLines = !checks.length ? [] : checks.every((check) => check.ok)
     ? ["自动检查：全部通过"] : ["自动检查：", ...checks.map(dispatchCheckLine)];
   const reply = String(row.result_text ?? "").trim();
+  const shots = storedShots(row.shots_json).filter((shot) => shot.at === Number(row.sent_at));
   return [
     `Agent 会话「${String(row.title)}」这一轮已结束（${reason}）。`,
     `会话 key：${String(row.session_key)}`,
     ...(row.id ? [`验收时传 dispatchId：${String(row.id)}`] : []),
     ...(facts ? [`Core 记录：${facts}`] : []),
+    ...(shots.length ? [`画面：${shots.map((shot) => shot.name).join("、")}，用户在派活卡片上能直接看到${shots.some((shot) => shot.before && shot.after) ? "之前和现在" : "现在的样子"}，告诉用户看卡片就行，不用描述长相。`] : []),
     "完成标准：",
     ...(criteria.length ? criteria.map((item) => `- ${item}`) : ["未填写"]),
     ...checkLines,
@@ -938,7 +943,8 @@ export class BotLinks {
         return { kind: "accepted" as const, dispatchId };
       }
       if (verdict === "rework") {
-        return this.prepareRework(row, text);
+        const body = row.shots_json ? askForShots(text, SHOTS_AGAIN) : text;
+        return { ...this.prepareRework(row, body), text: body };
       }
       const question = cut(text, REVIEW_QUESTION_MAX);
       const options = args.options === undefined ? null : JSON.stringify(askOptions(args.options));
@@ -961,7 +967,7 @@ export class BotLinks {
     }
     if (prepared.kind === "rework") {
       this.clearTimer(prepared.dispatchId);
-      try { await deliver(text); }
+      try { await deliver(prepared.text); }
       catch (error) {
         if (!(error instanceof CliOpError && error.code === "unknown")) this.restore(prepared.row, prepared.written);
         this.hooks.changed("dispatch");
@@ -1848,15 +1854,30 @@ export class BotLinks {
     return skip("设备未返回有效检查结果");
   }
 
+  private async pictures(key: string, entries: ReturnType<typeof splitShots>["entries"], sentAt: number) {
+    const deviceId = parseCliKey(key)?.deviceId, store = this.hooks.storeImage;
+    if (!entries.length || !deviceId || !store) return { shots: [], missed: entries.length };
+    return collectShots(entries, { read: (path, maxBytes) => this.hub.file(ACTOR, key, path, { maxBytes }), store: (bytes) => store(deviceId, bytes) }, sentAt, this.clock);
+  }
+
+  /** The follow-up about to go out continues work whose card already shows pictures. */
+  showsPictures(key: string, botId: string): boolean {
+    return !!this.store.get("SELECT 1 FROM bot_cli_dispatches WHERE session_key=? AND bot_id=? AND status IN ('running','needs_user') AND shots_json IS NOT NULL", key, botId);
+  }
+
   /** Both turn events and reconnect recovery arrive here only after transcript verification. */
   private async finishCollection(row: Row, result: TranscriptMatch, current: () => boolean, event?: CliTurnEvent) {
     const dispatchId = String(row.id), key = String(row.session_key);
     const items = doneWhen(row).filter(isDispatchCheckItem);
-    const [{ facts, changes }, checks] = await Promise.all([
+    const reply = splitShots(result.reply);
+    const [{ facts: recorded, changes }, checks, pictures] = await Promise.all([
       this.collectFacts(key, row.git_base, result.elapsedMs),
       items.length ? this.automaticChecks(key, items) : [],
+      this.pictures(key, reply.entries, Number(row.sent_at)),
     ]);
     if (!current()) return;
+    const shots = mergeShots(storedShots(row.shots_json), pictures.shots);
+    const facts = [recorded, ...(pictures.missed ? [`有 ${pictures.missed} 张截图没取到`] : [])].filter(Boolean).join(" · ");
     const failures = checks.filter((check) => check.ok === false);
     // Only a normal turn end authorizes another automatic round. Recovery may have
     // lost the end reason, and interruption or team cancellation must stay stopped.
@@ -1864,7 +1885,7 @@ export class BotLinks {
       && this.latestEndedTeamRun(dispatchId)?.status !== "cancelled"
       && this.hub.session(key)?.state === "idle";
     let rework = failures.length && canRework() && Number(row.rework_count) < REWORK_MAX
-      ? ["自动检查未通过：", ...failures.map(({ item, detail }) => `${item} · ${detail}`), "请处理后继续。"].join("\n")
+      ? ["自动检查未通过：", ...failures.map(({ item, detail }) => `${item} · ${detail}`), "请处理后继续。"].join("\n") + (shots.length ? SHOTS_AGAIN : "")
       : "";
     if (rework) {
       try {
@@ -1879,16 +1900,17 @@ export class BotLinks {
     }
     // A follow-up, cancellation or team launch may have won while the device was checking.
     if (!current()) return;
-    const resultText = this.formatCollectedResult(event?.reason === "error" ? event.error || result.reply || "会话执行失败" : result.reply, this.latestEndedTeamRun(dispatchId));
+    const resultText = this.formatCollectedResult(event?.reason === "error" ? event.error || reply.text || "会话执行失败" : reply.text, this.latestEndedTeamRun(dispatchId));
     const prepared = this.store.transaction(() => {
       const changed = this.store.run(
         `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason=?,result_error=?,result_text=?,result_at=?,
-                checks_json=?,git_changes_json=COALESCE(?,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
+                checks_json=?,git_changes_json=COALESCE(?,git_changes_json),shots_json=COALESCE(?,shots_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
          WHERE id=? AND status='running' AND after_turn=? AND sent_at=? AND (bot_id=? OR group_id IS NOT NULL)`,
         event?.turn ?? null, event?.reason ?? "end", event?.error === undefined ? null : cut(event.error, CLI_LIMITS.turnError),
-        resultText, this.clock(), JSON.stringify(checks), changes ? JSON.stringify(changes) : null, this.clock(), dispatchId, row.after_turn, row.sent_at, row.bot_id,
+        resultText, this.clock(), JSON.stringify(checks), changes ? JSON.stringify(changes) : null, pictures.shots.length ? JSON.stringify(shots) : null, this.clock(), dispatchId, row.after_turn, row.sent_at, row.bot_id,
       ).changes;
       if (!changed) return null;
+      for (const picture of shotIds(shots)) this.store.run("UPDATE cli_agent_images SET published=1 WHERE id=?", picture);
       // Advance the prompt and turn baseline before committing. A concurrent drain must never
       // see a reviewing row when the worker is about to receive automatic rework.
       return rework ? this.prepareRework({ ...row, status: "reviewing" }, rework) : { kind: "review" as const };

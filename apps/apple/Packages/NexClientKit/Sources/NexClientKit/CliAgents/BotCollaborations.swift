@@ -55,6 +55,27 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         public var key: Key { Key(dispatchID: dispatchID, questionID: questionID) }
     }
     public struct Changes: Decodable, Equatable, Sendable { public let files, additions, deletions: Int }
+    /// A picture Core keeps.
+    public struct Shot: Decodable, Equatable, Identifiable, Sendable {
+        public let id: String
+        public let width, height: Double
+        public var path: String { "/api/cli-agents/images/\(id)" }
+    }
+    /// What one place looked like before and after the work. Something new has no `before`.
+    public struct Shots: Decodable, Equatable, Identifiable, Sendable {
+        public let name: String
+        public let before, after: Shot?
+        public let outdated: Bool?
+        public var id: String { name }
+        public var sides: [(shot: Shot, label: String)] {
+            [before.map { ($0, "之前") }, after.map { ($0, outdated == true ? "上一版" : "现在") }].compactMap { $0 }
+        }
+        /// One frame for both sides, so they line up; a very long page is cut at the bottom.
+        public var ratio: Double {
+            guard let shot = after ?? before, shot.width > 0, shot.height > 0 else { return 1 }
+            return min(2.4, max(0.46, shot.width / shot.height))
+        }
+    }
     /// Started from a group: the lead's message there is where the card belongs, and the private chat shows none.
     public struct Group: Decodable, Equatable, Sendable { public let id, messageId: String }
     public enum Tone: Sendable { case running, waiting, done, failed, idle }
@@ -68,11 +89,12 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     public let steps: [Step]
     public let answer: Answer?
     public let changes: Changes?
+    public let shots: [Shots]
     public let createdAt: Double
     public let endedAt: Double?
     public let group: Group?
 
-    private enum CodingKeys: String, CodingKey { case id, botId, title, status, members, requests, question, questionId, next, options, steps, answer, changes, createdAt, endedAt, group }
+    private enum CodingKeys: String, CodingKey { case id, botId, title, status, members, requests, question, questionId, next, options, steps, answer, changes, shots, createdAt, endedAt, group }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -88,6 +110,7 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         steps = (try? c.decode(LossyList<Step>.self, forKey: .steps))?.values ?? []
         answer = try? c.decode(Answer.self, forKey: .answer)
         changes = try c.decodeIfPresent(Changes.self, forKey: .changes)
+        shots = ((try? c.decode(LossyList<Shots>.self, forKey: .shots))?.values ?? []).filter { $0.before != nil || $0.after != nil }
         createdAt = try c.decode(Double.self, forKey: .createdAt)
         endedAt = try c.decodeIfPresent(Double.self, forKey: .endedAt)
         group = try? c.decodeIfPresent(Group.self, forKey: .group)
@@ -132,6 +155,8 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     }
 
     public var open: Bool { endedAt == nil }
+    /// What a reply from the card quotes.
+    public var quoteText: String { open ? question ?? title : title }
     public var scope: BotCollaborationFeed.Scope { group.map { .group($0.id) } ?? .bot(botId) }
     /// One Agent on its own: roles would say nothing.
     public var alone: Bool { members.count == 1 }

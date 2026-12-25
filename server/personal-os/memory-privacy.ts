@@ -342,6 +342,8 @@ export class MemoryPrivacy {
         this.store.run("UPDATE transcript SET content=? WHERE task_id=?", redacted, task);
         if (!assistantLifecycle) this.store.run("UPDATE agent_messages SET content=? WHERE task_id=?", redacted, task);
         this.store.run("UPDATE agent_journal SET objective=?,result=? WHERE task_id=?", redacted, redacted, task);
+        // The pictures of work this task handed out go too; the trigger drops the files.
+        this.store.run("UPDATE bot_cli_dispatches SET shots_json=NULL WHERE shots_json IS NOT NULL AND id IN (SELECT json_extract(result_json,'$.dispatchId') FROM tool_calls WHERE task_id=? AND tool_name='cli.send' AND json_valid(result_json))", task);
         this.store.run("UPDATE tool_calls SET arguments_json='{}',canonical_envelope='{}',result_json=? WHERE task_id=?", JSON.stringify({ forgotten: true }), task);
         this.store.run("UPDATE routine_tool_receipts SET result_json=? WHERE call_id IN (SELECT id FROM tool_calls WHERE task_id=?)", JSON.stringify({ forgotten: true }), task);
         if (!assistantLifecycle) for (const origin of this.store.all("SELECT routine_id FROM routine_origins WHERE task_id=?", task)) {

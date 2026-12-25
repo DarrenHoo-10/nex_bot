@@ -1,3 +1,4 @@
+import { shotsView } from "./dispatch-shots.ts";
 import { dispatchRelay, relayData } from "./dispatch-relay.ts";
 import { decisionColumns, decisionView } from "./dispatch-decision.ts";
 import { dispatchText, plainLine } from "./progress-line.ts";
@@ -54,7 +55,7 @@ function totalChanges(samples: Map<string, Sample>): BotCollaboration["changes"]
 /** Every Bot's open work, for the contact list, and the finished work of the chat on screen. */
 function dispatchRows(store: CoreStore, botId?: string, groupId?: string): Row[] {
   const read = (ended: boolean) => store.all(
-    `SELECT d.id,d.bot_id,d.session_key,d.title,d.status,d.rework_count,d.question,d.result_text,d.result_reason,d.git_changes_json,
+    `SELECT d.id,d.bot_id,d.session_key,d.title,d.status,d.rework_count,d.question,d.result_text,d.result_reason,d.git_changes_json,d.shots_json,
             d.created_at,d.updated_at,d.sent_at,d.relay_json,d.result_at,${decisionColumns},d.group_id,d.group_message_id
      FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
      WHERE b.workspace_id=? AND b.owner_user_id=? ${!ended ? "" : groupId ? "AND d.group_id=?" : botId ? "AND d.bot_id=?" : ""}
@@ -202,6 +203,7 @@ export function collaborationSnapshot(
       id: d.id, botId: d.botId, title: d.title, status: d.status, lead: { type: "session", sessionKey: d.sessionKey },
       members: [leadMember, ...members.values()], requests: pending, question: d.question ?? null, ...decisionView(row),
       ...progress,
+      ...shotsView(row.shots_json, Number(row.sent_at)),
       changes: totalChanges(samples), createdAt: d.createdAt, endedAt: ended ? d.updatedAt : null,
     };
   });

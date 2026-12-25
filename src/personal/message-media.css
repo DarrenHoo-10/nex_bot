@@ -206,6 +206,8 @@
   font-size: 13px; font-weight: 500; line-height: 1.2; font-variant-numeric: tabular-nums;
   user-select: none;
 }
+.image-lightbox-counter:has(> b) { display: inline-flex; align-items: baseline; gap: 10px; white-space: nowrap; }
+.image-lightbox-counter > b { max-width: 46vw; overflow: hidden; font-weight: 600; text-overflow: ellipsis; }
 .rk-workspace .image-lightbox-sheet-backdrop {
   position: fixed; inset: 0; z-index: 141; display: flex; align-items: flex-end; justify-content: center;
   padding: 12px 12px calc(env(safe-area-inset-bottom, 0px) + 12px);

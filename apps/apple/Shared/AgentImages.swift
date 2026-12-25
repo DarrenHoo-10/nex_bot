@@ -656,6 +656,8 @@ struct AgentGalleryImage: Identifiable {
     let id: String
     let name: String
     let path: String
+    /// Shown beside the counter when there is more than one image.
+    var caption: String? = nil
     var initialData: Data? = nil
     var initialThumbnail: CGImage? = nil
     let load: (String) async throws -> Data
@@ -1586,6 +1588,9 @@ struct AgentImageViewer: View {
                     #endif
                     .accessibilityLabel("上一张")
 
+                    if let caption = current?.caption {
+                        Text(caption).font(.footnote.weight(.semibold)).foregroundStyle(.white).lineLimit(1).padding(.leading, 4)
+                    }
                     Text("\(safeIndex + 1) / \(items.count)")
                         .font(.footnote.weight(.medium).monospacedDigit())
                         .foregroundStyle(.white)
@@ -1884,7 +1889,7 @@ private func saveAgentImage(data: Data, name: String, contentType: String? = nil
     #endif
 }
 
-private func agentPreview(_ data: Data, pixels: Int) -> CGImage? {
+func agentPreview(_ data: Data, pixels: Int) -> CGImage? {
     guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
     return CGImageSourceCreateThumbnailAtIndex(source, 0, [
         kCGImageSourceCreateThumbnailFromImageAlways: true,

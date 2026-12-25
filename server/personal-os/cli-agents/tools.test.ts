@@ -462,7 +462,7 @@ describe("the main chat", () => {
 
     // 1. Explicit attachmentIds on titled cli.send + stable prompt_hash with localized media hints
     f.fake.scripts.push(
-      f.tool("send-img", { action: "cli.send", key: f.key, title: "按截图修复按钮", text: "请对照截图调整按钮间距", attachmentIds: [shot1.id] }),
+      f.tool("send-img", { action: "cli.send", key: f.key, title: "按截图修复按钮", text: "请对照截图调整按钮间距", screens: false, attachmentIds: [shot1.id] }),
       f.say("已派发带截图任务"),
     );
     const job1 = f.app.jobs.start({ botId: f.bot, title: "派发截图修复", prompt: "把截图发给 NexAgent 修复", sourceKey: "cli-job-img-1" });

@@ -16,6 +16,7 @@ import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts"
 import { AUTOMATION_PAUSED_ERROR, CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./hub.ts";
 import type { CliImages } from "./images.ts";
 import { prependBotSenderHeader } from "./sender-label.ts";
+import { askForShots, SHOTS_AGAIN, SHOTS_REQUEST, wantsShots } from "./dispatch-shots.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
 import { MAX_CLI_ATTACHMENTS, isCliToolAction, normalizeCliAttachmentIds, validateCliToolArgs } from "./tool-args.ts";
 
@@ -563,6 +564,9 @@ export function cliToolExecutor(
           }
         }
         privateBody += instructions;
+        if (links && (isDispatch ? wantsShots(args.screens, String(args.title), body) : links.showsPictures(key, botId))) {
+          privateBody = askForShots(privateBody, isDispatch ? SHOTS_REQUEST : SHOTS_AGAIN);
+        }
         labelBotBody(privateBody);
         const auditSend = () => {
           // length only: what the assistant typed into the session is never stored in the audit log

@@ -471,6 +471,7 @@ export async function createPersonalApp(options: AppOptions) {
     withdrawGroupResult: dispatchId => groups.withdrawResult(dispatchId),
     systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
     mainConversation: (botId) => agents.mainConversation(botId),
+    storeImage: (deviceId, bytes) => cliImages.upload(deviceId, options.publicOrigin ?? "", bytes),
     publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
     changed: (scope) => { notifyAttention?.(); if (scope === "dispatch") collaborationChanged(); else changed(); },
   });

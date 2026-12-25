@@ -1204,7 +1204,7 @@ private struct MessageRow: View {
             JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { openJob() }
         } else if message.isCliDispatch {
             BotDispatchRow(message: message, workspace: workspace, reply: { item in
-                AgentUI.shared.quotes[item.botId] = QuoteDraft(author: bot?.name ?? "助手", text: item.question ?? item.title)
+                AgentUI.shared.quotes[item.botId] = QuoteDraft(author: bot?.name ?? "助手", text: item.quoteText)
                 ui.composerFocusTick += 1
             }, open: { AgentNotifier.shared.onOpenCliSession?($0) })
         } else if message.isJobReport {

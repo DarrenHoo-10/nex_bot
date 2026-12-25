@@ -30,6 +30,7 @@ import { usePhoneWidth } from "../cli-agents/use-phone-width";
 import { parsePermissionDetail } from "../cli-agents/waiting-queue";
 import { approvalButton } from "../ui/overlay";
 import { CollaborationRelayBar } from "./CollaborationRelayBar";
+import { CollaborationShots } from "./CollaborationShots";
 import { ReviewIssues } from "./ReviewIssues";
 import "./bot-collaboration.css";
 
@@ -530,6 +531,10 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
           ) : outcomeNode}
         </>
       )}
+      {item.shots?.length && (!running || expanded) ? <CollaborationShots shots={item.shots} /> : null}
+      {item.shots?.length && !running && store?.reply ? (
+        <button type="button" className="collab-again" onClick={() => store.reply!(item)}>再改改</button>
+      ) : null}
     </section>
   );
 }

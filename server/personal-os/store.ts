@@ -31,6 +31,7 @@ import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, typ
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
 import { cliAccountApiSchema, cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliNextStepSchema, cliNextStepUsageSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTeamCallReceiptsSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobArchiveSchema, jobSchema, jobSplitSchema } from "./job-schema.ts";
+import { dispatchShotsSchema } from "./cli-agents/dispatch-shots.ts";
 import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
@@ -1503,6 +1504,10 @@ CREATE TABLE personal_connector_deliveries (
     if (!this.get("SELECT version FROM schema_migrations WHERE version=140")) this.transaction(() => {
       this.db.exec(jobSplitSchema);
       this.insert("schema_migrations", { version: 140, checksum: hash(jobSplitSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=141")) this.transaction(() => {
+      this.db.exec(dispatchShotsSchema);
+      this.insert("schema_migrations", { version: 141, checksum: hash(dispatchShotsSchema), applied_at: now() });
     });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.

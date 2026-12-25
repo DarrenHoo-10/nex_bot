@@ -20,6 +20,8 @@ export interface LightboxImageItem {
   localFile?: File;
   name?: string;
   alt: string;
+  /** Shown beside the counter when there is more than one image. */
+  caption?: string;
   deleteLabel?: string;
   onDelete?: () => void | Promise<void>;
   onDownload?: () => void | Promise<void>;
@@ -488,7 +490,7 @@ export function ImageLightbox({
           >
             <ChevronLeft size={18}/>
           </button>
-          <span className="image-lightbox-counter" aria-live="polite">{safeIndex + 1} / {gallery.length}</span>
+          <span className="image-lightbox-counter" aria-live="polite">{current?.caption ? <b>{current.caption}</b> : null}{safeIndex + 1} / {gallery.length}</span>
           <button
             ref={nextButton}
             type="button"
