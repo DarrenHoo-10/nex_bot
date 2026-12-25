@@ -140,7 +140,7 @@ export class CoreStore {
   allowedPrivateModelHosts: string[] = [];
   readonly attachmentJobs = new Map<string, Promise<void>>();
   readonly taskRecallListeners = new Set<(taskIds: readonly string[], refs: ReadonlySet<string>) => void>();
-  private transactionDepth = 0;
+  private commitActions?: (() => void)[];
   readonly db: DatabaseSync;
   readonly dir: string;
   readonly owner = "local-owner";
@@ -1508,10 +1508,19 @@ CREATE TABLE personal_connector_deliveries (
     this.run(`INSERT INTO ${table}(${fields.join(",")}) VALUES(${fields.map(() => "?").join(",")})`, ...Object.values(data));
   }
   transaction<T>(fn: () => T): T {
-    if (this.transactionDepth) return fn();
+    if (this.commitActions) return fn();
     this.db.exec("BEGIN IMMEDIATE");
-    this.transactionDepth++;
-    try { const result = fn(); this.db.exec("COMMIT"); return result; } catch (error) { this.db.exec("ROLLBACK"); throw error; } finally { this.transactionDepth--; }
+    const actions: (() => void)[] = [];
+    this.commitActions = actions;
+    let result: T;
+    try { result = fn(); this.db.exec("COMMIT"); } catch (error) { this.db.exec("ROLLBACK"); throw error; } finally { this.commitActions = undefined; }
+    for (const action of actions) action();
+    return result;
+  }
+  /** Nested writes share the outer commit. A rollback discards their notifications. */
+  afterCommit(action: () => void) {
+    if (this.commitActions) this.commitActions.push(action);
+    else action();
   }
   encrypt(secret: string): string {
     const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", this.key, iv);

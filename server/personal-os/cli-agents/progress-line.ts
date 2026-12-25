@@ -10,6 +10,8 @@ export function dispatchText(value: string, max: number) {
 /** Drop code, links, paths and shell commands from untrusted worker reports and activity. */
 export function plainLine(raw?: string, title = false): string {
   if (!raw) return "";
+  // Match the entire credential before either the input or display cutoff.
+  if (looksSecret(raw) || redactSecretsInText(raw) !== raw) return "已隐藏";
   const text = raw.slice(0, 4000)
     .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ")
     .replace(/`[^`\n]*(?:`|$)/gm, " ")

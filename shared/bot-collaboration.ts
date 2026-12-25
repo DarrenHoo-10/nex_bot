@@ -19,6 +19,8 @@ export interface BotCollaborationMember extends CliTeamReviewView {
   role: string;
   sessionKey: CliSessionKey | null;
   status: CliTeamWorkerStatus;
+  /** Historical reviewer, no longer responsible for current work. */
+  replaced?: boolean;
   /** One line of activity or latest result. The lead may fall back to the Bot’s title. Empty if unavailable. */
   activity: string;
   /** Times this member's work was sent back or repeated, starting at 1. */

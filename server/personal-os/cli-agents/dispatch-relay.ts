@@ -2,7 +2,7 @@ import type { BotCollaborationMember as Member, BotCollaborationStep as Step } f
 import { isRunLive, type CliTeamRunStatus } from "../../../shared/cli-team.ts";
 import type { CoreStore, Row } from "../store.ts";
 import { decryptBoardText } from "./board.ts";
-import { plainLine } from "./progress-line.ts";
+import { dispatchText, plainLine } from "./progress-line.ts";
 
 /** One batch per table, irrespective of the number of members or rounds. Keep the
  * same precedence as workerTask: an open assignment wins, then newest task/attempt. */
@@ -87,7 +87,7 @@ export function dispatchRelay(store: CoreStore, data: Relay, row: Row, workers: 
       const reserved = w.reviewer === w.id && !attempts.length && w.status === "starting" && w.phase !== "needs_decision";
       if (planned || reserved) {
         const action = reviewer ? (Number(w.review_round) > 1 ? "复查" : "审查") : plainLine(String(task?.title || w.title), true);
-        if (action) next = Array.from(`${member} ${action}`).slice(0, 40).join("");
+        if (action) next = Array.from(`${dispatchText(member, 40)} ${action}`).slice(0, 40).join("");
       }
     }
     for (const a of attempts.toReversed()) {
@@ -101,7 +101,7 @@ export function dispatchRelay(store: CoreStore, data: Relay, row: Row, workers: 
       const fix = !review && (report?.phase === "fixing" || (a.followup && w.implementer === w.id)
         || /^(修改|修复|fix)$/i.test(role));
       const repeat = !!a.followup || /复审|复查/.test(role) || Number(report?.round ?? w.review_round) > 1;
-      const count = Array.isArray(report?.findings) ? report.findings.length : Array.isArray(report?.findingCounts)
+      const count = Array.isArray(report?.findings) && report.findings.length ? report.findings.length : Array.isArray(report?.findingCounts)
         ? report.findingCounts.reduce((n, entry) => n + Number(entry.count), 0) : 0;
       const active = review ? repeat ? "复查中" : "审查中" : fix ? "在改" : coding ? "在写" : "在做";
       const done = review ? count > 0 ? `提了 ${count} 处` : report?.verdict === "pass" ? "通过" : "审完了"
@@ -122,9 +122,11 @@ export function dispatchRelay(store: CoreStore, data: Relay, row: Row, workers: 
     }
   }
   const reworks: { round: number; at: number; previous?: number; reason?: string }[] = JSON.parse(String(row.relay_json ?? "[]"));
-  const solo = !steps.length && (row.status !== "reviewing" || !!row.result_at);
+  const solo = !steps.length && (row.status === "running" || !!row.result_at || ended);
   const rounds = [...(solo && (!row.rework_count || reworks[0]?.round === 1) ? [{ round: 0, at: Number(row.created_at) }] : []), ...reworks];
   for (const turn of rounds) {
+    // A linked worker assignment already depicts the work of this rework round.
+    if (turn.round && workers.some(w => w.link_round === turn.round && data.assignments.has(String(w.id)))) continue;
     const following = reworks.find(r => r.round === turn.round + 1);
     const result = following ? following.previous
       : row.status !== "running" && Number(row.result_at) >= Number(row.sent_at) ? row.result_at : null;
@@ -136,10 +138,15 @@ export function dispatchRelay(store: CoreStore, data: Relay, row: Row, workers: 
       state, label: finalLabel(state, pair[0], pair[1]), startedAt: turn.at, endedAt: Number(result) || (ended ? Number(row.updated_at) : null) });
   }
   steps.sort((a, b) => a.startedAt - b.startedAt);
-  for (let i = 1; i < steps.length; i++) {
-    const prev = steps[i - 1];
-    if (prev.member !== steps[i].member && (prev.endedAt ? prev.endedAt > steps[i].startedAt : ["active", "waiting"].includes(prev.state)))
-      steps[i].parallel = true;
+  // A long-running peer can overlap several shorter steps in succession.
+  const until = new Map<string, number>();
+  for (const step of steps) {
+    for (const [member, end] of until) {
+      if (end <= step.startedAt) until.delete(member);
+      else if (member !== step.member) step.parallel = true;
+    }
+    const end = step.endedAt ?? (step.state === "active" || step.state === "waiting" ? Infinity : 0);
+    if (end > step.startedAt) until.set(step.member, Math.max(until.get(step.member) ?? 0, end));
   }
   return { steps: steps.slice(-40), ...(next && { next }) };
 }

@@ -1,5 +1,6 @@
 import { checkGroupCli, executionOrigin, externalMembers, groupDispatchRule } from "./group-dispatch.ts";
-import { publicProse } from "./cli-agents/progress-line.ts";
+import { REVIEW_QUESTION_MAX } from "./cli-agents/tool-args.ts";
+import { dispatchText, publicProse } from "./cli-agents/progress-line.ts";
 import { dispatchWakeText } from "./cli-agents/bot-links.ts";
 import { publicModelFailure } from "./model-errors.ts";
 import { rememberNativeChannelContext } from "./channel-tasks.ts";
@@ -449,6 +450,22 @@ export class GroupChats {
     this.schedule();
   }
 
+  private transferAnswer(row: Row, lead: string) {
+    if (row.status !== "needs_user" || !row.answer_ref) return row.answer_ref;
+    // An answer is an ordinary quoted owner message, not a review delivery.
+    // Fence its old task before reusing the queue row so a late result cannot post.
+    const delivery = this.store.get(`SELECT d.id,m.deleted_at,r.stopped
+      FROM group_deliveries d JOIN group_messages m ON m.id=d.message_id JOIN group_roots r ON r.id=d.root_id
+      WHERE d.group_id=? AND d.message_id=? AND d.bot_id=? AND d.stage='reply' AND d.status IN ('queued','running')
+        AND m.sender_id IS NULL AND m.quote_id=?`, row.group_id, row.answer_ref, row.bot_id, row.group_message_id);
+    if (!delivery) return null;
+    this.cancelWhere("id=?", [delivery.id]);
+    if (delivery.deleted_at || delivery.stopped) return null;
+    const moved = this.store.run(`UPDATE OR IGNORE group_deliveries SET bot_id=?,status='queued',task_id=NULL,
+      attempt=attempt+1,detail='' WHERE id=? AND status='stopped'`, lead, delivery.id);
+    return moved.changes ? row.answer_ref : null;
+  }
+
   private transferWork(group: string, lead: string) {
     const open = this.openWork(group);
     if (this.store.isExternalBot(lead) && (open.length || this.store.get("SELECT 1 FROM group_dispatch_waits WHERE group_id=?", group)))
@@ -457,8 +474,9 @@ export class GroupChats {
     this.store.run(`UPDATE group_deliveries SET bot_id=? WHERE group_id=? AND stage LIKE 'consent:%' AND status='queued'`, lead, group);
     for (const row of open) {
       this.withdrawResult(String(row.id));
-      this.store.run(`UPDATE bot_cli_dispatches SET bot_id=?,conversation_id=NULL,delivered_at=NULL,delivery_task_id=NULL,
-        delivery_attempts=0,updated_at=? WHERE id=?`, lead, now(), row.id);
+      const answerRef = this.transferAnswer(row, lead);
+      this.store.run(`UPDATE bot_cli_dispatches SET bot_id=?,answer_ref=?,conversation_id=NULL,delivered_at=NULL,delivery_task_id=NULL,
+        delivery_attempts=0,updated_at=? WHERE id=?`, lead, answerRef, now(), row.id);
       if (row.status === "reviewing") this.queueDispatch({ ...row, bot_id: lead, delivery_attempts: 0 });
     }
   }
@@ -940,8 +958,8 @@ export class GroupChats {
     try {
       task = this.store.transaction(() => {
         const claim = this.store.run(
-          "UPDATE group_deliveries SET status='running' WHERE id=? AND status='queued'",
-          d.id,
+          "UPDATE group_deliveries SET status='running' WHERE id=? AND bot_id=? AND attempt=? AND status='queued'",
+          d.id, d.bot_id, d.attempt,
         );
         if (!claim.changes) return;
         const group = this.store.get("SELECT * FROM native_groups WHERE id=? AND archived=0", d.group_id);
@@ -990,7 +1008,10 @@ export class GroupChats {
         const decision = !message.sender_id && message.quote_id && this.store.get(`SELECT id AS dispatchId,session_key AS key,question FROM bot_cli_dispatches
           WHERE group_id=? AND group_message_id=? AND bot_id=? AND answer_ref=? AND status='needs_user'`,
           group.id, message.quote_id, d.bot_id, message.id);
-        if (decision) material.unshift(`主人答复了派活问题（仅供内部参考）：${JSON.stringify(decision)}。用 cli.send 带 dispatchId 和 key、不带 title 继续。`);
+        if (decision) {
+          const question = dispatchText(String(decision.question), REVIEW_QUESTION_MAX);
+          material.unshift(`主人答复了派活问题（仅供内部参考）：${JSON.stringify({ ...decision, question })}。用 cli.send 带 dispatchId 和 key、不带 title 继续。`);
+        }
         if (review) material.unshift("仅供内部验收，群里只发进度和结论。", dispatchWakeText(review));
         if (continuation) material.unshift(String(d.stage).startsWith("consent:allow:")
           ? "主人已允许在本群派活，请接着处理这一轮需求。" : "主人不允许派活，请改用文字方式完成。");

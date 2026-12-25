@@ -23,8 +23,8 @@ function activity(member: Member) {
 
 function priority(card: Card) {
   if (card.endedAt !== null) return 3;
-  if (card.question || card.requests.length || card.members.some(m => m.status === "waiting")) return 0;
-  if (card.members.some(m => m.status === "failed")) return 1;
+  if (card.question || card.requests.length || card.members.some(m => !m.replaced && m.status === "waiting")) return 0;
+  if (card.members.some(m => !m.replaced && m.status === "failed")) return 1;
   return 2;
 }
 
@@ -45,8 +45,9 @@ function state(card: Card) {
 
 function current(card: Card) {
   if (card.endedAt !== null || card.question || card.status === "reviewing") return card.members[0];
-  const step = card.steps?.findLast(s => s.state === "active" || s.state === "waiting");
-  return card.members.find(m => m.name === step?.member) ?? card.members.find(m => m.status === "failed") ?? card.members[0];
+  const currentMembers = card.members.filter(m => !m.replaced);
+  const step = card.steps?.findLast(s => (s.state === "active" || s.state === "waiting") && currentMembers.some(m => m.name === s.member));
+  return currentMembers.find(m => m.name === step?.member) ?? currentMembers.find(m => m.status === "failed") ?? card.members[0];
 }
 
 interface Snapshot { card: Card; source: string }

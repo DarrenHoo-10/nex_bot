@@ -50,7 +50,7 @@ import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
 import { BotLinks } from "./cli-agents/bot-links.ts";
 import { DispatchStatusReader } from "./cli-agents/dispatch-status.ts";
-import { decideDispatch } from "./cli-agents/dispatch-decision.ts";
+import { decideDispatch, watchDispatchAnswers } from "./cli-agents/dispatch-decision.ts";
 import { readBotCollaborations } from "./cli-agents/bot-collaborations.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
 import { AutoApproval } from "./auto-approval.ts";
@@ -764,12 +764,16 @@ export async function createPersonalApp(options: AppOptions) {
     },
   });
   gateway.computerPreview = computerPreview;
+  const answerChanged = watchDispatchAnswers(store, () => {
+    if (closing) return;
+    cliAttention.notify();
+    collaborationChanged();
+  });
   const previousOnSettled = runtime.onSettled;
   runtime.onSettled = (taskId) => {
     try { previousOnSettled?.(taskId); } finally {
       if (store.get("SELECT 1 FROM bot_cli_dispatches WHERE status='needs_user' AND answer_ref IS NOT NULL LIMIT 1")) {
-        cliAttention.notify();
-        collaborationChanged();
+        answerChanged();
       }
       queueMicrotask(() => externalBots.drainDelegations());
       try { computerPreview.onTaskSettled(taskId); } catch { /* never roll back task settlement */ }
