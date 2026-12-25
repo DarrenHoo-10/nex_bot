@@ -222,6 +222,17 @@ describe("owner group discussions", () => {
     expect(f.history().deliveries.filter(d => d.messageId === next.id).map(d => d.botId)).toEqual([f.a, f.b]);
   });
 
+  it("does not open another round once the summary was assigned", async () => {
+    const f = discussion(), round = f.ask({ mentions: [f.a] });
+    await drain();
+    f.finish(f.deliveryTask(round.id, f.a), "可以试");
+    await drain();
+    f.finish(f.summary(round.id), "试一下");
+    const closing = f.history().messages.at(-1)!.id;
+    f.mutate("send", { groupId: f.groupId, quoteId: closing, content: "就按这个做", mentions: [f.c], assign: true });
+    expect(() => f.again(closing)).toThrow(/已经有后续/);
+  });
+
   it("transfers waiting summaries on retirement and keeps prior replies from departed speakers as context only", async () => {
     const f = discussion(), groupId = f.groupId, round = f.ask();
     await drain();

@@ -758,13 +758,15 @@ export class GroupChats {
       quote, group, this.joined(group, actor.bot),
     ) : undefined;
     if (quote && !quoted) throw new Error("引用消息不在本群");
-    if (input.assign === true && !actor.bot && quoted) {
-      // Every device offers 「交给」 under the latest summary; only the first tap may start work.
-      const later = this.store.get(`SELECT id,root_id,quote_id,mentions FROM group_messages
-        WHERE group_id=? AND sender_id IS NULL AND deleted_at IS NULL AND seq>? ORDER BY seq LIMIT 1`, group, quoted.seq);
-      if (later?.quote_id === quote && later.mentions === JSON.stringify(mentions))
-        return { id: String(later.id), rootId: String(later.root_id) };
-      if (later) throw new IdentityError(409, "这条收尾已经有后续了，请看最新消息");
+    // Every device offers 「交给」 and 「再碰一轮」 under the latest summary; only the first tap counts.
+    const later = quoted && !actor.bot && (input.assign === true || discuss === "respond")
+      ? this.store.get(`SELECT id,root_id,quote_id,mentions FROM group_messages
+          WHERE group_id=? AND sender_id IS NULL AND deleted_at IS NULL AND seq>? ORDER BY seq LIMIT 1`, group, quoted.seq)
+      : undefined;
+    const moved = () => new IdentityError(409, "这条收尾已经有后续了，请看最新消息");
+    if (later && input.assign === true) {
+      if (later.quote_id !== quote || later.mentions !== JSON.stringify(mentions)) throw moved();
+      return { id: String(later.id), rootId: String(later.root_id) };
     }
     const members = this.members(group);
     const room = this.store.get("SELECT lead_bot_id,archived FROM native_groups WHERE id=?", group)!;
@@ -776,6 +778,7 @@ export class GroupChats {
         WHERE group_id=? AND quote_id=? AND route='discuss' AND EXISTS (
           SELECT 1 FROM group_deliveries WHERE message_id=group_messages.id AND stage='respond')`, group, quote);
       if (prior) return { id: String(prior.id), rootId: String(prior.root_id) };
+      if (later) throw moved();
       const first = this.store.get(`SELECT m.id FROM group_deliveries s JOIN group_messages m ON m.id=s.message_id
         WHERE s.task_id=? AND s.stage='summary' AND s.status='done' AND m.group_id=? AND m.route='discuss'
           AND m.deleted_at IS NULL AND EXISTS (
