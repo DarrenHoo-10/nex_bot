@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
@@ -18,6 +19,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
 import android.util.Log
+import android.view.ActionMode
+import android.view.Menu
+import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -275,6 +279,48 @@ internal fun WebSettings.lockWorkspaceZoom() {
     displayZoomControls = false
 }
 
+/** Keep Chromium's selection and drag handles while the message supplies its own menu. */
+internal class WorkspaceWebView(context: Context) : WebView(context) {
+    private var floatingMode: ActionMode? = null
+    var messageMenuVisible = false
+        set(value) {
+            if (field == value) return
+            field = value
+            floatingMode?.invalidateContentRect()
+        }
+
+    override fun startActionMode(callback: ActionMode.Callback, type: Int): ActionMode? {
+        if (type != ActionMode.TYPE_FLOATING) return super.startActionMode(callback, type)
+        val wrapped = object : ActionMode.Callback2() {
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu) = callback.onCreateActionMode(mode, menu)
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu) = callback.onPrepareActionMode(mode, menu)
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem) = callback.onActionItemClicked(mode, item)
+            override fun onDestroyActionMode(mode: ActionMode) {
+                if (floatingMode === mode) floatingMode = null
+                callback.onDestroyActionMode(mode)
+            }
+
+            override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
+                if (messageMenuVisible) {
+                    // Android hides a floating toolbar whose anchor is outside the window.
+                    // Finishing the mode here would also clear the WebView selection.
+                    val y = -view.rootView.height - 2
+                    outRect.set(0, y, 1, y + 1)
+                } else if (callback is ActionMode.Callback2) {
+                    callback.onGetContentRect(mode, view, outRect)
+                } else {
+                    super.onGetContentRect(mode, view, outRect)
+                }
+            }
+        }
+        return super.startActionMode(wrapped, type)?.also { mode ->
+            floatingMode = mode
+            // The WebView may start selection just before the page renders its menu.
+            if (!messageMenuVisible && !onCheckIsTextEditor()) mode.hide(100L)
+        }
+    }
+}
+
 /** Only bundled assets are loaded in this WebView. Remote pages open in the browser. */
 @SuppressLint("SetJavaScriptEnabled")
 internal class AndroidWorkspace(
@@ -374,7 +420,7 @@ internal class AndroidWorkspace(
     var canvasColor by mutableStateOf(if (systemDark()) Color(0xFF161618) else Color(0xFFFFFFFF))
         private set
 
-    val web = WebView(context).apply {
+    val web: WorkspaceWebView = WorkspaceWebView(context).apply {
         setBackgroundColor(workspaceCanvasColor(systemDark()))
         settings.lockWorkspaceZoom()
         settings.javaScriptEnabled = true
@@ -653,6 +699,7 @@ internal class AndroidWorkspace(
     }
 
     private fun clearPageSessionState() {
+        web.messageMenuVisible = false
         runCatching { recoveryPort?.close() }
         recoveryPort = null
         val jobsToCancel = synchronized(streamLock) {
@@ -708,6 +755,7 @@ internal class AndroidWorkspace(
                     val args = data.getJSONArray("args")
                     val method = data.getString("method")
                     when (method) {
+                        "messageMenu" -> web.messageMenuVisible = args.optString(0) == "1"
                         "request" -> request(generation, port, args.getString(0), args.getString(1), args.getString(2), args.getString(3))
                         "action" -> action(generation, port, args.getString(0), args.getString(1), args.getString(2))
                         "subscribe" -> subscribe(generation, args.getString(0), args.optString(1))
