@@ -2714,6 +2714,7 @@ export async function createPersonalApp(options: AppOptions) {
           const result = await gateway.requestNexBotUpgrade(deviceId, {
             origin: options.publicOrigin ?? requestOrigin,
             updates: activeUpdates,
+            ...(data.confirmDefaultProfileFor !== undefined ? { confirmDefaultProfileFor: text(data.confirmDefaultProfileFor, 100) } : {}),
           });
           json(response, 200, result);
         } catch (error) {

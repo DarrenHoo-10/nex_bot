@@ -759,40 +759,44 @@ export function registerInstallProfile({ installDir, profileDir, localAppData, l
   }
 }
 
-// Invoked only by an interactive update of the production default profile. Never
-// recover on startup, uninstall, or an unattended retry (arbitrary --profile paths).
-export async function repairDefaultInstallProfile({ installDir, profileDir, localAppData, confirm }) {
-  if (!path.isAbsolute(installDir) || !path.isAbsolute(profileDir) || path.basename(profileDir) !== "NexBotClient") return false;
-  const regFile = installRegistryPath({ installDir, localAppData });
-  function readCandidate() {
-    try {
-      if (!lstatSync(path.dirname(regFile)).isDirectory() || !lstatSync(regFile).isFile()) return null;
-      const bytes = readFileSync(regFile);
-      const reg = JSON.parse(bytes.toString("utf8"));
-      if (reg?.version !== 1 || reg.incomplete !== true || reg.incompleteReason !== MISSING_INSTALL_REGISTRY) return null;
-      if (!sameRegistryPath(reg.installDir, installDir) || !lstatSync(installDir).isDirectory() || !lstatSync(`${regFile}.initialized`).isFile()) return null;
-      if (!Array.isArray(reg.profiles) || reg.profiles.length !== 1 || !sameRegistryPath(reg.profiles[0], profileDir)) return null;
-      if (!lstatSync(profileDir).isDirectory()) return null;
-      for (const name of ["daemon", "devices"]) {
-        const state = lstatSync(path.join(profileDir, name), { throwIfNoEntry: false });
-        if (state && !state.isDirectory()) return null;
-      }
-      // Even an unreadable sibling may own a running daemon. Fail closed on enumeration errors.
-      const siblings = readdirSync(path.dirname(profileDir), { withFileTypes: true });
-      if (siblings.some((entry) => !entry.isFile() && entry.name.toLowerCase().startsWith("nexbotclient-"))) return null;
-      return { reg, bytes };
-    } catch {
-      return null;
+function readDefaultRepairCandidate(regFile, installDir, profileDir) {
+  if (!path.isAbsolute(installDir) || !path.isAbsolute(profileDir) || path.basename(profileDir) !== "NexBotClient") return null;
+  try {
+    if (!lstatSync(path.dirname(regFile)).isDirectory() || !lstatSync(regFile).isFile()) return null;
+    const bytes = readFileSync(regFile);
+    const reg = JSON.parse(bytes.toString("utf8"));
+    if (reg?.version !== 1 || reg.incomplete !== true || reg.incompleteReason !== MISSING_INSTALL_REGISTRY) return null;
+    if (!sameRegistryPath(reg.installDir, installDir) || !lstatSync(installDir).isDirectory() || !lstatSync(`${regFile}.initialized`).isFile()) return null;
+    if (!Array.isArray(reg.profiles) || reg.profiles.length !== 1 || !sameRegistryPath(reg.profiles[0], profileDir)) return null;
+    if (!lstatSync(profileDir).isDirectory()) return null;
+    for (const name of ["daemon", "devices"]) {
+      const state = lstatSync(path.join(profileDir, name), { throwIfNoEntry: false });
+      if (state && !state.isDirectory()) return null;
     }
+    // Even an unreadable sibling may own a running daemon. Fail closed on enumeration errors.
+    const siblings = readdirSync(path.dirname(profileDir), { withFileTypes: true });
+    if (siblings.some((entry) => !entry.isFile() && entry.name.toLowerCase().startsWith("nexbotclient-"))) return null;
+    return { reg, bytes };
+  } catch {
+    return null;
   }
+}
 
-  const before = readCandidate();
+// An ordinary background retry must never act as confirmation that there are
+// no custom --profile paths. The remote flow obtains a separate user decision.
+export function canRepairDefaultInstallProfile({ installDir, profileDir, localAppData }) {
+  return !!readDefaultRepairCandidate(installRegistryPath({ installDir, localAppData }), installDir, profileDir);
+}
+
+export async function repairDefaultInstallProfile({ installDir, profileDir, localAppData, confirm }) {
+  const regFile = installRegistryPath({ installDir, localAppData });
+  const before = readDefaultRepairCandidate(regFile, installDir, profileDir);
   if (!before || (await confirm()) !== true) return false;
   // No lock across a dialog. Recheck both the original bytes and the directory
   // inventory under the same lock as registerInstallProfile before replacing anything.
   const release = acquireRegistryLockSync(`${regFile}.lock`, 2_000);
   try {
-    const current = readCandidate();
+    const current = readDefaultRepairCandidate(regFile, installDir, profileDir);
     if (!current || !current.bytes.equals(before.bytes)) return false;
     writeInstallRegistryAtomic(`${regFile}.${randomBytes(8).toString("hex")}.bak`, current.bytes);
     delete current.reg.incomplete;

@@ -65,6 +65,7 @@ import {
 } from "./desktop-daemon.ts";
 import {
   ClientDaemonController,
+  canRepairDefaultInstallProfile,
   createAuthoritativeSessionApplier,
   createWindowsLogoutCoordinator,
   createWindowsQuitCoordinator,
@@ -4100,15 +4101,76 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     const { opts, file, dir, list } = legacyDefaultInstall();
     const original = readFileSync(file);
     expect(list()).toMatchObject({ ok: false, error: "registry_missing_on_used_install" });
+    expect(canRepairDefaultInstallProfile(opts)).toBe(true);
+    expect(readFileSync(file)).toEqual(original);
     expect(await repairDefaultInstallProfile({ ...opts, confirm: () => false })).toBe(false);
     expect(readFileSync(file)).toEqual(original);
     expect(await repairDefaultInstallProfile({ ...opts, confirm: async () => true })).toBe(true);
+    expect(canRepairDefaultInstallProfile(opts)).toBe(false);
     expect(list()).toEqual({ ok: true, profiles: [opts.profileDir] });
     const backups = readdirSync(dir).filter((entry) => entry.endsWith(".bak"));
     expect(backups).toHaveLength(1);
     expect(readFileSync(path.join(dir, backups[0]!))).toEqual(original);
     registerInstallProfile(opts);
     expect(list().ok).toBe(true);
+  });
+
+  it("only relays a Windows repair confirmation once for the same GUI failure, version and login", async () => {
+    const { opts } = legacyDefaultInstall();
+    let clock = 1000;
+    const exe = path.join(opts.installDir, "fixture.exe");
+    writeFileSync(exe, "");
+    const daemon = new NexBotDesktopDaemon({
+      platform: "win32", appVersion: "0.1.4", profileName: "default", profileDir: opts.profileDir,
+      guiExecutable: exe, uninstallerExecutable: exe, now: () => clock,
+      safeStorage: createAesKeySafeStorage(randomBytes(32)),
+      ipcEndpoint: makeTestIpcEndpoint(opts.profileDir, "upgrade"), ipcPolicy: { platform: "win32" },
+    });
+    const delivered: Array<Record<string, unknown>> = [];
+    const reported: Array<Record<string, unknown>> = [];
+    const auth = { loginGeneration: 1, sessionId: "fixture", origin: "https://fixture.invalid", coreId: "core", expiresAt: 2_000_000 };
+    // Exercise the real dispatch and status paths with an attached synthetic GUI. No installer is run.
+    const bridge = daemon as unknown as {
+      subscribedGui: Set<number>;
+      ipc: { broadcast(name: string, payload: Record<string, unknown>): void };
+      sessionRecord: typeof auth;
+      sessionState: string;
+      runtime: { node: { sendNexBotUpgradeStatus(data: Record<string, unknown>): void } };
+      handleRemoteNexBotUpgrade(request: { requestId: string; targetVersion: string; confirmDefaultProfileFor?: string }): void;
+      handleIpcRequest(conn: { id: number; tier: string }, op: string, params: Record<string, unknown>): Promise<unknown>;
+    };
+    bridge.subscribedGui.add(1);
+    bridge.ipc = { broadcast: (_, payload) => { delivered.push(payload); } };
+    bridge.runtime = { node: { sendNexBotUpgradeStatus: data => { reported.push(data); } } };
+    bridge.sessionState = "active";
+    bridge.sessionRecord = auth;
+    const request = (requestId: string, confirmDefaultProfileFor?: string, targetVersion = "0.1.5") =>
+      bridge.handleRemoteNexBotUpgrade({ requestId, targetVersion, confirmDefaultProfileFor });
+    const fail = (requestId: string, repairable = true) => bridge.handleIpcRequest(
+      { id: 1, tier: "gui_trusted" }, "report_upgrade_status",
+      { requestId, targetVersion: "0.1.5", phase: "failed", error: "registry_missing_on_used_install", canRepairDefaultProfile: repairable },
+    );
+    request("first");
+    expect(delivered[0].confirmDefaultProfileFor).toBeUndefined();
+    await fail("first");
+    expect(reported.at(-1)?.canRepairDefaultProfile).toBe(true);
+    request("changed", "first", "0.1.6");
+    auth.loginGeneration++;
+    request("stale", "first");
+    expect(delivered).toHaveLength(1);
+    request("second");
+    await fail("second");
+    request("confirmed", "second");
+    expect(delivered.at(-1)).toMatchObject({ confirmDefaultProfileFor: "second", repairLoginGeneration: 2 });
+    await fail("confirmed", false);
+    request("replay", "second");
+    expect(delivered).toHaveLength(3);
+    request("last");
+    await fail("last");
+    clock += 600_001;
+    request("expired", "last");
+    expect(delivered).toHaveLength(4);
+    expect(reported.at(-1)).toMatchObject({ requestId: "expired", phase: "failed" });
   });
 
   it("does not repair ambiguous, corrupt or concurrently changed install records (S2.24)", async () => {
@@ -4126,6 +4188,7 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
       JSON.stringify({ ...reg, profiles: [opts.profileDir, custom] }),
     ]) {
       writeFileSync(file, bytes);
+      expect(canRepairDefaultInstallProfile(opts)).toBe(false);
       expect(await repairDefaultInstallProfile({ ...opts, confirm: unexpected })).toBe(false);
       expect(readFileSync(file, "utf8")).toBe(bytes);
     }

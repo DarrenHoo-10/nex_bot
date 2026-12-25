@@ -466,6 +466,75 @@ describe("managed devices listing, telemetry reporting and offline deletion", ()
     expect(syncedMacClient?.name).toBe("mac-air");
   });
 
+  it("only forwards a default-profile confirmation for the matching Windows upgrade failure", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "omb-win-update-"));
+    const app = await createPersonalApp({ dir: path.join(root, "core"), key: randomBytes(32), token: "synthetic-update-token", memoryRuntime: false, identity: false });
+    fixtures.push({ root, app });
+    const paired = app.gateway.pair("Windows", undefined, "windows");
+    const ws = new WebSocket(`${app.origin.replace(/^http/, "ws")}/dcp/v1/connect`, {
+      headers: { Authorization: `Bearer ${paired.token}` },
+    });
+    const commands: Array<{ requestId: string; confirmDefaultProfileFor?: string }> = [];
+    ws.on("message", raw => {
+      const command = JSON.parse(raw.toString());
+      if (command.type === "nexbot.upgrade") commands.push(command);
+    });
+    const release = {
+      version: "0.1.5", file: "setup.exe", key: "nexbot/releases/v0.1.5/setup.exe",
+      size: 1024, sha256: "a".repeat(64), tag: "v0.1.5", publishedAt: "2026-01-01T00:00:00Z", notes: "",
+    };
+    const updates = new ClientUpdateSource({
+      manifest: async () => ({ version: 1 as const, tag: release.tag, publishedAt: release.publishedAt, notes: "", platforms: { "windows-setup": release } }),
+      signedUrl: key => `https://mirror.example.test/${key}`,
+    });
+    const request = (confirmDefaultProfileFor?: string) => app.gateway.requestNexBotUpgrade(
+      paired.deviceId, { origin: app.origin, updates, confirmDefaultProfileFor },
+    );
+    try {
+      await waitFor(() => ws.readyState === WebSocket.OPEN);
+      ws.send(JSON.stringify({
+        type: "hello", policyVersion: 1, platform: "windows",
+        nexbot: { version: "0.1.4", installKind: "windows-client", canRemoteUpgrade: true },
+        identity: { hostname: "desktop", os: "win32", release: "10.0", architecture: "x64", supported: ["device.info"] },
+      }));
+      const status = () => app.gateway.deviceNexBotInfo(paired.deviceId);
+      await waitFor(() => status().canRemoteUpgrade === true);
+      const fail = async (requestId: string, error: string, canRepairDefaultProfile = false) => {
+        const base = { type: "nexbot.upgrade.status", requestId, targetVersion: "0.1.5" };
+        ws.send(JSON.stringify({ ...base, phase: "installing" }));
+        ws.send(JSON.stringify({ ...base, phase: "failed", error, canRepairDefaultProfile }));
+        await waitFor(() => status().upgrade?.phase === "failed");
+      };
+      await request();
+      await waitFor(() => commands.length === 1);
+      await fail(commands[0].requestId, "registry_missing_on_used_install");
+      expect(status()).toMatchObject({
+        canRemoteUpgrade: true, upgrade: { targetVersion: "0.1.5", error: expect.stringContaining("立即更新") },
+      });
+      await expect(request(commands[0].requestId)).rejects.toThrow("修复确认已失效");
+      await request();
+      await waitFor(() => commands.length === 2);
+      expect(commands[1].confirmDefaultProfileFor).toBeUndefined();
+      const prior = commands[1].requestId;
+      await fail(prior, "registry_missing_on_used_install", true);
+      expect(status().upgrade?.canRepairDefaultProfile).toBe(true);
+      await expect(request(commands[0].requestId)).rejects.toThrow("修复确认已失效");
+      release.version = "0.1.6";
+      await expect(request(prior)).rejects.toThrow("修复确认已失效");
+      release.version = "0.1.5";
+      await request(prior);
+      await waitFor(() => commands.length === 3);
+      expect(commands[2].confirmDefaultProfileFor).toBe(prior);
+      await expect(request(prior)).rejects.toThrow("修复确认已失效");
+      await fail(commands[2].requestId, "下载更新失败", true);
+      expect(status().upgrade?.error).toBe("下载更新失败");
+      expect(status().upgrade?.canRepairDefaultProfile).toBeUndefined();
+      expect(app.gateway.deviceNexBotInfo(paired.deviceId, undefined, true).upgrade).toBeUndefined();
+    } finally {
+      ws.close();
+    }
+  });
+
   it("parses NexBot info & upgrade status, dispatches remote background upgrade, and reconciles on reconnect", async () => {
     expect(parseDeviceNexBotReportedInfo(null)).toBeNull();
     expect(parseDeviceNexBotReportedInfo({

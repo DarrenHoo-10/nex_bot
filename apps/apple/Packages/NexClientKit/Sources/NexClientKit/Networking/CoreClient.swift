@@ -331,9 +331,9 @@ extension CoreClient {
         return res.nexbot
     }
 
-    public func upgradeDeviceNexBot(deviceID: String) async throws -> DeviceNexBotUpgradeResponse {
-        struct Body: Encodable { let deviceId: String }
-        return try await post("/api/devices/nexbot/upgrade", body: Body(deviceId: deviceID), timeout: 30)
+    public func upgradeDeviceNexBot(deviceID: String, confirmDefaultProfileFor: String? = nil) async throws -> DeviceNexBotUpgradeResponse {
+        struct Body: Encodable { let deviceId: String; let confirmDefaultProfileFor: String? }
+        return try await post("/api/devices/nexbot/upgrade", body: Body(deviceId: deviceID, confirmDefaultProfileFor: confirmDefaultProfileFor), timeout: 30)
     }
 
     // MARK: External Bots
