@@ -276,6 +276,8 @@ interface WorkerSessionSnapshot {
   session?: CliSessionView;
   pending?: CliRequestView;
   waiting: boolean;
+  engaged: boolean;
+  reviewerResult?: Row[string];
 }
 
 function asRec(value: unknown): Record<string, unknown> {
@@ -983,8 +985,7 @@ export class CliAgentTeamScheduler {
 
   /** Same projection as nex status, using the card's batch of eligible sessions and visible requests.
    * Do not re-read a reused session for an ended run. Task rounds start at one and advance on follow-up. */
-  dispatchWorkerView(row: Row, dispatchId: string, snapshot: WorkerSessionSnapshot) {
-    const task = this.workerTask(String(row.run_id), String(row.id));
+  dispatchWorkerView(row: Row, dispatchId: string, snapshot: WorkerSessionSnapshot, task?: Row) {
     const worker = this.workerView(row, { dispatchId }, task ?? null, snapshot);
     if (!worker.summary && task?.result) worker.summary = extractResultSummary(this.store, task.result);
     if (!worker.role && task?.role) worker.role = String(task.role);
@@ -1029,7 +1030,7 @@ export class CliAgentTeamScheduler {
       status = latestTask?.status === "failed" ? "failed" : "reported";
     } else if (dispStatus === "running" || (liveSession?.online && liveSession.state === "running")) status = "running";
     else status = "reported";
-    const unused = status === "stopped" && !this.workerEngaged(runId, workerId);
+    const unused = status === "stopped" && !(snapshot ? snapshot.engaged : this.workerEngaged(runId, workerId));
     const stats: CliTeamWorkerStats = {};
     // A dependency may wait long before its dispatch. Follow-ups have their own clock.
     if (latestTask?.assignment_id) {
@@ -1049,7 +1050,10 @@ export class CliAgentTeamScheduler {
     return {
       id: workerId,
       runId,
-      ...this.reviewView(workerId, runId),
+      ...(snapshot ? teamReviewView({
+        phase: row.phase, reviewRound: row.review_round, reviewRounds: row.max_rounds,
+        reviewIssues: this.decryptJson<StoredTaskResult>(snapshot.reviewerResult)?.findings ?? [],
+      }) : this.reviewView(workerId, runId)),
       ...link,
       ...(latestTask ? { taskId: String(latestTask.id) } : {}),
       name: String(row.name),
@@ -4264,6 +4268,9 @@ export class CliAgentTeamScheduler {
       this.scheduleDeliveryScan();
       if (decision === "accept") await this.launchReadyTasks(runId);
     }
+    this.store.run(`UPDATE cli_team_mail SET payload_json=json_set(payload_json,'$.decidedAt',?)
+      WHERE run_id=? AND type='escalation' AND sender='nex' AND json_extract(payload_json,'$.assignmentId')=?`,
+      this.clock(), runId, gate.decision_id);
     this.store.audit("team.decide", "cli_team_worker", String(worker.id), { runId, decision, assignmentId: gate.decision_id });
     return { ok: true, text: `已裁决：${decision}。` };
   }
@@ -4762,6 +4769,7 @@ export class CliAgentTeamScheduler {
         subject: taskTitle,
         body: gate && outcome === "succeeded" ? `第 ${gate.round} 轮审查通过。\n${body}` : body,
         payload: {
+          assignmentId: task.assignment_id,
           cardKind: isReview ? "review" : "report",
           outcome,
           actorEngine: String(worker.engine),
