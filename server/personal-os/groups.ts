@@ -9,6 +9,7 @@ import type { TaskRuntime } from "./runtime.ts";
 import { IdentityError } from "./identity-provider.ts";
 import {
   defaultGroupRules,
+  GROUP_ANGLE_MAX,
   groupHandoffLimit,
   type GroupRules,
   type GroupMessage,
@@ -58,6 +59,36 @@ function rules(value: unknown, previous = defaultGroupRules): GroupRules {
     margin: next.margin,
     history: next.history,
   };
+}
+
+// Keep the persisted overrides sparse. In particular, editing one angle must
+// not snapshot the workspace's current instructions or history limit.
+function groupOverrides(stored: string, value: unknown, members: string[]) {
+  if (value === null) return "{}";
+  const previous: Partial<GroupRules> = JSON.parse(stored);
+  const normalized = rules(value, { ...defaultGroupRules, ...previous });
+  const patch = (value ?? {}) as Input;
+  for (const key of ["instructions", "minimum", "margin", "history"] as const)
+    if (Object.hasOwn(patch, key)) Object.assign(previous, { [key]: normalized[key] });
+  const angles = new Map(Object.entries(previous.angles ?? {}).filter(([bot]) => members.includes(bot)));
+  if (patch.angles !== undefined) {
+    if (!patch.angles || typeof patch.angles !== "object" || Array.isArray(patch.angles) ||
+        Object.keys(patch.angles).length > members.length) throw new Error("群成员角度无效");
+    for (const [bot, angle] of Object.entries(patch.angles)) {
+      if (!members.includes(bot)) throw new Error("只能设置本群成员的角度");
+      if (typeof angle !== "string" || Array.from(angle.trim()).length > GROUP_ANGLE_MAX)
+        throw new Error(`每位成员的角度最多 ${GROUP_ANGLE_MAX} 字`);
+      if (angle.trim()) angles.set(bot, angle.trim());
+      else angles.delete(bot);
+    }
+  }
+  if (angles.size) previous.angles = Object.fromEntries(angles);
+  else delete previous.angles;
+  return JSON.stringify(previous);
+}
+
+function memberAngle(member: Row, angles?: GroupRules["angles"]) {
+  return angles?.[String(member.id)] || String(member.description ?? "").trim().split(/[。！？!?\n]|\.\s/u)[0]?.trim() || "";
 }
 
 export class GroupChats {
@@ -114,6 +145,11 @@ export class GroupChats {
   private view(row: Row, joined = 0): PersonalGroup {
     const group = String(row.id),
       members = this.members(group);
+    const overrides: Partial<GroupRules> = JSON.parse(String(row.rules));
+    const angles = Object.fromEntries(members.flatMap(m => {
+      const angle = overrides.angles?.[String(m.id)];
+      return angle ? [[String(m.id), angle]] : [];
+    }));
     const last = this.store.get(
       "SELECT author,content FROM group_messages WHERE deleted_at IS NULL AND group_id=? AND seq>? ORDER BY seq DESC LIMIT 1",
       group, joined,
@@ -124,8 +160,8 @@ export class GroupChats {
       leadId: this.lead(members, row.lead_bot_id),
       memberIds: members.map((m) => String(m.id)),
       managerIds: members.filter((m) => m.manager).map((m) => String(m.id)),
-      rules: rules(JSON.parse(String(row.rules)), this.defaults().rules),
-      inheritsRules: row.rules === "{}",
+      rules: { ...rules(overrides, this.defaults().rules), ...(Object.keys(angles).length ? { angles } : {}) },
+      inheritsRules: Object.keys(overrides).every(key => key === "angles"),
       version: Number(row.version),
       archived: !!row.archived,
       readSeq: Math.max(joined, Number(row.read_seq)),
@@ -139,7 +175,7 @@ export class GroupChats {
       preview: last ? String(last.author) + " · " + String(last.content).slice(0, 100) : "",
     };
   }
-  private message(row: Row, joined = 0): GroupMessage {
+  private message(row: Row): GroupMessage {
     return {
       id: String(row.id),
       seq: Number(row.seq),
@@ -147,15 +183,14 @@ export class GroupChats {
       senderId: row.sender_id ? String(row.sender_id) : null,
       author: String(row.author),
       content: String(row.content),
-      quoteId: row.quote_id && (!joined || this.store.get(
-        "SELECT 1 FROM group_messages WHERE id=? AND group_id=? AND seq>? AND deleted_at IS NULL",
-        row.quote_id, row.group_id, joined,
-      )) ? String(row.quote_id) : null,
+      quoteId: row.visible_quote ? String(row.visible_quote) : null,
+      ...(row.discuss === "opinion" || row.discuss === "respond" ? { discuss: row.discuss } : {}),
+      ...(row.part === "opinion" || row.part === "respond" || row.part === "summary" ? { part: row.part } : {}),
       createdAt: Number(row.created_at),
       mentions: JSON.parse(String(row.mentions)),
       route: String(row.route),
       note: String(row.note),
-      files: this.files.list(String(row.id)),
+      files: JSON.parse(String(row.files)),
     };
   }
   private history(group: Row, input: Input, joined: number, isOwner: boolean): GroupHistory {
@@ -173,15 +208,26 @@ export class GroupChats {
     if (!Number.isSafeInteger(before) || !Number.isSafeInteger(limit) || limit < 1 || limit > 200)
       throw new Error("分页参数无效");
     const rows = this.store.all(
-      "SELECT * FROM group_messages WHERE deleted_at IS NULL AND group_id=? AND seq>? AND seq<? ORDER BY seq DESC LIMIT ?",
-      group.id, joined,
+      `SELECT m.*,CASE WHEN ?=0 OR q.seq>? THEN m.quote_id END visible_quote,
+        CASE WHEN m.route='discuss' THEN
+          (SELECT stage FROM group_deliveries WHERE message_id=m.id AND stage IN ('opinion','respond') LIMIT 1)
+        END discuss,
+        CASE WHEN question.route='discuss' THEN answer.stage END part,
+        (SELECT json_group_array(json_object('id',f.id,'name',f.name,'size',f.size) ORDER BY f.rowid)
+          FROM group_files f WHERE f.message_id=m.id) files
+       FROM group_messages m
+       LEFT JOIN group_messages q ON q.id=m.quote_id AND q.group_id=m.group_id AND q.deleted_at IS NULL
+       LEFT JOIN group_deliveries answer ON answer.task_id=m.source_task AND answer.group_id=m.group_id
+       LEFT JOIN group_messages question ON question.id=answer.message_id
+       WHERE m.deleted_at IS NULL AND m.group_id=? AND m.seq>? AND m.seq<? ORDER BY m.seq DESC LIMIT ?`,
+      joined, joined, group.id, joined,
       before,
       limit + 1,
     );
     const messages = rows
       .slice(0, limit)
       .reverse()
-      .map((row) => this.message(row, joined));
+      .map((row) => this.message(row));
     const roots = JSON.stringify([...new Set(messages.map((m) => m.rootId))]);
     const deliveries = this.store.all(
       `SELECT d.id,d.root_id rootId,d.message_id messageId,d.bot_id botId,
@@ -286,7 +332,7 @@ export class GroupChats {
         this.store.insert("native_groups", {
           id: key,
           name: text(input.name, 100),
-          rules: input.rules == null ? "{}" : JSON.stringify(rules(input.rules, this.defaults().rules)),
+          rules: groupOverrides("{}", input.rules, members),
           updated_at: now(),
         });
         this.replaceMembers(key, members, actor.bot ? [actor.bot] : ids(input.managerIds));
@@ -358,11 +404,7 @@ export class GroupChats {
         this.store.run(
           "UPDATE native_groups SET name=?,rules=?,archived=?,lead_bot_id=?,version=version+1,updated_at=? WHERE id=?",
           text(input.name ?? existing.name, 100),
-          input.rules === undefined
-            ? group.rules
-            : input.rules === null
-              ? "{}"
-              : JSON.stringify(rules(input.rules, existing.rules)),
+          groupOverrides(String(group.rules), input.rules, members),
           Number(archived), leadId,
           now(),
           key,
@@ -646,16 +688,53 @@ export class GroupChats {
     if (targets.some((target) => !members.has(target))) throw new IdentityError(409, "被点名的助手已离群，请重新选择");
   }
   private send(group: string, input: Input, actor: Actor, external?: { root: string; source?: string }) {
-    const targets = ids(input.mentions),
-      summary = input.summaryBotId ? text(input.summaryBotId, 100) : null;
-    this.candidates(group, summary ? [...targets, summary] : targets);
+    const discuss = input.discuss;
+    if (discuss !== undefined) {
+      if (actor.bot) throw new IdentityError(403, "仅主人能发起讨论");
+      if (discuss !== "opinion" && discuss !== "respond") throw new Error("讨论方式无效");
+      if (input.summaryBotId != null) throw new Error("讨论由负责助手收尾，不能另选汇总人");
+    }
+    const mentions = ids(input.mentions);
+    let targets = mentions;
+    let summary = input.summaryBotId ? text(input.summaryBotId, 100) : null;
     if (summary && (!targets.length || actor.bot)) throw new Error("讨论需要显式选择发言人及汇总人");
     const quote = input.quoteId ? text(input.quoteId, 100) : null;
     const quoted = quote ? this.store.get(
-      "SELECT sender_id FROM group_messages WHERE deleted_at IS NULL AND id=? AND group_id=? AND seq>?",
+      "SELECT sender_id,source_task,seq FROM group_messages WHERE deleted_at IS NULL AND id=? AND group_id=? AND seq>?",
       quote, group, this.joined(group, actor.bot),
     ) : undefined;
     if (quote && !quoted) throw new Error("引用消息不在本群");
+    const members = this.members(group);
+    const lead = this.lead(members, this.store.get("SELECT lead_bot_id FROM native_groups WHERE id=?", group)!.lead_bot_id);
+    if (discuss === "respond") {
+      // The receipt transaction also serializes taps from different clients.
+      if (!quote || !quoted) throw new Error("再碰一轮需要引用本群的首次讨论收尾");
+      const prior = this.store.get(`SELECT id,root_id FROM group_messages
+        WHERE group_id=? AND quote_id=? AND route='discuss' AND EXISTS (
+          SELECT 1 FROM group_deliveries WHERE message_id=group_messages.id AND stage='respond')`, group, quote);
+      if (prior) return { id: String(prior.id), rootId: String(prior.root_id) };
+      const first = this.store.get(`SELECT m.id FROM group_deliveries s JOIN group_messages m ON m.id=s.message_id
+        WHERE s.task_id=? AND s.stage='summary' AND s.status='done' AND m.group_id=? AND m.route='discuss'
+          AND m.deleted_at IS NULL AND EXISTS (
+            SELECT 1 FROM group_deliveries WHERE message_id=m.id AND stage='opinion')`, quoted.source_task, group);
+      if (!first) throw new Error("只能引用本群首次讨论的收尾再碰一轮");
+      targets = this.store.all(`SELECT d.bot_id FROM group_deliveries d
+        JOIN group_messages reply ON reply.source_task=d.task_id AND reply.group_id=d.group_id
+        JOIN group_members gm ON gm.group_id=d.group_id AND gm.bot_id=d.bot_id
+        JOIN bots b ON b.id=gm.bot_id AND b.status='active'
+        LEFT JOIN external_bot_group_cursors c ON c.bot_id=b.id AND c.group_id=d.group_id
+        WHERE d.message_id=? AND d.stage='opinion' AND d.status='done' AND reply.deleted_at IS NULL
+          AND reply.seq<? AND reply.seq>COALESCE(c.joined_seq,0) ORDER BY d.rowid`, first.id, quoted.seq)
+        .map(row => String(row.bot_id));
+    } else if (discuss === "opinion" && !mentions.length) {
+      targets = members.filter(m => m.id !== lead).map(m => String(m.id));
+    }
+    if (discuss) {
+      if (!lead) throw new Error("讨论需要一位可用的负责助手收尾");
+      if (!targets.length) throw new Error("至少需要一位可用的发言成员");
+      summary = lead;
+    }
+    this.candidates(group, summary ? [...targets, summary] : targets);
     const fileIds = ids(input.fileIds);
     let content = fileIds.length ? optionalText(input.content, 16000) : text(input.content, 16000);
     const source = actor.task ? this.taskOrigin(actor.task) : undefined;
@@ -673,12 +752,10 @@ export class GroupChats {
     if (this.store.get("SELECT stopped FROM group_roots WHERE id=?", root)?.stopped) throw new Error("接力已停止");
     const messageId = id();
     const author = actor.bot ? String(this.store.get("SELECT name FROM bots WHERE id=?", actor.bot)!.name) : "我";
-    const members = this.members(group);
-    const lead = this.lead(members, this.store.get("SELECT lead_bot_id FROM native_groups WHERE id=?", group)!.lead_bot_id);
     const automatic = !actor.bot && !targets.length
       ? (quoted?.sender_id && members.some((m) => m.id === quoted.sender_id) ? String(quoted.sender_id) : lead)
       : null;
-    const route = targets.length ? "explicit" : automatic ? "selected" : "quiet";
+    const route = discuss ? "discuss" : targets.length ? "explicit" : automatic ? "selected" : "quiet";
     this.store.insert("group_messages", {
       id: messageId,
       group_id: group,
@@ -686,7 +763,7 @@ export class GroupChats {
       sender_id: actor.bot ?? null,
       author,
       content,
-      mentions: JSON.stringify(targets),
+      mentions: JSON.stringify(discuss === "respond" ? [] : mentions),
       quote_id:
         quote ??
         (source?.execution
@@ -705,11 +782,11 @@ export class GroupChats {
     const row = this.store.get("SELECT * FROM group_messages WHERE id=?", messageId)!;
     if (automatic) this.enqueue(row, automatic, "reply");
     if (actor.bot) this.handoff(row, actor.bot, targets, lead);
-    else for (const target of targets) this.enqueue(row, target, summary ? "opinion" : "reply");
+    else for (const target of targets) this.enqueue(row, target, discuss ?? (summary ? "opinion" : "reply"));
     if (actor.bot && targets.length)
       this.store.run(`UPDATE group_messages SET return_pending=1 WHERE id=?
         AND EXISTS(SELECT 1 FROM group_deliveries WHERE message_id=? AND stage='handoff' AND bot_id IS NOT ?)
-        AND NOT EXISTS(SELECT 1 FROM group_deliveries WHERE root_id=? AND stage IN ('opinion','summary'))`,
+        AND NOT EXISTS(SELECT 1 FROM group_deliveries WHERE root_id=? AND stage IN ('opinion','respond','summary'))`,
         messageId, messageId, lead, root);
     if (summary) this.enqueue(row, summary, "summary");
     return { id: messageId, rootId: root };
@@ -820,7 +897,7 @@ export class GroupChats {
         JOIN group_deliveries receipt ON receipt.message_id=answer.message_id
         JOIN tasks t ON t.id=receipt.task_id
         WHERE answer.task_id=m.source_task AND t.conversation_id=? AND
-          ((answer.stage='opinion' AND receipt.stage='summary') OR
+          ((answer.stage IN ('opinion','respond') AND receipt.stage='summary') OR
            (answer.stage='handoff' AND receipt.stage='return')))`;
     const recent = this.store.all(
       `SELECT author,substr(content,1,1200) content FROM group_messages m WHERE deleted_at IS NULL AND group_id=? AND seq<? AND seq>?
@@ -890,7 +967,7 @@ export class GroupChats {
       } else if (op === "summarize") {
         if (
           !this.store.get(
-            "SELECT 1 FROM group_deliveries WHERE message_id=? AND stage='opinion' AND status='done'",
+            "SELECT 1 FROM group_deliveries WHERE message_id=? AND stage IN ('opinion','respond') AND status='done'",
             message.id,
           )
         )
@@ -946,8 +1023,8 @@ export class GroupChats {
     }
     this.queueReturns();
     this.store.run(`UPDATE group_deliveries AS s SET status='queued' WHERE s.status='waiting' AND s.stage='summary'
-      AND EXISTS(SELECT 1 FROM group_deliveries d WHERE d.message_id=s.message_id AND d.stage='opinion' AND d.status='done')
-      AND NOT EXISTS(SELECT 1 FROM group_deliveries d WHERE d.message_id=s.message_id AND d.stage='opinion' AND d.status!='done')`);
+      AND EXISTS(SELECT 1 FROM group_deliveries d WHERE d.message_id=s.message_id AND d.stage IN ('opinion','respond') AND d.status='done')
+      AND NOT EXISTS(SELECT 1 FROM group_deliveries d WHERE d.message_id=s.message_id AND d.stage IN ('opinion','respond') AND d.status!='done')`);
     // Select only the head of each runnable local queue. A busy pair cannot
     // monopolize a batch or spin the drain while it waits for settlement.
     const queue = this.store.all(`SELECT d.* FROM group_deliveries d WHERE d.status='queued' AND (
@@ -1005,7 +1082,7 @@ export class GroupChats {
         const answers =
           d.stage === "summary"
             ? this.store.all(
-                "SELECT m.id,m.author,substr(m.content,1,1800) content FROM group_messages m JOIN group_deliveries a ON a.task_id=m.source_task WHERE m.deleted_at IS NULL AND a.message_id=? AND a.stage='opinion' AND a.status='done' AND m.group_id=? ORDER BY m.seq",
+                "SELECT m.id,m.author,substr(m.content,1,1800) content FROM group_messages m JOIN group_deliveries a ON a.task_id=m.source_task WHERE m.deleted_at IS NULL AND a.message_id=? AND a.stage IN ('opinion','respond') AND a.status='done' AND m.group_id=? ORDER BY m.seq",
                 d.message_id,
                 group.id,
               )
@@ -1158,8 +1235,9 @@ export class GroupChats {
       LEFT JOIN external_bots e ON e.bot_id=m.bot_id LEFT JOIN bot_public_profiles p ON p.bot_id=b.id
       WHERE m.group_id=? ORDER BY m.position,m.bot_id`, group.id);
     const lead = this.lead(members, group.lead_bot_id);
+    const { angles }: GroupRules = JSON.parse(String(group.rules));
     const roster = members.map((m) => ({
-      id: m.id, name: m.name, description: m.description, expertise: JSON.parse(String(m.expertise_json ?? "[]")).slice(0, 3),
+      id: m.id, name: m.name, angle: memberAngle(m, angles), description: m.description, expertise: JSON.parse(String(m.expertise_json ?? "[]")).slice(0, 3),
       ...(m.platform ? { external: m.platform, reply: m.platform === "dot" ? "定时查看收件箱后回群，不要干等" : "唤醒后异步回群" } : {}),
     }));
     const instructions = rules(JSON.parse(String(group.rules)), this.defaults().rules).instructions;
