@@ -3,6 +3,8 @@
 import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, isCliBranchName, isCliEffort, isCliModel, isSafeCliArg, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX, validateDispatchTeam } from "../../../shared/cli-dispatch.ts";
 
+import { askOptions } from "../task-asks.ts";
+
 export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve"] as const;
 export type CliToolAction = (typeof CLI_TOOL_ACTIONS)[number];
 export const isCliToolAction = (action: string): action is CliToolAction => (CLI_TOOL_ACTIONS as readonly string[]).includes(action);
@@ -56,6 +58,10 @@ export function cliToolDevice(args: Record<string, unknown>): string {
 
 /** Throws a plain Error (shown to the model) when the arguments cannot be a valid call. */
 export function validateCliToolArgs(action: CliToolAction, args: Record<string, unknown>) {
+  if (args.options !== undefined) {
+    if (action !== "cli.review" || args.verdict !== "needs_user") throw new Error("options 仅适用于 cli.review 的 needs_user");
+    askOptions(args.options);
+  }
   if (args.team !== undefined && action !== "cli.start" && action !== "cli.send") throw new Error("team 仅适用于 cli.start 和 cli.send");
   const key = () => { if (!parseCliKey(args.key)) throw new Error("会话 key 无效，请用 cli.list 返回的 key"); };
   const device = () => { if (typeof args.deviceId !== "string" || !args.deviceId.trim() || args.deviceId.length > CLI_LIMITS.deviceId) throw new Error("设备无效"); };

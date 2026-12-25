@@ -986,6 +986,10 @@ export class GroupChats {
           || (d.stage === "return" && this.store.get("SELECT 1 FROM tasks WHERE id=? AND conversation_id=?", message.source_task, conversation));
         const sender = message.sender_id ? "Bot " + message.author : "主人";
         const material = [repeated ? "接续群消息 " + message.id : `发言人 ${sender}，消息 ID ${message.id}\n${message.content}`];
+        const decision = !message.sender_id && message.quote_id && this.store.get(`SELECT id,session_key,question FROM bot_cli_dispatches
+          WHERE group_id=? AND group_message_id=? AND bot_id=? AND answer_ref=? AND status='needs_user'`,
+          group.id, message.quote_id, d.bot_id, message.id);
+        if (decision) material.unshift(`主人答复了派活问题（仅供内部参考）：${JSON.stringify(decision)}。用 cli.send 带 dispatchId 和 key、不带 title 继续。`);
         if (review) material.unshift("仅供内部验收，群里只发进度和结论。", dispatchWakeText(review));
         if (continuation) material.unshift(String(d.stage).startsWith("consent:allow:")
           ? "主人已允许在本群派活，请接着处理这一轮需求。" : "主人不允许派活，请改用文字方式完成。");

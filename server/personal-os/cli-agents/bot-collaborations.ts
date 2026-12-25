@@ -1,3 +1,4 @@
+import { decisionColumns, decisionView } from "./dispatch-decision.ts";
 import { plainLine } from "./progress-line.ts";
 import { BOT_TEAM_LEAD_ROLE, type BotCollaboration, type BotCollaborationList, type BotCollaborationMember } from "../../../shared/bot-collaboration.ts";
 import { parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents.ts";
@@ -52,7 +53,7 @@ function totalChanges(samples: Map<string, Sample>): BotCollaboration["changes"]
 function dispatchRows(store: CoreStore, botId?: string, groupId?: string): Row[] {
   const read = (ended: boolean) => store.all(
     `SELECT d.id,d.bot_id,d.session_key,d.title,d.status,d.rework_count,d.question,d.result_text,d.result_reason,d.git_changes_json,
-            d.created_at,d.updated_at,d.group_id,d.group_message_id
+            d.created_at,d.updated_at,d.sent_at,d.relay_json,d.result_at,${decisionColumns},d.group_id,d.group_message_id
      FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
      WHERE b.workspace_id=? AND b.owner_user_id=? ${!ended ? "" : groupId ? "AND d.group_id=?" : botId ? "AND d.bot_id=?" : ""}
        AND (d.group_id IS NULL OR EXISTS (SELECT 1 FROM group_messages m WHERE m.id=d.group_message_id AND m.deleted_at IS NULL))
@@ -165,7 +166,7 @@ export function readBotCollaborations(
     return {
       ...(row.group_id && row.group_message_id ? { group: { id: String(row.group_id), messageId: String(row.group_message_id) } } : {}),
       id: d.id, botId: d.botId, title: d.title, status: d.status, lead: { type: "session", sessionKey: d.sessionKey },
-      members: [leadMember, ...members.values()], requests: pending, question: d.question ?? null,
+      members: [leadMember, ...members.values()], requests: pending, question: d.question ?? null, ...decisionView(row),
       changes: totalChanges(samples), createdAt: d.createdAt, endedAt: ended ? d.updatedAt : null,
     };
   });

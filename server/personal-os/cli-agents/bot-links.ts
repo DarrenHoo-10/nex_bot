@@ -4,6 +4,8 @@
 // A cli.send with a title opens a dispatch. When the session ends a turn after that send, the session's last reply
 // is recorded and the Agent that dispatched it is woken in the conversation it dispatched from, to review the result
 // with cli.review. What the user does in the Agent area is never restricted.
+import { decisionColumns, decisionView } from "./dispatch-decision.ts";
+import { askOptions } from "../task-asks.ts";
 import { checkGroupCli, createGroupCard, executionOrigin, groupSession } from "../group-dispatch.ts";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -577,7 +579,7 @@ export class BotLinks {
   attentionData(): { dispatches: Map<string, CliAttentionDispatch> } {
     const dispatches = new Map<string, CliAttentionDispatch>();
     const rows = this.store.all(
-      `SELECT d.id,d.bot_id,d.session_key,d.title,d.status,d.rework_count,d.question,d.done_when_json
+      `SELECT d.id,d.bot_id,d.session_key,d.title,d.status,d.rework_count,d.question,d.updated_at,${decisionColumns},d.done_when_json
        FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
        WHERE b.workspace_id=? AND b.owner_user_id=? AND d.status IN ${ACTIVE}
        ORDER BY d.created_at ASC, d.rowid ASC`,
@@ -585,14 +587,14 @@ export class BotLinks {
     );
     for (const row of rows) {
       const key = String(row.session_key);
-      const question = typeof row.question === "string" && row.question.length > 0 ? row.question : undefined;
+      const { question, questionId, options } = decisionView(row);
       dispatches.set(key, {
         id: String(row.id),
         botId: String(row.bot_id),
         title: String(row.title),
-        status: row.status as CliAttentionDispatchStatus,
+        status: row.answer_pending ? "running" : row.status as CliAttentionDispatchStatus,
         reworkCount: Number(row.rework_count ?? 0),
-        ...(question !== undefined ? { question } : {}),
+        ...(question && { question, questionId, options }),
         doneWhen: doneWhen(row),
       });
     }
@@ -727,8 +729,8 @@ export class BotLinks {
 
   private restore(row: Row, expected: { afterTurn: number; sentAt: number }) {
     this.store.run(
-      "UPDATE bot_cli_dispatches SET status=?,rework_count=?,after_turn=?,base_turn=?,base_ended_at=?,prompt_hash=?,sent_at=?,question=?,updated_at=? WHERE id=? AND status='running' AND after_turn=? AND sent_at=?",
-      row.status, row.rework_count, row.after_turn, row.base_turn, row.base_ended_at, row.prompt_hash ?? null, row.sent_at, row.question, this.clock(), row.id, expected.afterTurn, expected.sentAt,
+      "UPDATE bot_cli_dispatches SET status=?,rework_count=?,relay_json=?,after_turn=?,base_turn=?,base_ended_at=?,prompt_hash=?,sent_at=?,question=?,updated_at=? WHERE id=? AND status='running' AND after_turn=? AND sent_at=?",
+      row.status, row.rework_count, row.relay_json ?? null, row.after_turn, row.base_turn, row.base_ended_at, row.prompt_hash ?? null, row.sent_at, row.question, this.clock(), row.id, expected.afterTurn, expected.sentAt,
     );
   }
 
@@ -888,8 +890,8 @@ export class BotLinks {
     const base = this.turnBase(key);
     const hash = text ? dispatchPromptHash(text) : null;
     const changed = this.store.run(
-      "UPDATE bot_cli_dispatches SET status='running',rework_count=rework_count+1,after_turn=?,base_turn=?,base_ended_at=?,prompt_hash=?,sent_at=?,updated_at=? WHERE id=? AND status='reviewing'",
-      base.afterTurn, base.baseTurn, base.baseEndedAt, hash, sentAt, sentAt, dispatchId,
+      "UPDATE bot_cli_dispatches SET status='running',rework_count=rework_count+1,relay_json=json_insert(COALESCE(relay_json,'[]'),'$[#]',json_object('round',rework_count+1,'at',?,'previous',result_at,'reason',result_reason)),after_turn=?,base_turn=?,base_ended_at=?,prompt_hash=?,sent_at=?,updated_at=? WHERE id=? AND status='reviewing'",
+      sentAt, base.afterTurn, base.baseTurn, base.baseEndedAt, hash, sentAt, sentAt, dispatchId,
     ).changes;
     if (!changed) throw new Error("该会话没有待验收的派活");
     return { kind: "rework" as const, dispatchId, row, written: { afterTurn: base.afterTurn, sentAt } };
@@ -938,7 +940,9 @@ export class BotLinks {
         return this.prepareRework(row, text);
       }
       const question = cut(text, REVIEW_QUESTION_MAX);
-      const changed = this.store.run("UPDATE bot_cli_dispatches SET status='needs_user',question=?,updated_at=? WHERE id=? AND status='reviewing'", question, at, dispatchId).changes;
+      const options = args.options === undefined ? null : JSON.stringify(askOptions(args.options));
+      const changed = this.store.run(`UPDATE bot_cli_dispatches SET status='needs_user',question=?,question_id=?,options_json=?,
+        answer_ref=NULL,updated_at=? WHERE id=? AND status='reviewing'`, question, id(), options, at, dispatchId).changes;
       if (!changed) throw new Error("该会话没有待验收的派活");
       return { kind: "needs_user" as const, dispatchId, row, question };
     });
@@ -1674,8 +1678,8 @@ export class BotLinks {
   private recoveryFailed(row: Row) {
     const question = "无法从会话记录核实本轮结果，请打开会话核对后继续或取消派活。";
     const changed = this.store.run(
-      "UPDATE bot_cli_dispatches SET status='needs_user',question=?,updated_at=? WHERE id=? AND status='running' AND sent_at=?",
-      question, this.clock(), row.id, row.sent_at,
+      "UPDATE bot_cli_dispatches SET status='needs_user',question=?,question_id=?,options_json=NULL,answer_ref=NULL,updated_at=? WHERE id=? AND status='running' AND sent_at=?",
+      question, id(), this.clock(), row.id, row.sent_at,
     ).changes;
     if (!changed) return;
     this.clearTimer(String(row.id));
@@ -1747,10 +1751,10 @@ export class BotLinks {
   private failDispatch(row: Row, reason: string, turn?: number) {
     const text = cut(reason, 200);
     const changed = this.store.run(
-      `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason='error',result_error=?,result_text=?,
+      `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason='error',result_error=?,result_text=?,result_at=?,
               checks_json='[]',delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
        WHERE id=? AND status='running' AND after_turn=? AND sent_at=?`,
-      turn ?? null, text, text, this.clock(), row.id, row.after_turn, row.sent_at,
+      turn ?? null, text, text, this.clock(), this.clock(), row.id, row.after_turn, row.sent_at,
     ).changes;
     if (!changed) return;
     this.clearTimer(String(row.id));
@@ -1877,11 +1881,11 @@ export class BotLinks {
     const resultText = this.formatCollectedResult(event?.reason === "error" ? event.error || result.reply || "会话执行失败" : result.reply, this.latestEndedTeamRun(dispatchId));
     const prepared = this.store.transaction(() => {
       const changed = this.store.run(
-        `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason=?,result_error=?,result_text=?,
+        `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason=?,result_error=?,result_text=?,result_at=?,
                 checks_json=?,git_changes_json=COALESCE(?,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
          WHERE id=? AND status='running' AND after_turn=? AND sent_at=? AND (bot_id=? OR group_id IS NOT NULL)`,
         event?.turn ?? null, event?.reason ?? "end", event?.error === undefined ? null : cut(event.error, CLI_LIMITS.turnError),
-        resultText, JSON.stringify(checks), changes ? JSON.stringify(changes) : null, this.clock(), dispatchId, row.after_turn, row.sent_at, row.bot_id,
+        resultText, this.clock(), JSON.stringify(checks), changes ? JSON.stringify(changes) : null, this.clock(), dispatchId, row.after_turn, row.sent_at, row.bot_id,
       ).changes;
       if (!changed) return null;
       // Advance the prompt and turn baseline before committing. A concurrent drain must never

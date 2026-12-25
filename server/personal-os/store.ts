@@ -1473,6 +1473,21 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec("PRAGMA foreign_keys=ON");
       }
     }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=137")) this.transaction(() => {
+      const schema = `
+        ALTER TABLE bot_cli_dispatches ADD COLUMN question_id TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN options_json TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN answered_id TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN answer_text TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN answer_at INTEGER;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN answer_ref TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN relay_json TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN result_at INTEGER;
+        ALTER TABLE cli_team_workers ADD COLUMN progress_note TEXT;
+        ALTER TABLE cli_team_workers ADD COLUMN progress_at INTEGER;`;
+      applyCliAdditions(schema);
+      this.insert("schema_migrations", { version: 137, checksum: hash(schema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

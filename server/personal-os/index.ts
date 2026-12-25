@@ -49,6 +49,7 @@ import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
 import { BotLinks } from "./cli-agents/bot-links.ts";
+import { decideDispatch } from "./cli-agents/dispatch-decision.ts";
 import { readBotCollaborations } from "./cli-agents/bot-collaborations.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
 import { AutoApproval } from "./auto-approval.ts";
@@ -762,6 +763,10 @@ export async function createPersonalApp(options: AppOptions) {
   const previousOnSettled = runtime.onSettled;
   runtime.onSettled = (taskId) => {
     try { previousOnSettled?.(taskId); } finally {
+      if (store.get("SELECT 1 FROM bot_cli_dispatches WHERE status='needs_user' AND answer_ref IS NOT NULL LIMIT 1")) {
+        cliAttention.notify();
+        collaborationChanged();
+      }
       queueMicrotask(() => externalBots.drainDelegations());
       try { computerPreview.onTaskSettled(taskId); } catch { /* never roll back task settlement */ }
     }
@@ -2262,6 +2267,14 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"), source)); return;
       }
 
+      if (url.pathname === "/api/bots/collaborations/decide" && request.method === "POST") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "只有工作区主人能答复");
+        const result = decideDispatch(store, data, String(session.id), agents, jobs, groups);
+        cliAttention.notify();
+        changed();
+        json(response, 200, result);
+        return;
+      }
       if (url.pathname.startsWith("/api/groups/") && request.method === "POST") {
         if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "群聊不属于此账号");
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
