@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FRAME_PAYLOAD_MAX, WS_PING_MS, WS_PONG_TIMEOUT_MS } from "../../../shared/cli-agents";
+import { FRAME_PAYLOAD_MAX, MAX_ITEMS_PER_MESSAGE, WS_PING_MS, WS_PONG_TIMEOUT_MS } from "../../../shared/cli-agents";
 import { decodeTermFrame, encodeTermFrame, TERM_INPUT, TERM_OUTPUT } from "../../../shared/cli-agent-frames";
 import { CLOSE_UNAUTHORIZED, CliStream, createDefaultSocket, reconnectDelay, RECONNECT_MAX_MS, RECONNECT_MIN_MS, WS_PROBE_TIMEOUT_MS, type SocketLike, type StreamEvent } from "./stream";
 import { session } from "./fixtures";
@@ -206,6 +206,31 @@ describe("connection", () => {
     expect(sockets).toHaveLength(2);
     stream.reconnectNow();
     expect(sockets).toHaveLength(2);
+  });
+
+  it("resubscribes with updated bounded known marks and ignores late events from the old socket", () => {
+    stream.start();
+    stream.subscribeList();
+    stream.subscribeSession("dev1:claude:s1", ["seed"]);
+    const first = last();
+    first.open();
+    const marks = Array.from({ length: MAX_ITEMS_PER_MESSAGE + 5 }, (_, index) => `m${index}`);
+    stream.updateSessionKnown("dev1:claude:s1", marks);
+    first.drop(1001);
+    vi.advanceTimersByTime(RECONNECT_MIN_MS);
+    const second = last();
+    expect(second).not.toBe(first);
+    second.open();
+    expect(second.json()).toEqual([
+      { type: "sub.list" },
+      { type: "sub.session", key: "dev1:claude:s1", known: marks.slice(-MAX_ITEMS_PER_MESSAGE), sync: 2, view: "conversation" },
+    ]);
+    // Late frames or close events on the superseded socket must be ignored completely.
+    const messageCount = events.filter((event) => event.type === "message").length;
+    first.receive(JSON.stringify({ type: "summary", waiting: 9, running: 9 }));
+    first.drop(CLOSE_UNAUTHORIZED);
+    expect(stream.isOpen).toBe(true);
+    expect(events.filter((event) => event.type === "message")).toHaveLength(messageCount);
   });
 });
 

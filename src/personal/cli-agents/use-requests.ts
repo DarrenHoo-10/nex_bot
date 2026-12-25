@@ -2,7 +2,7 @@
 // first HTTP read, and what this page answered.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CliAnswerDecision, CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
-import { dismissRequests, dropOpen, EMPTY_STORE, markAnswered, mergePending, nextExpiry, resolveRequest, setPending, type RequestStore } from "./requests";
+import { dismissRequests, dropOpen, EMPTY_STORE, markAnswered, mergePending, nextExpiry, reconcilePending, resolveRequest, setPending, type RequestStore } from "./requests";
 import { answerRequest, CliApiError } from "./api";
 import type { CliStream } from "./stream";
 
@@ -13,7 +13,11 @@ export function useCliRequests(stream: CliStream) {
   useEffect(() => stream.on((event) => {
     if (event.type !== "message") return;
     const message = event.message;
-    if (message.type === "list") setStore(dropOpen);
+    if (message.type === "list") {
+      // Avoid clearing visible pending cards on a suspiciously empty reconnect snapshot;
+      // confirmed HTTP reconciliation or an explicit list.delta remove still clears them.
+      if (message.devices.length > 0 || message.sessions.length > 0) setStore(dropOpen);
+    }
     else if (message.type === "requests") setStore((current) => setPending(current, message.key, message.requests));
     else if (message.type === "request.resolved") setStore((current) => resolveRequest(current, message.key, message.id, message.by));
   }), [stream]);
@@ -28,6 +32,7 @@ export function useCliRequests(stream: CliStream) {
   }, [expiry]);
 
   const merge = useCallback((views: readonly CliRequestView[]) => setStore((current) => mergePending(current, views)), []);
+  const reconcile = useCallback((views: readonly CliRequestView[]) => setStore((current) => reconcilePending(current, views)), []);
   const latest = useRef(store);
   latest.current = store;
   const answer = useCallback(async (key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) => {
@@ -45,5 +50,5 @@ export function useCliRequests(stream: CliStream) {
     }
   }, []);
   const dismiss = useCallback((key: CliSessionKey, ids: readonly string[]) => setStore((current) => dismissRequests(current, key, ids)), []);
-  return { store, now, merge, answer, dismiss };
+  return { store, now, merge, reconcile, answer, dismiss };
 }

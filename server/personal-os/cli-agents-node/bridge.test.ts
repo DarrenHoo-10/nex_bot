@@ -3108,6 +3108,7 @@ describe("Stage 0 scope isolation and ownership verification (P0-01 / R04)", () 
     // Switch scope to B and start B's own verified terminal on hcB while A's stopAllOwned is waiting!
     selectedHc = hcB;
     t.bridge.setScope("https://core.test", "ws-b", { deviceId: "dev-b" });
+    t.bridge.link(t.link);
     const bStarted = await t.call("start", { engine: "claude", cwd: workDir }, "start-b", 10_000);
     expect(bStarted.ok).toBe(true);
     const bAddr = (bStarted.result as { terminal: string }).terminal;
@@ -4027,6 +4028,7 @@ describe("Stage 0 scope isolation and ownership verification (P0-01 / R04)", () 
           // and start a fresh terminal reusing A's EXACT second address (`targetReusedAddr`, R6.02)!
           selectedHc = hcB;
           t.bridge.setScope("https://core.test", "ws-b", { deviceId: "dev-b" });
+          t.bridge.link(t.link);
           const origRunB = hcB.run.bind(hcB);
           hcB.run = async (params) => {
             const created = await origRunB(params);

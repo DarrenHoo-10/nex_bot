@@ -581,6 +581,8 @@ const MAX_FILE_BYTES = 64 * 1024;
 const HOOK_STDIN_LIMIT = 256 * 1024;
 const HOOK_PROMPT_TIMEOUT_MS = 2800;
 const TIMEOUT_MS = 65_000;
+const TEAM_STAGEABLE_TIMEOUT_MS = 70_000;
+const TEAM_STAGEABLE_COMMANDS = new Set(["report", "ask", "escalate", "note", "reply", "send"]);
 const SECRET_WAIT_TIMEOUT_MS = 560_000;
 const SECRET_ACK_TIMEOUT_MS = 10_000;
 const REPLY_LIMIT = 2 * 1024 * 1024;
@@ -1144,7 +1146,9 @@ async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS,
   const requestId = typeof explicitRequestId === "string" && explicitRequestId.trim() ? explicitRequestId.trim() : randomUUID();
   const payload = { v: 1, kind, token, requestId, command, args, ...(caller ? { caller } : {}) };
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
-  const effectiveTimeoutMs = !(options && options.hookCaller) && Number(process.env.NEX_REQUEST_TIMEOUT_MS) > 0 ? Number(process.env.NEX_REQUEST_TIMEOUT_MS) : timeoutMs;
+  const isStageableTeam = kind === "team" && !nativeMode && TEAM_STAGEABLE_COMMANDS.has(command) && !(command === "send" && args && (args.mode === "steer" || args.steer === true));
+  const defaultTimeoutMs = timeoutMs === TIMEOUT_MS && isStageableTeam ? TEAM_STAGEABLE_TIMEOUT_MS : timeoutMs;
+  const effectiveTimeoutMs = !(options && options.hookCaller) && Number(process.env.NEX_REQUEST_TIMEOUT_MS) > 0 ? Number(process.env.NEX_REQUEST_TIMEOUT_MS) : defaultTimeoutMs;
   const maxRetries = typeof options?.maxRetries === "number" ? Math.max(0, Math.min(options.maxRetries, PRE_WRITE_BACKOFF_MS.length)) : PRE_WRITE_BACKOFF_MS.length;
   const deadline = Date.now() + effectiveTimeoutMs;
 
@@ -2031,6 +2035,8 @@ import http from "node:http";
 import net from "node:net";
 
 const TIMEOUT_MS = 65_000;
+const TEAM_STAGEABLE_TIMEOUT_MS = 70_000;
+const TEAM_STAGEABLE_COMMANDS = new Set(["report", "ask", "escalate", "note", "reply", "send"]);
 const REPLY_LIMIT = 2 * 1024 * 1024;
 const PRE_WRITE_BACKOFF_MS = [50, 150, 300, 600, 1000];
 const PRE_WRITE_CODES = new Set(["ECONNREFUSED", "ENOENT", "EADDRNOTAVAIL", "EAGAIN"]);
@@ -2706,7 +2712,8 @@ async function invokeTool(tool, rawArgs, meta = null) {
     }
   }
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
-  const timeoutMs = (kind === "secret" && (wireCommand === "delete" || (wireCommand === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (wireCommand === "delete" || wireCommand === "forget")) ? 560_000 : TIMEOUT_MS;
+  const isStageableTeam = kind === "team" && !caller && TEAM_STAGEABLE_COMMANDS.has(wireCommand) && !(wireCommand === "send" && args && (args.mode === "steer" || args.steer === true));
+  const timeoutMs = (kind === "secret" && (wireCommand === "delete" || (wireCommand === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (wireCommand === "delete" || wireCommand === "forget")) ? 560_000 : isStageableTeam ? TEAM_STAGEABLE_TIMEOUT_MS : TIMEOUT_MS;
   const requestId = randomUUID();
   const payload = { v: 1, kind, token, requestId, command: wireCommand, args, ...(caller ? { caller } : {}) };
   const deadline = Date.now() + timeoutMs;

@@ -33,9 +33,9 @@ export function session(overrides: Partial<CliSessionView> = {}): CliSessionView
   };
 }
 
-export const userItem = (id: string, ts: number, text = "你好"): CliItem => ({ kind: "user", id, ts, text });
-export const assistantItem = (id: string, ts: number, text = "好的"): CliItem => ({ kind: "assistant", id, ts, text });
-export const toolItem = (id: string, ts: number, status: "running" | "ok" | "error" = "ok"): CliItem => ({ kind: "tool", id, ts, name: "Bash", input: "ls -la\nsecond", status, output: "ok" });
+export const userItem = (id: string, ts: number, text = "你好"): Extract<CliItem, { kind: "user" }> => ({ kind: "user", id, ts, text });
+export const assistantItem = (id: string, ts: number, text = "好的"): Extract<CliItem, { kind: "assistant" }> => ({ kind: "assistant", id, ts, text });
+export const toolItem = (id: string, ts: number, status: "running" | "ok" | "error" = "ok"): Extract<CliItem, { kind: "tool" }> => ({ kind: "tool", id, ts, name: "Bash", input: "ls -la\nsecond", status, output: "ok" });
 
 export function permissionRequest(overrides: Partial<CliRequestView> = {}): CliRequestView {
   return { id: "r1", key: "dev1:claude:s1", kind: "permission", tool: "Bash", summary: "rm -rf build", createdAt: 1_000, expiresAt: Date.now() + 600_000, ...overrides };

@@ -1619,4 +1619,64 @@ final class CliAgentsTests: XCTestCase {
         model.handle(.message(.team(runs: nil, run: run3)))
         XCTAssertTrue(invalidatedA)
     }
+
+    func testReconnectSnapshotGuardsEmptyAndStaleProjectedSnapshots() {
+        let older = CliItem(id: "u0", ts: 1, kind: .user, text: "更早的提问", seq: 100, turnId: "t0")
+        let anchor = CliItem(id: "u1", ts: 2, kind: .user, text: "当前提问", seq: 200, turnId: "t1")
+        let reply = CliItem(id: "a1", ts: 3, kind: .assistant, text: "当前回复", seq: 250, turnId: "t1")
+        let newer = CliItem(id: "u2", ts: 4, kind: .user, text: "更新的实时提问", seq: 300, turnId: "t2")
+        let state = CliTranscript.SyncState(epoch: 2, items: [older, anchor, reply, newer], more: false)
+
+        // Incomplete empty snapshot at the same or unknown epoch must not clear visible items.
+        XCTAssertEqual(CliTranscript.applySnapshot(state, items: [], more: false, epoch: 2), state)
+        XCTAssertEqual(CliTranscript.applySnapshot(state, items: [], more: false, epoch: nil), state)
+
+        // Delayed strictly-older projected snapshot must not drop newer live turns.
+        let delayedOlder = CliItem(id: "u-old", ts: 0, kind: .user, text: "延迟旧快照", seq: 50, turnId: "t-old")
+        XCTAssertEqual(CliTranscript.applySnapshot(state, items: [delayedOlder], more: true, epoch: 2), state)
+
+        // Overlapping same-epoch snapshot preserves earlier loaded pages (even when more == false) and newer live turns.
+        let updatedAnchor = CliItem(id: "u1-fresh", ts: 2, kind: .user, text: "当前提问", seq: 200, turnId: "t1")
+        let merged = CliTranscript.applySnapshot(state, items: [updatedAnchor], more: false, epoch: 2)
+        XCTAssertEqual(merged.items.map(\.id), ["u0", "u1-fresh", "u2"])
+        XCTAssertFalse(merged.more)
+
+        // Strictly higher epoch is an authoritative rewind/reset and replaces cleanly even when empty.
+        let rewound = CliTranscript.applySnapshot(state, items: [], more: false, epoch: 3)
+        XCTAssertEqual(rewound.epoch, 3)
+        XCTAssertTrue(rewound.items.isEmpty)
+    }
+
+    func testReconcilePendingReplacesOpenCardsAndPreservesClosedReceipts() {
+        let key1 = "d1:claude:s1"
+        let key2 = "d1:codex:s2"
+        let gone = cliRequest("gone", key: key1)
+        let still = cliRequest("still", key: key1)
+        let answered = cliRequest("answered", key: key1)
+        let fresh = cliRequest("fresh", key: key1)
+        var asyncCard = cliRequest("codex-ask:1", key: key2, kind: .question)
+        asyncCard.tool = "request_user_input_async"
+
+        var store = CliRequestStore()
+        store.setPending(key1, [gone, still, answered])
+        store.markAnswered(key1, answered.id, .allow)
+        store.setPending(key2, [asyncCard])
+        store.resolve(key2, asyncCard.id, by: .nexbot)
+        store.markAnswered(key2, asyncCard.id, .allow, outcome: "unknown")
+
+        var reissued = asyncCard
+        reissued.createdAt += 10
+        store.reconcilePending([still, fresh, reissued])
+
+        XCTAssertEqual(store.pending(key1, now: 0).map(\.id), ["still", "fresh"])
+        XCTAssertEqual(store.records[key1]?.first?.id, "answered")
+        XCTAssertEqual(store.records[key1]?.first?.closed, true)
+        XCTAssertEqual(store.pending(key2, now: 0).map(\.id), [asyncCard.id])
+
+        // Authoritative empty list drops open cards across sessions while preserving local closed receipts.
+        store.reconcilePending([])
+        XCTAssertTrue(store.pending(key1, now: 0).isEmpty)
+        XCTAssertEqual(store.records[key1]?.map(\.id), ["answered"])
+        XCTAssertNil(store.records[key2])
+    }
 }

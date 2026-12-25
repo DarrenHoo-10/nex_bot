@@ -175,7 +175,7 @@ export class CliStream {
   private sessionKnown = new Map<CliSessionKey, string[]>();
 
   updateSessionKnown(key: CliSessionKey, known: string[]) {
-    if (this.sessions.has(key)) this.sessionKnown.set(key, known);
+    if (this.sessions.has(key)) this.sessionKnown.set(key, known.slice(-MAX_ITEMS_PER_MESSAGE));
   }
 
   subscribeSession(key: CliSessionKey, known?: string[]): () => void {
