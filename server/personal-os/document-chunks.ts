@@ -17,6 +17,8 @@ export const CHUNK_VECTOR_MIN_SIMILARITY = 0.52;
 export const DEFAULT_OPEN_CHUNK_CHARS = 4000;
 /** Dedicated cache budget for per-document line-vector matrices (kept separate from VectorCache). */
 export const CHUNK_VECTOR_CACHE_BYTES = 256 * 1024 * 1024;
+/** Default max matched chunks returned per document in `searchDocumentChunks` and `memory.find`. */
+export const CHUNK_MAX_PER_DOC = 5;
 const CHUNK_ROW_OVERHEAD = 96;
 const CHUNK_RRF_K = 30;
 const CHUNK_SCAN_LIMIT = 80;
@@ -1135,8 +1137,8 @@ export function searchDocumentChunks(
   ensureDocumentsChunked(store, visibleDocs);
   const visibleIds = visibleDocs.map((d) => d.id);
   const minSim = options.minVectorSimilarity ?? CHUNK_VECTOR_MIN_SIMILARITY;
-  const limit = Math.max(1, options.limit ?? 30);
-  const maxPerDoc = options.maxPerDoc ?? 3;
+  const limit = Math.max(1, options.limit ?? 50);
+  const maxPerDoc = Math.max(1, options.maxPerDoc ?? CHUNK_MAX_PER_DOC);
 
   const lexical = lexicalChunkHits(store, visibleIds, cleanQuery, CHUNK_SCAN_LIMIT);
   const vectorHits =
