@@ -612,8 +612,10 @@ export class TaskRuntime {
     const openingGap = this.episodes.openingGap(taskId);
     const prepared = getPreparedHandover(this.store, String(task.conversation_id));
     const taskInputIds = this.store.all("SELECT id FROM conversation_inputs WHERE task_id=?", taskId).map(input => String(input.id));
-    // Third-party Pi extensions execute in the worker, outside the broker's group tool guard.
-    const extensionPaths = isDiscussion(this.store, taskId) ? [] : discoverPiExtensionPaths(this.store.dir, this.piExtensionPaths);
+    // Third-party Pi extensions execute in the worker, outside the broker's group tool guard. The built-in one goes
+    // through the guard, but offering a tool that is always refused only costs tokens and a wasted try.
+    const brokerOnly = isDiscussion(this.store, taskId);
+    const extensionPaths = brokerOnly ? [] : discoverPiExtensionPaths(this.store.dir, this.piExtensionPaths);
     const cal = this.store.calibration.state(scope);
     const config: WorkerConfig = {
       taskId, taskInputIds, conversationId: String(task.conversation_id), runtimeId, generation, dir: workerDir, ...model,
@@ -624,6 +626,7 @@ export class TaskRuntime {
       handoverIdleTimeoutMs: this.handoverIdleTimeoutMs,
       handoverTotalTimeoutMs: this.handoverForegroundTimeoutMs,
       handoverExtendedTimeoutMs: this.handoverForegroundExtendedTimeoutMs,
+      ...(brokerOnly ? { brokerOnly } : {}),
       ...(extensionPaths.length ? { extensionPaths } : {}),
       ...(this.store.restrictPrivateNetwork ? { restrictPrivateNetwork: true, ...(this.store.allowedPrivateModelHosts.length ? { allowedPrivateModelHosts: this.store.allowedPrivateModelHosts } : {}) } : {}),
       ...this.promptParts(taskId, { consumeJobHint: false }),

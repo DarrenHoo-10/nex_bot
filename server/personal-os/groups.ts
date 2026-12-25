@@ -1025,7 +1025,7 @@ export class GroupChats {
           ((answer.stage IN ('opinion','respond') AND receipt.stage='summary') OR
            (answer.stage='handoff' AND receipt.stage='return')))`;
     const recent = this.store.all(
-      `SELECT author,substr(content,1,1200) content FROM group_messages m WHERE deleted_at IS NULL AND group_id=? AND seq<? AND seq>?
+      `SELECT id,author,substr(content,1,1200) content FROM group_messages m WHERE deleted_at IS NULL AND group_id=? AND seq<? AND seq>?
         AND id IS NOT ? AND ${unseen}
         ORDER BY seq DESC LIMIT ?`,
       group, message.seq, through, message.quote_id, conversation, conversation, current.history,
@@ -1244,7 +1244,8 @@ export class GroupChats {
         if (d.stage === "return") material.unshift(this.returnMaterial(message.id));
         if (d.stage === "fallback") material.unshift(String(message.note) + "。请根据已有资料直接收尾，不要再点名。");
         if (!repeated && files.length) material.push("本条附件 " + JSON.stringify(files));
-        if (discussion) material.push(...this.discussionMaterial(message, d.stage));
+        const opinions = discussion ? this.discussionMaterial(message, d.stage) : [];
+        material.push(...opinions);
         if (context.quote && !(discussion && context.summary && d.stage !== "opinion"))
           material.push(context.summary ? "引用收尾：" + context.summary.content : "引用 " + JSON.stringify(context.quote));
         if (!discussion && d.stage === "summary")
@@ -1253,7 +1254,9 @@ export class GroupChats {
             ...answers.map((a) => `${a.author} [${a.id}] ${a.content}`),
           );
         if (!discussion && d.stage === "opinion") material.push("请独立给出一份意见。");
-        material.push(...context.recent.map((item) => `更早的发言 · ${item.author}：${item.content}`));
+        // The round's own replies are already above, each with its message ID.
+        material.push(...context.recent.filter((item) => !opinions.some((line) => line.includes(`[${item.id}]`)))
+          .map((item) => `更早的发言 · ${item.author}：${item.content}`));
         const content = material.join("\n\n").slice(0, 32_000);
         const taskId = this.store.accept(conversation, content, d.id + ":" + d.attempt,
           review || continuation ? this.store.session : String(root.session_id), undefined, review || continuation ? "system" : "user");

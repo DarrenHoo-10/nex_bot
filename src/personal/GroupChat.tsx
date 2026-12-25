@@ -495,7 +495,7 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
             {pending?.error ? <div className="group-line is-error" role="alert"><span>{pending.error}</span><button type="button" onClick={() => retry(pending)}>重试</button><button type="button" onClick={() => setOutgoing((list) => list.filter((o) => o !== pending))}>删除</button></div> : null}
             {failures.map((d) => <div className="group-line is-error" key={d.id}><span>{nameOf(d.botId)}{d.detail ? `：${d.detail}` : " 没有回复"}</span>{group.archived ? null : <button type="button" disabled={busy} onClick={() => void control("retry", { messageId: m.id, deliveryId: d.id })}>重试</button>}</div>)}
             {m.note ? <div className="group-line">{m.note}</div> : null}
-            {ends || actions ? <div className="message-meta">
+            {(ends && !m.part) || actions ? <div className="message-meta">
               {m.createdAt ? <time>{clock(m.createdAt)}</time> : null}
               {actions ? <span className="message-tools">
                 {group.archived ? null : <button type="button" className="tool-link" onClick={() => { setQuote(m); toggleActions(m.id); }}><CornerUpLeft size={11}/>引用</button>}
