@@ -5,18 +5,21 @@ import { MAX_SEND_TEXT, utf8ByteLength, type CliFileRead } from "../../../shared
 import { CLI_IMAGE_MAX_BYTES, CLI_IMAGE_PREFIX, cliImageMime } from "../../../shared/cli-images.ts";
 import { imageDimensions } from "../../../shared/provider-icon.ts";
 import type { BotCollaborationShot, BotCollaborationShots } from "../../../shared/bot-collaboration.ts";
-import { maxPreviewPixels } from "../image-preview.ts";
+import { compressImagePreview } from "../image-preview.ts";
 import type { CoreStore, Row } from "../store.ts";
 
 export const SHOTS_MAX = 3;
 const NAME_MAX = 20, PATH_MAX = 1024, COLLECT_MS = 20_000;
 const FENCE = /(?:^|\n)[ \t]*```nex-shots[ \t]*\n([\s\S]*?)\n[ \t]*```[ \t]*(?=\n|$)/g;
 
-/** Migration 141. `shots_dir` names the folder this dispatch may bring pictures from, and is only set while it may: not
- * for work with nothing to see, and no longer once its chat was forgotten or deleted. Pictures of a dispatch that is
- * deleted, or replaced by a later round, are swept like unsent uploads. */
+/** Migration 141. `shots_dir` names the folder this dispatch may bring pictures from; work with nothing to see has none.
+ * `shots_off` ends it once the chat was forgotten or deleted, and `shots_tasks_json` keeps the tasks the work came from:
+ * their tool receipts, which name the dispatch, expire. Pictures of a dispatch that is deleted, or replaced by a later
+ * round, are swept like unsent uploads. */
 export const dispatchShotsSchema = `
 ALTER TABLE bot_cli_dispatches ADD COLUMN shots_dir TEXT;
+ALTER TABLE bot_cli_dispatches ADD COLUMN shots_off INTEGER NOT NULL DEFAULT 0 CHECK (shots_off IN (0,1));
+ALTER TABLE bot_cli_dispatches ADD COLUMN shots_tasks_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(shots_tasks_json));
 ALTER TABLE bot_cli_dispatches ADD COLUMN shots_json TEXT CHECK (shots_json IS NULL OR json_valid(shots_json));
 CREATE TRIGGER bot_dispatch_shots_removed AFTER DELETE ON bot_cli_dispatches WHEN OLD.shots_json IS NOT NULL BEGIN
   UPDATE cli_agent_images SET published=0 WHERE id IN (
@@ -32,7 +35,13 @@ END;
 
 /** Drops the pictures of the matching dispatches for good: a turn still being collected cannot bring any back. */
 export function withdrawShots(store: CoreStore, where: string, ...values: (string | number)[]): void {
-  store.run(`UPDATE bot_cli_dispatches SET shots_dir=NULL,shots_json=NULL WHERE (shots_dir IS NOT NULL OR shots_json IS NOT NULL) AND ${where}`, ...values);
+  store.run(`UPDATE bot_cli_dispatches SET shots_off=1,shots_json=NULL WHERE shots_dir IS NOT NULL AND shots_off=0 AND ${where}`, ...values);
+}
+/** The folder while pictures may still be brought from it. */
+export const openShotsDir = (row: Row | undefined): string | undefined => row?.shots_dir && !row.shots_off ? String(row.shots_dir) : undefined;
+export function noteShotsTask(store: CoreStore, dispatchId: string, taskId: unknown): void {
+  if (typeof taskId === "string" && taskId) store.run(`UPDATE bot_cli_dispatches SET shots_tasks_json=json_insert(shots_tasks_json,'$[#]',?)
+    WHERE id=? AND shots_dir IS NOT NULL AND NOT EXISTS(SELECT 1 FROM json_each(shots_tasks_json) WHERE value=?)`, taskId, dispatchId, taskId);
 }
 
 const VISUAL = /界面|页面|样式|布局|配色|按钮|图标|弹窗|菜单|导航|侧栏|卡片|动画|深色|浅色|首页|前端|视觉|排版|改版|设计稿|\b(?:ui|ux|css|scss|tailwind|swiftui|frontend|front-end|layout|dark mode)\b/i;
@@ -90,18 +99,20 @@ export function splitShots(reply: string, dir: string | undefined): { text: stri
 export interface ShotSource {
   read(path: string, root: string, maxBytes: number): Promise<Pick<CliFileRead, "path" | "data" | "truncated">>;
   store(bytes: Buffer): Promise<{ path: string }>;
+  /** Whether the dispatch still takes pictures: its chat may be forgotten, or its turn replaced, on the way. */
+  open?(): boolean;
 }
 /** Copies the listed pictures within `budget`. One that cannot be read is counted, never a reason to hold the result back. */
 export async function collectShots(entries: readonly ShotPaths[], source: ShotSource, options: { dir: string; at: number; known?: readonly StoredShots[]; budget?: number }): Promise<{ shots: StoredShots[]; missed: number }> {
   const { dir, at, known = [], budget = COLLECT_MS } = options, until = performance.now() + budget, shots: StoredShots[] = [];
-  let missed = 0;
+  let missed = 0, over = false;
   // A picture that arrives late is never saved with the dispatch, so it is swept.
   const within = async <T>(start: () => Promise<T>): Promise<T> => {
     const left = until - performance.now();
-    if (left <= 0) throw new Error("timeout");
+    if (over || left <= 0 || source.open?.() === false) throw new Error("over");
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await Promise.race([start(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), left); })]);
+      return await Promise.race([start(), new Promise<never>((_, reject) => { timer = setTimeout(() => { over = true; reject(new Error("over")); }, left); })]);
     } finally { clearTimeout(timer); }
   };
   const one = async (path: string | undefined): Promise<BotCollaborationShot | undefined> => {
@@ -111,7 +122,9 @@ export async function collectShots(entries: readonly ShotPaths[], source: ShotSo
       // The device answers with the resolved path: a folder that only links elsewhere is not the one given out.
       if (read.truncated || !shotRoot(read.path, dir)) throw new Error("not this dispatch's");
       const bytes = Buffer.from(read.data, "base64"), mime = cliImageMime(bytes), size = mime && imageDimensions(bytes, mime);
-      if (!size || !size.width || !size.height || size.width * size.height > maxPreviewPixels) throw new Error("not a picture that can be shown");
+      if (!size) throw new Error("not a picture");
+      // What the card asks for: a picture that cannot be shown there is not one.
+      await within(() => compressImagePreview(bytes));
       return { id: (await within(() => source.store(bytes))).path.slice(CLI_IMAGE_PREFIX.length), width: size.width, height: size.height };
     } catch { missed += 1; return undefined; }
   };
@@ -153,5 +166,7 @@ export function shotsLine(row: Row): string[] {
   const shots = storedShots(row.shots_json).filter((shot) => shot.at === Number(row.sent_at)), now = shots.filter((shot) => shot.after);
   if (!shots.length) return [];
   if (!now.length) return ["画面：只取到了改之前的截图，没有改完的，用户还看不到结果。"];
-  return [`画面：用户在派活卡片上能直接看到 ${now.length} 处${now.some((shot) => shot.before) ? "改动的之前和现在" : "现在的样子"}，告诉用户看卡片就行，不用描述长相。`];
+  const pairs = now.filter((shot) => shot.before).length;
+  const seen = [pairs && `${pairs} 处改动的之前和现在`, now.length > pairs && `${now.length - pairs} 处现在的样子`].filter(Boolean).join("、");
+  return [`画面：用户在派活卡片上能直接看到 ${seen}，告诉用户看卡片就行，不用描述长相。`];
 }

@@ -22,6 +22,7 @@ import { cliToolExecutor } from "./tools.ts";
 import { CliInputGuard, INPUT_GUARD_ABORTED_MESSAGE } from "./attention.ts";
 import { undoGroupDispatch } from "../group-schema-test-utils.ts";
 import { dispatchChecksSchema } from "./bot-link-schema.ts";
+import { withdrawShots } from "./dispatch-shots.ts";
 import { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { validateCliToolArgs } from "./tool-args.ts";
 
@@ -62,6 +63,8 @@ interface Device {
   checkFailures: Record<string, string>;
   /** What a file op finds on the device, by file name. */
   files: Record<string, Buffer>;
+  /** Runs before a file op is answered. */
+  onFile?: () => Promise<unknown>;
   send(message: unknown): void;
   /** Drops the device's link to Core. */
   close(): void;
@@ -125,9 +128,9 @@ async function fixture() {
       }
       if (message.op === "file") {
         const bytes = device.files[path.posix.basename(message.args.path)];
-        device.send(bytes
+        void Promise.resolve(device.onFile?.()).then(() => device.send(bytes
           ? { type: "cli.reply", opId: message.opId, ok: true, result: { path: message.args.path, size: bytes.length, mtime: Date.now(), data: bytes.toString("base64"), truncated: false } satisfies CliFileRead }
-          : { type: "cli.reply", opId: message.opId, ok: false, error: { code: "not_found" } });
+          : { type: "cli.reply", opId: message.opId, ok: false, error: { code: "not_found" } }));
         return;
       }
       const customItems = device.readItems[ref];
@@ -660,16 +663,36 @@ describe("dispatches", () => {
     const dispatchId = String(f.result("w-send").dispatchId), dir = String(f.dispatch(dispatchId)?.shots_dir);
 
     const card = f.app.store.get("SELECT id FROM agent_messages WHERE source_key=?", "cli-dispatch-start:" + dispatchId)!;
-    expect((await f.http("agents/messages/delete", { botId: a, messageIds: [card.id] })).status).toBe(200);
-    expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", shots_dir: null });
+    expect((await f.http("agents/messages/delete", { botId: a, messageIds: [card.id] })).status).toBe(202);
+    expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", shots_off: 1 });
 
     f.fake.scripts.push(f.tool("w-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
     d1.replies["claude:s1"] = "加好了。\n\n```nex-shots\n" + JSON.stringify([{ name: "首页", after: `/tmp/${dir}/after.png` }]) + "\n```";
     d1.turn("s1", 1);
     expect(await f.settled("w-accept")).toBe("succeeded");
-    expect(f.dispatch(dispatchId)?.shots_json).toBeNull();
+    expect(f.dispatch(dispatchId)).toMatchObject({ shots_json: null, result_text: "加好了。" });
     expect(d1.ops("file")).toHaveLength(0);
     expect(f.app.store.get("SELECT 1 FROM cli_agent_images WHERE published=1")).toBeUndefined();
+  }, 60_000);
+
+  it("drops a picture on its way when the task behind it is forgotten, even after its receipts expired", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    d1.files["before.png"] = d1.files["after.png"] = PNG;
+    f.fake.scripts.push(f.tool("f-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "周报", screens: true }), f.say("已派"));
+    const taskId = await f.chat(a, "派活", "shots-forgotten");
+    const dispatchId = String(f.result("f-send").dispatchId), dir = String(f.dispatch(dispatchId)?.shots_dir);
+    expect(JSON.parse(String(f.dispatch(dispatchId)?.shots_tasks_json))).toEqual([taskId]);
+
+    d1.onFile = async () => { withdrawShots(f.app.store, "EXISTS(SELECT 1 FROM json_each(shots_tasks_json) WHERE value=?)", taskId); };
+    f.fake.scripts.push(f.tool("f-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "加好了。\n\n```nex-shots\n" + JSON.stringify([{ name: "首页", before: `/tmp/${dir}/before.png`, after: `/tmp/${dir}/after.png` }]) + "\n```";
+    d1.turn("s1", 1);
+    expect(await f.settled("f-accept")).toBe("succeeded");
+    expect(d1.ops("file")).toHaveLength(1);
+    expect(f.dispatch(dispatchId)?.shots_json).toBeNull();
+    expect(f.app.store.get("SELECT 1 FROM cli_agent_images")).toBeUndefined();
   }, 60_000);
 });
 
@@ -2396,7 +2419,7 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
       .toEqual({ id: "legacy-disp-1", title: "升级前旧单", prompt_hash: null, delivery_task_id: null, delivery_attempts: 0 });
 
     // The columns and triggers for pictures arrive with it.
-    expect(preStore.get("SELECT shots_dir,shots_json FROM bot_cli_dispatches WHERE id='legacy-disp-1'")).toEqual({ shots_dir: null, shots_json: null });
+    expect(preStore.get("SELECT shots_dir,shots_off,shots_tasks_json,shots_json FROM bot_cli_dispatches WHERE id='legacy-disp-1'")).toEqual({ shots_dir: null, shots_off: 0, shots_tasks_json: "[]", shots_json: null });
     for (const trigger of ["bot_dispatch_shots_removed", "bot_dispatch_shots_replaced"]) {
       expect(preStore.get("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", trigger)).toBeDefined();
     }

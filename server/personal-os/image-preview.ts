@@ -4,7 +4,6 @@ import { cliImageMime } from "../../shared/cli-images.ts";
 import { imageDimensions } from "../../shared/provider-icon.ts";
 
 export const maxImageSourceBytes = 32 * 1024 * 1024;
-export const maxPreviewPixels = 48_000_000;
 
 // Both the executor and Core ship the same native canvas alongside pdfjs-dist.
 interface Raster { width: number; height: number }
@@ -19,7 +18,7 @@ interface CanvasCodec {
 export async function compressImagePreview(bytes: Buffer): Promise<Buffer> {
   const mime = cliImageMime(bytes);
   const size = mime && imageDimensions(bytes, mime);
-  if (!size || !size.width || !size.height || size.width * size.height > maxPreviewPixels || bytes.length > maxImageSourceBytes) {
+  if (!size || !size.width || !size.height || size.width * size.height > 48_000_000 || bytes.length > maxImageSourceBytes) {
     throw new Error("图片尺寸过大或格式无效");
   }
   const require = createRequire(import.meta.url);

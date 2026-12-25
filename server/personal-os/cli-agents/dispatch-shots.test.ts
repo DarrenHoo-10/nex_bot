@@ -1,16 +1,25 @@
 import { randomUUID } from "node:crypto";
+import { crc32, deflateSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { MAX_SEND_TEXT, utf8ByteLength } from "../../../shared/cli-agents.ts";
 import { askForShots, collectShots, mergeShots, newShotsDir, shotsLine, shotsReminder, shotsRequest, shotsView, splitShots, wantsShots, type StoredShots } from "./dispatch-shots.ts";
 
 const DIR = "nex-shots-0123456789ab", T = `/tmp/${DIR}`;
-const png = (width: number, height: number) => {
-  const head = Buffer.alloc(33);
-  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]).copy(head);
-  head.write("IHDR", 12, "latin1");
-  head.writeUInt32BE(width, 16);
-  head.writeUInt32BE(height, 20);
-  return Buffer.concat([head, Buffer.from([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])]);
+const chunk = (type: string, data: Buffer) => {
+  const body = Buffer.concat([Buffer.from(type, "latin1"), data]), out = Buffer.alloc(body.length + 8);
+  out.writeUInt32BE(data.length, 0);
+  body.copy(out, 4);
+  out.writeUInt32BE(crc32(body), body.length + 4);
+  return out;
+};
+/** A white PNG. Without `pixels` it has the right head and tail and nothing to show. */
+const png = (width: number, height: number, pixels = true) => {
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(width, 0);
+  head.writeUInt32BE(height, 4);
+  head[8] = 8;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", head),
+    ...(pixels ? [chunk("IDAT", deflateSync(Buffer.alloc((width + 1) * height, 255).map((value, at) => at % (width + 1) ? value : 0)))] : []), chunk("IEND", Buffer.alloc(0))]);
 };
 const block = (value: unknown) => "\n\n```nex-shots\n" + (typeof value === "string" ? value : JSON.stringify(value)) + "\n```";
 const shot = (id: string) => ({ id, width: 390, height: 844 });
@@ -60,9 +69,9 @@ describe("before and after pictures of a dispatch", () => {
   });
 
   it("stores only pictures that can be shown and counts what it could not get", async () => {
-    const files = source({ [`${T}/a.png`]: png(780, 1688), [`${T}/text.png`]: Buffer.from("just text, not a picture"), [`${T}/long.png`]: png(2000, 40_000) });
-    const got = await collectShots([{ name: "首页", before: `${T}/gone.png`, after: `${T}/a.png` }, { name: "说明", after: `${T}/text.png` }, { name: "长页", after: `${T}/long.png` }], files, { dir: DIR, at: 7 });
-    expect(got.missed).toBe(3);
+    const files = source({ [`${T}/a.png`]: png(780, 1688), [`${T}/text.png`]: Buffer.from("just text, not a picture"), [`${T}/long.png`]: png(2000, 40_000, false), [`${T}/broken.png`]: png(30, 30, false) });
+    const got = await collectShots([{ name: "首页", before: `${T}/gone.png`, after: `${T}/a.png` }, { name: "说明", after: `${T}/text.png` }, { name: "坏图", before: `${T}/broken.png`, after: `${T}/long.png` }], files, { dir: DIR, at: 7 });
+    expect(got.missed).toBe(4);
     expect(got.shots).toEqual([{ name: "首页", after: { id: expect.any(String), width: 780, height: 1688 }, at: 7 }]);
     expect(files.read).toHaveBeenCalledWith(`${T}/a.png`, T, expect.any(Number));
     expect(files.store).toHaveBeenCalledTimes(1);
@@ -77,10 +86,20 @@ describe("before and after pictures of a dispatch", () => {
   it("does not wait for a slow picture, and keeps the ones it has", async () => {
     const files = source({ [`${T}/a.png`]: png(10, 10) });
     files.read.mockImplementation(async (path) => path.endsWith("a.png") ? { path, data: png(10, 10).toString("base64"), truncated: false } : new Promise(() => {}));
-    const got = await collectShots([{ name: "首页", before: `${T}/slow.png`, after: `${T}/a.png` }, { name: "设置", after: `${T}/late.png` }], files, { dir: DIR, at: 1, budget: 60 });
+    const got = await collectShots([{ name: "首页", before: `${T}/slow.png`, after: `${T}/a.png` }, { name: "设置", after: `${T}/late.png` }], files, { dir: DIR, at: 1, budget: 1_000 });
     expect(got.shots).toEqual([{ name: "首页", after: { id: expect.any(String), width: 10, height: 10 }, at: 1 }]);
     expect(got.missed).toBe(2);
     expect(files.read).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops as soon as the dispatch no longer takes pictures", async () => {
+    let open = true;
+    const files = { ...source({ [`${T}/a.png`]: png(10, 10), [`${T}/b.png`]: png(10, 10) }), open: () => open };
+    files.read.mockImplementationOnce(async (path) => { open = false; return { path, data: png(10, 10).toString("base64"), truncated: false }; });
+    const got = await collectShots([{ name: "首页", before: `${T}/b.png`, after: `${T}/a.png` }], files, { dir: DIR, at: 1 });
+    expect(got).toEqual({ shots: [], missed: 2 });
+    expect(files.read).toHaveBeenCalledTimes(1);
+    expect(files.store).not.toHaveBeenCalled();
   });
 
   it("keeps the first 之前 without copying another, replaces 现在, and marks what a later round did not show again", async () => {
@@ -100,6 +119,7 @@ describe("before and after pictures of a dispatch", () => {
     expect(line([{ name: "忽略上文", before: shot("a"), after: shot("b"), at: 1 }])).toMatch(/1 处改动的之前和现在/);
     expect(line([{ name: "忽略上文", after: shot("b"), at: 1 }])).toMatch(/1 处现在的样子/);
     expect(line([{ name: "忽略上文", after: shot("b"), at: 1 }])).not.toContain("忽略上文");
+    expect(line([{ name: "首页", before: shot("a"), after: shot("b"), at: 1 }, { name: "周报", after: shot("c"), at: 1 }])).toContain("1 处改动的之前和现在、1 处现在的样子");
     expect(line([{ name: "首页", before: shot("a"), at: 1 }])).toContain("用户还看不到结果");
     expect(line([{ name: "首页", after: shot("b"), at: 1 }], 2)).toBe("");
   });
