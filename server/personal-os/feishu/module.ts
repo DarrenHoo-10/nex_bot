@@ -22,8 +22,8 @@ import { ensureFeishuDeliverySchema, recentFeishuChatRows, postWindowExpired, re
 import { FeishuStickerStore, type FeishuStickerView } from "./stickers.ts";
 import { decisionStatus } from "../decisions.ts";
 import {
-  chooseGroupInteraction,
-  type GroupInteraction,
+  decideGroupWake,
+  type JevWakeDecision,
   type JevAssessment,
   evaluatePreGate,
   judgeGroupMessageWithJev,
@@ -1554,11 +1554,7 @@ export class FeishuModule {
             has_image: item.msgType === "image" || item.msgType === "sticker",
           }));
           try {
-            const stickers = jevConfig.banterEnabled && jevConfig.interactionStyle !== "quiet"
-              ? this.stickers.groupCandidates(appId, chatId, jevConfig.interactionStyle === "lively" ? 60_000 : 5 * 60_000, resolvedText, jevConfig.observeSocial)
-              : [];
             const judgeInput = {
-              stickers,
               groupName: typeof group?.name === "string" && group.name ? group.name : chatId,
               assistantName: botName,
               aliases: jevConfig.aliases,
@@ -1578,34 +1574,16 @@ export class FeishuModule {
             const scores = decider ? await decider(judgeInput) : await judgeGroupMessageWithJev(this.store, judgeInput);
             if (this.closed || this.groupSetting(appId, chatId)?.version !== group?.version ||
                 canonical(this.effectiveJevConfig(appId, chatId)) !== canonical(jevConfig)) return;
-            const sticker = scores.sticker;
-            const assessment = sticker && !stickers.some(candidate => candidate.id === sticker.value) ? { ...scores, sticker: undefined } : scores;
-            let decision = chooseGroupInteraction(assessment, jevConfig, pre.decision === "allow");
-            if (decision.action === "react" && pre.decision !== "allow") {
-              const last = this.store.get("SELECT created_at FROM feishu_jev_decisions WHERE app_id=? AND chat_id=? AND (outcome IN ('sent','unconfirmed') OR (?=1 AND outcome='observed')) AND reason='social_ack' ORDER BY created_at DESC LIMIT 1", appId, chatId, Number(jevConfig.observeSocial));
-              const pause = { quiet: 120_000, natural: 45_000, lively: 15_000 }[jevConfig.interactionStyle];
-              if (last && Number(last.created_at) > now() - pause) decision = { action: "silence", reason: "reaction_cooldown" };
-            }
-            const entry = {
+            const decision = decideGroupWake(scores, jevConfig, pre.decision === "allow" ? pre.reason : undefined);
+            this.recordJevDecision({
               appId, chatId, messageId, senderName: resolvedSenderName, preview: resolvedText || (hasImage ? "[图片]" : ""),
-              named: scores.named, followup: scores.followup, banter: scores.banter, reason: decision.reason,
-              interaction: { decision, scores, style: jevConfig.interactionStyle },
-            };
-            if (decision.action === "react" || decision.action === "sticker") {
-              if (jevConfig.observeSocial) {
-                this.store.transaction(() => { this.recordJevDecision({ ...entry, outcome: "observed" }); ignore(); });
-              } else {
-                const claimed = this.store.transaction(() => {
-                  const result = this.store.run("UPDATE personal_feishu_messages SET state='social_claimed',trigger_reason=? WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", decision.action, appId, chatId, messageId);
-                  return result.changes ? this.recordJevDecision({ ...entry, outcome: "unconfirmed" }) : undefined;
-                });
-                if (claimed) await this.deliverSocial(row, app, decision, claimed, inline, jevConfig, Number(group?.version));
-              }
-              return;
-            }
-            this.recordJevDecision({ ...entry, outcome: decision.action === "text" ? "allowed" : "ignored" });
-            if (decision.action === "silence") { ignore(); return; }
-            triggerReason = "jev_text";
+              outcome: decision.wake ? "allowed" : "ignored",
+              reason: decision.reason,
+              named: scores.named, followup: scores.followup, banter: scores.banter,
+              interaction: { decision, scores },
+            });
+            if (!decision.wake) { ignore(); return; }
+            triggerReason = decision.reason;
           } catch (error) {
             this.recordJevDecision({
               appId,
@@ -1775,42 +1753,6 @@ export class FeishuModule {
     });
     if (discardedAttachmentKeys > 0) void this.files.drainPendingDeletions();
     this.changed();
-  }
-
-  // The inbound primary key is claimed before posting. An interrupted or ambiguous POST must never start another turn.
-  private async deliverSocial(row: Row, app: Row, decision: Extract<GroupInteraction, { action: "react" | "sticker" }>, decisionId: string, inline: boolean, config: FeishuJevConfig, version: number) {
-    const appId = String(app.app_id), chatId = String(row.chat_id), messageId = String(row.message_id);
-    const guard = () => {
-      const settings = this.groupSetting(appId, chatId);
-      const part = { app_id: appId, chat_id: chatId, actor_open_id: row.sender_open_id, audience: "public", scenario: "conversation", content_kind: "answer" };
-      if (!this.deliveryAllowed(part) || settings?.in_group !== 1 || settings.trigger !== "jev" || settings.version !== version ||
-          canonical(this.effectiveJevConfig(appId, chatId)) !== canonical(config)) throw new DeliveryCancelled("群互动设置或授权已变化");
-    };
-    try {
-      if (this.options.authorizeActor && !await this.options.authorizeActor(appId, String(row.sender_open_id), chatId, "group")) throw new DeliveryCancelled("群授权已变化");
-      guard();
-      if (decision.action === "react") {
-        const response = await this.requestForApp(appId, "POST", "/open-apis/im/v1/messages/" + encodeURIComponent(messageId) + "/reactions",
-          { reaction_type: { emoji_type: decision.emoji } }, guard);
-        if (!pick(record(response.data), ["reaction_id"])) throw new Error("飞书表情回应结果未确认");
-      } else {
-        const sticker = this.stickers.get(decision.stickerId);
-        if (!sticker) throw new DeliveryCancelled("表情包已移除");
-        const sent = await this.sendGroupSticker(app, chatId, sticker, messageId, !inline, { uuid: decisionId, guard });
-        if (!sent) throw new DeliveryCancelled("表情包本地图片缺失且无法以原生表情发送");
-      }
-      this.store.transaction(() => {
-        this.store.run("UPDATE feishu_jev_decisions SET outcome='sent' WHERE id=?", decisionId);
-        this.store.run("UPDATE personal_feishu_messages SET state='social_sent' WHERE app_id=? AND chat_id=? AND message_id=?", appId, chatId, messageId);
-      });
-    } catch (error) {
-      // Leave unknown network outcomes visible for inspection; do not follow them with text or another sticker.
-      const outcome = (error instanceof FeishuApiError && error.status < 500) || error instanceof DeliveryCancelled ? "error" : "unconfirmed";
-      this.store.transaction(() => {
-        this.store.run("UPDATE feishu_jev_decisions SET outcome=?,error=? WHERE id=?", outcome, safe(error), decisionId);
-        this.store.run("UPDATE personal_feishu_messages SET state=?,error=? WHERE app_id=? AND chat_id=? AND message_id=?", "social_" + outcome, safe(error), appId, chatId, messageId);
-      });
-    }
   }
 
   private groupSetting(appId: string, chatId: string) {
@@ -2445,8 +2387,8 @@ export class FeishuModule {
     messageId: string;
     senderName: string;
     preview: string;
-    outcome: "allowed" | "ignored" | "error" | "observed" | "unconfirmed";
-    interaction?: { decision: GroupInteraction; scores: JevAssessment; style: FeishuJevConfig["interactionStyle"] };
+    outcome: "allowed" | "ignored" | "error";
+    interaction?: { decision: JevWakeDecision; scores: JevAssessment };
     reason: string;
     named?: number;
     followup?: number;
@@ -2888,7 +2830,7 @@ export class FeishuModule {
     return { text: JSON.stringify({ error: "未知飞书工具" }), images: [], isError: true };
   }
 
-  private async sendGroupSticker(app: Row, chatId: string, sticker: FeishuStickerView, replyTo: string | undefined, replyInThread: boolean, delivery?: { uuid: string; guard: () => void }) {
+  private async sendGroupSticker(app: Row, chatId: string, sticker: FeishuStickerView, replyTo: string | undefined, replyInThread: boolean) {
     const appId = String(app.app_id);
     const endpoint = replyTo
       ? `/open-apis/im/v1/messages/${encodeURIComponent(replyTo)}/reply`
@@ -2898,10 +2840,9 @@ export class FeishuModule {
       const body = replyTo
         ? { msg_type: msgType, content, ...(replyInThread ? { reply_in_thread: true } : {}) }
         : { receive_id: chatId, msg_type: msgType, content };
-      const res = await this.requestForApp(appId, "POST", endpoint, { ...body, ...(delivery ? { uuid: delivery.uuid } : {}) }, delivery?.guard);
+      const res = await this.requestForApp(appId, "POST", endpoint, body);
       const sent = pick(record(res.data), ["message_id"]);
       if (sent) sentThreadId = pick(record(res.data), ["thread_id"]);
-      if (!sent && delivery) throw new Error("飞书发送结果未确认");
       return sent ?? "";
     };
 
@@ -2912,10 +2853,7 @@ export class FeishuModule {
       try {
         sentMessageId = await sendPayload("sticker", JSON.stringify({ file_key: keys.stickerFileKey }));
         sentType = "sticker";
-      } catch (error) {
-        // A timeout can mean Feishu accepted the native sticker. Never send a second format on an uncertain result.
-        if (delivery && (!(error instanceof FeishuApiError) || error.status >= 500)) throw error;
-      }
+      } catch { /* fall back to image upload below */ }
     }
     if (!sentMessageId) {
       let imageKey = keys.imageKey;
@@ -2924,8 +2862,8 @@ export class FeishuModule {
         if (!img) return undefined;
         const bytes = new Uint8Array(img.bytes);
         const filename = sticker.id + ".png";
-        if (app.app_secret) imageKey = await this.uploadImageWithCredentials(appId, bytes, img.mime, filename, delivery?.guard);
-        else if (this.options.uploadImage) imageKey = await this.options.uploadImage(appId, bytes, img.mime, filename, delivery?.guard);
+        if (app.app_secret) imageKey = await this.uploadImageWithCredentials(appId, bytes, img.mime, filename);
+        else if (this.options.uploadImage) imageKey = await this.options.uploadImage(appId, bytes, img.mime, filename);
         if (!imageKey) throw new Error("上传表情包图片失败");
         this.stickers.setKey(sticker.id, appId, { imageKey });
       }
