@@ -5,6 +5,7 @@ import { resourceNames, waitingKey, type DeviceLeases } from "./device-leases.ts
 import { publicModelFailure } from "./model-errors.ts";
 import { JobArchive } from "./job-archive.ts";
 import { htmlRenderSource } from "../../shared/html-render.ts";
+import { defaultAppearance, firstCreatedBotId, parseAppearance, plushIds, type Appearance } from "../../shared/personal-appearance.ts";
 
 /**
  * Where a background job stands, derived from its tasks, approvals and reports (never stored), so a restart shows
@@ -112,7 +113,7 @@ export class JobModule {
     const brief = input.prompt === undefined ? this.brief(title, sources, note, deviceId, channelHint, done, input.split) : `后台任务「${title}」。\n${text(input.prompt, 30_000)}`;
     const sessionId = input.sessionId ?? String(input.originTaskId ? this.store.get("SELECT authorized_session_id FROM tasks WHERE id=?", input.originTaskId)?.authorized_session_id ?? this.store.session : this.store.session);
     const conversation = this.store.createConversation(botId, `后台任务：${title}`), jobId = id(), clientId = `job:${jobId}:1`;
-    this.store.insert("agent_jobs", { id: jobId, bot_id: botId, conversation_id: conversation, origin_task_id: input.originTaskId ?? null, todo_id: input.todoId ?? null, title, brief_json: JSON.stringify({ sources: sources.map((row) => `message:${row.id}`), note, ...(done ? { done } : {}), deviceId }), source_key: sourceKey, split_id: input.split?.id ?? null, split_position: input.split?.position ?? null, created_at: now() });
+    this.store.insert("agent_jobs", { id: jobId, bot_id: botId, conversation_id: conversation, origin_task_id: input.originTaskId ?? null, todo_id: input.todoId ?? null, title, brief_json: JSON.stringify({ sources: sources.map((row) => `message:${row.id}`), note, ...(done ? { done } : {}), ...(input.split ? { part: input.split.note } : {}), deviceId }), source_key: sourceKey, split_id: input.split?.id ?? null, split_position: input.split?.position ?? null, created_at: now() });
     if(input.originTaskId) this.runtime.inheritTopic(input.originTaskId,conversation);
     const inherited = input.originTaskId ? this.store.taskModelOverride(input.originTaskId) : undefined;
     const taskId = this.store.accept(conversation, brief, clientId, sessionId, inherited);
@@ -209,6 +210,48 @@ export class JobModule {
       merged();
       this.runtime.changed();
     }
+  }
+  /**
+   * Makes a lasting assistant of the helper behind one finished job. It starts from what that job was asked, what it
+   * delivered and what the user liked about it, with the same model as its creator; the user gives it a name and a look.
+   */
+  keep(input: { jobId: unknown; botId?: string; name?: unknown; note?: unknown; appearance?: unknown; taskId?: string }) {
+    const job = this.row(text(input.jobId, 100)), creator = String(job.bot_id);
+    if (input.botId !== undefined && creator !== input.botId) throw new Error("后台任务不存在");
+    this.agents.requireLocalBot(creator);
+    const before = job.kept_bot_id === null ? undefined : this.store.get("SELECT id,name FROM bots WHERE id=? AND status='active'", job.kept_bot_id);
+    if (before) return { botId: String(before.id), name: String(before.name), alreadyKept: true };
+    const view = this.view(job);
+    if (view.stage !== "done" && view.stage !== "review") throw new Error("这一份还没做好，做好了再留下");
+    const title = String(job.title), name = clip(text(input.name ?? title, 200).replace(/\s+/g, " "), 80), note = optionalText(input.note, 1000);
+    const part = String((JSON.parse(String(job.brief_json)) as { part?: unknown }).part ?? "");
+    const split = job.split_id === null ? undefined : this.store.get("SELECT title FROM job_splits WHERE id=?", job.split_id);
+    const creatorName = String(this.store.get("SELECT name FROM bots WHERE id=?", creator)?.name ?? "主助手");
+    const page = this.store.get("SELECT content FROM transcript WHERE conversation_id=? AND source_key LIKE 'html:%' ORDER BY created_at DESC,rowid DESC LIMIT 1", job.conversation_id);
+    const botId = this.store.transaction(() => {
+      const botId = this.agents.recruit(creator, { name, instructions: "", expertise: [title], appearance: input.appearance ?? this.freeLook() });
+      this.store.run("UPDATE bots SET model_connection_id=(SELECT model_connection_id FROM bots WHERE id=?) WHERE id=?", creator, botId);
+      this.store.run("INSERT INTO agent_model_settings(bot_id,provider,endpoint,model,reasoning,version) SELECT ?,provider,endpoint,model,reasoning,1 FROM agent_model_settings WHERE bot_id=?", botId, creator);
+      const summary = view.latestReport?.summary ?? "";
+      const sample = page && this.agents.publish(botId, "assistant", "message", String(page.content), `job-kept-page:${botId}`);
+      this.agents.publish(botId, "assistant", "message", `我记得那次的「${title}」${summary ? `：${summary}` : "。"}${note ? `\n你看重的：${note}` : ""}\n要做什么，直接说。`, `job-kept:${botId}`);
+      this.store.run("UPDATE agent_inboxes SET read_seq=next_seq-1 WHERE bot_id=?", botId);
+      const instructions = [`你是「${creatorName}」留下来的帮手，专做你被留下那次的那类事。`, `留下你的那次：${split ? `${split.title} · ` : ""}${title}`, ...(part ? [`那次要做到：${part}`] : []),
+        ...(summary ? [`你交的结果：${summary}`] : []), ...(note ? [`主人看重的：${note}`] : []), ...(sample ? [`那次的成品源码在 message:${sample}，要照着做时用 memory.source 读。`] : []),
+        "再做同类的事，照主人认可的样子来；这次说了不一样的，以这次为准。"].join("\n");
+      this.store.run("UPDATE bots SET instructions=? WHERE id=?", instructions, botId);
+      this.store.run("UPDATE agent_jobs SET kept_bot_id=? WHERE id=?", botId, job.id);
+      this.agents.publish(creator, "system", "activity", `已留下「${name}」，以后这类事直接找它`, `job-keep:${botId}`, input.taskId ?? job.origin_task_id, null, now());
+      return botId;
+    });
+    this.runtime.changed();
+    return { botId, name };
+  }
+  /** A look no other assistant wears yet, while there is one. */
+  private freeLook(): Appearance {
+    const bots = this.store.all("SELECT b.id,b.created_at,a.appearance_json FROM bots b LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at,b.rowid");
+    const worn = new Set(bots.map((bot) => { const look = bot.appearance_json ? parseAppearance(JSON.parse(String(bot.appearance_json))) : defaultAppearance(String(bot.id), firstCreatedBotId(bots)); return look.kind === "plush" ? look.id : ""; }));
+    return { kind: "plush", id: plushIds.find((look) => !worn.has(look) && look !== "blue" && look !== "green") ?? plushIds[2 + bots.length % (plushIds.length - 2)] };
   }
   /** One picture a job made, for its card: a self-contained page or a generated image. */
   visual(entryId: string) {
@@ -497,6 +540,10 @@ export class JobModule {
       if (!this.managementAllowed(taskId)) throw new Error("请在助手私聊中拆开任务；这里改用 job.start");
       const view = this.split({ botId, title: args.title, parts: args.parts, sources: args.sources, done: args.done, deviceId: args.deviceId, originTaskId: taskId, sourceKey: `job-split:${call.id}` });
       return { splitId: view.id, jobs: view.parts.map(({ id, title, stage }) => ({ jobId: id, title, stage })), next: "用一句话告诉用户你怎么拆的，然后结束本轮。全部做完后系统会叫你合成一份答复，不要等待或轮询。" };
+    }
+    if (action === "job.keep") {
+      if (!this.managementAllowed(taskId)) throw new Error("请在助手私聊中留下帮手");
+      return this.keep({ jobId: args.jobId, botId, name: args.name, note: args.note, taskId });
     }
     if (["job.start", "job.list", "job.message", "job.stop"].includes(action)) {
       if (action === "job.list") return this.listForTask(botId, taskId, args);

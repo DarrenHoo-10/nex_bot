@@ -73,6 +73,7 @@ function project(row: Row, running: (taskId: string) => boolean) {
     externalGroup: row.external_group === 1,
     archiveAt: canArchive ? Math.max(Number(row.activity), Number(row.restored_at)) + duration! : null,
     splitId: row.split_id == null ? null : String(row.split_id), splitPosition: row.split_position == null ? null : Number(row.split_position),
+    keptBotId: row.kept_bot_id == null ? null : String(row.kept_bot_id),
     visualId: row.hidden || row.visual_id == null ? null : String(row.visual_id),
     archiveBatchId: archivedAt === null ? null : String(row.batch_id), archiveSource: archivedAt === null ? null : row.archive_source,
   };

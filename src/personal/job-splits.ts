@@ -1,6 +1,7 @@
 // One request split into parts that run at the same time: what its card says, from the parts' own stages.
 import { createContext, useContext, useEffect, useState } from "react";
-import { api, busyJob, jobStageLabels, type Job, type JobSplit } from "./api";
+import { appearanceOf, firstCreatedBotId, plushIds, type Appearance } from "./avatars/appearance";
+import { api, busyJob, jobStageLabels, type Job, type JobSplit, type RecordRow } from "./api";
 
 export type SplitTone = "run" | "wait" | "done" | "idle";
 export interface JobSplitStore {
@@ -27,6 +28,12 @@ export function splitState(split: JobSplit, parts: readonly Job[]): { label: str
 /** The short state under a part, only when it is not simply finished or running. */
 export const partState = (part: Job): string => finished(part) || part.stage === "running" ? "" : part.stage === "dropped" ? "没有要做的" : jobStageLabels[part.stage];
 export const partText = (part: Job): string => part.stage === "question" ? part.latestReport?.question ?? "" : part.latestReport?.summary ?? "";
+
+/** A look nobody wears yet, so a kept helper is easy to tell apart. Blue and green stand for Bot and Agent. */
+export function freeLook(bots: RecordRow[]): Appearance {
+  const worn = new Set(bots.map((bot) => appearanceOf(bot, firstCreatedBotId(bots))).map((look) => look.kind === "plush" ? look.id : ""));
+  return { kind: "plush", id: plushIds.find((id) => !worn.has(id) && id !== "blue" && id !== "green") ?? plushIds[2 + bots.length % (plushIds.length - 2)] };
+}
 
 export type Visual = { html: string } | { image: string };
 const visuals = new Map<string, Promise<Visual>>();

@@ -38,6 +38,23 @@
 :is(.rk-workspace, .collab-sheet) .split-actions button:active { scale: 0.985; }
 .collab-sheet.split-sheet { height: calc(var(--nex-vh, 1dvh) * 88); }
 
+/* A page a kept helper drew for this chat: phone-wide, like the parts it grew out of. */
+.message[data-page] .html-preview { width: min(392px, 100%); border-radius: 18px; }
+.message[data-page] .html-preview > iframe { min-width: 0; }
+
+.rk-workspace .collab-card.kept-card { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; width: fit-content; max-width: 100%; padding: 14px 18px 14px 14px; }
+.kept-faces { position: relative; flex: none; width: 72px; height: 72px; }
+.kept-faces > * { position: absolute; inset: 0; }
+.kept-faces[data-fresh] > :first-child { animation: kept-leave 460ms 160ms cubic-bezier(.22, .8, .26, 1) both; }
+.kept-faces[data-fresh] > :last-child { animation: kept-arrive 680ms 240ms cubic-bezier(.22, .8, .26, 1) both; }
+.kept-copy { display: grid; flex: 1 1 116px; gap: 2px; min-width: 0; }
+.kept-copy > strong { font-size: 16px; line-height: 23px; font-weight: 600; overflow-wrap: anywhere; }
+.kept-copy > span { font-size: 14px; line-height: 21px; color: var(--muted-foreground); }
+.rk-workspace .kept-card > button { flex: none; min-height: 40px; padding: 0 17px; border: 0; border-radius: 12px; background: var(--card); font-size: 14px; font-weight: 600; }
+.rk-workspace .kept-card > button:active { scale: 0.98; }
+
+@keyframes kept-leave { to { opacity: 0; transform: scale(.4); } }
+@keyframes kept-arrive { from { opacity: 0; transform: scale(.4) rotate(-14deg); } 60% { opacity: 1; transform: scale(1.08) rotate(3deg); } }
 @keyframes split-arrive { from { opacity: 0; transform: translateY(12px) scale(.6); } }
 @keyframes split-reveal { from { opacity: 0; } }
 @keyframes split-working { to { background-position: -200% 0; } }
@@ -50,7 +67,8 @@
   .split-caption { font-size: 13px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .split-face, .split-picture { animation: none; }
+  .split-face, .split-picture, .kept-faces[data-fresh] > :last-child { animation: none; }
+  .kept-faces[data-fresh] > :first-child { display: none; }
   .split-tile { transition: none; }
   [data-busy]::after { animation: none; }
 }

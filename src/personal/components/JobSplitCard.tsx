@@ -2,7 +2,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { Square } from "lucide-react";
 import { userErrorText } from "../../lib/http-errors";
-import { busyJob, type Job, type JobSplit, type RecordRow } from "../api";
+import { busyJob, str, type Job, type JobSplit, type RecordRow } from "../api";
 import { partState, partText, splitParts, splitState, useJobSplits, useVisual } from "../job-splits";
 import { approvalButton } from "../ui/overlay";
 import { AgentAvatar } from "./AgentAvatar";
@@ -65,5 +65,16 @@ export function JobSplitCard({ split, jobs, bot, bots }: { split: JobSplit; jobs
       })}
     </div>
     {state.running && !split.stopped ? <StopSplit split={split}/> : null}
+  </section>;
+}
+
+/** The helper the user kept: it steps out of the Bot's own look into the one it was given. */
+export function KeptBotCard({ kept, at, bot, bots, open }: { kept: RecordRow; at: number; bot?: RecordRow; bots: RecordRow[]; open(id: string): void }) {
+  // Only the moment itself is animated, not every later visit to the chat.
+  const [fresh] = useState(() => Date.now() - at < 10_000);
+  return <section className="collab-card kept-card" aria-label={`已留下：${str(kept.name)}`}>
+    <span className="kept-faces" data-fresh={fresh || undefined} aria-hidden="true">{fresh ? <AgentAvatar bot={bot} allBots={bots} size={72} showBadge={false}/> : null}<AgentAvatar bot={kept} allBots={bots} size={72} showBadge={false}/></span>
+    <span className="kept-copy"><strong>{str(kept.name)}</strong><span>留下了，以后这类事直接找它</span></span>
+    <button type="button" onClick={() => open(str(kept.id))}>去找它</button>
   </section>;
 }

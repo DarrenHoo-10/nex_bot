@@ -2432,6 +2432,10 @@ export async function createPersonalApp(options: AppOptions) {
         const expected = data.taskId == null ? undefined : { taskId: text(data.taskId,100), version: Number(data.version) };
         json(response, 202, jobs.input(text(data.jobId, 100), text(data.text), text(data.clientId, 100), "direct", String(session.id), false, expected)); return;
       }
+      if (url.pathname === "/api/jobs/keep") {
+        const kept = jobs.keep({ jobId: data.jobId, name: data.name, appearance: data.appearance });
+        json(response, 200, { id: kept.botId, name: kept.name }); return;
+      }
       if (url.pathname === "/api/jobs/split/stop") {
         json(response, 200, jobs.stopSplit(text(data.splitId, 100))); return;
       }

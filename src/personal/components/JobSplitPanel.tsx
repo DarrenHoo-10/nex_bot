@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { ListTree, X } from "lucide-react";
-import { busyJob, type Job, type JobSplit } from "../api";
+import { busyJob, str, type Job, type JobSplit, type RecordRow } from "../api";
 import { RichText } from "../AgentDesktop";
 import { addBackStep } from "../android-back";
 import { useSheetSwipeDown } from "../cli-agents/RequestCard";
@@ -12,9 +12,10 @@ import { useModalFocus } from "../ui/modal-layer";
 import type { JobCardActions } from "./JobReportCard";
 import { PartPicture } from "./JobSplitCard";
 
-export function JobSplitPanel({ split, jobs, jobId, opener, select, actions, ask, close }: {
+export function JobSplitPanel({ split, jobs, jobId, opener, select, actions, ask, keep, close, bots, openBot }: {
   split: JobSplit; jobs: ReadonlyMap<string, Job>; jobId: string; opener?: HTMLElement | null;
-  select(jobId: string): void; actions: JobCardActions; ask(part: Job): void; close(): void;
+  select(jobId: string): void; actions: JobCardActions; ask(part: Job): void; keep(part: Job): void; close(): void;
+  bots: readonly RecordRow[]; openBot(id: string): void;
 }) {
   const phone = usePhoneWidth();
   const parts = splitParts(split, jobs), part = parts.find((entry) => entry.id === jobId) ?? parts[0];
@@ -40,7 +41,8 @@ export function JobSplitPanel({ split, jobs, jobId, opener, select, actions, ask
     return () => window.removeEventListener("keydown", escape);
   }, [close, phone]);
   if (!part) return null;
-  const busy = busyJob(part), text = partText(part), note = partState(part);
+  const busy = busyJob(part), text = partText(part), note = partState(part), kept = bots.find((entry) => part.keptBotId && entry.id === part.keptBotId);
+  const finished = part.stage === "done" || part.stage === "review";
   const step = (by: number) => {
     const next = parts[(parts.indexOf(part) + by + parts.length) % parts.length];
     select(next.id);
@@ -64,6 +66,7 @@ export function JobSplitPanel({ split, jobs, jobId, opener, select, actions, ask
       {part.stage === "question" ? <button type="button" data-primary onClick={() => { if (phone) close(); actions.reply(part); }}>回答它</button>
         : part.stage === "failed" ? <button type="button" data-primary onClick={() => actions.retry(part)}>再试一次</button>
           : <button type="button" onClick={() => ask(part)}>说说这份</button>}
+      {!finished ? null : kept ? <button type="button" onClick={() => openBot(str(kept.id))}>去找「{str(kept.name)}」</button> : <button type="button" onClick={() => keep(part)}>留下它</button>}
     </div>}
   </>;
   if (!phone) return <>{tabs}{body}</>;

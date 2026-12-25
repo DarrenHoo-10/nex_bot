@@ -598,6 +598,17 @@ export class AgentModule {
     this.runtime.changed();
     return { marked };
   }
+  /** Creates an assistant on behalf of another one. It never receives more capabilities than its creator. */
+  recruit(creatorId: string, data: { name: string; instructions: string; expertise: string[]; appearance?: unknown }) {
+    const botId = this.store.createBot(data.name, data.instructions, data.appearance);
+    const creator = this.store.get("SELECT * FROM bot_policies WHERE bot_id=?", creatorId);
+    const granted = creator ? policyTools(creator) : [];
+    const inheritDefaults = creator && JSON.parse(String(creator.policy_json)).inheritDefaults === true;
+    this.store.run("UPDATE bot_policies SET policy_json=? WHERE bot_id=?", JSON.stringify({ tools: actions.filter((tool) => granted.includes(tool)), ...(inheritDefaults ? { inheritDefaults: true } : {}) }), botId);
+    this.ensure(botId);
+    if (data.expertise.length) this.store.run("UPDATE bot_public_profiles SET expertise_json=? WHERE bot_id=?", JSON.stringify(data.expertise), botId);
+    return botId;
+  }
   tool(call: Row, args: Record<string, unknown>) {
     const action = text(args.action, 40);
     const prior = this.store.get("SELECT details_json FROM audit_records WHERE action=? AND entity_id=?", `steward.${action}`, String(call.id));
@@ -606,14 +617,7 @@ export class AgentModule {
       const name = text(args.name, 80), instructions = optionalText(args.instructions, 8000);
       const expertise = Array.isArray(args.expertise) ? [...new Set(args.expertise.map((item) => text(item, 80)))] : [];
       return this.store.transaction(() => {
-        const botId = this.store.createBot(name, instructions);
-        // A new Agent never receives more capabilities than the Agent that created it.
-        const creator = this.store.get("SELECT * FROM bot_policies WHERE bot_id=?", String(call.bot_id));
-        const granted = creator ? policyTools(creator) : [];
-        const inheritDefaults = creator && JSON.parse(String(creator.policy_json)).inheritDefaults === true;
-        this.store.run("UPDATE bot_policies SET policy_json=? WHERE bot_id=?", JSON.stringify({ tools: actions.filter((tool) => granted.includes(tool)), ...(inheritDefaults ? { inheritDefaults: true } : {}) }), botId);
-        this.ensure(botId);
-        if (expertise.length) this.store.run("UPDATE bot_public_profiles SET expertise_json=? WHERE bot_id=?", JSON.stringify(expertise), botId);
+        const botId = this.recruit(String(call.bot_id), { name, instructions, expertise });
         const result = { created: true, botId, name, instructions, expertise };
         this.store.audit("steward.agent.create", "tool_call", String(call.id), { byBotId: call.bot_id, botId, result });
         this.publish(String(call.bot_id), "system", "activity", `已招募新同伴：${name}`, `steward-create:${call.id}`, call.task_id);
@@ -733,6 +737,9 @@ export class AgentModule {
       const detail = link.result ? JSON.parse(String(link.result)).result : "任务已取消";
       const result = link.status === "failed" ? publicModelFailure(String(detail ?? "")) : detail;
       this.publish(sender, "peer", "result", String(result ?? "任务已结束"), `a2a-returned:${link.id}`, link.parent_task_id, receiver, Number(link.finished_at));
+      // What the peer drew belongs in the chat the user asked in, not only in the peer's own.
+      if (link.status === "succeeded" && link.child_task_id && !this.runtime.isExternalTask(String(link.parent_task_id ?? ""))) for (const page of this.reportPage(String(link.child_task_id)))
+        this.publish(sender, "assistant", "message", page, `a2a-page:${link.id}`, link.parent_task_id, null, Number(link.finished_at));
       this.publish(receiver, link.status === "succeeded" ? "assistant" : "system", link.status === "succeeded" ? "result" : "error", String(result ?? "任务已结束"), `a2a-replied:${link.id}`, link.child_task_id, null, Number(link.finished_at));
     }
   }
@@ -957,6 +964,8 @@ export class AgentModule {
         const split = this.jobs?.splitView(String(message.source_key).slice("job-split:".length));
         if (split) projected = { ...projected, split };
       }
+      const kept = /^job-keep:([^:]+)/.exec(String(message.source_key))?.[1];
+      if (kept) projected = { ...projected, kept_bot_id: kept };
       const dispatch = /^cli-dispatch(?:-(start|accepted|cancelled|question|recovery|approval|escalated))?:([^:]+)/.exec(String(message.source_key));
       if (dispatch) {
         const row = this.store.get(`SELECT d.id,d.session_key,d.title,d.status,d.result_reason,${decisionColumns} FROM bot_cli_dispatches d WHERE d.id=?`, dispatch[2]);
