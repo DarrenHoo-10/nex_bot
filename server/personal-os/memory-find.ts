@@ -1103,21 +1103,41 @@ export async function findMemories(
   // also filter vector-only document hits whose similarity is below CHUNK_VECTOR_MIN_SIMILARITY so unrelated queries return empty.
   const rankedByKey = new Map(rawRanked.map((entry) => [entry.doc.key, entry]));
   for (const [key, ch] of bestChunkByDocKey) {
+    const mappedStages = ch.stages.map((s) => (s === 'chunk_bm25' ? 'bm25' : s === 'chunk_vector' ? 'best' : s));
     const existing = rankedByKey.get(key);
     if (existing) {
-      for (const stage of ch.stages) if (!existing.stages.includes(stage)) existing.stages.push(stage);
+      for (const stage of mappedStages) if (!existing.stages.includes(stage)) existing.stages.push(stage);
       existing.score += ch.score;
     } else {
       const doc = candidates.find((c) => c.key === key);
-      if (doc) rankedByKey.set(key, { doc, score: ch.score, stages: [...ch.stages] });
+      if (doc) rankedByKey.set(key, { doc, score: ch.score, stages: [...new Set(mappedStages)] });
     }
   }
+  const multiChunkDocIds = new Set<string>(
+    visibleDocs.length
+      ? store.all(
+          'SELECT document_id FROM document_chunks WHERE document_id IN (SELECT value FROM json_each(?)) GROUP BY document_id HAVING COUNT(*) > 1',
+          JSON.stringify(visibleDocs.map((d) => d.id)),
+        ).map((r) => String(r.document_id))
+      : [],
+  );
   const ranked = [...rankedByKey.values()]
     .filter((entry) => {
       if (entry.doc.kind !== 'document') return true;
-      const hasLexical = entry.stages.includes('bm25') || entry.stages.includes('chunk_bm25');
+      const chunkHit = bestChunkByDocKey.get(entry.doc.key);
+      // Multi-chunk documents must match at least one qualified chunk (or the title itself) rather than falling back to
+      // incidental single-bigram whole-body noise and displaying the document's opening line.
+      if (multiChunkDocIds.has(entry.doc.id) && !chunkHit) {
+        const queryLower = trimmed.toLowerCase();
+        const titleLower = entry.doc.title.toLowerCase();
+        const titleHit = titleLower.includes(queryLower) || bigramTerms(trimmed).filter((bg) => titleLower.includes(bg)).length >= 2;
+        const denseBest = scores[0]?.best.get(entry.doc.key) ?? -Infinity;
+        const denseJoint = scores[0]?.joint.get(entry.doc.key) ?? -Infinity;
+        if (!titleHit && Math.max(denseBest, denseJoint) < CHUNK_VECTOR_MIN_SIMILARITY) return false;
+      }
+      const hasLexical = entry.stages.includes('bm25');
       if (hasLexical) return true;
-      const chunkSim = bestChunkByDocKey.get(entry.doc.key)?.vectorSimilarity ?? -Infinity;
+      const chunkSim = chunkHit?.vectorSimilarity ?? -Infinity;
       const denseBest = scores[0]?.best.get(entry.doc.key) ?? -Infinity;
       const denseJoint = scores[0]?.joint.get(entry.doc.key) ?? -Infinity;
       return Math.max(chunkSim, denseBest, denseJoint) >= CHUNK_VECTOR_MIN_SIMILARITY;
@@ -1192,7 +1212,7 @@ export async function findMemories(
               .map((entry, index) => ({ entry, index, rerankScore: scoreByIndex.get(index) }))
               .filter(({ entry, rerankScore }) => {
                 if (entry.doc.kind !== 'document' || rerankScore === undefined) return true;
-                const hasLexical = entry.stages.includes('bm25') || entry.stages.includes('chunk_bm25');
+                const hasLexical = entry.stages.includes('bm25');
                 return hasLexical || rerankScore >= RERANK_THRESHOLD;
               })
               .sort((a, b) => {

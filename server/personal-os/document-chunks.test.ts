@@ -304,6 +304,19 @@ describe('long-document passage retrieval, permissions, incremental vectors, and
       minVectorSimilarity: CHUNK_VECTOR_MIN_SIMILARITY,
     });
     expect(hits).toEqual([]);
+
+    // Also ensure incidental single 2-char bigram overlap on a long unrelated query does not fall back to the opening line.
+    const multiDoc = app.runtime.memory.write(bot, {
+      title: '虚构多段资料',
+      content: '虚构说明第一句。\n\n## 第一节\n- 虚构条目甲｜电脑风扇起飞请系好安全带\n- 虚构条目乙｜明天的早睡永远在明天',
+      scope: 'workspace',
+    });
+    const incidental = await findMemories(
+      { store: app.store, retrieval: app.runtime.memory.retrieval, personal: app.runtime.memory.personal },
+      { kind: 'bot', botId: bot, audience: 'private' },
+      'SQLite WAL 模式下如何安全做在线备份',
+    );
+    expect(incidental.hits.map((h) => h.id)).not.toContain(String(multiDoc.documentId));
   }, 60_000);
 
   it('incrementally reuses unchanged line vectors on document edit and backfills legacy documents without chunks', async () => {

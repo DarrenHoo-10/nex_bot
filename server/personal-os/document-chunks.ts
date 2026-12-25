@@ -567,8 +567,11 @@ interface DocVectorMatrix {
 export class ChunkVectorCache {
   private readonly entries = new Map<string, DocVectorMatrix>();
   private totalBytes = 0;
+  limit: number;
 
-  constructor(public limit = CHUNK_VECTOR_CACHE_BYTES) {}
+  constructor(limit = CHUNK_VECTOR_CACHE_BYTES) {
+    this.limit = limit;
+  }
 
   get bytes(): number {
     return this.totalBytes;
@@ -1082,19 +1085,30 @@ function lexicalChunkHits(
     );
   }
 
-  const scored = rows.map((row) => {
-    const haystack = `${String(row.heading_path ?? '')}\n${String(row.content ?? '')}`.toLowerCase();
-    const bm25 = -Number(row.rank_score ?? 0);
-    let overlap = 0;
-    for (const bg of queryBigrams) if (haystack.includes(bg)) overlap++;
-    const coverage = queryBigrams.length ? overlap / queryBigrams.length : 0;
-    const score = (bm25 > 0 ? bm25 : 0) + coverage * 10 + overlap * 0.5;
-    return {
-      documentId: String(row.document_id),
-      chunkIndex: Number(row.chunk_index),
-      score,
-    };
-  });
+  const scored = rows
+    .map((row) => {
+      const haystack = `${String(row.heading_path ?? '')}\n${String(row.content ?? '')}`.toLowerCase();
+      const bm25 = -Number(row.rank_score ?? 0);
+      let overlap = 0;
+      for (const bg of queryBigrams) if (haystack.includes(bg)) overlap++;
+      const coverage = queryBigrams.length ? overlap / queryBigrams.length : 0;
+      return {
+        documentId: String(row.document_id),
+        chunkIndex: Number(row.chunk_index),
+        bm25,
+        overlap,
+        coverage,
+        score: (bm25 > 0 ? bm25 : 0) + coverage * 10 + overlap * 0.5,
+      };
+    })
+    .filter((item) => {
+      // Avoid single incidental 2-char bigram collisions (e.g. "安全"/"明天"/"有人") on long natural-language queries.
+      if (queryBigrams.length >= 4 && item.bm25 <= 0) {
+        return item.overlap >= 2 && item.coverage >= 0.25;
+      }
+      return item.bm25 > 0 || item.overlap >= 1;
+    })
+    .map(({ documentId, chunkIndex, score }) => ({ documentId, chunkIndex, score }));
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, limit);
 }

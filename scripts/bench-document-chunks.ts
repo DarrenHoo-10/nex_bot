@@ -3,7 +3,7 @@
  * initial indexing time, and query latency.
  *
  * Usage (when user explicitly requests running benchmarks):
- *   node --experimental-strip-types scripts/bench-document-chunks.ts [--entries=20000] [--dims=1024]
+ *   node --experimental-transform-types scripts/bench-document-chunks.ts [--entries=20000] [--dims=1024]
  */
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';

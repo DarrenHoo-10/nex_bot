@@ -282,7 +282,7 @@ describe('working notes per conversation', () => {
     const calls = app.store.all("SELECT status,result_json FROM tool_calls WHERE task_id=? AND tool_name='memory.write' ORDER BY created_at,rowid", first);
     expect(calls[0].status).toBe('failed');
     expect(String(calls[0].result_json)).toContain('changes');
-    expect(String(calls[0].result_json)).toContain('"op":"add"');
+    expect(String(calls[0].result_json)).toContain('\\"op\\":\\"add\\"');
     expect(calls[1].status).toBe('failed');
     expect(String(calls[1].result_json)).toContain(`不能超过 ${NOTE_ITEM_MAX_CHARS} 字`);
     expect(calls[2].status).toBe('succeeded');
