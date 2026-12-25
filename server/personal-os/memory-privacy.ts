@@ -101,7 +101,9 @@ export class MemoryPrivacy {
       }
     }
     const allTasks = this.store.all("SELECT id,bot_id,ended_at FROM tasks"), dependencies = this.store.all("SELECT * FROM memory_task_dependencies");
-    const jobs = this.store.all("SELECT id,origin_task_id,conversation_id,kept_bot_id FROM agent_jobs").map((job) => ({ origin_task_id: job.origin_task_id, kept: job.kept_bot_id, tasks: this.store.all("SELECT id FROM tasks WHERE conversation_id=?", job.conversation_id).map((task) => String(task.id)) }));
+    const jobs = this.store.all("SELECT id,origin_task_id,conversation_id,kept_bot_id FROM agent_jobs").map((job) => ({ origin_task_id: job.origin_task_id, kept: job.kept_bot_id,
+      // The turn that kept the helper may have said what the user likes about it.
+      keptIn: job.kept_bot_id ? this.store.get("SELECT task_id FROM agent_messages WHERE source_key=?", `job-keep:${job.kept_bot_id}`)?.task_id : undefined, tasks: this.store.all("SELECT id FROM tasks WHERE conversation_id=?", job.conversation_id).map((task) => String(task.id)) }));
     for (const message of messages) if (messageIds.has(String(message.id)) && message.task_id) tasks.add(String(message.task_id));
     // Conservative causal closure: a mixed-source answer is removed whole.
     let changed = true;
@@ -115,7 +117,7 @@ export class MemoryPrivacy {
       // A background job is one context over its rounds, and it was dispatched with the dispatching turn's words.
       for (const job of jobs) if ((job.origin_task_id && tasks.has(String(job.origin_task_id))) || job.tasks.some((task) => tasks.has(task))) for (const task of job.tasks) tasks.add(task);
       // A helper the user kept opened its chat with that job's result; whoever read it there saw it too.
-      for (const job of jobs) if (job.kept && job.tasks.some((task) => tasks.has(task))) {
+      for (const job of jobs) if (job.kept && (tasks.has(String(job.keptIn)) || job.tasks.some((task) => tasks.has(task)))) {
         for (const message of this.store.all("SELECT id FROM agent_messages WHERE source_key IN (?,?)", `job-kept:${job.kept}`, `job-kept-page:${job.kept}`)) {
           messageIds.add(String(message.id));
           for (const task of messageReaders.get(String(message.id)) ?? []) tasks.add(task);

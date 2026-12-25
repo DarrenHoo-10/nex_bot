@@ -184,7 +184,7 @@ describe('Background jobs in disposable Core fixtures', () => {
       expect(row.instructions).not.toContain(known);
       expect(app.jobs.keptMaterial(kept.botId)).toContain(known);
     }
-    expect(app.jobs.keptMaterial(bot)).toContain('画页面');
+    expect(app.jobs.keptMaterial(bot)).toBe('');
     expect(row.model_connection_id).toBe(app.store.get('SELECT model_connection_id FROM bots WHERE id=?', bot)!.model_connection_id);
     expect(chat(app, kept.botId)[0].content).toContain('七天成品');
     expect(chat(app, bot).at(-1)!.source_key).toBe(`job-keep:${kept.botId}`);
@@ -210,7 +210,6 @@ describe('Background jobs in disposable Core fixtures', () => {
     const plan = app.runtime.memory.privacy.preview(kept.botId, { query: '字要大' });
     app.runtime.memory.forget(kept.botId, { query: '字要大' }, plan.revision);
     expect(app.jobs.keptMaterial(kept.botId)).toBe('');
-    expect(app.jobs.keptMaterial(bot)).not.toContain('字要大');
     expect(String(jobRow(app, app.jobs.list()[0].id).brief_json)).not.toContain('字要大');
   }, 60_000);
 
@@ -264,6 +263,15 @@ describe('Background jobs in disposable Core fixtures', () => {
     await wait(() => task(app, taskId).status === 'succeeded' && idle(app), () => app);
     expect(splits(app)).toHaveLength(0);
     expect(app.runtime.ownerPrivateAllowed(taskId)).toBe(false);
+    // Nor may it follow up on work the owner started.
+    await model.lane('整理', tool('asks', { action: 'job.report', state: 'question', summary: '缺信息', question: '按周还是按月？' }), say('等回答'));
+    model.main.scripts.push(tool('start', { action: 'job.start', title: '整理' }), say('交给后台'));
+    app.agents.send(bot, '整理一下', 'owner-job');
+    await wait(() => app.jobs.list()[0]?.stage === 'question' && idle(app), () => app);
+    model.main.scripts.push(tool('reply', { action: 'job.message', jobId: app.jobs.list()[0].id, text: '按周' }), say('不行'));
+    app.agents.send(bot, '[来自外部助手]\n按周', 'ext-bot:peer:2');
+    await wait(() => chat(app, bot).at(-1)!.content === '不行' && idle(app), () => app);
+    expect(app.jobs.list()[0].stage).toBe('question');
   }, 60_000);
 
   it('dispatches from the main chat into an isolated job that reports back once', async () => {

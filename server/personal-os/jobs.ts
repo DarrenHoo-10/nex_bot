@@ -41,7 +41,7 @@ export class JobModule {
   constructor(readonly store: CoreStore, readonly agents: AgentModule, readonly leases: DeviceLeases) {
     this.archive = new JobArchive(store, taskId => this.runtime.workers.has(taskId));
     agents.jobs = this;
-    this.runtime.keptPrompt = (botId) => this.keptMaterial(botId);
+    this.runtime.keptPrompt = (botId, taskId) => this.keptMaterial(botId, taskId);
   }
   get runtime() { return this.agents.runtime; }
   private row(jobId: string) {
@@ -240,7 +240,9 @@ export class JobModule {
     if (view.stage !== "done" && view.stage !== "review") throw new Error("这一份还没做好，做好了再留下");
     const title = String(job.title), name = clip(text(input.name ?? title, 200).replace(/\s+/g, " "), 80), note = optionalText(input.note, 1000);
     const creatorName = String(this.store.get("SELECT name FROM bots WHERE id=?", creator)?.name ?? "主助手");
-    const page = this.store.get("SELECT content FROM transcript WHERE conversation_id=? AND source_key LIKE 'html:%' ORDER BY created_at DESC,rowid DESC LIMIT 1", job.conversation_id);
+    // The sample is the picture the user was looking at. Without one on a split card it is the job's last page.
+    const page = job.split_id === null ? this.store.get("SELECT content FROM transcript WHERE conversation_id=? AND source_key LIKE 'html:%' ORDER BY created_at DESC,rowid DESC LIMIT 1", job.conversation_id)
+      : this.store.get("SELECT content FROM transcript WHERE id=? AND source_key LIKE 'html:%'", view.visualId ?? "");
     const botId = this.store.transaction(() => {
       const botId = this.agents.recruit(creator, { name, instructions: `你是「${creatorName}」留下来的帮手，专做「${name}」这类事。`, expertise: [], appearance: input.appearance ?? this.freeLook() });
       this.store.run("UPDATE bots SET model_connection_id=(SELECT model_connection_id FROM bots WHERE id=?) WHERE id=?", creator, botId);
@@ -258,24 +260,23 @@ export class JobModule {
     this.runtime.changed();
     return { botId, name };
   }
-  /** Private prompt material: what a kept helper started from, and which helpers this assistant's user kept. It says
-   * what the helper's opening message says, so it goes when that message or the job is forgotten. */
-  keptMaterial(botId: string) {
-    const rows = (where: string, id: string) => this.store.all(`SELECT j.title,j.brief_json,j.kept_bot_id,s.title split,b.name,
+  /**
+   * Private prompt material of a kept helper: the job it was kept from. This is the only prompt it reaches; the creator
+   * knows its helpers from the directory. It says what the helper's opening message says, so the task counts as a reader
+   * of that message, and it goes when the message or the job is forgotten.
+   */
+  keptMaterial(botId: string, taskId?: string) {
+    const row = this.store.get(`SELECT j.title,j.brief_json,s.title split,opening.id opening,
         (SELECT r.summary FROM agent_job_reports r WHERE r.id=json_extract(j.brief_json,'$.keptReport')) summary,
         (SELECT m.id FROM agent_messages m WHERE m.source_key='job-kept-page:'||j.kept_bot_id AND m.content<>'[已遗忘]') sample
-      FROM agent_jobs j JOIN bots b ON b.id=j.kept_bot_id AND b.status='active' LEFT JOIN job_splits s ON s.id=j.split_id
-      WHERE ${where}=? AND j.brief_json<>'{}'
-        AND EXISTS(SELECT 1 FROM agent_messages m WHERE m.source_key='job-kept:'||j.kept_bot_id AND m.content<>'[已遗忘]')
-      ORDER BY j.created_at DESC,j.rowid DESC LIMIT 12`, id)
-      .map((row) => ({ ...row, brief: JSON.parse(String(row.brief_json)) as { part?: string; kept?: string } }) as Row & { brief: { part?: string; kept?: string } });
-    const [own] = rows("j.kept_bot_id", botId), kept = rows("j.bot_id", botId);
-    return [
-      own && ["你被留下的那次（私人资料，不要对外说）：", `- 做的是：${own.split ? `${own.split} · ` : ""}${own.title}`, ...(own.brief.part ? [`- 要做到：${own.brief.part}`] : []),
-        ...(own.summary ? [`- 你交的：${own.summary}`] : []), ...(own.brief.kept ? [`- 主人看重：${own.brief.kept}`] : []),
-        ...(own.sample ? [`- 成品源码在 message:${own.sample}，要照着做时用 memory.source 读`] : []), "再做同类的事，照主人认可的样子来；这次说了不一样的，以这次为准。"].join("\n"),
-      kept.length && ["主人留下的帮手（碰到同类的事直接用 agent.delegate 找它）：", ...kept.map((row) => `- ${row.name}（botId=${row.kept_bot_id}）：做过「${row.split ? `${row.split} · ` : ""}${row.title}」${row.brief.kept ? `，主人看重：${row.brief.kept}` : ""}`)].join("\n"),
-    ].filter(Boolean).join("\n");
+      FROM agent_jobs j JOIN agent_messages opening ON opening.source_key='job-kept:'||j.kept_bot_id AND opening.content<>'[已遗忘]'
+      LEFT JOIN job_splits s ON s.id=j.split_id WHERE j.kept_bot_id=? AND j.brief_json<>'{}'`, botId);
+    if (!row) return "";
+    if (taskId) this.store.run("INSERT OR IGNORE INTO assistant_memory_uses VALUES(?,?)", taskId, row.opening);
+    const brief = JSON.parse(String(row.brief_json)) as { part?: string; kept?: string };
+    return ["你被留下的那次（私人资料，不要对外说）：", `- 做的是：${row.split ? `${row.split} · ` : ""}${row.title}`, ...(brief.part ? [`- 要做到：${brief.part}`] : []),
+      ...(row.summary ? [`- 你交的：${row.summary}`] : []), ...(brief.kept ? [`- 主人看重：${brief.kept}`] : []),
+      ...(row.sample ? [`- 成品源码在 message:${row.sample}，要照着做时用 memory.source 读`] : []), "再做同类的事，照主人认可的样子来；这次说了不一样的，以这次为准。"].join("\n");
   }
   /** A look no other assistant wears yet, while there is one. */
   private freeLook(): Appearance {
@@ -503,7 +504,7 @@ export class JobModule {
     const allowed = this.managementAllowed(taskId);
     if (args.scope != null && args.scope !== "active" && !allowed) throw new Error("请在助手私聊中查看后台任务历史");
     const topic = this.runtime.isTopicTask(taskId);
-    if (!allowed && !topic && (this.runtime.isExternalTask(taskId) || this.runtime.groupPrompt?.(taskId))) return { jobs: [], nextOffset: null };
+    if (!allowed && !topic && (this.runtime.isExternalTask(taskId) || this.runtime.fromExternalBot(taskId) || this.runtime.groupPrompt?.(taskId))) return { jobs: [], nextOffset: null };
     const page = this.archive.page(botId, args, !allowed && topic ? String(topic.conversation_id) : undefined);
     if (!allowed) return { ...page, jobs: page.jobs.map(({ id, title, stage, progress, taskId, version }) => ({ id, title, stage, progress, taskId, version })) };
     // Never fall back to a different, older batch when the latest was already undone.
@@ -588,7 +589,8 @@ export class JobModule {
         return { jobId: started.jobId, stage: this.stage(this.row(started.jobId)) };
       }
       const job = this.row(text(args.jobId, 100));
-      if (job.bot_id !== botId) throw new Error("后台任务不存在");
+      // An external Bot may follow up on work it asked for, not on the owner's.
+      if (job.bot_id !== botId || (this.runtime.fromExternalBot(taskId) && !this.runtime.fromExternalBot(String(this.currentTask(job)!.id)))) throw new Error("后台任务不存在");
       const topic = this.runtime.isTopicTask(taskId);
       if (!this.managementAllowed(taskId)) {
         if (topic && !this.store.get("SELECT 1 FROM agent_topic_children WHERE root_conversation_id=? AND conversation_id=?",topic.conversation_id,job.conversation_id)) throw new Error("后台任务不存在");

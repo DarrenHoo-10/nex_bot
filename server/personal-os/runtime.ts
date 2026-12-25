@@ -379,11 +379,11 @@ export class TaskRuntime {
   isExternalTask(taskId: string) { return !!this.externalChannel?.(taskId); }
   /** An external Bot's message to a local assistant is filed like the owner's own; its input ID tells them apart, for
    * the jobs and delegations it led to as well. */
-  private fromExternalBot(taskId: string) {
+  fromExternalBot(taskId: string) {
     return !!channelOrigin(this.store, taskId, id => this.store.get("SELECT 1 found FROM conversation_inputs WHERE task_id=? AND client_message_id LIKE 'ext-bot:%' LIMIT 1", id));
   }
-  /** What the owner's kept helpers know from the job they were kept from; see JobModule.keptMaterial. */
-  keptPrompt?: (botId: string) => string;
+  /** What a kept helper knows from the job it was kept from; see JobModule.keptMaterial. */
+  keptPrompt?: (botId: string, taskId: string) => string;
   /** Owner private NexBot chat only (aligned with jobs.ts managementAllowed). */
   ownerPrivateAllowed(taskId: string): boolean {
     return this.taskOrigin(taskId) === "owner" && !this.isExternalTask(taskId) && !this.fromExternalBot(taskId)
@@ -1195,7 +1195,7 @@ export class TaskRuntime {
     const granted = allDirectory.find((peer) => peer.id === bot.id)?.capabilities ?? [];
     const capabilities = [...new Set([...granted, "job.start", "job.list", "job.message", "job.stop", ...(origin === "owner" && audience === "private" ? ["job.split","job.keep","job.archive","job.restore"] : []), ...(origin === "job" ? ["job.report", "job.progress"] : [])])];
     const role = origin === "owner" ? OWNER_ROLE : origin === "job" ? JOB_ROLE : "";
-    const kept = audience === "private" && !this.isExternalTask(taskId) && !this.fromExternalBot(taskId) ? this.keptPrompt?.(String(bot.id)) : "";
+    const kept = audience === "private" && !this.isExternalTask(taskId) && !this.fromExternalBot(taskId) ? this.keptPrompt?.(String(bot.id), taskId) : "";
     const devices = JSON.stringify(this.deviceDirectory?.() ?? []);
     const topic = this.isTopicTask(taskId);
     const feishuMessage = this.feishuMessageContext(taskId);
