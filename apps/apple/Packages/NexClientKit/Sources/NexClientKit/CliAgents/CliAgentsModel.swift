@@ -350,6 +350,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var recentDetails: [CliSessionKey: [StoredDetail]] = [:]
     private var openGeneration: [CliSessionKey: UUID] = [:]
     @ObservationIgnored private var pendingSnapshots = Set<CliSessionKey>()
+    @ObservationIgnored private var notificationTranscript: CliSessionKey?
     @ObservationIgnored private var readingFirstPage = Set<CliSessionKey>()
     @ObservationIgnored var contentCache = LocalContentCache.shared
     @ObservationIgnored private let cacheScope: @MainActor () -> String?
@@ -1135,6 +1136,7 @@ public final class CliAgentsModel {
         reconnectLinkGeneration &+= 1
         openGeneration.removeAll()
         pendingSnapshots.removeAll()
+        notificationTranscript = nil
         readingFirstPage.removeAll()
         listBatch = nil
         fragments.removeAll()
@@ -1455,6 +1457,7 @@ public final class CliAgentsModel {
     // MARK: Selection and subscriptions
 
     public func select(_ key: CliSessionKey?) {
+        if key != notificationTranscript { notificationTranscript = nil }
         guard selectedKey != key else { return }
         selectedKey = key
         // a session still starting has no key that outlives the app
@@ -1504,6 +1507,9 @@ public final class CliAgentsModel {
         let scope = authorizedScope, generation = UUID()
         openGeneration[key] = generation
         pendingSnapshots.insert(key)
+        if notificationTranscript == key {
+            refreshForNotification(key)
+        }
         if interruptedPrefetch { scheduleHotPrefetch() }
         Task {
             let cached = if let scope {
@@ -1703,6 +1709,18 @@ public final class CliAgentsModel {
         requests.mergePending(list)
         evaluateNotifications()
         scheduleExpiry()
+    }
+
+    /// The notification may arrive before the pane has subscribed, or on top of a warm pane.
+    public func refreshForNotification(_ key: CliSessionKey) {
+        guard !CliLaunches.isLaunchKey(key), !deletedKeys.contains(key), workbenchMeta[key]?.deleted != true,
+              link != .closed(code: CliAgentStream.unauthorizedCode) else { return }
+        guard authorized, openGeneration[key] != nil else {
+            notificationTranscript = key
+            return
+        }
+        notificationTranscript = nil
+        reloadTranscript(key)
     }
 
     public func reloadTranscript(_ key: CliSessionKey) {

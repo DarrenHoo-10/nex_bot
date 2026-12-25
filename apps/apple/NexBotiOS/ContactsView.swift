@@ -548,8 +548,12 @@ struct ContactsView: View {
             Button {
                 preferences.selectedAgentID = bot.id
                 nav.closeTopic(botID: bot.id)
-                workspace.showLatest(botID: bot.id)
-                workspace.select(bot.id)
+                if bot.topicCount > 0 || bot.startsNewTopic {
+                    workspace.showLatest(botID: bot.id)
+                    workspace.select(bot.id)
+                } else {
+                    workspace.openLatestChat(botID: bot.id)
+                }
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
             } label: {
                 ContactRow(bot: bot, workspace: workspace)

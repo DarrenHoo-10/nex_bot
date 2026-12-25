@@ -1606,6 +1606,61 @@ it("marks loaded messages read as soon as the window regains focus", async () =>
   expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "agent", seq: 9, conversationId: undefined });
 });
 
+it("opens a notification on the current bot at the latest reply without waiting for state before starting the feed", async () => {
+  await type("未发送的文字");
+  const scroller = container.querySelector<HTMLDivElement>(".transcript")!;
+  let top = 60;
+  Object.defineProperties(scroller, {
+    clientHeight: { configurable: true, value: 400 },
+    scrollHeight: { configurable: true, value: 1600 },
+    scrollTop: { configurable: true, get: () => top, set: (value: number) => { top = value; } },
+  });
+  const nextSync = { ...sync, cursor: 41 };
+  const next = { ...state, sync: nextSync, historySeq: 41, bots: [{ ...state.bots[0], unread_count: 41, read_seq: 0 }] };
+  let resolveState!: (snapshot: State) => void;
+  const waiting = new Promise<State>(resolve => { resolveState = resolve; });
+  const reads: string[] = [];
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return waiting;
+    if (route.startsWith("agents/messages?")) {
+      reads.push(route);
+      return { sync: nextSync, messages: [40, 41].map(seq => ({
+        id: "r" + seq, role: "assistant", kind: "message", content: "新回复 " + seq, seq, created_at: seq,
+      })), hasOlder: true, hasMore: false, streaming: [] };
+    }
+    return {};
+  });
+  await act(async () => { window.dispatchEvent(new CustomEvent("nex-android-agent", { detail: "agent" })); });
+  expect(reads).toHaveLength(1);
+  expect(reads[0]).toContain("before=" + Number.MAX_SAFE_INTEGER);
+  expect(container.textContent).not.toContain("新回复 41");
+  await act(async () => { resolveState(next); });
+  expect(reads).toHaveLength(1);
+  expect(container.textContent).toContain("新回复 41");
+  expect(container.querySelector("[data-unread-target=true]")).toBeNull();
+  expect(top).toBe(1200);
+  expect(composer().value).toBe("未发送的文字");
+});
+
+it("rechecks the notification tail when the state read covers a newer privacy generation", async () => {
+  const newer = { ...sync, cursor: 42, privacyEpoch: sync.privacyEpoch + 1 };
+  let reads = 0;
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) return { ...state, sync: newer, historySeq: 42 };
+    if (route.startsWith("agents/messages?")) {
+      const first = ++reads === 1;
+      return { sync: first ? sync : newer, messages: [{
+        id: "r42", seq: 42, role: "assistant", kind: "message", content: first ? "已撤回的内容" : "有效回复", created_at: 42,
+      }], hasMore: false, streaming: [] };
+    }
+    return {};
+  });
+  await act(async () => { window.dispatchEvent(new CustomEvent("nex-android-agent", { detail: "agent" })); });
+  expect(reads).toBe(2);
+  expect(container.textContent).toContain("有效回复");
+  expect(container.textContent).not.toContain("已撤回的内容");
+});
+
 it("jumps to the earliest unread message or unread topic card on open, and offers back-to-bottom when scrolled far up", async () => {
   vi.spyOn(document, "hasFocus").mockReturnValue(true);
   const scrolled: Element[] = [];

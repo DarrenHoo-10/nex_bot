@@ -718,6 +718,37 @@ final class SyncTests: XCTestCase {
         XCTAssertGreaterThan(conv.unreadJumpRevision, revAfterUnread)
     }
 
+    func testLatestChatReopensSameBotWithoutRestoringFirstUnreadOrClearingDraft() async throws {
+        let core = StubCore()
+        core.handle { request in
+            if request.path == "/api/state" {
+                var snapshot = stateJSON(sync: syncJSON(cursor: 41), bots: ["b1"])
+                snapshot["bots"] = [["id": "b1", "name": "助手", "unread_count": 41, "read_seq": 0]]
+                snapshot["historySeq"] = 41
+                return .json(snapshot)
+            }
+            if request.path == "/api/agents/messages" {
+                let rows = [40, 41].map { message($0, role: "assistant", content: "回复") }
+                return .json(["sync": syncJSON(cursor: 41), "messages": rows, "hasOlder": true, "hasMore": false, "streaming": []])
+            }
+            return .json(["ok": true])
+        }
+        let store = makeStore(core)
+        store.select("b1")
+        let conv = store.conversation(for: "b1")
+        conv.draft = "尚未发送"
+        for _ in 0..<2 {
+            let revision = conv.unreadJumpRevision
+            store.openLatestChat(botID: "b1")
+            await store.refresh()
+            XCTAssertGreaterThan(conv.unreadJumpRevision, revision)
+            XCTAssertNil(conv.unreadAnchorID)
+            XCTAssertEqual(conv.messages.last?.seq, 41)
+            XCTAssertEqual(conv.draft, "尚未发送")
+        }
+        XCTAssertEqual(core.recorded("/api/agents/messages").count, 2)
+    }
+
     func testStaleCursorChangeAfterSendDoesNotClearHistory() async throws {
         let core = StubCore()
         nonisolated(unsafe) var cursor = 10
