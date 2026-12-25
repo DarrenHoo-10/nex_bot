@@ -135,10 +135,10 @@ export function WaitingTray({
       }}
     >
       <span className="waiting-tray-avatar" aria-hidden="true">
-        {shown.side === "agent" ? (
-          <PlushTabMark variant="agent" size={38} />
-        ) : (
+        {shown.side === "bot" || shown.bot ? (
           <AgentAvatar bot={shown.bot} allBots={bots as RecordRow[]} size={38} showBadge={false} />
+        ) : (
+          <PlushTabMark variant="agent" size={38} />
         )}
       </span>
       <span className="waiting-tray-copy">

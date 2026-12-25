@@ -8,7 +8,7 @@ import type { CliAnswerDecision, CliSessionKey } from "../../../shared/cli-agent
 import { api, str, type RecordRow } from "../api";
 import { userErrorText } from "../../lib/http-errors";
 import { addBackStep } from "../android-back";
-import { decideCollaboration, isDecisionConflict } from "../bot-collaborations";
+import { decideCollaboration, decisionConflictMessage, isDecisionConflict } from "../bot-collaborations";
 import { useModalFocus } from "../ui/modal-layer";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { CollaborationDecisionOptions } from "../components/BotCollaborationCard";
@@ -278,10 +278,10 @@ function StatusFallbackSheet({
           <span className="na-request-grabber" aria-hidden="true" />
           <div className="na-sheet-who">
             <span className="na-sheet-avatar" aria-hidden="true">
-              {item.side === "agent" ? (
-                <PlushTabMark variant="agent" size={34} />
-              ) : (
+              {item.side === "bot" || item.bot ? (
                 <AgentAvatar bot={item.bot} allBots={bots as RecordRow[]} size={34} showBadge={false} />
+              ) : (
+                <PlushTabMark variant="agent" size={34} />
               )}
             </span>
             <div className="na-sheet-who-copy">
@@ -301,7 +301,7 @@ function StatusFallbackSheet({
             <div className="na-sheet-status-box" role="status">这件已经处理或过期了</div>
           ) : mode === "resolved-elsewhere" ? (
             <div className="na-sheet-status-box is-resolved" role="status">
-              {isWaitingItemExpired(item, Date.now()) ? "请求已过期" : "已在其他设备处理"}
+              {message || (isWaitingItemExpired(item, Date.now()) ? "请求已过期" : "已在其他设备处理")}
             </div>
           ) : mode === "guidance-failed" ? (
             <div className="na-sheet-status-box is-error" role="alert">{message}</div>
@@ -341,6 +341,7 @@ function CollaborationDecideSheet({
   collaboration,
   bots,
   remainingLabel,
+  hasNextActionable,
   locked,
   onClose,
   onSnooze,
@@ -353,6 +354,7 @@ function CollaborationDecideSheet({
   collaboration: BotCollaboration;
   bots: readonly RecordRow[];
   remainingLabel: string;
+  hasNextActionable: boolean;
   locked: boolean;
   onClose(): void;
   onSnooze(): void;
@@ -361,9 +363,27 @@ function CollaborationDecideSheet({
   onOpenBot(botId: string, focusComposer?: boolean): void;
   onReloadCollaborations?(): void;
 }) {
+  const [conflictText, setConflictText] = useState("");
   const cardRef = useRef<HTMLElement>(null);
   const swipe = useSheetSwipeDown(onClose);
   useModalFocus(true, cardRef);
+
+  useEffect(() => {
+    setConflictText("");
+  }, [item.id, collaboration.questionId]);
+
+  useEffect(() => {
+    if (!conflictText) return;
+    const timer = window.setTimeout(() => {
+      if (hasNextActionable) {
+        onFinish("submitOk");
+      } else {
+        onFinish("submitFailed");
+        onClose();
+      }
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [conflictText, hasNextActionable, onFinish, onClose]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -421,41 +441,45 @@ function CollaborationDecideSheet({
         <h2 className="na-sheet-title">{collaboration.question || item.sheetTitle}</h2>
 
         <div className="na-sheet-body">
-          <CollaborationDecisionOptions
-            questionId={collaboration.questionId!}
-            options={collaboration.options}
-            locked={locked}
-            onSubmit={async (answer) => {
-              if (locked || !onBegin(false)) return;
-              try {
-                await decideCollaboration({
-                  id: collaboration.id,
-                  questionId: collaboration.questionId!,
-                  answer,
-                });
-                onFinish("submitOk");
-                onReloadCollaborations?.();
-              } catch (cause) {
-                if (isDecisionConflict(cause)) {
-                  onFinish("submitGone");
+          {conflictText ? (
+            <div className="na-sheet-status-box is-resolved" role="status">{conflictText}</div>
+          ) : (
+            <CollaborationDecisionOptions
+              questionId={collaboration.questionId!}
+              options={collaboration.options}
+              locked={locked}
+              onSubmit={async (answer) => {
+                if (locked || !onBegin(false)) return;
+                try {
+                  await decideCollaboration({
+                    id: collaboration.id,
+                    questionId: collaboration.questionId!,
+                    answer,
+                  });
+                  onFinish("submitOk");
                   onReloadCollaborations?.();
-                  return;
+                } catch (cause) {
+                  if (isDecisionConflict(cause)) {
+                    setConflictText(decisionConflictMessage(cause));
+                    onReloadCollaborations?.();
+                    return;
+                  }
+                  const result = submitErrorResult(cause);
+                  onFinish(result);
+                  if (result === "submitGone" || result === "submitUncertain") {
+                    onReloadCollaborations?.();
+                    return;
+                  }
+                  throw cause;
                 }
-                const result = submitErrorResult(cause);
-                onFinish(result);
-                if (result === "submitGone" || result === "submitUncertain") {
-                  onReloadCollaborations?.();
-                  return;
-                }
-                throw cause;
-              }
-            }}
-            onConflict={() => onReloadCollaborations?.()}
-          />
+              }}
+              onConflict={() => onReloadCollaborations?.()}
+            />
+          )}
         </div>
 
         <div className="na-sheet-links">
-          <button type="button" onClick={onSnooze}>稍后</button>
+          {!conflictText ? <button type="button" onClick={onSnooze}>稍后</button> : null}
           <button type="button" onClick={() => { onClose(); onOpenBot(collaboration.botId); }}>打开对话</button>
         </div>
       </article>
@@ -503,6 +527,7 @@ export default function WaitingSheet({
     && item.collaboration?.questionId
     && item.collaboration.options?.length
   ) {
+    const hasNextActionable = queue.items.some((entry) => entry.id !== item.id && entry.canHandleInSheet);
     content = (
       <CollaborationDecideSheet
         key={token}
@@ -510,6 +535,7 @@ export default function WaitingSheet({
         collaboration={item.collaboration}
         bots={bots}
         remainingLabel={remainingLabel}
+        hasNextActionable={hasNextActionable}
         locked={locked}
         onClose={onClose}
         onSnooze={onSnooze}

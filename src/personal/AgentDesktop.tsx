@@ -3116,19 +3116,27 @@ export function AgentDesktop() {
   useEffect(() => { setCollabFocus(undefined); }, [botId, page]);
   useEffect(() => {
     if (!pendingCollabJump) return;
-    if (page !== "agent" || botId !== pendingCollabJump.botId || historyLoading) return;
+    if (page !== "agent" || botId !== pendingCollabJump.botId || conversation || jobView) return;
     const frame = window.requestAnimationFrame(() => {
       const card = document.getElementById(collaborationAnchor(pendingCollabJump.id));
       if (card) {
         transcriptScroll.detach();
         card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
-      } else {
-        setCollabFocus({ id: pendingCollabJump.id, member: pendingCollabJump.member });
+        setPendingCollabJump(null);
+        return;
       }
-      setPendingCollabJump(null);
+      // Wait until the target Bot's transcript has actually committed and finished loading before falling back to the panel.
+      const ready = transcriptState.key === draftKey
+        && !transcriptState.loading
+        && loaded.current?.key === draftKey
+        && !loaded.current?.unverified;
+      if (ready) {
+        setCollabFocus({ id: pendingCollabJump.id, member: pendingCollabJump.member });
+        setPendingCollabJump(null);
+      }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [pendingCollabJump, page, botId, historyLoading, messages.length, motion, transcriptScroll]);
+  }, [pendingCollabJump, page, botId, conversation, jobView, draftKey, transcriptState.key, transcriptState.loading, messages.length, motion, transcriptScroll]);
   const collabItem = collabFocus ? collaborations.byId.get(collabFocus.id) : undefined;
   const reloadCollaborations = collaborations.reload;
   const collaborationStore = useMemo<CollaborationStore>(() => ({
@@ -3328,7 +3336,7 @@ export function AgentDesktop() {
       setGroupCollabJump((prev) => ({ id: job.id, groupId, member, nonce: (prev?.nonce ?? 0) + 1 }));
       return;
     }
-    if (page === "agent" && botId === job.botId && !conversation && !jobView) {
+    if (page === "agent" && botId === job.botId && !conversation && !jobView && !historyLoading && transcriptState.key === draftKey) {
       const card = document.getElementById(collaborationAnchor(job.id));
       if (card) {
         transcriptScroll.detach();
@@ -3342,7 +3350,7 @@ export function AgentDesktop() {
     if (jobView) setJobView(undefined);
     select(job.botId);
     setPendingCollabJump((prev) => ({ id: job.id, botId: job.botId, member, nonce: (prev?.nonce ?? 0) + 1 }));
-  }, [page, groupSelection.id, openGroup, botId, conversation, jobView, motion, transcriptScroll, openTopic, select]);
+  }, [page, groupSelection.id, openGroup, botId, conversation, jobView, historyLoading, transcriptState.key, draftKey, motion, transcriptScroll, openTopic, select]);
   const sidebarState = useMemo(() => state && ({
     bots: state.bots, tasks: state.tasks, jobs: state.jobs, approvals: [...waitingQueue.approvals], todoSummary: state.todoSummary,
     sync: { coreId: state.sync.coreId, privacyEpoch: state.sync.privacyEpoch, bootId: state.sync.bootId },

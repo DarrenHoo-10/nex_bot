@@ -8,6 +8,7 @@ import {
   collaborationState,
   collaborationStatusLine,
   contactJobs,
+  decisionConflictMessage,
   elapsed,
   formatCollaborationDuration,
   jobEngines,
@@ -176,5 +177,12 @@ describe("duration and status line helpers", () => {
     expect(map.get("group:g1")?.map((item) => item.id)).toEqual(["g"]);
     expect(jobEngines(collab({ steps: [step("1", { engine: "claude" }), step("2", { engine: "agy" }), step("3", { engine: "codex" })] }))).toEqual(["agy", "codex"] as CliEngine[]);
     expect(activeMemberName(collab())).toBe("codex-1");
+  });
+
+  it("preserves specific server 409 decision wording and falls back when absent", () => {
+    expect(decisionConflictMessage(Object.assign(new Error("问题已经更新，请看最新的"), { status: 409 }))).toBe("问题已经更新，请看最新的");
+    expect(decisionConflictMessage(Object.assign(new Error("这段对话已经结束，请直接在对话里回复"), { status: 409 }))).toBe("这段对话已经结束，请直接在对话里回复");
+    expect(decisionConflictMessage(Object.assign(new Error("请求失败，请稍后重试"), { status: 409 }))).toBe("已经答过了");
+    expect(decisionConflictMessage(Object.assign(new Error(""), { status: 409 }))).toBe("已经答过了");
   });
 });

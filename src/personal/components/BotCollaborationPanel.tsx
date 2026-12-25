@@ -16,6 +16,7 @@ import { usePhoneWidth } from "../cli-agents/use-phone-width";
 import { useModalFocus } from "../ui/modal-layer";
 import { approvalButton } from "../ui/overlay";
 import { CollaborationRequest } from "./BotCollaborationCard";
+import { ReviewIssues } from "./ReviewIssues";
 
 /** Refusals that only mean "not in the middle of this round". */
 const QUEUE_INSTEAD: ReadonlySet<CliErrorCode> = new Set<CliErrorCode>(["busy", "turn_changed", "conflict"]);
@@ -86,13 +87,21 @@ export function BotCollaborationPanel({
   const swipe = useSheetSwipeDown(phone ? close : undefined);
   useModalFocus(phone, sheetRef);
 
-  // Restore focus to the triggering button when the panel closes.
-  useEffect(() => {
+  // Restore focus on close ONLY when focus is still inside this panel (or fell back to body).
+  // Never steal focus if the user already clicked into the chat composer or switched Bots.
+  useLayoutEffect(() => {
     return () => {
       const target = returnFocusRef.current;
       if (!target) return;
+      const active = document.activeElement;
+      const host = sheetRef.current ?? body.current?.closest(".collab-panel") ?? null;
+      const stillInPanel = Boolean(host && active && host.contains(active));
+      const fellToBody = !active || active === document.body || active === document.documentElement;
+      if (!stillInPanel && !fellToBody) return;
       window.requestAnimationFrame(() => {
-        if (target.isConnected) target.focus({ preventScroll: true });
+        const nowActive = document.activeElement;
+        const canRestore = !nowActive || nowActive === document.body || nowActive === document.documentElement;
+        if (canRestore && target.isConnected) target.focus({ preventScroll: true });
       });
     };
   }, []);
@@ -156,6 +165,11 @@ export function BotCollaborationPanel({
 
   const items = loaded?.key === key ? loaded?.items : undefined;
   const entries = useMemo(() => (items ? panelEntries(items) : undefined), [items]);
+  const engineCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of item.members) counts.set(entry.engine, (counts.get(entry.engine) ?? 0) + 1);
+    return counts;
+  }, [item.members]);
   // A message sent here shows at once and gives way to the session's own record of it.
   const echoes = sent.filter((entry) => entry.key === key && !items?.some((row) => row.kind === "user" && row.ts >= entry.after - 5000 && row.text.includes(entry.text)));
   const waiting = item.requests.filter((request) => request.key === key);
@@ -176,7 +190,6 @@ export function BotCollaborationPanel({
   const deliver = async (target: string, id: string, text: string) => {
     const status = item.members.find((entry) => entry.sessionKey === target)?.status;
     try {
-      // The workbench contract needs both ids. Each attempt, including a retry, is a new send.
       const attempt = async (delivery: "send" | "steer" | "queue") => {
         try {
           const outcome = await sendMessage(target as CliSessionKey, text, {
@@ -190,7 +203,6 @@ export function BotCollaborationPanel({
           throw failure;
         }
       };
-      // An Agent at work hears it in this round. One that cannot take it now gets it next.
       let refused = await attempt(status === "running" || status === "waiting" ? "steer" : "send");
       let queued = false;
       if (refused && QUEUE_INSTEAD.has(refused)) {
@@ -234,7 +246,10 @@ export function BotCollaborationPanel({
   const tabsNode = (
     <div className="collab-panel-tabs">
       {alone ? (
-        <strong>{item.title}</strong>
+        <span className="collab-panel-solo">
+          <HarnessMark agentId={member.engine} size="sm" />
+          <strong>{name}</strong>
+        </span>
       ) : (
         <div
           role="tablist"
@@ -247,43 +262,46 @@ export function BotCollaborationPanel({
             (event.currentTarget.querySelector(`[data-member="${CSS.escape(next.name)}"]`) as HTMLElement | null)?.focus();
           }}
         >
-          {item.members.map((entry) => (
-            <button
-              type="button"
-              role="tab"
-              key={entry.name}
-              data-member={entry.name}
-              data-wait={item.requests.some((request) => request.key === entry.sessionKey) || undefined}
-              tabIndex={entry === member ? 0 : -1}
-              aria-selected={entry === member}
-              onClick={() => select(entry.name)}
-            >
-              <HarnessMark agentId={entry.engine} size="sm" />
-              {memberLabel(entry.engine)}
-            </button>
-          ))}
+          {item.members.map((entry) => {
+            const duplicate = (engineCounts.get(entry.engine) ?? 0) > 1;
+            return (
+              <button
+                type="button"
+                role="tab"
+                key={entry.name}
+                data-member={entry.name}
+                data-wait={item.requests.some((request) => request.key === entry.sessionKey) || undefined}
+                tabIndex={entry === member ? 0 : -1}
+                aria-selected={entry === member}
+                onClick={() => select(entry.name)}
+              >
+                <HarnessMark agentId={entry.engine} size="sm" />
+                <span>{memberLabel(entry.engine)}</span>
+                {duplicate ? <small className="collab-tab-id">{entry.name}</small> : null}
+              </button>
+            );
+          })}
         </div>
       )}
+      {key ? (
+        <button type="button" className="icon-button" aria-label="在 Agent 区打开" title="在 Agent 区打开" onClick={() => openSession(key)}>
+          <ArrowUpRight size={16} />
+        </button>
+      ) : null}
       <button type="button" className="icon-button" aria-label="关闭" title="关闭（Esc）" onClick={close}>
         <X size={17} />
       </button>
     </div>
   );
 
+  const showStatusLine =
+    (state.tone === "run" && Boolean(entries))
+    || (state.tone === "wait" && waiting.length === 0)
+    || state.tone === "fail"
+    || member.status === "stopped";
+
   const panelBody = (
     <>
-      <div className="collab-panel-head" data-tone={state.tone}>
-        <div>
-          <strong>{name}{alone ? "" : ` · ${member.role}`}</strong>
-          <span>{member.activity}</span>
-        </div>
-        <span className="collab-state">{state.label}</span>
-        {key ? (
-          <button type="button" className="icon-button" aria-label="在 Agent 区打开" title="在 Agent 区打开" onClick={() => openSession(key)}>
-            <ArrowUpRight size={16} />
-          </button>
-        ) : null}
-      </div>
       <div className="collab-panel-stage">
         <div
           className="collab-panel-body"
@@ -336,11 +354,12 @@ export function BotCollaborationPanel({
               ) : null}
             </div>
           ))}
+          <ReviewIssues member={member} />
           {waiting.map((request) => <CollaborationRequest key={request.id} request={request} />)}
-          {state.tone === "run" && entries ? (
-            <div className="collab-live" role="status">
-              <span className="processing-dots" aria-hidden="true"><span /><span /><span /></span>
-              {member.activity}
+          {showStatusLine ? (
+            <div className="collab-live" data-tone={state.tone} role={state.tone === "fail" ? "alert" : "status"}>
+              {state.tone === "run" ? <span className="processing-dots" aria-hidden="true"><span /><span /><span /></span> : null}
+              <span>{state.tone === "run" ? (member.activity || state.label) : member.activity && member.activity !== state.label ? `${state.label} · ${member.activity}` : state.label}</span>
             </div>
           ) : null}
         </div>

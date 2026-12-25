@@ -12,6 +12,7 @@ import {
   collaborationState,
   collaborationStatusLine,
   currentStep,
+  decisionConflictMessage,
   formatCollaborationDuration,
   isDecisionConflict,
   memberLabel,
@@ -195,7 +196,7 @@ export function CollaborationDecisionOptions({
       submittingRef.current = false;
       setPending(null);
       if (isDecisionConflict(failure)) {
-        setError("已经答过了");
+        setError(decisionConflictMessage(failure));
         onConflict?.();
       } else {
         setError(userErrorText(failure, "没有提交成功，请再试一次"));

@@ -1017,6 +1017,10 @@ export function TaskBoard({
   }, []);
 
   const resolveWaitingTitle = useCallback((item: CliBoardWaitingItem): string => {
+    if (item.kind === "decide" && item.dispatchId) {
+      const dispatch = board?.dispatches.find((entry) => entry.id === item.dispatchId);
+      if (dispatch?.botName?.trim()) return dispatch.botName.trim();
+    }
     const found = sessionsByKey.get(item.sessionKey);
     if (found) {
       const provided = titleOf(item.sessionKey).trim();
@@ -1024,7 +1028,7 @@ export function TaskBoard({
       return sessionTitle(found);
     }
     return item.sessionTitle.trim() || resolveTitle(item.sessionKey);
-  }, [sessionsByKey, titleOf, resolveTitle]);
+  }, [board?.dispatches, sessionsByKey, titleOf, resolveTitle]);
 
   const handleSnooze = useCallback((item: CliBoardWaitingItem) => {
     const at = Date.now();

@@ -11,6 +11,7 @@ import type {
 import { stripLeadingMemoryContext, unwrapPastedContent, type CliAnswerDecision, type CliEngine, type CliItem, type CliRequestView } from "../../shared/cli-agents";
 import type { CliTeamPhase } from "../../shared/cli-team";
 import { isTeamPromptText } from "../../shared/cli-turn-text";
+import { httpErrorText, userErrorText } from "../lib/http-errors";
 import { api } from "./api";
 import { answerRequest } from "./cli-agents/api";
 import { ENGINE_LABEL } from "./cli-agents/session-model";
@@ -92,6 +93,12 @@ export const decideCollaboration = (decision: BotCollaborationDecision) =>
   api<{ ok?: boolean }>("bots/collaborations/decide", decision);
 export const isDecisionConflict = (error: unknown): boolean =>
   Boolean(error && typeof error === "object" && (error as { status?: unknown }).status === 409);
+/** Server sends the specific 409 reason (already answered / question updated / chat ended). Fall back only when absent. */
+export function decisionConflictMessage(error: unknown): string {
+  const message = userErrorText(error, "");
+  if (!message || message === httpErrorText(409)) return "已经答过了";
+  return message;
+}
 export const stopCollaboration = (id: string) => api<{ stopped: boolean }>("bots/collaborations/stop", { id });
 
 export interface RequestChoice { label: string; hint?: string; decision: CliAnswerDecision; answers?: Record<string, string>; primary?: boolean }
