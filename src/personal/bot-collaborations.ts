@@ -233,7 +233,8 @@ export function currentStep(item: BotCollaboration): string {
 
 /** One-line status inside the card while running. Hidden when waiting for the user or ended. */
 export function collaborationStatusLine(item: BotCollaboration): string | null {
-  if (!collaborationOpen(item) || isWaitingForUser(item)) return null;
+  // Right after an answer the Bot has it, and no Agent has started on it yet.
+  if (!collaborationOpen(item) || isWaitingForUser(item) || item.answer?.pending) return null;
   const base = currentStep(item).trim();
   const next = item.next?.trim() ?? "";
   if (base && next) return `${base} · 接下来 ${next}`;

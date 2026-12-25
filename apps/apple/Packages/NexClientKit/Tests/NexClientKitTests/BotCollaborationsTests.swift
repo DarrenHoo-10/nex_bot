@@ -133,7 +133,7 @@ final class BotCollaborationsTests: XCTestCase {
             let pending = try decode(ask + #","answer":{"at":900,"pending":true,"text":"放行"}"#, status: status)
             XCTAssertNil(pending.decision)
             XCTAssertEqual(pending.state.label, "继续做")
-            XCTAssertEqual(pending.progressLine, "AGY 补测试")
+            XCTAssertNil(pending.progressLine)
             XCTAssertEqual(pending.visibleAnswer?.text, "放行")
         }
         let reopened = try decode(ask + #","answer":{"at":900,"pending":false,"text":"放行"}"#, status: "needs_user")

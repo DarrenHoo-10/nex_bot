@@ -144,7 +144,7 @@ describe("duration and status line helpers", () => {
     expect(collaborationStatusLine(collab({ next: "AGY 补压测" }))).toBe("Codex 在重跑切换测试 · 接下来 AGY 补压测");
     expect(collaborationStatusLine(collab())).toBe("Codex 在重跑切换测试");
     expect(collaborationStatusLine(collab({ status: "needs_user", question: "先放行吗？" }))).toBeNull();
-    expect(collaborationStatusLine(collab({ status: "needs_user", question: "先放行吗？", answer: { text: "先放行", at: 2000, pending: true } }))).toBe("Codex 在重跑切换测试");
+    expect(collaborationStatusLine(collab({ status: "needs_user", question: "先放行吗？", answer: { text: "先放行", at: 2000, pending: true } }))).toBeNull();
     expect(collaborationStatusLine(collab({ status: "accepted", endedAt: 5000 }))).toBeNull();
 
     // Reviewing gate member uses real activity, or falls back to 进行中 when empty or identical to title.

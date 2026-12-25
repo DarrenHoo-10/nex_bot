@@ -125,7 +125,8 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     }
 
     public var progressLine: String? {
-        guard open, state.tone != .waiting else { return nil }
+        // Right after an answer the Bot has it, and no Agent has started on it yet.
+        guard open, state.tone != .waiting, answer?.pending != true else { return nil }
         let upcoming = next?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return currentStep + (upcoming.isEmpty ? "" : " · 接下来 " + upcoming)
     }

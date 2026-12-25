@@ -295,7 +295,7 @@ export function BotCollaborationPanel({
   );
 
   const showStatusLine =
-    (state.tone === "run" && Boolean(entries))
+    (state.tone === "run" && (Boolean(entries) || Boolean(error)))
     || (state.tone === "wait" && waiting.length === 0)
     || state.tone === "fail"
     || member.status === "stopped";
