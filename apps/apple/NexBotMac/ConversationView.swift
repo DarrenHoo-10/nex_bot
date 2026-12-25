@@ -5,6 +5,7 @@ import NexClientKit
 struct ConversationView: View {
     let workspace: WorkspaceStore
     let botID: String
+    let collaboration: CollaborationPresentation
     var showsInspectorToggle = true
     @Environment(UIState.self) private var ui
     @Environment(ContactPreferences.self) private var preferences
@@ -120,7 +121,7 @@ struct ConversationView: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .modifier(CollaborationHost(workspace: workspace, conversation: conv))
+        .modifier(CollaborationHost(workspace: workspace, conversation: conv, presentation: collaboration))
         .overlay { if dropTargeted { dropHighlight } }
         .onChange(of: botID) {
             messageSelection = nil
@@ -131,6 +132,7 @@ struct ConversationView: View {
             memoryBaseline = memorySignatures
         }
         .onChange(of: openTopicID) {
+            collaboration.close()
             messageSelection = nil
             scrollPillVisible = false
         }
@@ -147,7 +149,10 @@ struct ConversationView: View {
         .onChange(of: isMainChatActive, initial: true) { conv.isActive = isMainChatActive }
         .onChange(of: conv.messages.last?.seq) { Task { await conv.markReadIfNeeded() } }
         .onChange(of: memorySignatures, initial: true) { _, new in trackMemory(new) }
-        .onDisappear { conv.isActive = false }
+        .onDisappear {
+            conv.isActive = false
+            if collaboration.target?.item.scope == .bot(botID) { collaboration.close() }
+        }
         .sheet(item: Bindable(AgentUI.shared).job) { JobDetailView(workspace: workspace, jobID: $0.id) }
         .sheet(item: $memoryDetail) { target in
             MemoryUpdateDetailView(

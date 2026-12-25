@@ -2,13 +2,13 @@ import SwiftUI
 import Observation
 import NexClientKit
 
-/// The chat owns the presentation. Scrolling the source card out of a lazy stack
+/// The chat or its window owns the presentation. Scrolling the source card out of a lazy stack
 /// must not dismiss a member or discard an unsent message.
 @MainActor @Observable
 final class CollaborationPresentation {
     struct Target: Identifiable {
         let item: BotCollaboration
-        let name: String
+        var name: String
         var id: String { item.id }
     }
     var target: Target?
@@ -52,10 +52,11 @@ struct CollaborationHost: ViewModifier {
     let loaded: Bool
     let messageID: (BotCollaboration) -> String?
     let open: (String) -> Void
-    @State private var presentation = CollaborationPresentation()
+    @State private var presentation: CollaborationPresentation
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(workspace: WorkspaceStore, conversation: ConversationStore) {
+    init(workspace: WorkspaceStore, conversation: ConversationStore, presentation: CollaborationPresentation = CollaborationPresentation()) {
+        _presentation = State(initialValue: presentation)
         self.workspace = workspace
         scope = .bot(conversation.botID)
         loaded = conversation.isLoaded
@@ -67,6 +68,7 @@ struct CollaborationHost: ViewModifier {
 
     init(workspace: WorkspaceStore, groupID: String, history: NativeGroupHistory?, open: @escaping (String) -> Void) {
         self.workspace = workspace
+        _presentation = State(initialValue: CollaborationPresentation())
         scope = .group(groupID)
         loaded = history != nil
         messageID = { item in
@@ -78,7 +80,12 @@ struct CollaborationHost: ViewModifier {
 
     func body(content: Content) -> some View {
         let jump = workspace.collaborations.jump
+        #if os(iOS)
         let presented = Binding(get: { presentation.target != nil }, set: { if !$0 { presentation.close() } })
+        #else
+        // Group chats have their own sheet, outside the window's detail column.
+        let groupPanel = presentation.target?.item.group != nil
+        #endif
         content.environment(presentation)
             #if os(iOS)
             .sheet(isPresented: presented, onDismiss: presentation.dismissed) {
@@ -86,8 +93,9 @@ struct CollaborationHost: ViewModifier {
                     .presentationDragIndicator(.visible)
             }
             #else
-            .inspector(isPresented: presented) {
-                panel.inspectorColumnWidth(min: 274, ideal: 326, max: 460)
+            .padding(.trailing, groupPanel ? InspectorView.columnWidth : 0)
+            .overlay(alignment: .trailing) {
+                if groupPanel { panel.macInspectorColumn() }
             }
             #endif
             .onChange(of: scope) { presentation.close() }
@@ -133,13 +141,12 @@ private struct CollaborationEcho: Identifiable {
     let working: Bool
 }
 
-private struct CollaborationPanel: View {
+struct CollaborationPanel: View {
     let workspace: WorkspaceStore
     let presentation: CollaborationPresentation
     let target: CollaborationPresentation.Target
     let open: (String) -> Void
     @ScaledMetric private var scale: CGFloat = 1
-    @State private var selected: String?
     @State private var drafts: [String: String] = [:]
     @State private var sending: Set<String> = []
     @State private var receipts: [String: String] = [:]
@@ -151,7 +158,7 @@ private struct CollaborationPanel: View {
 
     private var item: BotCollaboration { workspace.collaborations.byID[target.id] ?? target.item }
     private var member: BotCollaboration.Member? {
-        item.members.first { $0.name == (selected ?? target.name) } ?? item.members.first
+        item.members.first { $0.name == target.name } ?? item.members.first
     }
 
     var body: some View {
@@ -168,7 +175,9 @@ private struct CollaborationPanel: View {
             }
         }
         .padding(.top, AgentSessionLayout.isPhone ? 12 : 6)
+        #if os(iOS)
         .background(Theme.canvas)
+        #endif
         .privacySensitive()
         .accessibilityAction(.escape) { presentation.close() }
         .onAppear { headingFocused = true }
@@ -181,7 +190,7 @@ private struct CollaborationPanel: View {
                     HStack(spacing: 4) {
                         ForEach(item.members) { person in
                             let active = person.name == member?.name
-                            Button { selected = person.name } label: {
+                            Button { presentation.target?.name = person.name } label: {
                                 HStack(spacing: 6) {
                                     CollaborationIcon(engine: person.engine, size: 20)
                                     Text(person.label).font(Theme.font(13 * scale, weight: .medium))
@@ -204,6 +213,13 @@ private struct CollaborationPanel: View {
                     if let name { proxy.scrollTo(name, anchor: .center) }
                 }
             }
+            #if os(macOS)
+            if let key = member?.sessionKey {
+                RoundIconButton(symbol: "arrow.up.right", help: "打开会话") { openSession(key) }
+            }
+            RoundIconButton(symbol: "xmark", help: "关闭") { presentation.close() }
+                .keyboardShortcut(.cancelAction).accessibilityFocused($headingFocused)
+            #else
             if let key = member?.sessionKey {
                 Button { openSession(key) } label: {
                     Image(systemName: "arrow.up.right").frame(width: 44, height: 44).contentShape(Rectangle())
@@ -212,8 +228,14 @@ private struct CollaborationPanel: View {
             Button { presentation.close() } label: {
                 Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
             }.accessibilityLabel("关闭").keyboardShortcut(.cancelAction).accessibilityFocused($headingFocused)
+            #endif
         }
-        .buttonStyle(.plain).foregroundStyle(Theme.muted).padding(.leading, 10).padding(.trailing, 4)
+        .buttonStyle(.plain).foregroundStyle(Theme.muted).padding(.leading, 10)
+        #if os(macOS)
+        .padding(.trailing, 14)
+        #else
+        .padding(.trailing, 4)
+        #endif
     }
 
     private func openSession(_ key: String) { presentation.close { open(key) } }

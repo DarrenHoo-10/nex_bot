@@ -164,7 +164,7 @@ struct CollaborationJobs: View {
                             CollaborationMarks(members: job.members.prefix(2))
                             Text(job.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                             Text(job.state.label).fontWeight(.medium).lineLimit(1).layoutPriority(1)
-                                .foregroundStyle(job.state.tone == .waiting ? Theme.approval : Theme.brandInk)
+                                .foregroundStyle(job.state.tone.color)
                         }
                         .frame(minHeight: AgentSessionLayout.isPhone ? 40 : 32)
                         .contentShape(Rectangle())
@@ -271,7 +271,7 @@ struct BotCollaborationCard: View {
 
     private var status: some View {
         HStack(spacing: 9) {
-            Text(item.state.label).font(Theme.font(13 * scale, weight: .medium)).foregroundStyle(color(item.state.tone))
+            Text(item.state.label).font(Theme.font(13 * scale, weight: .medium)).foregroundStyle(item.state.tone.color)
             Group {
                 if let end = item.endedAt {
                     Text(item.elapsed(now: end))
@@ -353,17 +353,20 @@ struct BotCollaborationCard: View {
                     Text(member.activity).font(Theme.font(13 * scale)).foregroundStyle(Theme.muted).lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                Text(state.label).font(Theme.font(13 * scale, weight: .medium)).foregroundStyle(color(state.tone))
+                Text(state.label).font(Theme.font(13 * scale, weight: .medium)).foregroundStyle(state.tone.color)
                 if member.sessionKey != nil {
                     Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted)
                 }
             }.frame(minHeight: 56).contentShape(Rectangle())
         }
     }
+}
 
-    private func color(_ tone: BotCollaboration.Tone) -> Color {
-        switch tone {
-        case .running, .idle: Theme.brandInk
+private extension BotCollaboration.Tone {
+    var color: Color {
+        switch self {
+        case .running: Theme.brandInk
+        case .idle: Theme.muted
         case .waiting: Theme.approval
         case .done: Theme.success
         case .failed: Theme.danger

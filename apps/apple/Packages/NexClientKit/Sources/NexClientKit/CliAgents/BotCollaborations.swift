@@ -140,6 +140,7 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         case "failed": return ("失败", .failed)
         case "accepted": return ("做完了", .done)
         case "cancelled":
+            // 与网页端一致：取消时若最后一步失败，或有成员失败且无人运行或等待，就显示「失败」，其余显示「已停止」。
             let failed = members.contains { $0.status == "failed" }
             let working = members.contains { $0.status == "running" || $0.status == "waiting" }
             if steps.last?.state == "failed" || (failed && !working) { return ("失败", .failed) }
