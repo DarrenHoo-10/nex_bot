@@ -6,8 +6,10 @@ import { api, str, type RecordRow } from "../api";
 import { plushIds, type Appearance } from "../avatars/appearance";
 import { AgentAvatar } from "./AgentAvatar";
 import { uploadCustomAvatar } from "./AvatarPicker";
+import { MemberAngleField } from "./MemberAngleField";
 import { EXTERNAL_BOT_PLATFORMS, type ExternalBotPlatform } from "../../../shared/external-bots";
 import { EXTERNAL_BOT_AVATARS } from "./external-bot-avatars";
+import { diffAngles } from "../group-discuss";
 
 export type CreateHubMode = "menu" | "bot" | "group";
 
@@ -51,6 +53,7 @@ export function CreateHubDialog({
   const [groupName, setGroupName] = useState("");
   const [members, setMembers] = useState<string[]>([]);
   const [managers, setManagers] = useState<string[]>([]);
+  const [angles, setAngles] = useState<Record<string, string>>({});
   // Shared submission state
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -139,11 +142,12 @@ export function CreateHubDialog({
     event.preventDefault();
     const trimmed = groupName.trim();
     if (busy || !trimmed) return;
+    const changedAngles = diffAngles(undefined, angles, members);
     const body = {
       name: trimmed,
       memberIds: members,
       managerIds: managers.filter((m) => members.includes(m)),
-      rules: null,
+      rules: changedAngles ? { angles: changedAngles } : null,
     };
     const digest = JSON.stringify(body);
     if (groupOpKey.current?.digest !== digest) {
@@ -508,39 +512,49 @@ export function CreateHubDialog({
                     const selected = members.includes(id);
                     const isManager = selected && managers.includes(id);
                     return (
-                      <div
-                        key={id}
-                        className={`create-hub-roster-row${selected ? " is-selected" : ""}`}
-                        role="checkbox"
-                        aria-checked={selected}
-                        tabIndex={0}
-                        onClick={() => toggleMember(id)}
-                        onKeyDown={(event) => {
-                          if (event.target !== event.currentTarget) return;
-                          if (event.key === " " || event.key === "Enter") {
-                            event.preventDefault();
-                            toggleMember(id);
-                          }
-                        }}
-                      >
-                        <span className="create-hub-check" aria-hidden="true">
-                          {selected ? <Check size={12} strokeWidth={3} /> : null}
-                        </span>
-                        <AgentAvatar bot={bot} allBots={bots} size={34} />
-                        <span className="create-hub-roster-name">{str(bot.name)}</span>
+                      <div key={id} className={`create-hub-roster-item${selected ? " is-selected" : ""}`}>
+                        <div
+                          className={`create-hub-roster-row${selected ? " is-selected" : ""}`}
+                          role="checkbox"
+                          aria-checked={selected}
+                          tabIndex={0}
+                          onClick={() => toggleMember(id)}
+                          onKeyDown={(event) => {
+                            if (event.target !== event.currentTarget) return;
+                            if (event.key === " " || event.key === "Enter") {
+                              event.preventDefault();
+                              toggleMember(id);
+                            }
+                          }}
+                        >
+                          <span className="create-hub-check" aria-hidden="true">
+                            {selected ? <Check size={12} strokeWidth={3} /> : null}
+                          </span>
+                          <AgentAvatar bot={bot} allBots={bots} size={34} />
+                          <span className="create-hub-roster-name">{str(bot.name)}</span>
+                          {selected ? (
+                            <button
+                              type="button"
+                              className={`create-hub-mgr-chip${isManager ? " is-on" : ""}`}
+                              aria-pressed={isManager}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                toggleManager(id);
+                              }}
+                            >
+                              <Shield size={11} />
+                              <span>{isManager ? "管理员" : "管理"}</span>
+                            </button>
+                          ) : null}
+                        </div>
                         {selected ? (
-                          <button
-                            type="button"
-                            className={`create-hub-mgr-chip${isManager ? " is-on" : ""}`}
-                            aria-pressed={isManager}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              toggleManager(id);
-                            }}
-                          >
-                            <Shield size={11} />
-                            <span>{isManager ? "管理员" : "管理"}</span>
-                          </button>
+                          <MemberAngleField
+                            bot={bot}
+                            value={angles[id] ?? ""}
+                            disabled={saving}
+                            variant="hub"
+                            onChange={(next) => setAngles((current) => ({ ...current, [id]: next }))}
+                          />
                         ) : null}
                       </div>
                     );

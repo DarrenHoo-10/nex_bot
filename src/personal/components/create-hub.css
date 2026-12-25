@@ -586,46 +586,26 @@
   }
 }
 
-.create-hub-roster {
-  display: grid;
-  gap: 7px;
-  max-height: 224px;
-  overflow-y: auto;
-  scrollbar-width: none;
-  padding: 1px;
-}
-
-.create-hub-roster::-webkit-scrollbar {
-  display: none;
-}
-
-.create-hub-roster-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 10px 7px 9px;
-  border-radius: 15px;
-  border: 1px solid var(--hub-hair);
-  background: var(--hub-surface);
-  cursor: pointer;
-  user-select: none;
-  transition: border-color 150ms ease, background 150ms ease, transform 120ms ease, box-shadow 150ms ease;
-}
-
+.create-hub-roster { display: grid; gap: 7px; max-height: 280px; overflow-y: auto; scrollbar-width: none; padding: 1px; }
+.create-hub-roster::-webkit-scrollbar { display: none; }
+.create-hub-roster-item { display: grid; gap: 6px; border-radius: 15px; }
+.create-hub-roster-item.is-selected { padding-bottom: 6px; }
+.create-hub-roster-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px 7px 9px; border: 0; border-radius: 15px; background: transparent; cursor: pointer; user-select: none; transition: background-color 150ms ease, transform 120ms ease; }
 @media (hover: hover) {
-  .create-hub-roster-row:hover {
-    border-color: var(--hub-hair-strong);
-  }
+  .create-hub-roster-row:hover { background: var(--hub-wash); }
 }
-
-.create-hub-roster-row:active {
-  transform: scale(0.99);
-}
-
-.create-hub-roster-row.is-selected {
-  border-color: color-mix(in srgb, var(--hub-brand) 44%, var(--hub-hair));
-  background: color-mix(in srgb, var(--hub-brand) 6%, var(--hub-surface));
-  box-shadow: 0 4px 14px -6px rgba(69, 121, 255, 0.22);
+.create-hub-roster-row:active { transform: scale(0.99); }
+.create-hub-dialog .group-angle-field.is-hub { display: grid; gap: 6px; padding: 0 10px 0 39px; }
+.create-hub-dialog .group-angle-input { width: 100%; box-sizing: border-box; height: 34px; padding: 0 11px; border: 0; border-radius: 10px; background: var(--hub-input-bg); color: var(--hub-ink); font: inherit; font-size: 13.5px; transition: background-color 150ms ease, box-shadow 150ms ease; }
+.create-hub-dialog .group-angle-input:focus { background: var(--hub-input-focus-bg); outline: 0; box-shadow: 0 0 0 2px var(--hub-brand); }
+.create-hub-dialog .group-angle-input::placeholder { color: var(--hub-subtle); }
+.create-hub-dialog .group-angle-ideas { display: flex; flex-wrap: wrap; gap: 6px; }
+.create-hub-dialog .group-angle-idea { min-height: 28px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--hub-wash); color: var(--hub-muted); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
+.create-hub-dialog .group-angle-idea:hover { background: color-mix(in srgb, var(--hub-brand) 14%, transparent); color: var(--hub-ink); }
+@media (max-width: 520px) {
+  .create-hub-dialog .group-angle-field.is-hub { padding: 0 10px; }
+  .create-hub-dialog .group-angle-input { height: 38px; font-size: 16px; }
+  .create-hub-dialog .group-angle-idea { min-height: 34px; }
 }
 
 .create-hub-check {
