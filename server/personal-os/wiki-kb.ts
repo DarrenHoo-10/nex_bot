@@ -14,6 +14,7 @@ import { rerankDocuments } from "./rerank.ts";
 import { RetrievalConfig } from "./retrieval-config.ts";
 import { EMBED_CHARS, documentVisibleSql, dropVectors, indexBody, matchExpression, queryTerms, storeVector, unpackVector } from "./retrieval-index.ts";
 import { dropDocumentChunksTx, embedSingleDocumentChunks, searchDocumentChunks, syncDocumentChunksTx } from "./document-chunks.ts";
+import { defaultAccessLevelForDocument, parseDocumentAccessLevel, type DocumentAccessLevel } from "./document-access.ts";
 import { RRF_K, RERANK_DOC_TOKENS, RERANK_THRESHOLD, VECTOR_ONLY_MIN_SIMILARITY } from "./retrieval.ts";
 import { hash, id, now, text, type CoreStore, type Row } from "./store.ts";
 import { clipTokens } from "./token-estimate.ts";
@@ -379,6 +380,13 @@ export class WikiKnowledgeService {
         created_at: ts,
         updated_at: ts,
       });
+      const accessLevel = defaultAccessLevelForDocument({
+        id: docId,
+        title: indexTitle,
+        content: indexContent,
+        bookCover: cover,
+        sourceJson,
+      });
       this.store.insert("memory_documents", {
         id: docId,
         ...this.store.scope(),
@@ -388,6 +396,7 @@ export class WikiKnowledgeService {
         storage_key: `memory/${docId}`,
         content_hash: contentHash,
         source_json: sourceJson,
+        access_level: accessLevel,
         status: "active",
         created_at: ts,
         updated_at: ts,
@@ -447,6 +456,7 @@ export class WikiKnowledgeService {
     scope?: "workspace" | "bot";
     requiredScope?: "workspace" | "bot";
     botId?: string | null;
+    accessLevel?: DocumentAccessLevel;
     actor?: string;
     syncEmbed?: boolean;
   }): { page: KbPageDetail; book: KbBookSummary } & KbMutationWarning {
@@ -564,6 +574,15 @@ export class WikiKnowledgeService {
                 )?.n ?? 10,
               );
 
+      const explicitLevel = input.accessLevel !== undefined ? parseDocumentAccessLevel(input.accessLevel) : undefined;
+      const accessLevel = explicitLevel ?? defaultAccessLevelForDocument({
+        id: docId,
+        title: pageTitle,
+        content,
+        bookCover: bookRow.cover ? String(bookRow.cover) : null,
+        isMatter: actor === "nexagent-matters",
+        sourceJson,
+      });
       this.store.insert("memory_documents", {
         id: docId,
         ...this.store.scope(),
@@ -573,6 +592,7 @@ export class WikiKnowledgeService {
         storage_key: `memory/${docId}`,
         content_hash: contentHash,
         source_json: sourceJson,
+        access_level: accessLevel,
         status: "active",
         created_at: ts,
         updated_at: ts,

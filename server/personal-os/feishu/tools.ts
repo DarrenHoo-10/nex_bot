@@ -113,20 +113,6 @@ export const feishuTools = [
     },
     annotations: { readOnlyHint: false },
   },
-  {
-    name: "feishu_group_memory",
-    description: "查看、开放或撤回飞书群可以使用的记忆文档：开放后本群的回复立刻能用上，撤回后立刻停用。先用 list 查群和已开放的文档，用 memory.find 查文档标识。开放需要主人点一次确认卡，之后一直有效，直到撤回；仅限主人私聊或 NexBot 内操作。",
-    inputSchema: {
-      type: "object",
-      properties: {
-        operation: { type: "string", enum: ["list", "share", "unshare"] },
-        document_id: { type: "string" },
-        chat_id: { type: "string" },
-      },
-      required: ["operation"],
-    },
-    annotations: { readOnlyHint: false },
-  },
 ] as const;
 
 export const feishuToolNames = feishuTools.map((tool) => tool.name);

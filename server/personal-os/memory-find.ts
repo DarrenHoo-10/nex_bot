@@ -658,7 +658,7 @@ function collectCandidates(
       const sources = new Map(
         rawPages.length
           ? store.all(
-              'SELECT id, source_json FROM memory_documents WHERE id IN (SELECT value FROM json_each(?))',
+              'SELECT id, access_level, source_json FROM memory_documents WHERE id IN (SELECT value FROM json_each(?))',
               JSON.stringify(rawPages.map((p) => p.id)),
             ).map((r) => [String(r.id), r])
           : [],
@@ -1443,7 +1443,7 @@ export function openForBot(
     if (!docRow.visible) { log([]); throw new Error('这条记忆正在删除复核中，不能在这里看'); }
     if (!canBotAccessDocument(store, docRow, audience, group)) {
       log([]);
-      throw new Error('群聊中不能读取私人记忆，不能在这里看；主人可以在私聊或 NexBot 里把文档授权给本群');
+      throw new Error('群聊中不能读取私人记忆（该文档权限为 L3 仅对自己开放）；主人可以在私聊或 NexBot 知识库里调整文档权限级别');
     }
     const opened = memory.read(botId, ident);
     if (taskId) memory.consume(taskId, [ident]);
