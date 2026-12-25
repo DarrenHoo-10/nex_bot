@@ -137,6 +137,17 @@ export class GroupChats {
     const first = members.find((m) => !m.platform) ?? members[0];
     return first ? String(first.id) : null;
   }
+  // As in CoreStore.state, external Bots use an inbox and need no local model.
+  private canSpeak(bot: string) {
+    return this.store.isExternalBot(bot) || this.store.modelStatus(bot).ready;
+  }
+
+  private discussionBlocker(archived: boolean, lead: string | null, activeIds: string[]) {
+    if (archived) return "群已归档";
+    if (!lead || !this.canSpeak(lead)) return "讨论需要一位可用的负责助手收尾";
+    if (!activeIds.some(bot => bot !== lead && this.canSpeak(bot))) return "负责助手之外至少需要一位可用的发言成员";
+  }
+
   private joined(group: string, bot?: string) {
     if (!bot) return 0;
     return Number(this.store.get(
@@ -170,7 +181,6 @@ export class GroupChats {
       leadId: this.lead(members, row.lead_bot_id),
       memberIds: members.map((m) => String(m.id)),
       managerIds: members.filter((m) => m.manager).map((m) => String(m.id)),
-      // An empty map in the view also tells clients that discuss is supported.
       rules: { ...rules(overrides, this.defaults().rules), angles },
       inheritsRules: Object.keys(overrides).every(key => key === "angles"),
       version: Number(row.version),
@@ -258,6 +268,7 @@ export class GroupChats {
       ...(externalIds.length && view.leadId ? { dispatchConsent: { botId: view.leadId, externalIds } } : {}),
       messages,
       deliveries: deliveries.map(item => item.status === "failed" && item.detail ? { ...item, detail: publicModelFailure(item.detail) } : item),
+      canDiscuss: !this.discussionBlocker(view.archived, view.leadId, view.memberIds),
       manualOnly: !view.memberIds.length,
       hasMore: rows.length > limit,
     };
@@ -748,7 +759,8 @@ export class GroupChats {
     ) : undefined;
     if (quote && !quoted) throw new Error("引用消息不在本群");
     const members = this.members(group);
-    const lead = this.lead(members, this.store.get("SELECT lead_bot_id FROM native_groups WHERE id=?", group)!.lead_bot_id);
+    const room = this.store.get("SELECT lead_bot_id,archived FROM native_groups WHERE id=?", group)!;
+    const lead = this.lead(members, room.lead_bot_id);
     if (discuss === "respond") {
       // The receipt transaction also serializes taps from different clients.
       if (!quote || !quoted) throw new Error("再碰一轮需要引用本群的首次讨论收尾");
@@ -769,15 +781,20 @@ export class GroupChats {
         WHERE d.message_id=? AND d.stage='opinion' AND d.status='done' AND reply.deleted_at IS NULL
           AND reply.seq<? AND reply.seq>COALESCE(c.joined_seq,0) ORDER BY d.rowid`, first.id, quoted.seq)
         .map(row => String(row.bot_id));
-    } else if (discuss === "opinion" && !mentions.length) {
-      targets = members.filter(m => m.id !== lead).map(m => String(m.id));
     }
     if (discuss) {
-      if (!lead) throw new Error("讨论需要一位可用的负责助手收尾");
+      const activeIds = members.map(m => String(m.id));
+      const blocker = this.discussionBlocker(!!room.archived, lead, activeIds);
+      if (blocker) throw new Error(blocker);
+      if (discuss === "respond" || !mentions.length) {
+        const selected = discuss === "respond" ? targets : activeIds.filter(bot => bot !== lead);
+        targets = selected.filter(bot => this.canSpeak(bot));
+      } else if (mentions.some(bot => !activeIds.includes(bot) || !this.canSpeak(bot))) {
+        throw new IdentityError(409, "被点名的助手已离群或暂不可用，请重新选择");
+      }
       if (!targets.length) throw new Error("至少需要一位可用的发言成员");
       summary = lead;
-    }
-    this.candidates(group, summary ? [...targets, summary] : targets);
+    } else this.candidates(group, summary ? [...targets, summary] : targets);
     const fileIds = ids(input.fileIds);
     let content = fileIds.length ? optionalText(input.content, 16000) : text(input.content, 16000);
     const source = actor.task ? this.taskOrigin(actor.task) : undefined;

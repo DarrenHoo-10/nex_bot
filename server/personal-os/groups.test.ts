@@ -77,6 +77,31 @@ describe("owner group discussions", () => {
     return { ...f, c, ask, again, summary, objective };
   }
 
+  it("uses the same readiness gate for history and sending, including external members", () => {
+    const f = discussion(), groupId = f.groupId;
+    const unavailable = new Set<string>([f.b]);
+    vi.spyOn(f.store, "modelStatus").mockImplementation(bot => ({ ready: !unavailable.has(String(bot)) }));
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.ask()).toThrow(/负责助手/);
+    unavailable.delete(f.b);
+    unavailable.add(f.a);
+    expect(f.history().canDiscuss).toBe(true);
+    expect(() => f.ask({ mentions: [f.a] })).toThrow(/不可用/);
+    f.ask();
+    expect(f.history().deliveries.map(d => d.botId)).toEqual([f.c, f.b]);
+    unavailable.add(f.c);
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.ask({ mentions: [f.b] })).toThrow(/发言成员/);
+    const dot = f.external("dot");
+    unavailable.add(dot);
+    f.mutate("update", { groupId, version: 2, memberIds: [f.b, dot] });
+    expect(f.history().canDiscuss).toBe(true);
+    expect(() => f.ask()).not.toThrow();
+    f.mutate("update", { groupId, version: 3, archived: true });
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.ask()).toThrow(/归档/);
+  });
+
   it("keeps sparse overrides, validates membership and falls back to the first sentence", async () => {
     const f = discussion(), groupId = f.groupId;
     const patch = (angles: unknown, version = 2) => f.mutate("update", { groupId, version, rules: { angles } });
@@ -109,8 +134,11 @@ describe("owner group discussions", () => {
     expect(() => f.service.handle("send", { groupId, clientId: randomUUID(), discuss: "opinion", content: "讨论" },
       { ...f.actor, bot: f.c })).toThrow(/仅主人/);
     f.mutate("update", { groupId, version: 2, memberIds: [f.b] });
+    expect(f.history().canDiscuss).toBe(false);
     expect(() => f.ask()).toThrow(/发言/);
+    expect(() => f.ask({ mentions: [f.b] })).toThrow(/发言/);
     f.mutate("update", { groupId, version: 3, memberIds: [] });
+    expect(f.history().canDiscuss).toBe(false);
     expect(() => f.ask()).toThrow(/负责助手/);
   });
 
@@ -195,9 +223,15 @@ describe("owner group discussions", () => {
     expect(f.history().deliveries.at(-1)).toMatchObject({ botId: f.a, stage: "summary" });
     f.finish(f.summary(round.id), "综合结论");
     f.mutate("update", { groupId, version: f.history().group.version, memberIds: [f.a] });
-    const second = f.again(f.history().messages.at(-1)!.id);
+    const closing = f.history().messages.at(-1)!.id;
+    expect(f.history().canDiscuss).toBe(false);
+    expect(() => f.again(closing)).toThrow(/发言成员/);
+    const newcomer = f.store.createBot("新成员");
+    f.mutate("update", { groupId, version: f.history().group.version, memberIds: [f.a, newcomer] });
+    const second = f.again(closing);
     await drain();
     expect(f.deliveryTask(second.id, f.c)).toBe("");
+    expect(f.deliveryTask(second.id, newcomer)).toBe("");
     expect(f.objective(f.deliveryTask(second.id, f.a))).toContain("工程建议");
   });
 
