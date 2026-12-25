@@ -348,7 +348,7 @@ struct ChatView: View {
                             transcriptReader(conv)
                         }
                         if messageSelection == nil {
-                            CollaborationDock(workspace: workspace, conversation: conv) { AgentNotifier.shared.onOpenCliSession?($0) }
+                            CollaborationDock(workspace: workspace, conversation: conv)
                                 .padding(.horizontal, 12).background(Theme.canvas)
                         }
                         bottomInsetBar(conv)
@@ -367,6 +367,7 @@ struct ChatView: View {
                 }
             }
         }
+        .modifier(CollaborationHost(workspace: workspace, conversation: conv))
         .onChange(of: isPhone) { _, compact in
             switchingAssistant = false
             // A parked chat must never push its reader onto another tab's stack.
@@ -675,7 +676,7 @@ struct ChatView: View {
                 .onChange(of: conv.sendRevision) { follow.latest(proxy) }
                 .task(id: unreadKey) { applyUnreadScroll(conv, proxy: proxy) }
                 .task(id: focusKey) { await scrollToFocused(proxy) }
-                .modifier(CollaborationJump(workspace: workspace, botID: botID) { follow.jump(proxy, to: $0, anchor: .center, animation: .easeOut(duration: 0.2)) })
+                .modifier(CollaborationJump { follow.jump(proxy, to: $0, anchor: .center, animation: reduceMotion ? nil : .easeOut(duration: 0.2)) })
                 .debugCommand { command, arg in
                     switch command {
                     case "scroll":

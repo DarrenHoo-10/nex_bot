@@ -162,7 +162,9 @@ struct PhoneTaskList: View {
         let live = nav.inbox.items.first { $0.id == row.id }
         let name = live?.name(model, workspace) ?? row.sessionTitle
         return Button {
-            if let dispatch, live != nil, model.waitingReady { armedDecision = nil; decision = dispatch }
+            if let live, live.board.decision != nil, model.waitingReady {
+                nav.inbox.show(live, nav: nav, fromBoard: open)
+            } else if let dispatch, live != nil, model.waitingReady { armedDecision = nil; decision = dispatch }
             else if let live, model.waitingReady || live.approval != nil { nav.inbox.show(live, nav: nav, fromBoard: open) }
             else { open(row.sessionKey) }
         } label: {
@@ -284,7 +286,10 @@ struct PhoneTaskList: View {
                     }
                 }
             }
-            if let dispatch { dispatchActions(dispatch) }
+            if let question = item.decision {
+                CollaborationDecision(question: question, workspace: workspace, answered: { Task { await model.refreshBoard() } })
+                    .id(question.key)
+            } else if let dispatch { dispatchActions(dispatch) }
             sessionActions(item.sessionKey, deferItem: item)
         }
         .disabled(busy[item.id] != nil || dispatch.map { accepting.contains($0.id) } == true)

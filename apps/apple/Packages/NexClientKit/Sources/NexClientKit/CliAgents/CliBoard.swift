@@ -113,6 +113,12 @@ public struct CliBoardWaitingItem: Sendable, Hashable, Identifiable, Decodable {
     public var singleChoice: Bool
     /// Bot dispatch id when `kind == .decide`.
     public var dispatchId: String?
+    public var questionId: String?
+    public var decisionOptions: [BotCollaboration.Option] = []
+    public var decision: BotCollaboration.Question? {
+        guard kind == .decide, let dispatchId, let questionId, !questionId.isEmpty, !decisionOptions.isEmpty else { return nil }
+        return .init(dispatchID: dispatchId, questionID: questionId, text: question ?? text, options: decisionOptions)
+    }
 
     public var kindLabel: String {
         switch kind {
@@ -154,7 +160,9 @@ public struct CliBoardWaitingItem: Sendable, Hashable, Identifiable, Decodable {
         question: String? = nil,
         options: [String] = [],
         singleChoice: Bool = false,
-        dispatchId: String? = nil
+        dispatchId: String? = nil,
+        questionId: String? = nil,
+        decisionOptions: [BotCollaboration.Option] = []
     ) {
         self.id = id
         self.sessionKey = sessionKey
@@ -169,10 +177,12 @@ public struct CliBoardWaitingItem: Sendable, Hashable, Identifiable, Decodable {
         self.options = options
         self.singleChoice = singleChoice && requestKind == .question && !(question?.isEmpty ?? true) && !options.isEmpty
         self.dispatchId = dispatchId
+        self.questionId = questionId
+        self.decisionOptions = decisionOptions
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, sessionKey, sessionTitle, kind, text, since, requestId, requestKind, tool, question, options, singleChoice, dispatchId
+        case id, sessionKey, sessionTitle, kind, text, since, requestId, requestKind, tool, question, options, singleChoice, dispatchId, questionId
     }
 
     public init(from decoder: Decoder) throws {
@@ -205,6 +215,10 @@ public struct CliBoardWaitingItem: Sendable, Hashable, Identifiable, Decodable {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let rawSingle = (try? c.decodeIfPresent(Bool.self, forKey: .singleChoice)) ?? false
         singleChoice = rawSingle && requestKind == .question && question != nil && !options.isEmpty
+        if kind == .decide {
+            questionId = try? c.decode(String.self, forKey: .questionId)
+            decisionOptions = (try? c.decode(LossyList<BotCollaboration.Option>.self, forKey: .options))?.values ?? []
+        }
         let rawDispatchId = (try? c.decodeIfPresent(String.self, forKey: .dispatchId))?.trimmingCharacters(in: .whitespacesAndNewlines)
         dispatchId = rawDispatchId?.isEmpty == false ? String(rawDispatchId!.prefix(128)) : nil
     }
@@ -682,7 +696,7 @@ public enum CliBoardWaitingSnooze {
     }
 
     public static func signature(for item: CliBoardWaitingItem) -> String {
-        let parts: [String] = [
+        var parts: [String] = [
             item.id,
             item.sessionKey,
             item.kind.rawValue,
@@ -696,6 +710,7 @@ public enum CliBoardWaitingSnooze {
             item.text,
             String(item.since),
         ]
+        if let id = item.questionId { parts.append(id) }
         let data = (try? JSONEncoder().encode(parts)) ?? Data()
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }

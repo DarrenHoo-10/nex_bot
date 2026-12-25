@@ -140,6 +140,9 @@ struct WaitingOverlay: View {
     }
 
     private var result: String {
+        if let decision = item.board.decision, workspace.collaborations.submissions[decision.key] == .conflict {
+            return "已经答过了"
+        }
         if let request = item.request,
            let record = agents.cards(request.key).first(where: { $0.view == request }) {
             let state = agents.cardState(record)
@@ -165,7 +168,14 @@ struct WaitingOverlay: View {
             if explicitlyUnknown { guidanceFailure = item }
             else { uncertainDelivery = item }
         })
-        if let request = item.request {
+        if let decision = item.board.decision {
+            CollaborationDecision(question: decision, workspace: workspace, busy: actions.busy, answered: actions.answered)
+                .id(decision.key)
+            WaitingLinks {
+                Button("稍后", action: actions.later)
+                Button("打开会话", action: actions.open)
+            }
+        } else if let request = item.request {
             AgentRequestCard(model: agents, record: CliRequestRecord(view: request), isModal: true,
                              onDiscuss: { discussed = item }, phone: actions)
         } else if let approval = item.approval {
