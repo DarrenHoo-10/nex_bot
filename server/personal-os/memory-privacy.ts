@@ -7,6 +7,7 @@ import { invalidateTaskRecalls } from "./recall-schema.ts";
 import { deleteNotesForBot, deleteNotesForTask } from "./note-items.ts";
 import { deleteHandoverForConversation, deleteHandoversForBot, deleteHandoversForTask } from "./handover.ts";
 import { dropVectors } from "./retrieval-index.ts";
+import { dropDocumentChunksTx } from "./document-chunks.ts";
 import { memoryId } from "./memory-delete.ts";
 import { forgetBotAccess, forgetBotTree, forgetTopic } from "./topic-tree.ts";
 import { expandSupersedeChain, findDocMirrorMemoryIds, retractWorkspaceMemoriesTx } from "./unified-memory.ts";
@@ -252,6 +253,7 @@ export class MemoryPrivacy {
         this.store.run("UPDATE memory_document_versions SET content='',title=? WHERE document_id=?", redacted, document);
         this.store.run("DELETE FROM memory_search WHERE document_id=?", document);
         dropVectors(this.store, "document", document);
+        dropDocumentChunksTx(this.store, document);
         this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", document);
         this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", document);
         this.store.run("DELETE FROM kb_links WHERE from_document_id=? OR to_document_id=?", document, document);

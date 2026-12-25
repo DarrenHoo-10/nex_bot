@@ -86,7 +86,14 @@ export function normalizeMemoryAction(rawArgs: Record<string, unknown>): Record<
     if (rawRef.startsWith("message:") || rawRef.startsWith("entry:")) throw new Error("这是原文或运行记录标识，请改用 memory.source(ref) 查看原话");
     if (rawRef.startsWith("project:")) throw new Error("按项目查找请改用 memory.find(query, project)");
     if (/\s/.test(rawRef)) throw new Error("memory.open 只接受单条标识（memory:<id>、episode:<id> 或 id）；按问题查找请改用 memory.find(query)");
-    return { action: "memory.read", documentId: rawRef };
+    const sliceArgs: Record<string, unknown> = {};
+    if (typeof rawArgs.toc === "boolean") sliceArgs.toc = rawArgs.toc;
+    if (typeof rawArgs.section === "string" && rawArgs.section.trim()) sliceArgs.section = rawArgs.section.trim().slice(0, 200);
+    else if (typeof rawArgs.section === "number" && Number.isSafeInteger(rawArgs.section) && rawArgs.section > 0) sliceArgs.section = rawArgs.section;
+    if (typeof rawArgs.chunk === "number" && Number.isSafeInteger(rawArgs.chunk) && rawArgs.chunk > 0) sliceArgs.chunk = rawArgs.chunk;
+    if (typeof rawArgs.startLine === "number" && Number.isSafeInteger(rawArgs.startLine) && rawArgs.startLine > 0) sliceArgs.startLine = rawArgs.startLine;
+    if (typeof rawArgs.endLine === "number" && Number.isSafeInteger(rawArgs.endLine) && rawArgs.endLine > 0) sliceArgs.endLine = rawArgs.endLine;
+    return { action: "memory.read", documentId: rawRef, ...sliceArgs };
   }
   if (action === "memory.source") {
     if (rawArgs.ref === undefined || rawArgs.ref === null || (typeof rawArgs.ref === "string" && !rawArgs.ref.trim())) {

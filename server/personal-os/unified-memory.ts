@@ -6,6 +6,10 @@ import { looksSecret } from "../../shared/secrets.ts";
 import { embedRequests, embedTexts } from "./embeddings.ts";
 import { sensitivityOf, type Sensitivity } from "./memory-scope.ts";
 import { invalidateTaskRecalls } from "./recall-schema.ts";
+import {
+  CHUNK_VECTOR_MIN_SIMILARITY,
+  searchDocumentChunks,
+} from "./document-chunks.ts";
 import { rerankDocuments } from "./rerank.ts";
 import { RetrievalConfig } from "./retrieval-config.ts";
 import { EMBED_CHARS, dropVectors, matchExpression, packVector, queryTerms, unpackVector } from "./retrieval-index.ts";
@@ -1371,8 +1375,18 @@ export class UnifiedMemoryService {
         };
       });
 
+    const kbBestChunk = new Map<string, ReturnType<typeof searchDocumentChunks>[number]>();
     if (options.includeKb) {
       const kbHits = this.kbLexicalCandidates(terms, 10);
+      const kbChunks = searchDocumentChunks(
+        this.store,
+        kbHits.map((row) => ({ id: String(row.id), content: String(row.content ?? "") })),
+        cleanQuery,
+        { maxPerDoc: 1, minVectorSimilarity: CHUNK_VECTOR_MIN_SIMILARITY },
+      );
+      for (const ch of kbChunks) {
+        if (!kbBestChunk.has(ch.documentId)) kbBestChunk.set(ch.documentId, ch);
+      }
       kbHits.forEach((row, idx) => {
         candidates.push({
           source: "kb",
@@ -1459,6 +1473,10 @@ export class UnifiedMemoryService {
       try {
         const docs = liveCandidates.map((c) => {
           if (c.source !== "kb") return clipTokens(`${c.title}\n${c.content}`, docTokens);
+          const chunkHit = kbBestChunk.get(c.id);
+          if (chunkHit) {
+            return clipTokens(`${c.title}\n${chunkHit.headingPath ? `${chunkHit.headingPath}\n` : ""}${chunkHit.content}`, docTokens);
+          }
           const title = clipTokens(c.title, Math.floor(docTokens * 0.35));
           const bodyTokens = Math.max(24, docTokens - tokens(`${title}\n`));
           const avgTokensPerChar = Math.max(1 / 3, Math.min(1.5, tokens(c.content) / Math.max(1, c.content.length)));
@@ -1504,7 +1522,7 @@ export class UnifiedMemoryService {
       kind: c.kind,
       title: c.title,
       content: c.content,
-      snippet: makeSnippet(c.content, cleanQuery),
+      snippet: c.source === "kb" ? (kbBestChunk.get(c.id)?.content ?? makeSnippet(c.content, cleanQuery)) : makeSnippet(c.content, cleanQuery),
       tags: c.tags,
       score: Number(c.score.toFixed(4)),
       stages: [...c.stages],

@@ -7,7 +7,8 @@ import type { LibraryShares } from '../../shared/memory-library.ts';
 import { feishuTools } from './feishu/tools.ts';
 import { createPersonalApp } from './index.ts';
 import { documentShared, taskGroup } from './memory-scope.ts';
-import { setDocumentShare, sharedPrompt } from './memory-shares.ts';
+import { setDocumentShare } from './memory-shares.ts';
+import { findMemories, openForBot } from './memory-find.ts';
 import { CoreStore, id, now } from './store.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 
@@ -80,40 +81,47 @@ describe('the share table', () => {
 });
 
 describe('documents opened to a group', () => {
-  it('are found, read and carried in the prompt of that group only, from the grant until it is withdrawn', async () => {
+  it('are found and opened on demand in that group only without injecting full text into systemPrompt', async () => {
     const f = await fixture(), { app, bot } = f;
     const documentId = String(app.runtime.memory.write(bot, phrases).documentId);
     const task = said(app, bot, '能搞定吗', GROUP), elsewhere = said(app, bot, '能搞定吗', OTHER);
-    expect(taskGroup(app.store, task)).toEqual({ channel: 'feishu', appId: APP, chatId: GROUP });
+    const group = { channel: 'feishu', appId: APP, chatId: GROUP };
+    const otherGroup = { channel: 'feishu', appId: APP, chatId: OTHER };
+    expect(taskGroup(app.store, task)).toEqual(group);
     const refs = async (taskId: string) => (await app.runtime.memory.retrieval.retrieve(bot, `memory:${documentId}`, { taskId })).candidates.map((item) => item.ref);
+    const findIn = async (chat: typeof group, taskId: string, query: string) =>
+      (await findMemories({ store: app.store, retrieval: app.runtime.memory.retrieval, personal: app.runtime.memory.personal }, { kind: 'bot', botId: bot, audience: 'public', group: chat, taskId }, query)).hits;
     const prompt = (taskId: string) => app.runtime.promptParts(taskId).systemPrompt;
     expect(await refs(task)).toEqual([]);
+    expect(await findIn(group, task, '能搞定吗')).toEqual([]);
     expect(prompt(task)).not.toContain('包的兄弟');
     share(f, documentId);
     expect(await refs(task)).toEqual([`memory:${documentId}`]);
-    expect(prompt(task)).toContain('包的兄弟');
+    expect((await findIn(group, task, '能搞定吗')).map((h) => h.id)).toContain(documentId);
+    expect(openForBot(app.runtime.memory, app.runtime.episodes, { botId: bot, audience: 'public', group, taskId: task }, `memory:${documentId}`)).toMatchObject({ id: documentId });
+    // Granted documents are retrieved on demand and never stuffed into the group's systemPrompt.
+    expect(prompt(task)).not.toContain('包的兄弟');
     expect(await refs(elsewhere)).toEqual([]);
+    expect(await findIn(otherGroup, elsewhere, '能搞定吗')).toEqual([]);
     expect(prompt(elsewhere)).not.toContain('包的兄弟');
-    // An edit is carried at once; withdrawing it is too.
+    // An edit is searchable at once; withdrawing it takes effect immediately.
     app.runtime.memory.write(bot, { title: '经典语句', content: '你懂的：不用多解释时用。', documentId, expectedVersion: 1 });
-    expect(prompt(task)).toContain('你懂的');
+    expect((await findIn(group, task, '不用多解释')).map((h) => h.id)).toContain(documentId);
     share(f, documentId, GROUP, false);
     expect(await refs(task)).toEqual([]);
-    expect(prompt(task)).not.toContain('你懂的');
+    expect(await findIn(group, task, '不用多解释')).toEqual([]);
     expect(app.store.all("SELECT action FROM audit_records WHERE entity_id=? AND action LIKE 'memory.%share' ORDER BY rowid", documentId).map((row) => row.action)).toEqual(['memory.share', 'memory.unshare']);
   }, 60000);
 
-  it('lose their grants when the document is deleted, and are cut to the budget with a pointer to the rest', async () => {
+  it('lose their grants when the document is deleted', async () => {
     const f = await fixture(), { app, bot } = f;
     const documentId = String(app.runtime.memory.write(bot, { title: '长文档', content: '一句话。'.repeat(2000) }).documentId);
     share(f, documentId);
     const group = { channel: 'feishu', appId: APP, chatId: GROUP };
-    const cut = sharedPrompt(app.store, group, 1000);
-    expect(cut.length).toBeLessThan(1200);
-    expect(cut).toContain('memory.open');
+    expect(documentShared(app.store, documentId, group)).toBe(true);
     app.runtime.memory.remove(documentId, 1);
     expect(app.store.get('SELECT 1 AS ok FROM memory_document_shares WHERE document_id=?', documentId)).toBeUndefined();
-    expect(sharedPrompt(app.store, group)).toBe('');
+    expect(documentShared(app.store, documentId, group)).toBe(false);
   }, 60000);
 
   it('need one confirmation in NexBot for sensitive content, and stay open whatever a later edit says', async () => {
