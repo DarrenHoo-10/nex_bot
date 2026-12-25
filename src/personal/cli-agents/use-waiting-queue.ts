@@ -8,6 +8,7 @@ import type {
   CliSessionKey,
   CliSessionView,
 } from "../../../shared/cli-agents";
+import type { BotCollaboration } from "../../../shared/bot-collaboration";
 import { BOARD_MAX_WAITING, type CliBoardWaitingItem } from "../../../shared/cli-board";
 import type { Job, RecordRow, State } from "../api";
 import { fetchBoard, fetchSnapshot } from "./api";
@@ -111,6 +112,7 @@ export interface UseWaitingQueueInput {
   approvals: readonly RecordRow[];
   bots: readonly RecordRow[];
   jobs?: readonly Job[];
+  collaborations?: readonly BotCollaboration[];
 }
 
 export type SubmitResult = "submitOk" | "submitFailed" | "submitUnknown" | "submitGone" | "submitUncertain";
@@ -230,9 +232,14 @@ function agentIssue(row: CliBoardWaitingItem) {
 
 function sheetItemOf(entry: WaitingQueueItem, verifiedAgainst?: readonly CliBoardWaitingItem[]) {
   const kind = entry.side === "agent" && entry.boardItem.requestKind;
+  const isDecide = entry.side === "agent" && entry.boardItem.kind === "decide";
   return {
     id: entry.id, createdAt: entry.since, entry, verifiedAgainst, verified: !!verifiedAgainst, lookup: entry.since === UNKNOWN_ISSUE_TIME,
-    signature: entry.side === "bot" ? botApprovalSignature(entry.approval) : entry.sessionKey,
+    signature: entry.side === "bot"
+      ? botApprovalSignature(entry.approval)
+      : isDecide
+        ? `decide:${entry.boardItem.dispatchId ?? ""}:${entry.collaboration?.questionId ?? ""}`
+        : entry.sessionKey,
     inline: entry.canHandleInSheet && kind !== "secret-fill" && kind !== "secret-reveal",
     needsContent: entry.side === "agent" && !!entry.boardItem.requestId
       && (!entry.request || entry.request.createdAt !== entry.since || entry.request.key !== entry.sessionKey),
@@ -258,7 +265,7 @@ export interface WaitingQueueController {
   approvals: readonly RecordRow[];
   transientNotice: WaitingTransientNotice;
   openSheet(item?: WaitingQueueItem, opener?: HTMLElement | null, fresh?: WaitingQueueItem[]): void;
-  openBoardItem(boardItem: CliBoardWaitingItem, request: CliRequestView | undefined, opener?: HTMLElement | null): void;
+  openBoardItem(boardItem: CliBoardWaitingItem, request: CliRequestView | undefined, opener?: HTMLElement | null): boolean;
   openRequestItem(request: WaitingRequestTarget, opener?: HTMLElement | null): void;
   closeSheet(): void;
   snoozeItem(item: WaitingQueueItem): void;
@@ -279,6 +286,7 @@ export function useWaitingQueue({
   approvals: serverApprovals,
   bots,
   jobs,
+  collaborations,
 }: UseWaitingQueueInput): WaitingQueueController {
   const snoozeKey = waitingSnoozeStorageKey(scope);
   const [snoozes, setSnoozes] = useState<WaitingSnoozeMap>(() => readWaitingSnoozes(snoozeKey, Date.now()));
@@ -309,6 +317,8 @@ export function useWaitingQueue({
   botsRef.current = bots;
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
+  const collaborationsRef = useRef(collaborations);
+  collaborationsRef.current = collaborations;
   const liveFeedRef = useRef(liveAgentFeed);
   liveFeedRef.current = liveAgentFeed;
 
@@ -442,6 +452,7 @@ export function useWaitingQueue({
         approvals: approvalsRef.current,
         bots: botsRef.current,
         jobs: jobsRef.current,
+        collaborations: collaborationsRef.current,
         snoozes: snoozesRef.current,
         now,
       }).items;
@@ -465,6 +476,7 @@ export function useWaitingQueue({
       approvals: approvalsRef.current,
       bots: botsRef.current,
       jobs: jobsRef.current,
+      collaborations: collaborationsRef.current,
       snoozes: snoozesRef.current,
       now: Date.now(),
     }).items;
@@ -518,7 +530,7 @@ export function useWaitingQueue({
     const boardWaiting = board.filter(row => !hidden.has(agentIssue(row)));
     const input = {
       boardWaiting, requests: effectiveRequests, sessions: live?.sessions ?? EMPTY_SESSIONS,
-      devices: live?.devices ?? EMPTY_DEVICES, workbenchTitles: live?.workbenchTitles, approvals, bots, jobs, now,
+      devices: live?.devices ?? EMPTY_DEVICES, workbenchTitles: live?.workbenchTitles, approvals, bots, jobs, collaborations, now,
     };
     // Only the visible queue is capped and snoozed. Explicit opens and
     // closure checks must also see pending requests outside that window.
@@ -526,7 +538,7 @@ export function useWaitingQueue({
     const all = boardWaiting.length > BOARD_MAX_WAITING || Object.keys(snoozes).length
       ? buildWaitingQueue({ ...input, snoozes: {} }) : queue;
     return { now, queue, allItems: all.items.map(entry => sheetItemOf(entry)) };
-  }, [board, live, effectiveRequests, approvals, bots, jobs, snoozes, expiryTick, hidden]);
+  }, [board, live, effectiveRequests, approvals, bots, jobs, collaborations, snoozes, expiryTick, hidden]);
 
   const items = useMemo(() => queue.items.map(entry => sheetItemOf(entry)), [queue.items]);
   const boardComplete = serverReady && board.length < BOARD_MAX_WAITING && (!wantAgentOnBotTab || activeAgentData.boardLoaded);
@@ -678,10 +690,15 @@ export function useWaitingQueue({
 
   const openBoardItem: WaitingQueueController["openBoardItem"] = (row, request, opener) => {
     const [target] = buildWaitingQueue({
-      boardWaiting: [row], requests: request && request.createdAt === row.since && request.key === row.sessionKey ? [request] : [],
-      snoozes: {}, now: Date.now(),
+      boardWaiting: [row],
+      requests: request && request.createdAt === row.since && request.key === row.sessionKey ? [request] : [],
+      collaborations: collaborationsRef.current,
+      snoozes: {},
+      now: Date.now(),
     }).items;
+    if (!target || (row.kind === "decide" && !target.canHandleInSheet)) return false;
     openSheet(target, opener);
+    return true;
   };
   const openRequestItem: WaitingQueueController["openRequestItem"] = (request, opener) => {
     openBoardItem({

@@ -9,7 +9,7 @@ import { userErrorText } from "../lib/http-errors";
 import { RichText } from "./AgentDesktop";
 import { str, type RecordRow } from "./api";
 import { useComposerAutosize } from "./cli-agents/composer-autosize";
-import { openCollaborations, useCollaborations } from "./bot-collaborations";
+import { activeMemberName, openCollaborations, useCollaborations } from "./bot-collaborations";
 import { AgentAvatar } from "./components/AgentAvatar";
 import { BotCollaborationCard, collaborationAnchor, CollaborationDock } from "./components/BotCollaborationCard";
 import { ImageLightbox } from "./components/ImageLightbox";
@@ -116,12 +116,14 @@ function joins(previous: GroupMessage | undefined, message: GroupMessage): boole
   return gap >= 0 && gap <= JOIN_MS && dayOf(previous.createdAt) === dayOf(message.createdAt);
 }
 
-export function GroupChat({ id, focus, bots, initial, menu, edit, work, reply }: {
+export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, initial, menu, edit, work, reply }: {
   id: string;
   /** The Agents this group put to work. */
   work: readonly BotCollaboration[];
   /** Set here so a card can bring the Bot's question to the composer. */
   reply: RefObject<(item: BotCollaboration) => void>;
+  jumpCollab?: { id: string; groupId: string; member: string; nonce: number } | null;
+  onConsumedJumpCollab?(): void;
   focus?: number;
   bots: RecordRow[];
   initial: string;
@@ -232,6 +234,20 @@ export function GroupChat({ id, focus, bots, initial, menu, edit, work, reply }:
   const open = useMemo(() => data?.deliveries.filter((d) => OPEN.includes(d.status)) ?? [], [data]);
   useLayoutEffect(() => { scroll.applyLayout(); }, [messages.length, last, open.length, scroll.applyLayout]);
   useLayoutEffect(() => { if (sendPin) scroll.pinToBottom("auto"); }, [sendPin, scroll.pinToBottom]);
+  useEffect(() => {
+    if (!jumpCollab || !data) return;
+    const frame = window.requestAnimationFrame(() => {
+      const card = document.getElementById(collaborationAnchor(jumpCollab.id));
+      if (card) {
+        scroll.detach();
+        card.scrollIntoView({ block: "center", behavior: "smooth" });
+      } else {
+        store?.open(jumpCollab.id, jumpCollab.member);
+      }
+      onConsumedJumpCollab?.();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [jumpCollab, data, scroll, store, onConsumedJumpCollab]);
 
   const control = useCallback(async (action: string, fields: Input) => {
     const digest = JSON.stringify([action, fields]);
@@ -474,7 +490,7 @@ export function GroupChat({ id, focus, bots, initial, menu, edit, work, reply }:
           </div> : null}
           <CollaborationDock items={openCollaborations(work)} revision={messages.length} onOpen={(entry) => {
             const card = document.getElementById(collaborationAnchor(entry.id));
-            if (!card) { store?.open(entry.id, entry.members[0].name); return; }
+            if (!card) { store?.open(entry.id, activeMemberName(entry)); return; }
             scroll.detach();
             card.scrollIntoView({ block: "center", behavior: "smooth" });
           }}/>

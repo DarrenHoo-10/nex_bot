@@ -1,7 +1,8 @@
 import { messagePreviewText } from "../../../shared/public-errors";
+import type { BotCollaboration } from "../../../shared/bot-collaboration";
 import { GroupContacts } from "../GroupContacts";
 import { AssistantActions } from "./AssistantActions";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type FocusEvent, type PointerEvent, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type FocusEvent, type PointerEvent, type ReactNode } from "react";
 import { FeltLibraryMark } from "./FeltLibraryMark";
 import { FeltTaskMark } from "./FeltTaskMark";
 import { ChevronRight, Plus, Search, X } from "lucide-react";
@@ -10,11 +11,67 @@ import { BrandMark } from "./BrandMark";
 import { appearanceOf, companionState, firstCreatedBotId } from "../avatars/appearance";
 import { AgentAvatar as Avatar } from "./AgentAvatar";
 import { agentModeAvailable, busyJob, desktop, str, taskPhrase, type Job, type RecordRow, type State } from "../api";
+import { collaborationState, jobEngines } from "../bot-collaborations";
+import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
 import { messagePreview } from "../message-media";
 import { botApprovalSince, formatBotApprovalLine } from "../cli-agents/waiting-queue";
 
 import { ConversationSearch, SEARCH_LIST_ID, type ConversationMatch, type SearchKeys } from "./ConversationSearch";
 import { RollText, useHoverLens } from "../ui/motion";
+
+const MAX_SIDEBAR_JOBS = 2;
+
+export function ContactJobRows({
+  ownerName,
+  jobs,
+  onOpenJob,
+  onOpenOwner,
+}: {
+  ownerName: string;
+  jobs?: readonly BotCollaboration[];
+  onOpenJob?(item: BotCollaboration): void;
+  onOpenOwner(): void;
+}) {
+  if (!jobs || jobs.length === 0) return null;
+  const shown = jobs.slice(0, MAX_SIDEBAR_JOBS);
+  const more = jobs.length - shown.length;
+  return (
+    <div className="contact-jobs" role="group" aria-label={`${ownerName} 进行中的活`}>
+      {shown.map((job) => {
+        const state = collaborationState(job);
+        const engines = jobEngines(job, 2);
+        return (
+          <button
+            type="button"
+            key={job.id}
+            className="contact-job"
+            data-tone={state.tone}
+            aria-label={`${ownerName}，${job.title}，${state.label}`}
+            onClick={() => onOpenJob?.(job)}
+          >
+            {engines.length ? (
+              <span className="contact-job-marks" aria-hidden="true">
+                {engines.map((engine) => <HarnessMark key={engine} agentId={engine} size="sm" />)}
+              </span>
+            ) : null}
+            <em className="contact-job-title">{job.title}</em>
+            <span className="contact-job-state">{state.label}</span>
+          </button>
+        );
+      })}
+      {more > 0 ? (
+        <button
+          type="button"
+          className="contact-job is-more"
+          aria-label={`${ownerName} 还有 ${more} 件进行中的活`}
+          onClick={onOpenOwner}
+        >
+          还有 {more} 件
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 interface Props {
   onAction:(id:string,action:"delete"|"reset_memory")=>void;
@@ -33,6 +90,9 @@ interface Props {
   groupId?: string; onGroup?(id: string, seq?: number): void; onCreateMenu?(): void;
   /** What the Agents of each Bot, or of `group:<id>`, are doing, and whether they wait for the user. */
   work?: ReadonlyMap<string, { text: string; wait: boolean }>;
+  /** Open collaborations grouped by Bot id or `group:<id>`, shown indented below the row. */
+  jobsByOwner?: ReadonlyMap<string, BotCollaboration[]>;
+  onOpenCollaboration?(item: BotCollaboration): void;
   onCreate(): void; onClose(): void; onToggle(): void;
   /** NexAgent mode: the session list and "new session" take the place of the contacts */
   agent?: AgentSidebarSlot;
@@ -229,7 +289,7 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
         </div>
       ) : null}
       <div className="contact-groups">
-        {props.onGroup && <GroupContacts key={state.sync.coreId} work={props.work} visible={props.visible} appearances={appearances} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={railCollapsed} open={props.onGroup}/>}
+        {props.onGroup && <GroupContacts key={state.sync.coreId} work={props.work} jobsByOwner={props.jobsByOwner} onOpenCollaboration={props.onOpenCollaboration} visible={props.visible} appearances={appearances} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={railCollapsed} open={props.onGroup}/>}
         {!railCollapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult} keys={searchKeys} onActive={setActiveResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{railCollapsed ? null : <div className={`sidebar-section-title ${group.title === "我的助手" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {
           // Working: the main chat has an unfinished non-group task, or a non-group background job is running or queued.
           const chat = chats.get(bot.id);
@@ -238,9 +298,18 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
           const phrase = job ? `后台任务：${job.title}` : taskPhrase(task);
           const approvalLine = approvalLines.get(bot.id)?.line;
           const work = props.work?.get(str(bot.id));
-          return <div className="assistant-contact-row" key={str(bot.id)}><button className={`contact-item ${selectedId === bot.id && page === "agent" ? "is-selected" : ""}`} key={str(bot.id)} data-agent={bot.id} data-unread={Number(bot.unread_count) > 0 || undefined} data-working={!!task || undefined} title={railCollapsed ? str(bot.name) : undefined} aria-label={railCollapsed ? str(bot.name) : undefined} aria-current={selectedId === bot.id && page === "agent" ? "page" : undefined} onClick={() => props.onSelect(str(bot.id))}>
-            <Avatar appearance={appearances.get(bot.id)} size={railCollapsed ? 36 : 40} animate={!!task} state={companionState(task, pending.has(bot.id), props.connected)}/><span className="contact-item-copy"><span className="contact-item-heading"><strong>{bot.name}</strong><time>{time(bot.last_message_at)}</time></span><span className="contact-item-preview"><span className={approvalLine || work?.wait ? "is-waiting" : task || work ? "is-working" : ""}>{approvalLine ? approvalLine : work?.wait ? `等你决定：${work.text}` : task ? <RollText text={phrase}/> : work ? work.text : messagePreview(messagePreviewText(str(bot.last_message), str(bot.last_message_kind))) || str(bot.instructions) || "开始一段对话"}</span>{Number(bot.unread_count) > 0 && <b className="contact-unread">{Number(bot.unread_count) > 99 ? "99+" : bot.unread_count}</b>}</span></span>
-          </button>{!railCollapsed && (bot.external_linked_device_id || bot.external_platform) && props.onExternalDevice ? <button type="button" className="contact-avatar-action" aria-label={`${str(bot.name)} ${bot.external_linked_device_id ? "设备操作" : "连接状态"}`} aria-haspopup="menu" title={bot.external_linked_device_id ? "唤醒或管理云电脑" : "查看连接状态"} onClick={(e) => props.onExternalDevice?.(str(bot.id), e.currentTarget)}/> : null}{!railCollapsed && bot.memory_epoch!=null && <AssistantActions botId={str(bot.id)} name={str(bot.name)} start={props.onAction}/>}</div>;
+          const ownerJobs = !railCollapsed ? props.jobsByOwner?.get(str(bot.id)) : undefined;
+          const waitingWork = work?.wait ? work : undefined;
+          return <Fragment key={str(bot.id)}>
+            <div className="assistant-contact-row">
+              <button className={`contact-item ${selectedId === bot.id && page === "agent" ? "is-selected" : ""}`} data-agent={bot.id} data-unread={Number(bot.unread_count) > 0 || undefined} data-working={!!task || undefined} title={railCollapsed ? str(bot.name) : undefined} aria-label={railCollapsed ? str(bot.name) : undefined} aria-current={selectedId === bot.id && page === "agent" ? "page" : undefined} onClick={() => props.onSelect(str(bot.id))}>
+                <Avatar appearance={appearances.get(bot.id)} size={railCollapsed ? 36 : 40} animate={!!task} state={companionState(task, pending.has(bot.id), props.connected)}/><span className="contact-item-copy"><span className="contact-item-heading"><strong>{bot.name}</strong><time>{time(bot.last_message_at)}</time></span><span className="contact-item-preview"><span className={approvalLine || waitingWork ? "is-waiting" : task ? "is-working" : ""}>{approvalLine ? approvalLine : waitingWork ? `等你定：${waitingWork.text}` : task ? <RollText text={phrase}/> : messagePreview(messagePreviewText(str(bot.last_message), str(bot.last_message_kind))) || str(bot.instructions) || "开始一段对话"}</span>{Number(bot.unread_count) > 0 && <b className="contact-unread">{Number(bot.unread_count) > 99 ? "99+" : bot.unread_count}</b>}</span></span>
+              </button>
+              {!railCollapsed && (bot.external_linked_device_id || bot.external_platform) && props.onExternalDevice ? <button type="button" className="contact-avatar-action" aria-label={`${str(bot.name)} ${bot.external_linked_device_id ? "设备操作" : "连接状态"}`} aria-haspopup="menu" title={bot.external_linked_device_id ? "唤醒或管理云电脑" : "查看连接状态"} onClick={(e) => props.onExternalDevice?.(str(bot.id), e.currentTarget)}/> : null}
+              {!railCollapsed && bot.memory_epoch!=null && <AssistantActions botId={str(bot.id)} name={str(bot.name)} start={props.onAction}/>}
+            </div>
+            <ContactJobRows ownerName={str(bot.name)} jobs={ownerJobs} onOpenJob={props.onOpenCollaboration} onOpenOwner={() => props.onSelect(str(bot.id))} />
+          </Fragment>;
         })}</section> : null)}
         {!contacts.length && !railCollapsed && <div className="sidebar-empty">你的助手会出现在这里{<button className="text-button" onClick={props.onCreate}>创建第一个助手</button>}</div>}</> }
       </div>

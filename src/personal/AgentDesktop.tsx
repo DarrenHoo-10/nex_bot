@@ -13,7 +13,8 @@ import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { BotTeamSettings } from "./cli-agents/BotTeamSettings";
 import { DictationButton } from "./dictation/DictationButton";
 import "./groups.css";
-import { answerCollaboration, CollaborationContext, contactLines, openCollaborations, stopCollaboration, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
+import { activeMemberName, answerCollaboration, CollaborationContext, contactJobs, contactLines, decideCollaboration, isDecisionConflict, openCollaborations, stopCollaboration, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
+import type { BotCollaboration } from "../../shared/bot-collaboration";
 import { BotCollaborationCard, collaborationAnchor, CollaborationDock } from "./components/BotCollaborationCard";
 import { TopicBubble, groupExternalTopics, isExternalGroupTopic, topicContextBarSubtitle, topicDisplayTitle, topicTimeline, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
@@ -965,6 +966,7 @@ export function AgentDesktop() {
   const [liveAgentFeed, setLiveAgentFeed] = useState<LiveAgentWaitingFeed | null>(null);
   const liveAgentFeedRef = useRef(liveAgentFeed);
   liveAgentFeedRef.current = liveAgentFeed;
+  const collaborations = useBotCollaborations(agentSection, page === "groups" ? { groupId: groupSelection.id } : { botId }, state?.sync.revision);
   const waitingQueue = useWaitingQueue({
     enabled: !wide,
     scope: waitingQueueScope,
@@ -977,6 +979,7 @@ export function AgentDesktop() {
     approvals: state?.approvals ?? EMPTY_ROWS,
     bots: state?.bots ?? EMPTY_ROWS,
     jobs: state?.jobs,
+    collaborations: collaborations.list,
   });
   const waitingQueueRef = useRef(waitingQueue);
   waitingQueueRef.current = waitingQueue;
@@ -3104,21 +3107,52 @@ export function AgentDesktop() {
   }, [guardLibraryLeave]);
 
   const placedDispatches = useMemo(() => new Set(messages.filter((m) => m.cli_dispatch_event === "start").map((m) => str(m.cli_dispatch_id))), [messages]);
-  const collaborations = useBotCollaborations(agentSection, page === "groups" ? { groupId: groupSelection.id } : { botId }, state?.sync.revision);
   const openHere = useMemo(() => openCollaborations(collaborations.list, botId), [collaborations.list, botId]);
   const contactWork = useMemo(() => contactLines(collaborations.list), [collaborations.list]);
-  const [collabFocus, setCollabFocus] = useState<{ id: string; member: string }>();
+  const contactJobsMap = useMemo(() => contactJobs(collaborations.list), [collaborations.list]);
+  const [collabFocus, setCollabFocus] = useState<{ id: string; member: string; opener?: HTMLElement | null }>();
+  const [pendingCollabJump, setPendingCollabJump] = useState<{ id: string; botId: string; member: string; nonce: number } | null>(null);
+  const [groupCollabJump, setGroupCollabJump] = useState<{ id: string; groupId: string; member: string; nonce: number } | null>(null);
   useEffect(() => { setCollabFocus(undefined); }, [botId, page]);
+  useEffect(() => {
+    if (!pendingCollabJump) return;
+    if (page !== "agent" || botId !== pendingCollabJump.botId || historyLoading) return;
+    const frame = window.requestAnimationFrame(() => {
+      const card = document.getElementById(collaborationAnchor(pendingCollabJump.id));
+      if (card) {
+        transcriptScroll.detach();
+        card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
+      } else {
+        setCollabFocus({ id: pendingCollabJump.id, member: pendingCollabJump.member });
+      }
+      setPendingCollabJump(null);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pendingCollabJump, page, botId, historyLoading, messages.length, motion, transcriptScroll]);
   const collabItem = collabFocus ? collaborations.byId.get(collabFocus.id) : undefined;
   const reloadCollaborations = collaborations.reload;
   const collaborationStore = useMemo<CollaborationStore>(() => ({
     byId: collaborations.byId, placed: placedDispatches,
-    open: (id, member) => setCollabFocus({ id, member }),
+    open: (id, member, opener) => setCollabFocus({ id, member, opener }),
     answer: async (request, decision, answers) => {
       await answerCollaboration(request, decision, answers);
       waitingQueueRef.current.workspaceChanged(true);
       reloadCollaborations();
     },
+    decide: async (decision) => {
+      try {
+        await decideCollaboration(decision);
+        waitingQueueRef.current.workspaceChanged(true);
+        reloadCollaborations();
+      } catch (failure) {
+        if (isDecisionConflict(failure)) {
+          waitingQueueRef.current.workspaceChanged(true);
+          reloadCollaborations();
+        }
+        throw failure;
+      }
+    },
+    reload: reloadCollaborations,
     stop: async (id) => { await stopCollaboration(id); reloadCollaborations(); },
     reply: (item) => {
       bumpDraftRevision(destination.current);
@@ -3283,6 +3317,32 @@ export function AgentDesktop() {
   const createMenu = useCallback(() => setDialog("create-menu"), []);
   const createBot = useCallback(() => setDialog("create-bot"), []);
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
+  const openContactCollaboration = useCallback((job: BotCollaboration) => {
+    const member = activeMemberName(job);
+    setSidebarOpen(false);
+    if (job.group) {
+      const groupId = job.group.id;
+      if (page !== "groups" || groupSelection.id !== groupId) {
+        openGroup(groupId);
+      }
+      setGroupCollabJump((prev) => ({ id: job.id, groupId, member, nonce: (prev?.nonce ?? 0) + 1 }));
+      return;
+    }
+    if (page === "agent" && botId === job.botId && !conversation && !jobView) {
+      const card = document.getElementById(collaborationAnchor(job.id));
+      if (card) {
+        transcriptScroll.detach();
+        card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
+      } else {
+        setCollabFocus({ id: job.id, member });
+      }
+      return;
+    }
+    if (conversation) openTopic();
+    if (jobView) setJobView(undefined);
+    select(job.botId);
+    setPendingCollabJump((prev) => ({ id: job.id, botId: job.botId, member, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, [page, groupSelection.id, openGroup, botId, conversation, jobView, motion, transcriptScroll, openTopic, select]);
   const sidebarState = useMemo(() => state && ({
     bots: state.bots, tasks: state.tasks, jobs: state.jobs, approvals: [...waitingQueue.approvals], todoSummary: state.todoSummary,
     sync: { coreId: state.sync.coreId, privacyEpoch: state.sync.privacyEpoch, bootId: state.sync.bootId },
@@ -3329,13 +3389,13 @@ export function AgentDesktop() {
       closeDialog();
     })}/>);
   };
-  const panelOpen = page === "agent" && (detail || !!collabItem) && !!displayBot, railClosed = !rail && wide;
+  const panelOpen = page === "agent" && (detail || (wide && !!collabItem)) && !!displayBot, railClosed = !rail && wide;
   const routines = state.routines.filter((r) => r.bot_id === botId);
   const heroState = !online ? companionLabels.offline : tasks.length ? taskPhrase(tasks[0]) : externalPending ? "等待回复" : externalWakeFailed ? "唤醒失败" : avatarState === "idle" ? "在线" : companionLabels[avatarState];
 
   const railBadge = botUnread > 0 || agentWaiting > 0;
   const railBadgeTone: "bot" | "agent" = agentWaiting > 0 ? "agent" : "bot";
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar work={contactWork} visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar work={contactWork} jobsByOwner={contactJobsMap} onOpenCollaboration={openContactCollaboration} visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
@@ -3381,14 +3441,18 @@ export function AgentDesktop() {
     onModelSettings={() => openSettings("model")} onDeviceSettings={() => openSettings("devices")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
     onOpenBot={(id) => { navigate("agent"); select(id); }}
-    onOpenWaitingItem={(item, request, opener) => waitingQueue.openBoardItem(item, request, opener)}
+    onOpenWaitingItem={(item, request, opener) => {
+      if (!waitingQueue.openBoardItem(item, request, opener)) {
+        openCliSession(item.sessionKey);
+      }
+    }}
     onOpenWaitingRequest={wide ? undefined : (request, opener) => waitingQueue.openRequestItem(request, opener)}
     fallbackWaitingLines={wide ? undefined : fallbackWaitingLines}
     onLiveWaitingChange={wide ? undefined : setLiveAgentFeed}
     openSession={cliSessionTarget} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
-    : page === "groups" ? <GroupWorkspace key={viewCacheScope} collaborations={collaborations} openSession={openCliSession} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed} wide={wide}/>
+    : page === "groups" ? <GroupWorkspace key={viewCacheScope} collaborations={collaborations} openSession={openCliSession} id={groupSelection.id} focus={groupSelection.seq} jumpCollab={groupCollabJump} onConsumedJumpCollab={() => setGroupCollabJump(null)} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed} wide={wide}/>
     : page === "todo" ? <TodoWorkspace key={JSON.stringify([workspaceScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === workspaceScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>
     : <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <WorkspaceFrame className={panelOpen ? "with-detail" : ""} data-file-open={preview && page === "agent" ? "1" : undefined}
@@ -3518,7 +3582,7 @@ export function AgentDesktop() {
           }} updated={reload}/> : <div className="composer-area">
           <CollaborationDock key={botId} items={openHere} revision={messages.length} onOpen={(item) => {
             const card = document.getElementById(collaborationAnchor(item.id));
-            if (!card) { setCollabFocus({ id: item.id, member: item.members[0].name }); return; }
+            if (!card) { setCollabFocus({ id: item.id, member: activeMemberName(item) }); return; }
             transcriptScroll.detach();
             card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
           }}/>
@@ -3635,9 +3699,9 @@ export function AgentDesktop() {
     {pastePreview && page === "agent" && <PastedTextPreviewPane className="paste-drawer-side glass" card={pastePreview} onExpand={() => expandPasteCard(pastePreview)} onClose={() => setPastePreview(null)}/>}
     {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, viewCacheScope])} botId={botId} {...preview} mobile={!wide} close={closeFilePreview} open={openFilePreview}
       copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
-    {page === "agent" && collabItem && collabFocus ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`协作：${collabItem.title}`}>
-      <CollaborationContext.Provider value={collaborationStore}><Suspense fallback={null}><BotCollaborationPanel item={collabItem} member={collabFocus.member} select={(member) => setCollabFocus({ id: collabItem.id, member })} openSession={openCliSession} close={() => setCollabFocus(undefined)}/></Suspense></CollaborationContext.Provider>
-    </aside> : page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="助手资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
+    {page === "agent" && collabItem && collabFocus ? (wide ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`协作：${collabItem.title}`}>
+      <CollaborationContext.Provider value={collaborationStore}><Suspense fallback={null}><BotCollaborationPanel item={collabItem} member={collabFocus.member} opener={collabFocus.opener} select={(member) => setCollabFocus((current) => current ? { ...current, member } : { id: collabItem.id, member })} openSession={openCliSession} close={() => setCollabFocus(undefined)}/></Suspense></CollaborationContext.Provider>
+    </aside> : <CollaborationContext.Provider value={collaborationStore}><Suspense fallback={null}><BotCollaborationPanel item={collabItem} member={collabFocus.member} opener={collabFocus.opener} select={(member) => setCollabFocus((current) => current ? { ...current, member } : { id: collabItem.id, member })} openSession={openCliSession} close={() => setCollabFocus(undefined)}/></Suspense></CollaborationContext.Provider>) : page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="助手资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
         <button type="button" className="profile-avatar-button" title={(linkedDeviceId || isExternalBot) ? "连接状态或更换头像" : "更换头像"} aria-label={(linkedDeviceId || isExternalBot) ? `${displayBot.name} 操作` : `更换 ${displayBot.name} 的头像`} aria-haspopup={(linkedDeviceId || isExternalBot) ? "menu" : undefined} disabled={!bot} onClick={(e) => (linkedDeviceId || isExternalBot) ? openExternalDeviceMenu(botId, e.currentTarget, true) : editAvatar()}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate={panelOpen}/></span></button>
         <button type="button" className="profile-name-button" title="修改名称" aria-label={`修改 ${displayBot.name} 的名称`} disabled={!bot} onClick={() => editBot(bot)}>{displayBot.name}</button>
@@ -3752,6 +3816,7 @@ export function AgentDesktop() {
   const waitingTraySuppressed = Boolean(
     wide
     || waitingQueue.sheetOpen
+    || Boolean(collabItem)
     || meSheetOpen
     || dialog
     || preview
@@ -3818,6 +3883,7 @@ export function AgentDesktop() {
                 if (focusComposer) window.requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }));
               }}
               onReloadBotState={reload}
+              onReloadCollaborations={reloadCollaborations}
             />
           </Suspense>
         ) : null}
