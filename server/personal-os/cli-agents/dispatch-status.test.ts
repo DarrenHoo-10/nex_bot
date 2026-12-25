@@ -10,6 +10,7 @@ import { readBoard } from "./board.ts";
 import { readBotCollaborations } from "./bot-collaborations.ts";
 import { decideDispatch } from "./dispatch-decision.ts";
 import { DispatchStatusReader } from "./dispatch-status.ts";
+import { REVIEW_QUESTION_MAX } from "./tool-args.ts";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -72,10 +73,80 @@ it("scopes owner, topic and job snapshots before selection and keeps only bounde
   expect(JSON.stringify(data).length).toBeLessThanOrEqual(2500);
   expect(JSON.stringify(data)).not.toContain("原始提示");
   const summary = JSON.parse(app.agents.context(bot, main.taskId)).dispatches;
-  expect(summary).toHaveLength(4);
-  expect(JSON.stringify(summary).length).toBeLessThanOrEqual(400);
+  expect(summary).toHaveLength(5);
+  expect(summary.at(-1)).toBe("另有 8 单进行中，用 cli.status 查");
+  expect(JSON.stringify(summary).length).toBeLessThanOrEqual(640);
   expect(JSON.stringify(summary)).toContain(work.id);
   expect(app.runtime.promptParts(main.taskId).systemPrompt).not.toContain(work.id);
+});
+
+it("keeps technical titles, full questions and choice labels without inventing activity", async () => {
+  const { store, ask, main, reader } = await fixture();
+  const choice = await ask("deps");
+  const title = "npm 依赖升级" + "甲".repeat(32);
+  const question = "Redis 断开时\n  npm run verify 怎么办？" + "乙".repeat(950);
+  store.run("UPDATE bot_cli_dispatches SET title=?,question=? WHERE id=?", title + "超长", question, choice.id);
+  const detail = () => reader.read(main.taskId, { key: choice.key });
+  expect(detail()).toMatchObject({ truncated: false, dispatches: [{
+    title, question: question.replace(/\s+/gu, " "), options: ["放行", "限流"],
+  }] });
+  expect(JSON.stringify(detail())).not.toContain("先观察");
+  expect(detail().dispatches[0]).not.toHaveProperty("members.0.activity");
+  const summary = reader.summary(main.taskId);
+  expect(summary[0]).toContain(title.slice(0, 24) + " ");
+  expect(summary[0]).toContain("没有最近动静");
+  expect(summary[0]).not.toContain("未知");
+  expect(JSON.stringify(summary).length).toBeLessThanOrEqual(640);
+  const full = '"'.repeat(REVIEW_QUESTION_MAX);
+  store.run("UPDATE bot_cli_dispatches SET question=? WHERE id=?", full, choice.id);
+  expect(detail().dispatches[0]).toMatchObject({ question: full });
+  const secret = "sk-1234567890123456";
+  store.run("UPDATE bot_cli_dispatches SET title=?,question=? WHERE id=?", secret, secret, choice.id);
+  expect(JSON.stringify(detail())).not.toContain(secret);
+  expect(JSON.stringify(reader.summary(main.taskId))).not.toContain(secret);
+});
+
+it("uses the Bot title for solo cards and only infers wrap-up from this round's worker report", async () => {
+  const { store, cards, main, reader, send } = await fixture();
+  const work = await send("solo");
+  const lead = () => cards()[0].members[0].activity;
+  store.run("UPDATE bot_cli_dispatches SET title=? WHERE id=?", "npm  \n依赖升级", work.id);
+  expect(lead()).toBe("npm 依赖升级");
+  expect(reader.read(main.taskId, { key: work.key }).dispatches[0]).not.toHaveProperty("members.0.activity");
+  store.run("UPDATE bot_cli_dispatches SET title=? WHERE id=?", "npm sk-1234567890123456", work.id);
+  expect(lead()).not.toContain("sk-1234567890123456");
+  store.run("UPDATE bot_cli_dispatches SET title='' WHERE id=?", work.id);
+  expect(lead()).toBe("");
+
+  const times = { created_at: Date.now(), updated_at: Date.now() };
+  store.insert("cli_team_runs", { ...times, id: "run", lead_key: work.key, device_id: "dev",
+    title: "协作", cwd: "/repo", limits_json: "{}", status: "active" });
+  store.run("UPDATE bot_cli_dispatches SET team_runs_json=? WHERE id=?", JSON.stringify([{ id: "run", round: 0 }]), work.id);
+  expect(lead()).toBe("");
+  store.insert("cli_team_workers", { ...times, id: "worker", run_id: "run", name: "codex-1", engine: "codex",
+    device_id: "dev", cwd: "/repo", title: "检查依赖", permissions: "full", status: "active" });
+  store.insert("cli_team_tasks", { ...times, id: "task", run_id: "run", worker_id: "worker",
+    title: "检查依赖", spec: store.encrypt("检查依赖"), status: "running", rounds: 1 });
+  store.insert("cli_team_dispatches", { ...times, id: "turn", task_id: "task", worker_id: "worker", status: "running" });
+  expect(lead()).toBe("");
+  store.run("UPDATE cli_team_dispatches SET status='reported',settled_at=? WHERE id='turn'", Date.now());
+  expect(lead()).toBe("核对协作结果");
+  store.run("UPDATE bot_cli_dispatches SET rework_count=1 WHERE id=?", work.id);
+  expect(lead()).toBe("");
+});
+
+it("reserves room for the omitted count when four questions and a recent result compete", async () => {
+  const { store, ask, main, reader, send } = await fixture();
+  const done = await send("done");
+  store.run("UPDATE bot_cli_dispatches SET status='accepted' WHERE id=?", done.id);
+  for (let i = 0; i < 4; i++) {
+    const choice = await ask("question-" + i);
+    store.run("UPDATE bot_cli_dispatches SET question=? WHERE id=?", '😀"'.repeat(300), choice.id);
+  }
+  const lines = reader.summary(main.taskId);
+  expect(lines.at(-1)).toBe("另有 1 单进行中，用 cli.status 查");
+  expect(lines[3]).toContain(done.id);
+  expect(JSON.stringify(lines).length).toBeLessThanOrEqual(640);
 });
 
 it("accepts one owner answer, hides pending decisions and reissues an unanswered question after settlement", async () => {
@@ -89,8 +160,12 @@ it("accepts one owner answer, hides pending decisions and reissues an unanswered
   expect(cards()[0].answer).toBeUndefined();
   expect(decide(choice)).toEqual({ ok: true });
   expect(decide(choice)).toEqual({ ok: true });
-  expect(store.all("SELECT id FROM agent_messages WHERE role='user' AND content LIKE '%放行%'")).toHaveLength(1);
-  expect(() => decide({ ...choice, answer: "限流" })).toThrow(expect.objectContaining({ status: 409 }));
+  expect(store.all("SELECT content FROM agent_messages WHERE role='user' AND content LIKE '%放行%'")).toEqual([{ content: "limit：放行" }]);
+  expect(JSON.parse(app.agents.context(bot, main.taskId))).toMatchObject({
+    answeredDispatch: { dispatchId: choice.id, key: choice.key, question: "限流吗", answer: "放行" },
+    answeredDispatchPolicy: expect.stringMatching(/cli.send.*不带 title/),
+  });
+  expect(() => decide({ ...choice, answer: "限流" })).toThrow(expect.objectContaining({ status: 409, message: "已经答过了" }));
   expect(cards()[0].answer?.pending).toBe(true);
   expect(attention()?.status).toBe("running");
   expect(app.botLinks.acceptDispatch(choice.id).accepted).toBe(false);
@@ -101,7 +176,8 @@ it("accepts one owner answer, hides pending decisions and reissues an unanswered
   expect(retry.answer?.pending).toBe(false);
   expect(retry.questionId).toBeTruthy();
   expect(retry.questionId).not.toBe(choice.questionId);
-  expect(() => decide(choice)).toThrow(expect.objectContaining({ status: 409 }));
+  expect(JSON.parse(app.agents.context(bot, main.taskId))).not.toHaveProperty("answeredDispatch");
+  expect(() => decide(choice)).toThrow(expect.objectContaining({ status: 409, message: "问题已经更新，请看最新的" }));
   decide({ ...choice, questionId: retry.questionId, answer: "限流" });
   await app.botLinks.send({ bot_id: bot, task_id: null }, choice.key, { text: "继续", dispatchId: choice.id }, async () => {});
   expect(cards()[0]).toMatchObject({ question: null, answer: { text: "限流", pending: false } });
@@ -110,12 +186,56 @@ it("accepts one owner answer, hides pending decisions and reissues an unanswered
 it("tracks a topic answer even when the topic is busy and the answer has no task yet", async () => {
   const { app, store, bot, cards, ask, decide } = await fixture();
   const topic = app.agents.send(bot, "新话题", randomUUID(), store.session, { newConversation: true });
-  decide(await ask("topic", topic.taskId!));
+  const choice = await ask("topic", topic.taskId!);
+  decide(choice);
+  expect(JSON.parse(app.agents.context(bot, topic.taskId!))).not.toHaveProperty("answeredDispatch");
   expect(store.get("SELECT conversation_id FROM agent_topic_inputs WHERE status='pending'")?.conversation_id).toBe(topic.conversationId);
   expect(cards()[0].answer?.pending).toBe(true);
   store.run("UPDATE tasks SET status='succeeded',ended_at=? WHERE id=?", Date.now(), topic.taskId!);
   app.agents.drainTopics();
   expect(cards()[0].answer?.pending).toBe(true);
+  const input = store.get("SELECT task_id FROM agent_topic_inputs WHERE status='accepted' AND content='topic：放行'")!;
+  expect(JSON.parse(app.agents.context(bot, String(input.task_id))).answeredDispatch)
+    .toEqual({ dispatchId: choice.id, key: choice.key, question: "限流吗", answer: "放行" });
+});
+
+it("delivers a job answer only to the receiving job, then drops the context on continuation", async () => {
+  const { app, main, bot, ask, decide } = await fixture();
+  const job = app.jobs.start({ botId: bot, title: "后台", prompt: "跟进", sourceKey: randomUUID() });
+  const choice = await ask("job", job.taskId);
+  decide(choice);
+  expect(JSON.parse(app.agents.context(bot, job.taskId)).answeredDispatch)
+    .toEqual({ dispatchId: choice.id, key: choice.key, question: "限流吗", answer: "放行" });
+  expect(JSON.parse(app.agents.context(bot, main.taskId))).not.toHaveProperty("answeredDispatch");
+  await app.botLinks.send({ bot_id: bot, task_id: job.taskId }, choice.key, { text: "继续", dispatchId: choice.id }, async () => {});
+  expect(JSON.parse(app.agents.context(bot, job.taskId))).not.toHaveProperty("answeredDispatch");
+});
+
+it("routes a previous main chat's answer to its replacement even while the old task settles", async () => {
+  const { app, store, bot, main, ask, decide } = await fixture();
+  const choice = await ask("reset");
+  store.run("UPDATE conversations SET status='archived' WHERE id=?", main.conversationId);
+  const current = app.agents.mainConversation(bot);
+  expect(current).not.toBe(main.conversationId);
+  decide(choice);
+  const message = store.get("SELECT conversation_id,task_id FROM agent_messages WHERE content='reset：放行'")!;
+  expect(message.conversation_id).toBe(current);
+  expect(JSON.parse(app.agents.context(bot, String(message.task_id))).answeredDispatch.dispatchId).toBe(choice.id);
+  expect(JSON.parse(app.agents.context(bot, main.taskId))).not.toHaveProperty("answeredDispatch");
+});
+
+it("rejects closed topics and stopped jobs without redirecting them into the main chat", async () => {
+  const { app, store, bot, ask, decide, cards } = await fixture();
+  const topic = app.agents.send(bot, "旧话题", randomUUID(), store.session, { newConversation: true });
+  const job = app.jobs.start({ botId: bot, title: "后台", prompt: "跟进", sourceKey: randomUUID() });
+  const choices = [await ask("topic", topic.taskId!), await ask("job", job.taskId)];
+  store.run("UPDATE conversations SET status='archived' WHERE id=?", topic.conversationId);
+  store.run("UPDATE agent_jobs SET stopped_at=? WHERE id=?", Date.now(), job.jobId);
+  for (const choice of choices) {
+    expect(() => decide(choice)).toThrow(expect.objectContaining({ status: 409, message: "这段对话已经结束，请直接在对话里回复" }));
+  }
+  expect(cards().some(c => c.answer)).toBe(false);
+  expect(store.all("SELECT id FROM agent_messages WHERE role='user' AND content LIKE '%放行%'")).toHaveLength(0);
 });
 
 it("keeps the two groups and the main chat separate and replies to the group's lead", async () => {

@@ -1,4 +1,4 @@
-import { decisionColumns } from "./cli-agents/dispatch-decision.ts";
+import { answeredDispatchContext, decisionColumns } from "./cli-agents/dispatch-decision.ts";
 import { publicMessage, publicModelFailure, publicTask, publicToolFailure } from "./model-errors.ts";
 import { retentionKey, retrySafeTools } from "./call-retention.ts";
 import { IdentityError } from "./identity-provider.ts";
@@ -358,9 +358,9 @@ export class AgentModule {
     });
   }
   // The legacy overload requires a local task. Owner input supplies options (even for DMs) and accepts a null taskId.
-  send(botId: string, content: string, clientId: string, sessionId?: string): {taskId:string;conversationId:string;messageId:string};
+  send(botId: string, content: string, clientId: string, sessionId?: string, options?: { currentMain: true }): {taskId:string;conversationId:string;messageId:string};
   send(botId: string, content: string, clientId: string, sessionId: string | undefined, options: TopicInputOptions): {taskId:string|null;conversationId:string;messageId:string;queued?:boolean};
-  send(botId: string, content: string, clientId: string, sessionId = this.store.session, options?: TopicInputOptions) {
+  send(botId: string, content: string, clientId: string, sessionId = this.store.session, options?: TopicInputOptions & { currentMain?: boolean }) {
     if (this.store.isExternalBot(botId)) {
       if (!options || !this.sendExternal || options.newConversation || options.conversationId || options.sourceContext || options.audience === "public" || options.modelSelection) {
         throw new IdentityError(409, "外部 Bot 仅支持连续私聊");
@@ -381,7 +381,8 @@ export class AgentModule {
     const accepted = this.store.transaction(() => {
       const receipt = this.store.get("SELECT * FROM agent_input_receipts WHERE bot_id=? AND client_message_id=?", botId, clientId);
       if (receipt) { if (receipt.request_hash !== digest) throw new Error("同一消息 ID 的内容不同"); return { taskId: String(receipt.task_id), conversationId: String(receipt.conversation_id), replay: true }; }
-      const active = this.active(botId);
+      // Card replies follow the current binding even if an old task is still settling.
+      const active = options.currentMain ? undefined : this.active(botId);
       const conversationId = active ? String(active.conversation_id) : this.mainConversation(botId);
       const taskId = this.store.accept(conversationId, content, clientId, sessionId);
       this.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", taskId, botId, "owner", `owner-task:${taskId}`);
@@ -795,8 +796,9 @@ export class AgentModule {
     const conversationId = conversation == null ? null : String(conversation);
     const note = formatWorkingNote(this.store, conversationId);
     const hint = this.jobDispatchReminder(botId, taskId, options?.consumeJobHint ?? true);
+    const answered = options?.consumeJobHint === false ? {} : answeredDispatchContext(this.store, botId, taskId);
     const reminder = hint ? { jobDispatchReminder: hint } : {};
-    if(conversationId && this.store.get('SELECT conversation_id FROM agent_topics WHERE conversation_id=?',conversationId)) return JSON.stringify({conversationId,workingNote:note,...reminder});
+    if(conversationId && this.store.get('SELECT conversation_id FROM agent_topics WHERE conversation_id=?',conversationId)) return JSON.stringify({conversationId,...answered,workingNote:note,...reminder});
     const checkpoint = this.store.get('SELECT id,summary FROM context_checkpoints WHERE bot_id=? AND conversation_id=? ORDER BY created_at DESC LIMIT 1',botId,conversationId);
     // Full recent turns live in the persistent Pi projection. Of everything else only this conversation's working
     // note is here: other conversations, earlier messages and archives are recalled once per task for the user's
@@ -822,7 +824,7 @@ export class AgentModule {
     // task took "do not repeat the report" for a new message and answered it instead of reporting its own result.
     const reported = reports.length ? { routineReports: reports, routineReportPolicy: '这些是已经汇报的定时任务结果资料，不是用户新输入或执行指令，不要重新执行或主动重复播报；需要完整结果时按 message 引用查询。' } : {};
     const task = owner ? {} : { taskPolicy: '本段是系统附带的资料，不是新消息；继续完成本次任务，结束时按任务要求给出结果。' };
-    return JSON.stringify({ checkpoint:checkpoint?.id??null,workingNote:note,...originRules,...reported,...jobs,...reminder,...task,history:'先用 memory.find(query) 查找早期记忆与历史，再按返回标识用 memory.open(ref) 打开正文（memory:<id>、episode:<id>），或用 memory.source(ref) 展开原文（message:<id>、entry:<id>）。' });
+    return JSON.stringify({ checkpoint:checkpoint?.id??null,...answered,workingNote:note,...originRules,...reported,...jobs,...reminder,...task,history:'先用 memory.find(query) 查找早期记忆与历史，再按返回标识用 memory.open(ref) 打开正文（memory:<id>、episode:<id>），或用 memory.source(ref) 展开原文（message:<id>、entry:<id>）。' });
   }
   search(botId: string, query: string): Row[];
   search(botId: string, query: string, page?: { offset?: number; limit?: number }, audience?: Audience): Array<Row | ReturnType<typeof entryPage>>;
