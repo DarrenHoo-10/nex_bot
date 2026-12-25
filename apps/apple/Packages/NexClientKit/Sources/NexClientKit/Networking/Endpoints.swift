@@ -404,6 +404,8 @@ struct RoutineToggleBody: Encodable { let id: String; let version: Int; let enab
 struct RoutineRunBody: Encodable { let id: String; let clientId: String }
 struct RoutineDeleteBody: Encodable { let id: String; let version: Int }
 struct JobInputBody: Encodable { let jobId: String; let text: String; let clientId: String; var taskId: String?; var version: Int? }
+struct JobSplitBody: Encodable { let splitId: String }
+struct JobKeepBody: Encodable { let jobId: String; let name: String; let appearance: AppearanceChoice }
 struct JobIDBody: Encodable { let jobId: String; var taskId: String?; var version: Int? }
 struct JobArchiveBody: Encodable, Sendable {
     struct Target: Encodable, Sendable { let id: String; let taskId: String; let version: Int }
@@ -574,6 +576,14 @@ extension CoreClient {
         try await post("/api/jobs/stop", body: JobIDBody(jobId: jobID,
             taskId: expected?.archiveVersion == nil ? nil : expected?.taskID, version: expected?.archiveVersion))
     }
+    /// `POST /api/jobs/split/stop`: stops the parts still running; finished ones keep their result.
+    public func stopSplit(id: String) async throws { try await post("/api/jobs/split/stop", body: JobSplitBody(splitId: id)) }
+    /// `POST /api/jobs/keep`: makes a lasting assistant of a finished helper. Returns its id.
+    public func keepJob(jobID: String, name: String, appearance: AppearanceChoice) async throws -> String {
+        try await post("/api/jobs/keep", body: JobKeepBody(jobId: jobID, name: name, appearance: appearance), as: IDResult.self).id
+    }
+    /// `GET /api/jobs/visual`.
+    public func jobVisual(id: String) async throws -> JobVisual { try await get("/api/jobs/visual", query: [("id", id)]) }
     /// `POST /api/agents/stop-all`: the main chat and every open job of the assistant.
     public func stopAll(botID: String) async throws { try await post("/api/agents/stop-all", body: TopicBody(botId: botID)) }
     /// `GET /api/jobs/detail`.

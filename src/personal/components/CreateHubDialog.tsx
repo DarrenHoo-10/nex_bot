@@ -79,6 +79,8 @@ export function CreateHubDialog({
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
     }
+    // The suggested name is the part's; most people type their own. A phone waits for a tap, so its keyboard stays down.
+    if (keep && window.matchMedia("(pointer: fine)").matches) dialog.querySelector<HTMLInputElement>(".create-hub-input")?.select();
     return () => {
       if (dialog.open) {
         if (typeof dialog.close === "function") dialog.close();
@@ -431,8 +433,6 @@ export function CreateHubDialog({
                     maxLength={80}
                     placeholder={keep ? "以后怎么叫它" : "给新助手起个名字"}
                     value={botName}
-                    autoFocus={!!keep && window.matchMedia("(pointer: fine)").matches}
-                    onFocus={(event) => { if (keep) event.currentTarget.select(); }}
                     disabled={saving}
                     onChange={(event) => setBotName(event.target.value)}
                   />

@@ -32,7 +32,7 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     offset = page.nextOffset;
   }
   const hiddenMemoryAliases = new Set(["memory.search", "memory.read", "memory.forget"]);
-  expect(new Set(names)).toEqual(new Set([...actions.filter((name) => !hiddenMemoryAliases.has(name)), "memory.core.update", "memory.topic", "device.linux_command", "device.phone", "job.start", "job.list", "job.message", "job.stop", "job.archive", "job.restore"]));
+  expect(new Set(names)).toEqual(new Set([...actions.filter((name) => !hiddenMemoryAliases.has(name)), "memory.core.update", "memory.topic", "device.linux_command", "device.phone", "job.start", "job.split", "job.keep", "job.list", "job.message", "job.stop", "job.archive", "job.restore"]));
   expect(names.length).toBe(new Set(names).size);
   for (const hidden of hiddenMemoryAliases) {
     expect(searchTools(store, bot, { query: hidden }).items.some((item) => item.action === hidden)).toBe(false);
@@ -67,6 +67,7 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     expect(searchTools(store, bot, { query: action }, "owner").items[0].parameters?.properties).toHaveProperty("targets");
     expect(searchTools(store, bot, { query: action }, "job").items).toEqual([]);
   }
+  for (const origin of ["job", "delegated", "routine"] as const) for (const query of ["job.split", "job.keep"]) expect(searchTools(store, bot, { query }, origin).items).toEqual([]);
   for (const origin of ["job", "delegated", "routine"] as const) expect(searchTools(store, bot, { query: "device.phone" }, origin).items).toEqual([]);
   expect(searchTools(store, bot, { query: "device.phone" }, "owner", false).items).toEqual([]);
   expect(searchTools(store, bot, { query: "安卓手机" }, "owner").items[0].action).toBe("device.phone");
