@@ -596,8 +596,8 @@
 }
 .create-hub-roster-row:active { transform: scale(0.99); }
 .create-hub-dialog .group-angle-field.is-hub { display: grid; gap: 6px; padding: 0 10px 0 39px; }
-.create-hub-dialog .group-angle-input { width: 100%; box-sizing: border-box; height: 34px; padding: 0 11px; border: 0; border-radius: 10px; background: var(--hub-input-bg); color: var(--hub-ink); font: inherit; font-size: 13.5px; transition: background-color 150ms ease, box-shadow 150ms ease; }
-.create-hub-dialog .group-angle-input:focus { background: var(--hub-input-focus-bg); outline: 0; box-shadow: 0 0 0 2px var(--hub-brand); }
+.create-hub-dialog .group-angle-input { width: 100%; box-sizing: border-box; height: 34px; padding: 0 11px; border: 0; border-radius: 10px; background: var(--hub-input-bg); color: var(--hub-ink); font: inherit; font-size: 13.5px; transition: background-color 150ms ease; }
+.create-hub-dialog .group-angle-input:focus { background: color-mix(in srgb, var(--hub-brand) 9%, var(--hub-input-bg)); outline: 0; }
 .create-hub-dialog .group-angle-input::placeholder { color: var(--hub-subtle); }
 .create-hub-dialog .group-angle-ideas { display: flex; flex-wrap: wrap; gap: 6px; }
 .create-hub-dialog .group-angle-idea { min-height: 28px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--hub-wash); color: var(--hub-muted); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }

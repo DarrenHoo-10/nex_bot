@@ -168,5 +168,5 @@ export function handoffContent(botName: string): string {
 }
 
 export function cleanGroupPreview(text: string): string {
-  return text.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();
+  return text.replace(/^\s*(?:#{1,6}\s+|>\s?)/gm, "").replace(/\*\*|`+/g, "").replace(/\s+/g, " ").trim();
 }

@@ -17,6 +17,7 @@ import { ImageLightbox } from "./components/ImageLightbox";
 import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { DictationButton } from "./dictation/DictationButton";
 import {
+  cleanGroupPreview,
   handoffContent,
   memberAngle,
   resolveAnswerers,
@@ -486,7 +487,7 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
                 : m.part === "opinion" || m.part === "respond" ? (angle ? <span className="group-sender-note" title={angle}>{angle}</span> : null)
                 : m.senderId === group.leadId ? <span className="group-lead">负责</span> : null}
             </div> : null}
-            {showQuote ? <button type="button" className="group-quote" onClick={() => void jump(m.quoteId!)}><CornerUpLeft size={11} aria-hidden="true"/><span>{quoted ? `${quoted.senderId ? quoted.author : "我"}：${quoted.content.replace(/\s+/g, " ").slice(0, 80)}` : "查看引用"}</span></button> : null}
+            {showQuote ? <button type="button" className="group-quote" onClick={() => void jump(m.quoteId!)}><CornerUpLeft size={11} aria-hidden="true"/><span>{quoted ? `${quoted.senderId ? quoted.author : "我"}：${cleanGroupPreview(quoted.content).slice(0, 80)}` : "查看引用"}</span></button> : null}
             {item ? <BotCollaborationCard item={item}/> : <div className="bubble">
               {unwritten.length ? <div className="group-mentions">{unwritten.map((member) => <span key={member}>@{nameOf(member)}</span>)}</div> : null}
               {m.content ? <RichText value={m.content}/> : null}
@@ -901,7 +902,7 @@ function GroupComposer({ composer, groupId, name, members, bots, leadId, canDisc
     }
   };
   return <div className="composer-area">
-    {quote ? <div className="quote-bar"><div><strong>引用 {quote.senderId ? quote.author : "我"}</strong><span>{quote.content.replace(/\s+/g, " ").slice(0, 140)}</span></div><button type="button" aria-label="取消引用" onClick={clearQuote}><X size={14}/></button></div> : null}
+    {quote ? <div className="quote-bar"><div><strong>引用 {quote.senderId ? quote.author : "我"}</strong><span>{cleanGroupPreview(quote.content).slice(0, 140)}</span></div><button type="button" aria-label="取消引用" onClick={clearQuote}><X size={14}/></button></div> : null}
     {matches.length ? <div className="at-menu" role="listbox" aria-label="群成员">{matches.map((bot, index) => <button type="button" role="option" aria-selected={index === selected} key={str(bot.id)} className={index === selected ? "selected" : ""} onMouseDown={(event) => { event.preventDefault(); pick(bot); }}>
       <AgentAvatar bot={bot} allBots={bots} size={28}/>
       <div><strong>{bot.name}{bot.id === leadId ? <span className="group-lead">负责</span> : null}</strong><span>{str(bot.instructions).split("\n")[0] || (bot.external_platform ? "外部 Bot" : "")}</span></div>

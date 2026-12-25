@@ -180,5 +180,6 @@ describe("group discuss helpers", () => {
   it("formats handoff messages and cleans markdown from previews", () => {
     expect(handoffContent("代码搭档")).toBe("@代码搭档 就按这个做，做完告诉我");
     expect(cleanGroupPreview("**值得做，先出最小的一版**\n- 都同意：内容要短")).toBe("值得做，先出最小的一版 - 都同意：内容要短");
+    expect(cleanGroupPreview("## 结论\n> 用 `group_send` 和 C# 都行")).toBe("结论 用 group_send 和 C# 都行");
   });
 });
