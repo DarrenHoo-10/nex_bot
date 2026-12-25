@@ -63,6 +63,8 @@
 @import "./settings-surface.css" layer(tone);
 @import "./plush.css" layer(plush);
 @import "./cli-agents/phone-sessions.css" layer(plush);
+@import "./components/waiting-tray.css" layer(plush);
+@import "./cli-agents/waiting-sheet.css" layer(plush);
 
 @custom-variant dark (&:where([data-dark="1"], [data-dark="1"] *));
 
@@ -153,6 +155,10 @@
     --device-online: #22c55e;
     --warning: #b77d0c;
     --warning-ink: #9a6a0a;
+    --waiting-count-bg: #fdf3e0;
+    --sheet-surface: #ffffff;
+    --sheet-inset: #f2f3f5;
+    --sheet-grabber: #d1d5db;
     --destructive: #ce2d32;
     --destructive-foreground: #ffffff;
     --status-working: #4f4f53;
@@ -253,6 +259,10 @@
     --device-online: #4ade80;
     --warning: #ffc53d;
     --warning-ink: #fcd34d;
+    --waiting-count-bg: #33291a;
+    --sheet-surface: #1c1c1f;
+    --sheet-inset: #26262b;
+    --sheet-grabber: #48484f;
     --destructive: #e5484d;
     --destructive-foreground: #ffffff;
     --status-working: #b3b1a9;
@@ -4418,7 +4428,7 @@
     --action-border: transparent;
     background: var(--action-surface);
   }
-  .na-stage .cli-app .cli-request-actions.na-island-pill button.conversation-action:disabled {
+  .na-stage .cli-app .cli-request-actions.na-island-pill button.conversation-action:is(:disabled, [aria-disabled="true"]) {
     opacity: 0.42;
     cursor: not-allowed;
   }

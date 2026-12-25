@@ -103,7 +103,7 @@ describe("native group routing", () => {
     const lead = f.deliveryTask(root.id, f.b), member = f.deliveryTask(root.id, f.a);
     const check = (task: string, action = "cli.start") => f.service.checkToolScope(task, action, { team: true });
     expect(taskAudience(f.store, lead)).toBe("public");
-    for (const action of ["cli.start", "cli.send", "cli.read", "cli.list", "cli.review", "cli.interrupt", "cli.approve"])
+    for (const action of ["cli.start", "cli.send", "cli.read", "cli.list", "cli.status", "cli.review", "cli.interrupt", "cli.approve"])
       expect(() => check(member, action)).toThrow(/负责助手/);
     expect(() => check(lead, "memory.read")).toThrow();
     expect(() => check(lead)).toThrow(/等主人确认/);

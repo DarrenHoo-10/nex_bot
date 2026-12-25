@@ -90,7 +90,8 @@ public enum CliToolEdits {
         return (text, false)
     }
 
-    private static func makeEdit(path: String, before: String?, after: String) -> CliToolEdit {
+    private static func makeEdit(path: String, before: String?, after: String, bounded: Bool) -> CliToolEdit {
+        if !bounded { return CliToolEdit(path: path, before: before, after: after) }
         let b = before.map { clip($0, max: Limits.text) }
         let a = clip(after, max: Limits.text)
         let isClipped = (b?.clipped == true) || a.clipped
@@ -105,17 +106,15 @@ public enum CliToolEdits {
 
     /// The edits a tool call makes, read from a string input (JSON arguments or raw patch).
     public static func toolEdits(name: String, input: String) -> [CliToolEdit]? {
-        let trimmed = input.drop(while: \.isWhitespace)
-        if trimmed.first == "{",
-           let data = input.data(using: .utf8),
-           let parsed = try? JSONDecoder().decode(JSONValue.self, from: data) {
-            return toolEdits(name: name, value: parsed)
-        }
-        return toolEdits(name: name, value: .string(input))
+        parseEdits(name: name, value: .string(input), bounded: true)
     }
 
     /// The edits a tool call makes, read from its structured input; nil for tools that do not edit files.
     public static func toolEdits(name: String, value: JSONValue) -> [CliToolEdit]? {
+        parseEdits(name: name, value: value, bounded: true)
+    }
+
+    private static func parseEdits(name: String, value: JSONValue, bounded: Bool) -> [CliToolEdit]? {
         var current = value
         if case .string(let raw) = current, raw.drop(while: \.isWhitespace).first == "{",
            let data = raw.data(using: .utf8),
@@ -139,15 +138,15 @@ public enum CliToolEdits {
                 guard case .object(let rec) = entry,
                       let before = field(rec, keys: beforeKeys),
                       let after = field(rec, keys: afterKeys) else { return nil }
-                return makeEdit(path: path, before: before, after: after)
+                return makeEdit(path: path, before: before, after: after, bounded: bounded)
             }
-            return edits.isEmpty ? nil : Array(edits.prefix(Limits.files))
+            return edits.isEmpty ? nil : bounded ? Array(edits.prefix(Limits.files)) : edits
         }
         if let before = field(object, keys: beforeKeys), let after = field(object, keys: afterKeys) {
-            return [makeEdit(path: path, before: before, after: after)]
+            return [makeEdit(path: path, before: before, after: after, bounded: bounded)]
         }
         if let whole = field(object, keys: wholeKeys), !path.isEmpty {
-            return [makeEdit(path: path, before: nil, after: whole)]
+            return [makeEdit(path: path, before: nil, after: whole, bounded: bounded)]
         }
         return nil
     }
@@ -187,9 +186,17 @@ public enum CliToolEdits {
         return CliToolDiffResult(files: files, clipped: list.contains { $0.clipped == true })
     }
 
+    static func permissionEdits(tool: String, detail: String) -> [CliToolEdit] {
+        parseEdits(name: tool, value: .string(detail), bounded: false) ?? []
+    }
+
     /// The change a file-editing permission would make, read from the request's `detail` JSON arguments.
-    public static func permissionDiffs(tool: String, detail: String?) -> [DiffFile]? {
-        guard let detail, !detail.isEmpty, let edits = toolEdits(name: tool, input: detail) else { return nil }
+    public static func permissionDiffs(tool: String, detail: String?, fullPreview: Bool = false) -> [DiffFile]? {
+        guard let detail, !detail.isEmpty else { return nil }
+        // A complete phone permission already fits in the 4000-unit wire budget.
+        // The smaller transcript limits would silently drop lines or entire edits.
+        let bounded = !fullPreview || detail.utf16.count >= 4000
+        guard let edits = parseEdits(name: tool, value: .string(detail), bounded: bounded) else { return nil }
         let files: [DiffFile] = edits.flatMap { edit -> [DiffFile] in
             if let patch = edit.patch {
                 return TextDiff.parsePatch(patch)

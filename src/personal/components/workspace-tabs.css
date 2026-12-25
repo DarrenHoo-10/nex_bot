@@ -220,7 +220,12 @@
 }
 
 .workspace-tab[data-tab="agent"] .workspace-tab-badge {
-  background: #176643;
+  background: var(--warning);
+  color: #ffffff;
+}
+:root[data-dark="1"] .workspace-tab[data-tab="agent"] .workspace-tab-badge,
+.nex-app-shell[data-dark="1"] .workspace-tab[data-tab="agent"] .workspace-tab-badge {
+  color: #101014;
 }
 
 .workspace-tab-avatar {

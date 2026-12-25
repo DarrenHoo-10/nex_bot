@@ -78,6 +78,7 @@ public enum ToolLabels {
         "cli.send": "发给 Agent 会话",
         "cli.interrupt": "中断 Agent 会话",
         "cli.review": "验收派活",
+        "cli.status": "查看派活进度",
         "cli.approve": "审批 Agent 权限",
         "plan.propose": "提出任务计划",
     ]
@@ -140,6 +141,7 @@ public enum ToolLabels {
         "cli.send": "正在发给 Agent 会话",
         "cli.interrupt": "正在中断 Agent 会话",
         "cli.review": "正在验收派活",
+        "cli.status": "正在查看派活进度",
         "cli.approve": "正在审批 Agent 权限",
     ]
     static let approvalTitles: [String: String] = [

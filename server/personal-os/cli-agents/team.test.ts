@@ -1024,6 +1024,17 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => count(impl) === 1);
     const first = (await dev.teamCall(impl, "task")).data.assignmentId;
     expect((await dev.teamCall(impl, "report", completed)).ok).toBe(false);
+    const progress = () => store.get("SELECT progress_note,progress_at FROM cli_team_workers WHERE run_id=? AND name=?", runId, worker)!;
+    const note = "正在核对导航 /private/src/app.ts";
+    for (const text of ["刚开始处理", note]) expect((await dev.teamCall(impl, "note", { text })).ok).toBe(true);
+    expect(progress().progress_note).not.toContain("导航");
+    expect(store.decrypt(String(progress().progress_note))).toBe(note);
+    expect(progress().progress_at).toBeGreaterThan(0);
+    const initial = readBotCollaborations(store, hub, teams, bot_id).collaborations[0];
+    expect(initial.members.find(m => m.name === worker)?.activity).toBe("正在核对导航");
+    expect(initial.next).toContain("审查");
+    expect(initial.steps).toHaveLength(1);
+    expect(leadMail()).toHaveLength(0);
     const changeState = (state: "running" | "idle") => dev.sessions([{
       engine: "agy", nativeId: impl.split(":")[1], configDir: "C:/cfg", cwd: dev.started[0].cwd,
       title: "实现", state, liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
@@ -1063,6 +1074,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => count(impl) === 2);
     const activity = (ref: string) => readBotCollaborations(store, hub, teams, bot_id).collaborations[0].members
       .find(m => m.sessionKey === `${dev.id}:${ref}`)?.activity;
+    expect(progress()).toMatchObject({ progress_note: null, progress_at: null });
     expect(activity(impl)).toBe("按意见修改");
     const fix = await dev.teamCall(impl, "task");
     expect(fix.text).toContain("src/a.ts:6");
@@ -1085,6 +1097,9 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.started).toHaveLength(3);
     expect(leadMail()).toHaveLength(2);
     expect(store.all("SELECT id FROM cli_team_dispatches WHERE review_result IS NOT NULL")).toHaveLength(4);
+    const relay = readBotCollaborations(store, hub, teams, bot_id).collaborations[0].steps!;
+    expect(relay.map(s => s.label)).toEqual(expect.arrayContaining([`提了 ${issues.length} 处`, "定了", "改好了", "通过"]));
+    expect(relay.find(s => s.id === assignmentId)?.kind).toBe("review");
   });
 
   it.each(["stop", "userStop", "leadStopReview", "cancelRun", "failure", "automaticFix"])("settles a paired task on %s without bypassing review", async mode => {
@@ -1122,8 +1137,12 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     }
   });
 
-  async function singleRound() {
-    const { f, dev, leadRef } = await launchFixture();
+  async function singleRound(dispatch = false) {
+    const { f, dev, leadRef, leadKey } = await launchFixture();
+    if (dispatch) {
+      const bot_id = f.app.store.createBot("带队");
+      await f.app.botLinks.send({ bot_id, task_id: null }, leadKey, { title: "协作", text: "实现" }, async () => {});
+    }
     const { cliTeams: teams, store } = f.app;
     const { worker, runId } = (await dev.teamCall(leadRef, "start", { ...gated, reviewRounds: 1 })).data;
     const gate = () => store.get("SELECT * FROM cli_team_reviews WHERE run_id=?", runId)!;
@@ -1185,6 +1204,30 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(gate().phase).toBe("needs_decision");
     expect((await decide("accept")).ok).toBe(true);
     expect(gate().phase).toBe("accepted");
+  });
+
+  it("projects a first-round pass independently of dispatch acceptance", async () => {
+    const { f, sends, report } = await singleRound(true);
+    await report(0);
+    await until(() => sends(1) === 1);
+    await report(1, { verdict: "pass" });
+    const { store, cliHub, cliTeams } = f.app;
+    const card = readBotCollaborations(store, cliHub, cliTeams).collaborations[0];
+    expect(card.steps?.at(-1)).toMatchObject({ kind: "review", label: "通过" });
+    expect(card.status).toBe("running");
+  });
+
+  it("retains the old reviewer's findings when another engine takes over", async () => {
+    const { f, sends, report, decide } = await singleRound(true);
+    await report(0);
+    await until(() => sends(1) === 1);
+    const previous = await report(1, { verdict: "fail", findings: issues });
+    expect((await decide("extend", { review: "claude" })).ok).toBe(true);
+    await until(() => sends(2) === 1);
+    const { store, cliHub, cliTeams } = f.app;
+    const steps = readBotCollaborations(store, cliHub, cliTeams).collaborations[0].steps!;
+    expect(steps.find(s => s.id === previous)).toMatchObject({ engine: "codex", label: "提了 6 处" });
+    expect(steps.at(-1)).toMatchObject({ engine: "claude", label: "复查中" });
   });
 
   it("replaces the reviewer atomically, handles quota errors and limits extensions across replacements", async () => {

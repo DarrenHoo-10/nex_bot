@@ -42,6 +42,13 @@ async function until<T>(read: () => T | undefined | null | false, what = "condit
 
 describe("argument rules", () => {
   it("accepts well-formed calls", () => {
+    expect(() => validateCliToolArgs("cli.status", {})).not.toThrow();
+    expect(() => validateCliToolArgs("cli.status", { dispatchId: "a", key: KEY })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.status", { key: "invalid" })).toThrow();
+    const ask = { key: KEY, verdict: "needs_user", text: "选一个", options: [{ label: "甲", detail: "推荐" }, { label: "乙" }] };
+    expect(() => validateCliToolArgs("cli.review", ask)).not.toThrow();
+    expect(() => validateCliToolArgs("cli.review", { ...ask, verdict: "accepted" })).toThrow();
+    expect(() => validateCliToolArgs("cli.review", { ...ask, options: [{ label: "甲" }, { label: " 甲 " }] })).toThrow();
     expect(() => validateCliToolArgs("cli.list", {})).not.toThrow();
     expect(() => validateCliToolArgs("cli.list", { deviceId: "dev-1" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.read", { key: KEY, before: "item-1" })).not.toThrow();
@@ -154,7 +161,7 @@ describe("policy, risk and approval scope", () => {
   }
 
   it("lists the tools in the catalog and the default policy, directly callable in owner chat", () => {
-    const names = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt"];
+    const names = ["cli.list", "cli.status", "cli.read", "cli.start", "cli.send", "cli.interrupt"];
     for (const name of names) {
       expect(toolCatalog.some((entry) => entry.action === name && entry.brief)).toBe(true);
       expect(ownerMayCall(name, {})).toBe(true);

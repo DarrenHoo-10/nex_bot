@@ -4,7 +4,7 @@ import type { BotCollaboration } from "../../shared/bot-collaboration";
 import type { CliSessionKey } from "../../shared/cli-agents";
 import type { PersonalGroup } from "../../shared/personal-groups";
 import { desktop, str, type RecordRow, type State } from "./api";
-import { answerCollaboration, CollaborationContext, stopCollaboration, type CollaborationStore } from "./bot-collaborations";
+import { answerCollaboration, CollaborationContext, decideCollaboration, isDecisionConflict, stopCollaboration, type CollaborationStore } from "./bot-collaborations";
 import { AgentAvatar } from "./components/AgentAvatar";
 import { BotCollaborationPanel } from "./components/BotCollaborationPanel";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
@@ -177,11 +177,13 @@ function GroupEditor({
   );
 }
 
-export function GroupWorkspace({ id, focus, state, initial, sidebar, overlay, menu, open, leave, dark, collapsed, wide, collaborations, openSession }: {
+export function GroupWorkspace({ id, focus, jumpCollab, onConsumedJumpCollab, state, initial, sidebar, overlay, menu, open, leave, dark, collapsed, wide, collaborations, openSession }: {
   collaborations: { list: BotCollaboration[]; byId: ReadonlyMap<string, BotCollaboration>; reload(): void };
   openSession(key: CliSessionKey): void;
   id?: string;
   focus?: number;
+  jumpCollab?: { id: string; groupId: string; member: string; nonce: number } | null;
+  onConsumedJumpCollab?(): void;
   state: State;
   initial: string;
   sidebar: ReactNode;
@@ -194,7 +196,7 @@ export function GroupWorkspace({ id, focus, state, initial, sidebar, overlay, me
   wide: boolean;
 }) {
   const [editing, setEditing] = useState<PersonalGroup>();
-  const [watching, setWatching] = useState<{ id: string; member: string }>();
+  const [watching, setWatching] = useState<{ id: string; member: string; opener?: HTMLElement | null }>();
   useEffect(() => { setWatching(undefined); }, [id]);
   const { byId, reload, list } = collaborations;
   const work = useMemo(() => list.filter((item) => item.group?.id === id), [list, id]);
@@ -202,28 +204,62 @@ export function GroupWorkspace({ id, focus, state, initial, sidebar, overlay, me
   const reply = useRef<(item: BotCollaboration) => void>(() => {});
   const store = useMemo<CollaborationStore>(() => ({
     byId, placed: new Set(),
-    open: (item, member) => setWatching({ id: item, member }),
+    open: (item, member, opener) => setWatching({ id: item, member, opener }),
     answer: async (request, decision, answers) => { await answerCollaboration(request, decision, answers); reload(); },
+    decide: async (decision) => {
+      try {
+        await decideCollaboration(decision);
+        reload();
+      } catch (failure) {
+        if (isDecisionConflict(failure)) reload();
+        throw failure;
+      }
+    },
+    reload,
     stop: async (item) => { await stopCollaboration(item); reload(); },
     reply: (item) => reply.current(item),
     openSession: (key) => openSession(key as CliSessionKey),
   }), [byId, reload, openSession]);
+  const panelNode = watched ? (
+    <CollaborationContext.Provider value={store}>
+      <BotCollaborationPanel
+        item={watched}
+        member={watching!.member}
+        opener={watching!.opener}
+        select={(member) => setWatching((current) => current ? { ...current, member } : { id: watched.id, member })}
+        openSession={openSession}
+        close={() => setWatching(undefined)}
+      />
+    </CollaborationContext.Provider>
+  ) : null;
   return (
     <div className="workspace-stage" data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
       <WorkspaceFrame className="group-workspace" sidebar={sidebar} collapsed={collapsed} resizable={wide}
-        data-page="groups" data-theme="studio" data-right={watched ? "open" : "closed"} data-dark={dark ? "1" : "0"}>
+        data-page="groups" data-theme="studio" data-right={watched && wide ? "open" : "closed"} data-dark={dark ? "1" : "0"}>
         <main>
           {id && editing?.id !== id ? (
-            <CollaborationContext.Provider value={store}><GroupChat key={id} work={work} reply={reply} id={id} focus={focus} initial={initial} bots={state.bots} menu={menu} edit={setEditing}/></CollaborationContext.Provider>
+            <CollaborationContext.Provider value={store}>
+              <GroupChat
+                key={id}
+                work={work}
+                reply={reply}
+                jumpCollab={jumpCollab?.groupId === id ? jumpCollab : null}
+                onConsumedJumpCollab={onConsumedJumpCollab}
+                id={id}
+                focus={focus}
+                initial={initial}
+                bots={state.bots}
+                menu={menu}
+                edit={setEditing}
+              />
+            </CollaborationContext.Provider>
           ) : (
             <GroupEditor key={editing?.id ?? "new"} group={id ? editing : undefined} bots={state.bots} initial={initial}
               exit={() => id ? setEditing(undefined) : leave()}
               saved={(saved) => { setEditing(undefined); if (!saved) leave(); else if (saved !== id) open(saved); }}/>
           )}
         </main>
-        {watched ? <aside className="inspector ds-drawer glass collab-panel" aria-label={`协作：${watched.title}`}>
-          <CollaborationContext.Provider value={store}><BotCollaborationPanel item={watched} member={watching!.member} select={(member) => setWatching({ id: watched.id, member })} openSession={openSession} close={() => setWatching(undefined)}/></CollaborationContext.Provider>
-        </aside> : null}
+        {watched ? (wide ? <aside className="inspector ds-drawer glass collab-panel" aria-label={`协作：${watched.title}`}>{panelNode}</aside> : panelNode) : null}
         {overlay}
       </WorkspaceFrame>
     </div>

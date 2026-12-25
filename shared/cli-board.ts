@@ -10,12 +10,15 @@ export type CliBoardTaskStatus = "waiting" | "ready" | "running" | "succeeded" |
 export type CliBoardWaitingKind = "request" | "decide" | "error";
 
 /** One online, visible session waiting on the user: pending request card, dispatch decision, or unseen turn error. */
-export interface CliBoardWaitingItem {
+export type CliBoardWaitingItem = CliBoardWaitingBase & (
+  | { singleChoice?: boolean; options?: string[] }
+  | { singleChoice?: false; options?: import("./task-asks.ts").AskOption[] }
+);
+interface CliBoardWaitingBase {
   /** Stable id for this waiting item; changes when a new request or dispatch replaces it. */
   id: string;
   sessionKey: CliSessionKey;
   sessionTitle: string;
-  kind: CliBoardWaitingKind;
   /** Verbatim summary/prompt for the user: tool + summary, first question, dispatch question, or error summary. */
   text: string;
   /** Core epoch ms when the item started waiting. */
@@ -28,10 +31,9 @@ export interface CliBoardWaitingItem {
   tool?: string;
   /** Untruncated first question text (used as the key when answering a single-choice question inline). */
   question?: string;
-  /** Preset option labels of the first question when `requestKind === "question"`. */
-  options?: string[];
-  /** True when a `question` request has exactly one single-select question with preset options. */
-  singleChoice?: boolean;
+  /** Present on dispatch decisions. */
+  questionId?: string;
+  kind: CliBoardWaitingKind;
   /** Bot dispatch id when `kind === "decide"`. */
   dispatchId?: string;
 }

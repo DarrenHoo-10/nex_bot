@@ -49,6 +49,8 @@ import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
 import { BotLinks } from "./cli-agents/bot-links.ts";
+import { DispatchStatusReader } from "./cli-agents/dispatch-status.ts";
+import { decideDispatch, watchDispatchAnswers } from "./cli-agents/dispatch-decision.ts";
 import { readBotCollaborations } from "./cli-agents/bot-collaborations.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
 import { AutoApproval } from "./auto-approval.ts";
@@ -724,11 +726,14 @@ export async function createPersonalApp(options: AppOptions) {
     if (deviceId === gateway.hostDeviceId) return origin;
     return fallback;
   };
+  const dispatchStatus = new DispatchStatusReader(store, cliHub, cliTeams, botLinks,
+    (taskId, session) => runtime.isExternalTask(taskId) || finance.hasSession(session));
+  agents.dispatchSummary = taskId => dispatchStatus.summary(taskId);
   runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard, cliDispatchDefaults, {
     images: cliImages,
     files,
     imageOrigin: (deviceId) => deviceImageOrigin(deviceId),
-  }, cliTeams);
+  }, cliTeams, (taskId, args) => dispatchStatus.read(taskId, args));
   // Model choices are per task. Only changing the transport of a live run can mix credentials or endpoints.
   function protectRunningConnection(connection: Row | undefined, change?: Record<string, unknown>) {
     if (!connection || !store.get("SELECT 1 FROM task_runs WHERE model_connection_id=? AND ended_at IS NULL LIMIT 1", connection.id)) return;
@@ -759,9 +764,17 @@ export async function createPersonalApp(options: AppOptions) {
     },
   });
   gateway.computerPreview = computerPreview;
+  const answerChanged = watchDispatchAnswers(store, () => {
+    if (closing) return;
+    cliAttention.notify();
+    collaborationChanged();
+  });
   const previousOnSettled = runtime.onSettled;
   runtime.onSettled = (taskId) => {
     try { previousOnSettled?.(taskId); } finally {
+      if (store.get("SELECT 1 FROM bot_cli_dispatches WHERE status='needs_user' AND answer_ref IS NOT NULL LIMIT 1")) {
+        answerChanged();
+      }
       queueMicrotask(() => externalBots.drainDelegations());
       try { computerPreview.onTaskSettled(taskId); } catch { /* never roll back task settlement */ }
     }
@@ -874,7 +887,7 @@ export async function createPersonalApp(options: AppOptions) {
       bots: agents.contacts(scoped, true).map((bot) => ({ ...bot, notification_urgent: bot.notification_urgent === 1, notification_report: bot.notification_report === 1,
         ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), ...externalBots.botMetadata(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
-      approvals: (taskStatus ? base.approvals : []).map((approval) => {
+      approvals: (taskStatus || page === "sessions" ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
         const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[]; rememberDisabled?: boolean };
         const mismatch = snapshot.secretOriginMismatch === true;
@@ -2262,6 +2275,14 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"), source)); return;
       }
 
+      if (url.pathname === "/api/bots/collaborations/decide" && request.method === "POST") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "只有工作区主人能答复");
+        const result = decideDispatch(store, data, String(session.id), agents, jobs, groups);
+        cliAttention.notify();
+        changed();
+        json(response, 200, result);
+        return;
+      }
       if (url.pathname.startsWith("/api/groups/") && request.method === "POST") {
         if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "群聊不属于此账号");
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));

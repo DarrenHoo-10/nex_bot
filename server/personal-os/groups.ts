@@ -1,5 +1,6 @@
 import { checkGroupCli, executionOrigin, externalMembers, groupDispatchRule } from "./group-dispatch.ts";
-import { publicProse } from "./cli-agents/progress-line.ts";
+import { REVIEW_QUESTION_MAX } from "./cli-agents/tool-args.ts";
+import { dispatchText, publicProse } from "./cli-agents/progress-line.ts";
 import { dispatchWakeText } from "./cli-agents/bot-links.ts";
 import { publicModelFailure } from "./model-errors.ts";
 import { rememberNativeChannelContext } from "./channel-tasks.ts";
@@ -449,18 +450,45 @@ export class GroupChats {
     this.schedule();
   }
 
+  private transferAnswer(row: Row, lead: string) {
+    if (row.status !== "needs_user" || !row.answer_ref) return row.answer_ref;
+    const answer = this.store.get(`SELECT m.deleted_at,r.stopped,w.message_id AS waiting
+      FROM group_messages m JOIN group_roots r ON r.id=m.root_id
+      LEFT JOIN group_dispatch_waits w ON w.group_id=m.group_id AND w.root_id=m.root_id AND w.message_id=m.id AND w.bot_id=?
+      WHERE m.group_id=? AND m.id=? AND m.sender_id IS NULL AND m.quote_id=?`,
+      row.bot_id, row.group_id, row.answer_ref, row.group_message_id);
+    if (!answer) return null;
+    const deliveries = this.store.all(`SELECT id,status FROM group_deliveries
+      WHERE group_id=? AND message_id=? AND bot_id=? AND (stage='reply' OR stage LIKE 'consent:%')
+        AND status IN ('queued','running') ORDER BY rowid DESC`, row.group_id, row.answer_ref, row.bot_id);
+    // Consent may already be waiting or queued while the preceding attempt is
+    // still running. Fence the old task and transfer only the newest stage.
+    const valid = !answer.deleted_at && !answer.stopped;
+    const next = valid && !answer.waiting ? deliveries[0] : undefined;
+    for (const delivery of deliveries) {
+      if (delivery !== next || delivery.status === "running") this.cancelWhere("id=?", [delivery.id]);
+    }
+    if (!next) return valid && answer.waiting ? row.answer_ref : null;
+    const moved = this.store.run(`UPDATE OR IGNORE group_deliveries SET bot_id=?,status='queued',task_id=NULL,
+      attempt=attempt+?,detail='' WHERE id=? AND status IN ('queued','stopped')`,
+      lead, Number(next.status === "running"), next.id);
+    if (!moved.changes) this.cancelWhere("id=?", [next.id]);
+    return moved.changes ? row.answer_ref : null;
+  }
+
   private transferWork(group: string, lead: string) {
     const open = this.openWork(group);
     if (this.store.isExternalBot(lead) && (open.length || this.store.get("SELECT 1 FROM group_dispatch_waits WHERE group_id=?", group)))
       throw new IdentityError(409, "群协作进行中，请选择本地负责助手");
-    this.store.run("UPDATE group_dispatch_waits SET bot_id=? WHERE group_id=?", lead, group);
-    this.store.run(`UPDATE group_deliveries SET bot_id=? WHERE group_id=? AND stage LIKE 'consent:%' AND status='queued'`, lead, group);
     for (const row of open) {
       this.withdrawResult(String(row.id));
-      this.store.run(`UPDATE bot_cli_dispatches SET bot_id=?,conversation_id=NULL,delivered_at=NULL,delivery_task_id=NULL,
-        delivery_attempts=0,updated_at=? WHERE id=?`, lead, now(), row.id);
+      const answerRef = this.transferAnswer(row, lead);
+      this.store.run(`UPDATE bot_cli_dispatches SET bot_id=?,answer_ref=?,conversation_id=NULL,delivered_at=NULL,delivery_task_id=NULL,
+        delivery_attempts=0,updated_at=? WHERE id=?`, lead, answerRef, now(), row.id);
       if (row.status === "reviewing") this.queueDispatch({ ...row, bot_id: lead, delivery_attempts: 0 });
     }
+    this.store.run("UPDATE group_dispatch_waits SET bot_id=? WHERE group_id=?", lead, group);
+    this.store.run(`UPDATE group_deliveries SET bot_id=? WHERE group_id=? AND stage LIKE 'consent:%' AND status='queued'`, lead, group);
   }
 
   /** The dispatch row is the durable payload. The queue only stores its identity and turn. */
@@ -507,6 +535,7 @@ export class GroupChats {
     const conversations = `SELECT conversation_id FROM tasks WHERE id IN (${tasks})`;
     const redacted = "[群已解散]";
     this.store.run(`UPDATE bot_cli_dispatches SET title=?,question=NULL,result_text=NULL,result_error=NULL,
+      question_id=NULL,options_json=NULL,answered_id=NULL,answer_text=NULL,answer_at=NULL,answer_ref=NULL,
       git_base=NULL,done_when_json='[]',checks_json='[]' WHERE group_id=?`, redacted, group);
     this.store.run(`DELETE FROM task_recall WHERE task_id IN (${tasks})`, group);
     this.store.run(
@@ -939,8 +968,8 @@ export class GroupChats {
     try {
       task = this.store.transaction(() => {
         const claim = this.store.run(
-          "UPDATE group_deliveries SET status='running' WHERE id=? AND status='queued'",
-          d.id,
+          "UPDATE group_deliveries SET status='running' WHERE id=? AND bot_id=? AND attempt=? AND status='queued'",
+          d.id, d.bot_id, d.attempt,
         );
         if (!claim.changes) return;
         const group = this.store.get("SELECT * FROM native_groups WHERE id=? AND archived=0", d.group_id);
@@ -986,6 +1015,13 @@ export class GroupChats {
           || (d.stage === "return" && this.store.get("SELECT 1 FROM tasks WHERE id=? AND conversation_id=?", message.source_task, conversation));
         const sender = message.sender_id ? "Bot " + message.author : "主人";
         const material = [repeated ? "接续群消息 " + message.id : `发言人 ${sender}，消息 ID ${message.id}\n${message.content}`];
+        const decision = !message.sender_id && message.quote_id && this.store.get(`SELECT id AS dispatchId,session_key AS key,question FROM bot_cli_dispatches
+          WHERE group_id=? AND group_message_id=? AND bot_id=? AND answer_ref=? AND status='needs_user'`,
+          group.id, message.quote_id, d.bot_id, message.id);
+        if (decision) {
+          const question = dispatchText(String(decision.question), REVIEW_QUESTION_MAX);
+          material.unshift(`主人答复了派活问题（仅供内部参考）：${JSON.stringify({ ...decision, question })}。用 cli.send 带 dispatchId 和 key、不带 title 继续。`);
+        }
         if (review) material.unshift("仅供内部验收，群里只发进度和结论。", dispatchWakeText(review));
         if (continuation) material.unshift(String(d.stage).startsWith("consent:allow:")
           ? "主人已允许在本群派活，请接着处理这一轮需求。" : "主人不允许派活，请改用文字方式完成。");
@@ -1143,7 +1179,7 @@ export class GroupChats {
       d.bot_id !== lead && "需要派活请交给负责 Bot。",
       ...(lead === d.bot_id ? [
         "你是负责 Bot，负责拆分任务和收尾。需要同伴时用 group.send 点名后结束本轮，成员回复后会再唤醒你。可用 group.update 邀请新成员。信息够了就直接给用户结论，不要空转。",
-        "用 cli.list 查本群会话，cli.start 新建，cli.send 带简短公开标题 title 派活，协作可带 team。结果会自动续投，用 cli.read 核对、cli.review 验收或返工。等主人确认时结束本轮，不要重复派发。",
+        "问进度当轮用 cli.status 查本群派活，不轮询。用 cli.list 查本群会话，cli.start 新建，cli.send 带简短公开标题 title 派活，协作可带 team。结果会自动续投，用 cli.read 核对、cli.review 验收或返工。等主人确认时结束本轮，不要重复派发。",
         instructions && "本群分工说明：" + instructions,
       ] : []),
     ].filter(Boolean).join("\n");
@@ -1159,7 +1195,12 @@ export class GroupChats {
 
   settle(taskId: string): boolean {
     const d = this.store.get("SELECT * FROM group_deliveries WHERE task_id=?", taskId);
-    if (!d) return this.isExecution(taskId);
+    if (!d) {
+      if (!this.isExecution(taskId)) return false;
+      // A transferred delivery has detached this task, but it still occupied its queue.
+      this.schedule();
+      return true;
+    }
     const task = this.store.get("SELECT status,result_summary,ended_at FROM tasks WHERE id=?", taskId);
     if (!task?.ended_at) return true;
     if (d.status !== "running") { this.schedule(); return true; }

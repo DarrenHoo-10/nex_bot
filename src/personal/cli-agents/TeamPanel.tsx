@@ -1,17 +1,20 @@
 // Floating collaboration ("协作") panel anchored to the lead session header.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Eye, PanelRight, Pause, Play, Square, XCircle } from "lucide-react";
-import { cliPermissionLabel, hasCliFeature, type CliAnswerDecision, type CliDeviceView, type CliEngine, type CliSessionKey } from "../../../shared/cli-agents";
+import { cliPermissionLabel, hasCliFeature, type CliAnswerDecision, type CliDeviceView, type CliEngine, type CliRequestView, type CliSessionKey } from "../../../shared/cli-agents";
 import { formatWorkerStats } from "../../../shared/cli-team";
 import { userErrorText } from "../../lib/http-errors";
 import { fetchTeamSettings } from "./api";
 import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
+import type { WaitingRequestTarget } from "./use-waiting-queue";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { Select } from "../ui/Select";
 import { ReviewIssues } from "../components/ReviewIssues";
 import { reviewState } from "../review-phase";
 import { useCliSessionActions } from "./session-actions";
+import { usePhoneWidth } from "./use-phone-width";
+import { permissionRequestResult } from "./waiting-queue";
 import {
   buildTeamReportBrief,
   isRunLive,
@@ -29,6 +32,8 @@ import {
 
 export interface TeamPanelProps {
   permissionDetail?(key: CliSessionKey, id: string): string | undefined;
+  requestFor?(key: CliSessionKey, id: string): CliRequestView | undefined;
+  onOpenWaitingRequest?(request: WaitingRequestTarget, opener: HTMLElement): void;
   runs: readonly CliTeamRunView[];
   selectedKey: CliSessionKey;
   onOpenSession(key: CliSessionKey): void;
@@ -154,6 +159,8 @@ function WorkerRow({
   onStop,
   onAnswer,
   permissionDetail,
+  requestFor,
+  onOpenWaitingRequest,
   children,
   onPeek,
   onPin,
@@ -167,11 +174,14 @@ function WorkerRow({
   onOpen(key: CliSessionKey): void;
   onStop(runId: string, name: string): void;
   permissionDetail?: TeamPanelProps["permissionDetail"];
+  requestFor?: TeamPanelProps["requestFor"];
+  onOpenWaitingRequest?: TeamPanelProps["onOpenWaitingRequest"];
   onAnswer?(key: CliSessionKey, id: string, decision: CliAnswerDecision): void;
   children?: ReactNode;
   onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
   onPin?(key: CliSessionKey): void;
 }) {
+  const phone = usePhoneWidth();
   const tone = workerTone(worker.status);
   const ctx = contextPercent(worker);
   const stats = formatWorkerStats(worker.stats);
@@ -180,7 +190,19 @@ function WorkerRow({
   const permLabel = cliPermissionLabel(worker.engine, worker.permissions);
   const reason = worker.status === "failed" ? failedReason(worker) : null;
   const { pendingRequest, sessionKey } = worker;
-  const detail = sessionKey && pendingRequest?.kind === "permission" ? permissionDetail?.(sessionKey, pendingRequest.id) : undefined;
+  const liveRequest = sessionKey && pendingRequest ? requestFor?.(sessionKey, pendingRequest.id) : undefined;
+  const detail = sessionKey && pendingRequest?.kind === "permission" ? (liveRequest?.detail?.trim() || permissionDetail?.(sessionKey, pendingRequest.id)) : undefined;
+  const permResult = pendingRequest?.kind === "permission"
+    ? permissionRequestResult(
+        liveRequest ?? {
+          tool: pendingRequest.tool ?? "",
+          summary: pendingRequest.summary ?? "",
+          detail,
+          engine: worker.engine,
+        },
+      )
+    : "full";
+  const incompletePerm = permResult !== "full";
   const summary = pendingRequest?.trust ? "等你确认目录信任" : pendingRequest?.summary || pendingRequest?.tool;
   return (
     <div
@@ -262,13 +284,27 @@ function WorkerRow({
         <div className="na-team-approval">
           <div className="na-team-worker-top">
             <strong title={pendingRequest.summary}>{summary}</strong>
-            <button type="button" className="text-button" onClick={() => onOpen(sessionKey)}>去处理</button>
+            <button
+              type="button"
+              className="text-button"
+              onClick={(event) => {
+                if (phone && (pendingRequest.kind === "permission" || pendingRequest.kind === "question") && onOpenWaitingRequest) {
+                  onOpenWaitingRequest(liveRequest ?? { ...pendingRequest, key: sessionKey }, event.currentTarget);
+                } else {
+                  onOpen(sessionKey);
+                }
+              }}
+            >
+              去处理
+            </button>
           </div>
-          {detail && onAnswer ? (
+          {!phone && detail && onAnswer ? (
             <details key={pendingRequest.id}>
               <summary>查看详情</summary>
               <pre className="tb-approval-detail">{detail}</pre>
-              <button type="button" className="text-button" disabled={!!busyKey} onClick={() => onAnswer(sessionKey, pendingRequest.id, "allow")}>允许</button>
+              {!incompletePerm ? (
+                <button type="button" className="text-button" disabled={!!busyKey} onClick={() => onAnswer(sessionKey, pendingRequest.id, "allow")}>允许</button>
+              ) : null}
               <button type="button" className="text-button" disabled={!!busyKey} onClick={() => onAnswer(sessionKey, pendingRequest.id, "deny")}>拒绝</button>
             </details>
           ) : null}
@@ -348,6 +384,8 @@ export function TeamPanel({
   onRetryWorker,
   onAnswer,
   permissionDetail,
+  requestFor,
+  onOpenWaitingRequest,
   device,
   devices,
   onPeek: peekProp,
@@ -488,6 +526,8 @@ export function TeamPanel({
                   onOpen={onOpenSession}
                   onStop={(runId, name) => void runAction(`stop:${runId}:${name}`, () => onStopWorker(runId, name))}
                   permissionDetail={permissionDetail}
+                  requestFor={requestFor}
+                  onOpenWaitingRequest={onOpenWaitingRequest}
                   onAnswer={onAnswer && ((key, id, decision) => void runAction(`answer:${id}`, () => onAnswer(key, id, decision)))}
                   onPeek={onPeek}
                   onPin={onPin}

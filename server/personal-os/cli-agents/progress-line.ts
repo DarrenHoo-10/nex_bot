@@ -1,7 +1,17 @@
-/** A status line may come from an untrusted report. Drop code, links, paths and shell commands
- * before clipping, including when the fallback is the Bot's own task title. */
+import { redactSecretsInText } from "../../../shared/redact.ts";
+import { looksSecret } from "../../../shared/secrets.ts";
+
+// Bot-authored text can legitimately contain commands and filenames.
+export function dispatchText(value: string, max: number) {
+  const clean = redactSecretsInText(value).replace(/\s+/gu, " ").trim();
+  return looksSecret(clean) ? "已隐藏" : Array.from(clean).slice(0, max).join("");
+}
+
+/** Drop code, links, paths and shell commands from untrusted worker reports and activity. */
 export function plainLine(raw?: string, title = false): string {
   if (!raw) return "";
+  // Match the entire credential before either the input or display cutoff.
+  if (looksSecret(raw) || redactSecretsInText(raw) !== raw) return "已隐藏";
   const text = raw.slice(0, 4000)
     .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ")
     .replace(/`[^`\n]*(?:`|$)/gm, " ")

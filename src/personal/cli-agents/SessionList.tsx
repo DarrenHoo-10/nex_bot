@@ -61,6 +61,8 @@ export interface SessionListProps extends Pick<DispatchActions, "onCancelDispatc
   selectedKey: CliSessionKey | null;
   /** pending requests per session */
   pending?: ReadonlyMap<string, number>;
+  /** concise one-line waiting summary per session (for mobile amber subtitle) */
+  waitingLines?: ReadonlyMap<CliSessionKey, string>;
   timeline?: { open(): void; waiting: number; selected: boolean };
   /** the 「任务」 overview: open dispatches plus live collaborations */
   tasks?: { open(): void; count: number; selected: boolean };
@@ -218,6 +220,7 @@ interface SessionRowProps {
   workerRole: string;
   childStatus: string;
   summary?: string;
+  mobileWaitingLine?: string;
   detail?: string;
   progress?: string;
   hasChildWaiting: boolean;
@@ -248,7 +251,7 @@ interface SessionRowProps {
 
 const SessionRow = memo(function SessionRow({
   sessionKey, engine, title, tone, status, waiting, asked, context, remoteDeviceName, accountName,
-  isWorker, hasBinding, workerRole, childStatus, summary, detail, progress, hasChildWaiting,
+  isWorker, hasBinding, workerRole, childStatus, summary, mobileWaitingLine, detail, progress, hasChildWaiting,
   snippet, timeText, attentionPhase, attentionCounted, dispatchReworkCount,
   selected, historyStyle, depth, hasChildren, childCount, isOpen, filterActive,
   guidesKey, narrow, editingTitle, menuOpen, draggable, dragging,
@@ -258,11 +261,22 @@ const SessionRow = memo(function SessionRow({
   const guides = guidesKey ? guidesKey.split(",").map(Number) : undefined;
   const titleNode = <span className="cli-row-title">{title}</span>;
   const rowClass = "cli-row " + (selected ? "is-selected" : "") + (hasBinding ? " is-worker" : "") + (historyStyle ? " is-team-history" : "");
-  const engineMark = <span className={"na-engine " + engine} data-tone={tone} title={AGENT_LABEL[engine] + (status ? " · " + status : "")}>
+  const showMobileWaitingLine = narrow && Boolean(mobileWaitingLine);
+  const isMobileErrorLine = showMobileWaitingLine && (
+    attentionPhase === "error"
+    || (tone === "failed" && !waiting)
+    || Boolean(mobileWaitingLine?.startsWith("出错了："))
+  );
+  const engineTone = isMobileErrorLine
+    ? "failed"
+    : narrow && mobileWaitingLine && tone !== "waiting"
+      ? "waiting"
+      : tone;
+  const engineMark = <span className={"na-engine " + engine} data-tone={engineTone} title={AGENT_LABEL[engine] + (status ? " · " + status : "")}>
     <HarnessMark agentId={engine} size={!depth ? "md" : "sm"}/>
   </span>;
   const rowLabel = context ? `${title} · ${context}` : remoteDeviceName ? `${title} · ${remoteDeviceName}` : undefined;
-  const attentionView = attentionPhase && attentionPhase !== "idle" && attentionPhase !== "working" && (!waiting || attentionCounted)
+  const attentionView = !showMobileWaitingLine && attentionPhase && attentionPhase !== "idle" && attentionPhase !== "working" && (!waiting || attentionCounted)
     ? {
       key: sessionKey,
       phase: attentionPhase,
@@ -271,20 +285,26 @@ const SessionRow = memo(function SessionRow({
       ...(dispatchReworkCount !== undefined ? { dispatch: { id: "", botId: "", title: "", reworkCount: dispatchReworkCount } } : {}),
     }
     : undefined;
-  const attentionTag = attentionView
-    ? <AttentionStatus view={attentionView} asked={asked}/>
-    : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked > 1 ? `等你处理 ${asked}` : "等你处理"}</span>
-    : hasBinding && tone === "failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
-    : null;
+  const attentionTag = showMobileWaitingLine
+    ? null
+    : attentionView
+      ? <AttentionStatus view={attentionView} asked={asked}/>
+      : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked > 1 ? `等你处理 ${asked}` : "等你处理"}</span>
+      : hasBinding && tone === "failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
+      : null;
   const attentionIsDoneDot = Boolean(attentionView) && attentionPhase === "done";
   const accountBadge = accountName ? <span className="na-worker-role na-row-account" title={accountName}>{accountName}</span> : null;
-  const statusChip = !child && status && !(progress && tone === "running") && tone !== "waiting" && !(hasBinding && (tone === "reported" || tone === "failed"))
+  // On phone, the avatar corner badge already shows running state; do not repeat "运行中".
+  const suppressRunningText = narrow && tone === "running";
+  const statusChip = !child && !showMobileWaitingLine && !suppressRunningText && status && !(progress && tone === "running") && tone !== "waiting" && !(hasBinding && (tone === "reported" || tone === "failed"))
     ? <span className="na-sr cli-chip" data-tone={tone}>{status}</span>
     : null;
   const cleanSummary = summary && summary !== title ? summary : undefined;
-  const subline = !child && depth === 0
-    ? (context && cleanSummary ? `${context} · ${cleanSummary}` : context || cleanSummary)
-    : cleanSummary;
+  const subline = showMobileWaitingLine
+    ? mobileWaitingLine
+    : !child && depth === 0
+      ? (narrow ? (context || cleanSummary) : (context && cleanSummary ? `${context} · ${cleanSummary}` : context || cleanSummary))
+      : cleanSummary;
   const hasBottomLine = !child && Boolean(subline || statusChip || attentionTag || hasChildren);
   return <>
     <div className={rowClass} data-session-key={sessionKey} data-level={depth}
@@ -327,13 +347,19 @@ const SessionRow = memo(function SessionRow({
         {child ? (
           <span className="na-row-copy">
             {titleNode}
-            <span className="na-worker-line">
-              {attentionTag}
-              {(!attentionTag || attentionIsDoneDot) && <span data-tone={tone}>{childStatus}</span>}
-              <span>{AGENT_LABEL[engine]}{workerRole && workerRole !== "协作" ? ` · ${workerRole}` : ""}{remoteDeviceName ? ` · ${remoteDeviceName}` : ""}</span>
-              {accountBadge}
-            </span>
-            {detail && detail !== title && (waiting || attentionPhase === "error") && <span className="na-row-sub">{detail}</span>}
+            {showMobileWaitingLine ? (
+              <span className="na-row-bottom">
+                <span className={`na-row-sub ${isMobileErrorLine ? "is-error-line" : "is-waiting-line"}`}>{mobileWaitingLine}</span>
+              </span>
+            ) : (
+              <span className="na-worker-line">
+                {attentionTag}
+                {(!attentionTag || attentionIsDoneDot) && !(narrow && tone === "running") && <span data-tone={tone}>{childStatus}</span>}
+                <span>{AGENT_LABEL[engine]}{workerRole && workerRole !== "协作" ? ` · ${workerRole}` : ""}{remoteDeviceName ? ` · ${remoteDeviceName}` : ""}</span>
+                {accountBadge}
+              </span>
+            )}
+            {!narrow && detail && detail !== title && (waiting || attentionPhase === "error") && <span className="na-row-sub">{detail}</span>}
           </span>
         ) : (
           <span className="na-row-copy">
@@ -346,7 +372,9 @@ const SessionRow = memo(function SessionRow({
               <span className="na-row-bottom">
                 {attentionTag}
                 {statusChip}
-                {subline ? <span className="na-row-sub">{subline}</span> : null}
+                {subline ? (
+                  <span className={`na-row-sub${isMobileErrorLine ? " is-error-line" : showMobileWaitingLine ? " is-waiting-line" : ""}`}>{subline}</span>
+                ) : null}
               </span>
             ) : null}
           </span>
@@ -355,7 +383,7 @@ const SessionRow = memo(function SessionRow({
       {hasChildren && <button type="button" className="na-child-count" disabled={filterActive}
         aria-label={(isOpen ? "收起" : "展开") + title + "的 " + childCount + " 个子会话" + (hasChildWaiting ? "，有待处理" : "")}
         aria-expanded={isOpen} onClick={() => handlers.onToggle(sessionKey)}>
-        <span>{childCount}</span>
+        <span>{narrow ? <GitFork size={12} className="na-child-fork" aria-hidden="true" /> : null}{childCount}</span>
       </button>}
       <button type="button" className="icon-button na-more" title={`会话操作 · ${AGENT_LABEL[engine]}`} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={title + "的操作"} onClick={e => handlers.onMoreClick(sessionKey, e.currentTarget)}>{engineMark}</button>
     </div>
@@ -367,7 +395,7 @@ interface SessionListBodyProps extends SessionListProps {
   activeRef: MutableRefObject<boolean>;
   closeMenusRef: MutableRefObject<(() => void) | null>;
 }
-function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,reloadSessions,back,active,activeRef,closeMenusRef,onForkPendingChange,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListBodyProps) {
+function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,reloadSessions,back,active,activeRef,closeMenusRef,onForkPendingChange,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListBodyProps) {
   const review=useReview();
   const narrow = usePhoneWidth();
   const wbActions = review ? undefined : onWorkbenchAction;
@@ -875,6 +903,13 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       const timeText = !workerRow && depth === 0 && byTime && s.lastActivityAt > 1_000_000_000_000
         ? formatRelativeTime(s.lastActivityAt, now) : "";
       const hasChildWaiting = Boolean(counts?.waiting) || childWaitingKeys.has(s.key);
+      const mobileWaitingLine = narrow
+        ? (waitingLines?.get(s.key)
+          ?? (hasChildWaiting ? branchWaitingLineByRoot.get(s.key) : undefined)
+          ?? (view?.phase === "decide" && view.dispatch?.question ? view.dispatch.question : undefined)
+          ?? (view?.phase === "error" ? (detail ? `出错了：${detail}` : "出错了：上一轮执行出错") : undefined)
+          ?? (waiting && detail ? detail : undefined))
+        : undefined;
       return <SessionRow
         sessionKey={s.key}
         engine={s.engine}
@@ -891,6 +926,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
         workerRole={workerRole}
         childStatus={childStatus}
         summary={summary}
+        mobileWaitingLine={mobileWaitingLine}
         detail={detail}
         progress={progress}
         hasChildWaiting={hasChildWaiting}
@@ -1025,9 +1061,10 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
     if(childParentKeys.has(key)||openedChildren.has(key))return openedChildren.has(key);
     return !closed.has(key);
   },[childParentKeys,openedChildren,closed]);
-  const { childWaitingKeys, branchWaitingKeys } = useMemo(() => {
+  const { childWaitingKeys, branchWaitingKeys, branchWaitingLineByRoot } = useMemo(() => {
     const childWaiting = new Set<CliSessionKey>();
     const branchWaiting = new Set<CliSessionKey>();
+    const branchWaitingLine = new Map<CliSessionKey, string>();
     for (const s of allListedSessions) {
       const asked = pending?.get(s.key) || 0;
       const shown = askedSession(s, asked);
@@ -1038,15 +1075,17 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
       const needs = asked > 0 || sessionTone(shown) === "waiting" || (binding?.isActiveRun && binding.worker.status === "waiting") || Boolean(view?.counted) || leadWaiting;
       if (!needs) continue;
       branchWaiting.add(s.key);
+      const ownLine = waitingLines?.get(s.key) ?? (s.state === "waiting" ? phoneSummary(s.waitingFor) : undefined);
       const seen = new Set<CliSessionKey>([s.key]);
       for (let p = allParents.get(s.key); p && !seen.has(p); p = allParents.get(p)) {
         seen.add(p);
         childWaiting.add(p);
         branchWaiting.add(p);
+        if (ownLine && !branchWaitingLine.has(p)) branchWaitingLine.set(p, ownLine);
       }
     }
-    return { childWaitingKeys: childWaiting, branchWaitingKeys: branchWaiting };
-  }, [allListedSessions, allParents, pending, workerBinding, attention, teams, listedByKey]);
+    return { childWaitingKeys: childWaiting, branchWaitingKeys: branchWaiting, branchWaitingLineByRoot: branchWaitingLine };
+  }, [allListedSessions, allParents, pending, waitingLines, workerBinding, attention, teams, listedByKey]);
   const filterPills=useMemo(()=>(searchOpen && !archived && attention ? ATTENTION_FILTERS
     .map(item => ({ ...item, count: allListedSessions.filter(s => item.matches(attention.byKey.get(s.key)?.phase)).length }))
     .filter(item => item.count || item.id === activeFilter?.id) : []),[searchOpen,archived,attention,allListedSessions,activeFilter?.id]);
@@ -1095,6 +1134,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,timeline,tasks
   },[groups,pendingOrders]);
   const sessionContext=(s:CliSessionView)=>{
     const proj=projectOf(s,review?.checkouts?.[s.cwd]?.project);
+    if(narrow && !s.online) return proj.label;
     const parts:string[]=[proj.label];
     if(!single&&!activeDeviceId){
       const dev=deviceOf(s.deviceId);
