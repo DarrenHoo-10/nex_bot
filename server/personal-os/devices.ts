@@ -433,7 +433,14 @@ export class DeviceGateway {
       cannotUpgradeReason = live.cannotUpgradeReason ?? "当前安装方式不支持后台升级";
     }
 
-    const upgrade = this.nexbotUpgrades.get(deviceId);
+    // Legacy clients can only confirm on the PC. Never infer repair support from the error alone.
+    const reported = this.nexbotUpgrades.get(deviceId);
+    const upgrade = installKind === "windows-client" && reported?.phase === "failed"
+      && reported.error === "registry_missing_on_used_install"
+      ? { ...reported, error: reported.canRepairDefaultProfile
+        ? "安装登记不完整，请确认这台电脑使用的数据目录。"
+        : "安装登记不完整，请在这台电脑的 NexBot「设置 → 关于」中点「立即更新」确认数据目录。" }
+      : reported;
     return {
       ...(version ? { version } : {}),
       installKind,
@@ -483,7 +490,7 @@ export class DeviceGateway {
   }
   async requestNexBotUpgrade(
     deviceId: string,
-    options: { origin: string; updates: ClientUpdateSource },
+    options: { origin: string; updates: ClientUpdateSource; confirmDefaultProfileFor?: string },
   ): Promise<{ ok: boolean; alreadyCurrent?: boolean; nexbot: DeviceNexBotInfo }> {
     this.reapStaleNexBotUpgrades();
     const row = this.store.get(
@@ -503,6 +510,11 @@ export class DeviceGateway {
     }
 
     const existing = this.nexbotUpgrades.get(deviceId);
+    const repairFor = options.confirmDefaultProfileFor;
+    const staleRepair = "修复确认已失效，请刷新后重试";
+    if (repairFor && (platform !== "windows" || existing?.phase !== "failed"
+      || existing.error !== "registry_missing_on_used_install" || !existing.canRepairDefaultProfile
+      || existing.requestId !== repairFor || !existing.targetVersion)) throw new Error(staleRepair);
     if (existing && isNexBotUpgradeActive(existing.phase)) {
       return { ok: true, nexbot: this.buildNexBotInfo(deviceId, platform, this.sockets.get(deviceId)?.readyState === WebSocket.OPEN, scope.identity, options.updates.cachedManifest()) };
     }
@@ -533,6 +545,11 @@ export class DeviceGateway {
     }
     const format = updatePlatform === "windows" ? "nsis" : null;
     const offer = await options.updates.check(updatePlatform, currentVersion || "0.0.0", options.origin, format);
+    // Do not carry a decision across a replaced upgrade, expired failure or a different package.
+    if (repairFor && (live.installKind !== "windows-client" || updatePlatform !== "windows"
+      || !existing || this.nexbotUpgrades.get(deviceId) !== existing
+      || existing.previousVersion !== currentVersion || existing.targetVersion !== offer.version
+      || !existing.updatedAt || now() - existing.updatedAt > NEXBOT_UPGRADE_TERMINAL_TTL_MS)) throw new Error(staleRepair);
     if (!offer.available || !offer.version) {
       this.nexbotUpgrades.delete(deviceId);
       return {
@@ -559,6 +576,7 @@ export class DeviceGateway {
     this.nexbotUpgrades.set(deviceId, state);
     this.store.audit("device.nexbot_upgrade", "device", deviceId, {
       platform: updatePlatform,
+      ...(repairFor ? { confirmDefaultProfileFor: repairFor } : {}),
       from: currentVersion || null,
       to: offer.version,
       requestId,
@@ -566,6 +584,7 @@ export class DeviceGateway {
     ws.send(JSON.stringify({
       type: "nexbot.upgrade",
       requestId,
+      ...(repairFor ? { confirmDefaultProfileFor: repairFor } : {}),
       targetVersion: offer.version,
     }));
     this.changed();
@@ -1315,6 +1334,9 @@ export class DeviceGateway {
           this.nexbotUpgrades.set(deviceId, {
             ...current,
             ...parsed,
+            canRepairDefaultProfile: parsed.canRepairDefaultProfile && current?.phase === "installing"
+              && current.requestId === parsed.requestId && current.targetVersion === parsed.targetVersion
+              && this.nexbotInfos.get(deviceId)?.installKind === "windows-client" ? true : undefined,
             requestId: parsed.requestId ?? current?.requestId,
             previousVersion: parsed.previousVersion ?? current?.previousVersion,
             targetVersion: parsed.targetVersion ?? current?.targetVersion,

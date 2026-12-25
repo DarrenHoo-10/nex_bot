@@ -499,7 +499,7 @@ export interface DeviceNodeRuntimeOptions {
   nexbot?: DeviceNexBotReportedInfo | (() => DeviceNexBotReportedInfo | undefined);
   /** Optional handler invoked when Core requests a remote background NexBot upgrade on this device. */
   onNexBotUpgrade?: (
-    request: { requestId: string; targetVersion?: string },
+    request: { requestId: string; targetVersion?: string; confirmDefaultProfileFor?: string },
     report: (status: Omit<DeviceNexBotUpgradeState, "requestId" | "updatedAt">) => void,
   ) => Promise<void> | void;
   /** Desktop native keep-awake / wake / lock-state helper (off by default for Core built-in, Linux, and fixtures). */
@@ -2175,7 +2175,14 @@ export class DeviceNode {
           updatedAt: now(),
         });
       };
-      void Promise.resolve(this.onNexBotUpgrade({ requestId, targetVersion }, report)).catch((err: unknown) => {
+      const repairFor = event.confirmDefaultProfileFor;
+      if (repairFor !== undefined && (typeof repairFor !== "string" || !repairFor || repairFor.length > 100)) {
+        report({ phase: "failed", error: "无效的修复确认" });
+        return;
+      }
+      void Promise.resolve(this.onNexBotUpgrade({
+        requestId, targetVersion, ...(repairFor ? { confirmDefaultProfileFor: repairFor } : {}),
+      }, report)).catch((err: unknown) => {
         report({
           phase: "failed",
           ...(targetVersion ? { targetVersion } : {}),

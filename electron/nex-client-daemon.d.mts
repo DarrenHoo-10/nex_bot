@@ -101,6 +101,12 @@ export function registerInstallProfile(options: {
   lockTimeoutMs?: number;
 }): void;
 
+export function canRepairDefaultInstallProfile(options: {
+  installDir: string;
+  profileDir: string;
+  localAppData?: string;
+}): boolean;
+
 export function repairDefaultInstallProfile(options: {
   installDir: string;
   profileDir: string;
