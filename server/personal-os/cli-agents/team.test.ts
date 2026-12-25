@@ -4218,6 +4218,10 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const steerOk = await dev.teamCall(leadRef, "send", { worker: "agy-1", mode: "steer", body: "立刻改为策略 B" });
     expect(steerOk).toMatchObject({ ok: true, data: { mode: "steer", delivered: true } });
     expect(dev.steeredTexts.some((entry) => entry.ref === workerRef && entry.text.includes("立刻改为策略 B"))).toBe(true);
+    const steered = f.app.store.get("SELECT seq,payload_json FROM cli_team_mail WHERE run_id=? AND delivery_request_id LIKE 'team-steer:%'", runId)!;
+    expect(Number(steered.seq)).toBeGreaterThan(0);
+    // Every reader parses this column as plain JSON.
+    expect(JSON.parse(String(steered.payload_json))).toBeTypeOf("object");
     expect(f.app.store.get("SELECT status, hold_reason FROM cli_team_mail WHERE id=?", String(steerOk.data.mailId)))
       .toEqual({ status: "delivered", hold_reason: null });
 

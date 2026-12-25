@@ -3770,15 +3770,16 @@ export class CliAgentTeamScheduler {
     try {
       // Stage a queued mail row while delivering so an oversized steer pointer can still resolve via `nex inbox`,
       // and delete it immediately if steer is rejected so nothing is ever silently queued.
-      this.store.insert("cli_team_mail", {
+      this.store.transaction(() => this.store.insert("cli_team_mail", {
         id: mailId,
         run_id: runId,
+        seq: Number(this.store.get("SELECT COALESCE(MAX(seq), 0) s FROM cli_team_mail WHERE run_id=?", runId)?.s ?? 0) + 1,
         sender: "lead",
         recipient,
         type: "message",
         subject,
         body: this.store.encrypt(body),
-        payload_json: this.store.encrypt(JSON.stringify(payload)),
+        payload_json: JSON.stringify(payload),
         reply_to: null,
         status: "queued",
         hold_reason: null,
@@ -3787,7 +3788,7 @@ export class CliAgentTeamScheduler {
         created_at: ts,
         delivered_at: null,
         read_at: null,
-      });
+      }));
       const mailRow = this.store.get("SELECT * FROM cli_team_mail WHERE id=?", mailId)!;
       const delivery = this.formatDelivery(run, session, [mailRow], false);
       const submitted = await this.workbench.submit(`team:${runId}:worker`, targetKey, {
