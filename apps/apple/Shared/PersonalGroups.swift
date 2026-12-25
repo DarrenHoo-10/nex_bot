@@ -2,66 +2,6 @@ import SwiftUI
 import Observation
 import NexClientKit
 
-struct NativeGroupRules: Codable, Equatable, Sendable {
-    var instructions = ""
-    var minimum = 0.7
-    var margin = 0.1
-    var history = 8
-
-    var json: JSONValue {
-        .object(["instructions": .string(instructions), "minimum": .number(minimum),
-                 "margin": .number(margin), "history": .number(Double(history))])
-    }
-}
-
-struct NativeGroup: Decodable, Identifiable, Equatable, Sendable {
-    let id, name, preview: String
-    let memberIds, managerIds: [String]
-    let rules: NativeGroupRules
-    let version, readSeq, unread: Int
-    let archived, inheritsRules: Bool
-    /// The Bot that answers when nobody is mentioned. An older Core leaves it out.
-    let leadId: String?
-}
-
-struct NativeGroupFile: Decodable, Identifiable, Equatable, Sendable {
-    let id, name: String
-    let size: Int
-}
-
-struct NativeGroupMessage: Decodable, Identifiable, Equatable, Sendable {
-    let id, author, content, route, note: String
-    let seq: Int
-    let senderId, quoteId: String?
-    let mentions: [String]
-    let files: [NativeGroupFile]
-    let createdAt: Double?
-
-    /// The same message with only the words being answered, for the quote line.
-    func quoting(_ text: String) -> Self {
-        Self(id: id, author: author, content: text, route: route, note: note, seq: seq, senderId: senderId, quoteId: quoteId, mentions: mentions, files: files, createdAt: createdAt)
-    }
-
-    var date: Date? { createdAt.flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil } }
-}
-
-struct NativeGroupDelivery: Decodable, Identifiable, Equatable, Sendable {
-    let id, rootId, botId, messageId, status, stage, detail: String
-    var working: Bool { status == "queued" || status == "running" }
-    var open: Bool { working || ["paused", "needs_reconciliation", "awaiting_approval", "waiting"].contains(status) }
-}
-
-/// The lead wants to put Agents to work here, and external Bots that read this group make it the owner's call.
-struct NativeGroupConsent: Decodable, Equatable, Sendable { let botId: String; let externalIds: [String] }
-
-struct NativeGroupHistory: Decodable, Equatable, Sendable {
-    let group: NativeGroup
-    var messages: [NativeGroupMessage]
-    let deliveries: [NativeGroupDelivery]
-    let manualOnly, hasMore: Bool
-    let dispatchConsent: NativeGroupConsent?
-}
-
 struct NativeGroupTarget: Identifiable {
     let id: String
     var seq: Int?
@@ -309,6 +249,7 @@ struct NativeGroupEditor: View {
     @State private var name: String
     @State private var members: [String]
     @State private var managers: [String]
+    @State private var angles: [String: String]
     @State private var chosenLead: String?
     @State private var mutation = NativeGroupMutation()
     @State private var busy = false
@@ -322,6 +263,7 @@ struct NativeGroupEditor: View {
         _name = State(initialValue: group?.name ?? "")
         _members = State(initialValue: group?.memberIds ?? [])
         _managers = State(initialValue: group?.managerIds ?? [])
+        _angles = State(initialValue: group?.rules.angles ?? [:])
         _chosenLead = State(initialValue: group?.leadId)
     }
 
@@ -360,6 +302,8 @@ struct NativeGroupEditor: View {
                 ForEach(workspace.bots) { bot in
                     GroupMemberRosterRow(
                         bot: bot,
+                        angles: $angles,
+                        canEditAngle: group?.rules.supportsDiscussion ?? true,
                         appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                         selected: members.contains(bot.id),
                         isLead: lead == bot.id,
@@ -382,7 +326,9 @@ struct NativeGroupEditor: View {
                     "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)),
                 ]
                 if let lead { fields["leadId"] = .string(lead) }
-                if group == nil { fields["rules"] = .null }
+                if let patch = NativeGroupRules.changes(members: members, angles: angles, original: group?.rules.angles ?? [:]) {
+                    fields["rules"] = patch
+                } else if group == nil { fields["rules"] = .null }
                 change(group == nil ? "create" : "update", fields)
             }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             groupActions

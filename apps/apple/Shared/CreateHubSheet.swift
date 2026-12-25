@@ -42,6 +42,7 @@ struct CreateHubSheet: View {
     @State private var groupName = ""
     @State private var members: [String] = []
     @State private var managers: [String] = []
+    @State private var angles: [String: String] = [:]
     @State private var groupMutation = NativeGroupMutation()
     // Shared status
     @State private var saving = false
@@ -633,6 +634,7 @@ struct CreateHubSheet: View {
                         ForEach(workspace.bots) { bot in
                             GroupMemberRosterRow(
                                 bot: bot,
+                                angles: $angles,
                                 appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                                 selected: members.contains(bot.id),
                                 isManager: members.contains(bot.id) && managers.contains(bot.id),
@@ -770,7 +772,7 @@ struct CreateHubSheet: View {
             "name": .string(String(trimmed.prefix(100))),
             "memberIds": .array(members.map(JSONValue.string)),
             "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)),
-            "rules": .null,
+            "rules": NativeGroupRules.changes(members: members, angles: angles) ?? .null,
         ]
         let request = groupMutation.body("create", fields)
         do {
@@ -786,6 +788,9 @@ struct CreateHubSheet: View {
 /// Shared unified member + inline admin shield row used by CreateHubSheet and NativeGroupEditor.
 struct GroupMemberRosterRow: View {
     let bot: Bot
+    @Binding var angles: [String: String]
+    var canEditAngle = true
+    @FocusState private var editingAngle: Bool
     let appearance: AgentAppearance
     let selected: Bool
     var isLead = false
@@ -796,7 +801,42 @@ struct GroupMemberRosterRow: View {
     let onToggleManager: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 2) {
+            member
+            if selected && canEditAngle { angleField.padding(.leading, 30) }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var angleField: some View {
+        let example = bot.groupAngle
+        let angle = Binding(get: { angles[bot.id] ?? "" }, set: { angles[bot.id] = NativeGroupRules.limitAngle($0) })
+        return VStack(alignment: .leading, spacing: 4) {
+            TextField(example.isEmpty ? "从哪个角度看" : example, text: angle)
+                .focused($editingAngle)
+                .textFieldStyle(.plain)
+                .font(Theme.font(14)).lineLimit(1)
+                .padding(.horizontal, 10).frame(minHeight: 36)
+                .background(Theme.inset, in: RoundedRectangle(cornerRadius: 10))
+                .chatHitTarget()
+                .accessibilityLabel("\(bot.name) 从哪个角度看")
+            if editingAngle && angle.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                CollaborationFlow {
+                    ForEach(NativeGroupRules.angleIdeas, id: \.self) { idea in
+                        Button { angle.wrappedValue = idea } label: {
+                            Text(idea).font(Theme.font(13)).foregroundStyle(Theme.foreground)
+                                .padding(.horizontal, 10).padding(.vertical, 7)
+                                .background(Theme.brandSoft, in: Capsule()).chatHitTarget()
+                        }.buttonStyle(TonePressStyle(.button))
+                    }
+                }
+            }
+        }
+        .disabled(disabled)
+    }
+
+    private var member: some View {
+        HStack(spacing: 8) {
             Button(action: onToggleMember) {
                 HStack(spacing: 10) {
                     ZStack {
@@ -831,16 +871,7 @@ struct GroupMemberRosterRow: View {
                     .accessibilityLabel(isManager ? "取消\(bot.name)管理员权限" : "设为管理员")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            selected ? Theme.brand.opacity(0.06) : Theme.secondary.opacity(0.55),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(selected ? Theme.brand.opacity(0.42) : Theme.border, lineWidth: 1)
-        )
+        .frame(minHeight: 44)
     }
 
     private func chip(_ title: String, symbol: String? = nil, on: Bool, action: @escaping () -> Void) -> some View {
@@ -853,7 +884,7 @@ struct GroupMemberRosterRow: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(on ? Theme.primary : Theme.wash, in: Capsule())
-            .contentShape(Capsule())
+            .chatHitTarget()
         }
         .buttonStyle(.plain)
         .disabled(disabled)
