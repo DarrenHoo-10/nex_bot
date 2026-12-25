@@ -676,7 +676,7 @@ export function AgentDesktop() {
   const [photoTrayOpen, setPhotoTrayOpen] = useState(false);
   const [draftPreview, setDraftPreview] = useState<{ src: string; label: string; kind: "image" | "video" }>();
   const [computerPreview, setComputerPreview] = useState<ActiveComputerTaskTarget | null>(null);
-  const [cliSessionTarget, setCliSessionTarget] = useState<{ key: CliSessionKey; nonce: number } | null>(null);
+  const [cliSessionTarget, setCliSessionTarget] = useState<{ key: CliSessionKey; nonce: number; fromNotification?: boolean } | null>(null);
   const attachmentDrafts = useRef(new Map<string, Attachment[]>()), pendingDrafts = useRef(new Map<string, PendingUpload[]>()), fileInput = useRef<HTMLInputElement>(null), imageInput = useRef<HTMLInputElement>(null);
   const uploadRef = useRef<(files: FileList | readonly File[] | null) => Promise<void>>(async () => {});
   const uploading = pending.length > 0;
@@ -918,6 +918,8 @@ export function AgentDesktop() {
   const prevChatVisible = useRef(false);
   const prevChatKey = useRef(draftKey);
   const reloadOnEntry = useRef<(() => void) | undefined>(undefined);
+  const latestEntry = useRef<{ key: string; started: boolean } | undefined>(undefined);
+  const [latestEntryRevision, setLatestEntryRevision] = useState(0);
   const [chatEntrySeq, setChatEntrySeq] = useState(0);
   const section = page === "settings" || page === "library" ? page : page === "cli" ? "sessions" : page === "todo" || jobView ? "tasks"
     : (detail && tab === "settings") || (modelChooserOpen && !modelReady) ? "chat-settings" : detail ? "work" : "chat";
@@ -1071,6 +1073,13 @@ export function AgentDesktop() {
     return replies;
   }, [messages]);
   const selected = useRef(botId), pageRef = useRef(page), scroll = useRef<HTMLDivElement>(null), transcriptInner = useRef<HTMLDivElement>(null), composerRef = useRef<HTMLTextAreaElement>(null), serial = useRef(0);
+  const requestLatestEntry = useCallback((key: string) => {
+    // Reopening the same chat may not change any navigation state. Invalidate
+    // reads from before the tap without dropping the visible conversation or draft.
+    serial.current++;
+    latestEntry.current = { key, started: false };
+    setLatestEntryRevision(value => value + 1);
+  }, []);
   const botsRef = useRef<RecordRow[]>([]);
   botsRef.current = state?.bots ?? [];
   const topicsRef = useRef<FinanceTopic[]>([]);
@@ -1124,9 +1133,11 @@ export function AgentDesktop() {
       if (!targetBot) return;
       const openTargetBot = () => {
         guardLibraryLeave(() => {
+          requestLatestEntry(targetBot);
           historyTarget.current = undefined;
+          scrolledTarget.current = "";
           setFocusedMessage("");
-          loaded.current = undefined;
+          setJobView(undefined);
           setTopicId(undefined);
           setMeSheetOpen(false);
           setDialog(null);
@@ -1169,7 +1180,7 @@ export function AgentDesktop() {
           setPreview(undefined);
           setDetail(false);
           setSidebarOpen(false);
-          setCliSessionTarget((current) => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1 }));
+          setCliSessionTarget((current) => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1, fromNotification: true }));
           changePage("cli");
         });
       };
@@ -1213,7 +1224,7 @@ export function AgentDesktop() {
       window.removeEventListener("nex-android-cli-session", selectCliSession);
       window.removeEventListener("nex-download-error", downloadError);
     };
-  }, [dialog, preview, detail, page, sidebarOpen, directorySearchOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen, guardLibraryLeave, cancelBotNotification, agentSection]);
+  }, [dialog, preview, detail, page, sidebarOpen, directorySearchOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen, guardLibraryLeave, cancelBotNotification, agentSection, requestLatestEntry]);
   useEffect(() => {
     if (desktop?.platform !== "android") return;
     syncAndroidCliNotifyPreference();
@@ -1478,9 +1489,15 @@ export function AgentDesktop() {
       }
       return snapshot;
     };
-    const [next, initialTopicList] = await Promise.all([
+    const latest = !target && !conversation && !deferChat && chatVisible && latestEntry.current?.key === draftKey
+      ? latestEntry.current : undefined;
+    if (latest) latest.started = true;
+    // Read the tail alongside state, even if the previous read said we were up to date.
+    // Only publish after validating workspace, generation and the server's latest seq.
+    const [next, initialTopicList, latestPage] = await Promise.all([
       readWorkspace(),
       wantsTopics && topicMode ? api<{topics:FinanceTopic[]}>(`agents/topics?${topicQuery}`, undefined, signal).catch((error:Error)=>({topics:[],error})) : undefined,
+      latest ? api<HistoryFeed>(historyWindowPath(current, undefined, latestCursor()), undefined, signal).catch(() => undefined) : undefined,
     ]);
     if (!valid()) return;
     const currentSync = historySync.current ?? publishedSync.current;
@@ -1548,10 +1565,10 @@ export function AgentDesktop() {
       // disappear a network round trip before the final reply arrives.
       const cacheKey = `history:${draftKey}`;
       const available = !target ? (loaded.current?.key === draftKey ? loaded.current : localHistory.current.get(draftKey)) : undefined;
-      const persisted = !available && !target ? await readLocalCache<HistoryWindow>(persistedScope, cacheKey, true) : undefined;
+      const persisted = !available && !target && !latest ? await readLocalCache<HistoryWindow>(persistedScope, cacheKey, true) : undefined;
       if (!valid()) return;
       const cached = available ?? persisted;
-      const same = canAppendHistory(cached, draftKey, next);
+      const same = !latest && canAppendHistory(cached, draftKey, next);
       const refreshFrom = same ? cached.refreshFrom : undefined;
       let history = !same ? [] : refreshFrom === undefined ? cached.messages : cached.messages.filter(row => Number(row.seq) < refreshFrom);
       // A reconnect can miss reply deltas even when there were no durable writes.
@@ -1569,7 +1586,10 @@ export function AgentDesktop() {
       const liveCatchUp = (forceHistory || (chatInViewRef.current && streamDirty))
         && (streamDirty || next.tasks.some(task => task.bot_id === current && task.origin === "owner" && !terminal.includes(str(task.status))));
       try {
-        if (!same || cached.incomplete || refreshFrom !== undefined || cached.sync.bootId !== next.sync.bootId
+        if (latestPage && sameHistory(latestPage.sync, next.sync)
+          && Number(latestPage.messages.at(-1)?.seq ?? 0) >= (next.historySeq ?? 0)
+          && !isOlderSync(latestPage.sync, next.sync)) feed = latestPage;
+        else if (!same || cached.incomplete || refreshFrom !== undefined || cached.sync.bootId !== next.sync.bootId
           || target || feedAfterAccept || advanced || liveCatchUp) feed = await loadPage(cursor);
       }
       catch (failure) {
@@ -1602,6 +1622,7 @@ export function AgentDesktop() {
         feed = await loadPage(afterMessage(history.at(-1)));
       }
       if (!valid()) return;
+      if (latest && latestEntry.current === latest) latestEntry.current = undefined;
       // Resolve earliest unread jump target BEFORE markRead advances read_seq.
       let pendingJump: { key: string; kind: UnreadJumpTarget["kind"]; id: string } | undefined;
       if (!target) {
@@ -2037,10 +2058,13 @@ export function AgentDesktop() {
       return !lastEvent || !current || !sameHistory(current, lastEvent) || current.cursor < lastEvent.cursor
         || (current.revision ?? -1) < (lastEvent.revision ?? 0) || lastEvent.revision === undefined;
     };
+    let drainGeneration = 0;
     const drain = async () => {
       // Electron can start its workspace with a hidden document. Let that
       // first snapshot unlock the shell, then pause background refreshes.
-      if (running || scope.signal.aborted || (publishedSync.current && document.visibilityState === "hidden")) return;
+      const priority = latestEntry.current?.key === draftKey && !latestEntry.current.started && chatInViewRef.current;
+      if ((running && !priority) || scope.signal.aborted || (publishedSync.current && document.visibilityState === "hidden")) return;
+      const generation = ++drainGeneration;
       running = true;
       try {
         while (stale && !scope.signal.aborted) {
@@ -2049,12 +2073,14 @@ export function AgentDesktop() {
           try { await reload(force, scope.signal); }
           catch (error) { if (!scope.signal.aborted) {
             // No answer, or a gateway error: the account says it is reconnecting until a refresh succeeds.
+            if (generation !== drainGeneration) return;
             const code = (error as { status?: number }).status;
             if (!code || code >= 502) { linkDownRef.current = true; setLinkDown(true); }
             setError(userErrorText(error, "操作失败")); setHistoryLoading(false); } }
+          if (generation !== drainGeneration) return;
           if (!forceHistory && !needed()) stale = false;
         }
-      } finally { running = false; }
+      } finally { if (generation === drainGeneration) running = false; }
     };
     const refresh = (force = false) => {
       stale = true; forceHistory ||= force;
@@ -2215,7 +2241,10 @@ export function AgentDesktop() {
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
     setShowScrollPill(false);
-    if (historyTarget.current) {
+    if (latestEntry.current?.key === targetKey) {
+      unreadEntry.current = { key: targetKey, state: "done", readSeq: 0, mainUnread: 0, topicUnread: 0 };
+      stickToBottom.current = true;
+    } else if (historyTarget.current) {
       unreadEntry.current = { key: targetKey, state: "done", readSeq: 0, mainUnread: 0, topicUnread: 0 };
       stickToBottom.current = false;
     } else if (targetConversation) {
@@ -2241,6 +2270,8 @@ export function AgentDesktop() {
   useLayoutEffect(() => {
     const switched = loadedBot.current !== draftKey;
     loadedBot.current = draftKey;
+    if (latestEntry.current?.key !== draftKey || !chatVisible || historyTarget.current) latestEntry.current = undefined;
+    if (!switched && latestEntry.current && !latestEntry.current.started) armChatEntry(botId, conversation, draftKey);
     if (switched) {
       const entry = historyTarget.current ? undefined : localHistory.current.get(draftKey);
       const cached = entry && historySync.current && sameDurableHistory(entry.sync, historySync.current) ? entry : undefined;
@@ -2263,7 +2294,7 @@ export function AgentDesktop() {
       setDraftPreview(undefined);
     }
     if (botId && switched) setHistoryLoading(!loaded.current);
-  }, [botId, conversation, draftKey, armChatEntry, clearStreaming]);
+  }, [botId, conversation, draftKey, armChatEntry, clearStreaming, latestEntryRevision, chatVisible]);
   const prevRevealActive = useRef(chatStreamingActive);
   useLayoutEffect(() => {
     const wasActive = prevRevealActive.current;
@@ -2292,6 +2323,10 @@ export function AgentDesktop() {
     prevChatStreamingView.current = chatStreamingActive;
     prevChatVisible.current = chatVisible;
     if (!botId) return;
+    if (chatInView && latestEntry.current?.key === draftKey) {
+      if (!latestEntry.current.started) reloadOnEntry.current?.();
+      return;
+    }
     const streamDirty = isStreamDirty(draftKey);
     if (entered) {
       const currentEntry = unreadEntry.current;
@@ -2304,7 +2339,7 @@ export function AgentDesktop() {
     } else if (enteredView && streamDirty) {
       void reload(true).catch(() => {});
     }
-  }, [chatInView, chatStreamingActive, chatVisible, botId, conversation, draftKey, armChatEntry, reload, isStreamDirty]);
+  }, [chatInView, chatStreamingActive, chatVisible, botId, conversation, draftKey, armChatEntry, reload, isStreamDirty, latestEntryRevision]);
   useEffect(() => {
     if (page !== "library" || desktop || window.matchMedia("(min-width: 721px)").matches) return;
     // One opaque history entry for mobile browsers, never the book, query or source.
@@ -2412,11 +2447,10 @@ export function AgentDesktop() {
   const askHandlers = useRef({ answerAsk, connectAsk });
   askHandlers.current = { answerAsk, connectAsk };
   const askActions = useMemo<AskActions>(() => ({ answer: (text, card) => askHandlers.current.answerAsk(text, card), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
-  const sendMessage = (overrideAttachments?: Attachment[]) => {
-    const sendAttachments = overrideAttachments ?? attachments;
-    const isUploadingNow = overrideAttachments ? (pendingDrafts.current.get(draftKey)?.length ?? 0) > 0 : uploading;
+  const send = (event: FormEvent) => {
+    event.preventDefault();
     const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), savedNotes = notes, bodyWithNotes = [raw, ...formatNotesForSend(savedNotes)].filter(Boolean).join("\n\n"), target = botId;
-    if ((!bodyWithNotes && !sendAttachments.length) || dictating || busy || isUploadingNow || modelSelection.isSaving() || !bot) return;
+    if ((!bodyWithNotes && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
     if (replyJob) {
       sendJobReply(bodyWithNotes, currentDraft, pasteCards, savedNotes, target, draftKey, replyJob);
@@ -2426,7 +2460,7 @@ export function AgentDesktop() {
     const originKey = draftKey;
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => !isExternalGroupTopic(t) && t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
     const prefix = quote ? quotePrefix(quote) : "";
-    const content = prefix + bodyWithNotes, attachmentIds = sendAttachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, content, attachmentIds]);
+    const content = prefix + bodyWithNotes, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([originKey, replyConversation, content, attachmentIds]);
     const existingRetry = retries.current.get(originKey);
     const retryEntry = existingRetry && existingRetry.botId === target && existingRetry.text === requestKey
       ? existingRetry
@@ -2447,8 +2481,8 @@ export function AgentDesktop() {
     if (destination.current === originKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setNotes([]); setQuote(undefined); }
     if (keepFocus) composerRef.current?.focus({ preventScroll: true });
     setSendingBotId(target);
-    const fileLinks = sendAttachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
-    const optimisticMedia: MessageImage[] = sendAttachments
+    const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
+    const optimisticMedia: MessageImage[] = attachments
       .filter((file): file is Attachment & { previewUrl: string; mediaKind: "image" | "video" } => Boolean(file.mediaKind && file.previewUrl))
       .map((file) => ({
         id: file.id,
@@ -2514,10 +2548,6 @@ export function AgentDesktop() {
       }
     });
   };
-  const send = (event: FormEvent) => {
-    event.preventDefault();
-    sendMessage();
-  };
   useEffect(() => { setPhotoTrayOpen(false); }, [draftKey, page, replyJob]);
   const openPhotoPicker = () => {
     if (replyJob) {
@@ -2531,20 +2561,12 @@ export function AgentDesktop() {
     }
     imageInput.current?.click();
   };
-  const uploadAndSendPhotos = async (files: File[]) => {
-    if (!files.length) return;
+  const attachPhotos = (files: File[]) => {
     if (replyJob) {
       setError("回复后台任务时不能附带文件");
       return;
     }
-    const target = draftKey;
-    await upload(files);
-    if (destination.current !== target) return;
-    if ((pendingDrafts.current.get(target)?.length ?? 0) > 0) return;
-    const latestAttachments = attachmentDrafts.current.get(target) ?? [];
-    if (latestAttachments.length > 0 && !dictating && !busy && !modelSelection.isSaving() && modelReady && bot) {
-      sendMessage(latestAttachments);
-    }
+    return upload(files);
   };
   /** A reply to a background job: no attachments, the job gets it as input; the draft comes back to the originating conversation if Core refuses it and the composer was not repurposed. */
   const sendJobReply = (
@@ -2877,12 +2899,15 @@ export function AgentDesktop() {
   const select = useCallback((target: string) => {
     guardLibraryLeave(() => {
       const hadHistoryTarget = !!historyTarget.current;
+      const bot = botsRef.current.find(row => row.id === target);
+      const latest = isMobile && bot && bot.chat_mode !== "topics" && !Number(bot.topic_count);
       setTopicId(undefined);
-      if (hadHistoryTarget && target === selected.current) latestMessages();
+      if (latest) requestLatestEntry(target);
+      else if (hadHistoryTarget && target === selected.current) latestMessages();
       historyTarget.current = undefined;
       scrolledTarget.current = "";
       setFocusedMessage("");
-      if (target === selected.current && !hadHistoryTarget && !conversation && pageRef.current === "agent" && !jobView) {
+      if (!latest && target === selected.current && !hadHistoryTarget && !conversation && pageRef.current === "agent" && !jobView) {
         armChatEntry(target, undefined, target);
       }
       setJobView(undefined);
@@ -2892,7 +2917,7 @@ export function AgentDesktop() {
       setExternalDeviceMenu(null);
       setError("");
     });
-  }, [latestMessages, conversation, jobView, armChatEntry, guardLibraryLeave]);
+  }, [latestMessages, conversation, jobView, armChatEntry, guardLibraryLeave, isMobile, requestLatestEntry]);
   const assistantAction = useCallback((id: string, action: "reset_memory" | "delete") => setDialog(<AssistantActionDialog botId={id} action={action} updated={reload} close={closeDialog}/>), [reload, closeDialog]);
   const editAvatar = () => { if (bot && state) setDialog(<AvatarPicker bot={bot} firstId={firstCreatedBotId(state.bots)} onChange={async () => { await reload(); }} close={closeDialog}/>); };
   const editBot = (existing?: RecordRow) => existing ? setDialog(<Editor title="助手身份" onClose={closeDialog} fields={[{ name: "name", label: "名字", value: str(existing?.name), required: true }, { name: "instructions", label: "补充身份、职责与沟通方式（选填）", value: str(existing?.instructions), multiline: true, hint: "名字也是身份的一部分，留空也可以。修改后，其他助手会自动获取最新资料。" }]} onSubmit={(data) => run(async () => { await api("bots/update", { ...data, id: existing.id, version: existing.version }); closeDialog(); })}/>)
@@ -3800,7 +3825,7 @@ export function AgentDesktop() {
             <PhotoTray
               maxCount={Math.max(0, 5 - attachments.length - pending.length)}
               disabled={busy || !connected || !bot || uploading}
-              onSendFiles={uploadAndSendPhotos}
+              onConfirm={attachPhotos}
               onError={setError}
               onClose={() => setPhotoTrayOpen(false)}
             />

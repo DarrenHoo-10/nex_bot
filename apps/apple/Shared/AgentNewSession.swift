@@ -2396,17 +2396,14 @@ struct AgentNewSessionPage: View {
             InlinePhotoTray(
                 maxCount: max(0, ChatAttachment.maxCount - images.count),
                 disabled: blocker != nil,
-                onSend: { picked in
-                    var added = false
+                onConfirm: { picked in
                     for photo in picked {
                         guard images.count < ChatAttachment.maxCount else {
                             imageError = "最多添加 5 张图片"
                             break
                         }
                         images.append(.init(name: photo.name, data: photo.data))
-                        added = true
                     }
-                    if added && canStart { start() }
                 },
                 onError: { imageError = $0 },
                 onClose: { showPhotoTray = false }

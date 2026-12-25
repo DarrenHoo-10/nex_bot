@@ -8466,9 +8466,7 @@ private struct AgentComposer: View {
                     InlinePhotoTray(
                         maxCount: max(0, ChatAttachment.maxCount - images.count),
                         disabled: sending || state.hasCompact,
-                        onSend: { picked in
-                            appendAndSendPickedPhotos(picked)
-                        },
+                        onConfirm: appendPickedPhotos,
                         onError: { setSessionError($0, for: session.key) },
                         onClose: { showPhotoTray = false }
                     )
@@ -9425,7 +9423,7 @@ private struct AgentComposer: View {
     }
 
     #if os(iOS)
-    private func appendAndSendPickedPhotos(_ picked: [InlinePickedPhoto]) {
+    private func appendPickedPhotos(_ picked: [InlinePickedPhoto]) {
         guard !picked.isEmpty else { return }
         var added = false
         for photo in picked {
@@ -9438,7 +9436,6 @@ private struct AgentComposer: View {
         }
         if added {
             publishLocalDraftSnapshot()
-            triggerSend()
         }
     }
     #endif

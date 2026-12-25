@@ -183,7 +183,7 @@ internal object PhotoTrayBridge {
         // HEIC and the like are not read as a picture by Core: an original keeps its size and becomes a JPEG.
         if (original && sourceMime.lowercase() in UPLOADABLE_MIMES) {
             val raw = readBounded(context, uri, MAX_IMAGE_BYTES)
-                ?: throw IllegalStateException("原图超过 5 MB，请取消勾选原图后发送")
+                ?: throw IllegalStateException("原图超过 5 MB，请取消勾选原图后重试")
             check(raw.isNotEmpty()) { "图片内容为空" }
             return JSONObject()
                 .put("name", ensureExtension(displayName, sourceMime))
@@ -214,7 +214,7 @@ internal object PhotoTrayBridge {
             bitmap.recycle()
         }
         check(compressed.isNotEmpty() && compressed.size <= MAX_IMAGE_BYTES) {
-            if (original) "原图超过 5 MB，请取消勾选原图后发送" else "图片超过 5 MB，请选择更小的图片"
+            if (original) "原图超过 5 MB，请取消勾选原图后重试" else "图片超过 5 MB，请选择更小的图片"
         }
         val baseName = displayName.substringBeforeLast('.', displayName).ifBlank { "照片" }
         return JSONObject()

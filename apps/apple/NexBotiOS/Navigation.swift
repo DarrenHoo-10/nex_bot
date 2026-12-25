@@ -148,9 +148,10 @@ final class Navigation {
             }) {
                 if target != nil {
                     closeTopic(botID: id)
-                    workspace.showLatest(botID: id)
+                    workspace.openLatestChat(botID: id)
+                } else {
+                    workspace.select(id)
                 }
-                workspace.select(id)
                 openChat(id, clearTopic: target != nil)
             }
         case .agent:
