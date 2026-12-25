@@ -104,17 +104,41 @@ public struct LibraryBook: Decodable, Sendable, Identifiable {
     public let kind, preview: String?
 }
 
-/// The group chats an assistant is in, and which of them may use one document.
-public struct LibraryShares: Decodable, Sendable {
-    public struct Group: Decodable, Sendable, Identifiable {
-        public let appId, chatId, name, assistant: String
-        public let shared: Bool
-        public var id: String { "\(appId):\(chatId)" }
+/// Document visibility tier: L1 everyone (incl. group chats), L2 internal (incl. group chats), L3 owner-only.
+public enum DocumentAccessLevel: String, Codable, CaseIterable, Sendable, Identifiable {
+    case l1 = "L1"
+    case l2 = "L2"
+    case l3 = "L3"
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .l1: return "L1 公开"
+        case .l2: return "L2 内部"
+        case .l3: return "L3 仅自己"
+        }
     }
+    public var detail: String {
+        switch self {
+        case .l1: return "对所有人开放"
+        case .l2: return "对内部与群聊开放"
+        case .l3: return "仅对自己开放"
+        }
+    }
+    public var rank: Int {
+        switch self {
+        case .l1: return 2
+        case .l2: return 1
+        case .l3: return 0
+        }
+    }
+}
+
+/// Access tier of a memory document.
+public struct LibraryShares: Decodable, Sendable {
     public let documentId, title: String
-    /// What makes the document sensitive; opening it then needs a confirmation, once.
+    public let accessLevel: DocumentAccessLevel
+    /// What makes the document sensitive; broadening visibility needs an explicit confirmation in NexBot.
     public let sensitiveWords: [String]
-    public let groups: [Group]
 }
 
 public struct LibrarySource: Decodable, Sendable, Identifiable {
@@ -600,12 +624,13 @@ extension CoreClient {
     public func libraryShares(documentID: String) async throws -> LibraryShares {
         try await get("/api/memory/library/shares", query: [("documentId", documentID)])
     }
-    public func setLibraryShare(documentID: String, group: LibraryShares.Group, shared: Bool, confirmed: Bool) async throws -> LibraryShares {
+    public func setLibraryShare(documentID: String, accessLevel: DocumentAccessLevel, confirmed: Bool) async throws -> LibraryShares {
         struct Body: Encodable, Sendable {
-            let documentId, appId, chatId: String
-            let shared, confirmed: Bool
+            let documentId: String
+            let accessLevel: DocumentAccessLevel
+            let confirmed: Bool
         }
-        return try await post("/api/memory/library/shares", body: Body(documentId: documentID, appId: group.appId, chatId: group.chatId, shared: shared, confirmed: confirmed))
+        return try await post("/api/memory/library/shares", body: Body(documentId: documentID, accessLevel: accessLevel, confirmed: confirmed))
     }
     private struct LibraryReceipt: Decodable, Sendable { let ok: Bool }
     public func initializeLibraryReading(revision: String) async throws {

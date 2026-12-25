@@ -31,6 +31,7 @@ import {
   type SavedMatter,
 } from './memory-find.ts';
 import { Retrieval } from './retrieval.ts';
+import { embedPendingChunkLines, pendingChunkLineEmbeddings } from './document-chunks.ts';
 import { documentVisibleSql, packVector } from './retrieval-index.ts';
 import { hash, now, type CoreStore, type Row } from './store.ts';
 import { createMatterBook, matterBook } from './matter-projects.ts';
@@ -55,7 +56,9 @@ export function writeMatter(kb: WikiKnowledgeService, key: string, book: string,
     throw new Error('事项已存在或被删除');
   }
   const input = { book, targetKind: 'book' as const, requiredScope: 'workspace' as const, title, summary: conclusion, content: body, actor };
-  const { page: doc } = old ? kb.updatePageSync({ ...input, page: old.id, expectedVersion: old.version, preserveWhitespace: true }) : kb.createPageSync({ ...input, slug });
+  const { page: doc } = old
+    ? kb.updatePageSync({ ...input, page: old.id, expectedVersion: old.version, preserveWhitespace: true })
+    : kb.createPageSync({ ...input, slug, accessLevel: 'L3' });
   store.run(`INSERT INTO matter_pages(document_id,project_key,aliases_json,open,ongoing,concluded_at,turns_json,absorbed_json,auto_version,edits_json,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(document_id) DO UPDATE SET aliases_json=excluded.aliases_json,open=excluded.open,
     ongoing=excluded.ongoing,concluded_at=excluded.concluded_at,turns_json=excluded.turns_json,absorbed_json=excluded.absorbed_json,
@@ -193,6 +196,17 @@ export async function embedMatterPages(retrieval: Retrieval, current: () => bool
           doc.id, piece, cfg.model, vector.length, packVector(vector), digest);
       });
     });
+  }
+  if (valid()) {
+    const chunkPending = pendingChunkLineEmbeddings(store, cfg.model, cfg.dimensions, 512);
+    if (chunkPending.length) {
+      await embedPendingChunkLines(retrieval, cfg, chunkPending, {
+        botId: bot ? String(bot) : undefined,
+        signal,
+        expectedFingerprint: fingerprint,
+        shouldContinue: current,
+      });
+    }
   }
 }
 

@@ -560,7 +560,7 @@ it("uses the real rework boundary and retains a failed attempt without inventing
   expect(cards()[0].steps).toEqual([]);
 });
 
-it("upgrades a 136 database without losing dispatches and reopens without reapplying 137", () => {
+it("upgrades a 138 database without losing dispatches and reopens without reapplying 139", () => {
   const dir = temp(), key = randomBytes(32);
   let store = new CoreStore(dir, key, "fixture");
   const bot = store.createBot("旧单");
@@ -568,11 +568,11 @@ it("upgrades a 136 database without losing dispatches and reopens without reappl
     status: "needs_user", question: "继续吗", sent_at: 1, created_at: 1, updated_at: 1 });
   for (const column of ["question_id","options_json","answered_id","answer_text","answer_at","answer_ref","relay_json","result_at"])
     store.db.exec(`ALTER TABLE bot_cli_dispatches DROP COLUMN ${column}`);
-  store.db.exec("ALTER TABLE cli_team_workers DROP COLUMN progress_note; ALTER TABLE cli_team_workers DROP COLUMN progress_at; DELETE FROM schema_migrations WHERE version=137");
+  store.db.exec("ALTER TABLE cli_team_workers DROP COLUMN progress_note; ALTER TABLE cli_team_workers DROP COLUMN progress_at; DELETE FROM schema_migrations WHERE version=139");
   store.close();
   for (let i = 0; i < 2; i++) {
     store = new CoreStore(dir, key, "fixture");
-    expect(store.get("SELECT version FROM schema_migrations WHERE version=137")).toBeTruthy();
+    expect(store.get("SELECT version FROM schema_migrations WHERE version=139")).toBeTruthy();
     expect(store.get("SELECT question,question_id,answer_ref FROM bot_cli_dispatches WHERE id='legacy'")).toEqual({ question: "继续吗", question_id: null, answer_ref: null });
     expect(store.get("SELECT progress_note,progress_at FROM cli_team_workers")).toBeUndefined();
     store.close();
