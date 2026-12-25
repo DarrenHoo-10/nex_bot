@@ -1,4 +1,4 @@
-import type { LibraryShareGroup, LibraryShares } from '../../shared/memory-library.ts';
+import type { LibraryShareGroup, LibraryShares, LibraryShareUsage } from '../../shared/memory-library.ts';
 import { IdentityError } from './identity-provider.ts';
 import { documentShared, restrictedWords, type ChatGroup } from './memory-scope.ts';
 import { documentVisibleSql } from './retrieval-index.ts';
@@ -36,7 +36,7 @@ const hasGroups = (store: CoreStore) => !!store.get("SELECT 1 AS ok FROM sqlite_
 /** A document's grants, with every group it could be opened to: the groups of its own assistant first. */
 export function documentShares(store: CoreStore, documentId: unknown): LibraryShares {
   const doc = documentOf(store, documentId), words = wordsOf(doc);
-  const rows = hasGroups(store) ? store.all(`SELECT s.app_id,s.chat_id,s.name,b.name AS assistant,m.document_id AS shared
+  const rows = hasGroups(store) ? store.all(`SELECT s.app_id,s.chat_id,s.name,b.name AS assistant,m.document_id AS shared,m.usage
     FROM feishu_group_settings s JOIN personal_feishu_apps a ON a.app_id=s.app_id LEFT JOIN bots b ON b.id=a.bot_id
     LEFT JOIN memory_document_shares m ON m.document_id=? AND m.channel='${FEISHU}' AND m.app_id=s.app_id AND m.chat_id=s.chat_id
     WHERE s.in_group=1 OR m.document_id IS NOT NULL
@@ -45,7 +45,7 @@ export function documentShares(store: CoreStore, documentId: unknown): LibrarySh
     documentId: String(doc.id), title: String(doc.title), sensitiveWords: words,
     groups: rows.map((row): LibraryShareGroup => ({
       appId: String(row.app_id), chatId: String(row.chat_id), name: row.name ? String(row.name) : '未命名群', assistant: String(row.assistant ?? ''),
-      shared: !!row.shared,
+      shared: !!row.shared, usage: row.usage === 'phrases' ? 'phrases' : 'full',
     })),
   };
 }
@@ -71,11 +71,13 @@ export function shareNeedsConfirmation(store: CoreStore, args: Record<string, un
 
 /**
  * Opens a document to one group or closes it again; the next reply there already follows it. A document with
- * restricted content needs `confirmed`, which only NexBot itself can send.
+ * restricted content needs `confirmed`, which only NexBot itself can send. `usage` says how the group uses it; an open
+ * document keeps its own when none is given, and changing it opens nothing new.
  */
 export function setDocumentShare(store: CoreStore, data: Record<string, unknown>, via: 'app' | typeof FEISHU): LibraryShares {
   const appId = text(data.appId, 100), chatId = text(data.chatId, 100);
-  if (typeof data.shared !== 'boolean') throw new IdentityError(400, '授权选项无效');
+  if (typeof data.shared !== 'boolean' || (data.usage !== undefined && data.usage !== 'full' && data.usage !== 'phrases')) throw new IdentityError(400, '授权选项无效');
+  const usage = data.usage as LibraryShareUsage | undefined;
   return store.transaction(() => {
     const doc = documentOf(store, data.documentId), documentId = String(doc.id);
     const change = (action: string, details: Record<string, unknown>) => store.audit(action, 'memory', documentId, { channel: FEISHU, appId, chatId, via, ...details });
@@ -85,14 +87,16 @@ export function setDocumentShare(store: CoreStore, data: Record<string, unknown>
     }
     const words = wordsOf(doc), confirmed = words.length > 0 && via === 'app' && data.confirmed === true;
     assertOpenable(store, doc, { appId, chatId, via, confirmed });
-    if (store.run('INSERT OR IGNORE INTO memory_document_shares(document_id,channel,app_id,chat_id,created_at) VALUES(?,?,?,?,?)', documentId, FEISHU, appId, chatId, now()).changes) {
-      change('memory.share', confirmed ? { sensitiveWords: words } : {});
+    if (store.run('INSERT OR IGNORE INTO memory_document_shares(document_id,channel,app_id,chat_id,created_at,usage) VALUES(?,?,?,?,?,?)', documentId, FEISHU, appId, chatId, now(), usage ?? 'full').changes) {
+      change('memory.share', { usage: usage ?? 'full', ...(confirmed ? { sensitiveWords: words } : {}) });
+    } else if (usage && store.run('UPDATE memory_document_shares SET usage=? WHERE document_id=? AND channel=? AND app_id=? AND chat_id=? AND usage<>?', usage, documentId, FEISHU, appId, chatId, usage).changes) {
+      change('memory.share.usage', { usage });
     }
     return documentShares(store, documentId);
   });
 }
 
-const grantedTo = (store: CoreStore, group: ChatGroup) => store.all(`SELECT d.id,d.title,c.content FROM memory_document_shares s
+const grantedTo = (store: CoreStore, group: ChatGroup) => store.all(`SELECT d.id,d.title,c.content,s.usage FROM memory_document_shares s
   JOIN memory_documents d ON d.id=s.document_id JOIN memory_content c ON c.document_id=d.id
   WHERE s.channel=? AND s.app_id=? AND s.chat_id=? AND d.status='active' AND ${documentVisibleSql('d')} ORDER BY s.created_at,d.id`, group.channel, group.appId, group.chatId);
 
@@ -102,18 +106,20 @@ export function groupDocuments(store: CoreStore, appId: string) {
   return store.all('SELECT chat_id,name FROM feishu_group_settings WHERE app_id=? AND in_group=1 ORDER BY name IS NULL,name,chat_id', appId).map((row) => ({
     chat_id: String(row.chat_id), name: row.name ? String(row.name) : null,
     documents: grantedTo(store, { channel: FEISHU, appId, chatId: String(row.chat_id) })
-      .map((doc) => ({ document_id: String(doc.id), title: String(doc.title) })),
+      .map((doc) => ({ document_id: String(doc.id), title: String(doc.title), usage: String(doc.usage) })),
   }));
 }
 
-/**
- * The documents opened to a group, for that group's system prompt. Recall ranks by topic, which never finds a list of
- * phrases to be used at the right moment, so the text itself is always there.
- */
+/** The texts opened to a group as lists of phrases; the fitting entries are picked per message (phrase-recall.ts). */
+export const sharedPhrases = (store: CoreStore, group: ChatGroup): string[] =>
+  grantedTo(store, group).flatMap((doc) => doc.usage === 'phrases' ? [String(doc.content)] : []);
+
+/** The documents opened to a group with their whole text, for that group's system prompt. */
 export function sharedPrompt(store: CoreStore, group: ChatGroup, budget = SHARED_PROMPT_TOKENS): string {
   const parts: string[] = [];
   let remaining = budget;
   for (const doc of grantedTo(store, group)) {
+    if (doc.usage === 'phrases') continue;
     const open = `<document id="${String(doc.id)}" title=${JSON.stringify(String(doc.title))}>`, content = String(doc.content).trim().replace(/<(?=\/?document\b)/gi, '‹');
     const more = '…（未完，用 memory.open 传这个 id 查看全文）', room = remaining - tokens(open) - tokens(more) - 20;
     const body = room < 100 ? '' : clipTokens(content, room);
@@ -129,7 +135,8 @@ export function shareLabel(store: CoreStore, args: Record<string, unknown>): str
   if (!opensDocument(args)) return;
   const { document_id: documentId, chat_id: chatId } = args.parameters as Record<string, unknown>;
   const title = store.get("SELECT title FROM memory_documents WHERE id=? AND status='active'", String(documentId ?? ''))?.title;
+  const phrases = (args.parameters as { usage?: unknown }).usage === 'phrases' ? '（按语录挑选）' : '';
   const group = hasGroups(store) ? store.get(`SELECT s.name FROM feishu_group_settings s JOIN personal_feishu_apps a ON a.app_id=s.app_id
     WHERE a.connector_id=? AND s.chat_id=?`, String(args.connectorId ?? ''), String(chatId ?? ''))?.name : undefined;
-  return `允许群「${String(group ?? chatId ?? '未知')}」使用《${String(title ?? documentId ?? '未知文档')}》`;
+  return `允许群「${String(group ?? chatId ?? '未知')}」使用《${String(title ?? documentId ?? '未知文档')}》${phrases}`;
 }

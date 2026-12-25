@@ -184,13 +184,16 @@ export interface MemoryDetail extends MemoryEntry {
   page?: { bookId: string; chapterId: string; documentId: string };
 }
 
-/** A group chat an assistant is in, and whether it may use one document. */
+/** The whole text, or a list of phrases of which only those that suit the chat are given. */
+export type LibraryShareUsage = "full" | "phrases";
+/** A group chat an assistant is in, and whether and how it may use one document. */
 export interface LibraryShareGroup {
   appId: string;
   chatId: string;
   name: string;
   assistant: string;
   shared: boolean;
+  usage: LibraryShareUsage;
 }
 export interface LibraryShares {
   documentId: string;
@@ -234,7 +237,7 @@ export interface LibraryRequests {
   sources: { body: { bookId: string; revision: string }; response: { sources: LibrarySource[] } };
   "reading-state": { body: LibraryReadingUpdate | { initialize: string }; response: { ok: true } };
   options: { body: { composeEnabled: boolean }; response: { ok: true } };
-  shares: { body: { documentId: string; appId: string; chatId: string; shared: boolean; confirmed?: boolean }; response: LibraryShares };
+  shares: { body: { documentId: string; appId: string; chatId: string; shared: boolean; usage?: LibraryShareUsage; confirmed?: boolean }; response: LibraryShares };
   "create-book": { body: { title: string; slug?: string; description?: string; cover?: LibraryCover; indexContent?: string }; response: { ok: true; bookId: string; slug: string; warnings: string[] } };
   "create-page": { body: { book: string; targetKind?: "book" | "legacy_doc"; title: string; slug?: string; content: string; summary?: string; isIndex?: boolean; order?: number }; response: { ok: true; bookId: string; documentId: string; chapterId?: string; pageSlug: string; version: number; warnings: string[] } };
   "update-book": { body: { book: string; title?: string; cover?: LibraryCover; content?: string; expectedVersion?: number }; response: { ok: true; bookId: string; documentId: string; version: number; warnings: string[] } };

@@ -106,7 +106,7 @@ export const feishuTools = [
         trigger: { type: "string", enum: ["always", "topic", "ambient", "never", "jev"] },
         reply_in_thread: { type: "boolean" },
         context: { type: "string" },
-        jev_config: { type: "object", additionalProperties: true, properties: { interactionStyle: { type: "string", enum: ["quiet", "natural", "lively"] }, observeSocial: { type: "boolean", description: "仅记录自动点赞和表情包建议，文字求助照常处理" } } },
+        jev_config: { type: "object", additionalProperties: true, properties: { interactionStyle: { type: "string", enum: ["quiet", "natural", "lively"] }, observeSocial: { type: "boolean", description: "仅记录自动点赞、表情包和玩笑接话建议，文字求助照常处理" } } },
         limit: { type: "integer" },
       },
       required: ["operation"],
@@ -115,13 +115,14 @@ export const feishuTools = [
   },
   {
     name: "feishu_group_memory",
-    description: "查看、开放或撤回飞书群可以使用的记忆文档：开放后本群的回复立刻能用上，撤回后立刻停用。先用 list 查群和已开放的文档，用 memory.find 查文档标识。开放需要主人点一次确认卡，之后一直有效，直到撤回；仅限主人私聊或 NexBot 内操作。",
+    description: "查看、开放或撤回飞书群可以使用的记忆文档：开放后本群的回复立刻能用上，撤回后立刻停用。先用 list 查群和已开放的文档，用 memory.find 查文档标识。开放需要主人点一次确认卡，之后一直有效，直到撤回。usage 决定群里怎么用：full 整篇可用（默认），phrases 当作语录，每次只挑几条适合当前聊天的供参考；对已开放的文档再次 share 并传 usage 即可切换。仅限主人私聊或 NexBot 内操作。",
     inputSchema: {
       type: "object",
       properties: {
         operation: { type: "string", enum: ["list", "share", "unshare"] },
         document_id: { type: "string" },
         chat_id: { type: "string" },
+        usage: { type: "string", enum: ["full", "phrases"] },
       },
       required: ["operation"],
     },

@@ -40,7 +40,7 @@ import { groupDispatchSchema, groupLeadSchema, groupSchema } from "./group-schem
 import { isPrivateHostname } from "./net-guard.ts";
 import { externalBotDotPlatformMigration, externalBotSchema, externalBotSignalMigration } from "./external-bot-schema.ts";
 import { matterProjectSchema, matterSchema } from "./matter-schema.ts";
-import { memorySharesSchema } from "./memory-shares-schema.ts";
+import { memorySharesSchema, memoryShareUsageSchema } from "./memory-shares-schema.ts";
 
 export type Row = Record<string, string | number | null>;
 export class NicknameRateLimitError extends Error {
@@ -1473,6 +1473,13 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec("PRAGMA foreign_keys=ON");
       }
     }
+    const shareUsageReady = Boolean(this.get("SELECT 1 FROM pragma_table_info('memory_document_shares') WHERE name='usage'"));
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=137") || !shareUsageReady) this.transaction(() => {
+      applyCliAdditions(memoryShareUsageSchema);
+      if (!this.get("SELECT version FROM schema_migrations WHERE version=137")) {
+        this.insert("schema_migrations", { version: 137, checksum: hash(memoryShareUsageSchema), applied_at: now() });
+      }
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

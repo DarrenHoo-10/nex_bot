@@ -76,7 +76,7 @@ export class TaskRecall {
   block(taskId: string): string { return this.get(taskId)?.block ?? ''; }
 
   /** The inputs a run starts with that no earlier run has taken, else the latest input of the task. */
-  private source(taskId: string): { query: string; seq: number } {
+  source(taskId: string): { query: string; seq: number } {
     const opening = this.store.pending(taskId).filter((row) => row.runtime_entry_id == null);
     const rows = opening.length ? opening : this.store.all('SELECT * FROM conversation_inputs WHERE task_id=? ORDER BY input_seq DESC LIMIT 1', taskId);
     const query = recallQuery(rows.map((row) => String(JSON.parse(String(row.content_json)).text ?? '')));

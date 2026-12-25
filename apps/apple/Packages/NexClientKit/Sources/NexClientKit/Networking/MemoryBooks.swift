@@ -109,6 +109,8 @@ public struct LibraryShares: Decodable, Sendable {
     public struct Group: Decodable, Sendable, Identifiable {
         public let appId, chatId, name, assistant: String
         public let shared: Bool
+        /// `full` or `phrases`; absent from a Core that has only the whole text.
+        public let usage: String?
         public var id: String { "\(appId):\(chatId)" }
     }
     public let documentId, title: String
@@ -600,12 +602,13 @@ extension CoreClient {
     public func libraryShares(documentID: String) async throws -> LibraryShares {
         try await get("/api/memory/library/shares", query: [("documentId", documentID)])
     }
-    public func setLibraryShare(documentID: String, group: LibraryShares.Group, shared: Bool, confirmed: Bool) async throws -> LibraryShares {
+    public func setLibraryShare(documentID: String, group: LibraryShares.Group, shared: Bool, confirmed: Bool = false, usage: String? = nil) async throws -> LibraryShares {
         struct Body: Encodable, Sendable {
             let documentId, appId, chatId: String
             let shared, confirmed: Bool
+            let usage: String?
         }
-        return try await post("/api/memory/library/shares", body: Body(documentId: documentID, appId: group.appId, chatId: group.chatId, shared: shared, confirmed: confirmed))
+        return try await post("/api/memory/library/shares", body: Body(documentId: documentID, appId: group.appId, chatId: group.chatId, shared: shared, confirmed: confirmed, usage: usage))
     }
     private struct LibraryReceipt: Decodable, Sendable { let ok: Bool }
     public func initializeLibraryReading(revision: String) async throws {

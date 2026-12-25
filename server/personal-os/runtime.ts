@@ -43,6 +43,7 @@ import {
 } from './memory-find.ts';
 import { channelOrigin, propagateNativeChannelContext } from './channel-tasks.ts';
 import { opensDocument, sharedPrompt } from './memory-shares.ts';
+import { PhraseRecall } from './phrase-recall.ts';
 import { projectQuery, type ProjectMemoryItem } from './hindsight-bridge.ts';
 import {
   applyModelNoteChanges,
@@ -302,6 +303,8 @@ export class TaskRuntime {
   readonly episodes: Episodes;
   /** The memories recalled for a task from its input, computed once per task (see task-recall.ts). */
   readonly recalls: TaskRecall;
+  /** The phrases opened to a group that suit its current chat (see phrase-recall.ts). */
+  readonly phrases: PhraseRecall;
   readonly workers = new Map<string, Running>();
   readonly pendingReplies = new Map<string, { worker: Running; requestId: string }>();
   readonly maintenance = new Map<string, Maintenance>();
@@ -393,6 +396,8 @@ export class TaskRuntime {
     this.failures = new CompactionFailures(store, () => this.clock());
     this.memory = new MemoryModule(store, changed, (plan) => this.forgetFence(plan));
     this.recalls = new TaskRecall(store, this.memory);
+    this.phrases = new PhraseRecall(store, this.memory.retrieval, (taskId) => this.recalls.source(taskId),
+      (taskId) => (this.feishuMessageContext(taskId)?.recentMessages ?? []).filter((message) => !message.isBot).slice(-3).map((message) => message.text));
     // The old process is already gone; never replay a possibly executed command.
     store.transaction(() => {
       store.run("UPDATE task_runs SET status='interrupted',ended_at=? WHERE ended_at IS NULL", now());
@@ -1218,7 +1223,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
 可求助的 Agent 最新公开目录（传稳定 id 作为 botId）：\n${JSON.stringify(peers)}
 长期记忆（只包含核心记忆摘要，全部可用记忆和历史按需检索；用户要求记住或整理时可用 memory.save / memory.core.update / memory.topic，用户要求删除时用 memory.delete（ref 填搜到的 ref 或完整标题，任何助手的都能删），不要主动归组，需要过去的细节时先用 memory.find 查，不要猜；查到后按返回的标识用 memory.open 打开正文）：\n${this.memory.prompt(String(bot.id), audience)}${opened ? "\n" + opened : ""}`;
     // The memories recalled for this task's input: fixed when the task's first request is made, never recomputed here.
-    const recalled = this.recalls.block(taskId);
+    const recalled = [this.recalls.block(taskId), this.phrases.block(taskId)].filter(Boolean).join("\n");
     // Topic working notes are rendered once by agents.ts context() (never duplicated here, and never leaked whole to topic jobs).
     const topicVolatile = topic ? `\n当前话题上下文：${JSON.stringify({
       conversationId: topic.conversation_id,
@@ -1527,7 +1532,10 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (event.type === 'snapshot' && event.requestId) this.reply(worker, event.requestId, { saved: true });
     if (event.type === "request" && event.requestId) {
       // The recall of the user's input was started with the run; this waits for it once and then reads it back unchanged.
-      const recall = event.purpose === "compact" ? undefined : await this.recalls.ensure(this.assert(worker), worker.controller.signal);
+      const [recall] = event.purpose === "compact" ? [] : await Promise.all([
+        this.recalls.ensure(this.assert(worker), worker.controller.signal),
+        this.phrases.ensure(this.assert(worker), worker.controller.signal),
+      ]);
       await this.requireIdentity(worker);
       const task = this.assert(worker);
       if(this.store.get('SELECT task_id FROM task_model_selections WHERE task_id=?',task.id))this.store.taskModelConfig(String(task.id));
@@ -1612,7 +1620,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       ? " 飞书交互规范：保持自然聊天感，先及时回应，不要在无反馈状态下闷头连续执行耗时操作。普通问答直接回复，系统自动识别 Markdown 并用飞书富文本引用回复当前消息，无格式内容发纯文本；仅在复杂分析、方案汇报、汇总或长结构化内容时，通过飞书连接器的 feishu_send(format=\"card\") 使用交互卡片。你可以自主选择飞书原子能力（connector.call，传 feishuMessage 中的 connectorId 与 connectorVersion）：feishu_send（通常省略 format，需原样显示标记时用 text，Markdown 用 post、传 reply_to 引用当前或历史某条 message_id、不传 reply_to 单独发到群里、传 mentions 艾特群成员）、feishu_react（对指定或当前 message_id 点表情如 THUMBSUP/ClownFace/JIAYI/LAUGH）、feishu_sticker（按名称或标签从全局表情包库挑一张发送，可选 reply_to）、feishu_silence（显式保持沉默）。表情反应和表情包平级，简单夸奖、附和、重复喊名、被调侃时可直接点表情或甩表情包，不必硬回字。只要本轮调用过 feishu_send / feishu_react / feishu_sticker / feishu_silence，系统不会把你的最终总结文字再次发到飞书，你只需简短收尾即可。复杂、多步骤或耗时任务（如排查定位、开发改造、批量处理、多源调研）不要在当前轮闷头做完：若目标、边界或做法有多种选择或风险，先回复简明的初步方案（目标、主要步骤、涉及范围）请用户确认；若用户已明确要求立即执行，先用 job.start 交给后台任务，并在当前轮立即回复初步方案和推进计划。" + (chatType === "p2p" ? " 主人想让某个飞书群用上记忆里的一份文档，或者收回时，用同一连接器的 feishu_group_memory。" : "")
       : "";
     const banterHint = feishuMessage?.triggerReason === "banter"
-      ? " 本次由 Jev「插科打诨」放行（无人主动点名你）：请结合 feishuMessage.recentMessages 中的近期上下文判断气氛，只有真的好笑、接梗自然时才回复一两句短话、点个表情或甩一张表情包；不好笑或接不上就直接调用 feishu_silence 保持沉默，不要强行搭话。"
+      ? " 群里正在开玩笑，没有人要求你回答：结合 feishuMessage.recentMessages 判断气氛，接得上就直接回一句短文字，也可以改为点个表情或发一张表情包；没有合适的话就调用 feishu_silence 保持沉默，不要硬接。"
       : feishuMessage?.triggerReason === "jev_text"
         ? " 本轮需要实质回应：优先回答问题、继续上下文里的任务或追问缺少的信息。仅在用户明确要求发送表情时才用表情完成该请求。"
         : "";
@@ -1667,7 +1675,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       ? String(this.store.get("SELECT name FROM feishu_users WHERE app_id=? AND open_id=?", row.app_id, row.sender_open_id)?.name ?? row.sender_open_id)
       : String(row.sender_open_id);
     const recentMessages = hasTable("feishu_chat_history")
-      ? recentFeishuChatRows(this.store, String(row.app_id), String(row.chat_id), String(row.message_id), botContextLimit, row.trigger_reason === "jev_text"
+      ? recentFeishuChatRows(this.store, String(row.app_id), String(row.chat_id), String(row.message_id), botContextLimit, ["jev_text", "banter"].includes(String(row.trigger_reason))
           ? { threadId: row.thread_id ? String(row.thread_id) : undefined, rootId: row.root_id ? String(row.root_id) : undefined }
           : undefined).map((item) => ({
           messageId: String(item.message_id),

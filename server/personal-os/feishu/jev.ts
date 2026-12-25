@@ -257,23 +257,25 @@ export function chooseGroupInteraction(scores: JevAssessment, config: FeishuJevC
   const addressed = explicit || (gate.allow && gate.reason !== "banter") ||
     (recipient.value === "assistant" && recipient.probability >= Math.max(0.7, config.directThreshold));
   const openToGroup = recipient.value === "group" && recipient.probability >= 0.65;
-  if ((addressed && scores.needsAnswer >= 0.35) || (openToGroup && scores.needsAnswer >= 0.8))
-    return { action: "text", reason: "needs_answer" };
-  if (scores.needsAnswer >= 0.35) return { action: "silence", reason: "uncertain_recipient" };
-
-  if (!addressed && !openToGroup) return { action: "silence", reason: gate.allow ? "uncertain_recipient" : "below_threshold" };
   const style = config.interactionStyle;
   const playful = config.banterEnabled && scores.banter >= config.banterThreshold;
+  // A joke nobody asked the assistant to answer: the assistant itself finds a short line, an emoji, a sticker or nothing.
+  const banter: GroupInteraction | undefined = playful && !explicit && style !== "quiet" ? { action: "text", reason: "banter" } : undefined;
+  if ((addressed && scores.needsAnswer >= 0.35) || (openToGroup && scores.needsAnswer >= 0.8))
+    return { action: "text", reason: "needs_answer" };
+  if (scores.needsAnswer >= 0.35) return banter ?? { action: "silence", reason: "uncertain_recipient" };
+
+  if (!addressed && !openToGroup) return banter ?? { action: "silence", reason: gate.allow ? "uncertain_recipient" : "below_threshold" };
   const sticker = scores.sticker;
   if (style !== "quiet" && playful && sticker && sticker.value !== "none" && sticker.probability >= (style === "lively" ? 0.75 : 0.88))
     return { action: "sticker", reason: "matching_sticker", stickerId: sticker.value };
   const reaction = scores.reaction;
   const threshold = { quiet: 0.93, natural: 0.82, lively: 0.72 }[style];
   if (reaction.value !== "none" && reaction.probability >= threshold && (style !== "quiet" || addressed) &&
-      (reaction.value !== "LAUGH" || playful))
+      (reaction.value !== "LAUGH" || (playful && !banter)))
     return { action: "react", reason: "social_ack", emoji: reaction.value };
   if (explicit) return { action: "text", reason: "direct_address" };
-  return { action: "silence", reason: gate.allow ? "no_fitting_response" : "below_threshold" };
+  return banter ?? { action: "silence", reason: gate.allow ? "no_fitting_response" : "below_threshold" };
 }
 
 export interface JevMessageContextItem {

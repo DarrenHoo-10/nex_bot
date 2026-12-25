@@ -1,7 +1,7 @@
 import { CoreStore, hash, id, now, type Row } from './store.ts';
 import { clipTokens, tokens } from './token-estimate.ts';
 import { RetrievalConfig, type EmbeddingSettings } from './retrieval-config.ts';
-import { embedTexts } from './embeddings.ts';
+import { embedRequests, embedTexts } from './embeddings.ts';
 import { rerankDocuments } from './rerank.ts';
 import { createPublicFetch } from './net-guard.ts';
 import { POOL_KINDS, describe, embeddingHash, lexicalHits, pendingEmbeddings, sourceRow, storeVector, type Hit, type PendingEmbedding, type PoolKind } from './retrieval-index.ts';
@@ -30,6 +30,8 @@ export const VECTOR_ONLY_MIN_SIMILARITY = 0.6;
 const QUERY_CHARS = 2000;
 /** Query embeddings and rerank scores are remembered briefly: both are pure functions of their inputs. */
 const CACHE_ENTRIES = 64, CACHE_MS = 5 * 60_000;
+/** Vectors of texts outside the pool (`similarities`), kept until pushed out. */
+const TEXT_VECTORS = 1000;
 
 export type CandidateKind = PoolKind | 'message' | 'entry';
 export interface Candidate {
@@ -84,6 +86,7 @@ export class Retrieval {
   /** The row a container is shown as when opened by reference: its overview and its children (wired by AssistantMemory). */
   expand?: (botId: string, row: Row) => Row | undefined;
   private readonly queries = new Map<string, { at: number; vector: Float32Array }>();
+  private readonly textVectors = new Map<string, Float32Array>();
   private readonly reranks = new Map<string, { at: number; scores: Array<number | undefined> }>();
   /**
    * `valid` decides whether a memory may be recalled at all (it rests on verifiable sources and is a kind that is
@@ -154,7 +157,29 @@ export class Retrieval {
     this.trim(this.queries);
     return vectors[0];
   }
-  private trim(cache: Map<string, unknown>) { while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value!); }
+  /**
+   * How close a query is to texts that are not in the pool (the entries of one document), in their order. Undefined
+   * without an embedding service, or when it fails or is too slow.
+   */
+  async similarities(botId: string, query: string, texts: string[], options: { taskId?: string; signal?: AbortSignal } = {}): Promise<number[] | undefined> {
+    const embedding = this.config.embedding();
+    if (!embedding || !texts.length) return;
+    const signal = AbortSignal.any([AbortSignal.timeout(RETRIEVAL_TIMEOUT_MS), ...(options.signal ? [options.signal] : [])]);
+    const key = (text: string) => hash(JSON.stringify([embedding.baseUrl, embedding.model, embedding.dimensions ?? 0, text]));
+    const fetcher = embedding.source === 'custom' && this.config.restrictPrivateNetwork ? createPublicFetch({ allowHttp: false }) : fetch;
+    try {
+      const vectors = new Map(texts.map((text) => [text, this.textVectors.get(key(text))]));
+      for (const batch of embedRequests([...vectors].flatMap(([input, vector]) => vector ? [] : [{ input }]))) {
+        const input = batch.map((item) => item.input);
+        const made = await this.recorded({ botId, taskId: options.taskId, purpose: 'embed', model: embedding.model, reserved: tokens(input) }, () => embedTexts(embedding, input, signal, fetcher));
+        input.forEach((text, index) => { vectors.set(text, made.vectors[index]); this.textVectors.set(key(text), made.vectors[index]); });
+      }
+      this.trim(this.textVectors, TEXT_VECTORS);
+      const wanted = await this.queryVector(botId, embedding, query, signal, options.taskId);
+      return texts.map((text) => vectors.get(text)!.reduce((sum, value, index) => sum + value * wanted[index], 0));
+    } catch { return; }
+  }
+  private trim(cache: Map<string, unknown>, size = CACHE_ENTRIES) { while (cache.size > size) cache.delete(cache.keys().next().value!); }
 
   /** Runs the configured reranker with short-lived caching and assistant_usage billing; returns null when disabled or aborted. */
   async scoreRerank(

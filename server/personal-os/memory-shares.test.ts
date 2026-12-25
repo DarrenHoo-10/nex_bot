@@ -10,6 +10,7 @@ import { documentShared, taskGroup } from './memory-scope.ts';
 import { setDocumentShare, sharedPrompt } from './memory-shares.ts';
 import { CoreStore, id, now } from './store.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
+import { startFakeRetrieval } from './testing/fake-retrieval.ts';
 
 // A document is private until the owner opens it to one group. The grant is read live, is only ever the owner's own
 // decision, and is asked for once: it holds until the owner withdraws it.
@@ -73,7 +74,8 @@ describe('the share table', () => {
       store = new CoreStore(root, key, 'synthetic');
       expect(store.get("SELECT 1 AS ok FROM sqlite_schema WHERE type='table' AND name='memory_document_shares'")?.ok).toBe(1);
       expect(store.get("SELECT 1 AS ok FROM sqlite_schema WHERE type='trigger' AND name='memory_document_shares_removed'")?.ok).toBe(1);
-      expect(store.get('SELECT count(*) AS n FROM schema_migrations WHERE version IN (122,123)')?.n).toBe(2);
+      expect(store.get('SELECT count(*) AS n FROM schema_migrations WHERE version IN (122,123,137)')?.n).toBe(3);
+      expect(store.get("SELECT 1 AS ok FROM pragma_table_info('memory_document_shares') WHERE name='usage'")?.ok).toBe(1);
       store.close();
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -139,6 +141,89 @@ describe('documents opened to a group', () => {
     // The Feishu path never confirms sensitive content.
     expect(() => setDocumentShare(app.store, { ...target, chatId: OTHER, confirmed: true }, 'feishu')).toThrow('工资');
     expect((await fetch(`${app.origin}/api/memory/library/shares?documentId=${documentId}`)).status).toBe(401);
+  }, 60000);
+});
+
+describe('a phrase document opened to a group', () => {
+  const list = { title: '虚构语录', content: '- 续命神水：有人喝咖啡时用。\n- 说走就走：聊旅行时用。\n- 祖传代码：聊数据库时用。' };
+  const asPhrases = (f: Fixture, documentId: string, usage = 'phrases') => setDocumentShare(f.app.store, { documentId, appId: APP, chatId: GROUP, shared: true, usage }, 'app');
+  const given = async (app: App, taskId: string) => {
+    await app.runtime.phrases.ensure(app.store.get('SELECT * FROM tasks WHERE id=?', taskId)!);
+    const { systemPrompt, volatilePrompt } = app.runtime.promptParts(taskId);
+    expect(systemPrompt).not.toMatch(/续命神水|说走就走|祖传代码|一口回血/);
+    return ['续命神水', '说走就走', '祖传代码', '一口回血'].filter((phrase) => volatilePrompt.includes(phrase));
+  };
+
+  it('gives only the phrases that suit the message, from the current text, and only while it is open', async () => {
+    const f = await fixture(), { app, bot } = f, fake = await startFakeRetrieval(), config = app.runtime.memory.retrieval.config;
+    try {
+      await config.save({ kind: 'embedding', baseUrl: fake.origin, model: 'fake-embed', enabled: true, version: config.view().embedding.version });
+      const documentId = String(app.runtime.memory.write(bot, list).documentId);
+      const secret = String(app.runtime.memory.write(bot, { title: '私人笔记', content: '- 私房话：喝咖啡时想到的。' }).documentId);
+      const coffee = said(app, bot, '下午来杯拿铁提提神', GROUP);
+      expect(await given(app, coffee)).toEqual([]);
+      asPhrases(f, documentId);
+      expect(await given(app, coffee)).toEqual(['续命神水']);
+      expect(app.runtime.promptParts(coffee).volatilePrompt).not.toContain('私房话');
+      expect((await app.runtime.memory.retrieval.retrieve(bot, `memory:${secret}`, { taskId: coffee })).candidates).toEqual([]);
+      // Nothing fits: nothing is given. Another group gets nothing at all.
+      expect(await given(app, said(app, bot, '三点开始搬砖吧各位', GROUP))).toEqual([]);
+      expect(await given(app, said(app, bot, '下午来杯拿铁提提神', OTHER))).toEqual([]);
+      // The daily update of the same document: what is gone is no longer given, what is new is from the next message on.
+      app.runtime.memory.write(bot, { ...list, content: '- 一口回血：有人喝咖啡时用。\n- 说走就走：聊旅行时用。', documentId, expectedVersion: 1 });
+      expect(await given(app, coffee)).toEqual([]);
+      const next = said(app, bot, '再来一杯咖啡', GROUP);
+      expect(await given(app, next)).toEqual(['一口回血']);
+      share(f, documentId, GROUP, false);
+      expect(await given(app, next)).toEqual([]);
+    } finally { await fake.close(); }
+  }, 60000);
+
+  it('is matched by its words when there is no embedding service', async () => {
+    const f = await fixture(), { app, bot } = f;
+    asPhrases(f, String(app.runtime.memory.write(bot, list).documentId));
+    expect(await given(app, said(app, bot, '谁又在喝咖啡', GROUP))).toEqual(['续命神水']);
+    expect(await given(app, said(app, bot, '三点开始搬砖吧各位', GROUP))).toEqual([]);
+  }, 60000);
+
+  it('is not given to another assistant, in the same group or asked from it', async () => {
+    const f = await fixture(), { app, bot } = f, { store } = app, other = store.createBot('另一个助手');
+    const documentId = String(app.runtime.memory.write(bot, list).documentId);
+    asPhrases(f, documentId);
+    const mine = said(app, bot, '谁又在喝咖啡', GROUP), neighbour = said(app, other, '谁又在喝咖啡', GROUP), asked = said(app, other, '谁又在喝咖啡');
+    store.run('UPDATE agent_topics SET source_context=? WHERE bot_id=?', JSON.stringify({ channel: 'feishu', appId: 'cli_other', chatId: GROUP, chatType: 'group' }), other);
+    store.db.exec('PRAGMA foreign_keys=OFF');
+    store.run("INSERT INTO a2a_messages(id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,created_at) VALUES(?,?,?,?,?,?,?,?,1,'running','x',?)",
+      id(), id(), mine, bot, other, String(store.get('SELECT conversation_id FROM tasks WHERE id=?', asked)!.conversation_id), asked, mine, now());
+    store.db.exec('PRAGMA foreign_keys=ON');
+    expect(await given(app, mine)).toEqual(['续命神水']);
+    for (const task of [neighbour, asked]) {
+      expect(await given(app, task)).toEqual([]);
+      expect((await app.runtime.memory.retrieval.retrieve(other, `memory:${documentId}`, { taskId: task })).candidates).toEqual([]);
+    }
+  }, 60000);
+
+  it('is closed when the group gets another assistant', async () => {
+    const f = await fixture(), { app, bot } = f, other = app.store.createBot('接替的助手');
+    asPhrases(f, String(app.runtime.memory.write(bot, list).documentId));
+    app.feishu.changeReceiver({ id: f.connector, botId: other, version: 1 });
+    expect(app.store.all('SELECT 1 AS ok FROM memory_document_shares')).toEqual([]);
+    expect(await given(app, said(app, other, '谁又在喝咖啡', GROUP))).toEqual([]);
+  }, 60000);
+
+  it('changes its use without a second grant, and only by the owner', async () => {
+    const f = await fixture(), { app, bot } = f, documentId = String(app.runtime.memory.write(bot, { ...list, content: `${list.content}\n- 发工资了：有人请客时用。` }).documentId);
+    expect(() => asPhrases(f, documentId)).toThrow('工资');
+    expect(app.store.get('SELECT 1 AS ok FROM memory_document_shares WHERE document_id=?', documentId)).toBeUndefined();
+    share(f, documentId, GROUP, true, true);
+    const task = said(app, bot, '在吗', GROUP);
+    expect(app.runtime.promptParts(task).systemPrompt).toContain('续命神水');
+    expect(asPhrases(f, documentId).groups.find((group) => group.chatId === GROUP)).toMatchObject({ shared: true, usage: 'phrases' });
+    expect(app.runtime.promptParts(task).systemPrompt).not.toContain('续命神水');
+    // Sharing again without saying how keeps the chosen use.
+    expect(share(f, documentId).groups.find((group) => group.chatId === GROUP)).toMatchObject({ usage: 'phrases' });
+    expect(() => asPhrases(f, documentId, 'everything')).toThrow('授权选项无效');
+    expect(app.store.all("SELECT action FROM audit_records WHERE entity_id=? AND action LIKE 'memory.share%' ORDER BY rowid", documentId).map((row) => row.action)).toEqual(['memory.share', 'memory.share.usage']);
   }, 60000);
 });
 

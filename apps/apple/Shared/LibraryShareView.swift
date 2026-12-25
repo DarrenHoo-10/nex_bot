@@ -77,6 +77,16 @@ struct LibraryShareView: View {
                 Button("取消") { confirming = nil }.buttonStyle(.bordered).controlSize(.small)
                 Button("确认开放") { save(group, shared: true, confirmed: true) }.buttonStyle(.bordered).controlSize(.small)
             } else {
+                if group.shared, let usage = group.usage {
+                    Picker("用法", selection: Binding(get: { usage }, set: { value in
+                        if value != usage { save(group, shared: true, usage: value) }
+                    })) {
+                        Text("整篇").tag("full")
+                        Text("语录").tag("phrases")
+                    }
+                    .pickerStyle(.menu).labelsHidden().fixedSize()
+                    .accessibilityLabel(Text(verbatim: "群「\(group.name)」的用法"))
+                }
                 Toggle("", isOn: Binding(get: { group.shared }, set: { on in
                     if on && !words.isEmpty { confirming = group.id } else { save(group, shared: on) }
                 }))
@@ -92,13 +102,13 @@ struct LibraryShareView: View {
         catch { if !model.handle(error) { failure = CoreError.wrap(error).message } }
     }
 
-    private func save(_ group: LibraryShares.Group, shared: Bool, confirmed: Bool = false) {
+    private func save(_ group: LibraryShares.Group, shared: Bool, confirmed: Bool = false, usage: String? = nil) {
         guard !saving else { return }
         saving = true; failure = nil
         Task {
             defer { saving = false }
             do {
-                shares = try await model.workspace.client.setLibraryShare(documentID: documentID, group: group, shared: shared, confirmed: confirmed)
+                shares = try await model.workspace.client.setLibraryShare(documentID: documentID, group: group, shared: shared, confirmed: confirmed, usage: usage)
                 confirming = nil
             } catch { if !model.handle(error) { failure = CoreError.wrap(error).message } }
         }

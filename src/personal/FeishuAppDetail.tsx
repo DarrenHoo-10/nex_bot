@@ -228,7 +228,7 @@ function GroupSettings({ app, group, saved, cancel }: { app: FeishuAppView; grou
         </div>
         <div className="feishu-jev-toggles">
           <label><input type="checkbox" checked={draft.observeSocial} disabled={busy}
-            onChange={e => setDraft({ ...draft, observeSocial: e.target.checked })}/> 仅记录点赞和表情包建议</label>
+            onChange={e => setDraft({ ...draft, observeSocial: e.target.checked })}/> 仅记录点赞、表情包和接话建议</label>
           <label><input type="checkbox" checked={draft.banterEnabled} disabled={busy}
             onChange={e => setDraft({ ...draft, banterEnabled: e.target.checked })}/> 允许插科打诨</label>
           <label><input type="checkbox" checked={draft.ignoreMentionOthers} disabled={busy}

@@ -74,7 +74,7 @@ export function isPermissionMemory(text: string): boolean {
 /** A conversation's topic: its own, or the one it was started from (agent_topic_children). */
 function conversationTopic(store: CoreStore, conversationId: unknown): Row | undefined {
   if (typeof conversationId !== 'string' || !conversationId) return;
-  const topic = (conversation: string) => store.get('SELECT audience,source_context FROM agent_topics WHERE conversation_id=?', conversation);
+  const topic = (conversation: string) => store.get('SELECT bot_id,audience,source_context FROM agent_topics WHERE conversation_id=?', conversation);
   const own = topic(conversationId);
   if (own) return own;
   const root = store.get('SELECT root_conversation_id FROM agent_topic_children WHERE conversation_id=?', conversationId)?.root_conversation_id;
@@ -110,10 +110,13 @@ export function taskAudience(store: CoreStore, taskId: unknown): Audience {
 /** A group chat of an outside platform, by the platform's own ids. */
 export interface ChatGroup { channel: string; appId: string; chatId: string }
 
-/** The group chat a public task works for; undefined for any other public topic. */
+/**
+ * The group chat a public task works for; undefined for any other public topic, and for a task of another assistant than
+ * the one in the group: what the owner opened to the group is that assistant's to use, not of those it asks.
+ */
 export function taskGroup(store: CoreStore, taskId: unknown): ChatGroup | undefined {
   const topic = publicTopic(store, taskId);
-  if (!topic) return;
+  if (!topic || store.get('SELECT bot_id FROM tasks WHERE id=?', String(taskId))?.bot_id !== topic.bot_id) return;
   try {
     const { channel, appId, chatId, chatType } = JSON.parse(String(topic.source_context)) as Record<string, unknown>;
     if (typeof channel === 'string' && typeof appId === 'string' && typeof chatId === 'string' && appId && chatId && chatType !== 'p2p') return { channel, appId, chatId };

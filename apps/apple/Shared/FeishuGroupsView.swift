@@ -349,7 +349,7 @@ private struct FeishuGroupEditor: View {
                         Stepper("Jev 上下文条数：\(jevContextCount)", value: $jevContextCount, in: 1...20).font(.caption).disabled(busy)
                         Stepper("助手上下文条数：\(botContextCount)", value: $botContextCount, in: 1...30).font(.caption).disabled(busy)
                         Stepper("短应答字数上限：\(shortAckMaxLen)", value: $shortAckMaxLen, in: 0...10).font(.caption).disabled(busy)
-                        Toggle("仅记录点赞和表情包建议", isOn: $observeSocial).font(.caption).disabled(busy)
+                        Toggle("仅记录点赞、表情包和接话建议", isOn: $observeSocial).font(.caption).disabled(busy)
                         Toggle("允许插科打诨", isOn: $banterEnabled).font(.caption).disabled(busy)
                         Toggle("只 @ 别人时不插话", isOn: $ignoreMentionOthers).font(.caption).disabled(busy)
                         Toggle("忽略其他机器人", isOn: $ignoreOtherBots).font(.caption).disabled(busy)

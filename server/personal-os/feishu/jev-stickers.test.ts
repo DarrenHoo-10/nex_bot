@@ -65,7 +65,27 @@ describe("Feishu Jev gate logic", () => {
     expect(decide({ followup: 0.98, reaction: { value: "HEART", probability: 0.97 } })).toMatchObject({ action: "react", emoji: "HEART" });
     expect(decide({ ...joke, needsAnswer: 0.92, recipient: { value: "others", probability: 0.98 } })).toMatchObject({ action: "silence", reason: "other_participants" });
     expect(decide({ reaction: { value: "THUMBSUP", probability: 0.76 } }, "lively")).toMatchObject({ action: "react" });
-    expect(decide({ reaction: { value: "THUMBSUP", probability: 0.76 } })).toMatchObject({ action: "silence" });
+    expect(decide({ banter: 0.2, reaction: { value: "THUMBSUP", probability: 0.76 } })).toMatchObject({ action: "silence" });
+  });
+
+  it("lets the assistant join a joke with a line of its own from the group's threshold on, and not below it", () => {
+    const config = { ...DEFAULT_JEV_CONFIG, banterThreshold: 0.6 };
+    const decide = (scores: Partial<JevAssessment>, changes: Partial<typeof config> = {}, explicit = false) =>
+      chooseGroupInteraction({ ...social, ...scores }, { ...config, ...changes }, explicit);
+    const banter = { action: "text", reason: "banter" };
+    expect(decide({ banter: 0.6 })).toEqual(banter);
+    expect(decide({ banter: 0.59 })).toMatchObject({ action: "silence", reason: "below_threshold" });
+    // The assistant may still choose the laugh or a sticker itself; an unclear audience does not forbid a joke.
+    expect(decide({ banter: 0.7, reaction: { value: "LAUGH", probability: 0.95 } })).toEqual(banter);
+    expect(decide({ banter: 0.7, recipient: { value: "unclear", probability: 0.9 } })).toEqual(banter);
+    expect(decide({ banter: 0.7, needsAnswer: 0.5 })).toEqual(banter);
+    expect(decide({ banter: 0.7, sticker: { value: "sticker_1", probability: 0.93 } })).toMatchObject({ action: "sticker" });
+    // Other people's exchanges, a request for silence and the owner's settings come first.
+    expect(decide({ banter: 0.99, recipient: { value: "others", probability: 0.9 } })).toMatchObject({ action: "silence" });
+    expect(decide({ banter: 0.99, wantsSilence: 0.95 })).toMatchObject({ action: "silence" });
+    expect(decide({ banter: 0.99 }, { banterEnabled: false })).toMatchObject({ action: "silence" });
+    expect(decide({ banter: 0.99 }, { interactionStyle: "quiet" })).toMatchObject({ action: "silence" });
+    expect(decide({ banter: 0.99 }, {}, true)).toMatchObject({ action: "text", reason: "direct_address" });
   });
 
   it("sends one typed image decision through the common service and validates all choices", async () => {
@@ -282,7 +302,17 @@ describe("FeishuModule Jev mode & atomic tools", () => {
     receive("om_more", "这梗还可以再来一遍");
     await settle();
     expect(jevCalls.at(-1)?.stickers).toEqual([]);
-    expect(latest()).toMatchObject({ outcome: "ignored", interaction: { decision: { action: "silence" } } });
-    expect(send).toHaveBeenCalledTimes(1);
+    // No sticker is left, so the assistant is asked for a line; the next jokes right after it are not held back.
+    expect(latest()).toMatchObject({ outcome: "allowed", reason: "banter", interaction: { decision: { action: "text" } } });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(store.get("SELECT trigger_reason FROM personal_feishu_messages WHERE message_id='om_more'")?.trigger_reason).toBe("banter");
+    for (const messageId of ["om_again_1", "om_again_2", "om_again_3"]) { receive(messageId, "这个笑话我还能讲一天"); await settle(); }
+    expect(send).toHaveBeenCalledTimes(5);
+
+    channel.saveGroup({ id: connectorId, chatId: "oc_only", version: 5, trigger: "jev", replyInThread: false, context: "", jevConfig: { observeSocial: true } });
+    receive("om_watched", "再来一个冷笑话");
+    await settle();
+    expect(latest()).toMatchObject({ messageId: "om_watched", outcome: "observed", reason: "banter" });
+    expect(send).toHaveBeenCalledTimes(5);
   });
 });

@@ -1192,7 +1192,9 @@ export class FeishuModule {
     this.store.transaction(() => {
       this.store.run("UPDATE personal_feishu_apps SET bot_id=?,profile_revision=profile_revision+1,profile_status='pending' WHERE connector_id=?", botId, id);
       this.store.run("UPDATE personal_connectors SET version=version+1 WHERE id=?", id);
-      this.store.audit("feishu.receiver.change", "connector", id, { botId });
+      // What was opened to a group was opened to the assistant in it: another one starts without those documents.
+      const closed = this.store.run("DELETE FROM memory_document_shares WHERE channel='feishu' AND app_id=(SELECT app_id FROM personal_feishu_apps WHERE connector_id=?)", id).changes;
+      this.store.audit("feishu.receiver.change", "connector", id, { botId, ...(closed ? { closedShares: Number(closed) } : {}) });
     });
     this.changed();
     return { ok: true };
@@ -1591,21 +1593,21 @@ export class FeishuModule {
               named: scores.named, followup: scores.followup, banter: scores.banter, reason: decision.reason,
               interaction: { decision, scores, style: jevConfig.interactionStyle },
             };
+            if (jevConfig.observeSocial && (decision.action === "react" || decision.action === "sticker" || decision.reason === "banter")) {
+              this.store.transaction(() => { this.recordJevDecision({ ...entry, outcome: "observed" }); ignore(); });
+              return;
+            }
             if (decision.action === "react" || decision.action === "sticker") {
-              if (jevConfig.observeSocial) {
-                this.store.transaction(() => { this.recordJevDecision({ ...entry, outcome: "observed" }); ignore(); });
-              } else {
-                const claimed = this.store.transaction(() => {
-                  const result = this.store.run("UPDATE personal_feishu_messages SET state='social_claimed',trigger_reason=? WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", decision.action, appId, chatId, messageId);
-                  return result.changes ? this.recordJevDecision({ ...entry, outcome: "unconfirmed" }) : undefined;
-                });
-                if (claimed) await this.deliverSocial(row, app, decision, claimed, inline, jevConfig, Number(group?.version));
-              }
+              const claimed = this.store.transaction(() => {
+                const result = this.store.run("UPDATE personal_feishu_messages SET state='social_claimed',trigger_reason=? WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", decision.action, appId, chatId, messageId);
+                return result.changes ? this.recordJevDecision({ ...entry, outcome: "unconfirmed" }) : undefined;
+              });
+              if (claimed) await this.deliverSocial(row, app, decision, claimed, inline, jevConfig, Number(group?.version));
               return;
             }
             this.recordJevDecision({ ...entry, outcome: decision.action === "text" ? "allowed" : "ignored" });
             if (decision.action === "silence") { ignore(); return; }
-            triggerReason = "jev_text";
+            triggerReason = decision.reason === "banter" ? "banter" : "jev_text";
           } catch (error) {
             this.recordJevDecision({
               appId,
@@ -2750,7 +2752,7 @@ export class FeishuModule {
       const op = String(params.operation ?? "");
       if (op === "list") return { text: JSON.stringify({ groups: groupDocuments(this.store, appId) }), images: [] };
       if (op === "share" || op === "unshare") {
-        setDocumentShare(this.store, { documentId: params.document_id, appId, chatId: params.chat_id, shared: op === "share" }, "feishu");
+        setDocumentShare(this.store, { documentId: params.document_id, appId, chatId: params.chat_id, shared: op === "share", usage: params.usage }, "feishu");
         this.changed();
         return { text: JSON.stringify({ ok: true, groups: groupDocuments(this.store, appId) }), images: [] };
       }

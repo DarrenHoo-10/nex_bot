@@ -15,3 +15,5 @@ CREATE INDEX IF NOT EXISTS memory_document_shares_group ON memory_document_share
 CREATE TRIGGER IF NOT EXISTS memory_document_shares_removed AFTER UPDATE OF status ON memory_documents WHEN NEW.status<>'active'
 BEGIN DELETE FROM memory_document_shares WHERE document_id=NEW.id; END;
 `;
+/** How the group uses the document: its whole text, or as a list of phrases of which the fitting ones are picked (phrase-recall.ts). */
+export const memoryShareUsageSchema = "ALTER TABLE memory_document_shares ADD COLUMN usage TEXT NOT NULL DEFAULT 'full' CHECK (usage IN ('full','phrases'));";

@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
 import { Dialog } from "./ui/Dialog";
 import { Button } from "./ui/Button";
-import type { LibraryShareGroup, LibraryShares } from "../../shared/memory-library";
+import type { LibraryShareGroup, LibraryShares, LibraryShareUsage } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
 import { LibraryStatus, postLibrary } from "./library-ui";
+import { Select } from "./ui/Select";
 import { Switch } from "./ui/Switch";
+
+const usages: { value: LibraryShareUsage; label: string }[] = [{ value: "full", label: "整篇" }, { value: "phrases", label: "语录" }];
 
 const keyOf = (group: LibraryShareGroup) => `${group.appId}:${group.chatId}`;
 
@@ -30,11 +33,11 @@ export function LibraryShare({ documentId, close, checkAccess }: {
     return () => controller.abort();
   }, [documentId, attempt, checkAccess]);
 
-  const save = async (group: LibraryShareGroup, shared: boolean, confirmed = false) => {
+  const save = async (group: LibraryShareGroup, shared: boolean, options: { confirmed?: boolean; usage?: LibraryShareUsage } = {}) => {
     setSaving(keyOf(group));
     setError("");
     try {
-      setShares(await postLibrary("shares", { documentId, appId: group.appId, chatId: group.chatId, shared, ...(confirmed ? { confirmed } : {}) }));
+      setShares(await postLibrary("shares", { documentId, appId: group.appId, chatId: group.chatId, shared, ...options }));
       setConfirming("");
     } catch (failure) {
       if (!checkAccess(failure)) setError(userErrorText(failure, "保存失败"));
@@ -55,9 +58,13 @@ export function LibraryShare({ documentId, close, checkAccess }: {
           </div>
           {asked ? <>
             <Button size="sm" disabled={!!saving} onClick={() => setConfirming("")}>取消</Button>
-            <Button variant="primary" size="sm" disabled={!!saving} onClick={() => void save(group, true, true)}>确认开放</Button>
-          </> : <Switch size="sm" aria-label={`允许群「${group.name}」使用`} checked={group.shared} disabled={!!saving}
-            onChange={() => { if (!group.shared && words) setConfirming(key); else void save(group, !group.shared); }}/>}
+            <Button variant="primary" size="sm" disabled={!!saving} onClick={() => void save(group, true, { confirmed: true })}>确认开放</Button>
+          </> : <>
+            {group.shared && <Select className="lib-share-usage" aria-label={`群「${group.name}」的用法`} options={usages} value={group.usage} disabled={!!saving}
+              onChange={value => { if (value !== group.usage) void save(group, true, { usage: value as LibraryShareUsage }); }}/>}
+            <Switch size="sm" aria-label={`允许群「${group.name}」使用`} checked={group.shared} disabled={!!saving}
+            onChange={() => { if (!group.shared && words) setConfirming(key); else void save(group, !group.shared); }}/>
+          </>}
         </li>;
       })}</ul> : <p>助手还没有加入飞书群</p>}
       {error && <p className="lib-editor-error" role="alert">{error}</p>}
