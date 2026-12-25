@@ -84,12 +84,15 @@ export class MemoryPrivacy {
     if (messageIds.size || hitEpisodes.size) bots.add(botId);
     // Explicit document removal keeps readers. A keyword purge also reaches
     // those readers and documents written by downstream tasks, including edits.
-    const readers = new Map<string, string[]>();
+    const readers = new Map<string, string[]>(), messageReaders = new Map<string, string[]>();
     const writes = document ? [] : this.store.all(`SELECT r.memory_document_id AS document_id, t.task_id
       FROM memory_write_receipts r JOIN tool_calls t ON t.id=r.tool_call_id`);
     if (!document) for (const use of this.store.all("SELECT task_id,message_id FROM assistant_memory_uses")) {
       const ref = String(use.message_id), task = String(use.task_id);
       if (messageIds.has(ref) || hitEpisodes.has(ref)) tasks.add(task);
+      const seenBy = messageReaders.get(ref);
+      if (seenBy) seenBy.push(task);
+      else messageReaders.set(ref, [task]);
       if (ref.startsWith("document:")) {
         const key = ref.slice("document:".length);
         const list = readers.get(key);
@@ -98,7 +101,9 @@ export class MemoryPrivacy {
       }
     }
     const allTasks = this.store.all("SELECT id,bot_id,ended_at FROM tasks"), dependencies = this.store.all("SELECT * FROM memory_task_dependencies");
-    const jobs = this.store.all("SELECT id,origin_task_id,conversation_id,kept_bot_id FROM agent_jobs").map((job) => ({ origin_task_id: job.origin_task_id, kept: job.kept_bot_id, tasks: this.store.all("SELECT id FROM tasks WHERE conversation_id=?", job.conversation_id).map((task) => String(task.id)) }));
+    const jobs = this.store.all("SELECT id,origin_task_id,conversation_id,kept_bot_id FROM agent_jobs").map((job) => ({ origin_task_id: job.origin_task_id, kept: job.kept_bot_id,
+      // The turn that kept the helper may have said what the user likes about it.
+      keptIn: job.kept_bot_id ? this.store.get("SELECT task_id FROM agent_messages WHERE source_key=?", `job-keep:${job.kept_bot_id}`)?.task_id : undefined, tasks: this.store.all("SELECT id FROM tasks WHERE conversation_id=?", job.conversation_id).map((task) => String(task.id)) }));
     for (const message of messages) if (messageIds.has(String(message.id)) && message.task_id) tasks.add(String(message.task_id));
     // Conservative causal closure: a mixed-source answer is removed whole.
     let changed = true;
@@ -111,17 +116,20 @@ export class MemoryPrivacy {
       for (const attempt of this.store.all("SELECT o.task_id parent_task_id,a.task_id FROM routine_origins o JOIN routine_occurrences c ON c.routine_id=o.routine_id JOIN routine_occurrence_attempts a ON a.occurrence_id=c.id")) if (tasks.has(String(attempt.parent_task_id))) tasks.add(String(attempt.task_id));
       // A background job is one context over its rounds, and it was dispatched with the dispatching turn's words.
       for (const job of jobs) if ((job.origin_task_id && tasks.has(String(job.origin_task_id))) || job.tasks.some((task) => tasks.has(task))) for (const task of job.tasks) tasks.add(task);
+      // A helper the user kept opened its chat with that job's result; whoever read it there saw it too.
+      for (const job of jobs) if (job.kept && (tasks.has(String(job.keptIn)) || job.tasks.some((task) => tasks.has(task)))) {
+        for (const message of this.store.all("SELECT id FROM agent_messages WHERE source_key IN (?,?)", `job-kept:${job.kept}`, `job-kept-page:${job.kept}`)) {
+          messageIds.add(String(message.id));
+          for (const task of messageReaders.get(String(message.id)) ?? []) tasks.add(task);
+        }
+        bots.add(String(job.kept));
+      }
       for (const link of this.store.all("SELECT parent_task_id,child_task_id,root_task_id FROM a2a_messages")) if ([link.parent_task_id, link.child_task_id, link.root_task_id].some((t) => tasks.has(String(t)))) for (const t of [link.parent_task_id, link.child_task_id, link.root_task_id]) tasks.add(String(t));
       for (const task of allTasks) if (tasks.has(String(task.id))) bots.add(String(task.bot_id));
       for (const task of allTasks) if (task.ended_at === null && bots.has(String(task.bot_id))) tasks.add(String(task.id));
       changed = before !== tasks.size + documents.size;
     }
     for (const message of this.store.all("SELECT id,bot_id,task_id FROM agent_messages")) if (tasks.has(String(message.task_id))) { messageIds.add(String(message.id)); bots.add(String(message.bot_id)); }
-    // A helper the user kept opened its chat with that job's result.
-    for (const job of jobs) if (job.kept && job.tasks.some((task) => tasks.has(task))) {
-      for (const message of this.store.all("SELECT id FROM agent_messages WHERE source_key IN (?,?)", `job-kept:${job.kept}`, `job-kept-page:${job.kept}`)) messageIds.add(String(message.id));
-      bots.add(String(job.kept));
-    }
     for (const task of allTasks) if (tasks.has(String(task.id))) bots.add(String(task.bot_id));
     // Stop current work of affected contacts: its live Pi context may contain
     // raw history even if it hasn't reached a model-request boundary yet.
@@ -316,7 +324,9 @@ export class MemoryPrivacy {
         );
       }
       for (const message of plan.messages) {
-        const row = this.store.get("SELECT conversation_id FROM agent_messages WHERE id=?", message);
+        const row = this.store.get("SELECT conversation_id,source_key FROM agent_messages WHERE id=?", message);
+        const opened = /^job-kept:(.+)$/.exec(String(row?.source_key ?? ""))?.[1];
+        if (opened) this.store.run("UPDATE agent_jobs SET brief_json=json_remove(brief_json,'$.kept','$.keptReport') WHERE kept_bot_id=?", opened);
         if (row?.conversation_id) deleteHandoverForConversation(this.store, String(row.conversation_id));
         this.store.run("UPDATE agent_messages SET content=? WHERE id=?", redacted, message);
       }

@@ -554,8 +554,7 @@ struct MainView: View {
                 groupPresentation.target = nil
                 ui.closeTopic(botID: botID)
                 ui.page = .conversation
-                workspace.showLatest(botID: botID)
-                workspace.select(botID)
+                workspace.openLatestChat(botID: botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
                 groupPresentation.target = nil
@@ -565,6 +564,7 @@ struct MainView: View {
                 ui.agentComposing = nil
                 agents.start()
                 agents.select(key)
+                agents.refreshForNotification(key)
             }
             workspace.onNotify = { title, body, botID, kind in
                 AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)

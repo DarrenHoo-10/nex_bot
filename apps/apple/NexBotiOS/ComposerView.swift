@@ -302,8 +302,8 @@ struct ComposerView: View {
                 InlinePhotoTray(
                     maxCount: max(0, ChatAttachment.maxCount - conversation.attachments.count),
                     disabled: conversation.isSending || conversation.isUploadingAttachments,
-                    onSend: { photos in
-                        Task { await sendPickedPhotos(photos) }
+                    onConfirm: { photos in
+                        Task { await attachPickedPhotos(photos) }
                     },
                     onError: { actionError = $0 },
                     onClose: { showPhotoTray = false }
@@ -681,7 +681,7 @@ struct ComposerView: View {
         }
     }
 
-    private func sendPickedPhotos(_ photos: [InlinePickedPhoto]) async {
+    private func attachPickedPhotos(_ photos: [InlinePickedPhoto]) async {
         guard !photos.isEmpty else { return }
         if conversation.replyJob != nil {
             actionError = "回复后台任务时不能附带文件"
@@ -690,11 +690,6 @@ struct ComposerView: View {
         actionError = nil
         for photo in photos {
             await conversation.addAttachment(name: photo.name, data: photo.data)
-        }
-        if !conversation.isUploadingAttachments,
-           conversation.attachments.allSatisfy({ $0.errorMessage == nil && !$0.isUploading }),
-           canSend {
-            await send()
         }
     }
 

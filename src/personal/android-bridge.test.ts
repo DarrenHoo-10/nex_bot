@@ -9,9 +9,9 @@ import {
 let host: Record<string, any>;
 let connectNative: () => void;
 let sendFromNative: (payload: unknown) => void;
-let native: Record<"request" | "action" | "subscribe" | "unsubscribe" | "streamOpen" | "streamText" | "streamBinary" | "streamClose", ReturnType<typeof vi.fn>>;
+let native: Record<"request" | "action" | "messageMenu" | "subscribe" | "unsubscribe" | "streamOpen" | "streamText" | "streamBinary" | "streamClose", ReturnType<typeof vi.fn>>;
 beforeEach(() => {
-  native = { request: vi.fn(), action: vi.fn(), subscribe: vi.fn(), unsubscribe: vi.fn(), streamOpen: vi.fn(), streamText: vi.fn(), streamBinary: vi.fn(), streamClose: vi.fn() };
+  native = { request: vi.fn(), action: vi.fn(), messageMenu: vi.fn(), subscribe: vi.fn(), unsubscribe: vi.fn(), streamOpen: vi.fn(), streamText: vi.fn(), streamBinary: vi.fn(), streamClose: vi.fn() };
   const events = new EventTarget();
   host = { addEventListener: events.addEventListener.bind(events), dispatchEvent: events.dispatchEvent.bind(events) };
   vi.stubGlobal("window", host);
@@ -40,6 +40,27 @@ it('ignores a child-frame port before the native handshake and queues requests',
   expect(host.NexAndroid).toBeUndefined();
 });
 afterEach(() => vi.unstubAllGlobals());
+
+it("only sends current message menu visibility, including after the native port is replaced", () => {
+  const show = (detail: boolean) => host.dispatchEvent(new CustomEvent("nex-android-message-menu", { detail }));
+  show(true);
+  show(false);
+  connectNative();
+  expect(native.messageMenu).not.toHaveBeenCalled();
+  show(true);
+  show(true);
+  expect(native.messageMenu.mock.calls).toEqual([["1"]]);
+
+  const postMessage = vi.fn();
+  const handshake = new MessageEvent("message", { data: "nex-workspace-port" });
+  Object.defineProperty(handshake, "ports", { value: [{ postMessage }] });
+  host.dispatchEvent(handshake);
+  show(false);
+  expect(postMessage.mock.calls.map(([raw]) => JSON.parse(raw))).toEqual([
+    { method: "messageMenu", args: ["1"] },
+    { method: "messageMenu", args: ["0"] },
+  ]);
+});
 
 it("drops pre-aborted and queued reads before handshake without dropping their neighbours", async () => {
   const controller = new AbortController();

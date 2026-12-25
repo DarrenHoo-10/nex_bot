@@ -22,13 +22,13 @@ function encodedPhotosToFiles(items: NativeEncodedPhoto[]): File[] {
 export interface PhotoTrayProps {
   maxCount: number;
   disabled?: boolean;
-  onSendFiles: (files: File[]) => void | Promise<void>;
+  onConfirm: (files: File[]) => void | Promise<void>;
   onError: (message: string) => void;
   onClose: () => void;
 }
 
-/** Feishu-style inline photo tray for Android WebView (camera + gallery rail, recent photos strip, 原图 + 发送 bar). */
-export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, onClose }: PhotoTrayProps) {
+/** All photo sources add attachments to the current draft. Only the composer sends it. */
+export function PhotoTray({ maxCount, disabled = false, onConfirm, onError, onClose }: PhotoTrayProps) {
   const [loading, setLoading] = useState(true);
   const [permission, setPermission] = useState<"granted" | "limited" | "denied">("granted");
   const [items, setItems] = useState<NativePhotoItem[]>([]);
@@ -90,6 +90,13 @@ export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, on
     });
   };
 
+  const confirmPhotos = (encoded: NativeEncodedPhoto[]) => {
+    if (!mounted.current || !encoded.length) return;
+    const files = encodedPhotosToFiles(encoded);
+    onClose();
+    return onConfirm(files);
+  };
+
   const handleCamera = async () => {
     if (busy || disabled || !desktop?.takePhoto) return;
     if (maxCount <= 0) {
@@ -98,13 +105,7 @@ export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, on
     }
     setBusy(true);
     try {
-      const encoded = await desktop.takePhoto(original);
-      if (!mounted.current) return;
-      if (encoded.length > 0) {
-        const files = encodedPhotosToFiles(encoded);
-        onClose();
-        await onSendFiles(files);
-      }
+      await confirmPhotos(await desktop.takePhoto(original));
     } catch (error) {
       if (mounted.current) onError(userErrorText(error, "拍照失败"));
     } finally {
@@ -120,13 +121,7 @@ export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, on
     }
     setBusy(true);
     try {
-      const encoded = await desktop.pickGalleryPhotos(maxCount, original);
-      if (!mounted.current) return;
-      if (encoded.length > 0) {
-        const files = encodedPhotosToFiles(encoded);
-        onClose();
-        await onSendFiles(files);
-      }
+      await confirmPhotos(await desktop.pickGalleryPhotos(maxCount, original));
     } catch (error) {
       if (mounted.current) onError(userErrorText(error, "选择图片失败"));
     } finally {
@@ -134,17 +129,11 @@ export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, on
     }
   };
 
-  const handleSend = async () => {
+  const handleConfirm = async () => {
     if (busy || disabled || selected.length === 0 || !desktop?.readPhotos) return;
     setBusy(true);
     try {
-      const encoded = await desktop.readPhotos(selected, original);
-      if (!mounted.current) return;
-      if (encoded.length > 0) {
-        const files = encodedPhotosToFiles(encoded);
-        onClose();
-        await onSendFiles(files);
-      }
+      await confirmPhotos(await desktop.readPhotos(selected, original));
     } catch (error) {
       if (mounted.current) onError(userErrorText(error, "读取图片失败"));
     } finally {
@@ -158,7 +147,7 @@ export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, on
     });
   };
 
-  const sendDisabled = disabled || busy || selected.length === 0;
+  const confirmDisabled = disabled || busy || selected.length === 0;
 
   return (
     <section ref={tray} className="photo-tray" aria-label="图片选择">
@@ -248,11 +237,11 @@ export function PhotoTray({ maxCount, disabled = false, onSendFiles, onError, on
 
         <button
           type="button"
-          className="photo-tray-send"
-          disabled={sendDisabled}
-          onClick={() => void handleSend()}
+          className="photo-tray-confirm"
+          disabled={confirmDisabled}
+          onClick={() => void handleConfirm()}
         >
-          {busy ? "发送中…" : selected.length > 0 ? `发送 (${selected.length})` : "发送"}
+          {selected.length > 0 ? `确认 (${selected.length})` : "确认"}
         </button>
       </div>
     </section>

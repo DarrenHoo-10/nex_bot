@@ -1,6 +1,6 @@
 import { userErrorText } from "../../lib/http-errors";
 import { copyText } from "../../lib/copy-text";
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ArrowUp, Copy, MessageSquarePlus, MessageSquareText, Trash2 } from "lucide-react";
 import type { Note } from "./WorkbenchReview";
@@ -227,6 +227,14 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, disabled = false,
   }
 
   const editor = useRef<HTMLDivElement>(null);
+  const menuVisible = !disabled && edit?.writing === false;
+  useLayoutEffect(() => {
+    if (!menuVisible || document.documentElement.dataset.platform !== "android") return;
+    const notify = (visible: boolean) => window.dispatchEvent(new CustomEvent("nex-android-message-menu", { detail: visible }));
+    notify(true);
+    return () => { notify(false); };
+  }, [menuVisible]);
+
   useEffect(() => {
     if (!edit) return;
     const outside = (event: Event) => {

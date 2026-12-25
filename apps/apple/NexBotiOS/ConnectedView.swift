@@ -294,6 +294,7 @@ private struct ConnectedWorkspace: View {
             nav.groupTarget = nil
             agents.start()
             nav.selectTab(.agent, target: key)
+            if agents.selectedKey == key { agents.refreshForNotification(key) }
         }
         workspace.onNotify = { [weak model, weak workspace] title, body, botID, kind in
             guard let workspace, model?.workspace === workspace else { return }

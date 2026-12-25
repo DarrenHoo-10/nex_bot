@@ -148,10 +148,11 @@ const projectedReply = (id: string, ts: number, seq: number, textValue: string, 
   replyPhase: "final",
 });
 
-async function mountWorkspace(selected?: string) {
+async function mountWorkspace(selected?: string, openSession?: { key: CliSessionKey; nonce: number; fromNotification: boolean }) {
   if (selected) localStorage.setItem("nexbot.cliSelected", selected);
   await act(async () => {
     root.render(createElement(CliAgentsWorkspace, {
+      openSession,
       sidebar: createElement("div", { "data-testid": "sidebar" }),
       dark: false,
       collapsed: false,
@@ -528,6 +529,32 @@ describe("Core restart reconnect and catch-up", () => {
     } finally {
       clearLocalCache();
     }
+  });
+
+  it("immediately refreshes the visible session on notification, once per tap, preserving the draft", async () => {
+    const row = session({ nativeId: "notice", title: "通知会话" });
+    const user = projectedUser("u1", 10, 100, "问题", "turn-1");
+    const reply = projectedReply("a1", 20, 200, "通知对应的回复", "turn-1");
+    fixture.fetchSnapshot.mockResolvedValue({ devices: [device()], sessions: [row], requests: [], teams: [] });
+    fixture.fetchItems
+      .mockResolvedValueOnce({ epoch: 1, view: "conversation", items: [user], more: false })
+      .mockResolvedValue({ epoch: 1, view: "conversation", items: [user, reply], more: false });
+    await mountWorkspace(row.key);
+    await act(async () => lastSocket().open());
+    await advance(0);
+    const area = () => container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+    await typeText(area(), "保留草稿");
+    const tap = { key: row.key, nonce: 1, fromNotification: true };
+    await mountWorkspace(row.key, tap);
+    expect(text()).toContain("通知对应的回复");
+    expect(area().value).toBe("保留草稿");
+    await mountWorkspace(row.key, { ...tap });
+    expect(fixture.fetchItems).toHaveBeenCalledTimes(2);
+    await mountWorkspace(row.key, { ...tap, nonce: 2 });
+    expect(fixture.fetchItems).toHaveBeenCalledTimes(3);
+    await act(async () => lastSocket().drop(CLOSE_UNAUTHORIZED));
+    await mountWorkspace(row.key, { ...tap, nonce: 3 });
+    expect(fixture.fetchItems).toHaveBeenCalledTimes(3);
   });
 
   it("cancels TranscriptView fallback timers and discards in-flight HTTP reads on 4401 unauthorized", async () => {
