@@ -349,6 +349,10 @@ export class MemoryPrivacy {
           this.store.run("UPDATE agent_jobs SET title=?,brief_json='{}',progress=NULL,stopped_at=COALESCE(stopped_at,?) WHERE id=?", redacted, now(), job.id);
           this.store.run("UPDATE agent_messages SET content=? WHERE source_key=?", redacted, `job-start:${job.id}`);
         }
+        for (const split of this.store.all("SELECT id FROM job_splits WHERE origin_task_id=? OR id=(SELECT split_id FROM agent_jobs WHERE id=?)", task, String(job?.id ?? ""))) {
+          this.store.run("UPDATE job_splits SET title=?,stopped_at=COALESCE(stopped_at,?) WHERE id=?", redacted, now(), split.id);
+          this.store.run("UPDATE agent_messages SET content=? WHERE source_key=?", redacted, `job-split:${split.id}`);
+        }
         this.store.run("UPDATE agent_job_reports SET summary=?,question=CASE WHEN question IS NULL THEN NULL ELSE ? END,detail=NULL WHERE task_id=?", redacted, redacted, task);
         this.store.run("UPDATE job_tool_receipts SET result_json=? WHERE call_id IN (SELECT id FROM tool_calls WHERE task_id=?)", JSON.stringify({ forgotten: true }), task);
       }

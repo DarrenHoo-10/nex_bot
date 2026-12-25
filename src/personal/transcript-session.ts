@@ -98,7 +98,8 @@ function sameRecordRow(a: RecordRow, b: RecordRow): boolean {
     a.updated_at !== b.updated_at ||
     a.input_status !== b.input_status ||
     a.job_state !== b.job_state ||
-    a.task_id !== b.task_id
+    a.task_id !== b.task_id ||
+    JSON.stringify(a.split) !== JSON.stringify(b.split)
   ) {
     return false;
   }

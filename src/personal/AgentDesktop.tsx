@@ -16,6 +16,8 @@ import "./groups.css";
 import { activeMemberName, answerCollaboration, CollaborationContext, contactJobs, contactLines, decideCollaboration, isDecisionConflict, openCollaborations, stopCollaboration, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
 import type { BotCollaboration } from "../../shared/bot-collaboration";
 import { BotCollaborationCard, collaborationAnchor, CollaborationDock } from "./components/BotCollaborationCard";
+import { JobSplitCard } from "./components/JobSplitCard";
+import { JobSplitContext, type JobSplitStore } from "./job-splits";
 import { TopicBubble, groupExternalTopics, isExternalGroupTopic, topicContextBarSubtitle, topicDisplayTitle, topicTimeline, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
 import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FocusEvent as ReactFocusEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
@@ -41,7 +43,7 @@ import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
 import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelRight, Sparkles, Square, X } from "lucide-react";
-import { agentModeAvailable, api, desktop, getSessionAuthVersion, modelName, modelStatusBanner, openJob, reportSuspectedAuthFailure, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
+import { agentModeAvailable, api, desktop, getSessionAuthVersion, modelName, modelStatusBanner, openJob, reportSuspectedAuthFailure, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type JobSplit, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope, scheduleWorkspaceSnapshot } from "./local-content-cache";
@@ -151,6 +153,7 @@ const ProviderSettings = lazy(() => import("./ProviderSettings").then(module => 
 const SettingsPage = lazy(() => loadSettings().then(module => ({ default: module.SettingsPage })));
 const TodoWorkspace = lazy(() => loadTodos().then(module => ({ default: module.TodoWorkspace })));
 const MemoryLibrary = lazy(() => loadLibrary().then(module => ({ default: module.MemoryLibrary })));
+const JobSplitPanel = lazy(() => import("./components/JobSplitPanel").then(module => ({ default: module.JobSplitPanel })));
 const BotCollaborationPanel = lazy(() => import("./components/BotCollaborationPanel").then(module => ({ default: module.BotCollaborationPanel })));
 const GroupWorkspace = lazy(() => import("./groups").then(module => ({ default: module.GroupWorkspace })));
 const ComputerPreviewViewer = lazy(() => import("./computer-preview/ComputerPreviewViewer").then(module => ({ default: module.ComputerPreviewViewer })));
@@ -3218,9 +3221,10 @@ export function AgentDesktop() {
   const contactWork = useMemo(() => contactLines(collaborations.list), [collaborations.list]);
   const contactJobsMap = useMemo(() => contactJobs(collaborations.list), [collaborations.list]);
   const [collabFocus, setCollabFocus] = useState<{ id: string; member: string; opener?: HTMLElement | null }>();
+  const [splitFocus, setSplitFocus] = useState<{ split: JobSplit; jobId: string; opener?: HTMLElement | null }>();
   const [pendingCollabJump, setPendingCollabJump] = useState<{ id: string; botId: string; member: string; nonce: number } | null>(null);
   const [groupCollabJump, setGroupCollabJump] = useState<{ id: string; groupId: string; member: string; nonce: number } | null>(null);
-  useEffect(() => { setCollabFocus(undefined); }, [botId, page]);
+  useEffect(() => { setCollabFocus(undefined); setSplitFocus(undefined); }, [botId, page]);
   useEffect(() => {
     if (!pendingCollabJump) return;
     if (page !== "agent" || botId !== pendingCollabJump.botId || conversation || jobView) return;
@@ -3245,10 +3249,17 @@ export function AgentDesktop() {
     return () => window.cancelAnimationFrame(frame);
   }, [pendingCollabJump, page, botId, conversation, jobView, draftKey, transcriptState.key, transcriptState.loading, messages.length, motion, transcriptScroll]);
   const collabItem = collabFocus ? collaborations.byId.get(collabFocus.id) : undefined;
+  const jobSplitStore = useMemo<JobSplitStore>(() => ({
+    focus: splitFocus && { splitId: splitFocus.split.id, jobId: splitFocus.jobId },
+    open: (split, jobId, opener) => { setCollabFocus(undefined); setSplitFocus({ split, jobId, opener }); },
+    stop: async (split) => { await api("jobs/split/stop", { splitId: split.id }); await reload(true); },
+  }), [splitFocus, reload]);
+  // The panel follows the message, which knows the parts even after they left the workspace's recent jobs.
+  const splitItem = splitFocus && ((messages.find((m) => (m as { split?: JobSplit }).split?.id === splitFocus.split.id) as { split?: JobSplit } | undefined)?.split ?? splitFocus.split);
   const reloadCollaborations = collaborations.reload;
   const collaborationStore = useMemo<CollaborationStore>(() => ({
     byId: collaborations.byId, placed: placedDispatches,
-    open: (id, member, opener) => setCollabFocus({ id, member, opener }),
+    open: (id, member, opener) => { setSplitFocus(undefined); setCollabFocus({ id, member, opener }); },
     answer: async (request, decision, answers) => {
       await answerCollaboration(request, decision, answers);
       waitingQueueRef.current.workspaceChanged(true);
@@ -3504,7 +3515,7 @@ export function AgentDesktop() {
       closeDialog();
     })}/>);
   };
-  const panelOpen = page === "agent" && (detail || (wide && !!collabItem)) && !!displayBot, railClosed = !rail && wide;
+  const panelOpen = page === "agent" && (detail || (wide && (!!collabItem || !!splitItem))) && !!displayBot, railClosed = !rail && wide;
   const routines = state.routines.filter((r) => r.bot_id === botId);
   const heroState = !online ? companionLabels.offline : tasks.length ? taskPhrase(tasks[0]) : externalPending ? "等待回复" : externalWakeFailed ? "唤醒失败" : avatarState === "idle" ? "在线" : companionLabels[avatarState];
 
@@ -3608,7 +3619,7 @@ export function AgentDesktop() {
           {page === "agent" && displayBot ? <button type="button" className="bt-round glass assistant-inspector-toggle"
             data-jobs={badgeJobs.length > 0 && !panelOpen ? badgeJobs.length : undefined}
             aria-label={panelOpen ? "收起助手详情" : "助手详情"} title={panelOpen ? "收起助手详情" : "打开助手详情"}
-            aria-expanded={panelOpen} aria-controls="assistant-inspector" onClick={() => { if (collabFocus) { setCollabFocus(undefined); setDetail(false); } else setDetail(!detail); }}><PanelRight size={18} aria-hidden="true"/></button> : null}
+            aria-expanded={panelOpen} aria-controls="assistant-inspector" onClick={() => { if (collabFocus || splitFocus) { setCollabFocus(undefined); setSplitFocus(undefined); setDetail(false); } else setDetail(!detail); }}><PanelRight size={18} aria-hidden="true"/></button> : null}
         </div>
       </header>
 
@@ -3667,7 +3678,7 @@ export function AgentDesktop() {
               {peers.length ? <button type="button" onClick={() => { changeDraft(`@${peers[0].name} `); composerRef.current?.focus(); }}><AtSign size={13}/>让 {peers[0].name} 协作</button> : null}
             </div>
             <OnboardingChecklist state={state} botId={bot ? str(bot.id) : undefined} onSettings={(category) => openSettings(category)} onWrite={() => composerRef.current?.focus()}/>
-          </div> : <CollaborationContext.Provider value={collaborationStore}>{historyRows}</CollaborationContext.Provider>}
+          </div> : <CollaborationContext.Provider value={collaborationStore}><JobSplitContext.Provider value={jobSplitStore}>{historyRows}</JobSplitContext.Provider></CollaborationContext.Provider>}
           {liveStreaming.map((s) => {
             const link = state.delegations.find((d) => d.child_task_id === s.taskId), peer = state.bots.find((b) => b.id === link?.sender_bot_id);
             return <article className={`message assistant streaming ${link ? "a2a-reply" : ""}`} key={s.taskId}>
@@ -3814,7 +3825,12 @@ export function AgentDesktop() {
     {pastePreview && page === "agent" && <PastedTextPreviewPane className="paste-drawer-side glass" card={pastePreview} onExpand={() => expandPasteCard(pastePreview)} onClose={() => setPastePreview(null)}/>}
     {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, viewCacheScope])} botId={botId} {...preview} mobile={!wide} close={closeFilePreview} open={openFilePreview}
       copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
-    {page === "agent" && collabItem && collabFocus ? (wide ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`协作：${collabItem.title}`}>
+    {page === "agent" && splitItem && splitFocus && bot ? (() => {
+      const panel = <Suspense fallback={null}><JobSplitPanel split={splitItem} jobs={jobById} jobId={splitFocus.jobId} opener={splitFocus.opener} select={(jobId) => setSplitFocus({ split: splitItem, jobId })} actions={jobActions}
+        ask={(part) => { bumpDraftRevision(destination.current); setQuote({ author: str(bot.name), text: `${splitItem.title} · ${part.title}`, isSelection: false }); if (!wide) setSplitFocus(undefined); composerRef.current?.focus(); }}
+        close={() => setSplitFocus(undefined)}/></Suspense>;
+      return wide ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`拆开做：${splitItem.title}`}>{panel}</aside> : panel;
+    })() : page === "agent" && collabItem && collabFocus ? (wide ? <aside id="assistant-inspector" className="inspector ds-drawer glass collab-panel" aria-label={`协作：${collabItem.title}`}>
       <CollaborationContext.Provider value={collaborationStore}><Suspense fallback={null}><BotCollaborationPanel item={collabItem} member={collabFocus.member} opener={collabFocus.opener} select={(member) => setCollabFocus((current) => current ? { ...current, member } : { id: collabItem.id, member })} openSession={openCliSession} close={() => setCollabFocus(undefined)}/></Suspense></CollaborationContext.Provider>
     </aside> : <CollaborationContext.Provider value={collaborationStore}><Suspense fallback={null}><BotCollaborationPanel item={collabItem} member={collabFocus.member} opener={collabFocus.opener} select={(member) => setCollabFocus((current) => current ? { ...current, member } : { id: collabItem.id, member })} openSession={openCliSession} close={() => setCollabFocus(undefined)}/></Suspense></CollaborationContext.Provider>) : page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="助手资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
@@ -3830,7 +3846,7 @@ export function AgentDesktop() {
       {bot && <div className="inspector-content">
         {tab === "profile" ? <>
           {panelOpen && summary && <InspectorTodos key={botId} owner={botId} today={summary.date} revise={reviseTodo} cache={todoCache} openTodo={openTodo}/>}
-          <JobPanel key={botId} botId={botId} jobs={openJobs} current={jobView} hasHistory={!!state.jobHistoryBotIds?.includes(botId)}
+          <JobPanel key={`jobs:${botId}`} botId={botId} jobs={openJobs} current={jobView} hasHistory={!!state.jobHistoryBotIds?.includes(botId)}
             actions={jobActions} reload={reload}/>
           <InspectorGroupChats key={`groups:${botId}`} groups={externalGroups} currentTopicId={jobView ? undefined : conversation} onOpenTopic={openGroupTopic}/>
 
@@ -3932,6 +3948,7 @@ export function AgentDesktop() {
     wide
     || waitingQueue.sheetOpen
     || Boolean(collabItem)
+    || Boolean(splitItem)
     || meSheetOpen
     || dialog
     || preview
@@ -4142,7 +4159,7 @@ function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key:
     {detail ? <p className="cli-dispatch-detail">{detail}</p> : null}
   </div>;
 }
-const AgentMessage = memo(function AgentMessage({ onLibrarySettings, todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, onAvatarClick, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, onOpenSecretVault, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { onLibrarySettings: () => void; todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; onAvatarClick?: (anchor: HTMLElement) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; onOpenSecretVault?: (itemId?: string | null) => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
+const AgentMessage = memo(function AgentMessage({ onLibrarySettings, todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, onAvatarClick, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, onOpenSecretVault, references, askAnswer = null, askActions, notes, onNotes, disableAnnotations = false }: { onLibrarySettings: () => void; todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[]; split?: JobSplit }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; onAvatarClick?: (anchor: HTMLElement) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; onOpenSecretVault?: (itemId?: string | null) => void; references?: ReferenceActions; notes: Note[]; onNotes: (next: Note[]) => void; disableAnnotations?: boolean }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
   const parsed = useMemo(() => parseMessageMedia(str(m.content), false, m.role === "user"), [m.content, m.role]);
   const parsedAnn = useMemo(() => (m.role === "user" && parsed.text ? parseSentAnnotations(parsed.text) : { text: parsed.text, annotations: [] }), [m.role, parsed.text]);
@@ -4163,6 +4180,7 @@ const AgentMessage = memo(function AgentMessage({ onLibrarySettings, todoNavigat
     <TodoCard key={link.id} link={link} bots={bots} {...todoNavigation}/>);
   const secretCard = m.secret;
   if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={msgId}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged} onOpenVault={onOpenSecretVault}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
+  if (m.split) return <><JobSplitCard split={m.split} jobs={jobs} bot={bot} bots={bots}/>{cards}</>;
   if (jobId && str(m.source_key).startsWith("job-start:")) return <><JobMarker message={m} job={job} open={jobActions.open}/>{cards}</>;
   if (str(m.cli_session_key) && str(m.source_key).startsWith("cli-dispatch")) return <><CliDispatchMarker message={m} open={onOpenCliSession}/>{cards}</>;
   if (jobId && m.job_state) return <article className="message assistant job-report group-end" data-message-id={msgId}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><JobReportCard message={m} job={job} hasReply={hasJobReply} busy={busy} actions={jobActions} renderContent={(value) => <AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={value} onPreviewFile={onPreviewFile}/></AnnotatedMessage>} onDeleteImage={(image) => onDeleteImage(msgId, image)}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;

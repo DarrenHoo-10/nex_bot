@@ -1,0 +1,56 @@
+/* A request the Bot split up: the parts side by side, and one of them large. Shares the collaboration card's surface. */
+.split-head { display: flex; align-items: baseline; gap: 10px; }
+.split-card[data-tone="wait"] .collab-state { color: var(--warning); }
+.split-card[data-tone="done"] .collab-state { color: var(--success); }
+.split-card[data-tone="idle"] .collab-state { color: var(--muted-foreground); }
+.split-parts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 24px; }
+.split-parts[data-count="2"] { grid-template-columns: repeat(2, minmax(0, 200px)); }
+.rk-workspace .collab-card .split-part { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; justify-content: stretch; justify-items: stretch; width: 100%; min-width: 0; height: auto; padding: 0; border: 0; border-radius: 16px; background: none; color: var(--foreground); }
+.split-tile { position: relative; display: block; aspect-ratio: 8 / 11; overflow: hidden; border-radius: 15px; background: var(--card); transition: transform 200ms cubic-bezier(.22, .8, .26, 1); }
+.split-part:hover .split-tile { transform: translateY(-2px); }
+.split-part[aria-pressed="true"] .split-tile { box-shadow: 0 0 0 2px var(--brand); }
+.split-face { position: absolute; z-index: 2; top: -17px; right: 9px; animation: split-arrive 420ms cubic-bezier(.22, .8, .26, 1) both; }
+.split-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 8; overflow: hidden; margin: 16px 14px 0; font-size: 13px; line-height: 20px; color: var(--foreground); overflow-wrap: anywhere; }
+[data-busy] > .split-text { color: var(--muted-foreground); -webkit-line-clamp: 4; }
+[data-busy]::after { content: ""; position: absolute; inset: auto 14px 16px; height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--brand-soft) 25%, var(--brand) 50%, var(--brand-soft) 75%); background-size: 200% 100%; animation: split-working 1.6s linear infinite; }
+.split-caption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; min-height: 20px; font-size: 14px; line-height: 20px; font-weight: 500; }
+.split-caption > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.split-caption > em { font-style: normal; font-weight: 400; font-size: 13px; color: var(--muted-foreground); }
+.split-part:is([data-stage="question"], [data-stage="approval"]) em { color: var(--warning); font-weight: 500; }
+.split-part[data-stage="failed"] em { color: var(--destructive); }
+.split-picture { position: absolute; inset: 0; overflow: hidden; background: #fff; animation: split-reveal 420ms ease both; }
+.split-picture > img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.split-page { position: absolute; top: 0; left: 0; display: block; height: 495px; transform-origin: 0 0; pointer-events: none; }
+.split-page > iframe { display: block; width: 100%; height: 100%; border: 0; background: #fff; }
+
+.rk-workspace .inspector.collab-panel:has(.split-stage) { gap: 0; }
+:is(.rk-workspace, .collab-sheet) .collab-panel-tabs .split-tab { padding: 0 13px; }
+.split-stage { display: flex; flex: 1; flex-direction: column; gap: 14px; min-height: 0; padding: 4px 10px 10px; overflow-y: auto; overscroll-behavior: contain; }
+.split-canvas { display: grid; flex: 1 0 auto; min-height: min(560px, 62vh); overflow: hidden; border-radius: 20px; background: #fff; box-shadow: var(--shadow-float); }
+.split-canvas > iframe { display: block; width: 100%; height: 100%; border: 0; }
+.split-canvas > img { width: 100%; height: 100%; object-fit: contain; }
+.split-loading { background: var(--muted); }
+.split-words { flex: none; font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.split-stage > .collab-live { padding: 6px 2px; }
+.split-actions { display: flex; flex: none; gap: 8px; padding: 12px 4px 4px; }
+:is(.rk-workspace, .collab-sheet) .split-actions button { flex: 1; min-height: 44px; padding: 0 18px; border: 0; border-radius: 13px; background: var(--secondary); color: var(--foreground); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+:is(.rk-workspace, .collab-sheet) .split-actions button[data-primary] { background: var(--primary); color: var(--primary-foreground); }
+:is(.rk-workspace, .collab-sheet) .split-actions button:active { scale: 0.985; }
+.collab-sheet.split-sheet { height: calc(var(--nex-vh, 1dvh) * 88); }
+
+@keyframes split-arrive { from { opacity: 0; transform: translateY(12px) scale(.6); } }
+@keyframes split-reveal { from { opacity: 0; } }
+@keyframes split-working { to { background-position: -200% 0; } }
+@media (max-width: 720px) {
+  .split-parts, .split-parts[data-count="2"] { grid-template-columns: repeat(var(--split-columns, 3), minmax(0, 1fr)); gap: 9px; margin-top: 20px; }
+  .split-parts[data-count="2"] { --split-columns: 2; }
+  .split-tile { border-radius: 12px; }
+  .split-face { top: -15px; right: 4px; }
+  .split-text { margin: 12px 10px 0; font-size: 12.5px; line-height: 18px; -webkit-line-clamp: 6; }
+  .split-caption { font-size: 13px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .split-face, .split-picture { animation: none; }
+  .split-tile { transition: none; }
+  [data-busy]::after { animation: none; }
+}

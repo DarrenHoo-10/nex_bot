@@ -286,7 +286,7 @@ export class AgentModule {
   }
   /** Appends a deduplicated system activity input to wake an assistant's conversation (e.g. after a secret fill card).
    * `display` is what the chat shows when the model needs more than the user should read; pass `null` to wake silently without adding a chat bubble. */
-  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session, display?: string | null): { taskId: string; conversationId: string } | null {
+  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session, display?: string | null, model?: TaskModelSelection): { taskId: string; conversationId: string } | null {
     this.requireLocalBot(botId);
     content = text(content);
     sourceKey = text(sourceKey, 200);
@@ -307,7 +307,7 @@ export class AgentModule {
     if (!targetConv) return null;
     if (this.store.get("SELECT id FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", targetConv, sourceKey)) return null;
     const taskId = this.store.transaction(() => {
-      const acceptedTaskId = this.store.accept(targetConv, content, sourceKey, sessionId, undefined, "system");
+      const acceptedTaskId = this.store.accept(targetConv, content, sourceKey, sessionId, model, "system");
       this.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", acceptedTaskId, botId, "owner", `owner-task:${acceptedTaskId}`);
       if (!this.store.get("SELECT conversation_id FROM agent_topics WHERE conversation_id=?", targetConv)) {
         this.store.run("UPDATE agent_inboxes SET active_task_id=? WHERE bot_id=?", acceptedTaskId, botId);
@@ -706,6 +706,11 @@ export class AgentModule {
     return this.store.all("SELECT content FROM transcript WHERE task_id=? AND source_key LIKE 'image:%' ORDER BY created_at,rowid", taskId).map((row) => String(row.content))
       .filter((content) => ![...content.matchAll(/\/api\/attachments\/([\w-]+)/g)].some((match) => text.includes(match[0])));
   }
+  /** The last page a background run drew with html.render, delivered with its report so the user sees it in the chat. */
+  reportPage(taskId: string): string[] {
+    const row = this.store.get("SELECT content FROM transcript WHERE task_id=? AND source_key LIKE 'html:%' ORDER BY created_at DESC,rowid DESC LIMIT 1", taskId);
+    return row ? [String(row.content)] : [];
+  }
   /** Publishes a background run's report once and binds the attachments it shows to it, so attachment authorization works. Returns the message id. */
   publishReport(botId: string, role: string, kind: string, content: string, source: string, taskId: string): string | undefined {
     return this.store.transaction(() => {
@@ -740,7 +745,7 @@ export class AgentModule {
     if (!this.store.get("SELECT 1 FROM bots WHERE id=? AND status='active' AND id NOT IN (SELECT bot_id FROM external_bots)", botId)) return undefined;
     if (
       this.store.get("SELECT 1 FROM agent_jobs WHERE origin_task_id=? LIMIT 1", taskId)
-      || this.store.get("SELECT 1 FROM tool_calls WHERE task_id=? AND tool_name='job.start' AND status IN ('ready','executing','succeeded') LIMIT 1", taskId)
+      || this.store.get("SELECT 1 FROM tool_calls WHERE task_id=? AND tool_name IN ('job.start','job.split') AND status IN ('ready','executing','succeeded') LIMIT 1", taskId)
     ) return undefined;
     const count = Number(
       this.store.get(
@@ -947,6 +952,10 @@ export class AgentModule {
         const jobId = job[1] === "start" ? job[2] : job[1] === "report" ? report?.job_id : this.store.get("SELECT j.id FROM agent_jobs j JOIN tasks t ON t.conversation_id=j.conversation_id WHERE t.id=?", String(message.task_id ?? ""))?.id;
         const row = jobId ? this.store.get("SELECT title FROM agent_jobs WHERE id=?", String(jobId)) : undefined;
         if (row) projected = { ...projected, job_id: jobId, job_title: row.title, ...(job[1] === "report" ? { job_state: report!.state } : {}) };
+      }
+      if (String(message.source_key).startsWith("job-split:") && message.content !== "[已遗忘]") {
+        const split = this.jobs?.splitView(String(message.source_key).slice("job-split:".length));
+        if (split) projected = { ...projected, split };
       }
       const dispatch = /^cli-dispatch(?:-(start|accepted|cancelled|question|recovery|approval|escalated))?:([^:]+)/.exec(String(message.source_key));
       if (dispatch) {

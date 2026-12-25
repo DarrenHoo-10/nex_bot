@@ -2168,6 +2168,9 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/jobs/detail" && request.method === "GET") {
         json(response, 200, jobs.detail(text(url.searchParams.get("id"), 100))); return;
       }
+      if (url.pathname === "/api/jobs/visual" && request.method === "GET") {
+        json(response, 200, jobs.visual(text(url.searchParams.get("id"), 100))); return;
+      }
       if (url.pathname === "/api/messages" && request.method === "GET") {
         const conv = text(url.searchParams.get("conversation"), 100);
         if (!store.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')",conv) || store.get("SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id WHERE t.conversation_id=? AND o.execution=1",conv)) throw new IdentityError(404,"会话不存在");
@@ -2428,6 +2431,9 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/jobs/input") {
         const expected = data.taskId == null ? undefined : { taskId: text(data.taskId,100), version: Number(data.version) };
         json(response, 202, jobs.input(text(data.jobId, 100), text(data.text), text(data.clientId, 100), "direct", String(session.id), false, expected)); return;
+      }
+      if (url.pathname === "/api/jobs/split/stop") {
+        json(response, 200, jobs.stopSplit(text(data.splitId, 100))); return;
       }
       if (url.pathname === "/api/jobs/stop") {
         const jobId = text(data.jobId, 100);
