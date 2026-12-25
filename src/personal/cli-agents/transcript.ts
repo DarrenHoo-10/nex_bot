@@ -243,7 +243,11 @@ export function applyTranscriptSnapshot(state: TranscriptSyncState, snapshot: Tr
   // reconciling just the visible seq interval would resurrect those records.
   const projected = snapshot.view === "conversation" || !!page[0]?.turnId;
   if (projected) {
-    const sameFeed = (state.view === "conversation" || !!state.items[0]?.turnId) && nextEpoch === state.epoch;
+    const sameFeed = (state.view === "conversation" || !!state.items[0]?.turnId)
+      && (state.epoch === 0 || nextEpoch === state.epoch);
+    if (sameFeed && !page.length && state.items.length) {
+      return nextEpoch === state.epoch ? state : { ...state, epoch: nextEpoch };
+    }
     const first = sameFeed && page.length ? state.items.findIndex(item => item.turnId === page[0]!.turnId) : -1;
     const merged = first > 0 ? [...state.items.slice(0, first), ...page] : page;
     if (sameFeed && page.length) {
@@ -261,7 +265,12 @@ export function applyTranscriptSnapshot(state: TranscriptSyncState, snapshot: Tr
     if (sameFeed && state.more === more && merged.length === state.items.length && merged.every((item, i) => item === state.items[i])) return state;
     return { epoch: nextEpoch, items: merged, more, view: "conversation" };
   }
-  if (state.view === "conversation") return { epoch: nextEpoch, items: page, more: snapshot.more };
+  if (state.view === "conversation") {
+    if (!page.length && state.items.length && !(snapshot.epoch !== undefined && state.epoch > 0 && snapshot.epoch > state.epoch)) {
+      return nextEpoch === state.epoch ? state : { ...state, epoch: nextEpoch };
+    }
+    return { epoch: nextEpoch, items: page, more: snapshot.more };
+  }
 
   if (snapshot.epoch !== undefined && state.epoch > 0 && snapshot.epoch > state.epoch) {
     return { epoch: snapshot.epoch, items: page, more: snapshot.more };

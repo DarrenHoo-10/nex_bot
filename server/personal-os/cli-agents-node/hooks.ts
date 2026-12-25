@@ -233,6 +233,8 @@ export interface HookServerOptions {
   active: () => boolean;
   /** Core is reachable. While it is not, prompts wait and are announced by `relink()`. Default: `active`. */
   linked?: () => boolean;
+  /** Core socket is open for native token authentication (may be true during v2 handshake before `markSynced`). Default: `linked`. */
+  nativeLinked?: () => boolean;
   /** The session runs in a live nex_bot terminal. A token of any other session is refused. */
   isLive: (ref: CliSessionRef) => boolean;
   /** Live sessions allowed to call `nex` (includes ACP / Codex terminals). Defaults to `isLive`. */
@@ -246,7 +248,13 @@ export interface HookServerOptions {
   /** Whether the calling session is a collaboration worker (customizes bypass error message). */
   isWorker?: (ref: CliSessionRef) => boolean;
   /** Forwarded `nex` collaboration command from a managed session to Core. */
-  teamCall?: (ref: CliSessionRef, command: string, args: Record<string, unknown>, requestId?: string) => Promise<HookTeamResult>;
+  teamCall?: (
+    ref: CliSessionRef,
+    command: string,
+    args: Record<string, unknown>,
+    requestId?: string,
+    options?: { signal?: AbortSignal },
+  ) => Promise<HookTeamResult>;
   /** Forwarded native-session collaboration command (team / hook pull only; resolved against local discovery). */
   nativeCall?: (
     command: string,
@@ -292,6 +300,8 @@ interface Pending {
   sockets: net.Socket[];
   timer: NodeJS.Timeout;
   done: boolean;
+  /** True once `cli.request` was successfully emitted to Core on an active link. */
+  announced: boolean;
 }
 
 /** `always`: hook.mjs applies the prompt's own permission_suggestions for the rest of the session. */
@@ -366,8 +376,8 @@ export class HookServer {
   private readonly secret: Buffer;
   private readonly pipePath: string;
   private readonly pending = new Map<string, Pending>();
-  /** closes Core did not hear because the link was down; sent by relink() */
-  private readonly unsent: Array<{ id: string; by: CliRequestResolvedBy }> = [];
+  /** closes Core did not hear because the link was down; deduped by id and flushed on relink() */
+  private readonly unsent = new Map<string, CliRequestResolvedBy>();
   private readonly sockets = new Set<net.Socket>();
   private readonly refAliases = new Map<string, CliSessionRef>();
   private server: net.Server | null = null;
@@ -401,7 +411,7 @@ export class HookServer {
       !this.nativeToken ||
       typeof token !== "string" ||
       token.length !== this.nativeToken.length ||
-      !this.linked() ||
+      !this.isNativeLinked() ||
       !this.options.active() ||
       this.closed
     ) {
@@ -422,7 +432,7 @@ export class HookServer {
     const isTokenValid = () =>
       !this.closed &&
       this.options.active() &&
-      this.linked() &&
+      this.isNativeLinked() &&
       this.nativeToken !== null &&
       this.nativeTokenEpoch === tokenEpoch;
     if (!isTokenValid()) {
@@ -562,6 +572,10 @@ export class HookServer {
 
   private linked(): boolean {
     return (this.options.linked ?? this.options.active)();
+  }
+
+  private isNativeLinked(): boolean {
+    return (this.options.nativeLinked ?? this.options.linked ?? this.options.active)();
   }
 
   private log(level: "debug" | "info" | "warn" | "error", message: string): void {
@@ -966,6 +980,10 @@ export class HookServer {
       send(nativeStatus, { v: 1, ...nativeResult, ...(requestId && !nativeResult.requestId ? { requestId } : {}) });
       return;
     }
+    const ac = new AbortController();
+    res.once("close", () => {
+      if (!res.writableEnded) ac.abort();
+    });
     const result = route === "/secret"
       ? await this.invokeSecret(ref, parsed.command, parsed.args, requestId)
       : route === "/todo"
@@ -974,7 +992,8 @@ export class HookServer {
           ? await this.invokeMemory(ref, parsed.command, parsed.args, requestId)
           : route === "/kb"
             ? await this.invokeKb(ref, parsed.command, parsed.args, requestId)
-            : await this.invokeTeam(ref, parsed.command, parsed.args, requestId);
+            : await this.invokeTeam(ref, parsed.command, parsed.args, requestId, ac.signal);
+    if (res.destroyed || res.writableEnded) return;
     const status = result.ok === false && result.data?.retryable === true ? 503 : 200;
     send(status, { v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) });
   }
@@ -999,6 +1018,7 @@ export class HookServer {
     this.closed = true;
     this.revokeNativeToken();
     this.passAll();
+    this.unsent.clear();
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
     const server = this.server;
@@ -1028,11 +1048,29 @@ export class HookServer {
     this.revokeNativeToken();
   }
 
-  /** Core is reachable again: announce every open request. */
+  private recordUnsent(id: string, by: CliRequestResolvedBy): void {
+    if (this.unsent.has(id) || this.unsent.size < 200) this.unsent.set(id, by);
+  }
+
+  /** Core is reachable again: flush buffered closures, expire stale cards, and announce every live open request. */
   relink(): void {
     if (this.closed || !this.linked()) return;
-    for (const closed of this.unsent.splice(0)) this.options.emit({ type: "cli.request.resolved", ...closed });
-    for (const pending of this.pending.values()) this.options.emit(pending.message);
+    for (const [id, by] of Array.from(this.unsent.entries())) {
+      if (this.options.emit({ type: "cli.request.resolved", id, by })) {
+        this.unsent.delete(id);
+      }
+    }
+    const now = (this.options.now ?? Date.now)();
+    for (const pending of Array.from(this.pending.values())) {
+      if (pending.done) continue;
+      if (pending.message.expiresAt <= now) {
+        this.finish(pending, "timeout", { decision: "pass" });
+        continue;
+      }
+      if (this.options.emit(pending.message)) {
+        pending.announced = true;
+      }
+    }
   }
 
   private passAll(): void {
@@ -1225,7 +1263,13 @@ export class HookServer {
       typeof message.requestId === "string" && message.requestId.trim()
         ? message.requestId.trim().slice(0, 128)
         : undefined;
+    const ac = new AbortController();
+    let replied = false;
+    socket.once("close", () => {
+      if (!replied) ac.abort();
+    });
     const replyTeam = (result: HookTeamResult) => {
+      replied = true;
       if (socket.destroyed || !socket.writable) return;
       socket.end(JSON.stringify({ v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) }) + "\n");
     };
@@ -1240,7 +1284,7 @@ export class HookServer {
         replyTeam({ ok: false, error: "协作命令参数无效" });
         return;
       }
-      void this.invokeTeam(ref, message.command, message.args, requestId).then(replyTeam);
+      void this.invokeTeam(ref, message.command, message.args, requestId, ac.signal).then(replyTeam);
       return;
     }
     if (this.acceptsNativeToken(message.token)) {
@@ -1257,6 +1301,7 @@ export class HookServer {
     command: string,
     args: Record<string, unknown>,
     requestId?: string,
+    signal?: AbortSignal,
   ): Promise<HookTeamResult> {
     if (this.closed || !this.options.active()) {
       return { ok: false, error: "本机控制已暂停", data: { retryable: true } };
@@ -1267,7 +1312,7 @@ export class HookServer {
     }
     if (!this.options.teamCall) return { ok: false, error: "协作功能未就绪" };
     try {
-      return await this.options.teamCall(ref, command, args, requestId);
+      return await this.options.teamCall(ref, command, args, requestId, signal ? { signal } : undefined);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "协作命令执行失败" };
     }
@@ -1453,7 +1498,7 @@ export class HookServer {
       if (!isQuestion && always && !open.always) {
         open.always = true;
         open.message = { ...open.message, always: true };
-        if (this.linked()) this.options.emit(open.message);
+        if (this.linked() && this.options.emit(open.message)) open.announced = true;
       }
       this.attach(open, socket);
       return;
@@ -1493,12 +1538,13 @@ export class HookServer {
       sockets: [],
       timer: setTimeout(() => this.finish(pending, "timeout", { decision: "pass" }), this.options.ttlMs ?? REQUEST_TTL_MS),
       done: false,
+      announced: false,
     };
     pending.timer.unref?.();
     this.pending.set(id, pending);
     this.attach(pending, socket);
     // Without a link the request waits for relink(); the terminal shows the prompt meanwhile.
-    if (this.linked()) this.options.emit(message);
+    if (this.linked() && this.options.emit(message)) pending.announced = true;
   }
 
   /** The open card for the same tool prompt: matching tool_use_id, or matching canonical tool input when either hook omitted tool_use_id. */
@@ -1548,7 +1594,10 @@ export class HookServer {
     pending.done = true;
     clearTimeout(pending.timer);
     this.pending.delete(pending.id);
-    if (by && !this.options.emit({ type: "cli.request.resolved", id: pending.id, by }) && this.unsent.length < 200) this.unsent.push({ id: pending.id, by });
+    if (by && (pending.announced || by === "gone")) {
+      const sent = (this.linked() || by === "gone") && this.options.emit({ type: "cli.request.resolved", id: pending.id, by });
+      if (!sent) this.recordUnsent(pending.id, by);
+    }
     const sockets = pending.sockets.splice(0);
     for (const socket of sockets) {
       if (reply) this.reply(socket, reply);

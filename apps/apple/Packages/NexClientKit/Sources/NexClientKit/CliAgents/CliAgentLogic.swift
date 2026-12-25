@@ -1227,19 +1227,34 @@ public enum CliTranscript {
         if let epoch, state.epoch > 0, epoch > state.epoch {
             return SyncState(epoch: epoch, items: page, more: more)
         }
+        if page.isEmpty {
+            if !state.items.isEmpty {
+                return SyncState(epoch: nextEpoch, items: state.items, more: state.more)
+            }
+            return SyncState(epoch: nextEpoch, items: state.items, more: more)
+        }
         // Projected snapshots replace *whole turns*, including the old provisional tail or
         // placeholder even when its seq lies outside the new page's visible interval.
         if let anchor = page.first?.turnId {
-            if more, let at = state.items.firstIndex(where: { $0.turnId == anchor }), at > 0 {
-                return SyncState(epoch: nextEpoch, items: Array(state.items[..<at]) + page, more: state.more)
+            let sameFeed = state.items.first?.turnId != nil && (state.epoch == 0 || nextEpoch == state.epoch)
+            let at = sameFeed ? state.items.firstIndex(where: { $0.turnId == anchor }) : nil
+            var merged = if let at, at > 0 { Array(state.items[..<at]) + page } else { page }
+            if sameFeed, let bounds = seqBounds(page) {
+                let covered = Set(page.compactMap(\.turnId))
+                // A delayed same-epoch refresh must not hide a newer live turn. A shorter
+                // reset for the *same* turn must still retract tentative text.
+                let after = state.items.filter { item in
+                    guard (item.seq ?? 0) > bounds.max else { return false }
+                    if let turnId = item.turnId, covered.contains(turnId) { return false }
+                    return true
+                }
+                if !after.isEmpty && after.count == state.items.count {
+                    return nextEpoch == state.epoch ? state : SyncState(epoch: nextEpoch, items: state.items, more: state.more)
+                }
+                merged.append(contentsOf: after)
             }
-            return SyncState(epoch: nextEpoch, items: page, more: more)
-        }
-        if page.isEmpty {
-            if state.items.first?.turnId != nil { return SyncState(epoch: nextEpoch, items: [], more: more) }
-            return state.items.isEmpty
-                ? SyncState(epoch: nextEpoch, items: state.items, more: more)
-                : SyncState(epoch: nextEpoch, items: state.items, more: state.more)
+            let nextMore = (at ?? 0) > 0 ? state.more : more
+            return SyncState(epoch: nextEpoch, items: merged, more: nextMore)
         }
         if let pageBounds = seqBounds(page) {
             guard let existingBounds = seqBounds(state.items) else {
@@ -1987,6 +2002,17 @@ public struct CliRequestStore: Sendable, Equatable {
             let current = (records[view.key] ?? []).filter { !reissued($0, view) }
             if current.contains(where: { $0.id == view.id }) { continue }
             put(view.key, current + [CliRequestRecord(view: view)])
+        }
+    }
+
+    /// Replaces every session's open cards with an authoritative full HTTP pending snapshot while
+    /// preserving closed/answered cards and reissue tracking. Callers only invoke this when no newer
+    /// stream request event arrived while the HTTP snapshot was in flight.
+    public mutating func reconcilePending(_ views: [CliRequest]) {
+        let byKey = Dictionary(grouping: views, by: \.key)
+        let keys = Set(records.keys).union(byKey.keys)
+        for key in keys {
+            setPending(key, byKey[key] ?? [])
         }
     }
 

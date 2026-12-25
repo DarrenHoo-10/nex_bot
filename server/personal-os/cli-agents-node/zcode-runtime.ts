@@ -107,7 +107,10 @@ export interface ZcodeRuntimeOptions {
   nexBin?: () => string;
   origin: () => string;
   changed: () => void;
-  emit: (message: DeviceCliMessage) => void;
+  emit: (message: DeviceCliMessage) => unknown;
+  /** Whether Core is linked and sync-ready to receive approval/question cards. Defaults to true. */
+  linked?: () => boolean;
+  now?: () => number;
   ended: (id: string, turn: number, reason: CliTurnReason, error?: string) => void;
   onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
   onStreamDone?: (id: string, info: { model?: string }) => void;
@@ -211,6 +214,7 @@ interface Request {
   cancel: unknown;
   answer: (args: CliOpArgs["answer"]) => unknown;
   replies: Array<(result: unknown) => Promise<void>>;
+  announced: boolean;
 }
 
 interface ZcodeAttachment {
@@ -483,6 +487,8 @@ export class ZcodeRuntime {
   private readonly taintedServers = new WeakSet<ZcodeAppServer>();
   private readonly processes = new Set<ZcodeAppServer>();
   private readonly requests = new Map<string, Request>();
+  /** Closures Core missed while disconnected; deduped by id and flushed on relink(). */
+  private readonly unsent = new Map<string, CliRequestResolvedBy>();
   private modelMeta = new Map<string, ModelMeta>();
   private catalog?: { until: number; result: Promise<CliModelCatalog> };
   private scans?: Promise<void>;
@@ -646,8 +652,64 @@ export class ZcodeRuntime {
     return this.requests.has(id);
   }
 
+  get pendingRequestCount(): number {
+    return this.requests.size;
+  }
+
+  private now(): number {
+    return (this.options.now ?? Date.now)();
+  }
+
+  private isLinked(): boolean {
+    return this.options.linked ? this.options.linked() : true;
+  }
+
+  private emitMessage(message: DeviceCliMessage): boolean {
+    return this.options.emit(message) !== false;
+  }
+
+  private recordUnsent(id: string, by: CliRequestResolvedBy): void {
+    if (this.unsent.has(id) || this.unsent.size < 200) this.unsent.set(id, by);
+  }
+
   relink(): void {
-    for (const { wire } of this.requests.values()) this.options.emit({ type: "cli.request", ...wire });
+    if (this.disposed || !this.isLinked()) return;
+    for (const [id, by] of Array.from(this.unsent.entries())) {
+      if (this.emitMessage({ type: "cli.request.resolved", id, by })) {
+        this.unsent.delete(id);
+      }
+    }
+    const now = this.now();
+    for (const request of Array.from(this.requests.values())) {
+      if (request.wire.expiresAt <= now) {
+        this.finishRequest(request, "timeout", request.cancel);
+        continue;
+      }
+      if (this.emitMessage({ type: "cli.request", ...request.wire })) {
+        request.announced = true;
+      }
+    }
+  }
+
+  /** Closes all open ZCode approval/question requests as `gone` (cancelling prompts, never auto-approving) and returns their IDs. */
+  resolveAllAsGoneIds(): string[] {
+    const ids: string[] = [];
+    for (const request of Array.from(this.requests.values())) {
+      ids.push(request.wire.id);
+      this.finishRequest(request, "gone", request.cancel);
+    }
+    return ids;
+  }
+
+  /** Cancels open ZCode requests and clears buffered closures on scope switch without emitting to the new scope. */
+  clearRequestsForScopeSwitch(): void {
+    this.unsent.clear();
+    for (const request of Array.from(this.requests.values())) {
+      if (!this.requests.delete(request.wire.id)) continue;
+      clearTimeout(request.timer);
+      for (const reply of request.replies) void reply(request.cancel).catch(() => {});
+    }
+    this.options.changed();
   }
 
   async close(): Promise<void> {
@@ -658,7 +720,8 @@ export class ZcodeRuntime {
       clearTimeout(session.idle);
       clearTimeout(session.active?.cancelTimer);
     }
-    for (const request of this.requests.values()) this.finishRequest(request, "gone");
+    for (const request of Array.from(this.requests.values())) this.finishRequest(request, "gone", request.cancel);
+    this.unsent.clear();
     this.sessions.clear();
     for (const db of this.dbs) db.close();
     await Promise.allSettled([...this.processes].map((proc) => proc.close()));
@@ -1933,7 +1996,7 @@ export class ZcodeRuntime {
       ...fields,
       id: randomUUID(),
       ref: cliRef("zcode", session.id),
-      expiresAt: Date.now() + REQUEST_MS,
+      expiresAt: this.now() + REQUEST_MS,
     };
     if (!session.active || this.requests.size >= CLI_LIMITS.requestsPerSession || !parseDeviceCliMessage({ type: "cli.request", ...wire })) {
       void reply(cancel).catch(() => {});
@@ -1941,10 +2004,12 @@ export class ZcodeRuntime {
     }
     const timer = setTimeout(() => this.finishRequest(request, "timeout", cancel), REQUEST_MS);
     timer.unref();
-    const request: Request = { wire, nativeKey, timer, session, cancel, replies: [reply], answer };
+    const request: Request = { wire, nativeKey, timer, session, cancel, replies: [reply], answer, announced: false };
     this.requests.set(wire.id, request);
     this.options.changed();
-    this.options.emit({ type: "cli.request", ...wire });
+    if (this.isLinked() && this.emitMessage({ type: "cli.request", ...wire })) {
+      request.announced = true;
+    }
   }
 
   private finishRequest(request: Request, resolvedBy: CliRequestResolvedBy, respond?: unknown): void {
@@ -1953,7 +2018,12 @@ export class ZcodeRuntime {
     if (respond !== undefined) {
       for (const reply of request.replies) void reply(respond).catch(() => {});
     }
-    this.options.emit({ type: "cli.request.resolved", id: request.wire.id, by: resolvedBy });
+    if (resolvedBy === "nexbot") {
+      this.emitMessage({ type: "cli.request.resolved", id: request.wire.id, by: resolvedBy });
+    } else if (request.announced || resolvedBy === "gone") {
+      const sent = (this.isLinked() || resolvedBy === "gone") && this.emitMessage({ type: "cli.request.resolved", id: request.wire.id, by: resolvedBy });
+      if (!sent) this.recordUnsent(request.wire.id, resolvedBy);
+    }
     this.options.changed();
   }
 

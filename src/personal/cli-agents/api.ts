@@ -245,6 +245,7 @@ export interface CliSnapshot {
   sessions: CliSessionView[];
   requests: CliRequestView[];
   workbench: CliWorkbenchSession[];
+  deletedKeys?: CliSessionKey[];
   teams?: CliTeamRunView[];
   paused?: boolean;
 }
@@ -254,7 +255,11 @@ export async function fetchSnapshot(signal?: AbortSignal): Promise<CliSnapshot> 
   const devices = (Array.isArray(data.devices) ? data.devices : []).map(parseCliDeviceView).filter((row): row is CliDeviceView => row !== null);
   const sessions = (Array.isArray(data.sessions) ? data.sessions : []).map(parseCliSessionView).filter((row): row is CliSessionView => row !== null);
   const requests = (Array.isArray(data.requests) ? data.requests : []).map(parseCliRequestView).filter((row): row is CliRequestView => row !== null);
+  const deletedKeys = Array.isArray(data.deletedKeys)
+    ? data.deletedKeys.filter((row): row is CliSessionKey => typeof row === "string" && parseCliKey(row) !== null)
+    : undefined;
   return { devices, sessions, requests, workbench: parseWorkbenchRows(data.workbench),
+    ...(deletedKeys ? { deletedKeys } : {}),
     ...(Array.isArray(data.teams) ? { teams: parseTeamRuns(data.teams) } : {}),
     ...(typeof data.paused === "boolean" ? { paused: data.paused } : {}) };
 }

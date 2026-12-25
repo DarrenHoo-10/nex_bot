@@ -522,8 +522,8 @@ final class CliBoardTests: XCTestCase {
         let counter = AtomicCounter(100)
         core.handle(Self.makeBoardHandler(counter: counter, step: 100))
 
-        let s1 = FakeSocket(), s2 = FakeSocket(), s3 = FakeSocket()
-        let supply = SocketSupply([s1, s2, s3])
+        let s1 = FakeSocket(), s2 = FakeSocket(), s3 = FakeSocket(), s4 = FakeSocket()
+        let supply = SocketSupply([s1, s2, s3, s4])
         let streamGate = SleepGate()
         let boardGate = BoardSleepGate()
         @MainActor final class ScopeBox { var value: String? = "acct-1" }
@@ -543,33 +543,43 @@ final class CliBoardTests: XCTestCase {
             cacheScope: { scopeBox.value }
         )
         model.boardSleep = { try await boardGate.sleep($0) }
+        var unauthorizedCount = 0
+        model.onUnauthorized = { unauthorizedCount += 1 }
 
         model.start()
         await eventually { model.connected }
 
         model.boardVisible = true
-        await eventually { model.board != nil }
+        await eventually { model.board?.at == 100 }
 
-        // Disconnect clears board to nil.
+        // Transient disconnect preserves visible board while pausing background polling.
         s1.finish(code: 1001)
         await eventually { model.link == .reconnecting }
-        XCTAssertNil(model.board)
+        XCTAssertEqual(model.board?.at, 100)
         XCTAssertNil(model.boardError)
 
-        // Reconnect while still visible automatically reloads the board.
+        // Reconnect while still visible automatically refreshes the board.
         await streamGate.releaseReconnect()
-        await eventually { model.connected && supply.count >= 2 && model.board != nil }
+        await eventually { model.connected && supply.count >= 2 && model.board?.at == 200 }
 
-        // Forced reconnect clears board immediately.
+        // Forced reconnect preserves visible board until the fresh post-reconnect read lands.
         model.reconnect(force: true)
-        XCTAssertNil(model.board)
-        await eventually { model.connected && supply.count >= 3 && model.board != nil }
+        XCTAssertEqual(model.board?.at, 200)
+        await eventually { model.connected && supply.count >= 3 && model.board?.at == 300 }
 
-        // Account switch clears board immediately.
+        // Account switch clears board immediately and reloads for the new account.
         scopeBox.value = "acct-2"
         model.invalidateCachedTranscripts(waitForScope: false)
         XCTAssertNil(model.board)
         XCTAssertNil(model.boardError)
+        await eventually { model.connected && supply.count >= 4 && model.board?.at == 400 }
+
+        // 4401 Unauthorized clears board immediately and notifies the auth handler.
+        s4.finish(code: CliAgentStream.unauthorizedCode)
+        await eventually { model.link == .closed(code: CliAgentStream.unauthorizedCode) }
+        XCTAssertNil(model.board)
+        XCTAssertNil(model.boardError)
+        XCTAssertEqual(unauthorizedCount, 1)
 
         boardGate.releaseAll()
         model.stop()

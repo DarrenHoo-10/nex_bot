@@ -9,20 +9,73 @@ export type HistoryWindow = {
   unverified?: boolean;
 };
 
+/** Stable workspace identity: prefers isolated `workspaceCoreId` over shared public `coreId` in multi-account Cores. */
+export function syncWorkspaceId(sync: Sync | undefined): string {
+  return sync?.workspaceCoreId || sync?.coreId || "";
+}
+
+function sameWorkspace(first: Sync, second: Sync) {
+  return !!first.coreId && first.coreId === second.coreId && syncWorkspaceId(first) === syncWorkspaceId(second);
+}
+
 export function sameDurableHistory(first: Sync | undefined, second: Sync) {
-  return first?.coreId === second.coreId && first.privacyEpoch === second.privacyEpoch;
+  return !!first && sameWorkspace(first, second) && first.privacyEpoch === second.privacyEpoch;
 }
 
 export function sameHistory(first: Sync | undefined, second: Sync) {
   return sameDurableHistory(first, second) && first?.bootId === second.bootId;
 }
 
+/** True when `candidate` is strictly behind `current` on the same workspace (e.g. a late SSE frame or HTTP response). */
+export function isOlderSync(candidate: Sync, current: Sync): boolean {
+  if (!sameWorkspace(candidate, current)) return false;
+  if (candidate.privacyEpoch !== current.privacyEpoch) return candidate.privacyEpoch < current.privacyEpoch;
+  if (candidate.cursor !== current.cursor) return candidate.cursor < current.cursor;
+  if (candidate.bootId === current.bootId && candidate.revision !== undefined && current.revision !== undefined) {
+    return candidate.revision < current.revision;
+  }
+  return false;
+}
+
+/** True when the active SSE stream explicitly signals a legal rewind (e.g. Core DB restore on a new bootId). */
+export function isExplicitRewindEvent(candidate: Sync & { reset?: boolean }, current: Sync): boolean {
+  if (!candidate.reset || !sameWorkspace(candidate, current)) return false;
+  const bootChanged = candidate.bootId !== current.bootId;
+  const legacy = candidate.revision === undefined;
+  if (!bootChanged && !legacy) return false;
+  return candidate.cursor < current.cursor || candidate.privacyEpoch < current.privacyEpoch;
+}
+
+/** Appends only unseen messages with strictly higher seq (or unseen id when unsequenced), preserving existing order. */
+export function mergeHistoryMessages(existing: readonly RecordRow[], incoming: readonly RecordRow[]): RecordRow[] {
+  if (!incoming.length) return existing as RecordRow[];
+  let lastSeq = Number(existing.at(-1)?.seq ?? 0);
+  const seenIds = new Set(existing.map((row) => String(row.id ?? "")).filter(Boolean));
+  const added: RecordRow[] = [];
+  for (const row of incoming) {
+    const seq = Number(row.seq ?? 0);
+    const rowId = String(row.id ?? "");
+    if (rowId && seenIds.has(rowId)) continue;
+    if (lastSeq > 0 && seq > 0 && seq <= lastSeq) continue;
+    if (seq > 0) lastSeq = seq;
+    if (rowId) seenIds.add(rowId);
+    added.push(row);
+  }
+  return added.length ? [...existing, ...added] : (existing as RecordRow[]);
+}
+
+/** A snapshot whose tail moved backwards requires a fresh page, even if the privacy epoch is unchanged. */
+export function canAppendHistory(cached: HistoryWindow | undefined, key: string, next: Pick<State, "sync" | "historySeq">): cached is HistoryWindow {
+  return cached?.key === key && sameDurableHistory(cached.sync, next.sync) && cached.sync.cursor <= next.sync.cursor
+    && (next.historySeq === undefined || Number(cached.messages.at(-1)?.seq ?? 0) <= next.historySeq);
+}
+
 /** Sent on `window` when content was withdrawn; `detail` lists the message IDs known to be gone. */
 export const PRIVACY_CHANGE = "nex-privacy-change";
 
-/** The same Core withdrew some content: refresh in place. Anything else that breaks the history rebuilds the workspace. */
+/** The same workspace withdrew some content: refresh in place. Anything else that breaks the history rebuilds the workspace. */
 export function isPrivacyUpdate(previous: Sync, next: Sync) {
-  return previous.coreId === next.coreId && previous.privacyEpoch < next.privacyEpoch;
+  return sameWorkspace(previous, next) && previous.privacyEpoch < next.privacyEpoch;
 }
 
 // Workspace rows are flat except for small records such as a job's latest report.
@@ -67,7 +120,7 @@ export function reuseWorkspaceRows(previous: State | undefined, next: State): St
 
 export function isCallRetention(previous: Sync, next: Sync) {
   const batch = next.callRetention;
-  return previous.coreId === next.coreId && previous.privacyEpoch < next.privacyEpoch && !!batch
+  return isPrivacyUpdate(previous, next) && !!batch
     && Number.isSafeInteger(batch.since) && batch.since >= 0 && batch.since <= previous.privacyEpoch
     && Array.isArray(batch.tasks) && batch.tasks.length > 0 && batch.tasks.every(id => typeof id === "string" && !!id);
 }
