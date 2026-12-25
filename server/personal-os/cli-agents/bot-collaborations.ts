@@ -1,6 +1,7 @@
 import { dispatchRelay, relayData } from "./dispatch-relay.ts";
 import { decisionColumns, decisionView } from "./dispatch-decision.ts";
-import { plainLine } from "./progress-line.ts";
+import { dispatchText, plainLine } from "./progress-line.ts";
+import { DISPATCH_TITLE_MAX } from "./tool-args.ts";
 import { BOT_TEAM_LEAD_ROLE, type BotCollaboration, type BotCollaborationList, type BotCollaborationMember } from "../../../shared/bot-collaboration.ts";
 import { parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents.ts";
 import { isRunLive, isWorkerLive, type CliTeamRunStatus, type CliTeamWorkerStats } from "../../../shared/cli-team.ts";
@@ -14,7 +15,7 @@ import type { CliAgentTeamScheduler } from "./team.ts";
 type Changes = NonNullable<CliTeamWorkerStats["changes"]>;
 type Sample = { at: number; changes: Changes };
 
-function activity(tails: ReturnType<CliAgentHub["recentItemsByKey"]>, session: CliSessionView | undefined, summary: string | undefined, title: string, fallback: string) {
+function activity(tails: ReturnType<CliAgentHub["recentItemsByKey"]>, session: CliSessionView | undefined, summary: string | undefined) {
   const report = plainLine(summary);
   if (report) return report;
   if (session?.state === "running") {
@@ -27,7 +28,7 @@ function activity(tails: ReturnType<CliAgentHub["recentItemsByKey"]>, session: C
       if (item.kind === "turn" || item.kind === "user" || item.turnInfo) break;
     }
   }
-  return plainLine(title, true) || fallback;
+  return "";
 }
 
 function leadStatus(status: BotCollaboration["status"], reason: unknown, waiting: boolean): BotCollaborationMember["status"] {
@@ -70,6 +71,7 @@ function linkedWorkers(store: CoreStore, ids: string[]) {
   const rows = store.all(
     `SELECT d.id AS dispatch_id,r.id AS linked_run,r.status AS run_status,r.cwd AS lead_cwd,
             g.phase,g.reviewer,g.implementer,g.round AS review_round,g.max_rounds,g.decision_id,
+            json_extract(link.value,'$.round')=d.rework_count AS current_round,
             CASE WHEN json_extract(link.value,'$.round')=d.rework_count THEN r.summary END AS run_summary,w.*
      FROM json_each(?) selected
      JOIN bot_cli_dispatches d ON d.id=selected.value
@@ -133,6 +135,7 @@ export function collaborationSnapshot(
     if (session) currentKeys.add(session.key);
     const samples = new Map<string, Sample>();
     const workers = groups.get(d.id) ?? [];
+    let hasCurrentReport = false;
     for (const w of workers) {
       if (!w.id) continue;
       const live = !ended && isRunLive(w.run_status as CliTeamRunStatus);
@@ -144,6 +147,7 @@ export function collaborationSnapshot(
       }, taskRow);
       // Keep past participants for clickable history, but never show an unused reservation as work.
       if (worker.unused || (w.review_replaced_by && !taskRow?.assignment_id)) continue;
+      if (w.current_round && (taskRow?.assignment_status === "reported" || taskRow?.status === "succeeded")) hasCurrentReport = true;
       const seenAt = Math.max(Number(w.progress_at ?? 0), Number(taskRow?.assignment_settled_at ?? 0), relay.seen.get(worker.id) ?? 0,
         live && worker.sessionKey ? observed.get(worker.sessionKey) || 0 : 0);
       if (worker.stats?.changes) {
@@ -160,7 +164,8 @@ export function collaborationSnapshot(
         ...(worker.phase && { phase: worker.phase, reviewRound: worker.reviewRound, reviewRounds: worker.reviewRounds, reviewIssues: worker.reviewIssues }),
         status: worker.status, round, ...(findings !== undefined && { findings }),
         ...(seenAt >= Number(w.created_at) && seenAt > 0 && { seenAt }),
-        activity: activity(tails, current, active ? decryptBoardText(store, w.progress_note) : worker.summary, observedOnly ? "" : active ? task : worker.title, observedOnly ? "未知" : "协作任务"),
+        activity: activity(tails, current, active ? decryptBoardText(store, w.progress_note) : worker.summary)
+          || (observedOnly ? "" : plainLine(active ? task : worker.title, true) || "协作任务"),
       });
       if (current) currentKeys.add(current.key);
     }
@@ -178,15 +183,21 @@ export function collaborationSnapshot(
       status: leadStatus(d.status, row.result_reason, waiting),
       round: d.reworkCount + 1,
       ...(seenAt >= d.createdAt && seenAt > 0 && { seenAt }),
-      activity: activity(tails, session, result, observedOnly ? "" : d.title, observedOnly ? "未知" : "核对协作结果"),
+      activity: activity(tails, session, result) || (observedOnly ? "" : dispatchText(d.title, DISPATCH_TITLE_MAX)),
     };
+    const progress = dispatchRelay(store, relay, row, workers, leadMember, members);
+    // Past rounds and reserved slots are not evidence that the lead is wrapping up.
+    if (!observedOnly && !leadMember.activity && row.status === "running" && !waiting && hasCurrentReport
+        && !progress.next && ![...members.values()].some(m => isWorkerLive(m.status) || m.phase === "needs_decision")) {
+      leadMember.activity = "核对协作结果";
+    }
     const pending = [...currentKeys].flatMap(key => byKey.get(key) ?? [])
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     return {
       ...(row.group_id && row.group_message_id ? { group: { id: String(row.group_id), messageId: String(row.group_message_id) } } : {}),
       id: d.id, botId: d.botId, title: d.title, status: d.status, lead: { type: "session", sessionKey: d.sessionKey },
       members: [leadMember, ...members.values()], requests: pending, question: d.question ?? null, ...decisionView(row),
-      ...dispatchRelay(store, relay, row, workers, leadMember, members),
+      ...progress,
       changes: totalChanges(samples), createdAt: d.createdAt, endedAt: ended ? d.updatedAt : null,
     };
   });

@@ -5,6 +5,8 @@ import { hash, id, now, text, type CoreStore, type Row } from "../store.ts";
 import type { AgentModule } from "../agents.ts";
 import type { GroupChats } from "../groups.ts";
 import type { JobModule } from "../jobs.ts";
+import { dispatchText } from "./progress-line.ts";
+import { DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
 
 // A queued topic input / group delivery may not have a task yet. Derive liveness
 // from the durable queue, including after restart, cancellation or failed delivery.
@@ -30,45 +32,71 @@ export function decisionView(row: Row) {
   };
 }
 
+// Match the task that actually received the answer. A busy topic only has a
+// queue receipt at decision time, and a reset main chat can have a new ID.
+export function answeredDispatchContext(store: CoreStore, bot: string, task: string) {
+  const rows = store.all(`SELECT d.id,d.session_key,d.question,d.answer_text
+    FROM bot_cli_dispatches d JOIN tasks t ON t.id=? AND t.bot_id=d.bot_id AND t.ended_at IS NULL
+    WHERE d.bot_id=? AND d.group_id IS NULL AND d.status='needs_user' AND d.answer_ref IS NOT NULL
+      AND (d.answer_ref=t.id OR EXISTS(SELECT 1 FROM agent_topic_inputs i
+        WHERE i.bot_id=d.bot_id AND i.conversation_id=d.conversation_id AND i.client_id=d.answer_ref
+          AND i.status='accepted' AND i.task_id=t.id))
+    ORDER BY d.answer_at DESC,d.rowid DESC`, task, bot);
+  if (!rows.length) return {};
+  const [answeredDispatch, ...otherAnsweredDispatches] = rows.map(row => ({
+    dispatchId: String(row.id), key: String(row.session_key),
+    question: dispatchText(String(row.question), REVIEW_QUESTION_MAX),
+    answer: dispatchText(String(row.answer_text), BOT_DECISION_MAX),
+  }));
+  return {
+    answeredDispatch, ...(otherAnsweredDispatches.length && { otherAnsweredDispatches }),
+    answeredDispatchPolicy: "这些资料对应本轮用户答复。按答复用 cli.send 带原 dispatchId 和 key，不带 title 继续，不要重复派活。",
+  };
+}
+
 export function decideDispatch(store: CoreStore, data: Record<string, unknown>, session: string,
-  agents: Pick<AgentModule, "send" | "active">, jobs: Pick<JobModule, "input">, groups: Pick<GroupChats, "handle">) {
+  agents: Pick<AgentModule, "send">, jobs: Pick<JobModule, "input">, groups: Pick<GroupChats, "handle">) {
   const { id: dispatchId, questionId, answer }: BotCollaborationDecision = {
     id: text(data.id, 128), questionId: text(data.questionId, 128), answer: text(data.answer, BOT_DECISION_MAX),
   };
   return store.transaction(() => {
     const row = store.get(`SELECT d.*, ${decisionColumns} FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
       WHERE d.id=? AND b.workspace_id=? AND b.owner_user_id=? AND b.status='active'`, dispatchId, store.workspace, store.owner);
-    const conflict = new IdentityError(409, "问题已失效或已经答过了");
-    if (!row || store.isExternalBot(String(row.bot_id))) throw conflict;
-    const view = decisionView(row);
-    if (row.answered_id === questionId && (row.answer_pending || row.status !== "needs_user") && row.answer_text === answer) return { ok: true };
-    if (view.questionId !== questionId) throw conflict;
+    const unavailable = new IdentityError(409, "这段对话已经结束，请直接在对话里回复");
+    if (!row || store.isExternalBot(String(row.bot_id))) throw unavailable;
+    if (row.answered_id === questionId && (row.answer_pending || row.status !== "needs_user")) {
+      if (row.answer_text === answer) return { ok: true };
+      throw new IdentityError(409, "已经答过了");
+    }
+    if (decisionView(row).questionId !== questionId) throw new IdentityError(409, "问题已经更新，请看最新的");
 
     const clientId = id(), bot = String(row.bot_id), conversation = row.conversation_id;
-    const content = `${row.title}（${row.question}）：${answer}`;
     let ref: string;
     if (row.group_id) {
       if (!store.get(`SELECT 1 FROM native_groups g JOIN group_messages m ON m.group_id=g.id
-        WHERE g.id=? AND g.lead_bot_id=? AND g.archived=0 AND m.id=? AND m.deleted_at IS NULL`, row.group_id, bot, row.group_message_id)) throw conflict;
+        WHERE g.id=? AND g.lead_bot_id=? AND g.archived=0 AND m.id=? AND m.deleted_at IS NULL`, row.group_id, bot, row.group_message_id)) throw unavailable;
       // Only the owner's answer is public. Quote the card instead of copying private review material.
       const sent = groups.handle("send", { groupId: row.group_id, mentions: [bot], quoteId: row.group_message_id,
         clientId, content: answer }, { session }) as { id: string };
       ref = sent.id;
     } else {
-      const job = store.get("SELECT id FROM agent_jobs WHERE conversation_id=? AND bot_id=?", conversation, bot);
-      if (job) ref = jobs.input(String(job.id), content, clientId, "direct", session).taskId;
-      else if (store.get("SELECT 1 FROM agent_topics WHERE conversation_id=? AND bot_id=?", conversation, bot)) {
+      const content = `${dispatchText(String(row.title), DISPATCH_TITLE_MAX)}：${answer}`;
+      const target = store.get(`SELECT c.status,j.id AS job,j.stopped_at,p.conversation_id AS topic FROM conversations c
+        LEFT JOIN agent_jobs j ON j.conversation_id=c.id AND j.bot_id=c.bot_id
+        LEFT JOIN agent_topics p ON p.conversation_id=c.id AND p.bot_id=c.bot_id
+        WHERE c.id=? AND c.bot_id=?`, conversation, bot);
+      if (target?.job) {
+        if (target.stopped_at !== null || target.status !== "open") throw unavailable;
+        ref = jobs.input(String(target.job), content, clientId, "direct", session).taskId;
+      } else if (target?.topic) {
+        if (target.status !== "open") throw unavailable;
         ref = agents.send(bot, content, clientId, session, { conversationId: String(conversation) }).taskId ?? clientId;
       } else {
-        // As for dispatch collection, a delegated child has no owner inbox of
-        // its own. Its Bot receives the decision in its main conversation.
-        if (conversation && !store.get("SELECT 1 FROM a2a_messages WHERE child_conversation_id=? AND receiver_bot_id=?", conversation, bot)) {
-          const active = agents.active(bot);
-          if ((active && active.conversation_id !== conversation) || !store.get(`SELECT 1 FROM assistant_conversations a
-            JOIN conversations c ON c.id=a.conversation_id AND c.status='open'
-            WHERE a.bot_id=? AND a.conversation_id=?`, bot, conversation)) throw conflict;
-        }
-        ref = agents.send(bot, content, clientId, session).taskId;
+        // Like result delivery, use today's main chat after reset or archive.
+        // Legacy group dispatches without group_id must never fall back here.
+        if (conversation && store.get(`SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id
+          WHERE t.conversation_id=? AND o.execution=1`, conversation)) throw unavailable;
+        ref = agents.send(bot, content, clientId, session, { currentMain: true }).taskId;
       }
     }
     // The next token becomes visible only if this delivery ends without reopening the dispatch.

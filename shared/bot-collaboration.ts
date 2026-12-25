@@ -19,7 +19,7 @@ export interface BotCollaborationMember extends CliTeamReviewView {
   role: string;
   sessionKey: CliSessionKey | null;
   status: CliTeamWorkerStatus;
-  /** One plain line: what this member is doing, or its latest result. No paths, commands or Markdown. */
+  /** One line of activity or latest result. The lead may fall back to the Bot’s title. Empty if unavailable. */
   activity: string;
   /** Times this member's work was sent back or repeated, starting at 1. */
   round: number;

@@ -7,12 +7,18 @@ import { collaborationSnapshot } from "./bot-collaborations.ts";
 import type { BotLinks } from "./bot-links.ts";
 import { decisionColumns } from "./dispatch-decision.ts";
 import type { CliAgentHub } from "./hub.ts";
-import { plainLine, publicProse } from "./progress-line.ts";
+import { dispatchText, plainLine, publicProse } from "./progress-line.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
+import { DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
 
 function line(value: string) {
   if (looksSecret(value) || redactSecretsInText(value) !== value) return "已隐藏";
   return plainLine(publicProse(value), true) || "未知";
+}
+
+function activity(member: Member) {
+  const value = line(member.activity);
+  return value === "未知" ? undefined : value;
 }
 
 function priority(card: Card) {
@@ -23,7 +29,7 @@ function priority(card: Card) {
 }
 
 function ago(member: Member, at: number) {
-  if (!member.seenAt || member.seenAt > at) return "时间未知";
+  if (!member.seenAt || member.seenAt > at) return "没有最近动静";
   const seconds = Math.floor((at - member.seenAt) / 1000);
   return seconds < 60 ? `${seconds}秒前` : seconds < 3600 ? `${Math.floor(seconds / 60)}分钟前` : `${Math.floor(seconds / 3600)}小时前`;
 }
@@ -102,20 +108,25 @@ export class DispatchStatusReader {
 
   summary(taskId: string, at = Date.now()) {
     const snapshots = this.snapshots(taskId, {}, at, true);
-    const selected = [...snapshots.filter(s => !s.card.endedAt).slice(0, 3), ...snapshots.filter(s => s.card.endedAt).slice(0, 1)];
+    const open = snapshots.filter(s => s.card.endedAt === null);
+    const selected = [...open.slice(0, 3), ...snapshots.filter(s => s.card.endedAt !== null).slice(0, 1)];
+    const more = open.length > 3 ? `另有 ${open.length - 3} 单进行中，用 cli.status 查` : "";
+    const limit = 640 - (more ? JSON.stringify(more).length + 1 : 0);
     const lines: string[] = [];
     for (const { card, source } of selected) {
       const m = current(card);
       const progress = card.steps?.findLast(s => s.member === m.name);
       const phase = m.reviewRound ? `审查第${m.reviewRound}轮` : `第${m.round}轮`;
-      const waiting = card.question ? line(card.question) : card.requests.length ? `等用户${card.requests.length}项` : line(m.activity);
-      const head = `${card.id} ${source}${Array.from(line(card.title)).slice(0, 10).join("")} ${state(card)} ${this.offline(m) || this.offline(card.members[0]) ? "离线 " : ""}${ago(m, at)} ${m.engine} ${phase}${progress?.label ?? roles[m.status]}`;
+      const waiting = card.question ? dispatchText(card.question, REVIEW_QUESTION_MAX)
+        : card.requests.length ? `等用户${card.requests.length}项` : activity(m);
+      const head = `${card.id} ${source}${dispatchText(card.title, 24)} ${state(card)} ${this.offline(m) || this.offline(card.members[0]) ? "离线 " : ""}${ago(m, at)} ${m.engine} ${phase}${progress?.label ?? roles[m.status]}`;
       const remaining = selected.length - lines.length;
-      const budget = Math.floor((400 - JSON.stringify(lines).length) / remaining) - 3;
-      const text = Array.from(`${head} ${waiting}`).slice(0, budget);
+      const budget = Math.floor((limit - JSON.stringify(lines).length) / remaining) - 3;
+      const text = Array.from(waiting ? `${head} ${waiting}` : head).slice(0, budget);
       while (text.length && JSON.stringify(text.join("")).length > budget + 2) text.pop();
       lines.push(text.join(""));
     }
+    if (more) lines.push(more);
     return lines;
   }
 
@@ -126,25 +137,30 @@ export class DispatchStatusReader {
     for (const { card, source } of snapshots.slice(0, 5)) {
       const focus = current(card);
       const members = detail ? card.members.slice(0, 8) : [focus];
-      if (members.length < card.members.length || (card.question?.length ?? 0) > 60) result.truncated = true;
+      if (members.length < card.members.length) result.truncated = true;
+      const conclusion = card.endedAt && activity(card.members[0]);
       const entry = {
-        dispatchId: card.id, key: card.members[0].sessionKey, title: line(card.title), ...(source && { source }),
+        dispatchId: card.id, key: card.members[0].sessionKey, title: dispatchText(card.title, DISPATCH_TITLE_MAX), ...(source && { source }),
         status: state(card), startedAt: card.createdAt,
         ...(this.offline(card.members[0]) && { leadOffline: true }),
-        ...(card.question && { question: line(card.question) }),
+        ...(card.question && { question: dispatchText(card.question, REVIEW_QUESTION_MAX) }),
+        ...(card.options?.length && { options: card.options.map(o => dispatchText(o.label, 40)) }),
         requests: card.requests.reduce<Record<string, number>>((counts, r) => {
           counts[r.kind] = (counts[r.kind] ?? 0) + 1;
           return counts;
         }, {}),
         ...(card.next && { next: line(card.next) }), changes: card.changes,
-        ...(card.endedAt && { conclusion: line(card.members[0].activity) }),
+        ...(conclusion && { conclusion }),
         memberCount: card.members.length,
-        members: members.map(m => ({
-          name: line(m.name), role: line(m.role), engine: m.engine, status: roles[m.status], round: m.round,
-          activity: line(m.activity), seen: ago(m, at), ...(this.offline(m) && { offline: true }),
-          ...(m.phase && { reviewPhase: m.phase, reviewRound: m.reviewRound, reviewRounds: m.reviewRounds }),
-          ...(m.findings !== undefined && { lastReportedFindings: m.findings }),
-        })),
+        members: members.map(m => {
+          const recent = activity(m);
+          return {
+            name: line(m.name), role: line(m.role), engine: m.engine, status: roles[m.status], round: m.round,
+            ...(recent && { activity: recent }), seen: ago(m, at), ...(this.offline(m) && { offline: true }),
+            ...(m.phase && { reviewPhase: m.phase, reviewRound: m.reviewRound, reviewRounds: m.reviewRounds }),
+            ...(m.findings !== undefined && { lastReportedFindings: m.findings }),
+          };
+        }),
       };
       result.dispatches.push(entry);
       while (entry.members.length > 1 && JSON.stringify(result).length > 2500) {
@@ -153,6 +169,12 @@ export class DispatchStatusReader {
       }
       if (JSON.stringify(result).length > 2500) {
         result.dispatches.pop();
+        // Escaped quotes can double a full-length question. Keep it accessible
+        // even when the last member would crowd it out of a single result.
+        if (!result.dispatches.length && entry.question) {
+          const { dispatchId, key, title, status, question, options, memberCount } = entry;
+          result.dispatches.push({ dispatchId, key, title, status, question, options, memberCount, members: [] });
+        }
         result.truncated = true;
         break;
       }
