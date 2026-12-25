@@ -314,6 +314,7 @@ interface OpenCard {
   ref: CliSessionRef;
   question: CodexAsyncQuestion;
   message: Extract<DeviceCliMessage, { type: "cli.request" }>;
+  announced: boolean;
 }
 
 /** The card id of one call: stable, so a re-read or a restart announces the same card and Core keeps one. */
@@ -330,8 +331,8 @@ export class CodexQuestions {
   private readonly handled = new Set<string>();
   /** reads in flight per session, and whether another read was asked for meanwhile */
   private readonly reading = new Map<CliSessionRef, { again: boolean; file: string; done: Promise<boolean> }>();
-  /** closes Core did not hear because the link was down; sent by relink() */
-  private readonly unsent: Array<{ id: string; by: "terminal" | "gone" | "timeout" }> = [];
+  /** closes Core did not hear because the link was down; deduped by id and flushed on relink() */
+  private readonly unsent = new Map<string, "terminal" | "gone" | "timeout">();
 
   constructor(private readonly options: CodexQuestionsOptions) {}
 
@@ -429,8 +430,9 @@ export class CodexQuestions {
         questions: question.entries.map((entry) => entry.card),
         expiresAt: now + CARD_TTL_MS,
       };
-      this.open.set(id, { id, ref, question, message });
-      if (this.options.linked()) this.options.emit(message);
+      const card: OpenCard = { id, ref, question, message, announced: false };
+      this.open.set(id, card);
+      if (this.options.linked() && this.options.emit(message)) card.announced = true;
     }
     // A partial trailing record may be an answer or cancellation still being written.
     return batch.complete;
@@ -443,10 +445,17 @@ export class CodexQuestions {
     for (const card of Array.from(this.open.values())) if (card.ref === ref) this.close(card, "gone");
   }
 
+  private recordUnsent(id: string, by: "terminal" | "gone" | "timeout"): void {
+    if (this.unsent.has(id) || this.unsent.size < 200) this.unsent.set(id, by);
+  }
+
   private close(card: OpenCard, by: "terminal" | "gone" | "timeout"): void {
     if (this.open.get(card.id) !== card) return;
     this.open.delete(card.id);
-    if (!this.options.emit({ type: "cli.request.resolved", id: card.id, by }) && this.unsent.length < 200) this.unsent.push({ id: card.id, by });
+    if (card.announced || by === "gone") {
+      const sent = (this.options.linked() || by === "gone") && this.options.emit({ type: "cli.request.resolved", id: card.id, by });
+      if (!sent) this.recordUnsent(card.id, by);
+    }
   }
 
   private remember(id: string): void {
@@ -475,11 +484,19 @@ export class CodexQuestions {
     this.remember(id);
   }
 
-  /** Core came back: announce the open cards again (Core keeps one card per id). */
+  /** Core came back: flush buffered closures and announce the open cards again (Core keeps one card per id). */
   relink(): void {
     if (!this.options.linked()) return;
-    for (const closed of this.unsent.splice(0)) this.options.emit({ type: "cli.request.resolved", ...closed });
-    for (const card of this.open.values()) if (this.owns(card.id)) this.options.emit(card.message);
+    for (const [id, by] of Array.from(this.unsent.entries())) {
+      if (this.options.emit({ type: "cli.request.resolved", id, by })) {
+        this.unsent.delete(id);
+      }
+    }
+    for (const card of Array.from(this.open.values())) {
+      if (this.owns(card.id) && this.options.emit(card.message)) {
+        card.announced = true;
+      }
+    }
   }
 
   /** Resolves all open Codex question cards as `gone` and returns closed request IDs (S2.35). */
@@ -503,5 +520,7 @@ export class CodexQuestions {
     this.open.clear();
     this.reading.clear();
     this.cursors.clear();
+    this.unsent.clear();
+    this.handled.clear();
   }
 }

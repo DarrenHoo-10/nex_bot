@@ -29,19 +29,28 @@ async function until<T>(read: () => T | undefined | null | false, what = "condit
   }
 }
 
-async function fixture() {
-  const root = mkdtempSync(path.join(os.tmpdir(), "nex-cli-req-"));
-  cleanups.push(() => {
-    if (path.dirname(root) !== os.tmpdir() || !path.basename(root).startsWith("nex-cli-req-")) throw Error("Unsafe cleanup");
-    rmSync(root, { recursive: true, force: true });
-  });
-  const app = await createPersonalApp({ dir: root, key: randomBytes(32), token: OWNER, identity: false, memoryRuntime: false, hostDevice: false, cliAgents: { graceMs: 0 } });
-  cleanups.push(() => app.close());
+async function fixture(persist?: { root: string; key: Buffer }) {
+  const root = persist?.root ?? mkdtempSync(path.join(os.tmpdir(), "nex-cli-req-"));
+  const key = persist?.key ?? randomBytes(32);
+  if (!persist) {
+    cleanups.push(() => {
+      if (path.dirname(root) !== os.tmpdir() || !path.basename(root).startsWith("nex-cli-req-")) throw Error("Unsafe cleanup");
+      rmSync(root, { recursive: true, force: true });
+    });
+  }
+  const app = await createPersonalApp({ dir: root, key, token: OWNER, identity: false, memoryRuntime: false, hostDevice: false, cliAgents: { graceMs: 0 } });
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await app.close();
+  };
+  cleanups.push(close);
   const call = async (route: string, data?: unknown, method = data ? "POST" : "GET") => {
     const response = await fetch(app.origin + "/api/" + route, { method, headers: { Authorization: "Bearer " + OWNER, "Content-Type": "application/json" }, ...(data ? { body: JSON.stringify(data) } : {}) });
     return { status: response.status, data: await response.json() as Record<string, any> };
   };
-  return { app, call };
+  return { app, root, key, close, call };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
@@ -733,5 +742,67 @@ describe("answering", () => {
     const { f } = await ready();
     const anon = await fetch(f.app.origin + "/api/cli-agents/answer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: "x", decision: "allow" }) });
     expect(anon.status).toBe(401);
+  });
+
+  it("reconciles pending, expired, closed, and orphaned approval cards across real Core restart without resurrecting stale approvals or auto-approving", async () => {
+    const f1 = await fixture();
+    const pair = (await f1.call("devices", { name: "restart-req-dev" })).data as { deviceId: string; token: string };
+    const dev1 = await connectDevice(f1, "restart-req-dev", pair);
+    const key1 = keyOf(dev1, "s1");
+    const orphanKey = keyOf(dev1, "s-orphan");
+    dev1.sessions([wire("s1")], { full: true });
+    await until(() => f1.app.cliHub.session(key1), "s1 registered");
+
+    // Seed: (1) live card, (2) answered card, (3) resolved card, (4) orphaned startup card without session row, (5) already-expired card.
+    dev1.send(permission("req-live", "s1", { expiresAt: Date.now() + 180_000 }));
+    dev1.send(permission("req-answered", "s1", { expiresAt: Date.now() + 180_000 }));
+    dev1.send(permission("req-resolved", "s1", { expiresAt: Date.now() + 180_000 }));
+    dev1.send(permission("req-orphan", "s-orphan", { expiresAt: Date.now() + 180_000 }));
+    await until(() => f1.app.cliHub.requests().length === 4, "4 requests stored");
+
+    expect((await f1.call("cli-agents/answer", { id: "req-answered", decision: "allow" })).status).toBe(200);
+    dev1.send({ type: "cli.request.resolved", id: "req-resolved", by: "terminal" });
+    await until(() => f1.app.store.get("SELECT status FROM cli_agent_requests WHERE id='req-resolved'")?.status === "resolved", "req-resolved closed");
+
+    f1.app.store.insert("cli_agent_requests", {
+      id: "req-expired-boot", session_key: key1, kind: "permission", tool: "Bash",
+      summary_json: f1.app.store.encrypt(JSON.stringify({ summary: "expired while down" })),
+      options_json: null, status: "pending", decided_by: null, decision_json: null,
+      created_at: Date.now() - 30_000, expires_at: Date.now() - 1000,
+    });
+
+    // Disconnecting must NEVER auto-approve pending cards.
+    dev1.kill();
+    await until(() => !f1.app.cliHub.isDeviceOnline(dev1.id), "dev1 offline");
+    expect(dev1.ops("answer").map((o) => o.args.id)).toEqual(["req-answered"]);
+
+    // Restart Core on the same DB.
+    await f1.close();
+    const f2 = await fixture({ root: f1.root, key: f1.key });
+
+    // Overdue card expired immediately at boot before the periodic sweep runs.
+    expect(f2.app.store.get("SELECT status FROM cli_agent_requests WHERE id='req-expired-boot'")?.status).toBe("expired");
+    expect(f2.app.cliHub.requests(key1).map((r) => r.id)).toEqual(["req-live"]);
+    expect(f2.app.cliHub.requests(orphanKey).map((r) => r.id)).toEqual(["req-orphan"]);
+
+    const dev2 = await connectDevice(f2, "restart-req-dev", pair);
+    // Out-of-order `cli.request.resolved` for an unseen id followed by stale `cli.request` must not resurrect it.
+    dev2.send({ type: "cli.request.resolved", id: "req-ooo-closed", by: "gone" });
+    dev2.send(permission("req-ooo-closed", "s1", { expiresAt: Date.now() + 180_000 }));
+    // Stale re-announcements of already answered/resolved/expired cards must be ignored.
+    dev2.send(permission("req-answered", "s1", { expiresAt: Date.now() + 180_000 }));
+    dev2.send(permission("req-resolved", "s1", { expiresAt: Date.now() + 180_000 }));
+    dev2.send(permission("req-expired-boot", "s1", { expiresAt: Date.now() + 180_000 }));
+    // Live card re-announcement is idempotent and does not duplicate the pending card.
+    dev2.send(permission("req-live", "s1", { expiresAt: Date.now() + 180_000 }));
+
+    // Full snapshot listing only `s1` (omitting `s-orphan`) closes the orphaned pending request as `gone`.
+    dev2.sessions([wire("s1")], { full: true });
+    await until(() => f2.app.cliHub.isSessionsSynced(dev2.id), "dev2 synced");
+    await until(() => f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='req-orphan'")?.status === "resolved", "orphan closed");
+
+    expect(f2.app.store.get("SELECT status, decided_by FROM cli_agent_requests WHERE id='req-orphan'")).toEqual({ status: "resolved", decided_by: "gone" });
+    expect(f2.app.cliHub.requests().map((r) => r.id)).toEqual(["req-live"]);
+    expect(dev2.ops("answer")).toHaveLength(0);
   });
 });

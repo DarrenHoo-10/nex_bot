@@ -281,6 +281,11 @@ public final class CliAgentsModel {
     @ObservationIgnored private var workbenchGeneration = 0
     @ObservationIgnored private var teamGeneration = 0
     @ObservationIgnored private var pauseGeneration = 0
+    @ObservationIgnored private var requestsGeneration = 0
+    @ObservationIgnored private var reconnectLinkGeneration = 0
+    @ObservationIgnored private var reconnectTranscriptTasks: [CliSessionKey: Task<Void, Never>] = [:]
+    @ObservationIgnored private var reconnectQueueTasks: [CliSessionKey: Task<Void, Never>] = [:]
+    @ObservationIgnored var reconnectCatchUpDelay: Duration = .milliseconds(1200)
     @ObservationIgnored private var boardGeneration = 0
     @ObservationIgnored private var boardRequest = 0
     @ObservationIgnored private var boardDebounceTask: Task<Void, Never>?
@@ -1168,10 +1173,12 @@ public final class CliAgentsModel {
         flushDirtyDirectorySaveBestEffort()
         prefetchFailures.removeAll()
         cancelPrefetch()
+        cancelReconnectCatchUps()
         eventTask?.cancel(); eventTask = nil
         expiryTask?.cancel(); expiryTask = nil
         snapshotRequest += 1
         teamGeneration += 1
+        reconnectLinkGeneration &+= 1
         openGeneration.removeAll()
         pendingSnapshots.removeAll()
         readingFirstPage.removeAll()
@@ -1186,8 +1193,8 @@ public final class CliAgentsModel {
         if let stream { Task { await stream.stop() } }
         stream = nil
         attention = nil
-        clearBoard()
         resetWaitingConnection()
+        pauseBoardSync()
         link = .idle
     }
 
@@ -1231,7 +1238,7 @@ public final class CliAgentsModel {
         catalogInflight.removeAll(); catalogs.removeAll()
         deviceCatalogInvalidations.removeAll(); engineCatalogInvalidations.removeAll()
         supervision = nil
-        automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
+        automationPaused = false; automationPauseBusy = false; pauseGeneration = 0; requestsGeneration = 0
         // Existing boxes were notified via property didSets above; drop old account keys cleanly.
         clearBoxMapsAfterReset()
         onWorkspaceCleared?()
@@ -1245,7 +1252,7 @@ public final class CliAgentsModel {
         if force {
             resetWaitingConnection()
             attention = nil
-            clearBoard()
+            pauseBoardSync()
         }
         Task {
             let status = await stream.currentStatus()
@@ -1273,7 +1280,7 @@ public final class CliAgentsModel {
         guard authorized else { return }
         snapshotRequest += 1
         let waitingEpoch = tracksWaitingSnapshot && connected && !waitingConnection.ready ? waitingConnection.beginSnapshot() : nil
-        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration
+        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration, reqMine = requestsGeneration
         do {
             let snapshot = try await clientProvider().cliSnapshot()
             guard authorized, request == snapshotRequest else { return }
@@ -1311,7 +1318,7 @@ public final class CliAgentsModel {
             if devices != snapshot.devices { devices = snapshot.devices }
             if sessions != snapshot.sessions { sessions = snapshot.sessions }
             if waitingEpoch != nil { waitingConnection.finishDirectory() }
-            else { requests.mergePending(snapshot.requests) }
+            else if reqMine == requestsGeneration { requests.reconcilePending(snapshot.requests) }
             loaded = true; loadError = nil
             directoryDidUpdate(fromServer: true)
             settleLaunches()
@@ -1449,6 +1456,11 @@ public final class CliAgentsModel {
             self.boardDebounceTask = nil
             await self.refreshBoard()
         }
+    }
+
+    private func pauseBoardSync() {
+        boardGeneration &+= 1
+        stopBoardSync()
     }
 
     private func clearBoard() {
@@ -1603,6 +1615,7 @@ public final class CliAgentsModel {
     }
 
     private func discardTranscript(_ key: CliSessionKey, permanentlyDeleted: Bool) {
+        cancelReconnectCatchUp(for: key)
         if subscribed.removeValue(forKey: key) != nil, let stream {
             enqueueStreamSessionOp(for: key) { await stream.unsubscribeSession(key) }
         }
@@ -1633,6 +1646,7 @@ public final class CliAgentsModel {
         guard !CliLaunches.isLaunchKey(key) else { return }
         guard let count = subscribed[key] else { return }
         if count <= 1 {
+            cancelReconnectCatchUp(for: key)
             subscribed[key] = nil
             if openGeneration[key] != nil { openGeneration[key] = nil }
             pendingSnapshots.remove(key)
@@ -1719,11 +1733,12 @@ public final class CliAgentsModel {
 
     private func loadTranscript(_ key: CliSessionKey) async {
         guard authorized, let generation = openGeneration[key], readingFirstPage.insert(key).inserted else { return }
-        defer { if openGeneration[key] == generation { readingFirstPage.remove(key) } }
+        let linkGen = reconnectLinkGeneration
+        defer { if openGeneration[key] == generation, reconnectLinkGeneration == linkGen { readingFirstPage.remove(key) } }
         let settingsVersion = translationVersion
         do {
             let page = try await clientProvider().cliItems(key: key)
-            guard authorized, openGeneration[key] == generation else { return }
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen else { return }
             var t = transcript(key)
             guard page.view == nil || page.view == "conversation", (page.epoch ?? t.epoch) >= t.epoch else { return }
             // A reset that arrived while the HTTP read was in flight is newer, even at the same epoch.
@@ -1743,7 +1758,7 @@ public final class CliAgentsModel {
             publishTranscript(t, key: key, savePage: first)
             if t.view == nil { await fillEarlierTurns(key) }
         } catch {
-            guard authorized, openGeneration[key] == generation else { return }
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen else { return }
             var t = transcript(key)
             if !t.loaded { t.error = CliErrorText.text(for: error, fallback: "读取失败") }
             transcripts[key] = t
@@ -1751,9 +1766,11 @@ public final class CliAgentsModel {
     }
 
     private func loadRequests(_ key: CliSessionKey, generation: UUID) async {
-        guard authorized, openGeneration[key] == generation, !connected,
+        let linkGen = reconnectLinkGeneration
+        guard authorized, openGeneration[key] == generation, !connected, link != .closed(code: CliAgentStream.unauthorizedCode),
               let list = try? await clientProvider().cliRequests(key: key),
-              authorized, openGeneration[key] == generation, !connected else { return }
+              authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, !connected,
+              link != .closed(code: CliAgentStream.unauthorizedCode) else { return }
         touch()
         requests.mergePending(list)
         evaluateNotifications()
@@ -1775,8 +1792,9 @@ public final class CliAgentsModel {
     /// read can start the same loop, but remains available after the limit.
     private func fillEarlierTurns(_ key: CliSessionKey, manual: Bool = false) async {
         guard let generation = openGeneration[key] else { return }
+        let linkGen = reconnectLinkGeneration
         var requested = manual
-        while authorized, openGeneration[key] == generation, !Task.isCancelled {
+        while authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, !Task.isCancelled {
             var t = transcript(key)
             guard t.loaded, t.more, !t.loadingOlder, let before = t.oldestCursor else { return }
             if !requested {
@@ -1791,12 +1809,13 @@ public final class CliAgentsModel {
     }
 
     private func loadOlderPage(_ key: CliSessionKey, transcript current: Transcript, before: String, generation: UUID) async {
+        let linkGen = reconnectLinkGeneration
         var t = current
         t.loadingOlder = true
         t.olderError = nil
         transcripts[key] = t
         defer {
-            if openGeneration[key] == generation {
+            if openGeneration[key] == generation, reconnectLinkGeneration == linkGen {
                 transcripts[key]?.loadingOlder = false
             }
         }
@@ -1806,7 +1825,7 @@ public final class CliAgentsModel {
             let cachedPage = if let scope {
                 await contentCache.load(StoredOlderPage.self, scope: scope, key: cacheKey)
             } else { nil as StoredOlderPage? }
-            guard authorized, openGeneration[key] == generation, !Task.isCancelled else { return }
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, !Task.isCancelled else { return }
             let cachedValid: Bool
             if let cachedPage {
                 let sameCachedEpoch = t.view == nil ? (cachedPage.epoch == nil || t.epoch == 0 || cachedPage.epoch == t.epoch) : cachedPage.epoch == t.epoch
@@ -1818,7 +1837,7 @@ public final class CliAgentsModel {
             } else {
                 page = try await clientProvider().cliItems(key: key, before: before)
             }
-            guard authorized, openGeneration[key] == generation, !Task.isCancelled else { return }
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, !Task.isCancelled else { return }
             var next = transcript(key)
             guard next.epoch == t.epoch, next.view == t.view, next.oldestCursor == before else { return }
             let crossSegment = before.hasPrefix("seg:")
@@ -1854,7 +1873,7 @@ public final class CliAgentsModel {
             }
             transcripts[key] = next
         } catch {
-            guard authorized, openGeneration[key] == generation, subscribed[key] != nil, !Task.isCancelled,
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen, subscribed[key] != nil, !Task.isCancelled,
                   transcript(key).epoch == t.epoch, transcript(key).view == t.view, transcript(key).oldestCursor == before else { return }
             transcripts[key]?.olderError = CliErrorText.text(for: error, fallback: "更早的记录读取失败")
         }
@@ -2227,12 +2246,14 @@ public final class CliAgentsModel {
         let gen = workspaceGeneration
         let scope = cacheScope()
         let revBefore = queueRevision[key] ?? 0
+        let linkGen = reconnectLinkGeneration
         guard let openGen = openGeneration[key],
               let client = activeClient(generation: gen, scope: scope) else { return false }
         do {
             let queue = try await client.cliQueue(key: key)
             guard isWorkspaceCurrent(generation: gen, scope: scope),
                   openGeneration[key] == openGen,
+                  reconnectLinkGeneration == linkGen,
                   queue.sessionKey == key,
                   (queueRevision[key] ?? 0) == revBefore else { return false }
             receiveQueue(queue)
@@ -2245,10 +2266,13 @@ public final class CliAgentsModel {
     public func refreshQueue(_ key: CliSessionKey) {
         guard let generation = openGeneration[key] else { return }
         let previous = queues[key]
+        let revBefore = queueRevision[key] ?? 0
+        let linkGen = reconnectLinkGeneration
         Task {
-            guard authorized, openGeneration[key] == generation,
+            guard authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen,
                   let snapshot = try? await clientProvider().cliQueue(key: key), snapshot.sessionKey == key,
-                  authorized, openGeneration[key] == generation, queues[key] == previous else { return }
+                  authorized, openGeneration[key] == generation, reconnectLinkGeneration == linkGen,
+                  (queueRevision[key] ?? 0) == revBefore, queues[key] == previous else { return }
             receiveQueue(snapshot)
         }
     }
@@ -3273,6 +3297,61 @@ public final class CliAgentsModel {
         return CliTerminalController(stream: stream, key: key, connected: connected, mode: mode)
     }
 
+    private func cancelReconnectCatchUps() {
+        for task in reconnectTranscriptTasks.values { task.cancel() }
+        reconnectTranscriptTasks.removeAll()
+        for task in reconnectQueueTasks.values { task.cancel() }
+        reconnectQueueTasks.removeAll()
+    }
+
+    private func cancelReconnectCatchUp(for key: CliSessionKey) {
+        reconnectTranscriptTasks.removeValue(forKey: key)?.cancel()
+        reconnectQueueTasks.removeValue(forKey: key)?.cancel()
+    }
+
+    private func armReconnectCatchUpForOpenSessions() {
+        for key in subscribed.keys {
+            scheduleTranscriptReconnectCatchUp(for: key)
+            scheduleQueueReconnectCatchUp(for: key)
+        }
+    }
+
+    private func scheduleTranscriptReconnectCatchUp(for key: CliSessionKey) {
+        guard authorized, let generation = openGeneration[key] else { return }
+        pendingSnapshots.insert(key)
+        let linkGen = reconnectLinkGeneration
+        let delay = reconnectCatchUpDelay
+        reconnectTranscriptTasks.removeValue(forKey: key)?.cancel()
+        reconnectTranscriptTasks[key] = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self, self.authorized,
+                  self.openGeneration[key] == generation,
+                  self.reconnectLinkGeneration == linkGen else { return }
+            self.reconnectTranscriptTasks.removeValue(forKey: key)
+            if self.pendingSnapshots.contains(key) {
+                await self.loadTranscript(key)
+            }
+        }
+    }
+
+    private func scheduleQueueReconnectCatchUp(for key: CliSessionKey) {
+        guard authorized, let generation = openGeneration[key] else { return }
+        let linkGen = reconnectLinkGeneration
+        let queueRevBefore = queueRevision[key] ?? 0
+        let delay = reconnectCatchUpDelay
+        reconnectQueueTasks.removeValue(forKey: key)?.cancel()
+        reconnectQueueTasks[key] = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self, self.authorized,
+                  self.openGeneration[key] == generation,
+                  self.reconnectLinkGeneration == linkGen else { return }
+            self.reconnectQueueTasks.removeValue(forKey: key)
+            if (self.queueRevision[key] ?? 0) == queueRevBefore {
+                _ = await self.refreshQueueAuthoritative(key)
+            }
+        }
+    }
+
     func handle(_ event: CliAgentStream.Event) {
         switch event {
         case .status(let status):
@@ -3282,8 +3361,30 @@ public final class CliAgentsModel {
                 resetWaitingConnection()
                 attention = nil
                 suggestions.removeAll()
-                clearBoard()
                 cancelPrefetch()
+                cancelReconnectCatchUps()
+                let isUnauthorized: Bool
+                if case .closed(let code) = status, code == CliAgentStream.unauthorizedCode {
+                    isUnauthorized = true
+                    clearBoard()
+                } else {
+                    isUnauthorized = false
+                    pauseBoardSync()
+                }
+                if status == .reconnecting || isUnauthorized {
+                    // Discard pre-disconnect / pre-4401 HTTP reads so late responses cannot overwrite state after reconnect or auth expiry.
+                    snapshotRequest += 1
+                    teamGeneration += 1
+                    requestsGeneration += 1
+                    reconnectLinkGeneration &+= 1
+                    readingFirstPage.removeAll()
+                    for key in subscribed.keys {
+                        queueRevision[key, default: 0] &+= 1
+                        if transcripts[key]?.loadingOlder == true {
+                            transcripts[key]?.loadingOlder = false
+                        }
+                    }
+                }
             }
             link = status
             if status == .open {
@@ -3295,6 +3396,9 @@ public final class CliAgentsModel {
                         guard let self, self.streamRevision == revision, self.connected else { return }
                         await self.refresh()
                     }
+                }
+                if opened {
+                    armReconnectCatchUpForOpenSessions()
                 }
                 if boardVisible, boardPollTask == nil {
                     startBoardSync()
@@ -3333,6 +3437,7 @@ public final class CliAgentsModel {
         switch message {
         case .queue(let queue):
             guard subscribed[queue.sessionKey] != nil else { return }
+            reconnectQueueTasks.removeValue(forKey: queue.sessionKey)?.cancel()
             if queues[queue.sessionKey] != queue {
                 receiveQueue(queue)
             } else {
@@ -3380,9 +3485,19 @@ public final class CliAgentsModel {
             } else { listBatch?.sessions.append(contentsOf: sessions) }
         case .list(let newDevices, let newSessions):
             listBatch = nil
+            // Guard against an incomplete empty push wiping an already-loaded directory; verify authoritatively over HTTP.
+            if newDevices.isEmpty && newSessions.isEmpty && hasServerList && !sessions.isEmpty {
+                let revision = streamRevision
+                Task { [weak self] in
+                    guard let self, self.streamRevision == revision, self.authorized else { return }
+                    await self.refresh()
+                }
+                return
+            }
             summarySettingsRevision &+= 1
             timelineRevision &+= 1
             generation += 1
+            requestsGeneration += 1
             if devices != newDevices { devices = newDevices }
             if sessions != newSessions { sessions = newSessions }
             if !suggestions.isEmpty {
@@ -3411,8 +3526,12 @@ public final class CliAgentsModel {
             var indexByKey: [CliSessionKey: Int] = [:]
             indexByKey.reserveCapacity(next.count)
             for (idx, existing) in next.enumerated() { indexByKey[existing.key] = idx }
+            var newlyOnlineOpenKeys: [CliSessionKey] = []
             for session in upserts {
                 if let at = indexByKey[session.key] {
+                    if subscribed[session.key] != nil, !next[at].online, session.online {
+                        newlyOnlineOpenKeys.append(session.key)
+                    }
                     next[at] = session
                 } else {
                     indexByKey[session.key] = next.count
@@ -3432,6 +3551,9 @@ public final class CliAgentsModel {
             directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
+            for key in newlyOnlineOpenKeys {
+                scheduleTranscriptReconnectCatchUp(for: key)
+            }
         case .cachedItems(let key, let items, let more, let snapshot, let epoch, let view, let nextBefore):
             fragments[key] = nil
             guard authorized, let scope = authorizedScope, view == nil || view == "conversation" else { return }
@@ -3464,6 +3586,7 @@ public final class CliAgentsModel {
             let combined = snapshot.compactMap { changed[String($0.dropFirst(65))] ?? cached[$0] }
             guard combined.count == snapshot.count else { reloadTranscript(key); return }
             pendingSnapshots.remove(key)
+            reconnectTranscriptTasks.removeValue(forKey: key)?.cancel()
             t.reset(items: combined, more: more, epoch: epoch, view: view, nextBefore: nextBefore)
             t.translationEnabled = prior?.translationEnabled ?? t.translationEnabled
             t.translationAuto = prior?.translationAuto ?? t.translationAuto
@@ -3536,6 +3659,18 @@ public final class CliAgentsModel {
             if let tailView, tailView != view { reloadTranscript(key); return }
             let first = reset && pendingSnapshots.remove(key) != nil
             if reset {
+                reconnectTranscriptTasks.removeValue(forKey: key)?.cancel()
+                if let priorTail = cachedTails[key] {
+                    let epochChanged = epoch != nil && (priorTail.epoch ?? 0) > 0 && epoch != priorTail.epoch
+                    let viewChanged = priorTail.view != nil && view != nil && priorTail.view != view
+                    if epochChanged || viewChanged {
+                        cachedTails[key] = nil
+                        Task { [weak self] in
+                            guard let self, self.authorized, self.openGeneration[key] == generation else { return }
+                            await self.stream?.updateSessionKnown(key, known: [])
+                        }
+                    }
+                }
                 t.reset(items: items, more: more ?? false, epoch: epoch, view: view, nextBefore: nextBefore)
             } else {
                 // Never apply a compact delta to a classic tail, a preview or a different incarnation.
@@ -3557,6 +3692,7 @@ public final class CliAgentsModel {
             }
         case .requests(let key, let list):
             if tracksWaitingSnapshot { waitingConnection.receivedRequests(for: key) }
+            requestsGeneration += 1
             let before = requests
             requests.setPending(key, list)
             evaluateNotifications()
@@ -3565,6 +3701,7 @@ public final class CliAgentsModel {
             }
         case .requestResolved(let key, let id, let by):
             if tracksWaitingSnapshot { waitingConnection.receivedResolution(id) }
+            requestsGeneration += 1
             let before = requests
             requests.resolve(key, id, by: by)
             if requests != before {
@@ -3634,7 +3771,16 @@ public final class CliAgentsModel {
                 pauseGeneration += 1
                 if automationPaused != paused { automationPaused = paused }
             }
-        case .pong, .termOpened, .termSize, .termClosed, .error:
+        case .error(_, let req, let message):
+            if req == nil, let key = message, subscribed[key] != nil, pendingSnapshots.contains(key), let generation = openGeneration[key] {
+                let linkGen = reconnectLinkGeneration
+                Task { [weak self] in
+                    guard let self, self.authorized, self.openGeneration[key] == generation,
+                          self.reconnectLinkGeneration == linkGen else { return }
+                    await self.loadTranscript(key)
+                }
+            }
+        case .pong, .termOpened, .termSize, .termClosed:
             break
         }
     }

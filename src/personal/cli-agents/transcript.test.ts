@@ -528,4 +528,48 @@ describe("canonical (epoch, seq, removeIds) reducers", () => {
     expect(ids(rewound.items)).toEqual(["u1"]);
     expect(rewound.more).toBe(false);
   });
+
+  it("ignores incomplete empty snapshots on reconnect while allowing higher-epoch resets", () => {
+    const info = { state: "ended" as const, startedAt: 10, endedAt: 20, hasDetails: false, revision: "r1" };
+    const projected = {
+      epoch: 2,
+      view: "conversation" as const,
+      more: false,
+      items: [
+        { ...seqUser("u1", 10, 1000), turnId: "t1", turnInfo: info },
+        { ...seqAssistant("a1", 20, 2000), turnId: "t1" },
+      ],
+    };
+
+    // Empty projected snapshot at same epoch or unknown epoch (0) must not wipe visible items.
+    expect(applyTranscriptSnapshot(projected, { epoch: 2, view: "conversation", more: false, items: [] })).toBe(projected);
+    expect(applyTranscriptSnapshot(projected, { epoch: 0, view: "conversation", more: false, items: [] })).toBe(projected);
+    // Empty non-projected snapshot at same epoch must not wipe projected conversation either.
+    expect(applyTranscriptSnapshot(projected, { epoch: 2, more: false, items: [] })).toBe(projected);
+    // Strictly higher epoch empty snapshot is an authoritative rewind/reset and replaces cleanly.
+    expect(applyTranscriptSnapshot(projected, { epoch: 3, view: "conversation", more: false, items: [] })).toEqual({
+      epoch: 3,
+      view: "conversation",
+      more: false,
+      items: [],
+    });
+
+    // Empty snapshot at epoch 0 on raw transcript also refuses to clear existing items.
+    const raw = { epoch: 0, more: false, items: [seqUser("u1", 10, 1000)] };
+    expect(applyTranscriptSnapshot(raw, { epoch: 0, more: false, items: [] })).toBe(raw);
+    expect(applyTranscriptSnapshot(raw, { epoch: 1, more: false, items: [] })).toBe(raw);
+
+    // Delayed strictly-older projected snapshot must not drop newer live turns.
+    const newer = {
+      ...projected,
+      items: [...projected.items, { ...seqUser("u2", 30, 3000), turnId: "t2", turnInfo: info }],
+    };
+    const delayedOlder = {
+      epoch: 2,
+      view: "conversation" as const,
+      more: true,
+      items: [{ ...seqUser("u0", 1, 500), turnId: "t0", turnInfo: info }],
+    };
+    expect(applyTranscriptSnapshot(newer, delayedOlder)).toBe(newer);
+  });
 });

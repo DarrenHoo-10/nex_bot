@@ -225,6 +225,8 @@ interface PlannedLaunchSpec {
   effort?: string;
   goal?: string;
   brief?: string;
+  /** Durable `cli.team.call` requestId that created this planned task, for crash-receipt reconciliation. */
+  callRequestId?: string;
 }
 
 interface FollowUpSpec {
@@ -270,6 +272,8 @@ interface StoredTaskResult {
   files?: string[];
   findings?: CliTeamFinding[];
   findingCounts?: CliTeamFindingCount[];
+  /** Durable `cli.team.call` requestId that produced this report, for crash-receipt reconciliation. */
+  callRequestId?: string;
 }
 
 interface WorkerSessionSnapshot {
@@ -392,6 +396,10 @@ export class CliAgentTeamScheduler {
   private readonly workerGit = new Map<string, { at: number; changes?: CliTeamWorkerStats["changes"]; unavailable?: boolean }>();
   private readonly advancing = new Set<string>();
   private readonly delivering = new Set<string>();
+  /** Active in-memory mutating `cli.team.call` keys (`callerKey\0command\0requestId`) protected from re-entrant `recover()`. */
+  private readonly activeCallReceipts = new Set<string>();
+  /** Active in-memory `launchTask` dispatch IDs protected from re-entrant `recover()`. */
+  private readonly activeLaunchingDispatches = new Set<string>();
   /** Native leads whose writable route failed (`not_in_terminal`/`read_only`) before discovery refreshed `sendVia`. */
   private readonly pushRouteBroken = new Map<string, { sendVia?: CliSendVia; linkGen?: number }>();
   /** Lead session keys currently unavailable (device offline, session missing, stopped, or archived) while holding pending mail. */
@@ -416,10 +424,12 @@ export class CliAgentTeamScheduler {
     this.stoppedGraceMs = tuning.stoppedGraceMs ?? 5000;
 
     hub.teamSnapshot = () => this.listRuns();
+    this.detach.add(hub.setSyncAbsenceRequestGuard((key) => this.isProtectedTeamSession(key)));
     this.detach.add(hub.addRequestHider((request) => this.leadHeldApprovals.has(request.id)));
     this.detach.add(hub.onRequestCreated((request) => this.onRequestCreated(request)));
     this.detach.add(hub.onTeamCall((deviceId, ref, command, args, requestId, native) => this.handleCall(deviceId, ref, command, args, requestId, native)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
+    this.detach.add(hub.onSessionsSynced((deviceId) => this.onDeviceSessionsSynced(deviceId)));
     this.detach.add(hub.onOpSettled((event) => this.onOpSettled(event)));
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onList((delta) => this.onListDelta(delta)));
@@ -452,6 +462,8 @@ export class CliAgentTeamScheduler {
     this.deliveryTimers.clear();
     this.pushRouteBroken.clear();
     this.leadUnavailable.clear();
+    this.activeCallReceipts.clear();
+    this.activeLaunchingDispatches.clear();
     for (const entry of this.leadHeldApprovals.values()) {
       if (entry.timer) clearTimeout(entry.timer);
     }
@@ -459,6 +471,148 @@ export class CliAgentTeamScheduler {
     for (const off of this.detach) off();
     this.detach.clear();
     if (this.hub.teamSnapshot) this.hub.teamSnapshot = null;
+  }
+
+  /** Narrow predicate for live collaboration sessions (active/paused lead, active or bound starting worker,
+   * or an unbound starting worker provably matched to a succeeded `start_op_id`) whose pending device requests
+   * survive transient implicit omission during syncProtocol=2 handshake. */
+  private isProtectedTeamSession(key: string): boolean {
+    if (this.store.get("SELECT 1 FROM cli_team_runs WHERE lead_key=? AND status IN ('active','paused') LIMIT 1", key)) {
+      return true;
+    }
+    if (
+      this.store.get(
+        `SELECT 1 FROM cli_team_workers w
+         JOIN cli_team_runs r ON r.id = w.run_id
+         WHERE w.session_key=? AND w.status IN ('active','starting') AND r.status IN ('active','paused')
+         LIMIT 1`,
+        key,
+      )
+    ) {
+      return true;
+    }
+    return Boolean(
+      this.store.get(
+        `SELECT 1 FROM cli_team_workers w
+         JOIN cli_team_runs r ON r.id = w.run_id
+         JOIN cli_team_dispatches d ON d.worker_id = w.id
+         JOIN cli_agent_ops o ON o.id = d.start_op_id
+         WHERE w.status='starting'
+           AND w.session_key IS NULL
+           AND r.status IN ('active','paused')
+           AND d.status IN ('starting','unknown')
+           AND d.start_op_id IS NOT NULL
+           AND o.op='start'
+           AND o.status='succeeded'
+           AND o.session_key=?
+         LIMIT 1`,
+        key,
+      ),
+    );
+  }
+
+  private flushSyncAbsenceGraceIfUnprotected(key: string | null | undefined): void {
+    if (!key || this.isProtectedTeamSession(key)) return;
+    this.hub.flushSyncAbsenceGrace(key);
+  }
+
+  private flushSyncAbsenceGraceForWorker(workerId: string, sessionKey?: string | null): void {
+    if (sessionKey) {
+      this.flushSyncAbsenceGraceIfUnprotected(sessionKey);
+      return;
+    }
+    const opRow = this.store.get(
+      `SELECT o.session_key FROM cli_team_dispatches d
+       JOIN cli_agent_ops o ON o.id = d.start_op_id
+       WHERE d.worker_id=? AND d.start_op_id IS NOT NULL AND o.op='start' AND o.status='succeeded' AND o.session_key IS NOT NULL
+       ORDER BY d.created_at DESC LIMIT 1`,
+      workerId,
+    );
+    if (opRow?.session_key) this.flushSyncAbsenceGraceIfUnprotected(String(opRow.session_key));
+  }
+
+  private isStrictSteerMail(mail: Row): boolean {
+    if (String(mail.delivery_request_id ?? "").startsWith("team-steer:")) return true;
+    if (mail.payload_json) {
+      const payload = this.parseJson<Record<string, unknown>>(mail.payload_json);
+      if (payload?.deliveryMode === "steer") return true;
+    }
+    return false;
+  }
+
+  private findOutboxForTeamMail(mail: Row, outboxSnapshots: Map<string, Row>): Row | undefined {
+    const mailId = String(mail.id);
+    const outboxId = mail.outbox_id ? String(mail.outbox_id) : "";
+    if (outboxId) {
+      const cached = outboxSnapshots.get(outboxId);
+      if (cached) return cached;
+      const byId = this.store.get(
+        "SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE id=?",
+        outboxId,
+      );
+      if (byId) {
+        outboxSnapshots.set(String(byId.id), byId);
+        return byId;
+      }
+    }
+    const deliveryReqId = mail.delivery_request_id ? String(mail.delivery_request_id) : null;
+    const byReq = deliveryReqId
+      ? this.store.get(
+          "SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE request_id=? ORDER BY created_at DESC LIMIT 1",
+          deliveryReqId,
+        )
+      : this.store.get(
+          "SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE request_id=? OR request_id LIKE ? ORDER BY created_at DESC LIMIT 1",
+          `team-mail:${mailId}`,
+          `team-mail:${mailId}+%`,
+        );
+    if (byReq) {
+      const idKey = String(byReq.id);
+      if (!outboxSnapshots.has(idKey)) outboxSnapshots.set(idKey, byReq);
+      return outboxSnapshots.get(idKey);
+    }
+    return undefined;
+  }
+
+  /** Reconciles a queued/uncertain team mail whose backing outbox row is missing.
+   * Ordinary mails safely return to `pending`; strict `team-steer:` mails NEVER convert to `pending` or resend:
+   * - proven never submitted (queued, no `outbox_id`, not uncertain, and no `cli_agent_send_requests` row for `delivery_request_id`) -> terminal `read/withdrawn`
+   * - insufficient evidence (outbox/request record may have existed and been sent) -> explicit `held/uncertain`. */
+  private reconcileMissingOutboxForMail(mail: Row, ts: number): boolean {
+    const mailId = String(mail.id);
+    if (!this.isStrictSteerMail(mail)) {
+      if (mail.status === "queued") {
+        this.store.run("UPDATE cli_team_mail SET status='pending', hold_reason=NULL, outbox_id=NULL WHERE id=? AND status='queued'", mailId);
+        return true;
+      }
+      return false;
+    }
+    const deliveryReqId = mail.delivery_request_id ? String(mail.delivery_request_id) : null;
+    const hasSendRequest = Boolean(
+      deliveryReqId && this.store.get("SELECT 1 FROM cli_agent_send_requests WHERE request_id=? LIMIT 1", deliveryReqId),
+    );
+    const provenUnsent =
+      mail.status === "queued" &&
+      !mail.outbox_id &&
+      mail.hold_reason !== "uncertain" &&
+      Boolean(deliveryReqId) &&
+      !hasSendRequest;
+    if (provenUnsent) {
+      this.store.run(
+        "UPDATE cli_team_mail SET status='read', hold_reason='withdrawn', outbox_id=NULL, read_at=COALESCE(read_at, ?) WHERE id=? AND status='queued'",
+        ts,
+        mailId,
+      );
+      return true;
+    }
+    if (mail.status === "queued") {
+      this.store.run(
+        "UPDATE cli_team_mail SET status='held', hold_reason='uncertain' WHERE id=? AND status='queued'",
+        mailId,
+      );
+      return true;
+    }
+    return false;
   }
 
   /** Called by HTTP routes whenever the human user sends a message to a session. */
@@ -491,28 +645,60 @@ export class CliAgentTeamScheduler {
     this.scheduleDeliveryScan();
   }
 
-  /** Reconciles in-flight dispatches, queued mail, waiting dependencies, and ready tasks after Core starts. */
+  /** Reconciles in-flight dispatches, queued mail, waiting dependencies, receipts, stale approval notices, and ready tasks after Core starts. */
   recover(): void {
     if (this.closed) return;
     const ts = this.clock();
 
-    // 0. Any mutating `cli.team.call` receipt interrupted mid-execution before Core restarted becomes `unknown`
-    //    so re-checking that exact `requestId` surfaces explicit `unknown` instead of executing twice (R09).
+    // 0a. Expire overdue pending approval cards before inspecting live worker approvals,
+    //     seed `seenApprovalRequests` so surviving pre-restart approvals never send duplicate lead notices,
+    //     and cancel any still-pending lead approval notices that are stale (held approvals fail open to user on restart).
     try {
-      this.store.run("UPDATE cli_team_call_receipts SET status='unknown', updated_at=? WHERE status='in_progress'", ts);
-    } catch { /* table may not exist in legacy unit-test stubs */ }
+      this.hub.expireRequests(ts);
+    } catch { /* ignore in mock hub */ }
+    try {
+      for (const reqRow of this.store.all(
+        `SELECT q.id FROM cli_agent_requests q
+         JOIN cli_team_workers w ON w.session_key = q.session_key
+         JOIN cli_team_runs r ON r.id = w.run_id
+         WHERE q.status='pending' AND q.expires_at > ? AND w.status='active' AND r.status IN ('active','paused')`,
+        ts,
+      )) {
+        this.seenApprovalRequests.add(String(reqRow.id));
+      }
+      this.store.run(
+        `UPDATE cli_team_mail
+         SET status='read', hold_reason='cancelled', read_at=COALESCE(read_at, ?)
+         WHERE recipient='lead' AND type='notice' AND status='pending'
+           AND payload_json IS NOT NULL AND json_valid(payload_json)
+           AND (
+             json_extract(payload_json, '$.approvalLeadHeld') = 1
+             OR (
+               json_extract(payload_json, '$.approvalRequestId') IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM cli_agent_requests q
+                 WHERE q.id = json_extract(cli_team_mail.payload_json, '$.approvalRequestId')
+                   AND q.status='pending' AND q.expires_at > ?
+               )
+             )
+           )`,
+        ts,
+        ts,
+      );
+    } catch { /* ignore in mock store */ }
 
     // 1. Dispatches left in `starting` have no live launch coroutine after restart:
     //    - If `start_op_id` is NULL, nothing was ever sent to the device -> safely release the claim back to `ready`.
     //    - If `start_op_id` is set, reconcile against `cli_agent_ops` or mark `unknown` (preserving `start_op_id` for reconnect).
     const startingDispatches = this.store.all(
-      `SELECT d.id, d.task_id, d.worker_id, d.start_op_id, w.run_id, w.name FROM cli_team_dispatches d
+      `SELECT d.id, d.task_id, d.worker_id, d.start_op_id, w.run_id, w.name, w.status AS worker_status FROM cli_team_dispatches d
        JOIN cli_team_workers w ON w.id = d.worker_id
        JOIN cli_team_runs r ON r.id = w.run_id
        WHERE d.status='starting' AND r.status IN ('active','paused')`,
     );
     for (const row of startingDispatches) {
       const dispatchId = String(row.id);
+      if (this.activeLaunchingDispatches.has(dispatchId)) continue;
       const taskId = String(row.task_id);
       const startOpId = row.start_op_id ? String(row.start_op_id) : null;
       if (!startOpId) {
@@ -522,6 +708,10 @@ export class CliAgentTeamScheduler {
         });
         continue;
       }
+      if (row.worker_status === "stopped") {
+        this.store.run("UPDATE cli_team_dispatches SET status='stopped', updated_at=?, settled_at=COALESCE(settled_at, ?) WHERE id=? AND status='starting'", ts, ts, dispatchId);
+        continue;
+      }
       this.store.run("UPDATE cli_team_dispatches SET status='unknown', updated_at=? WHERE id=? AND status='starting'", ts, dispatchId);
       const op = this.store.get("SELECT status, error_code, session_key FROM cli_agent_ops WHERE id=?", startOpId);
       if (op && op.status === "succeeded" && op.session_key) {
@@ -529,22 +719,32 @@ export class CliAgentTeamScheduler {
       } else if (op && op.status === "failed") {
         this.reconcileStartOp(startOpId, false, null, undefined, op.error_code ? String(op.error_code) : "unknown");
       } else if (!reviewFor(this.store, String(row.worker_id))) {
-        this.enqueueMail({
-          runId: String(row.run_id),
-          sender: "nex",
-          recipient: "lead",
-          type: "escalation",
-          subject: `${String(row.name)} 启动结果待确认`,
-          body: `Core 在启动工人 ${String(row.name)} 期间重启，启动结果未知。设备重连后会自动核对；也可以运行 \`nex status\` 查看状态，或用 \`nex stop ${String(row.name)}\` 清理。`,
-          payload: {
-            cardKind: "escalation",
-            workerName: String(row.name),
-            actorLabel: String(row.name),
-            brief: `工人 ${String(row.name)} 在 Core 重启期间启动，结果待确认。`,
-            blocker: "Core 重启期间启动工人，启动结果未知",
-            needsHelp: "等待设备重连核对，或检查状态后决定是否停止重派",
-          },
-        });
+        const alreadyNotified = this.store.get(
+          `SELECT 1 FROM cli_team_mail WHERE run_id=? AND recipient='lead' AND type='escalation'
+           AND ((payload_json IS NOT NULL AND json_valid(payload_json) AND json_extract(payload_json, '$.unknownStartOpId')=?) OR subject=?) LIMIT 1`,
+          String(row.run_id),
+          startOpId,
+          `${String(row.name)} 启动结果待确认`,
+        );
+        if (!alreadyNotified) {
+          this.enqueueMail({
+            runId: String(row.run_id),
+            sender: "nex",
+            recipient: "lead",
+            type: "escalation",
+            subject: `${String(row.name)} 启动结果待确认`,
+            body: `Core 在启动工人 ${String(row.name)} 期间重启，启动结果未知。设备重连后会自动核对；也可以运行 \`nex status\` 查看状态，或用 \`nex stop ${String(row.name)}\` 清理。`,
+            payload: {
+              cardKind: "escalation",
+              workerName: String(row.name),
+              actorLabel: String(row.name),
+              unknownStartOpId: startOpId,
+              brief: `工人 ${String(row.name)} 在 Core 重启期间启动，结果待确认。`,
+              blocker: "Core 重启期间启动工人，启动结果未知",
+              needsHelp: "等待设备重连核对，或检查状态后决定是否停止重派",
+            },
+          });
+        }
       }
     }
 
@@ -556,32 +756,23 @@ export class CliAgentTeamScheduler {
       "SELECT * FROM cli_team_mail WHERE status='queued' OR (status='held' AND hold_reason='uncertain' AND outbox_id IS NOT NULL)",
     );
     const outboxSnapshots = new Map<string, Row>();
+    const refreshedOutboxIds = new Set<string>();
     const withdrawnOutboxIds = new Set<string>();
     for (const mail of queuedMails) {
       const mailId = String(mail.id);
-      const cached = mail.outbox_id ? outboxSnapshots.get(String(mail.outbox_id)) : undefined;
-      const outbox = cached ?? (
-        mail.outbox_id
-          ? this.store.get("SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE id=?", String(mail.outbox_id))
-          : this.store.get(
-              "SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE request_id=? OR (? IS NULL AND request_id LIKE ?) ORDER BY created_at DESC LIMIT 1",
-              mail.delivery_request_id ?? `team-mail:${mailId}`, mail.delivery_request_id ?? null,
-              `team-mail:${mailId}+%`,
-            )
-      );
+      const outbox = this.findOutboxForTeamMail(mail, outboxSnapshots);
       if (!outbox) {
-        if (mail.status === "queued") {
-          this.store.run("UPDATE cli_team_mail SET status='pending', hold_reason=NULL, outbox_id=NULL WHERE id=? AND status='queued'", mailId);
-        }
+        this.reconcileMissingOutboxForMail(mail, ts);
         continue;
       }
       const resolvedOutboxId = String(outbox.id);
-      let freshOutbox = outboxSnapshots.get(resolvedOutboxId);
-      if (!freshOutbox) {
+      let freshOutbox = outbox;
+      if (!refreshedOutboxIds.has(resolvedOutboxId)) {
+        refreshedOutboxIds.add(resolvedOutboxId);
         if (outbox.status === "uncertain" && outbox.session_key) {
           this.workbench.reconcileUncertainForSession(String(outbox.session_key));
         }
-        freshOutbox = this.store.get("SELECT id, session_key, status, error_code, version, updated_at FROM cli_agent_outbox WHERE id=?", resolvedOutboxId) ?? outbox;
+        freshOutbox = this.store.get("SELECT id, session_key, workbench_id, status, error_code, op_id, version, updated_at FROM cli_agent_outbox WHERE id=?", resolvedOutboxId) ?? outbox;
         outboxSnapshots.set(resolvedOutboxId, freshOutbox);
       }
       const outboxStatus = String(freshOutbox.status);
@@ -641,7 +832,24 @@ export class CliAgentTeamScheduler {
           }
         }
       } else if (mail.status === "queued") {
-        this.store.run("UPDATE cli_team_mail SET outbox_id=? WHERE id=? AND status='queued'", resolvedOutboxId, mailId);
+        if (this.isStrictSteerMail(mail)) {
+          if (outboxStatus === "pending" && !freshOutbox.op_id) {
+            try {
+              this.workbench.withdrawEntry({ entryId: resolvedOutboxId, expectedVersion: Number(freshOutbox.version) });
+              this.store.run(
+                "UPDATE cli_team_mail SET status='read', hold_reason='withdrawn', outbox_id=NULL, read_at=COALESCE(read_at, ?) WHERE id=? AND status='queued'",
+                ts,
+                mailId,
+              );
+            } catch {
+              this.store.run("UPDATE cli_team_mail SET hold_reason='uncertain', outbox_id=? WHERE id=? AND status='queued'", resolvedOutboxId, mailId);
+            }
+          } else {
+            this.store.run("UPDATE cli_team_mail SET hold_reason='uncertain', outbox_id=? WHERE id=? AND status='queued'", resolvedOutboxId, mailId);
+          }
+        } else {
+          this.store.run("UPDATE cli_team_mail SET outbox_id=? WHERE id=? AND status='queued'", resolvedOutboxId, mailId);
+        }
       }
     }
 
@@ -672,6 +880,11 @@ export class CliAgentTeamScheduler {
     for (const run of this.store.all("SELECT id FROM cli_team_runs WHERE status IN ('active','paused')")) {
       this.reconcileWaitingTasks(String(run.id));
     }
+
+    // 5. Reconcile interrupted `in_progress` `cli.team.call` receipts against durable ledger facts;
+    //    any unprovable `in_progress` receipt transitions to explicit `unknown` (R09), while structured
+    //    `unknown` receipts reconcile lazily on exact `requestId` lookup.
+    this.reconcileCallReceipts(ts);
 
     this.pushConfigToAllDevices();
     for (const run of this.store.all("SELECT id FROM cli_team_runs WHERE status='active'")) {
@@ -1138,7 +1351,9 @@ export class CliAgentTeamScheduler {
       // Release retryable held messages (e.g. timeout) so delivery resumes cleanly;
       // denied/cancelled/withdrawn terminal items and pending `uncertain` receipts stay untouched.
       this.store.run(
-        "UPDATE cli_team_mail SET status='pending', hold_reason=NULL WHERE run_id=? AND status='held' AND (hold_reason IS NULL OR hold_reason NOT IN ('denied','cancelled','withdrawn','uncertain'))",
+        `UPDATE cli_team_mail SET status='pending', hold_reason=NULL WHERE run_id=? AND status='held'
+           AND (delivery_request_id IS NULL OR delivery_request_id NOT LIKE 'team-steer:%')
+           AND (hold_reason IS NULL OR hold_reason NOT IN ('denied','cancelled','withdrawn','uncertain'))`,
         runId,
       );
     });
@@ -1182,6 +1397,10 @@ export class CliAgentTeamScheduler {
       );
     });
     this.releaseRunApprovals(runId, "协作已结束");
+    this.flushSyncAbsenceGraceIfUnprotected(row.lead_key ? String(row.lead_key) : null);
+    for (const worker of workers) {
+      this.flushSyncAbsenceGraceForWorker(String(worker.id), worker.session_key ? String(worker.session_key) : null);
+    }
     this.store.audit("team.cancel", "cli_team_run", runId, { actor });
     this.pushConfigForRun(runId);
     this.notifyRun(runId);
@@ -1318,7 +1537,7 @@ export class CliAgentTeamScheduler {
     if (!this.hub.isDeviceOnline(deviceId)) {
       return { ok: false, result: { ok: false, error: CLI_ERROR_TEXT.device_offline, data: { retryable: true } } };
     }
-    if (!this.hub.isSessionsSynced(deviceId)) {
+    if (this.hub.isDeviceSyncing(deviceId) || !this.hub.isSessionsSynced(deviceId)) {
       return { ok: false, result: { ok: false, error: "当前电脑的会话尚未同步，请稍后重试", data: { retryable: true } } };
     }
     const callerKey = cliKey(deviceId, ref);
@@ -1376,6 +1595,49 @@ export class CliAgentTeamScheduler {
     }
     const isNative = native === true;
     const callerKey: CliSessionKey = cliKey(deviceId, ref);
+    const requestId =
+      typeof rawRequestId === "string" && rawRequestId.trim()
+        ? rawRequestId.trim().slice(0, 128)
+        : undefined;
+    const trackReceipt = Boolean(requestId && MUTATING_TEAM_COMMANDS.has(command));
+    const unknownReceiptResult = (reqId: string, detail?: string): TeamCallResult => ({
+      ok: false,
+      status: "unknown",
+      uncertain: true,
+      requestId: reqId,
+      error:
+        detail ??
+        `该请求（requestId: ${reqId}）状态未确认，严禁重复执行；请运行 \`nex status\` 或 \`nex inbox\` 核对实际结果。`,
+    });
+    const parseStoredReceipt = (row: Row, reqId: string): TeamCallResult => {
+      let currentRow = row;
+      if (currentRow.status === "unknown" && typeof currentRow.result_json === "string") {
+        const refreshed = this.reconcileSingleUnknownReceipt(callerKey, command, reqId, currentRow.result_json, this.clock());
+        if (refreshed) currentRow = refreshed;
+      }
+      if (currentRow.status === "done" && typeof currentRow.result_json === "string") {
+        try {
+          const parsed = JSON.parse(currentRow.result_json) as TeamCallResult;
+          if (parsed && typeof parsed === "object" && typeof parsed.ok === "boolean") {
+            return { ...parsed, requestId: reqId };
+          }
+        } catch {
+          // Corrupt cached receipt -> fail closed as explicit unknown.
+        }
+      }
+      if (currentRow.status === "unknown" && typeof currentRow.result_json === "string") {
+        try {
+          const parsed = JSON.parse(currentRow.result_json) as TeamCallResult;
+          if (parsed && typeof parsed === "object" && parsed.ok === false) {
+            return { ...parsed, ok: false, status: "unknown", uncertain: true, requestId: reqId };
+          }
+        } catch {
+          // Corrupt cached receipt -> fail closed as explicit unknown.
+        }
+      }
+      return unknownReceiptResult(reqId);
+    };
+
     let workerIdentity: { worker: Row; run: Row } | null = null;
     let callerSession: CliSessionView | null = null;
     if (isNative) {
@@ -1389,6 +1651,22 @@ export class CliAgentTeamScheduler {
       try {
         workerIdentity = this.findWorkerIdentity(callerKey, command === "task" || command === "report" ? args.taskId : undefined);
       } catch (error) {
+        if (error instanceof CliOpError && error.code === "conflict" && trackReceipt && requestId) {
+          // A resubmitted worker write (e.g. `report` with `taskId`) may arrive after its run already finished.
+          // If this authenticated `callerKey` owns a worker row and already has a durable receipt, return it idempotently.
+          try {
+            const owned = this.store.get("SELECT 1 FROM cli_team_workers WHERE session_key=? LIMIT 1", callerKey);
+            const priorReceipt = owned
+              ? this.store.get(
+                  "SELECT status, result_json FROM cli_team_call_receipts WHERE caller_key=? AND command=? AND request_id=?",
+                  callerKey,
+                  command,
+                  requestId,
+                )
+              : undefined;
+            if (priorReceipt) return parseStoredReceipt(priorReceipt, requestId);
+          } catch { /* fall through to original conflict error */ }
+        }
         if (error instanceof CliOpError) {
           const message = error.message && error.message !== error.code ? error.message : CLI_ERROR_TEXT[error.code];
           return { ok: false, error: message };
@@ -1405,47 +1683,13 @@ export class CliAgentTeamScheduler {
           callerSession.hidden ||
           !this.isManagedSession(callerSession)
         ) {
+          if (this.hub.isDeviceOnline(deviceId) && (this.hub.isDeviceSyncing(deviceId) || !this.hub.isSessionsSynced(deviceId))) {
+            return { ok: false, error: "当前电脑的会话尚未同步，请稍后重试", data: { retryable: true } };
+          }
           return { ok: false, error: "只能在活跃的 NexBot 托管会话中执行该命令；原生会话请通过原生入口调用" };
         }
       }
     }
-    const requestId =
-      typeof rawRequestId === "string" && rawRequestId.trim()
-        ? rawRequestId.trim().slice(0, 128)
-        : undefined;
-    const trackReceipt = Boolean(requestId && MUTATING_TEAM_COMMANDS.has(command));
-    const unknownReceiptResult = (reqId: string, detail?: string): TeamCallResult => ({
-      ok: false,
-      status: "unknown",
-      uncertain: true,
-      requestId: reqId,
-      error:
-        detail ??
-        `该请求（requestId: ${reqId}）状态未确认，严禁重复执行；请运行 \`nex status\` 或 \`nex inbox\` 核对实际结果。`,
-    });
-    const parseStoredReceipt = (row: Row, reqId: string): TeamCallResult => {
-      if (row.status === "done" && typeof row.result_json === "string") {
-        try {
-          const parsed = JSON.parse(row.result_json) as TeamCallResult;
-          if (parsed && typeof parsed === "object" && typeof parsed.ok === "boolean") {
-            return { ...parsed, requestId: reqId };
-          }
-        } catch {
-          // Corrupt cached receipt -> fail closed as explicit unknown.
-        }
-      }
-      if (row.status === "unknown" && typeof row.result_json === "string") {
-        try {
-          const parsed = JSON.parse(row.result_json) as TeamCallResult;
-          if (parsed && typeof parsed === "object" && parsed.ok === false) {
-            return { ...parsed, ok: false, status: "unknown", uncertain: true, requestId: reqId };
-          }
-        } catch {
-          // Corrupt cached receipt -> fail closed as explicit unknown.
-        }
-      }
-      return unknownReceiptResult(reqId);
-    };
     const isZeroChanges = (res: unknown): boolean => {
       if (!res || typeof res !== "object") return false;
       const changes = (res as { changes?: unknown }).changes;
@@ -1598,6 +1842,9 @@ export class CliAgentTeamScheduler {
       return out;
     };
 
+    const receiptActiveKey = trackReceipt && requestId ? `${callerKey}\0${command}\0${requestId}` : null;
+    if (receiptActiveKey) this.activeCallReceipts.add(receiptActiveKey);
+
     try {
       if (workerIdentity && ["ask", "escalate", "note"].includes(command)
         && reviewFor(this.store, String(workerIdentity.worker.id))
@@ -1615,7 +1862,7 @@ export class CliAgentTeamScheduler {
           return this.withNativePullHint(isNative, callerKey, command, await this.cmdModels(deviceId, args));
         case "start":
           if (workerIdentity) return finalizeReceipt({ ok: false, error: "工人不能派活，复杂的部分可以用你自己的子代理" });
-          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdStart(deviceId, ref, callerKey, args, undefined, isNative)));
+          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdStart(deviceId, ref, callerKey, args, undefined, isNative, requestId)));
         case "status":
           if (workerIdentity) return { ok: false, error: "工人请使用 `nex task` 查看当前任务，不能查看其他工人状态" };
           return this.withNativePullHint(isNative, callerKey, command, this.cmdStatus(callerKey));
@@ -1629,40 +1876,40 @@ export class CliAgentTeamScheduler {
           return this.cmdPullAck(callerKey, args);
         case "send":
           if (workerIdentity) return finalizeReceipt({ ok: false, error: "工人不能向其他工人发消息；需要主控处理请使用 `nex ask` 或 `nex escalate`" });
-          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdSend(callerKey, args, isNative)));
+          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdSend(callerKey, args, isNative, requestId)));
         case "reply":
           if (workerIdentity) return finalizeReceipt({ ok: false, error: "仅主会话可以使用 `nex reply`" });
-          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(this.cmdReply(callerKey, args, isNative)));
+          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(this.cmdReply(callerKey, args, isNative, requestId)));
         case "approve":
           if (workerIdentity) return finalizeReceipt({ ok: false, error: "仅主会话可以使用 `nex approve`" });
-          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdApprove(callerKey, args, isNative)));
+          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdApprove(callerKey, args, isNative, requestId)));
         case "read":
           if (workerIdentity) return { ok: false, error: "仅主会话可以使用 `nex read`" };
           return this.withNativePullHint(isNative, callerKey, command, await this.cmdRead(callerKey, args));
         case "stop":
           if (workerIdentity) return finalizeReceipt({ ok: false, error: "仅主会话可以使用 `nex stop`" });
-          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdStop(callerKey, args, isNative)));
+          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdStop(callerKey, args, isNative, requestId)));
         case "decide":
           if (workerIdentity) return finalizeReceipt({ ok: false, error: "仅主会话可以裁决审查" });
-          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdDecide(callerKey, args)));
+          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdDecide(callerKey, args, requestId)));
         case "done":
           if (workerIdentity) return finalizeReceipt({ ok: false, error: "工人不能结束协作；完成任务后请运行 `nex report`" });
-          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(this.cmdDone(callerKey, args, isNative)));
+          return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(this.cmdDone(callerKey, args, isNative, requestId)));
         case "task":
           if (!workerIdentity) return { ok: false, error: "当前会话不是协作工人，主会话请使用 `nex status` 或 `nex inbox`" };
           return this.cmdTask(workerIdentity, args);
         case "ask":
           if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex ask`" });
-          return finalizeReceipt(this.cmdAsk(workerIdentity, args));
+          return finalizeReceipt(this.cmdAsk(workerIdentity, args, requestId));
         case "report":
           if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex report`" });
-          return finalizeReceipt(await this.cmdReport(workerIdentity, args));
+          return finalizeReceipt(await this.cmdReport(workerIdentity, args, requestId));
         case "escalate":
           if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex escalate`" });
-          return finalizeReceipt(this.cmdEscalate(workerIdentity, args));
+          return finalizeReceipt(this.cmdEscalate(workerIdentity, args, requestId));
         case "note":
           if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex note`" });
-          return finalizeReceipt(this.cmdNote(workerIdentity, args));
+          return finalizeReceipt(this.cmdNote(workerIdentity, args, requestId));
         default:
           return { ok: false, error: `未知命令：${command}。运行 \`nex guide\` 查看完整用法。` };
       }
@@ -1676,6 +1923,8 @@ export class CliAgentTeamScheduler {
         );
       }
       return finalizeReceipt({ ok: false, error: error instanceof Error ? error.message : "协作命令执行失败" });
+    } finally {
+      if (receiptActiveKey) this.activeCallReceipts.delete(receiptActiveKey);
     }
   }
 
@@ -2115,6 +2364,7 @@ export class CliAgentTeamScheduler {
     args: Record<string, unknown>,
     retry?: UserRetry,
     isNative = false,
+    callRequestId?: string,
   ): Promise<TeamCallResult> {
     const settings = this.settings();
     if (settings.dispatchMode === "off") return { ok: false, error: "协作派活已在设置中关闭" };
@@ -2323,6 +2573,9 @@ export class CliAgentTeamScheduler {
       return { ok: true, freshSettings };
     };
 
+    if ((needsRemoteHome || requestedModel || review?.model) && this.hub.isDeviceSyncing(targetDeviceId)) {
+      return { ok: false, error: "目标设备正在同步状态，请稍后重试", data: { retryable: true } };
+    }
     if (needsRemoteHome) {
       const roots = await this.hub.dirs(retry?.actor ?? "team:start", targetDeviceId, "");
       const check = revalidateAfterAsync();
@@ -2431,6 +2684,7 @@ export class CliAgentTeamScheduler {
       ...(effort ? { effort } : {}),
       ...(explicitGoal ? { goal: explicitGoal } : {}),
       ...(explicitBrief ? { brief: explicitBrief } : {}),
+      ...(callRequestId ? { callRequestId } : {}),
     };
     const workerId = id();
     const taskId = retry?.taskId ?? id();
@@ -2684,6 +2938,9 @@ export class CliAgentTeamScheduler {
     if (!target.online) {
       return { ok: false, error: CLI_ERROR_TEXT.device_offline, deferred: true };
     }
+    if (this.hub.isDeviceSyncing(workerDeviceId)) {
+      return { ok: false, error: "设备正在同步状态，请稍后重试", deferred: true };
+    }
     const checked = validateTargetEngine(
       target,
       this.hub.deviceCapability(workerDeviceId),
@@ -2729,9 +2986,9 @@ export class CliAgentTeamScheduler {
       if (!workerId) continue;
       const worker = this.store.get("SELECT name, status, device_id, engine, permissions, model, effort FROM cli_team_workers WHERE id=?", workerId);
       if (!worker || worker.status !== "starting") continue;
-      // Never fail or fall back to the lead's device while this worker's own device is offline or disabled.
+      // Never fail or fall back to the lead's device while this worker's own device is offline, syncing, or disabled.
       const workerDeviceId = String(worker.device_id ?? "");
-      if (!workerDeviceId || !this.isDeviceOnline(workerDeviceId)) continue;
+      if (!workerDeviceId || !this.isDeviceOnline(workerDeviceId) || this.hub.isDeviceSyncing(workerDeviceId)) continue;
       const launchSpec = this.parseLaunchSpec(task.launch_json, worker);
       if (!currentSettings.enabledEngines.includes(launchSpec.engine)) continue;
       needRefresh = true;
@@ -2899,6 +3156,35 @@ export class CliAgentTeamScheduler {
 
     if (!claimResult.ok) return claimResult;
 
+    this.activeLaunchingDispatches.add(dispatchId);
+    try {
+      return await this.executeClaimedLaunch(dispatchId, runId, taskId, workerId, leadRef, claimResult);
+    } finally {
+      this.activeLaunchingDispatches.delete(dispatchId);
+    }
+  }
+
+  private async executeClaimedLaunch(
+    dispatchId: string,
+    runId: string,
+    taskId: string,
+    workerId: string,
+    leadRef: CliSessionRef | undefined,
+    claimResult: {
+      run: Row;
+      worker: Row;
+      task: Row;
+      limits: ReturnType<CliAgentTeamScheduler["parseLimits"]>;
+      priorFailures: number;
+      launchSpec: PlannedLaunchSpec;
+      workerDeviceId: string;
+      targetCwd: string;
+      baseRef: string | null;
+    },
+  ): Promise<
+    | { ok: true; sessionKey: CliSessionKey; cwd: string; permissions: CliPermissionMode }
+    | { ok: false; error: string; alreadyClaimed?: boolean; deferred?: boolean; unknown?: boolean }
+  > {
     const { run, worker, task, limits, priorFailures, launchSpec, workerDeviceId: deviceId, targetCwd } = claimResult;
     let baseRef = claimResult.baseRef;
     const spec = this.decryptText(task.spec);
@@ -3133,7 +3419,11 @@ export class CliAgentTeamScheduler {
       const alreadyStopped = freshWorker?.status === "stopped" || freshWorker?.status === "failed"
         || this.store.get("SELECT status FROM cli_team_dispatches WHERE id=?", dispatchId)?.status === "stopped";
       if (!alreadyStopped) {
-        if (code === "device_offline" || (gate && code === "paused" && !startDispatched)) {
+        if (
+          code === "device_offline" ||
+          (!startDispatched && code === "busy" && this.hub.isDeviceSyncing(deviceId)) ||
+          (gate && code === "paused" && !startDispatched)
+        ) {
           // Request never left Core: keep the task retryable (`ready`) so `onDeviceOnline` launches it on reconnect.
           releaseUnsentClaim();
           this.notifyRun(runId);
@@ -3527,7 +3817,7 @@ export class CliAgentTeamScheduler {
     return { ok: true, text: formatted, data: { messages } };
   }
 
-  private async cmdSend(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false): Promise<TeamCallResult> {
+  private async cmdSend(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false, callRequestId?: string): Promise<TeamCallResult> {
     const run = this.activeRunRow(leadKey);
     if (!run) return { ok: false, error: "当前没有进行中的协作，请先用 `nex start` 派出工人" };
     if (run.status === "paused") return { ok: false, error: "当前协作已暂停，等待用户恢复后再发消息" };
@@ -3586,6 +3876,7 @@ export class CliAgentTeamScheduler {
       targetEngine: String(worker.engine),
       targetSessionKey: String(worker.session_key),
       deliveryMode: mode,
+      ...(callRequestId ? { callRequestId } : {}),
     };
 
     if (mode === "steer") {
@@ -3770,23 +4061,27 @@ export class CliAgentTeamScheduler {
     try {
       // Stage a queued mail row while delivering so an oversized steer pointer can still resolve via `nex inbox`,
       // and delete it immediately if steer is rejected so nothing is ever silently queued.
-      this.store.insert("cli_team_mail", {
-        id: mailId,
-        run_id: runId,
-        sender: "lead",
-        recipient,
-        type: "message",
-        subject,
-        body: this.store.encrypt(body),
-        payload_json: this.store.encrypt(JSON.stringify(payload)),
-        reply_to: null,
-        status: "queued",
-        hold_reason: null,
-        outbox_id: null,
-        delivery_request_id: batchRequestId,
-        created_at: ts,
-        delivered_at: null,
-        read_at: null,
+      this.store.transaction(() => {
+        const maxSeq = Number(this.store.get("SELECT COALESCE(MAX(seq), 0) s FROM cli_team_mail WHERE run_id=?", runId)?.s ?? 0);
+        this.store.insert("cli_team_mail", {
+          id: mailId,
+          run_id: runId,
+          seq: maxSeq + 1,
+          sender: "lead",
+          recipient,
+          type: "message",
+          subject,
+          body: this.store.encrypt(body),
+          payload_json: JSON.stringify(payload),
+          reply_to: null,
+          status: "queued",
+          hold_reason: null,
+          outbox_id: null,
+          delivery_request_id: batchRequestId,
+          created_at: ts,
+          delivered_at: null,
+          read_at: null,
+        });
       });
       const mailRow = this.store.get("SELECT * FROM cli_team_mail WHERE id=?", mailId)!;
       const delivery = this.formatDelivery(run, session, [mailRow], false);
@@ -3887,7 +4182,7 @@ export class CliAgentTeamScheduler {
     }
   }
 
-  private cmdReply(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false): TeamCallResult {
+  private cmdReply(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false, callRequestId?: string): TeamCallResult {
     const run = this.activeRunRow(leadKey);
     if (!run) return { ok: false, error: "当前没有进行中的协作" };
     if (run.status === "paused") return { ok: false, error: "当前协作已暂停" };
@@ -3936,6 +4231,7 @@ export class CliAgentTeamScheduler {
         targetEngine: String(worker.engine),
         targetSessionKey: worker.session_key ? String(worker.session_key) : undefined,
         workerName: String(worker.name),
+        ...(callRequestId ? { callRequestId } : {}),
       },
     });
     this.store.audit("team.reply", "cli_team_worker", workerId, {
@@ -3957,7 +4253,7 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private async cmdApprove(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false): Promise<TeamCallResult> {
+  private async cmdApprove(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false, callRequestId?: string): Promise<TeamCallResult> {
     const run = this.activeRunRow(leadKey);
     if (!run) return { ok: false, error: "当前没有进行中的协作" };
     if (run.status === "paused") return { ok: false, error: "当前协作已暂停" };
@@ -3981,7 +4277,7 @@ export class CliAgentTeamScheduler {
     let workerName = held?.workerName ?? "";
     let workerKey = held?.workerKey;
     if (!workerKey) {
-      const workers = this.store.all("SELECT id, name, session_key FROM cli_team_workers WHERE run_id=? AND session_key IS NOT NULL", runId);
+      const workers = this.store.all("SELECT id, name, session_key FROM cli_team_workers WHERE run_id=? AND status='active' AND session_key IS NOT NULL", runId);
       for (const worker of workers) {
         const key = String(worker.session_key) as CliSessionKey;
         if (this.hub.requests(key, { includeHidden: true }).some((req) => req.id === requestId)) {
@@ -4016,14 +4312,45 @@ export class CliAgentTeamScheduler {
       };
     }
 
+    const actor = `team:${runId}:lead`;
+    let answerOpId: string | undefined;
     try {
       // A timeout, pause or escalation transfers the decision to the user.
       if (!held || this.hub.automationPaused()) return { ok: false, error: "该请求已交给用户本人处理" };
-      await this.hub.answer(`team:${runId}:lead`, requestId, decision, undefined, reason, always);
+      await this.hub.answer(actor, requestId, decision, undefined, reason, always, (opId) => {
+        answerOpId = opId;
+      });
     } catch (error) {
-      if (error instanceof CliOpError && error.code === "not_found") {
-        this.clearHeldApproval(requestId);
-        this.notifyRun(runId);
+      if (error instanceof CliOpError) {
+        const workerDeviceId = parseCliKey(workerKey)?.deviceId;
+        if (error.code === "not_found") {
+          this.clearHeldApproval(requestId);
+          this.notifyRun(runId);
+        } else if (error.code === "device_offline" || (error.code === "busy" && workerDeviceId && this.hub.isDeviceSyncing(workerDeviceId))) {
+          return {
+            ok: false,
+            error: error.message && error.message !== error.code ? error.message : CLI_ERROR_TEXT[error.code],
+            data: { retryable: true },
+          };
+        } else if (error.code === "unknown") {
+          this.clearHeldApproval(requestId);
+          this.notifyRun(runId);
+          return {
+            ok: false,
+            status: "unknown",
+            uncertain: true,
+            error: `审批请求 ${requestId} 的结果待确认，请勿重复提交，请运行 \`nex status\` 核对。`,
+            data: {
+              approvalRequestId: requestId,
+              ...(answerOpId ? { opId: answerOpId } : {}),
+              actor,
+              runId,
+              worker: workerName,
+              workerKey,
+              decision,
+            },
+          };
+        }
       }
       throw error;
     }
@@ -4038,6 +4365,7 @@ export class CliAgentTeamScheduler {
       always: decision === "allow" && always,
       ...(reason ? { reason } : {}),
       ...(isNative ? { native: true } : {}),
+      ...(callRequestId ? { callRequestId } : {}),
     });
     this.notifyRun(runId);
     const leadSession = this.hub.session(leadKey);
@@ -4081,7 +4409,7 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private async cmdStop(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false): Promise<TeamCallResult> {
+  private async cmdStop(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false, callRequestId?: string): Promise<TeamCallResult> {
     const run = this.activeRunRow(leadKey);
     if (!run) return { ok: false, error: "当前没有进行中的协作" };
     const runId = String(run.id);
@@ -4091,7 +4419,7 @@ export class CliAgentTeamScheduler {
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) return { ok: false, error: `找不到工人 ${workerName}` };
     const link = this.taskLink(runId, this.workerTask(runId, String(worker.id)), args);
-    await this.stopWorkerInternal(`team:${runId}:lead`, runId, worker, reason, false, isNative);
+    await this.stopWorkerInternal(`team:${runId}:lead`, runId, worker, reason, false, isNative, callRequestId);
     return { ok: true, text: `已停止 ${workerName}（${reason}）。`, data: { ...link, worker: workerName, status: "stopped" } };
   }
 
@@ -4187,7 +4515,7 @@ export class CliAgentTeamScheduler {
     return reviewer;
   }
 
-  private async cmdDecide(leadKey: CliSessionKey, args: Record<string, unknown>): Promise<TeamCallResult> {
+  private async cmdDecide(leadKey: CliSessionKey, args: Record<string, unknown>, callRequestId?: string): Promise<TeamCallResult> {
     const run = this.activeRunRow(leadKey);
     if (!run || run.status !== "active") return { ok: false, error: "请在协作进行中裁决" };
     const runId = String(run.id);
@@ -4272,7 +4600,12 @@ export class CliAgentTeamScheduler {
     this.store.run(`UPDATE cli_team_mail SET payload_json=json_set(payload_json,'$.decidedAt',?)
       WHERE run_id=? AND type='escalation' AND sender='nex' AND json_extract(payload_json,'$.assignmentId')=?`,
       this.clock(), runId, gate.decision_id);
-    this.store.audit("team.decide", "cli_team_worker", String(worker.id), { runId, decision, assignmentId: gate.decision_id });
+    this.store.audit("team.decide", "cli_team_worker", String(worker.id), {
+      runId,
+      decision,
+      assignmentId: gate.decision_id,
+      ...(callRequestId ? { callRequestId } : {}),
+    });
     return { ok: true, text: `已裁决：${decision}。` };
   }
 
@@ -4431,7 +4764,7 @@ export class CliAgentTeamScheduler {
     this.scheduleDeliveryScan();
   }
 
-  private cmdDone(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false): TeamCallResult {
+  private cmdDone(leadKey: CliSessionKey, args: Record<string, unknown>, isNative = false, callRequestId?: string): TeamCallResult {
     const run = this.activeRunRow(leadKey);
     if (!run) return { ok: false, error: "当前没有进行中的协作" };
     const runId = String(run.id);
@@ -4463,10 +4796,15 @@ export class CliAgentTeamScheduler {
       runId,
     );
     this.releaseRunApprovals(runId, "协作已完成");
+    this.flushSyncAbsenceGraceIfUnprotected(leadKey);
+    for (const worker of this.store.all("SELECT id, session_key FROM cli_team_workers WHERE run_id=?", runId)) {
+      this.flushSyncAbsenceGraceForWorker(String(worker.id), worker.session_key ? String(worker.session_key) : null);
+    }
     this.store.audit("team.done", "cli_team_run", runId, {
       actor: `team:${runId}:lead`,
       length: summary.length,
       ...(isNative ? { native: true } : {}),
+      ...(callRequestId ? { callRequestId } : {}),
     });
     this.pushConfigForRun(runId);
     this.notifyRun(runId);
@@ -4571,7 +4909,7 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private cmdAsk(identity: { worker: Row; run: Row }, args: Record<string, unknown>): TeamCallResult {
+  private cmdAsk(identity: { worker: Row; run: Row }, args: Record<string, unknown>, callRequestId?: string): TeamCallResult {
     const { worker, run } = identity;
     if (run.status === "paused") return { ok: false, error: "协作已暂停，等待用户恢复" };
     if (!isRunLive(String(run.status) as CliTeamRunStatus)) return { ok: false, error: "协作已结束" };
@@ -4601,6 +4939,7 @@ export class CliAgentTeamScheduler {
         workerName: String(worker.name),
         role: worker.role ? String(worker.role) : undefined,
         ...(options.length ? { options } : {}),
+        ...(callRequestId ? { callRequestId } : {}),
       },
     });
     this.store.audit("team.ask", "cli_team_worker", workerId, { actor: `team:${runId}:${String(worker.name)}`, mailId });
@@ -4613,7 +4952,7 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private async cmdReport(identity: { worker: Row; run: Row }, args: Record<string, unknown>): Promise<TeamCallResult> {
+  private async cmdReport(identity: { worker: Row; run: Row }, args: Record<string, unknown>, callRequestId?: string): Promise<TeamCallResult> {
     const { worker, run } = identity;
     if (!isRunLive(String(run.status) as CliTeamRunStatus)) return { ok: false, error: "当前协作已结束，无需再汇报" };
     const runId = String(run.id);
@@ -4648,6 +4987,10 @@ export class CliAgentTeamScheduler {
     if (gate) {
       const reviewer = workerId === gate.reviewer;
       if (reviewer && outcome === "succeeded") {
+        const workerDeviceId = String(worker.device_id ?? "");
+        if (workerDeviceId && this.hub.isDeviceOnline(workerDeviceId) && (this.hub.isDeviceSyncing(workerDeviceId) || !this.hub.isSessionsSynced(workerDeviceId))) {
+          return { ok: false, error: "当前电脑的会话尚未同步，请稍后重试", data: { retryable: true } };
+        }
         const session = this.hub.session(String(worker.session_key));
         const impl = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", gate.implementer);
         if (!session?.online || session.state === "stopped" || !impl || cwdKey(session.cwd) !== cwdKey(String(impl.cwd))
@@ -4699,6 +5042,7 @@ export class CliAgentTeamScheduler {
       ...(files.length ? { files } : {}),
       ...(findings.length ? { findings } : {}),
       ...(findingCounts.length ? { findingCounts } : {}),
+      ...(callRequestId ? { callRequestId } : {}),
     };
 
     let mailId = "";
@@ -4786,6 +5130,7 @@ export class CliAgentTeamScheduler {
           ...(findingCounts.length ? { findingCounts } : {}),
           ...(files.length ? { files } : {}),
           ...(findings.length ? { findings } : {}),
+          ...(callRequestId ? { callRequestId } : {}),
         },
       });
       if (!gate || outcome === "failed") readyDownstream = this.applyWorkerSettledTx(runId, String(worker.name), outcome);
@@ -4815,7 +5160,7 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private cmdEscalate(identity: { worker: Row; run: Row }, args: Record<string, unknown>): TeamCallResult {
+  private cmdEscalate(identity: { worker: Row; run: Row }, args: Record<string, unknown>, callRequestId?: string): TeamCallResult {
     const { worker, run } = identity;
     if (!isRunLive(String(run.status) as CliTeamRunStatus)) return { ok: false, error: "当前协作已结束" };
     const runId = String(run.id);
@@ -4860,6 +5205,7 @@ export class CliAgentTeamScheduler {
         ...(brief ? { brief } : {}),
         ...(blockerInfo.blocker ? { blocker: blockerInfo.blocker } : {}),
         ...(blockerInfo.needsHelp ? { needsHelp: blockerInfo.needsHelp } : {}),
+        ...(callRequestId ? { callRequestId } : {}),
       },
     });
     this.store.audit("team.escalate", "cli_team_worker", workerId, { actor: `team:${runId}:${String(worker.name)}`, mailId });
@@ -4872,7 +5218,7 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private cmdNote(identity: { worker: Row; run: Row }, args: Record<string, unknown>): TeamCallResult {
+  private cmdNote(identity: { worker: Row; run: Row }, args: Record<string, unknown>, callRequestId?: string): TeamCallResult {
     const { worker, run } = identity;
     const text = asStr(args.text ?? args.body, 2000).trim();
     if (!text) return { ok: false, error: "缺少进度内容：`nex note --text <进度>`" };
@@ -4882,6 +5228,7 @@ export class CliAgentTeamScheduler {
     this.store.audit("team.note", "cli_team_worker", String(worker.id), {
       actor: `team:${String(run.id)}:${String(worker.name)}`,
       length: text.length,
+      ...(callRequestId ? { callRequestId } : {}),
     });
     return { ok: true, text: "已记录进度（不会打扰主会话）。" };
   }
@@ -5007,7 +5354,7 @@ export class CliAgentTeamScheduler {
     });
   }
 
-  private async stopWorkerInternal(actor: string, runId: string, worker: Row, reason: string, notifyLead = false, isNative = false): Promise<void> {
+  private async stopWorkerInternal(actor: string, runId: string, worker: Row, reason: string, notifyLead = false, isNative = false, callRequestId?: string): Promise<void> {
     const run = this.store.get("SELECT status FROM cli_team_runs WHERE id=?", runId);
     if (!run || !isRunLive(String(run.status) as CliTeamRunStatus)) return;
     const workerId = String(worker.id);
@@ -5028,6 +5375,9 @@ export class CliAgentTeamScheduler {
     if (!notifyLead && gate?.reviewer === workerId && !terminal(gate)) {
       this.clearNudge(workerId);
       this.clearStopped(workerId);
+      for (const [reqId, held] of this.leadHeldApprovals.entries()) {
+        if (held.workerId === workerId) this.clearHeldApproval(reqId);
+      }
       this.store.transaction(() => {
         this.store.run("UPDATE cli_team_workers SET status='stopped', updated_at=? WHERE id=?", this.clock(), workerId);
         const message = `主会话停止审查工人 ${workerName}（${reason}）`;
@@ -5040,7 +5390,15 @@ export class CliAgentTeamScheduler {
         this.withdrawTeamOutboxEntries(String(freshWorker.session_key));
         await this.stopWorkerSession(actor, String(freshWorker.session_key), reason);
       }
-      this.store.audit("team.stop", "cli_team_worker", workerId, { actor, runId, workerName, reason, native: isNative });
+      this.flushSyncAbsenceGraceForWorker(workerId, freshWorker.session_key ? String(freshWorker.session_key) : null);
+      this.store.audit("team.stop", "cli_team_worker", workerId, {
+        actor,
+        runId,
+        workerName,
+        reason,
+        native: isNative,
+        ...(callRequestId ? { callRequestId } : {}),
+      });
       this.pushConfigToDevice(String(freshWorker.device_id));
       this.notifyRun(runId);
       this.scheduleDeliveryScan();
@@ -5051,6 +5409,9 @@ export class CliAgentTeamScheduler {
 
     this.clearNudge(workerId);
     this.clearStopped(workerId);
+    for (const [reqId, held] of this.leadHeldApprovals.entries()) {
+      if (held.workerId === workerId) this.clearHeldApproval(reqId);
+    }
 
     const ts = this.clock();
     const sessionKey = freshWorker.session_key ? String(freshWorker.session_key) : null;
@@ -5089,16 +5450,20 @@ export class CliAgentTeamScheduler {
     });
 
     for (const other of pair) {
-      if (other.id === workerId || !other.session_key) continue;
+      if (other.id === workerId) continue;
       this.clearNudge(String(other.id));
       this.clearStopped(String(other.id));
-      this.withdrawTeamOutboxEntries(String(other.session_key));
-      background(this.stopWorkerSession(actor, String(other.session_key), reason));
+      if (other.session_key) {
+        this.withdrawTeamOutboxEntries(String(other.session_key));
+        background(this.stopWorkerSession(actor, String(other.session_key), reason));
+      }
+      this.flushSyncAbsenceGraceForWorker(String(other.id), other.session_key ? String(other.session_key) : null);
     }
     if (sessionKey) {
       if (hadUnsettled) this.refreshWorkerGit(freshWorker, true);
       await this.stopWorkerSession(actor, sessionKey, reason);
     }
+    this.flushSyncAbsenceGraceForWorker(workerId, sessionKey);
 
     this.store.audit("team.stop", "cli_team_worker", workerId, {
       actor,
@@ -5106,6 +5471,7 @@ export class CliAgentTeamScheduler {
       workerName,
       reason,
       ...(isNative ? { native: true } : {}),
+      ...(callRequestId ? { callRequestId } : {}),
     });
     this.pushConfigToDevice(String(freshWorker.device_id));
     this.notifyRun(runId);
@@ -5251,7 +5617,49 @@ export class CliAgentTeamScheduler {
       const isLead = String(mails[0]!.recipient) === "lead";
       // Workspace-wide pause halts new deliveries to workers while keeping pending mails queued until resumed.
       if (!isLead && this.hub.automationPaused()) return;
+      const ts = this.clock();
+
+      // Drop stale undelivered lead approval notices whose approval card already closed or expired
+      // so reconnect/restart never wakes the lead for an obsolete approval.
+      if (isLead) {
+        const staleApprovalMailIds: string[] = [];
+        for (const mail of mails) {
+          if (mail.type !== "notice" || !mail.payload_json) continue;
+          const payload = this.parseJson<Record<string, unknown>>(mail.payload_json);
+          const approvalId = typeof payload?.approvalRequestId === "string" ? payload.approvalRequestId : null;
+          if (!approvalId) continue;
+          const stillPending = this.store.get(
+            "SELECT 1 FROM cli_agent_requests WHERE id=? AND status='pending' AND expires_at>?",
+            approvalId,
+            ts,
+          );
+          if (!stillPending) staleApprovalMailIds.push(String(mail.id));
+        }
+        if (staleApprovalMailIds.length) {
+          this.store.transaction(() => {
+            for (const staleId of staleApprovalMailIds) {
+              this.store.run(
+                "UPDATE cli_team_mail SET status='read', hold_reason='cancelled', read_at=COALESCE(read_at, ?) WHERE id=? AND status='pending'",
+                ts,
+                staleId,
+              );
+            }
+          });
+          const staleSet = new Set(staleApprovalMailIds);
+          mails = mails.filter((mail) => !staleSet.has(String(mail.id)));
+          if (!mails.length) return;
+        }
+      }
+
       const session = this.hub.session(targetKey);
+      const targetDeviceId = parseCliKey(targetKey)?.deviceId;
+      if (targetDeviceId && this.hub.isDeviceOnline(targetDeviceId)) {
+        // Wait for syncProtocol=2 completion and fresh session announcements on the current link
+        // so Core never delivers against stale pre-restart session rows or misclassifies volatile `sendVia`.
+        if (this.hub.isDeviceSyncing(targetDeviceId)) return;
+        if (session && !this.hub.isSessionSyncedOnCurrentLink(targetKey)) return;
+      }
+
       if (!isLead) {
         const workerId = String(mails[0]!.recipient).slice("worker:".length);
         const gate = reviewFor(this.store, workerId);
@@ -5262,8 +5670,6 @@ export class CliAgentTeamScheduler {
           if (!impl || !this.reviewIdle(impl)) return;
         }
       }
-
-      const ts = this.clock();
 
       if (isLead) {
         if (!session || !session.online || session.state === "stopped" || session.archived) {
@@ -5467,7 +5873,7 @@ export class CliAgentTeamScheduler {
   }
 
   private canRequeue(mail: Row, key: string, code: string): boolean {
-    if (String(mail.delivery_request_id ?? "").startsWith("team-steer:")) return false;
+    if (this.isStrictSteerMail(mail)) return false;
     return code === "busy" || code === "device_offline" || code === "turn_changed" ||
       (mail.recipient !== "lead" && mail.hold_reason === null && code !== "unknown" && this.hub.requests(key).length > 0);
   }
@@ -5595,23 +6001,17 @@ export class CliAgentTeamScheduler {
     for (const mail of queued) {
       const mailId = String(mail.id);
       const runId = String(mail.run_id);
-      const outboxId = mail.outbox_id ? String(mail.outbox_id) : "";
-      let outbox = outboxId ? outboxSnapshots.get(outboxId) : undefined;
-      if (outboxId && !outbox) {
-        outbox = this.store.get("SELECT id, workbench_id, status, error_code, version, updated_at FROM cli_agent_outbox WHERE id=?", outboxId);
-        if (outbox) outboxSnapshots.set(outboxId, outbox);
-      }
+      const outbox = this.findOutboxForTeamMail(mail, outboxSnapshots);
       if (!outbox) {
-        if (mail.status === "queued") {
-          this.store.run("UPDATE cli_team_mail SET status='pending', hold_reason=NULL, outbox_id=NULL WHERE id=? AND status='queued'", mailId);
-        }
+        if (this.reconcileMissingOutboxForMail(mail, ts)) runsTouched.add(runId);
         continue;
       }
       const resolvedOutboxId = String(outbox.id);
       const status = String(outbox.status);
       if (status === "sent" || status === "confirmed") {
         this.store.run(
-          "UPDATE cli_team_mail SET status='delivered', hold_reason=NULL, delivered_at=? WHERE id=? AND (status='queued' OR (status='held' AND hold_reason='uncertain'))",
+          "UPDATE cli_team_mail SET status='delivered', hold_reason=NULL, outbox_id=?, delivered_at=? WHERE id=? AND (status='queued' OR (status='held' AND hold_reason='uncertain'))",
+          resolvedOutboxId,
           Number(outbox.updated_at) || ts,
           mailId,
         );
@@ -5620,9 +6020,12 @@ export class CliAgentTeamScheduler {
       } else if (status === "uncertain") {
         if (mail.status === "queued") {
           if (ts - Number(mail.created_at) >= this.maxHoldMs) {
-            this.store.run("UPDATE cli_team_mail SET status='held', hold_reason='uncertain' WHERE id=? AND status='queued'", mailId);
+            this.store.run("UPDATE cli_team_mail SET status='held', hold_reason='uncertain', outbox_id=? WHERE id=? AND status='queued'", resolvedOutboxId, mailId);
             runsTouched.add(runId);
           } else {
+            if (!mail.outbox_id || mail.hold_reason !== "uncertain") {
+              this.store.run("UPDATE cli_team_mail SET hold_reason='uncertain', outbox_id=? WHERE id=? AND status='queued'", resolvedOutboxId, mailId);
+            }
             stillPending = true;
           }
         }
@@ -5677,6 +6080,25 @@ export class CliAgentTeamScheduler {
           runsTouched.add(runId);
         }
       } else if (status === "pending") {
+        if (this.isStrictSteerMail(mail)) {
+          if (!outbox.op_id) {
+            try {
+              this.workbench.withdrawEntry({ entryId: resolvedOutboxId, expectedVersion: Number(outbox.version) });
+              this.store.run(
+                "UPDATE cli_team_mail SET status='read', hold_reason='withdrawn', outbox_id=NULL, read_at=COALESCE(read_at, ?) WHERE id=? AND status='queued'",
+                ts,
+                mailId,
+              );
+              runsTouched.add(runId);
+            } catch {
+              stillPending = true;
+            }
+          } else {
+            this.store.run("UPDATE cli_team_mail SET hold_reason='uncertain', outbox_id=? WHERE id=? AND status='queued'", resolvedOutboxId, mailId);
+            stillPending = true;
+          }
+          continue;
+        }
         const isLeadMail = mail.recipient === "lead";
         const leadSession = isLeadMail ? this.hub.session(targetKey) : null;
         const alreadyHandled = selfWithdrawnOutbox.get(resolvedOutboxId);
@@ -5959,6 +6381,651 @@ export class CliAgentTeamScheduler {
   }
 
   // ---------------------------------------------------------------------------
+  // Durable `cli_team_call_receipts` reconciliation
+
+  private saveReconciledReceipt(
+    callerKey: string,
+    command: string,
+    requestId: string,
+    status: "done" | "unknown",
+    result: TeamCallResult | null,
+    ts: number,
+  ): void {
+    try {
+      if (result) {
+        const normalized: TeamCallResult =
+          status === "unknown"
+            ? { ...result, ok: false, status: "unknown", uncertain: true, requestId }
+            : { ...result, requestId };
+        this.store.run(
+          "UPDATE cli_team_call_receipts SET status=?, result_json=?, updated_at=? WHERE caller_key=? AND command=? AND request_id=?",
+          status,
+          JSON.stringify(normalized),
+          ts,
+          callerKey,
+          command,
+          requestId,
+        );
+      } else {
+        this.store.run(
+          "UPDATE cli_team_call_receipts SET status=?, updated_at=? WHERE caller_key=? AND command=? AND request_id=?",
+          status,
+          ts,
+          callerKey,
+          command,
+          requestId,
+        );
+      }
+    } catch { /* ignore in mock store without receipts table */ }
+  }
+
+  private reconcileStartReceiptFromTask(
+    task: Row,
+    worker: Row,
+    run: Row,
+    requestId: string,
+  ): { status: "done" | "unknown"; result: TeamCallResult } {
+    const runId = String(run.id);
+    const taskId = String(task.id);
+    const workerId = String(worker.id);
+    const workerName = String(worker.name);
+    const deviceId = String(worker.device_id ?? run.device_id ?? "");
+    const taskLink = { runId, taskId, ...teamDispatchLink(this.store, runId) };
+    const latestDispatch = this.store.get(
+      "SELECT status, start_op_id FROM cli_team_dispatches WHERE task_id=? AND worker_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      taskId,
+      workerId,
+    );
+    const dispStatus = latestDispatch ? String(latestDispatch.status) : null;
+    if (String(task.status) === "waiting") {
+      const after = this.parseJson<string[]>(task.after_json) ?? [];
+      return {
+        status: "done",
+        result: {
+          ok: true,
+          text: `${workerName} queued (waiting for ${after.join(", ")}). End your turn now; it will start automatically once dependencies succeed.`,
+          data: { ...taskLink, worker: workerName, deviceId, status: "waiting", after },
+          requestId,
+        },
+      };
+    }
+    if (dispStatus === "unknown" || dispStatus === "starting") {
+      return {
+        status: "unknown",
+        result: {
+          ok: false,
+          status: "unknown",
+          uncertain: true,
+          error: `启动 ${workerName} 的结果待确认。设备重连后会自动核对；请运行 \`nex status\` 或 \`nex inbox\` 核对，不要重复派发。`,
+          data: { ...taskLink, worker: workerName, deviceId, status: "unknown" },
+          requestId,
+        },
+      };
+    }
+    if (worker.session_key && (dispStatus === "running" || dispStatus === "reported" || String(worker.status) === "active")) {
+      return {
+        status: "done",
+        result: {
+          ok: true,
+          text: `${workerName} started. End your turn now; its report will be delivered to you. Do not poll.`,
+          data: {
+            ...taskLink,
+            worker: workerName,
+            deviceId,
+            sessionKey: String(worker.session_key),
+            cwd: String(worker.cwd),
+            permissions: String(worker.permissions),
+          },
+          requestId,
+        },
+      };
+    }
+    if (String(task.status) === "ready" && String(worker.status) === "starting" && !latestDispatch) {
+      return {
+        status: "done",
+        result: {
+          ok: true,
+          text: `${workerName} 已排队，设备重连或协作恢复后将自动启动。请结束本轮等待，不要重复派活。`,
+          data: { ...taskLink, worker: workerName, deviceId, status: "queued", deferred: true, permissions: String(worker.permissions) },
+          requestId,
+        },
+      };
+    }
+    if (String(worker.status) === "stopped" || dispStatus === "stopped" || String(task.status) === "cancelled") {
+      return {
+        status: "done",
+        result: {
+          ok: false,
+          error: `工人 ${workerName} 在启动期间已被停止`,
+          data: { ...taskLink, worker: workerName, deviceId, status: "stopped" },
+          requestId,
+        },
+      };
+    }
+    return {
+      status: "done",
+      result: {
+        ok: false,
+        error: `启动 ${workerName} 失败`,
+        data: { ...taskLink, worker: workerName, deviceId, status: "failed" },
+        requestId,
+      },
+    };
+  }
+
+  private reconcileSteerReceiptFromMail(
+    mail: Row,
+    workerName: string,
+    link: Record<string, unknown>,
+    requestId: string,
+  ): { status: "done" | "unknown"; result: TeamCallResult } {
+    const mailId = String(mail.id);
+    const status = String(mail.status);
+    const holdReason = mail.hold_reason ? String(mail.hold_reason) : null;
+    if ((status === "delivered" || status === "read") && mail.delivered_at !== null) {
+      return {
+        status: "done",
+        result: {
+          ok: true,
+          text: `已向 ${workerName || "工人"} 发送直接引导。请结束本轮等待对方汇报，不要轮询。`,
+          data: { ...link, mailId, worker: workerName, mode: "steer", delivered: true },
+          requestId,
+        },
+      };
+    }
+    if (status === "queued" || status === "pending" || (status === "held" && (holdReason === "uncertain" || holdReason === "unknown"))) {
+      return {
+        status: "unknown",
+        result: {
+          ok: false,
+          status: "unknown",
+          uncertain: true,
+          error: `向 ${workerName || "工人"} 发送直接引导的结果待确认，请稍后用 \`nex status\` 或 \`nex read ${workerName || "工人"}\` 核对，不要重复发送。`,
+          data: { ...link, mailId, worker: workerName, mode: "steer" },
+          requestId,
+        },
+      };
+    }
+    const reason = holdReason === "withdrawn"
+      ? "引导请求已被取消"
+      : this.describeSteerError(null, holdReason ?? status);
+    return {
+      status: "done",
+      result: {
+        ok: false,
+        error: `无法直接引导 ${workerName || "工人"}：${reason}。消息未入队，请改用排队投递（\`--queue\`）或用 \`nex stop ${workerName || "工人"}\` 停止后重派。`,
+        data: { ...link, mailId, worker: workerName, mode: "steer" },
+        requestId,
+      },
+    };
+  }
+
+  private reconcileInProgressReceiptRow(callerKey: string, command: string, requestId: string, ts: number): boolean {
+    if (command === "ask" || command === "escalate") {
+      const mailType = command === "ask" ? "question" : "escalation";
+      const mail = this.store.get(
+        `SELECT m.id FROM cli_team_mail m
+         JOIN cli_team_workers w ON w.run_id = m.run_id AND m.sender = ('worker:' || w.id)
+         WHERE w.session_key=? AND m.type=? AND m.payload_json IS NOT NULL AND json_valid(m.payload_json)
+           AND json_extract(m.payload_json, '$.callRequestId')=?
+         ORDER BY m.created_at DESC LIMIT 1`,
+        callerKey,
+        mailType,
+        requestId,
+      );
+      if (!mail) return false;
+      const text = command === "ask"
+        ? "问题已发给主会话。请结束本轮等待答复，不要轮询。"
+        : "已向主会话上报阻塞。请停下等待主会话处理。";
+      this.saveReconciledReceipt(callerKey, command, requestId, "done", { ok: true, text, data: { mailId: String(mail.id) } }, ts);
+      return true;
+    }
+
+    if (command === "reply") {
+      const mail = this.store.get(
+        `SELECT m.id, m.payload_json FROM cli_team_mail m
+         JOIN cli_team_runs r ON r.id = m.run_id
+         WHERE r.lead_key=? AND m.sender='lead' AND m.type='answer' AND m.payload_json IS NOT NULL AND json_valid(m.payload_json)
+           AND json_extract(m.payload_json, '$.callRequestId')=?
+         ORDER BY m.created_at DESC LIMIT 1`,
+        callerKey,
+        requestId,
+      );
+      if (!mail) return false;
+      const payload = this.parseJson<Record<string, unknown>>(mail.payload_json) ?? {};
+      const workerName = typeof payload.workerName === "string" ? payload.workerName : "";
+      this.saveReconciledReceipt(
+        callerKey,
+        command,
+        requestId,
+        "done",
+        {
+          ok: true,
+          text: `已向 ${workerName || "工人"} 发送答复。请结束本轮等待对方继续工作并汇报。`,
+          data: { mailId: String(mail.id), worker: workerName },
+        },
+        ts,
+      );
+      return true;
+    }
+
+    if (command === "send") {
+      const mail = this.store.get(
+        `SELECT m.* FROM cli_team_mail m
+         JOIN cli_team_runs r ON r.id = m.run_id
+         WHERE r.lead_key=? AND m.sender='lead' AND m.type='message' AND m.payload_json IS NOT NULL AND json_valid(m.payload_json)
+           AND json_extract(m.payload_json, '$.callRequestId')=?
+         ORDER BY m.created_at DESC LIMIT 1`,
+        callerKey,
+        requestId,
+      );
+      if (!mail) return false;
+      const runId = String(mail.run_id);
+      const payload = this.parseJson<Record<string, unknown>>(mail.payload_json) ?? {};
+      const workerName = typeof payload.workerName === "string" ? payload.workerName : "";
+      const link = { runId, ...teamDispatchLink(this.store, runId) };
+      const isSteer = String(mail.delivery_request_id ?? "").startsWith("team-steer:") || payload.deliveryMode === "steer";
+      if (isSteer) {
+        const settled = this.reconcileSteerReceiptFromMail(mail, workerName, link, requestId);
+        this.saveReconciledReceipt(callerKey, command, requestId, settled.status, settled.result, ts);
+      } else {
+        this.saveReconciledReceipt(
+          callerKey,
+          command,
+          requestId,
+          "done",
+          {
+            ok: true,
+            text: `已把消息交给 ${workerName || "工人"}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`,
+            data: { ...link, mailId: String(mail.id), worker: workerName, mode: "queue" },
+          },
+          ts,
+        );
+      }
+      return true;
+    }
+
+    if (command === "report") {
+      const mail = this.store.get(
+        `SELECT m.id, m.run_id, m.payload_json, w.id AS worker_id FROM cli_team_mail m
+         JOIN cli_team_workers w ON w.run_id = m.run_id AND m.sender = ('worker:' || w.id)
+         WHERE w.session_key=? AND m.type='report' AND m.payload_json IS NOT NULL AND json_valid(m.payload_json)
+           AND json_extract(m.payload_json, '$.callRequestId')=?
+         ORDER BY m.created_at DESC LIMIT 1`,
+        callerKey,
+        requestId,
+      );
+      if (mail) {
+        const runId = String(mail.run_id);
+        const payload = this.parseJson<Record<string, unknown>>(mail.payload_json) ?? {};
+        const outcome = payload.outcome === "failed" ? "failed" : "succeeded";
+        const task = this.workerTask(runId, String(mail.worker_id));
+        const link = { runId, ...teamDispatchLink(this.store, runId), ...(task ? { taskId: String(task.id) } : {}) };
+        this.saveReconciledReceipt(
+          callerKey,
+          command,
+          requestId,
+          "done",
+          {
+            ok: true,
+            text: `汇报已提交（${outcome}）。请停止并等待主会话后续安排，不要轮询。`,
+            data: { ...link, mailId: String(mail.id), outcome },
+          },
+          ts,
+        );
+        return true;
+      }
+      // Gated review workers may advance the review gate without immediately mailing the lead;
+      // verify against encrypted task `result` / dispatch `review_result`.
+      const workers = this.store.all("SELECT id, run_id FROM cli_team_workers WHERE session_key=? ORDER BY created_at DESC", callerKey);
+      for (const w of workers) {
+        const workerId = String(w.id);
+        const runId = String(w.run_id);
+        const dispatches = this.store.all(
+          "SELECT id, task_id, review_result FROM cli_team_dispatches WHERE worker_id=? AND status='reported' ORDER BY created_at DESC LIMIT 5",
+          workerId,
+        );
+        for (const d of dispatches) {
+          const rev = d.review_result ? this.decryptJson<StoredTaskResult>(d.review_result) : null;
+          if (rev?.callRequestId === requestId) {
+            const outcome = rev.outcome === "failed" ? "failed" : "succeeded";
+            const link = { runId, ...teamDispatchLink(this.store, runId), taskId: String(d.task_id) };
+            this.saveReconciledReceipt(
+              callerKey,
+              command,
+              requestId,
+              "done",
+              {
+                ok: true,
+                text: `汇报已提交（${outcome}）。请停止并等待主会话后续安排，不要轮询。`,
+                data: { ...link, assignmentId: String(d.id), outcome },
+              },
+              ts,
+            );
+            return true;
+          }
+        }
+        const tasks = this.store.all(
+          "SELECT id, result FROM cli_team_tasks WHERE worker_id=? AND result IS NOT NULL ORDER BY updated_at DESC LIMIT 5",
+          workerId,
+        );
+        for (const t of tasks) {
+          const res = this.decryptJson<StoredTaskResult>(t.result);
+          if (res?.callRequestId === requestId) {
+            const outcome = res.outcome === "failed" ? "failed" : "succeeded";
+            const link = { runId, ...teamDispatchLink(this.store, runId), taskId: String(t.id) };
+            this.saveReconciledReceipt(
+              callerKey,
+              command,
+              requestId,
+              "done",
+              {
+                ok: true,
+                text: `汇报已提交（${outcome}）。请停止并等待主会话后续安排，不要轮询。`,
+                data: { ...link, outcome },
+              },
+              ts,
+            );
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    if (command === "start") {
+      const task = this.store.get(
+        `SELECT t.* FROM cli_team_tasks t
+         JOIN cli_team_runs r ON r.id = t.run_id
+         WHERE r.lead_key=? AND t.launch_json IS NOT NULL AND json_valid(t.launch_json)
+           AND json_extract(t.launch_json, '$.callRequestId')=?
+         ORDER BY t.created_at DESC LIMIT 1`,
+        callerKey,
+        requestId,
+      );
+      if (!task || !task.worker_id) return false;
+      const worker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", String(task.worker_id));
+      const run = this.store.get("SELECT * FROM cli_team_runs WHERE id=?", String(task.run_id));
+      if (!worker || !run) return false;
+      const settled = this.reconcileStartReceiptFromTask(task, worker, run, requestId);
+      this.saveReconciledReceipt(callerKey, command, requestId, settled.status, settled.result, ts);
+      return true;
+    }
+
+    if (command === "done") {
+      const row = this.store.get(
+        `SELECT r.id FROM audit_records a
+         JOIN cli_team_runs r ON r.id = a.entity_id
+         WHERE a.action='team.done' AND r.lead_key=? AND r.status='finished'
+           AND a.details_json IS NOT NULL AND json_valid(a.details_json)
+           AND json_extract(a.details_json, '$.callRequestId')=?
+         ORDER BY a.created_at DESC LIMIT 1`,
+        callerKey,
+        requestId,
+      );
+      if (!row) return false;
+      const runId = String(row.id);
+      this.saveReconciledReceipt(
+        callerKey,
+        command,
+        requestId,
+        "done",
+        {
+          ok: true,
+          text: "协作已结束并保存交付摘要。你现在可以直接向用户汇报最终结果。",
+          data: { runId, ...teamDispatchLink(this.store, runId), status: "finished" },
+        },
+        ts,
+      );
+      return true;
+    }
+
+    if (command === "stop") {
+      const row = this.store.get(
+        `SELECT w.id, w.name, w.run_id, a.details_json FROM audit_records a
+         JOIN cli_team_workers w ON w.id = a.entity_id
+         JOIN cli_team_runs r ON r.id = w.run_id
+         WHERE a.action='team.stop' AND r.lead_key=? AND w.status='stopped'
+           AND a.details_json IS NOT NULL AND json_valid(a.details_json)
+           AND json_extract(a.details_json, '$.callRequestId')=?
+         ORDER BY a.created_at DESC LIMIT 1`,
+        callerKey,
+        requestId,
+      );
+      if (!row) return false;
+      const runId = String(row.run_id);
+      const workerName = String(row.name);
+      const details = this.parseJson<Record<string, unknown>>(row.details_json) ?? {};
+      const reason = typeof details.reason === "string" && details.reason ? details.reason : "主会话停止";
+      const task = this.workerTask(runId, String(row.id));
+      this.saveReconciledReceipt(
+        callerKey,
+        command,
+        requestId,
+        "done",
+        {
+          ok: true,
+          text: `已停止 ${workerName}（${reason}）。`,
+          data: { runId, ...teamDispatchLink(this.store, runId), ...(task ? { taskId: String(task.id) } : {}), worker: workerName, status: "stopped" },
+        },
+        ts,
+      );
+      return true;
+    }
+
+    if (command === "note") {
+      const row = this.store.get(
+        `SELECT 1 FROM audit_records a
+         JOIN cli_team_workers w ON w.id = a.entity_id
+         WHERE a.action='team.note' AND w.session_key=?
+           AND a.details_json IS NOT NULL AND json_valid(a.details_json)
+           AND json_extract(a.details_json, '$.callRequestId')=?
+         LIMIT 1`,
+        callerKey,
+        requestId,
+      );
+      if (!row) return false;
+      this.saveReconciledReceipt(callerKey, command, requestId, "done", { ok: true, text: "已记录进度（不会打扰主会话）。" }, ts);
+      return true;
+    }
+
+    if (command === "decide") {
+      const row = this.store.get(
+        `SELECT a.details_json FROM audit_records a
+         JOIN cli_team_workers w ON w.id = a.entity_id
+         JOIN cli_team_runs r ON r.id = w.run_id
+         WHERE a.action='team.decide' AND r.lead_key=?
+           AND a.details_json IS NOT NULL AND json_valid(a.details_json)
+           AND json_extract(a.details_json, '$.callRequestId')=?
+         ORDER BY a.created_at DESC LIMIT 1`,
+        callerKey,
+        requestId,
+      );
+      if (!row) return false;
+      const details = this.parseJson<Record<string, unknown>>(row.details_json) ?? {};
+      const decision = typeof details.decision === "string" ? details.decision : "";
+      if (!decision) return false;
+      this.saveReconciledReceipt(callerKey, command, requestId, "done", { ok: true, text: `已裁决：${decision}。` }, ts);
+      return true;
+    }
+
+    if (command === "approve") {
+      const row = this.store.get(
+        `SELECT w.name, a.details_json FROM audit_records a
+         JOIN cli_team_workers w ON w.id = a.entity_id
+         JOIN cli_team_runs r ON r.id = w.run_id
+         WHERE a.action='team.approve' AND r.lead_key=?
+           AND a.details_json IS NOT NULL AND json_valid(a.details_json)
+           AND json_extract(a.details_json, '$.callRequestId')=?
+         ORDER BY a.created_at DESC LIMIT 1`,
+        callerKey,
+        requestId,
+      );
+      if (!row) return false;
+      const details = this.parseJson<Record<string, unknown>>(row.details_json) ?? {};
+      const approvalReqId = typeof details.requestId === "string" ? details.requestId : "";
+      const decision = typeof details.decision === "string" ? details.decision : "";
+      const tool = typeof details.tool === "string" ? details.tool : "";
+      if (!approvalReqId || !decision) return false;
+      this.saveReconciledReceipt(
+        callerKey,
+        command,
+        requestId,
+        "done",
+        {
+          ok: true,
+          text: `已${decision === "allow" ? "允许" : "拒绝"} ${String(row.name)} 的权限请求${tool ? `（${tool}）` : ""}。请结束本轮等待工人继续执行并汇报。`,
+          data: { requestId: approvalReqId, worker: String(row.name), decision },
+        },
+        ts,
+      );
+      return true;
+    }
+
+    return false;
+  }
+
+  private reconcileSingleUnknownReceipt(
+    callerKey: string,
+    command: string,
+    requestId: string,
+    resultJson: string,
+    ts: number,
+  ): Row | null {
+    const parsed = this.parseJson<TeamCallResult>(resultJson);
+    const data = parsed && typeof parsed === "object" && parsed.data && typeof parsed.data === "object" ? parsed.data : null;
+    if (!data) return null;
+
+    if (command === "start" && typeof data.taskId === "string" && data.taskId) {
+      const task = this.store.get("SELECT * FROM cli_team_tasks WHERE id=?", data.taskId);
+      if (!task || !task.worker_id) return null;
+      const parsedLaunch = this.parseJson<Partial<PlannedLaunchSpec>>(task.launch_json);
+      if (parsedLaunch?.callRequestId && parsedLaunch.callRequestId !== requestId) return null;
+      const worker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", String(task.worker_id));
+      const run = this.store.get("SELECT * FROM cli_team_runs WHERE id=?", String(task.run_id));
+      if (!worker || !run || String(run.lead_key) !== callerKey) return null;
+      const settled = this.reconcileStartReceiptFromTask(task, worker, run, requestId);
+      if (settled.status !== "done") return null;
+      this.saveReconciledReceipt(callerKey, command, requestId, "done", settled.result, ts);
+      return { status: "done", result_json: JSON.stringify({ ...settled.result, requestId }) };
+    }
+
+    if (command === "send" && data.mode === "steer" && typeof data.mailId === "string" && data.mailId) {
+      const mail = this.store.get(
+        `SELECT m.* FROM cli_team_mail m JOIN cli_team_runs r ON r.id = m.run_id
+         WHERE m.id=? AND r.lead_key=?`,
+        data.mailId,
+        callerKey,
+      );
+      if (!mail) return null;
+      const payload = this.parseJson<Record<string, unknown>>(mail.payload_json) ?? {};
+      const isSteer = String(mail.delivery_request_id ?? "").startsWith("team-steer:") || payload.deliveryMode === "steer";
+      if (!isSteer) return null;
+      if (typeof payload.callRequestId === "string" && payload.callRequestId && payload.callRequestId !== requestId) return null;
+      const runId = String(mail.run_id);
+      const workerName = typeof data.worker === "string" ? data.worker : "";
+      const link = { runId, ...teamDispatchLink(this.store, runId) };
+      const settled = this.reconcileSteerReceiptFromMail(mail, workerName, link, requestId);
+      if (settled.status !== "done") return null;
+      this.saveReconciledReceipt(callerKey, command, requestId, "done", settled.result, ts);
+      return { status: "done", result_json: JSON.stringify({ ...settled.result, requestId }) };
+    }
+
+    if (command === "approve") {
+      const approvalId = typeof data.approvalRequestId === "string" ? data.approvalRequestId : "";
+      const opId = typeof data.opId === "string" ? data.opId : "";
+      const runId = typeof data.runId === "string" ? data.runId : "";
+      const actor = typeof data.actor === "string" ? data.actor : "";
+      const workerKey = typeof data.workerKey === "string" ? data.workerKey : "";
+      const workerName = typeof data.worker === "string" ? data.worker : "";
+      const decision = data.decision === "allow" || data.decision === "deny" ? data.decision : null;
+      // Only reconcile when this receipt is unambiguously bound to its exact `opId`, actor, session, card id, and decision.
+      if (!approvalId || !opId || !runId || !actor || !workerKey || !decision) return null;
+      const run = this.store.get("SELECT lead_key FROM cli_team_runs WHERE id=?", runId);
+      if (!run || String(run.lead_key) !== callerKey) return null;
+      const op = this.store.get(
+        "SELECT status, error_code, op, created_by, session_key, args_json FROM cli_agent_ops WHERE id=?",
+        opId,
+      );
+      if (!op || (op.status !== "succeeded" && op.status !== "failed")) return null;
+      if (String(op.op) !== "answer" || String(op.created_by ?? "") !== actor || String(op.session_key ?? "") !== workerKey) return null;
+      const opArgs = op.args_json ? this.parseJson<Record<string, unknown>>(op.args_json) : null;
+      if (!opArgs || opArgs.id !== approvalId || opArgs.decision !== decision) return null;
+      const res: TeamCallResult = op.status === "succeeded"
+        ? {
+            ok: true,
+            text: `已${decision === "allow" ? "允许" : "拒绝"} ${workerName || "工人"} 的权限请求。请结束本轮等待工人继续执行并汇报。`,
+            data: { requestId: approvalId, worker: workerName, decision },
+            requestId,
+          }
+        : {
+            ok: false,
+            error: `审批请求 ${approvalId} 未生效（${String(op.error_code ?? "failed")}）`,
+            data: { requestId: approvalId, worker: workerName, decision },
+            requestId,
+          };
+      this.saveReconciledReceipt(callerKey, command, requestId, "done", res, ts);
+      return { status: "done", result_json: JSON.stringify(res) };
+    }
+
+    return null;
+  }
+
+  private reconcileCallReceipts(ts: number): void {
+    let inProgressRows: Row[];
+    try {
+      inProgressRows = this.store.all(
+        "SELECT caller_key, command, request_id FROM cli_team_call_receipts WHERE status='in_progress'",
+      );
+    } catch {
+      return;
+    }
+    for (const row of inProgressRows) {
+      const callerKey = String(row.caller_key);
+      const command = String(row.command);
+      const requestId = String(row.request_id);
+      if (this.activeCallReceipts.has(`${callerKey}\0${command}\0${requestId}`)) continue;
+      let reconciled = false;
+      try {
+        reconciled = this.reconcileInProgressReceiptRow(callerKey, command, requestId, ts);
+      } catch {
+        reconciled = false;
+      }
+      if (!reconciled) {
+        this.saveReconciledReceipt(callerKey, command, requestId, "unknown", null, ts);
+      }
+    }
+  }
+
+  private onDeviceSessionsSynced(deviceId: string): void {
+    if (this.closed || !this.isDeviceOnline(deviceId) || this.hub.isDeviceSyncing(deviceId)) return;
+    // If an active worker's session was already cached as `stopped` before reconnect and remained `stopped`
+    // in the fresh full snapshot (producing no column-change list delta), arm its grace timer now.
+    for (const row of this.store.all(
+      `SELECT w.id, w.session_key, r.id AS live_run_id FROM cli_team_workers w
+       JOIN cli_team_runs r ON r.id = w.run_id
+       WHERE r.status='active' AND w.status='active' AND w.device_id=? AND w.session_key IS NOT NULL`,
+      deviceId,
+    )) {
+      const workerId = String(row.id);
+      const sessionKey = String(row.session_key) as CliSessionKey;
+      const session = this.hub.session(sessionKey);
+      if (session?.online && session.state === "stopped" && this.hub.isSessionSyncedOnCurrentLink(sessionKey)) {
+        if (!this.stoppedTimers.has(workerId)) {
+          const runId = String(row.live_run_id);
+          const timer = setTimeout(() => {
+            this.stoppedTimers.delete(workerId);
+            this.handleWorkerStopped(runId, workerId, sessionKey);
+          }, this.stoppedGraceMs);
+          timer.unref?.();
+          this.stoppedTimers.set(workerId, timer);
+        }
+      }
+    }
+    this.scheduleDeliveryScan();
+  }
+
+  // ---------------------------------------------------------------------------
   // Event hooks: turn ends, session list updates, approval requests, device online
 
   private onDeviceOnline(deviceId: string): void {
@@ -6075,11 +7142,19 @@ export class CliAgentTeamScheduler {
 
       const stoppedOrEnded = row.worker_status === "stopped" || row.dispatch_status === "stopped" || !isRunLive(runStatus);
       if (stoppedOrEnded) {
-        if (!row.worker_session_key) {
-          this.store.run("UPDATE cli_team_workers SET session_key=?, cwd=?, updated_at=? WHERE id=? AND session_key IS NULL", sessionKey, finalCwd, ts, workerId);
+        const needsStop = !row.worker_session_key || row.dispatch_status === "unknown" || row.dispatch_status === "starting";
+        this.store.transaction(() => {
+          if (!row.worker_session_key) {
+            this.store.run("UPDATE cli_team_workers SET session_key=?, cwd=?, updated_at=? WHERE id=? AND session_key IS NULL", sessionKey, finalCwd, ts, workerId);
+          }
+          this.store.run("UPDATE cli_team_dispatches SET status='stopped', updated_at=?, settled_at=COALESCE(settled_at, ?) WHERE id=?", ts, ts, dispatchId);
+        });
+        // The user or lead explicitly stopped this unfinished start dispatch before its receipt arrived:
+        // stop the exact newly-discovered worker session once when the device is online (interrupt is sync-allowed).
+        const workerDeviceId = String(row.worker_device_id ?? "");
+        if (needsStop && workerDeviceId && this.isDeviceOnline(workerDeviceId)) {
+          background(this.stopWorkerSession(`team:${runId}:reconcile`, sessionKey, "启动回执到达前工人已停止"));
         }
-        // The user or lead stopped this worker while start receipt was missing: stop the real live session on the device now.
-        background(this.stopWorkerSession(`team:${runId}:reconcile`, sessionKey, "启动回执到达前工人已停止"));
         this.notifyRun(runId);
         return;
       }
@@ -6151,7 +7226,7 @@ export class CliAgentTeamScheduler {
         });
         this.notifyRun(runId);
         const workerDeviceId = String(row.worker_device_id ?? "");
-        if (runStatus === "active" && workerDeviceId && this.isDeviceOnline(workerDeviceId)) {
+        if (runStatus === "active" && workerDeviceId && this.isDeviceOnline(workerDeviceId) && !this.hub.isDeviceSyncing(workerDeviceId)) {
           background(this.launchReadyTasks(runId));
         }
         return;
@@ -6352,25 +7427,26 @@ export class CliAgentTeamScheduler {
     for (const session of delta.upserts) {
       const isActiveLead = activeLeadKeys.has(session.key);
       const worker = activeWorkersByKey.get(session.key);
+      const syncedOnLink = this.hub.isSessionSyncedOnCurrentLink(session.key);
 
       if (isActiveLead) {
         if (!session.online || session.state === "stopped" || session.archived) {
-          this.leadUnavailable.add(session.key);
+          if (!session.online || syncedOnLink) this.leadUnavailable.add(session.key);
         } else {
           this.leadUnavailable.delete(session.key);
-          if (session.state === "idle") {
+          if (syncedOnLink && session.state === "idle") {
             shouldScan = true;
-          } else if (!this.leadPushable(session) && this.hasUnmarkedPendingLeadMail(session.key)) {
+          } else if (syncedOnLink && !this.leadPushable(session) && this.hasUnmarkedPendingLeadMail(session.key)) {
             shouldScan = true;
           }
         }
       }
-      if (this.leadHeldApprovals.size > 0 && (!session.online || session.state === "stopped" || !this.leadPushable(session))) {
+      if (this.leadHeldApprovals.size > 0 && (!session.online || (syncedOnLink && (session.state === "stopped" || !this.leadPushable(session))))) {
         this.releaseLeadApprovals(session.key, "主会话离线、已停止或当前不可推送，待审批请求已转交用户");
       }
 
       if (!worker) continue;
-      if (session.online && session.state === "idle") shouldScan = true;
+      if (session.online && syncedOnLink && session.state === "idle") shouldScan = true;
       const runId = String(worker.live_run_id);
       const workerId = String(worker.id);
       if (!session.online) {
@@ -6381,9 +7457,8 @@ export class CliAgentTeamScheduler {
       }
       if (session.state === "running" && worker.status === "active") this.refreshWorkerGit(worker);
       if (session.state === "stopped" && worker.status === "active") {
-        // Wait briefly before failing so a reconnect resync (which reports `stopped` until herdr-core terminals load)
-        // never falsely kills a still-running worker.
-        if (!this.stoppedTimers.has(workerId)) {
+        // Never arm the crash timer from a pre-sync cached DB row or while syncProtocol=2 is still reconciling.
+        if (syncedOnLink && !this.stoppedTimers.has(workerId)) {
           const timer = setTimeout(() => {
             this.stoppedTimers.delete(workerId);
             this.handleWorkerStopped(runId, workerId, session.key);
@@ -6403,6 +7478,7 @@ export class CliAgentTeamScheduler {
     if (this.closed) return;
     const liveSession = this.hub.session(sessionKey);
     if (!liveSession || !liveSession.online || liveSession.state !== "stopped") return;
+    if (!this.hub.isSessionSyncedOnCurrentLink(sessionKey)) return;
     if (reviewFor(this.store, workerId)) return; // Gated sessions use the ten-minute online clock.
     const run = this.store.get("SELECT status FROM cli_team_runs WHERE id=?", runId);
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId);
@@ -6442,6 +7518,7 @@ export class CliAgentTeamScheduler {
       });
       this.applyWorkerSettledTx(runId, String(worker.name), "failed");
     });
+    this.flushSyncAbsenceGraceIfUnprotected(sessionKey);
     this.refreshWorkerGit(worker, true);
     this.notifyRun(runId);
     try {
@@ -6456,7 +7533,7 @@ export class CliAgentTeamScheduler {
     const worker = this.store.get(
       `SELECT w.*, r.id AS live_run_id, r.lead_key AS lead_key FROM cli_team_workers w
        JOIN cli_team_runs r ON r.id = w.run_id
-       WHERE w.session_key=? AND r.status='active'
+       WHERE w.session_key=? AND w.status='active' AND r.status='active'
        LIMIT 1`,
       req.key,
     );
@@ -6506,7 +7583,14 @@ export class CliAgentTeamScheduler {
         `- 常规/低风险：\`nex approve ${req.id}\`${alwaysHint} 或拒绝 \`nex approve ${req.id} --deny --reason <原因>\``,
         `- 高危/不可逆/不确定：\`nex approve ${req.id} --escalate --reason <原因>\` 转交用户本人审批`,
       ].join("\n"),
-      payload: { cardKind: "nudge", actorEngine: String(worker.engine), sourceSessionKey: req.key, workerName },
+      payload: {
+        cardKind: "nudge",
+        actorEngine: String(worker.engine),
+        sourceSessionKey: req.key,
+        workerName,
+        approvalRequestId: req.id,
+        approvalLeadHeld: true,
+      },
     });
     this.store.audit("team.approve.routed", "cli_team_worker", workerId, {
       actor: "system",
@@ -6519,6 +7603,18 @@ export class CliAgentTeamScheduler {
 
   private onRequestClosed(requestId: string, _key: string): void {
     const removed = this.clearHeldApproval(requestId);
+    const seen = this.seenApprovalRequests.delete(requestId);
+    if (removed || seen) {
+      try {
+        this.store.run(
+          `UPDATE cli_team_mail SET status='read', hold_reason='cancelled', read_at=COALESCE(read_at, ?)
+           WHERE recipient='lead' AND type='notice' AND status='pending' AND payload_json IS NOT NULL AND json_valid(payload_json)
+             AND json_extract(payload_json, '$.approvalRequestId')=?`,
+          this.clock(),
+          requestId,
+        );
+      } catch { /* ignore in mock store */ }
+    }
     if (removed) this.notifyRun(removed.runId);
   }
 
@@ -6595,7 +7691,7 @@ export class CliAgentTeamScheduler {
     const worker = this.store.get(
       `SELECT w.*, r.id AS live_run_id FROM cli_team_workers w
        JOIN cli_team_runs r ON r.id = w.run_id
-       WHERE w.session_key=? AND r.status IN ('active','paused')
+       WHERE w.session_key=? AND w.status='active' AND r.status IN ('active','paused')
        LIMIT 1`,
       message.key,
     );
@@ -6617,7 +7713,13 @@ export class CliAgentTeamScheduler {
           body: trust
             ? `工人 ${workerName} 需要用户在 NexBot 里确认目录信任。确认后会自动继续，主会话结束本轮等待即可。`
             : `工人 ${workerName} 触发了审批请求（${req.tool}），已展示给用户处理。`,
-          payload: { cardKind: "nudge", actorEngine: String(worker.engine), sourceSessionKey: message.key, workerName },
+          payload: {
+            cardKind: "nudge",
+            actorEngine: String(worker.engine),
+            sourceSessionKey: message.key,
+            workerName,
+            approvalRequestId: req.id,
+          },
         });
       }
     }
@@ -6637,7 +7739,7 @@ export class CliAgentTeamScheduler {
       const resetStall = () => {
         if (gate.stalled_at !== null) this.store.run("UPDATE cli_team_reviews SET stalled_at=NULL WHERE implementer=?", gate.implementer);
       };
-      if (!this.isDeviceOnline(String(impl.device_id)) || this.hub.isDeviceSyncing(String(impl.device_id))) {
+      if (!this.isDeviceOnline(String(impl.device_id)) || this.hub.isDeviceSyncing(String(impl.device_id)) || !this.hub.isSessionsSynced(String(impl.device_id))) {
         resetStall();
         continue;
       }
@@ -6722,7 +7824,7 @@ export class CliAgentTeamScheduler {
       const idleMs = limits.idlePauseHours * 3_600_000;
       if (ts - Number(run.updated_at) >= idleMs) {
         const runningWorkers = this.store.all(`SELECT w.id, w.device_id FROM cli_team_dispatches d
-          JOIN cli_team_workers w ON w.id=d.worker_id WHERE w.run_id=? AND d.status IN ('starting','running')`, run.id)
+          JOIN cli_team_workers w ON w.id=d.worker_id WHERE w.run_id=? AND d.status IN ('starting','running','unknown')`, run.id)
           .some(w => this.isDeviceOnline(String(w.device_id)) || !reviewFor(this.store, String(w.id)));
         if (!runningWorkers && Number(this.requireRun(String(run.id)).updated_at) <= ts - idleMs) {
           this.store.run("UPDATE cli_team_runs SET status='paused', updated_at=? WHERE id=?", ts, String(run.id));
@@ -6790,7 +7892,7 @@ export class CliAgentTeamScheduler {
 
   private withdrawTeamOutboxEntries(sessionKey: string): void {
     const rows = this.store.all(
-      "SELECT id, version FROM cli_agent_outbox WHERE session_key=? AND status='pending' AND request_id LIKE 'team-mail:%'",
+      "SELECT id, version FROM cli_agent_outbox WHERE session_key=? AND status='pending' AND (request_id LIKE 'team-mail:%' OR request_id LIKE 'team-steer:%')",
       sessionKey,
     );
     for (const row of rows) {
