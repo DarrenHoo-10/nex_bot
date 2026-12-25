@@ -6,13 +6,19 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     public struct Member: Decodable, Equatable, Identifiable, Sendable {
         public let name: String
         public let lead: Bool
-        public let engine: CliEngine
+        private let engineName: String?
+        public var engine: CliEngine? { engineName.flatMap(CliEngine.init(rawValue:)) }
+        private enum CodingKeys: String, CodingKey {
+            case engineName = "engine"
+            case name, lead, role, sessionKey, status, activity, round, findings, seenAt, phase, reviewRound, reviewRounds, reviewIssues
+        }
         public let role: String
         public let sessionKey: String?
         public let status: String
         public let activity: String
         public let round: Int
         public let findings: Int?
+        public let seenAt: Double?
         public let phase: String?
         public let reviewRound, reviewRounds: Int?
         public let reviewIssues: [CliReviewIssue]?
@@ -21,7 +27,32 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         public var openIssues: [CliReviewIssue] { gate?.openIssues ?? [] }
         public var id: String { name }
         /// The name people use in a sentence.
-        public var label: String { engine == .agy ? "AGY" : engine.label }
+        public var label: String { engine == .agy ? "AGY" : (engine?.label ?? name) }
+    }
+    // Open strings preserve a future kind/state and let the UI use its neutral style.
+    public struct Step: Decodable, Equatable, Identifiable, Sendable {
+        public let id, member, kind, state, label: String
+        public let engine: String?
+        public let parallel: Bool?
+        public let startedAt: Double
+        public let endedAt: Double?
+    }
+    public struct Option: Decodable, Hashable, Sendable {
+        public let label: String
+        public let detail: String?
+    }
+    public struct Answer: Decodable, Equatable, Sendable {
+        public let text: String
+        public let at: Double
+        public let pending: Bool
+    }
+    public struct Question: Hashable, Sendable {
+        public let dispatchID, questionID, text: String
+        public let options: [Option]
+        public struct Key: Hashable, Sendable {
+            public let dispatchID, questionID: String
+        }
+        public var key: Key { Key(dispatchID: dispatchID, questionID: questionID) }
     }
     public struct Changes: Decodable, Equatable, Sendable { public let files, additions, deletions: Int }
     /// Started from a group: the lead's message there is where the card belongs, and the private chat shows none.
@@ -32,12 +63,16 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     public let members: [Member]
     public let requests: [CliRequest]
     public let question: String?
+    public let questionId, next: String?
+    public let options: [Option]
+    public let steps: [Step]
+    public let answer: Answer?
     public let changes: Changes?
     public let createdAt: Double
     public let endedAt: Double?
     public let group: Group?
 
-    private enum CodingKeys: String, CodingKey { case id, botId, title, status, members, requests, question, changes, createdAt, endedAt, group }
+    private enum CodingKeys: String, CodingKey { case id, botId, title, status, members, requests, question, questionId, next, options, steps, answer, changes, createdAt, endedAt, group }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -47,10 +82,51 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         members = try c.decode(LossyList<Member>.self, forKey: .members).values
         requests = (try? c.decode(LossyList<CliRequest>.self, forKey: .requests))?.values ?? []
         question = try c.decodeIfPresent(String.self, forKey: .question)
+        questionId = try? c.decode(String.self, forKey: .questionId)
+        next = try? c.decode(String.self, forKey: .next)
+        options = (try? c.decode(LossyList<Option>.self, forKey: .options))?.values ?? []
+        steps = (try? c.decode(LossyList<Step>.self, forKey: .steps))?.values ?? []
+        answer = try? c.decode(Answer.self, forKey: .answer)
         changes = try c.decodeIfPresent(Changes.self, forKey: .changes)
         createdAt = try c.decode(Double.self, forKey: .createdAt)
         endedAt = try c.decodeIfPresent(Double.self, forKey: .endedAt)
         group = try? c.decodeIfPresent(Group.self, forKey: .group)
+    }
+
+    public var needsDecision: Bool { open && status == "needs_user" && answer?.pending != true }
+    public var decision: Question? {
+        guard needsDecision, let question, let questionId, !questionId.isEmpty else { return nil }
+        return Question(dispatchID: id, questionID: questionId, text: question, options: options)
+    }
+
+    public func relay(showAll: Bool) -> (hidden: Int, steps: ArraySlice<Step>) {
+        guard steps.count > 1 else { return (0, []) }
+        let cut = showAll ? 0 : max(0, steps.count - (open ? 4 : 1))
+        return (cut, steps.dropFirst(cut))
+    }
+
+    public func elapsed(now: Double) -> String {
+        let minutes = Int(exactly: (max(0, (endedAt ?? now) - createdAt) / 60_000).rounded(.down)) ?? 0
+        if minutes == 0 { return open ? "刚开始" : "不到 1 分钟" }
+        if minutes < 60 { return "\(minutes) 分钟" }
+        return "\(minutes / 60) 小时" + (minutes % 60 == 0 ? "" : " \(minutes % 60) 分")
+    }
+
+    /// When the marker is on an older page, start with the person waiting for
+    /// the owner, then the latest active step, then a working member.
+    public var activeMember: Member? {
+        if let key = requests.first?.key, let person = members.first(where: { $0.sessionKey == key }) { return person }
+        for step in steps.reversed() where step.state == "waiting" || step.state == "active" {
+            if let person = members.first(where: { $0.name == step.member && $0.sessionKey != nil }) { return person }
+        }
+        let running = members.filter { $0.status == "running" && $0.sessionKey != nil }
+        return running.last(where: { !$0.lead }) ?? running.first ?? members.first(where: { $0.sessionKey != nil }) ?? members.first
+    }
+
+    public var progressLine: String? {
+        guard open, state.tone != .waiting else { return nil }
+        let upcoming = next?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return currentStep + (upcoming.isEmpty ? "" : " · 接下来 " + upcoming)
     }
 
     public var open: Bool { endedAt == nil }
@@ -58,15 +134,38 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     /// One Agent on its own: roles would say nothing.
     public var alone: Bool { members.count == 1 }
     public var state: (label: String, tone: Tone) {
-        if !requests.isEmpty || status == "needs_user" { return ("等你决定", .waiting) }
+        if !requests.isEmpty || needsDecision { return ("等你定", .waiting) }
+        if open && answer?.pending == true { return ("继续做", .running) }
         switch status {
-        case "accepted": return ("已完成", .done)
-        case "cancelled": return ("已停止", .idle)
+        case "failed": return ("失败", .failed)
+        case "accepted": return ("做完了", .done)
+        case "cancelled":
+            // 与网页端一致：取消时若最后一步失败，或有成员失败且无人运行或等待，就显示「失败」，其余显示「已停止」。
+            let failed = members.contains { $0.status == "failed" }
+            let working = members.contains { $0.status == "running" || $0.status == "waiting" }
+            if steps.last?.state == "failed" || (failed && !working) { return ("失败", .failed) }
+            return ("已停止", .idle)
         case "reviewing": return ("验收中", .running)
         default:
             // With one piece under review the card can say exactly where it is.
             let gates = members.compactMap(\.gate).filter { !$0.isReviewer }
-            if gates.count == 1, let label = ["reviewing": "审查中", "fixing": "修改中", "needs_decision": "裁决中"][gates[0].phase] { return (label, .running) }
+            if gates.count == 1 {
+                let gate = gates[0]
+                if gate.phase == "reviewing" { return (gate.round > 1 ? "复查中" : "审查中", .running) }
+                if gate.phase == "fixing" { return ("修改中", .running) }
+                if gate.phase == "needs_decision" { return ("裁决中", .running) }
+            }
+            let active = steps.filter { $0.state == "active" }
+            if active.count == 1 {
+                switch active[0].kind {
+                case "review":
+                    let repeated = steps.contains { $0.kind == "review" && $0.id != active[0].id }
+                    return (repeated ? "复查中" : "审查中", .running)
+                case "fix": return ("修改中", .running)
+                case "lead": return ("把关中", .running)
+                default: break
+                }
+            }
             return (alone ? "进行中" : "协作中", .running)
         }
     }
@@ -88,7 +187,7 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     /// Who is moving the work right now, for one line outside the card: the last worker still running, else the lead.
     public var currentStep: String {
         if let request = requests.first { return request.inlineTitle }
-        if status == "needs_user", let question { return question }
+        if needsDecision, let question { return question }
         let reviewers = members.filter { $0.gate?.isReviewer == true }
         if reviewers.count == 1, let reviewer = reviewers.first, let gate = reviewer.gate {
             switch gate.phase {
@@ -103,12 +202,13 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         }
         let running = members.filter { $0.status == "running" }
         guard let member = running.last(where: { !$0.lead }) ?? running.first else { return state.label }
-        return "\(member.label) \(member.activity)"
+        let activity = member.activity.trimmingCharacters(in: .whitespacesAndNewlines)
+        return member.label + " " + (activity.isEmpty ? "进行中" : activity)
     }
-    /// "6 个文件 · 审查 2 轮"
+    /// "6 个文件 · 审了 2 轮"
     public var facts: String {
         let rounds = members.compactMap { $0.gate.map { $0.round > 0 ? $0.round : nil } ?? ($0.findings != nil ? $0.round : nil) }.max()
-        return [changes.flatMap { $0.files > 0 ? "\($0.files) 个文件" : nil }, rounds.map { "审查 \($0) 轮" }].compactMap { $0 }.joined(separator: " · ")
+        return [changes.flatMap { $0.files > 0 ? "\($0.files) 个文件" : nil }, rounds.map { "审了 \($0) 轮" }].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -161,12 +261,13 @@ public extension CliRequest {
     public private(set) var placed: Set<String> = []
     /// Cards the reader can see right now.
     public private(set) var visible: Set<String> = []
-    public struct Jump: Equatable, Sendable {
-        public let botID, messageID: String
-        public init(botID: String, messageID: String) { self.botID = botID; self.messageID = messageID }
+    /// Set before selecting the chat, consumed after its first page is laid out.
+    public var jump: BotCollaboration?
+    public enum Submission: Sendable, Equatable {
+        case chosen(String), conflict, failure(String)
     }
-    /// The message a chat should scroll to. That chat clears it.
-    public var jump: Jump?
+    public private(set) var submissions: [BotCollaboration.Question.Key: Submission] = [:]
+    public private(set) var lastConflict: BotCollaboration.Question.Key?
     /// Whose finished work comes along with everyone's open work.
     public enum Scope: Equatable, Sendable { case bot(String), group(String) }
     @ObservationIgnored private var loading: (scope: Scope, task: Task<Void, Never>)?
@@ -188,13 +289,15 @@ public extension CliRequest {
             }
         }.sorted {
             let (a, b) = ($0.state.tone == .waiting, $1.state.tone == .waiting)
-            return a == b ? $0.createdAt > $1.createdAt : a
+            if a != b { return a }
+            return $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt
         }
     }
 
     public func load(_ scope: Scope, client: CoreClient) async {
-        if let loading {
+        while let loading {
             await loading.task.value
+            if self.loading?.task == loading.task { self.loading = nil }
             if loading.scope == scope { return }
         }
         let task = Task {
@@ -225,6 +328,37 @@ public extension CliRequest {
             guard byID.values.contains(where: \.open) else { return }
             try? await Task.sleep(for: .seconds(3))
         }
+    }
+
+    /// Shared by chat, the waiting inbox and the board. Lock before the first suspension,
+    /// even if the same question is mounted twice or a sheet is being dismissed.
+    public func decide(_ question: BotCollaboration.Question, answer: String, client: CoreClient) async -> Bool {
+        let text = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        if case .chosen = submissions[question.key] { return false }
+        if submissions[question.key] == .conflict { return false }
+        let scope = byID[question.dispatchID]?.scope ?? .bot("")
+        submissions[question.key] = .chosen(text)
+        do {
+            try await client.post("/api/bots/collaborations/decide", body: [
+                "id": question.dispatchID, "questionId": question.questionID, "answer": text
+            ])
+        } catch {
+            let problem = CoreError.wrap(error)
+            guard problem.status == 409 else {
+                submissions[question.key] = .failure(problem.message)
+                return false
+            }
+            submissions[question.key] = .conflict
+            lastConflict = question.key
+        }
+        // A GET already on the wire may still contain the old question.
+        if let prior = loading {
+            await prior.task.value
+            if loading?.task == prior.task { loading = nil }
+        }
+        await load(scope, client: client)
+        return submissions[question.key] != .conflict
     }
 
     public func stop(_ item: BotCollaboration, client: CoreClient) async throws {

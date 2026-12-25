@@ -60,7 +60,7 @@ public struct WaitingItem: Identifiable, Hashable, Sendable {
     }
 
     public var canHandleInline: Bool {
-        approval != nil || request?.kind == .permission || request?.kind == .question
+        approval != nil || board.decision != nil || request?.kind == .permission || request?.kind == .question
     }
 
     public init?(_ view: CliAttentionView) {
@@ -84,7 +84,8 @@ public struct WaitingItem: Identifiable, Hashable, Sendable {
             guard let dispatch = view.dispatch, dispatch.status == .needsUser else { return nil }
             let text = Self.clean(dispatch.question) ?? Self.clean(dispatch.title) ?? "待你决定"
             board = .init(id: "decide:" + dispatch.id, sessionKey: view.key, kind: .decide,
-                          text: Self.clip(text), since: view.since, dispatchId: dispatch.id)
+                          text: Self.clip(text), since: view.since, dispatchId: dispatch.id,
+                          questionId: dispatch.questionId, decisionOptions: dispatch.options)
             line = Self.singleLine(text)
         default: return nil
         }

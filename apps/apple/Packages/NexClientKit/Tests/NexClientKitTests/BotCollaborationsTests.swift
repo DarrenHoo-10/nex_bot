@@ -15,13 +15,13 @@ final class BotCollaborationsTests: XCTestCase {
         """#
         let item = try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
         XCTAssertTrue(item.open)
-        XCTAssertEqual(item.state.label, "等你决定")
+        XCTAssertEqual(item.state.label, "等你定")
         XCTAssertEqual(item.members.map(\.label), ["Claude", "AGY", "Codex"])
         XCTAssertEqual(item.members.map { item.state(of: $0).label }, ["带队中", "等你决定", "2 个问题"])
         // Findings return to the worker by themselves, so they never use the colour that asks for the user.
         XCTAssertEqual(item.state(of: item.members[2]).tone, .running)
         XCTAssertEqual(item.currentStep, "429 还是排队？")
-        XCTAssertEqual(item.facts, "6 个文件 · 审查 1 轮")
+        XCTAssertEqual(item.facts, "6 个文件 · 审了 1 轮")
         XCTAssertEqual(item.requests.first?.inlineChoices?.first?.answers, ["429 还是排队？": "429"])
     }
 
@@ -51,7 +51,92 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertEqual(item.members.map { item.state(of: $0).label }, ["带队中", "第 1 次修改", "2 个问题"])
         XCTAssertEqual(item.members.map(\.openIssues.count), [0, 0, 2])
         XCTAssertEqual(item.currentStep, "AGY 修改 2 个问题")
-        XCTAssertEqual(item.facts, "审查 1 轮")
+        XCTAssertEqual(item.facts, "审了 1 轮")
+    }
+
+    private func decode(_ extra: String, status: String = "running") throws -> BotCollaboration {
+        let json = #"""
+        {"id":"d","botId":"b","title":"限流","status":"\#(status)","createdAt":1000,
+         "members":[{"name":"lead","engine":"agy","lead":true,"role":"把关","status":"running","activity":"补测试","round":1,"seenAt":789}],
+         \#(extra)}
+        """#
+        return try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
+    }
+
+    func testRelayWindowAndUnknownStep() throws {
+        let steps = (0..<12).map { i in
+            #"{"id":"\#(i)","member":"lead","engine":"new","kind":"other","state":"later","label":"准备","parallel":true,"startedAt":1000,"endedAt":null}"#
+        }
+        let field = #""steps":[\#(steps.joined(separator: ","))]"#
+        let live = try decode(field)
+        XCTAssertEqual(live.members.first?.seenAt, 789)
+        XCTAssertEqual(live.relay(showAll: false).hidden, 8)
+        XCTAssertEqual(live.relay(showAll: false).steps.map(\.id), ["8","9","10","11"])
+        XCTAssertEqual(live.steps.first?.parallel, true)
+        XCTAssertEqual(live.steps.first?.state, "later")
+        let done = try decode(field + #","endedAt":5000"#, status: "accepted")
+        XCTAssertEqual(done.relay(showAll: false).hidden, 11)
+        XCTAssertEqual(done.relay(showAll: true).steps.count, 12)
+        XCTAssertNil(done.progressLine)
+        XCTAssertEqual(done.elapsed(now: 999_999), "不到 1 分钟")
+        let single = try decode(#""steps":[\#(steps[0])]"#)
+        XCTAssertTrue(single.relay(showAll: true).steps.isEmpty)
+    }
+
+    func testMemberWithoutKnownIconAndFailedLastStep() throws {
+        let json = #"""
+        {"id":"d","botId":"b","title":"限流","status":"cancelled","createdAt":1000,"endedAt":2100,
+         "members":[{"name":"lead","lead":true,"role":"把关","sessionKey":"dev:codex:a","status":"stopped","activity":"","round":1},
+                    {"name":"writer","engine":"future","lead":false,"role":"写","sessionKey":"dev:future:b","status":"stopped","activity":"","round":1}],
+         "steps":[{"id":"s","member":"writer","kind":"work","state":"failed","label":"出错了","startedAt":1200}]}
+        """#
+        let item = try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
+        XCTAssertEqual(item.members.map(\.label), ["lead", "writer"])
+        XCTAssertNil(item.members.last?.engine)
+        XCTAssertEqual(item.activeMember?.name, "lead")
+        XCTAssertEqual(item.state.tone, .failed)
+    }
+
+    func testElapsedAndProgressLine() throws {
+        let live = try decode(#""next":"  Codex 复查  ""#)
+        XCTAssertEqual(live.progressLine, "AGY 补测试 · 接下来 Codex 复查")
+        XCTAssertEqual(live.elapsed(now: 0), "刚开始")
+        XCTAssertEqual(live.elapsed(now: 1_081_000), "18 分钟")
+        XCTAssertEqual(live.elapsed(now: 3_601_000), "1 小时")
+        XCTAssertEqual(live.elapsed(now: 4_801_000), "1 小时 20 分")
+    }
+
+    func testDecisionAndPendingAnswer() throws {
+        let old = try decode(#""question":"怎么处理？""#, status: "needs_user")
+        XCTAssertNil(old.decision)
+        XCTAssertTrue(old.steps.isEmpty)
+        XCTAssertNil(old.progressLine)
+        let ask = #""question":"怎么处理？","questionId":"q","options":[{"label":"放行","detail":"不拦截"},{"label":"拦截"}]"#
+        let live = try decode(ask, status: "needs_user")
+        XCTAssertEqual(live.decision?.options.first?.detail, "不拦截")
+        XCTAssertEqual(live.decision?.questionID, "q")
+        let pending = try decode(ask + #","answer":{"at":900,"pending":true,"text":"放行"}"#, status: "needs_user")
+        XCTAssertNil(pending.decision)
+        XCTAssertEqual(pending.state.label, "继续做")
+        XCTAssertEqual(pending.progressLine, "AGY 补测试")
+        XCTAssertEqual(pending.answer?.text, "放行")
+    }
+
+    func testWaitingDecisionUsesStructuredOptionsWithoutChangingCLIRequests() throws {
+        let choices = #""questionId":"q","options":[{"label":"先放行","detail":"无感"},{"label":"拦住"}]"#
+        let raw = #"{"id":"d","botId":"b","title":"限流","status":"needs_user","question":"断开时？",\#(choices)}"#
+        let dispatch = try JSONDecoder().decode(CliAttentionDispatch.self, from: Data(raw.utf8))
+        let view = CliAttentionView(key: "dev:agy:w", phase: .decide, rank: 11, counted: true, since: 900, dispatch: dispatch)
+        let item = try XCTUnwrap(WaitingItem(view))
+        XCTAssertTrue(item.canHandleInline)
+        let row = #"{"id":"decide:d","sessionKey":"dev:agy:w","kind":"decide","text":"断开时？","dispatchId":"d",\#(choices)}"#
+        let board = try JSONDecoder().decode(CliBoardWaitingItem.self, from: Data(row.utf8))
+        XCTAssertEqual(board.decision, item.board.decision)
+        XCTAssertEqual(board.decision?.options.first?.label, "先放行")
+        XCTAssertFalse(board.isSingleChoiceQuestion)
+        var legacy = view
+        legacy.dispatch?.questionId = nil
+        XCTAssertEqual(WaitingItem(legacy)?.canHandleInline, false)
     }
 
     func testTeamRolesAreReadButNotSentWithTargets() throws {

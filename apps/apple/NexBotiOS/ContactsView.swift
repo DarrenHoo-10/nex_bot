@@ -561,13 +561,14 @@ struct ContactsView: View {
                 .listRowInsets(EdgeInsets(top: 8, leading: 22, bottom: 2, trailing: 22)).plainRow()
         }
         ForEach(bots) { bot in
-            Button {
+            let select = {
                 preferences.selectedAgentID = bot.id
                 nav.closeTopic(botID: bot.id)
                 workspace.showLatest(botID: bot.id)
                 workspace.select(bot.id)
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
-            } label: {
+            }
+            Button(action: select) {
                 ContactRow(bot: bot, workspace: workspace)
                     .background {
                         if UIDevice.current.userInterfaceIdiom != .phone && selectedID == bot.id {
@@ -604,6 +605,10 @@ struct ContactsView: View {
                     }
                 }
                 Button { nav.openAgentDetail(bot.id) } label: { Label("助手详情", systemImage: "info.circle") }
+            }
+            if !workspace.collaborations.open(.bot(bot.id)).isEmpty {
+                CollaborationJobs(workspace: workspace, scope: .bot(bot.id), select: select)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 2, trailing: 12)).plainRow()
             }
         }
     }
@@ -828,13 +833,13 @@ struct ContactRow: View {
     var body: some View {
         let work = workspace.collaborationLine(.bot(bot.id))
         let pending = pendingApproval
-        let phrase = pending ?? (work?.waiting == true ? work!.text : workspace.state?.workingPhrase(botID: bot.id).flatMap { $0.isEmpty ? nil : $0 } ?? work?.text ?? "")
+        let phrase = pending ?? work ?? (workspace.collaborations.open(.bot(bot.id)).isEmpty ? workspace.state?.workingPhrase(botID: bot.id) ?? "" : "")
         HStack(spacing: 12) {
             workspace.avatar(of: bot, size: AgentSessionLayout.isPhone ? 40 : 46)
             if AgentSessionLayout.isPhone {
                 PhoneSessionSummary(title: bot.name, time: bot.lastMessageAt.map { TimeFormat.formatShortTime($0) } ?? "",
                                     line: phrase.isEmpty ? Self.preview(bot) : phrase,
-                                    waiting: pending != nil || work?.waiting == true, history: false, children: bot.unreadCount > 0, menu: bot.row.int("memory_epoch") != nil)
+                                    waiting: pending != nil || work != nil, history: false, children: bot.unreadCount > 0, menu: bot.row.int("memory_epoch") != nil)
                     .overlay(alignment: .bottomTrailing) {
                         if bot.unreadCount > 0 {
                             Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
@@ -852,7 +857,7 @@ struct ContactRow: View {
                         if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                     }
                     HStack(alignment: .center) {
-                        Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(pending != nil || work?.waiting == true ? Theme.approval : phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
+                        Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(pending != nil || work != nil ? Theme.approval : phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
                         Spacer(minLength: 4)
                         if let date = bot.lastMessageAt {
                             Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()

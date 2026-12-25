@@ -136,7 +136,6 @@ struct NativeGroupPanel: View {
     @State private var delivering: Task<Void, Never>?
     @State private var scrollToBottomTick = 0
     @State private var following = true
-    @State private var cardTarget: String?
     @Environment(\.scenePhase) private var phase
 
     /// A message on its way to Core. The copy goes away when the history holds the accepted one.
@@ -198,6 +197,7 @@ struct NativeGroupPanel: View {
                 Text(errorText.isEmpty ? loadError : errorText).font(.footnote).foregroundStyle(Theme.danger).padding(8)
             }
         }
+        .modifier(CollaborationHost(workspace: workspace, groupID: groupID, history: history, open: openSession))
         #if os(macOS)
         .frame(minWidth: 540, idealWidth: 680, minHeight: 480, idealHeight: 670)
         .onAppear { groupPresentation.isPresented = true }
@@ -308,12 +308,10 @@ struct NativeGroupPanel: View {
             }
             .onChange(of: messageSelection != nil) { actionMessageID = nil }
             .onChange(of: groupID) { actionMessageID = nil }
-            .onChange(of: cardTarget) { _, target in
-                guard let target else { return }
-                cardTarget = nil
+            .modifier(CollaborationJump { target in
                 following = false
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(target, anchor: .center) }
-            }
+                proxy.scrollTo(target, anchor: .center)
+            })
             .onChange(of: scrollToBottomTick) { _, _ in
                 following = true
                 proxy.scrollTo("group-bottom", anchor: .bottom)
@@ -431,8 +429,7 @@ struct NativeGroupPanel: View {
             .padding(.horizontal).padding(.top, 8).disabled(busy)
         }
         CollaborationDock(workspace: workspace, scope: .group(groupID), loaded: true) { item in
-            if let id = item.group?.messageId, page.messages.contains(where: { $0.id == id }) { cardTarget = id }
-            else if let key = item.members.first?.sessionKey { openSession(key) }
+            workspace.collaborations.jump = item
         }
         .padding(.horizontal).padding(.top, 6)
     }
