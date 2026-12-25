@@ -1,6 +1,7 @@
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { canonical, hash, id, now, text, type CoreStore, type Row } from './store.ts';
 import { agentMessageColumns, type AgentModule } from './agents.ts';
+import { withdrawShots } from './cli-agents/dispatch-shots.ts';
 import type { TaskRuntime } from './runtime.ts';
 import { IdentityError } from './identity-provider.ts';
 import { assistantCompletion } from './assistant-model.ts';
@@ -250,6 +251,7 @@ CREATE TABLE IF NOT EXISTS stock_history_compactions(conversation_id TEXT PRIMAR
             if (row.status !== 'deleted') {
                 this.invalidate(conversationId);
                 this.store.run("UPDATE agent_messages SET content='[已遗忘]' WHERE conversation_id=?", conversationId);
+                withdrawShots(this.store, '(conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?))', conversationId, conversationId);
                 this.store.run("UPDATE conversations SET status='deleted',version=version+1 WHERE id=?", conversationId);
             }
             this.store.run('UPDATE stock_history_aliases SET deleted_at=? WHERE conversation_id=? AND deleted_at IS NULL', now(), conversationId);

@@ -13,7 +13,7 @@ import { CoreStore, hash } from "../store.ts";
 import { DeviceGateway } from "../devices.ts";
 import { directory } from "../policy.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
-import type { CliAgentsCapability, CliGitInfo, CliItem } from "../../../shared/cli-agents.ts";
+import type { CliAgentsCapability, CliFileRead, CliGitInfo, CliItem } from "../../../shared/cli-agents.ts";
 import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, REWORK_MAX, TRANSCRIPT_VERIFY_MAX_PAGES, WAITING_SESSION_ERROR } from "./bot-links.ts";
 import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { readBotCollaborations } from "./bot-collaborations.ts";
@@ -60,7 +60,7 @@ interface Device {
   /** Optional error returned for a read op on the given ref. */
   readError: Record<string, { code: string; message?: string }>;
   checkFailures: Record<string, string>;
-  /** What a file op finds on the device, by path. */
+  /** What a file op finds on the device, by file name. */
   files: Record<string, Buffer>;
   send(message: unknown): void;
   /** Drops the device's link to Core. */
@@ -124,9 +124,9 @@ async function fixture() {
         return;
       }
       if (message.op === "file") {
-        const bytes = device.files[message.args.path];
+        const bytes = device.files[path.posix.basename(message.args.path)];
         device.send(bytes
-          ? { type: "cli.reply", opId: message.opId, ok: true, result: { data: bytes.toString("base64"), size: bytes.length, truncated: false } }
+          ? { type: "cli.reply", opId: message.opId, ok: true, result: { path: message.args.path, size: bytes.length, mtime: Date.now(), data: bytes.toString("base64"), truncated: false } satisfies CliFileRead }
           : { type: "cli.reply", opId: message.opId, ok: false, error: { code: "not_found" } });
         return;
       }
@@ -612,27 +612,29 @@ describe("dispatches", () => {
     const pictures = (entries: unknown) => "\n\n```nex-shots\n" + JSON.stringify(entries) + "\n```";
     const card = () => readBotCollaborations(f.app.store, f.app.cliHub, f.app.cliTeams, a).collaborations.find((item) => item.id === dispatchId)!;
     const published = () => f.app.store.all("SELECT id FROM cli_agent_images WHERE published=1").map((row) => String(row.id)).sort();
-    d1.files["/tmp/before.png"] = PNG;
-    d1.files["/tmp/after.png"] = PNG;
+    d1.files["before.png"] = PNG;
+    d1.files["after.png"] = PNG;
 
     f.fake.scripts.push(f.tool("p-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "改首页" }), f.say("已派"));
     await f.chat(a, "派活", "shots-1");
     const dispatchId = String(f.result("p-send").dispatchId);
-    expect(String(d1.ops("send").at(-1)?.args.text)).toContain("nex-shots");
+    const dir = String(f.dispatch(dispatchId)?.shots_dir);
+    expect(dir).toMatch(/^nex-shots-[0-9a-f]{12}$/);
+    expect(String(d1.ops("send").at(-1)?.args.text)).toContain(`/tmp/${dir}/home-before.png`);
 
     f.fake.scripts.push(f.tool("p-rework", { action: "cli.review", key: k1, verdict: "rework", text: "字再大一点" }), f.say("已返工"));
-    d1.replies["claude:s1"] = "加好了。" + pictures([{ name: "首页", before: "/tmp/before.png", after: "/tmp/after.png" }, { name: "设置", after: "/tmp/gone.png" }]);
+    d1.replies["claude:s1"] = "加好了。" + pictures([{ name: "首页", before: `/tmp/${dir}/before.png`, after: `/tmp/${dir}/after.png` }, { name: "设置", after: `/tmp/${dir}/gone.png` }]);
     d1.turn("s1", 1);
     expect(await f.settled("p-rework")).toBe("succeeded");
     await f.idle(a);
     expect(f.dispatch(dispatchId)?.result_text).toBe("加好了。");
-    expect(f.fake.requests.some((request) => request.body.includes("画面：首页") && request.body.includes("有 1 张截图没取到"))).toBe(true);
+    expect(f.fake.requests.some((request) => request.body.includes("1 处改动的之前和现在") && request.body.includes("有 1 张截图没取到"))).toBe(true);
     expect(String(d1.ops("send").at(-1)?.args.text)).toContain("重新截「现在」");
     const [first] = card().shots!;
     expect(first).toEqual({ name: "首页", before: { id: expect.any(String), width: 1, height: 1 }, after: { id: expect.any(String), width: 1, height: 1 }, outdated: true });
 
     f.fake.scripts.push(f.tool("p-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
-    d1.replies["claude:s1"] = "改大了。" + pictures([{ name: "首页", after: "/tmp/after.png" }]);
+    d1.replies["claude:s1"] = "改大了。" + pictures([{ name: "首页", after: `/tmp/${dir}/after.png` }]);
     d1.turn("s1", 2);
     expect(await f.settled("p-accept")).toBe("succeeded");
     await f.idle(a);
@@ -642,9 +644,33 @@ describe("dispatches", () => {
     expect(last.after!.id).not.toBe(first.after!.id);
     expect(published()).toEqual([last.before!.id, last.after!.id].sort());
 
+    expect(d1.ops("file").every((op) => op.args.root === `/tmp/${dir}`)).toBe(true);
+
     f.app.store.run("DELETE FROM bot_cli_dispatches WHERE id=?", dispatchId);
     expect(published()).toEqual([]);
   }, 120_000);
+
+  it("keeps no picture once the card is deleted, not even one still on its way", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")], { ...CAP, features: ["permissions", "files"] });
+    const a = f.bot("甲"), k1 = d1.key("s1");
+    d1.files["after.png"] = PNG;
+    f.fake.scripts.push(f.tool("w-send", { action: "cli.send", key: k1, text: "加上每周回顾", title: "周报", screens: true }), f.say("已派"));
+    await f.chat(a, "派活", "shots-withdrawn");
+    const dispatchId = String(f.result("w-send").dispatchId), dir = String(f.dispatch(dispatchId)?.shots_dir);
+
+    const card = f.app.store.get("SELECT id FROM agent_messages WHERE source_key=?", "cli-dispatch-start:" + dispatchId)!;
+    expect((await f.http("agents/messages/delete", { botId: a, messageIds: [card.id] })).status).toBe(200);
+    expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", shots_dir: null });
+
+    f.fake.scripts.push(f.tool("w-accept", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("做好了"));
+    d1.replies["claude:s1"] = "加好了。\n\n```nex-shots\n" + JSON.stringify([{ name: "首页", after: `/tmp/${dir}/after.png` }]) + "\n```";
+    d1.turn("s1", 1);
+    expect(await f.settled("w-accept")).toBe("succeeded");
+    expect(f.dispatch(dispatchId)?.shots_json).toBeNull();
+    expect(d1.ops("file")).toHaveLength(0);
+    expect(f.app.store.get("SELECT 1 FROM cli_agent_images WHERE published=1")).toBeUndefined();
+  }, 60_000);
 });
 
 describe("HTTP", () => {
@@ -2321,7 +2347,7 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
         -- Retain 100–102 and their unrelated tables and columns from the fixture.
         ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
         ${undoGroupDispatch}
-        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105,139);
+        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104,105,139,141);
       `);
       preStore.db.exec(preMergeBotLinkSchema);
       preStore.insert("schema_migrations", { version: 97, checksum: hash(preMergeBotLinkSchema), applied_at: at });
@@ -2368,6 +2394,12 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
     expect(cols.has("delivery_attempts")).toBe(true);
     expect(preStore.get("SELECT id,title,prompt_hash,delivery_task_id,delivery_attempts FROM bot_cli_dispatches WHERE id='legacy-disp-1'"))
       .toEqual({ id: "legacy-disp-1", title: "升级前旧单", prompt_hash: null, delivery_task_id: null, delivery_attempts: 0 });
+
+    // The columns and triggers for pictures arrive with it.
+    expect(preStore.get("SELECT shots_dir,shots_json FROM bot_cli_dispatches WHERE id='legacy-disp-1'")).toEqual({ shots_dir: null, shots_json: null });
+    for (const trigger of ["bot_dispatch_shots_removed", "bot_dispatch_shots_replaced"]) {
+      expect(preStore.get("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", trigger)).toBeDefined();
+    }
 
     // cli_agent_ops_session index exists.
     expect(preStore.get("SELECT name FROM sqlite_master WHERE type='index' AND name='cli_agent_ops_session'")?.name).toBe("cli_agent_ops_session");

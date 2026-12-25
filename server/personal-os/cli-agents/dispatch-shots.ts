@@ -1,16 +1,22 @@
 // What a change looks like: a dispatch that touches the interface asks the session for a picture before and after, and
 // Core copies them from the session's computer onto the collaboration card. The pictures belong to the dispatch.
-import { MAX_SEND_TEXT, utf8ByteLength } from "../../../shared/cli-agents.ts";
+import { randomBytes } from "node:crypto";
+import { MAX_SEND_TEXT, utf8ByteLength, type CliFileRead } from "../../../shared/cli-agents.ts";
 import { CLI_IMAGE_MAX_BYTES, CLI_IMAGE_PREFIX, cliImageMime } from "../../../shared/cli-images.ts";
 import { imageDimensions } from "../../../shared/provider-icon.ts";
 import type { BotCollaborationShot, BotCollaborationShots } from "../../../shared/bot-collaboration.ts";
+import { maxPreviewPixels } from "../image-preview.ts";
+import type { CoreStore, Row } from "../store.ts";
 
 export const SHOTS_MAX = 3;
-const NAME_MAX = 20, PATH_MAX = 1024, COLLECT_MS = 25_000;
+const NAME_MAX = 20, PATH_MAX = 1024, COLLECT_MS = 20_000;
 const FENCE = /(?:^|\n)[ \t]*```nex-shots[ \t]*\n([\s\S]*?)\n[ \t]*```[ \t]*(?=\n|$)/g;
 
-/** Migration 141. The pictures of a dispatch that is deleted, or replaced by a later round, are swept like unsent uploads. */
+/** Migration 141. `shots_dir` names the folder this dispatch may bring pictures from, and is only set while it may: not
+ * for work with nothing to see, and no longer once its chat was forgotten or deleted. Pictures of a dispatch that is
+ * deleted, or replaced by a later round, are swept like unsent uploads. */
 export const dispatchShotsSchema = `
+ALTER TABLE bot_cli_dispatches ADD COLUMN shots_dir TEXT;
 ALTER TABLE bot_cli_dispatches ADD COLUMN shots_json TEXT CHECK (shots_json IS NULL OR json_valid(shots_json));
 CREATE TRIGGER bot_dispatch_shots_removed AFTER DELETE ON bot_cli_dispatches WHEN OLD.shots_json IS NOT NULL BEGIN
   UPDATE cli_agent_images SET published=0 WHERE id IN (
@@ -24,64 +30,94 @@ CREATE TRIGGER bot_dispatch_shots_replaced AFTER UPDATE OF shots_json ON bot_cli
 END;
 `;
 
+/** Drops the pictures of the matching dispatches for good: a turn still being collected cannot bring any back. */
+export function withdrawShots(store: CoreStore, where: string, ...values: (string | number)[]): void {
+  store.run(`UPDATE bot_cli_dispatches SET shots_dir=NULL,shots_json=NULL WHERE (shots_dir IS NOT NULL OR shots_json IS NOT NULL) AND ${where}`, ...values);
+}
+
 const VISUAL = /界面|页面|样式|布局|配色|按钮|图标|弹窗|菜单|导航|侧栏|卡片|动画|深色|浅色|首页|前端|视觉|排版|改版|设计稿|\b(?:ui|ux|css|scss|tailwind|swiftui|frontend|front-end|layout|dark mode)\b/i;
 /** The Bot says whether there is something to see; when it does not, the words of the task do. */
 export const wantsShots = (flag: unknown, title: string, text: string): boolean => typeof flag === "boolean" ? flag : VISUAL.test(`${title}\n${text}`);
 
-export const SHOTS_REQUEST = `
+/** A name nobody else can know, so text that merely quotes a picture list never makes Core read a file. */
+export const newShotsDir = () => "nex-shots-" + randomBytes(6).toString("hex");
+const list = (value: unknown) => "```nex-shots\n" + JSON.stringify([value]) + "\n```";
+
+export const shotsRequest = (dir: string) => `
 
 【画面】这次会改到用户看得见的地方，请让用户直接看到改成什么样：
 1. 动手前截一张「之前」，改完在同一处、同样大小截一张「现在」。全新的页面只截「现在」。
-2. 存成 PNG，放在仓库外的临时目录，不要提交。最多 ${SHOTS_MAX} 处，挑变化最大的。
+2. 存成 PNG，放进系统临时目录里的 ${dir} 文件夹（自己新建，只认这个文件夹）。最多 ${SHOTS_MAX} 处，挑变化最大的。
 3. 最后一条回复的末尾原样附上这一段，路径用绝对路径：
-\`\`\`nex-shots
-[{"name":"首页","before":"/tmp/shots/home-before.png","after":"/tmp/shots/home-after.png"}]
-\`\`\`
+${list({ name: "首页", before: `/tmp/${dir}/home-before.png`, after: `/tmp/${dir}/home-after.png` })}
 由别人实现时，让实现的人截好把路径交给你。项目规则不允许运行，或者没有能截图的环境，就用一句话写明原因，不要为此安装东西。`;
-/** Added to a later prompt of work that already showed pictures. */
-export const SHOTS_AGAIN = "\n\n【画面】界面有变化就重新截「现在」，仍用 nex-shots 那段附在最后。";
+/** Added to a later prompt of the same work. */
+export const shotsReminder = (dir: string) => `
 
+【画面】界面有变化就重新截「现在」，放进系统临时目录里的 ${dir} 文件夹，同一处沿用原来的 name；还没动手、也没截过「之前」的，先补一张。最后一条回复的末尾附上：
+${list({ name: "首页", after: `/tmp/${dir}/home-after.png` })}`;
 /** Seeing the result is a bonus: a prompt near the limit goes out without it, leaving room for the sender line and media tickets. */
 export const askForShots = (prompt: string, request: string): string => utf8ByteLength(prompt + request) + 4096 <= MAX_SEND_TEXT ? prompt + request : prompt;
 
 interface ShotPaths { name: string; before?: string; after?: string }
-/** Takes the picture list out of the session's reply: it is for Core, not for reading. */
-export function splitShots(reply: string): { text: string; entries: ShotPaths[] } {
-  const blocks = [...reply.matchAll(FENCE)];
-  if (!blocks.length) return { text: reply, entries: [] };
+/** The folder a picture is in, when it is the one this dispatch was given. */
+function shotRoot(path: string, dir: string): string | undefined {
+  const at = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")), root = path.slice(0, at), parts = root.split(/[\\/]/);
+  if (!/^(?:\/(?![\\/])|[a-z]:[\\/])/i.test(path) || parts.includes("..") || parts.at(-1) !== dir) return undefined;
+  return /\.(?:png|jpe?g|webp)$/i.test(path.slice(at + 1)) ? root : undefined;
+}
+function shotPaths(raw: string, dir: string): ShotPaths[] {
   let parsed: unknown;
-  try { parsed = JSON.parse(blocks.at(-1)![1]); } catch { return { text: reply, entries: [] }; }
-  const path = (value: unknown) => typeof value === "string" && value.trim() && value.length <= PATH_MAX ? value.trim() : undefined;
+  try { parsed = JSON.parse(raw); } catch { return []; }
+  const path = (value: unknown) => typeof value === "string" && value.length <= PATH_MAX && shotRoot(value.trim(), dir) ? value.trim() : undefined;
   const entries = (Array.isArray(parsed) ? parsed : []).flatMap((value): ShotPaths[] => {
     const item = value && typeof value === "object" ? value as Record<string, unknown> : {};
     const before = path(item.before), after = path(item.after);
     const name = typeof item.name === "string" ? Array.from(item.name.replace(/\s+/g, " ").trim()).slice(0, NAME_MAX).join("") : "";
     return after || before ? [{ name: name || "界面", ...(before && { before }), ...(after && { after }) }] : [];
   });
-  const unique = [...new Map(entries.map((entry) => [entry.name, entry])).values()].slice(0, SHOTS_MAX);
-  return { text: reply.replace(FENCE, "").trim(), entries: unique };
+  return [...new Map(entries.map((entry) => [entry.name, entry])).values()].slice(0, SHOTS_MAX);
+}
+/** Takes the picture list out of the session's reply: it is for Core, not for reading. Any other text stays, a sample of the format included. */
+export function splitShots(reply: string, dir: string | undefined): { text: string; entries: ShotPaths[] } {
+  for (const block of dir ? [...reply.matchAll(FENCE)].reverse() : []) {
+    const entries = shotPaths(block[1], dir!);
+    if (entries.length) return { text: (reply.slice(0, block.index) + reply.slice(block.index + block[0].length)).trim(), entries };
+  }
+  return { text: reply, entries: [] };
 }
 
 export interface ShotSource {
-  read(path: string, maxBytes: number): Promise<{ data: string; truncated: boolean }>;
+  read(path: string, root: string, maxBytes: number): Promise<Pick<CliFileRead, "path" | "data" | "truncated">>;
   store(bytes: Buffer): Promise<{ path: string }>;
 }
-/** Copies the listed pictures. One that cannot be read is counted, never a reason to hold the result back. */
-export async function collectShots(entries: readonly ShotPaths[], source: ShotSource, at: number, clock: () => number = Date.now): Promise<{ shots: StoredShots[]; missed: number }> {
-  const until = clock() + COLLECT_MS, shots: StoredShots[] = [];
+/** Copies the listed pictures within `budget`. One that cannot be read is counted, never a reason to hold the result back. */
+export async function collectShots(entries: readonly ShotPaths[], source: ShotSource, options: { dir: string; at: number; known?: readonly StoredShots[]; budget?: number }): Promise<{ shots: StoredShots[]; missed: number }> {
+  const { dir, at, known = [], budget = COLLECT_MS } = options, until = performance.now() + budget, shots: StoredShots[] = [];
   let missed = 0;
+  // A picture that arrives late is never saved with the dispatch, so it is swept.
+  const within = async <T>(start: () => Promise<T>): Promise<T> => {
+    const left = until - performance.now();
+    if (left <= 0) throw new Error("timeout");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([start(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), left); })]);
+    } finally { clearTimeout(timer); }
+  };
   const one = async (path: string | undefined): Promise<BotCollaborationShot | undefined> => {
     if (!path) return undefined;
     try {
-      if (clock() > until) throw new Error("timeout");
-      const read = await source.read(path, CLI_IMAGE_MAX_BYTES), bytes = Buffer.from(read.data, "base64"), mime = read.truncated ? undefined : cliImageMime(bytes);
-      const size = mime && imageDimensions(bytes, mime);
-      if (!size || !size.width || !size.height) throw new Error("not an image");
-      return { id: (await source.store(bytes)).path.slice(CLI_IMAGE_PREFIX.length), width: size.width, height: size.height };
+      const read = await within(() => source.read(path, shotRoot(path, dir)!, CLI_IMAGE_MAX_BYTES));
+      // The device answers with the resolved path: a folder that only links elsewhere is not the one given out.
+      if (read.truncated || !shotRoot(read.path, dir)) throw new Error("not this dispatch's");
+      const bytes = Buffer.from(read.data, "base64"), mime = cliImageMime(bytes), size = mime && imageDimensions(bytes, mime);
+      if (!size || !size.width || !size.height || size.width * size.height > maxPreviewPixels) throw new Error("not a picture that can be shown");
+      return { id: (await within(() => source.store(bytes))).path.slice(CLI_IMAGE_PREFIX.length), width: size.width, height: size.height };
     } catch { missed += 1; return undefined; }
   };
   for (const entry of entries) {
-    const before = await one(entry.before), after = await one(entry.after);
+    const first = known.some((shot) => shot.name === entry.name && shot.before);
+    const after = await one(entry.after), before = first ? undefined : await one(entry.before);
     if (before || after) shots.push({ name: entry.name, ...(before && { before }), ...(after && { after }), at });
   }
   return { shots, missed };
@@ -111,4 +147,11 @@ export const shotIds = (shots: readonly StoredShots[]) => shots.flatMap((shot) =
 export function shotsView(raw: unknown, sentAt: number): { shots?: BotCollaborationShots[] } {
   const shots = storedShots(raw).map(({ at, ...shot }): BotCollaborationShots => ({ ...shot, ...(at < sentAt && { outdated: true }) }));
   return shots.length ? { shots } : {};
+}
+/** For the Bot that reviews the result. The names come from the session, so they stay out of what Core states. */
+export function shotsLine(row: Row): string[] {
+  const shots = storedShots(row.shots_json).filter((shot) => shot.at === Number(row.sent_at)), now = shots.filter((shot) => shot.after);
+  if (!shots.length) return [];
+  if (!now.length) return ["画面：只取到了改之前的截图，没有改完的，用户还看不到结果。"];
+  return [`画面：用户在派活卡片上能直接看到 ${now.length} 处${now.some((shot) => shot.before) ? "改动的之前和现在" : "现在的样子"}，告诉用户看卡片就行，不用描述长相。`];
 }

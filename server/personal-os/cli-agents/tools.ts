@@ -16,7 +16,7 @@ import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts"
 import { AUTOMATION_PAUSED_ERROR, CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./hub.ts";
 import type { CliImages } from "./images.ts";
 import { prependBotSenderHeader } from "./sender-label.ts";
-import { askForShots, SHOTS_AGAIN, SHOTS_REQUEST, wantsShots } from "./dispatch-shots.ts";
+import { askForShots, newShotsDir, shotsReminder, shotsRequest, wantsShots } from "./dispatch-shots.ts";
 import type { CliAgentTeamScheduler } from "./team.ts";
 import { MAX_CLI_ATTACHMENTS, isCliToolAction, normalizeCliAttachmentIds, validateCliToolArgs } from "./tool-args.ts";
 
@@ -564,8 +564,11 @@ export function cliToolExecutor(
           }
         }
         privateBody += instructions;
-        if (links && (isDispatch ? wantsShots(args.screens, String(args.title), body) : links.showsPictures(key, botId))) {
-          privateBody = askForShots(privateBody, isDispatch ? SHOTS_REQUEST : SHOTS_AGAIN);
+        let shotsDir = !links ? undefined : !isDispatch ? links.shotsDir(key, botId) : wantsShots(args.screens, String(args.title), body) ? newShotsDir() : undefined;
+        if (shotsDir) {
+          const asked = askForShots(privateBody, isDispatch ? shotsRequest(shotsDir) : shotsReminder(shotsDir));
+          if (asked === privateBody) shotsDir = undefined;
+          privateBody = asked;
         }
         labelBotBody(privateBody);
         const auditSend = () => {
@@ -588,6 +591,7 @@ export function cliToolExecutor(
               return deliverBody(privateBody, preparedMedia.hasCliMedia);
             },
             gitBase,
+            shotsDir,
           );
           if (sent.queued) auditSend();
           return preparedMedia.attached.length ? { ...sent, attachedImages: preparedMedia.attached.length } : sent;

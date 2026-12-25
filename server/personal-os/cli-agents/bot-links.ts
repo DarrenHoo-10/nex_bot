@@ -31,7 +31,7 @@ import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { isHumanSendActor, type CliInputGuard } from "./attention.ts";
 import { CORE_REQUEST_PREFIX, CliOpError, gitChanges, isDirectoryTrust, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
 import { LEADING_BOT_SENDER_HEADER, prependBotSenderHeader } from "./sender-label.ts";
-import { askForShots, collectShots, mergeShots, shotIds, SHOTS_AGAIN, splitShots, storedShots } from "./dispatch-shots.ts";
+import { askForShots, collectShots, mergeShots, shotIds, shotsLine, shotsReminder, splitShots, storedShots } from "./dispatch-shots.ts";
 import { UNCLAIMED_TEAM_RUN } from "./team-links.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX, type ApproveVerdict } from "./tool-args.ts";
 
@@ -239,13 +239,12 @@ export function dispatchWakeText(row: Row, facts = ""): string {
   const checkLines = !checks.length ? [] : checks.every((check) => check.ok)
     ? ["自动检查：全部通过"] : ["自动检查：", ...checks.map(dispatchCheckLine)];
   const reply = String(row.result_text ?? "").trim();
-  const shots = storedShots(row.shots_json).filter((shot) => shot.at === Number(row.sent_at));
   return [
     `Agent 会话「${String(row.title)}」这一轮已结束（${reason}）。`,
     `会话 key：${String(row.session_key)}`,
     ...(row.id ? [`验收时传 dispatchId：${String(row.id)}`] : []),
     ...(facts ? [`Core 记录：${facts}`] : []),
-    ...(shots.length ? [`画面：${shots.map((shot) => shot.name).join("、")}，用户在派活卡片上能直接看到${shots.some((shot) => shot.before && shot.after) ? "之前和现在" : "现在的样子"}，告诉用户看卡片就行，不用描述长相。`] : []),
+    ...shotsLine(row),
     "完成标准：",
     ...(criteria.length ? criteria.map((item) => `- ${item}`) : ["未填写"]),
     ...checkLines,
@@ -796,7 +795,7 @@ export class BotLinks {
   }
 
   /** cli.send by an Agent. `deliver` puts the text into the session (hub.send). */
-  async send(call: Row, key: string, args: Record<string, unknown>, deliver: () => Promise<unknown>, gitBase?: string): Promise<Record<string, unknown>> {
+  async send(call: Row, key: string, args: Record<string, unknown>, deliver: () => Promise<unknown>, gitBase?: string, shotsDir?: string): Promise<Record<string, unknown>> {
     const botId = String(call.bot_id);
     const group = this.checkScope({ ...call, tool_name: "cli.send" }, { ...args, key });
     const title = typeof args.title === "string" ? args.title.trim() : "";
@@ -818,7 +817,7 @@ export class BotLinks {
         const base = this.turnBase(key);
         this.store.insert("bot_cli_dispatches", {
           ...(group && createGroupCard(this.store, group, title)),
-          id: dispatchId, bot_id: botId, session_key: key, git_base: gitBase ?? null, conversation_id: conversationId === null ? null : String(conversationId),
+          id: dispatchId, bot_id: botId, session_key: key, git_base: gitBase ?? null, shots_dir: shotsDir ?? null, conversation_id: conversationId === null ? null : String(conversationId),
           session_id: task?.authorized_session_id === undefined || task.authorized_session_id === null ? null : String(task.authorized_session_id),
           title: Array.from(title).slice(0, DISPATCH_TITLE_MAX).join(""), done_when_json: JSON.stringify(criteria), team_runs_json: "[]", status: "running", rework_count: 0,
           after_turn: base.afterTurn, base_turn: base.baseTurn, base_ended_at: base.baseEndedAt, prompt_hash: hash, sent_at: at, created_at: at, updated_at: at,
@@ -943,7 +942,7 @@ export class BotLinks {
         return { kind: "accepted" as const, dispatchId };
       }
       if (verdict === "rework") {
-        const body = row.shots_json ? askForShots(text, SHOTS_AGAIN) : text;
+        const body = row.shots_dir ? askForShots(text, shotsReminder(String(row.shots_dir))) : text;
         return { ...this.prepareRework(row, body), text: body };
       }
       const question = cut(text, REVIEW_QUESTION_MAX);
@@ -1854,29 +1853,30 @@ export class BotLinks {
     return skip("设备未返回有效检查结果");
   }
 
-  private async pictures(key: string, entries: ReturnType<typeof splitShots>["entries"], sentAt: number) {
-    const deviceId = parseCliKey(key)?.deviceId, store = this.hooks.storeImage;
+  private async pictures(row: Row, entries: ReturnType<typeof splitShots>["entries"]) {
+    const key = String(row.session_key), deviceId = parseCliKey(key)?.deviceId, store = this.hooks.storeImage;
     if (!entries.length || !deviceId || !store) return { shots: [], missed: entries.length };
-    return collectShots(entries, { read: (path, maxBytes) => this.hub.file(ACTOR, key, path, { maxBytes }), store: (bytes) => store(deviceId, bytes) }, sentAt, this.clock);
+    return collectShots(entries, { read: (path, root, maxBytes) => this.hub.file(ACTOR, key, path, { root, maxBytes }), store: (bytes) => store(deviceId, bytes) },
+      { dir: String(row.shots_dir), at: Number(row.sent_at), known: storedShots(row.shots_json) });
   }
 
-  /** The follow-up about to go out continues work whose card already shows pictures. */
-  showsPictures(key: string, botId: string): boolean {
-    return !!this.store.get("SELECT 1 FROM bot_cli_dispatches WHERE session_key=? AND bot_id=? AND status IN ('running','needs_user') AND shots_json IS NOT NULL", key, botId);
+  /** The folder for pictures of the work a follow-up continues, when that work has something to see. */
+  shotsDir(key: string, botId: string): string | undefined {
+    const row = this.store.get("SELECT shots_dir FROM bot_cli_dispatches WHERE session_key=? AND bot_id=? AND status IN ('running','needs_user') ORDER BY created_at DESC,rowid DESC LIMIT 1", key, botId);
+    return row?.shots_dir ? String(row.shots_dir) : undefined;
   }
 
   /** Both turn events and reconnect recovery arrive here only after transcript verification. */
   private async finishCollection(row: Row, result: TranscriptMatch, current: () => boolean, event?: CliTurnEvent) {
     const dispatchId = String(row.id), key = String(row.session_key);
     const items = doneWhen(row).filter(isDispatchCheckItem);
-    const reply = splitShots(result.reply);
+    const reply = splitShots(result.reply, row.shots_dir ? String(row.shots_dir) : undefined);
     const [{ facts: recorded, changes }, checks, pictures] = await Promise.all([
       this.collectFacts(key, row.git_base, result.elapsedMs),
       items.length ? this.automaticChecks(key, items) : [],
-      this.pictures(key, reply.entries, Number(row.sent_at)),
+      this.pictures(row, reply.entries),
     ]);
     if (!current()) return;
-    const shots = mergeShots(storedShots(row.shots_json), pictures.shots);
     const facts = [recorded, ...(pictures.missed ? [`有 ${pictures.missed} 张截图没取到`] : [])].filter(Boolean).join(" · ");
     const failures = checks.filter((check) => check.ok === false);
     // Only a normal turn end authorizes another automatic round. Recovery may have
@@ -1885,8 +1885,9 @@ export class BotLinks {
       && this.latestEndedTeamRun(dispatchId)?.status !== "cancelled"
       && this.hub.session(key)?.state === "idle";
     let rework = failures.length && canRework() && Number(row.rework_count) < REWORK_MAX
-      ? ["自动检查未通过：", ...failures.map(({ item, detail }) => `${item} · ${detail}`), "请处理后继续。"].join("\n") + (shots.length ? SHOTS_AGAIN : "")
+      ? ["自动检查未通过：", ...failures.map(({ item, detail }) => `${item} · ${detail}`), "请处理后继续。"].join("\n")
       : "";
+    if (rework && row.shots_dir) rework = askForShots(rework, shotsReminder(String(row.shots_dir)));
     if (rework) {
       try {
         await this.hooks.inputGuard?.wait(key, { shouldAbort: () => !current() || this.hub.automationPaused() });
@@ -1902,12 +1903,15 @@ export class BotLinks {
     if (!current()) return;
     const resultText = this.formatCollectedResult(event?.reason === "error" ? event.error || reply.text || "会话执行失败" : reply.text, this.latestEndedTeamRun(dispatchId));
     const prepared = this.store.transaction(() => {
+      // Read again here: forgetting the chat meanwhile withdrew the pictures, and none may come back.
+      const now = this.store.get("SELECT shots_dir,shots_json FROM bot_cli_dispatches WHERE id=?", dispatchId);
+      const shots = now?.shots_dir && pictures.shots.length ? mergeShots(storedShots(now.shots_json), pictures.shots) : [];
       const changed = this.store.run(
         `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason=?,result_error=?,result_text=?,result_at=?,
                 checks_json=?,git_changes_json=COALESCE(?,git_changes_json),shots_json=COALESCE(?,shots_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
          WHERE id=? AND status='running' AND after_turn=? AND sent_at=? AND (bot_id=? OR group_id IS NOT NULL)`,
         event?.turn ?? null, event?.reason ?? "end", event?.error === undefined ? null : cut(event.error, CLI_LIMITS.turnError),
-        resultText, this.clock(), JSON.stringify(checks), changes ? JSON.stringify(changes) : null, pictures.shots.length ? JSON.stringify(shots) : null, this.clock(), dispatchId, row.after_turn, row.sent_at, row.bot_id,
+        resultText, this.clock(), JSON.stringify(checks), changes ? JSON.stringify(changes) : null, shots.length ? JSON.stringify(shots) : null, this.clock(), dispatchId, row.after_turn, row.sent_at, row.bot_id,
       ).changes;
       if (!changed) return null;
       for (const picture of shotIds(shots)) this.store.run("UPDATE cli_agent_images SET published=1 WHERE id=?", picture);

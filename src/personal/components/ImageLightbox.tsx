@@ -109,6 +109,8 @@ export function ImageLightbox({
 
   const safeIndex = clampIndex(index, gallery.length);
   const current = gallery[safeIndex] ?? initialGallery[0];
+  // The caption can change while the picture stays, such as 现在 once a rework starts.
+  const caption = (current?.key ? initialGallery.find((item) => item.key === current.key) : undefined)?.caption ?? current?.caption;
   const hasMultiple = !isVideo && gallery.length > 1;
   const hasPrev = hasMultiple && safeIndex > 0;
   const hasNext = hasMultiple && safeIndex < gallery.length - 1;
@@ -490,7 +492,7 @@ export function ImageLightbox({
           >
             <ChevronLeft size={18}/>
           </button>
-          <span className="image-lightbox-counter" aria-live="polite">{current?.caption ? <b>{current.caption}</b> : null}{safeIndex + 1} / {gallery.length}</span>
+          <span className="image-lightbox-counter" aria-live="polite">{caption ? <b>{caption}</b> : null}{safeIndex + 1} / {gallery.length}</span>
           <button
             ref={nextButton}
             type="button"
