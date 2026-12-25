@@ -176,7 +176,7 @@ export class JobModule {
   stopSplit(splitId: string) {
     if (!this.splitView(splitId)) throw new Error("后台任务不存在");
     // A part waiting for a device counts as history once the split is closed, so the open ones are read first.
-    const open = this.archive.parts(splitId).filter((part) => ["running", "queued", "approval", "question", "blocked"].includes(part.stage));
+    const open = this.archive.parts(splitId).filter((part) => part.archivedAt === null && ["running", "queued", "approval", "question", "blocked"].includes(part.stage));
     this.store.run("UPDATE job_splits SET stopped_at=? WHERE id=? AND merged_at IS NULL AND stopped_at IS NULL", now(), splitId);
     for (const part of open) this.stop(part.id);
     this.runtime.changed();
@@ -186,10 +186,11 @@ export class JobModule {
   closeSplits(botId: string) {
     this.store.run("UPDATE job_splits SET stopped_at=? WHERE bot_id=? AND merged_at IS NULL AND stopped_at IS NULL", now(), botId);
   }
-  /** The card message that shows this job's reports, until the merged answer has been asked for. */
-  private splitCard(job: Row) {
+  /** The card message that shows a round's report: until the merged answer has been asked for, and of a stopped split
+   * only what was already under way. A round the user starts later reports for itself. */
+  private splitCard(job: Row, task: Row) {
     return job.split_id === null ? undefined : this.store.get(`SELECT m.id FROM job_splits s JOIN agent_messages m ON m.source_key='job-split:'||s.id
-      WHERE s.id=? AND s.merged_at IS NULL`, job.split_id);
+      WHERE s.id=? AND s.merged_at IS NULL AND (s.stopped_at IS NULL OR s.stopped_at>=?)`, job.split_id, Number(task.created_at));
   }
   /**
    * Wakes the main chat once for every split whose parts have all ended, with their conclusions, so the user gets one
@@ -250,20 +251,23 @@ export class JobModule {
       this.store.run("UPDATE agent_inboxes SET read_seq=next_seq-1 WHERE bot_id=?", botId);
       // The name and instructions are public (groups, external Bots). What it was asked, what it delivered and what the
       // user liked stay on the job, are read from there for private work only, and go when the job is forgotten.
-      this.store.run("UPDATE agent_jobs SET kept_bot_id=?,brief_json=json_set(brief_json,'$.kept',?) WHERE id=?", botId, note, job.id);
+      this.store.run("UPDATE agent_jobs SET kept_bot_id=?,brief_json=json_set(brief_json,'$.kept',?,'$.keptReport',?) WHERE id=?", botId, note, view.latestReport?.id ?? "", job.id);
       this.agents.publish(creator, "system", "activity", `已留下「${name}」，以后这类事直接找它`, `job-keep:${botId}`, input.taskId ?? job.origin_task_id, null, now());
       return botId;
     });
     this.runtime.changed();
     return { botId, name };
   }
-  /** Private prompt material: what a kept helper started from, and which helpers this assistant's user kept. */
+  /** Private prompt material: what a kept helper started from, and which helpers this assistant's user kept. It says
+   * what the helper's opening message says, so it goes when that message or the job is forgotten. */
   keptMaterial(botId: string) {
     const rows = (where: string, id: string) => this.store.all(`SELECT j.title,j.brief_json,j.kept_bot_id,s.title split,b.name,
-        (SELECT r.summary FROM agent_job_reports r WHERE r.job_id=j.id AND r.state='ready' ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) summary,
+        (SELECT r.summary FROM agent_job_reports r WHERE r.id=json_extract(j.brief_json,'$.keptReport')) summary,
         (SELECT m.id FROM agent_messages m WHERE m.source_key='job-kept-page:'||j.kept_bot_id AND m.content<>'[已遗忘]') sample
       FROM agent_jobs j JOIN bots b ON b.id=j.kept_bot_id AND b.status='active' LEFT JOIN job_splits s ON s.id=j.split_id
-      WHERE ${where}=? AND j.brief_json<>'{}' ORDER BY j.created_at DESC,j.rowid DESC LIMIT 12`, id)
+      WHERE ${where}=? AND j.brief_json<>'{}'
+        AND EXISTS(SELECT 1 FROM agent_messages m WHERE m.source_key='job-kept:'||j.kept_bot_id AND m.content<>'[已遗忘]')
+      ORDER BY j.created_at DESC,j.rowid DESC LIMIT 12`, id)
       .map((row) => ({ ...row, brief: JSON.parse(String(row.brief_json)) as { part?: string; kept?: string } }) as Row & { brief: { part?: string; kept?: string } });
     const [own] = rows("j.kept_bot_id", botId), kept = rows("j.bot_id", botId);
     return [
@@ -409,7 +413,7 @@ export class JobModule {
       else if (!existing) this.writeReport(job, taskId, { state: "ready", summary: clip(String(task.result_summary || "已完成"), SUMMARY_LIMIT), detail: this.autoDetail(taskId) }, true);
       const report = this.store.get("SELECT * FROM agent_job_reports WHERE task_id=?", taskId)!;
       const state = String(report.state);
-      const card = state === "question" ? undefined : this.splitCard(job);
+      const card = state === "question" ? undefined : this.splitCard(job, task);
       if (card) {
         // The split's card shows this result and the main chat answers for all parts, so no message of its own.
         this.store.run("UPDATE agent_job_reports SET message_id=? WHERE id=?", card.id, report.id);

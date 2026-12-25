@@ -199,6 +199,33 @@ describe('Background jobs in disposable Core fixtures', () => {
     expect(chat(app, kept.botId).every(message => message.content === '[已遗忘]')).toBe(true);
   }, 60_000);
 
+  it('withdraws private kept material when the helper forgets its opening message', async () => {
+    const f = await fixture(), { app, bot, model } = f;
+    await model.lane('整理', tool('ready', { action: 'job.report', state: 'ready', summary: '好了' }), say('好了'));
+    model.main.scripts.push(tool('start', { action: 'job.start', title: '整理' }), say('交给后台'));
+    app.agents.send(bot, '整理一下', 'withdraw-input');
+    await wait(() => app.jobs.list()[0]?.stage === 'done' && idle(app), () => app);
+    const kept = app.jobs.keep({ jobId: app.jobs.list()[0].id, note: '字要大' });
+    expect(app.jobs.keptMaterial(kept.botId)).toContain('字要大');
+    const plan = app.runtime.memory.privacy.preview(kept.botId, { query: '字要大' });
+    app.runtime.memory.forget(kept.botId, { query: '字要大' }, plan.revision);
+    expect(app.jobs.keptMaterial(kept.botId)).toBe('');
+    expect(app.jobs.keptMaterial(bot)).not.toContain('字要大');
+    expect(String(jobRow(app, app.jobs.list()[0].id).brief_json)).not.toContain('字要大');
+  }, 60_000);
+
+  it('stops a part that waits for a device when everything is stopped', async () => {
+    const f = await fixture(), { app, bot, model } = f, held = f.gate();
+    await model.lane('一个数', tool('waits', { action: 'job.report', state: 'blocked', summary: '电脑被占用', waitingFor: 'resource:mac:computer' }), say('先等'));
+    await model.lane('七天', say('还在做', held));
+    model.main.scripts.push(tool('split', { action: 'job.split', title: '每周回顾两版', parts }), say('分两份同时画'));
+    app.agents.send(bot, '给每周回顾画两版', 'stop-waiting');
+    await wait(() => splits(app).length === 1 && app.jobs.splitView(String(splits(app)[0].id))!.parts.map(part => part.stage).join() === 'blocked,running', () => app);
+    app.agents.stopAll(bot);
+    await wait(() => idle(app), () => app);
+    expect(app.store.all('SELECT stopped_at FROM agent_jobs').every(job => job.stopped_at !== null)).toBe(true);
+  }, 60_000);
+
   it('gives a kept helper the approval mode of its creator', async () => {
     const f = await fixture(), { app, bot, model } = f;
     await model.lane('整理', tool('ready', { action: 'job.report', state: 'ready', summary: '好了' }), say('好了'));

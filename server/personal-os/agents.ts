@@ -672,8 +672,10 @@ export class AgentModule {
     this.store.run("UPDATE agent_topic_inputs SET status='cancelled' WHERE bot_id=? AND status='pending'",botId);
     this.store.run("UPDATE routine_occurrences SET status='cancelled',reason=?,retry_at=NULL,finished_at=? WHERE status='retrying' AND routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)", reason, now(), botId);
     // Finished jobs keep their outcome; only open ones (running, waiting for an answer, blocked...) are stopped.
+    // Read before their split closes: a part waiting for a device counts as history from then on.
+    const open = this.jobs?.openFor(botId) ?? [];
     this.jobs?.closeSplits(botId);
-    for (const job of this.jobs?.openFor(botId) ?? []) this.jobs?.stop(job.id, reason);
+    for (const job of open) this.jobs?.stop(job.id, reason);
     for (const task of this.store.all("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL ORDER BY created_at", botId)) this.runtime.cancel(String(task.id), reason);
     this.runtime.changed();
     return { stopped: true };

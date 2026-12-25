@@ -377,9 +377,10 @@ export class TaskRuntime {
     signal?: AbortSignal;
   }) => Promise<Record<string, unknown>>;
   isExternalTask(taskId: string) { return !!this.externalChannel?.(taskId); }
-  /** An external Bot's message to a local assistant is filed like the owner's own; its input ID tells them apart. */
+  /** An external Bot's message to a local assistant is filed like the owner's own; its input ID tells them apart, for
+   * the jobs and delegations it led to as well. */
   private fromExternalBot(taskId: string) {
-    return !!this.store.get("SELECT 1 FROM conversation_inputs WHERE task_id=? AND client_message_id LIKE 'ext-bot:%' LIMIT 1", this.taskRoot(taskId));
+    return !!channelOrigin(this.store, taskId, id => this.store.get("SELECT 1 found FROM conversation_inputs WHERE task_id=? AND client_message_id LIKE 'ext-bot:%' LIMIT 1", id));
   }
   /** What the owner's kept helpers know from the job they were kept from; see JobModule.keptMaterial. */
   keptPrompt?: (botId: string) => string;
