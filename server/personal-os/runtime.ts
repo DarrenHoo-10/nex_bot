@@ -32,7 +32,7 @@ import { computerReads, isDeviceRead } from "./computer.ts";
 import { retentionKey } from "./call-retention.ts";
 import { tokens } from './assistant-model.ts';
 import { Episodes } from './episodes.ts';
-import { publicItem, publicTopic, taskAudience, taskGroup, type Audience } from './memory-scope.ts';
+import { documentWrittenInPublic, publicTopic, taskAudience, taskGroup, type Audience } from './memory-scope.ts';
 import { memoryId } from './memory-delete.ts';
 import {
   findMemories,
@@ -1731,7 +1731,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   private assertDocumentEditable(call: Row, documentId: string) {
     if (taskAudience(this.store, call.task_id) !== "public") return;
     const document = this.store.get("SELECT id,source_json FROM memory_documents WHERE id=?", documentId);
-    if (document && !publicItem(this.store, "document", document)) throw new Error("群聊中不能修改主人的文档，请主人在私聊或 NexBot 里处理");
+    if (document && !documentWrittenInPublic(this.store, document)) throw new Error("群聊中不能修改主人的文档，请主人在私聊或 NexBot 里处理");
   }
   assertTopicTool(taskId: string, action: string, args: Record<string,unknown>) {
     if ((action === "cli.start" || action === "cli.send") && args.team && publicTopic(this.store, taskId)) {
