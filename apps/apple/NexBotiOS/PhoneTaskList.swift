@@ -127,6 +127,18 @@ struct PhoneTaskList: View {
                let current = rows.decisionDispatches[live.id] {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        let waiting = nav.inbox.items.first { $0.id == live.id }
+                        if let source = waiting?.dispatchSource(workspace) {
+                            HStack(spacing: 10) {
+                                workspace.avatar(of: source.bot, size: 34, animated: false)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(source.bot.name).font(.subheadline.weight(.semibold))
+                                    if !source.title.isEmpty && current.question != nil {
+                                        Text(source.title).font(.footnote).foregroundStyle(Theme.muted)
+                                    }
+                                }.lineLimit(1)
+                            }
+                        }
                         WaitingHeading(title: current.question ?? current.title)
                         dispatchDetails(current)
                         ForEach(rows.linkedRuns[current.id] ?? []) { linkedRun($0) }
@@ -138,14 +150,21 @@ struct PhoneTaskList: View {
                                 if !Task.isCancelled { armedDecision = current }
                             }
                         WaitingLinks {
-                            if let value = nav.inbox.items.first(where: { $0.id == live.id }), model.waitingReady {
+                            if let value = waiting, model.waitingReady {
                                 Button("稍后") {
                                     guard nav.inbox.items.contains(value) else { return }
                                     nav.inbox.deferItem(value)
                                     decision = nil
                                 }
                             }
-                            Button("打开会话") { decision = nil; open(live.sessionKey) }
+                            if let waiting, waiting.dispatchSource(workspace) != nil {
+                                Button("打开对话") {
+                                    decision = nil
+                                    if !nav.openWaitingDispatch(waiting) { open(live.sessionKey) }
+                                }
+                            } else {
+                                Button("打开会话") { decision = nil; open(live.sessionKey) }
+                            }
                         }
                     }.padding(18)
                 }
@@ -160,7 +179,9 @@ struct PhoneTaskList: View {
 
     private func compactRow(_ row: CliBoardWaitingItem, dispatch: CliBoardDispatch?) -> some View {
         let live = nav.inbox.items.first { $0.id == row.id }
+        let source = live?.dispatchSource(workspace)
         let name = live?.name(model, workspace) ?? row.sessionTitle
+        let title = source?.title ?? ""
         return Button {
             if let live, live.board.decision != nil, model.waitingReady {
                 nav.inbox.show(live, nav: nav, fromBoard: open)
@@ -169,7 +190,7 @@ struct PhoneTaskList: View {
             else { open(row.sessionKey) }
         } label: {
             PhoneWaitingRow(name: name, time: CliBoard.relativeTime(row.since, now: PhoneWaitingInbox.now),
-                            line: live?.line ?? row.text, failed: row.kind == .error)
+                            line: title.isEmpty ? live?.line ?? row.text : title, failed: row.kind == .error, bot: source?.bot)
         }
         .chatPress(.row)
         .focused($keyboardRow, equals: row.id)

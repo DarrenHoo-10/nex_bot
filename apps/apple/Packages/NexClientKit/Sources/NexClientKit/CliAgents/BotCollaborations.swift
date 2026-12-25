@@ -264,7 +264,13 @@ public extension CliRequest {
     /// Set before selecting the chat, consumed after its first page is laid out.
     public var jump: BotCollaboration?
     public enum Submission: Sendable, Equatable {
-        case chosen(String), conflict, failure(String)
+        case chosen(String), conflict(String), failure(String)
+
+        static func conflictResponse(_ problem: CoreError) -> Self {
+            let message = problem.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            // CoreClient uses the generic HTTP status text when no displayable detail arrived.
+            return .conflict(message.isEmpty || message == CoreError.statusText(409) ? "已经答过了" : message)
+        }
     }
     public private(set) var submissions: [BotCollaboration.Question.Key: Submission] = [:]
     public private(set) var lastConflict: BotCollaboration.Question.Key?
@@ -336,7 +342,7 @@ public extension CliRequest {
         let text = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
         if case .chosen = submissions[question.key] { return false }
-        if submissions[question.key] == .conflict { return false }
+        if case .conflict = submissions[question.key] { return false }
         let scope = byID[question.dispatchID]?.scope ?? .bot("")
         submissions[question.key] = .chosen(text)
         do {
@@ -349,7 +355,7 @@ public extension CliRequest {
                 submissions[question.key] = .failure(problem.message)
                 return false
             }
-            submissions[question.key] = .conflict
+            submissions[question.key] = .conflictResponse(problem)
             lastConflict = question.key
         }
         // A GET already on the wire may still contain the old question.
@@ -358,7 +364,8 @@ public extension CliRequest {
             if loading?.task == prior.task { loading = nil }
         }
         await load(scope, client: client)
-        return submissions[question.key] != .conflict
+        if case .conflict = submissions[question.key] { return false }
+        return true
     }
 
     public func stop(_ item: BotCollaboration, client: CoreClient) async throws {

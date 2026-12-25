@@ -129,6 +129,8 @@ final class BotCollaborationsTests: XCTestCase {
         let view = CliAttentionView(key: "dev:agy:w", phase: .decide, rank: 11, counted: true, since: 900, dispatch: dispatch)
         let item = try XCTUnwrap(WaitingItem(view))
         XCTAssertTrue(item.canHandleInline)
+        XCTAssertEqual(item.dispatchBotID, "b")
+        XCTAssertEqual(item.dispatchTitle, "限流")
         let row = #"{"id":"decide:d","sessionKey":"dev:agy:w","kind":"decide","text":"断开时？","dispatchId":"d",\#(choices)}"#
         let board = try JSONDecoder().decode(CliBoardWaitingItem.self, from: Data(row.utf8))
         XCTAssertEqual(board.decision, item.board.decision)
@@ -137,6 +139,21 @@ final class BotCollaborationsTests: XCTestCase {
         var legacy = view
         legacy.dispatch?.questionId = nil
         XCTAssertEqual(WaitingItem(legacy)?.canHandleInline, false)
+    }
+
+    func testDecisionConflictKeepsCoreExplanation() throws {
+        for message in ["已经答过了", "问题已经更新，请看最新的", "这段对话已经结束，请直接在对话里回复"] {
+            let body = try JSONEncoder().encode(["error": message])
+            let problem = CoreClient.httpError(status: 409, data: body)
+            XCTAssertEqual(BotCollaborationFeed.Submission.conflictResponse(problem), .conflict(message))
+        }
+        let missing = CoreClient.httpError(status: 409, data: Data())
+        XCTAssertEqual(BotCollaborationFeed.Submission.conflictResponse(missing), .conflict("已经答过了"))
+    }
+
+    func testDispatchStatusLabels() {
+        XCTAssertEqual(ToolLabels.label(for: "cli.status"), "查看派活进度")
+        XCTAssertEqual(ToolLabels.phrase(for: "cli.status"), "正在查看派活进度")
     }
 
     func testTeamRolesAreReadButNotSentWithTargets() throws {

@@ -1,16 +1,23 @@
 import SwiftUI
+import NexClientKit
 
 struct PhoneWaitingRow: View {
     let name: String
     let time: String
     let line: String
     let failed: Bool
+    var bot: Bot? = nil
+    @Environment(WorkspaceStore.self) private var workspace
     @ScaledMetric private var scale: CGFloat = 1
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Circle().fill(failed ? Theme.danger : Theme.approval)
-                .frame(width: 8, height: 8).padding(.top, 6 * scale)
+            if let bot {
+                workspace.avatar(of: bot, size: 38, animated: false).accessibilityHidden(true)
+            } else {
+                Circle().fill(failed ? Theme.danger : Theme.approval)
+                    .frame(width: 8, height: 8).padding(.top, 6 * scale)
+            }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(verbatim: name).font(Theme.font(15 * scale, weight: .medium)).foregroundStyle(Theme.ink)

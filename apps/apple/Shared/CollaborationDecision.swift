@@ -62,8 +62,8 @@ struct CollaborationDecision: View {
             switch submission {
             case .chosen(let text):
                 CollaborationAnswer(text: text)
-            case .conflict:
-                Text("已经答过了").foregroundStyle(Theme.muted)
+            case .conflict(let message):
+                Text(message).foregroundStyle(Theme.muted)
             default:
                 Text(question.text).font(Theme.font(15 * scale, weight: .semibold)).foregroundStyle(Theme.foreground)
                     .fixedSize(horizontal: false, vertical: true)
