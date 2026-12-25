@@ -226,11 +226,7 @@ struct NativeGroupPanel: View {
                     try Task.checkCancellation()
                     if history != page {
                         history = page
-                        if answer == .everyone && !page.group.canDiscuss {
-                            // Keep the choice visible for a nonempty draft. Sending must fail
-                            // explicitly instead of silently changing a discussion into a reply.
-                            if draft.isEmpty && attachments.isEmpty { answer = .automatic }
-                        }
+                        answer = answer.resolved(canDiscuss: page.canDiscuss)
                         expandedRounds.formIntersection(page.activeRounds().map(\.id))
                     }
                     if !outgoing.isEmpty {
@@ -709,7 +705,7 @@ struct NativeGroupPanel: View {
                                 .buttonStyle(.plain).accessibilityLabel("提及成员")
                         }
                         Spacer(minLength: 0)
-                        if !roster.isEmpty { answerMenu(roster, group: page.group) }
+                        if !roster.isEmpty { answerMenu(roster, page: page).id(page.canDiscuss) }
                         DictationButton(controller: dictation, client: workspace.client, draft: dictationDraft, disabled: busy, onSend: send) { errorText = $0 }.id(groupID)
                         ComposerSendButton(mode: empty && !open.isEmpty ? .stop : canSend ? .ready : .disabled) {
                             if empty { stopAll(open) } else { send() }
@@ -808,18 +804,18 @@ struct NativeGroupPanel: View {
         return answer.plan(members: roster.map(\.id), lead: group.leadId, written: written, quoted: reply?.senderId)
     }
 
-    private func answerMenu(_ roster: [Bot], group: NativeGroup) -> some View {
-        let plan = plan(roster, group: group)
+    private func answerMenu(_ roster: [Bot], page: NativeGroupHistory) -> some View {
+        let plan = plan(roster, group: page.group)
         let everyone = plan.discuss == .opinion
         let all = everyone && plan.mentions.isEmpty
         let ids = all ? roster.map(\.id) : plan.responders
         let label = all ? "大家都说说" : ids.isEmpty ? "谁来答" :
             (ids.count > 2 ? "\(ids.count) 位成员" : ids.map(name).joined(separator: "、")) + (everyone ? "各说一条" : "来答")
         return Menu {
-            if group.canDiscuss, roster.count >= 2, let lead = group.leadId, roster.contains(where: { $0.id == lead }) {
+            if page.canDiscuss {
                 Toggle(isOn: choice(.everyone, selected: everyone)) {
                     Text("大家都说说")
-                    Text("各说一条，\(name(lead))收尾")
+                    Text("各说一条，\(bot(page.group.leadId)?.name ?? "负责 Bot")收尾")
                 }
             }
             ForEach(roster) { member in
@@ -849,7 +845,8 @@ struct NativeGroupPanel: View {
 
     private func choice(_ value: GroupAnswer, selected: Bool) -> Binding<Bool> {
         Binding(get: { selected }, set: { _ in
-            answer = value
+            // An open native menu can deliver a selection from an older snapshot.
+            answer = value.resolved(canDiscuss: history?.canDiscuss == true)
             reply = nil
             composerFocused = true
         })
@@ -901,7 +898,7 @@ struct NativeGroupPanel: View {
         let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty || !attachments.isEmpty else { return }
         let plan = plan(roster, group: group)
-        if plan.discuss != nil && (!group.canDiscuss || roster.count < 2 || bot(group.leadId) == nil) {
+        if plan.discuss != nil && history?.canDiscuss != true {
             errorText = "当前群无法讨论，请重新选择谁来答"
             return
         }
@@ -933,6 +930,12 @@ struct NativeGroupPanel: View {
         let previous = delivering
         delivering = Task {
             await previous?.value
+            if item.message.discuss != nil && history?.canDiscuss != true {
+                if let index = outgoing.firstIndex(where: { $0.id == item.id }) {
+                    outgoing[index].error = "当前群无法讨论"
+                }
+                return
+            }
             do {
                 let ack = try await groupRequest(workspace, "send", item.fields, as: NativeGroupAck.self)
                 if let index = outgoing.firstIndex(where: { $0.id == item.id }) { outgoing[index].sentID = ack.id }
@@ -945,10 +948,6 @@ struct NativeGroupPanel: View {
 
     private func retry(_ item: Outgoing) {
         guard let index = outgoing.firstIndex(where: { $0.id == item.id }) else { return }
-        if item.message.discuss != nil && history?.group.canDiscuss != true {
-            errorText = "当前群无法讨论"
-            return
-        }
         outgoing[index].error = nil
         deliver(outgoing[index])
     }

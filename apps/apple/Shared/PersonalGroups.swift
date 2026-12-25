@@ -303,7 +303,7 @@ struct NativeGroupEditor: View {
                     GroupMemberRosterRow(
                         bot: bot,
                         angles: $angles,
-                        canEditAngle: group?.rules.supportsDiscussion ?? true,
+                        canEditAngle: group?.rules.supportsAngles ?? true,
                         appearance: .of(bot, firstID: workspace.firstCreatedBotID),
                         selected: members.contains(bot.id),
                         isLead: lead == bot.id,

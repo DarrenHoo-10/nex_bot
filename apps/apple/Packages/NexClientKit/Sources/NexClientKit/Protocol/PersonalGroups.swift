@@ -16,8 +16,7 @@ public struct NativeGroupRules: Decodable, Equatable, Sendable {
         case rawAngles = "angles"
     }
 
-    /// A capable Core includes an empty object even when no member has an override.
-    public var supportsDiscussion: Bool { rawAngles?.objectValue != nil }
+    public var supportsAngles: Bool { rawAngles?.objectValue != nil }
     public var angles: [String: String] {
         rawAngles?.objectValue?.compactMapValues { value in
             guard case .string(let angle) = value else { return nil }
@@ -60,10 +59,6 @@ public struct NativeGroup: Decodable, Identifiable, Equatable, Sendable {
     public let version, readSeq, unread: Int
     public let archived, inheritsRules: Bool
     public let leadId: String?
-
-    public var canDiscuss: Bool {
-        !archived && rules.supportsDiscussion && memberIds.count >= 2 && leadId.map(memberIds.contains) == true
-    }
 }
 
 public struct NativeGroupFile: Decodable, Identifiable, Equatable, Sendable {
@@ -139,17 +134,26 @@ public struct NativeGroupHistory: Decodable, Equatable, Sendable {
     public let deliveries: [NativeGroupDelivery]
     public let manualOnly, hasMore: Bool
     public let dispatchConsent: NativeGroupConsent?
+    private let rawCanDiscuss: JSONValue?
+
+    private enum CodingKeys: String, CodingKey {
+        case group, messages, deliveries, manualOnly, hasMore, dispatchConsent
+        case rawCanDiscuss = "canDiscuss"
+    }
+
+    /// Only an explicit true enables discussion. Older Cores omit this field.
+    public var canDiscuss: Bool { rawCanDiscuss == .bool(true) }
 
     /// Require the opening message as well as the summary. A partial page must never
     /// offer another round on a second summary whose opening has scrolled out.
     public func latestSummary() -> (id: String, canRespond: Bool)? {
-        guard !group.archived, group.rules.supportsDiscussion,
+        guard !group.archived,
               let summary = messages.last(where: { $0.part == .summary }),
               let root = summary.rootId,
               let owner = messages.last(where: { $0.senderId == nil }),
               owner.rootId == root, owner.seq < summary.seq, let kind = owner.discuss,
               !deliveries.contains(where: { $0.rootId == root && $0.open }) else { return nil }
-        return (summary.id, kind == .opinion && group.canDiscuss)
+        return (summary.id, kind == .opinion && canDiscuss)
     }
 
     public struct Round: Identifiable, Sendable {
@@ -172,6 +176,10 @@ public struct NativeGroupHistory: Decodable, Equatable, Sendable {
 
 public enum GroupAnswer: Hashable, Sendable {
     case automatic, everyone, member(String)
+
+    public func resolved(canDiscuss: Bool) -> Self {
+        self == .everyone && !canDiscuss ? .automatic : self
+    }
 
     public struct Plan: Equatable, Sendable {
         public let responders: [String]
