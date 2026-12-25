@@ -120,10 +120,13 @@ export function taskGroup(store: CoreStore, taskId: unknown): ChatGroup | undefi
   } catch { /* no usable source: not a group */ }
 }
 
-/** Whether the owner opened a document to a group. Read live, so a grant and its removal count from the next request. */
-export function documentShared(store: CoreStore, documentId: string, group: ChatGroup): boolean {
-  return !!store.get(`SELECT 1 AS ok FROM memory_document_shares s JOIN memory_documents d ON d.id=s.document_id
-    WHERE s.document_id=? AND s.channel=? AND s.app_id=? AND s.chat_id=? AND d.status='active'`, documentId, group.channel, group.appId, group.chatId);
+/** Whether a document's access_level permits group-chat access (L1 public & L2 internal; L3 is owner-only). */
+export function documentGroupAccessible(store: CoreStore, row: Row): boolean {
+  const inline = typeof row.access_level === 'string' ? row.access_level : undefined;
+  const level = inline ?? String(
+    store.get("SELECT access_level FROM memory_documents WHERE id=? AND status='active'", String(row.id ?? ''))?.access_level ?? 'L3',
+  );
+  return level === 'L1' || level === 'L2';
 }
 
 /** Whether a memory source (a message id, or `episode:<id>`) was said in a public conversation. */
@@ -140,18 +143,20 @@ const refsOf = (row: Row): string[] => {
   try { const refs = JSON.parse(String(row.refs_json)) as Array<{ id?: unknown }>; return Array.isArray(refs) ? refs.map((ref) => String(ref?.id ?? '')) : []; } catch { return []; }
 };
 
-/** Whether a pool row ('memory', 'episode' or 'document') may be shown in a public task; `group` also admits what the owner opened to it. */
-export function publicItem(store: CoreStore, kind: string, row: Row, group?: ChatGroup): boolean {
+/** Whether a document was originally written while working for a public topic (group chat). */
+export function documentWrittenInPublic(store: CoreStore, row: Row): boolean {
+  let call: unknown;
+  try { call = (JSON.parse(String(row.source_json ?? '{}')) as { callId?: unknown }).callId; } catch { return false; }
+  if (typeof call !== 'string' || !call) return false;
+  // A changing native group membership must never reclassify old private documents as public sources.
+  return !!publicTopic(store, store.get('SELECT task_id FROM tool_calls WHERE id=?', call)?.task_id);
+}
+
+/** Whether a pool row ('memory', 'episode' or 'document') may be shown in a public task (L1/L2 documents are open to groups; L3 is owner-only). */
+export function publicItem(store: CoreStore, kind: string, row: Row, _group?: ChatGroup): boolean {
   if (kind === 'memory') { const refs = refsOf(row); return refs.length > 0 && refs.every((ref) => !!ref && publicSource(store, ref)); }
   if (kind === 'episode') return conversationAudience(store, row.conversation_id) === 'public';
-  if (kind === 'document') {
-    if (group && documentShared(store, String(row.id ?? ''), group)) return true;
-    let call: unknown;
-    try { call = (JSON.parse(String(row.source_json ?? '{}')) as { callId?: unknown }).callId; } catch { return false; }
-    if (typeof call !== 'string' || !call) return false;
-    // A changing native group membership must never reclassify old private documents as public sources.
-    return !!publicTopic(store, store.get('SELECT task_id FROM tool_calls WHERE id=?', call)?.task_id);
-  }
+  if (kind === 'document') return documentGroupAccessible(store, row);
   return false;
 }
 

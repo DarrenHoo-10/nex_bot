@@ -13,7 +13,7 @@ import type { AgentModule } from "../agents.ts";
 import type { TaskRuntime } from "../runtime.ts";
 import type { Vault } from "../vault.ts";
 import { connectorAccess } from "../connectors.ts";
-import { groupDocuments, setDocumentShare, SHARE_TOOL, shareLabel } from "../memory-shares.ts";
+import { shareLabel } from "../memory-shares.ts";
 import { feishuOrigins, FeishuApi, FeishuApiError, missingScope, type Brand, type UserTokenGrant } from "./api.ts";
 import { wsTransportFactory, type FeishuTransport, type TransportFactory, type RegisterAppFn, normalizeFeishuEvent } from "./transport.ts";
 import { feishuTools, parseToolCall, queryString } from "./tools.ts";
@@ -878,7 +878,7 @@ export class FeishuModule {
       const value = this.manageDelivery(call,params);
       return { text: JSON.stringify(value), images: [] };
     }
-    if (["feishu_send", "feishu_react", "feishu_sticker", "feishu_silence", "feishu_sticker_manage", "feishu_group_config", SHARE_TOOL].includes(String(args.tool ?? ""))) {
+    if (["feishu_send", "feishu_react", "feishu_sticker", "feishu_silence", "feishu_sticker_manage", "feishu_group_config"].includes(String(args.tool ?? ""))) {
       return await this.executeInteractiveTool(call, args, row, authorize);
     }
     let request: ReturnType<typeof parseToolCall>;
@@ -1217,7 +1217,6 @@ export class FeishuModule {
       this.store.run("DELETE FROM personal_feishu_messages WHERE app_id=?", row.app_id);
       this.store.run("DELETE FROM personal_feishu_outbound WHERE app_id=?", row.app_id);
       this.store.run("DELETE FROM feishu_group_settings WHERE app_id=?", row.app_id);
-      this.store.run("DELETE FROM memory_document_shares WHERE channel='feishu' AND app_id=?", row.app_id);
       this.store.run("DELETE FROM feishu_users WHERE app_id=?", row.app_id);
       this.store.run("DELETE FROM feishu_chat_history WHERE app_id=?", row.app_id);
       this.store.run("DELETE FROM feishu_jev_decisions WHERE app_id=?", row.app_id);
@@ -2685,18 +2684,6 @@ export class FeishuModule {
         return { text: JSON.stringify({ ok: true, group: saved }), images: [] };
       }
       return { text: JSON.stringify({ error: "未知群配置操作" }), images: [], isError: true };
-    }
-
-    if (tool === SHARE_TOOL) {
-      requireOwnerPrivate();
-      const op = String(params.operation ?? "");
-      if (op === "list") return { text: JSON.stringify({ groups: groupDocuments(this.store, appId) }), images: [] };
-      if (op === "share" || op === "unshare") {
-        setDocumentShare(this.store, { documentId: params.document_id, appId, chatId: params.chat_id, shared: op === "share" }, "feishu");
-        this.changed();
-        return { text: JSON.stringify({ ok: true, groups: groupDocuments(this.store, appId) }), images: [] };
-      }
-      return { text: JSON.stringify({ error: "未知文档授权操作" }), images: [], isError: true };
     }
 
     // Current-chat interactive tools (feishu_send / feishu_react / feishu_sticker / feishu_silence)

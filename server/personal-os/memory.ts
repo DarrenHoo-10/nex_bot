@@ -4,6 +4,8 @@ import { MemoryPrivacy, type ForgetPlan } from "./memory-privacy.ts";
 import { AssistantMemory } from './assistant-memory.ts';
 import { reviewDeletionSources } from './deleted-message-sources.ts';
 import { documentVisibleSql, dropVectors, lexicalHits, sourceRow } from './retrieval-index.ts';
+import { dropDocumentChunksTx, syncDocumentChunksTx } from './document-chunks.ts';
+import { defaultAccessLevelForDocument, parseDocumentAccessLevel } from './document-access.ts';
 import { CoreMemory } from './core-memory.ts';
 import { invalidateTaskRecalls } from './recall-schema.ts';
 import type { Retrieval, RetrievalResult } from './retrieval.ts';
@@ -31,10 +33,10 @@ export class MemoryModule {
     this.personal.reviewDeletionSources = (job,signal) => reviewDeletionSources(this,job,signal);
   }
   list(_botId: string): Row[] {
-    return this.store.all(`SELECT d.id,d.title,d.scope,d.bot_id,d.version,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status='active' AND ${documentVisibleSql('d')} ORDER BY d.updated_at DESC LIMIT 50`, this.store.workspace, this.store.owner);
+    return this.store.all(`SELECT d.id,d.title,d.scope,d.bot_id,d.version,d.access_level,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status='active' AND ${documentVisibleSql('d')} ORDER BY d.updated_at DESC LIMIT 50`, this.store.workspace, this.store.owner);
   }
   read(_botId: string, documentId: string) {
-    const row = this.store.get(`SELECT d.id,d.title,d.scope,d.bot_id,d.version,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status='active' AND ${documentVisibleSql('d')}`, documentId, this.store.workspace, this.store.owner);
+    const row = this.store.get(`SELECT d.id,d.title,d.scope,d.bot_id,d.version,d.access_level,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status='active' AND ${documentVisibleSql('d')}`, documentId, this.store.workspace, this.store.owner);
     if (!row) throw new Error("记忆不存在");
     return row;
   }
@@ -150,12 +152,22 @@ export class MemoryModule {
         ...(generatedBy ? { generatedBy } : {}),
         ...(origin ? { origin } : {}),
       });
-      if (!old) this.store.insert("memory_documents", { id: documentId, ...this.store.scope(), scope, bot_id: scope === "bot" ? botId : null, title, storage_key: storageKey, content_hash: contentHash, source_json: source, status: "active", created_at: now(), updated_at: now() });
+      const explicitLevel = data.accessLevel !== undefined ? parseDocumentAccessLevel(data.accessLevel) : undefined;
+      if (data.accessLevel !== undefined && !explicitLevel) throw new Error("权限级别无效，请使用 L1、L2 或 L3");
+      const accessLevel = explicitLevel ?? defaultAccessLevelForDocument({
+        id: documentId,
+        title,
+        content,
+        isDecisionDoc: origin === "nexagent-decisions",
+        sourceJson: source,
+      });
+      if (!old) this.store.insert("memory_documents", { id: documentId, ...this.store.scope(), scope, bot_id: scope === "bot" ? botId : null, title, storage_key: storageKey, content_hash: contentHash, source_json: source, access_level: accessLevel, status: "active", created_at: now(), updated_at: now() });
       else this.store.run("UPDATE memory_documents SET title=?,content_hash=?,source_json=?,updated_at=?,version=version+1 WHERE id=? AND version=?", title, contentHash, source, now(), documentId, expectedVersion);
       this.store.run("INSERT INTO memory_content VALUES(?,?) ON CONFLICT(document_id) DO UPDATE SET content=excluded.content", documentId, content);
       this.store.run("DELETE FROM memory_search WHERE document_id=?", documentId);
       this.store.run("INSERT INTO memory_search(document_id,title,content) VALUES(?,?,?)", documentId, title, content);
       dropVectors(this.store, "document", documentId);
+      syncDocumentChunksTx(this.store, documentId, content);
       const result = { documentId, version: expectedVersion + 1, saved: true };
       this.store.insert("memory_document_versions", { document_id: documentId, version: result.version, title, content, content_hash: contentHash });
       if (old?.book_id) this.kb.syncBookAfterDocumentChange(String(old.book_id), documentId, false);
@@ -173,6 +185,7 @@ export class MemoryModule {
       if (this.store.run("UPDATE memory_documents SET status='deleted',version=version+1,updated_at=? WHERE id=? AND version=? AND status='active'", now(), documentId, expectedVersion).changes !== 1) throw new Error("记忆版本已变化");
       this.store.run("DELETE FROM memory_search WHERE document_id=?", documentId);
       dropVectors(this.store, "document", documentId);
+      dropDocumentChunksTx(this.store, documentId);
       this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", documentId);
       this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", documentId);
       if (existing?.book_id) this.kb.syncBookAfterDocumentChange(String(existing.book_id), documentId, true);

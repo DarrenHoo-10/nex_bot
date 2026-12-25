@@ -31,11 +31,12 @@ import { validateAskChoice, validateAskConnect } from "./task-asks.ts";
 import { matchApprovalRule } from "./approval-rules.ts";
 import { avatarRequest } from "./user-avatar.ts";
 import { shareNeedsConfirmation } from "./memory-shares.ts";
+import { parseDocumentAccessLevel } from "./document-access.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
 const skillMutationActions = ["skill.create", "skill.update", "skill.delete"] as const;
 export const isSkillMutation = (action: string) => skillMutationActions.some(name => name === action);
-export const actions = [...groupActions, "memory.find", "memory.open", "memory.source", "memory.save", "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "user.avatar", "cli.list", "cli.status", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
+export const actions = [...groupActions, "memory.find", "memory.open", "memory.source", "memory.save", "memory.access", "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "user.avatar", "cli.list", "cli.status", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
 export const basicActions = [...actions];
 export function policyTools(_policy: Row): string[] {
   return [...new Set([...actions, ...universalActions])];
@@ -86,7 +87,14 @@ export function normalizeMemoryAction(rawArgs: Record<string, unknown>): Record<
     if (rawRef.startsWith("message:") || rawRef.startsWith("entry:")) throw new Error("这是原文或运行记录标识，请改用 memory.source(ref) 查看原话");
     if (rawRef.startsWith("project:")) throw new Error("按项目查找请改用 memory.find(query, project)");
     if (/\s/.test(rawRef)) throw new Error("memory.open 只接受单条标识（memory:<id>、episode:<id> 或 id）；按问题查找请改用 memory.find(query)");
-    return { action: "memory.read", documentId: rawRef };
+    const sliceArgs: Record<string, unknown> = {};
+    if (typeof rawArgs.toc === "boolean") sliceArgs.toc = rawArgs.toc;
+    if (typeof rawArgs.section === "string" && rawArgs.section.trim()) sliceArgs.section = rawArgs.section.trim().slice(0, 200);
+    else if (typeof rawArgs.section === "number" && Number.isSafeInteger(rawArgs.section) && rawArgs.section > 0) sliceArgs.section = rawArgs.section;
+    if (typeof rawArgs.chunk === "number" && Number.isSafeInteger(rawArgs.chunk) && rawArgs.chunk > 0) sliceArgs.chunk = rawArgs.chunk;
+    if (typeof rawArgs.startLine === "number" && Number.isSafeInteger(rawArgs.startLine) && rawArgs.startLine > 0) sliceArgs.startLine = rawArgs.startLine;
+    if (typeof rawArgs.endLine === "number" && Number.isSafeInteger(rawArgs.endLine) && rawArgs.endLine > 0) sliceArgs.endLine = rawArgs.endLine;
+    return { action: "memory.read", documentId: rawRef, ...sliceArgs };
   }
   if (action === "memory.source") {
     if (rawArgs.ref === undefined || rawArgs.ref === null || (typeof rawArgs.ref === "string" && !rawArgs.ref.trim())) {
@@ -127,7 +135,23 @@ export function normalizeMemoryAction(rawArgs: Record<string, unknown>): Record<
       ...(documentId !== undefined ? { documentId } : {}),
       ...(rawArgs.expectedVersion !== undefined ? { expectedVersion: rawArgs.expectedVersion } : {}),
       ...(rawArgs.scope !== undefined ? { scope: rawArgs.scope } : {}),
+      ...(rawArgs.accessLevel !== undefined ? { accessLevel: rawArgs.accessLevel } : {}),
+      ...(rawArgs.level !== undefined && rawArgs.accessLevel === undefined ? { accessLevel: rawArgs.level } : {}),
     };
+  }
+  if (action === "memory.access") {
+    const rawRef = rawArgs.ref !== undefined ? rawArgs.ref : rawArgs.documentId;
+    if (rawRef === undefined || rawRef === null || (typeof rawRef === "string" && !rawRef.trim())) {
+      throw new Error("memory.access 需要提供 ref（文档标识 memory:<id> 或 id）");
+    }
+    const trimmed = text(rawRef, 200).trim();
+    if (trimmed.startsWith("episode:") || trimmed.startsWith("message:") || trimmed.startsWith("entry:")) {
+      throw new Error("memory.access 仅支持调整文档权限级别（memory:<id>）");
+    }
+    const rawLevel = rawArgs.level !== undefined ? rawArgs.level : rawArgs.accessLevel;
+    const parsedLevel = parseDocumentAccessLevel(rawLevel);
+    if (!parsedLevel) throw new Error("memory.access 需要提供有效的 level（L1、L2 或 L3）");
+    return { action: "memory.access", documentId: memoryId(trimmed), accessLevel: parsedLevel };
   }
   if (action === "memory.delete") {
     if (rawArgs.ref !== undefined && rawArgs.documentId !== undefined && String(rawArgs.ref).trim() !== String(rawArgs.documentId).trim()) {
