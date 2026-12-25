@@ -7,7 +7,9 @@ import { desktop, str, type RecordRow, type State } from "./api";
 import { answerCollaboration, CollaborationContext, decideCollaboration, isDecisionConflict, stopCollaboration, type CollaborationStore } from "./bot-collaborations";
 import { AgentAvatar } from "./components/AgentAvatar";
 import { BotCollaborationPanel } from "./components/BotCollaborationPanel";
+import { MemberAngleField } from "./components/MemberAngleField";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
+import { diffAngles } from "./group-discuss";
 import { GroupChat } from "./GroupChat";
 import { GroupAvatar, groupApi, refreshGroups, type Input } from "./GroupContacts";
 
@@ -28,6 +30,7 @@ function GroupEditor({
   const [name, setName] = useState(group?.name ?? ""),
     [members, setMembers] = useState(group?.memberIds ?? []);
   const [managers, setManagers] = useState(group?.managerIds ?? []);
+  const [angles, setAngles] = useState<Record<string, string>>(() => ({ ...group?.rules.angles }));
   const [chosenLead, setLead] = useState(group?.leadId ?? null);
   // The Bot that answers when nobody is mentioned: the choice, or the first local member.
   const lead = chosenLead && members.includes(chosenLead) ? chosenLead
@@ -80,12 +83,15 @@ function GroupEditor({
       <form
         onSubmit={(e) => {
           e.preventDefault();
+          const changedAngles = diffAngles(group?.rules.angles, angles, members);
           void change(group ? "update" : "create", {
             name: name.trim(),
             memberIds: members,
             managerIds: managers.filter((m) => members.includes(m)),
             ...(lead ? { leadId: lead } : {}),
-            ...(group ? {} : { rules: null }),
+            ...(group
+              ? changedAngles ? { rules: { angles: changedAngles } } : {}
+              : { rules: changedAngles ? { angles: changedAngles } : null }),
           });
         }}
       >
@@ -104,53 +110,63 @@ function GroupEditor({
               const selected = members.includes(id);
               const isManager = selected && managers.includes(id);
               return (
-                <div
-                  key={id}
-                  className={`group-roster-row${selected ? " is-selected" : ""}`}
-                  role="checkbox"
-                  aria-checked={selected}
-                  tabIndex={0}
-                  onClick={() => toggleMember(id)}
-                  onKeyDown={(event) => {
-                    if (event.target !== event.currentTarget) return;
-                    if (event.key === " " || event.key === "Enter") {
-                      event.preventDefault();
-                      toggleMember(id);
-                    }
-                  }}
-                >
-                  <span className="group-roster-check" aria-hidden="true">
-                    {selected ? <Check size={12} strokeWidth={3} /> : null}
-                  </span>
-                  <AgentAvatar bot={bot} allBots={bots} size={34} />
-                  <span className="group-roster-name">{str(bot.name)}</span>
+                <div key={id} className={`group-roster-item${selected ? " is-selected" : ""}`}>
+                  <div
+                    className={`group-roster-row${selected ? " is-selected" : ""}`}
+                    role="checkbox"
+                    aria-checked={selected}
+                    tabIndex={0}
+                    onClick={() => toggleMember(id)}
+                    onKeyDown={(event) => {
+                      if (event.target !== event.currentTarget) return;
+                      if (event.key === " " || event.key === "Enter") {
+                        event.preventDefault();
+                        toggleMember(id);
+                      }
+                    }}
+                  >
+                    <span className="group-roster-check" aria-hidden="true">
+                      {selected ? <Check size={12} strokeWidth={3} /> : null}
+                    </span>
+                    <AgentAvatar bot={bot} allBots={bots} size={34} />
+                    <span className="group-roster-name">{str(bot.name)}</span>
+                    {selected ? (
+                      <button
+                        type="button"
+                        className={`group-mgr-chip${lead === id ? " is-on" : ""}`}
+                        aria-pressed={lead === id}
+                        disabled={busy}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setLead(id);
+                        }}
+                      >
+                        负责
+                      </button>
+                    ) : null}
+                    {selected ? (
+                      <button
+                        type="button"
+                        className={`group-mgr-chip${isManager ? " is-on" : ""}`}
+                        aria-pressed={isManager}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          toggleManager(id);
+                        }}
+                      >
+                        <Shield size={11} />
+                        <span>{isManager ? "管理员" : "管理"}</span>
+                      </button>
+                    ) : null}
+                  </div>
                   {selected ? (
-                    <button
-                      type="button"
-                      className={`group-mgr-chip${lead === id ? " is-on" : ""}`}
-                      aria-pressed={lead === id}
+                    <MemberAngleField
+                      bot={bot}
+                      value={angles[id] ?? ""}
                       disabled={busy}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        setLead(id);
-                      }}
-                    >
-                      负责
-                    </button>
-                  ) : null}
-                  {selected ? (
-                    <button
-                      type="button"
-                      className={`group-mgr-chip${isManager ? " is-on" : ""}`}
-                      aria-pressed={isManager}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        toggleManager(id);
-                      }}
-                    >
-                      <Shield size={11} />
-                      <span>{isManager ? "管理员" : "管理"}</span>
-                    </button>
+                      variant="editor"
+                      onChange={(next) => setAngles((current) => ({ ...current, [id]: next }))}
+                    />
                   ) : null}
                 </div>
               );
