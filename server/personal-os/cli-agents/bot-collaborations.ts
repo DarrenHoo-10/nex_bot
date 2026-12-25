@@ -94,7 +94,13 @@ function linkedWorkers(store: CoreStore, ids: string[]) {
 export function readBotCollaborations(
   store: CoreStore, hub: CliAgentHub, teams: CliAgentTeamScheduler, botId?: string, at = Date.now(), groupId?: string,
 ): BotCollaborationList {
-  const rows = dispatchRows(store, botId, groupId);
+  return collaborationSnapshot(store, hub, teams, dispatchRows(store, botId, groupId), at);
+}
+
+/** Callers must select authorized rows before joining any session or team data. */
+export function collaborationSnapshot(
+  store: CoreStore, hub: CliAgentHub, teams: CliAgentTeamScheduler, rows: Row[], at: number, observedOnly = false,
+): BotCollaborationList {
   if (!rows.length) return { collaborations: [] };
   const groups = linkedWorkers(store, rows.map(row => String(row.id)));
   const relay = relayData(store, groups);
@@ -154,7 +160,7 @@ export function readBotCollaborations(
         ...(worker.phase && { phase: worker.phase, reviewRound: worker.reviewRound, reviewRounds: worker.reviewRounds, reviewIssues: worker.reviewIssues }),
         status: worker.status, round, ...(findings !== undefined && { findings }),
         ...(seenAt >= Number(w.created_at) && seenAt > 0 && { seenAt }),
-        activity: activity(tails, current, active ? decryptBoardText(store, w.progress_note) : worker.summary, active ? task : worker.title, "协作任务"),
+        activity: activity(tails, current, active ? decryptBoardText(store, w.progress_note) : worker.summary, observedOnly ? "" : active ? task : worker.title, observedOnly ? "未知" : "协作任务"),
       });
       if (current) currentKeys.add(current.key);
     }
@@ -172,7 +178,7 @@ export function readBotCollaborations(
       status: leadStatus(d.status, row.result_reason, waiting),
       round: d.reworkCount + 1,
       ...(seenAt >= d.createdAt && seenAt > 0 && { seenAt }),
-      activity: activity(tails, session, result, d.title, "核对协作结果"),
+      activity: activity(tails, session, result, observedOnly ? "" : d.title, observedOnly ? "未知" : "核对协作结果"),
     };
     const pending = [...currentKeys].flatMap(key => byKey.get(key) ?? [])
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));

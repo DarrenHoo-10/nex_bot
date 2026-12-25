@@ -284,7 +284,7 @@ function projectionMasker(mask: readonly MaskEntry[], actions: ReadonlyMap<strin
   };
 }
 // Role of the main chat and of a background job (routine runs and delegated children have none).
-const TEAM_ROLE = '私聊中用户点名多个 Agent 分工或需要实现加审查时，用 cli.start(team=true) 再 cli.send(title,team=true 或角色数组)，只开一单，不要拆单，等系统通知，不要轮询。';
+const TEAM_ROLE = '私聊中用户点名多个 Agent 分工或需要实现加审查时，用 cli.start(team=true) 再 cli.send(title,team=true 或角色数组)，只开一单，不要拆单，等系统通知，不要轮询。问进度直接依据 dispatches 回答，不够就当轮查 cli.status，别只承诺稍后答复。明确属于进行中单子的补充或用户决定，用 cli.send 带 key 和 dispatchId、不带 title 继续，reviewing 先验收。派活需用户决定且有明确选项时用 cli.review(verdict="needs_user",options)。';
 const OWNER_ROLE = `你是主对话：负责接话、回答和按复杂度路由执行。所有可用工具都可以直接调用，无需等待审批。请严格遵循以下分工规则：
 1. 一两步能完成的、需要用户一步步确认的，或用户说了要你亲自做的：直接在主对话自己完成。
 2. 预计要调用十次以上工具，或要读大量资料（多个文件、长网页、大段日志），又不涉及开发代码的：直接用 job.start 派给后台子代理，不用先问用户，让主对话立刻空出来。sources 填用户原话的消息引用（currentMessages），note 只写原话里没有的路由事实，done 写主对话已经做过的步骤和查到的关键信息。

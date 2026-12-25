@@ -158,11 +158,13 @@ export function cliToolExecutor(
   defaults?: CliDispatchDefaultsStore,
   media?: CliToolMedia,
   teams?: Pick<CliAgentTeamScheduler, "assertBotTeam">,
+  status?: (taskId: string, args: Record<string, unknown>) => unknown,
 ) {
   return async (call: Row, args: Record<string, unknown>): Promise<unknown> => {
     const action = String(call.tool_name);
     if (!isCliToolAction(action)) throw new Error("能力尚未配置");
     validateCliToolArgs(action, args);
+    if (action === "cli.status") return status?.(String(call.task_id), args) ?? { dispatches: [] };
     const group = links?.checkScope(call, args);
     const botId = String(call.bot_id);
     const actor = `bot:${botId}`;

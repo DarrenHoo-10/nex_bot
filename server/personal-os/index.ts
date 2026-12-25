@@ -49,6 +49,7 @@ import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
 import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
 import { BotLinks } from "./cli-agents/bot-links.ts";
+import { DispatchStatusReader } from "./cli-agents/dispatch-status.ts";
 import { decideDispatch } from "./cli-agents/dispatch-decision.ts";
 import { readBotCollaborations } from "./cli-agents/bot-collaborations.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
@@ -725,11 +726,14 @@ export async function createPersonalApp(options: AppOptions) {
     if (deviceId === gateway.hostDeviceId) return origin;
     return fallback;
   };
+  const dispatchStatus = new DispatchStatusReader(store, cliHub, cliTeams, botLinks,
+    (taskId, session) => runtime.isExternalTask(taskId) || finance.hasSession(session));
+  agents.dispatchSummary = taskId => dispatchStatus.summary(taskId);
   runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard, cliDispatchDefaults, {
     images: cliImages,
     files,
     imageOrigin: (deviceId) => deviceImageOrigin(deviceId),
-  }, cliTeams);
+  }, cliTeams, (taskId, args) => dispatchStatus.read(taskId, args));
   // Model choices are per task. Only changing the transport of a live run can mix credentials or endpoints.
   function protectRunningConnection(connection: Row | undefined, change?: Record<string, unknown>) {
     if (!connection || !store.get("SELECT 1 FROM task_runs WHERE model_connection_id=? AND ended_at IS NULL LIMIT 1", connection.id)) return;

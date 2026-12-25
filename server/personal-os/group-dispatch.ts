@@ -49,7 +49,7 @@ export function checkGroupCli(store: CoreStore, task: unknown, action: string, a
   if (!row || store.isExternalBot(String(row.bot_id))) throw new IdentityError(403, "请交给本群负责助手操作");
   if (!row.owner_message) throw new IdentityError(403, "只能根据主人在本群发起的这一轮消息派活");
   if (action === "cli.approve") throw new Error("群协作的权限请求只能由主人处理");
-  if (action !== "cli.list" && action !== "cli.start" &&
+  if (action !== "cli.list" && !(action === "cli.status" && !key) && action !== "cli.start" &&
       !store.get("SELECT 1 FROM group_cli_sessions WHERE group_id=? AND session_key=?", group, key))
     throw new IdentityError(403, "只能操作本群派出的会话，请用 cli.start 新建");
   if (action === "cli.send" && !String(args.title ?? "").trim() &&

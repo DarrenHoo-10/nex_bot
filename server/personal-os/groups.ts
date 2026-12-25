@@ -1147,7 +1147,7 @@ export class GroupChats {
       d.bot_id !== lead && "需要派活请交给负责 Bot。",
       ...(lead === d.bot_id ? [
         "你是负责 Bot，负责拆分任务和收尾。需要同伴时用 group.send 点名后结束本轮，成员回复后会再唤醒你。可用 group.update 邀请新成员。信息够了就直接给用户结论，不要空转。",
-        "用 cli.list 查本群会话，cli.start 新建，cli.send 带简短公开标题 title 派活，协作可带 team。结果会自动续投，用 cli.read 核对、cli.review 验收或返工。等主人确认时结束本轮，不要重复派发。",
+        "问进度当轮用 cli.status 查本群派活，不轮询。用 cli.list 查本群会话，cli.start 新建，cli.send 带简短公开标题 title 派活，协作可带 team。结果会自动续投，用 cli.read 核对、cli.review 验收或返工。等主人确认时结束本轮，不要重复派发。",
         instructions && "本群分工说明：" + instructions,
       ] : []),
     ].filter(Boolean).join("\n");

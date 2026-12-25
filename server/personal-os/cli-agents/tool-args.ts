@@ -5,7 +5,7 @@ import { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX, validateDispatchTe
 
 import { askOptions } from "../task-asks.ts";
 
-export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve"] as const;
+export const CLI_TOOL_ACTIONS = ["cli.list", "cli.status", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.approve"] as const;
 export type CliToolAction = (typeof CLI_TOOL_ACTIONS)[number];
 export const isCliToolAction = (action: string): action is CliToolAction => (CLI_TOOL_ACTIONS as readonly string[]).includes(action);
 
@@ -65,12 +65,14 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
   if (args.team !== undefined && action !== "cli.start" && action !== "cli.send") throw new Error("team 仅适用于 cli.start 和 cli.send");
   const key = () => { if (!parseCliKey(args.key)) throw new Error("会话 key 无效，请用 cli.list 返回的 key"); };
   const device = () => { if (typeof args.deviceId !== "string" || !args.deviceId.trim() || args.deviceId.length > CLI_LIMITS.deviceId) throw new Error("设备无效"); };
-  if ((action === "cli.send" || action === "cli.review" || action === "cli.approve") && args.dispatchId !== undefined) {
+  if ((action === "cli.status" || action === "cli.send" || action === "cli.review" || action === "cli.approve") && args.dispatchId !== undefined) {
     if (typeof args.dispatchId !== "string" || !args.dispatchId.trim() || args.dispatchId.length > 128) throw new Error("dispatchId 无效");
     if (action === "cli.send" && args.title !== undefined) throw new Error("新派活不能指定 dispatchId");
   }
   if (action === "cli.list") {
     if (args.deviceId !== undefined) device();
+  } else if (action === "cli.status") {
+    if (args.key !== undefined) key();
   } else if (action === "cli.read") {
     key();
     if (args.before !== undefined && (typeof args.before !== "string" || !args.before || args.before.length > CLI_LIMITS.itemId)) throw new Error("before 无效");
