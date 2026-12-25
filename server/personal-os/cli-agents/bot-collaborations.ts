@@ -138,7 +138,7 @@ export function readBotCollaborations(
       }, taskRow);
       // Keep past participants for clickable history, but never show an unused reservation as work.
       if (worker.unused || (w.review_replaced_by && !taskRow?.assignment_id)) continue;
-      const seenAt = Math.max(Number(taskRow?.assignment_settled_at ?? 0), relay.seen.get(worker.id) ?? 0,
+      const seenAt = Math.max(Number(w.progress_at ?? 0), Number(taskRow?.assignment_settled_at ?? 0), relay.seen.get(worker.id) ?? 0,
         live && worker.sessionKey ? observed.get(worker.sessionKey) || 0 : 0);
       if (worker.stats?.changes) {
         const key = `${worker.deviceId}:${cwdKey(worker.cwd)}`;
@@ -154,7 +154,7 @@ export function readBotCollaborations(
         ...(worker.phase && { phase: worker.phase, reviewRound: worker.reviewRound, reviewRounds: worker.reviewRounds, reviewIssues: worker.reviewIssues }),
         status: worker.status, round, ...(findings !== undefined && { findings }),
         ...(seenAt >= Number(w.created_at) && seenAt > 0 && { seenAt }),
-        activity: activity(tails, current, active ? undefined : worker.summary, active ? task : worker.title, "协作任务"),
+        activity: activity(tails, current, active ? decryptBoardText(store, w.progress_note) : worker.summary, active ? task : worker.title, "协作任务"),
       });
       if (current) currentKeys.add(current.key);
     }

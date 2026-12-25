@@ -2879,6 +2879,7 @@ export class CliAgentTeamScheduler {
       if (claimed !== 1) {
         return { ok: false, error: "该任务已被其他调度领取", alreadyClaimed: true };
       }
+      this.store.run("UPDATE cli_team_workers SET progress_note=NULL,progress_at=NULL WHERE id=?", workerId);
       this.store.insert("cli_team_dispatches", {
         id: dispatchId,
         task_id: taskId,
@@ -4876,7 +4877,8 @@ export class CliAgentTeamScheduler {
     const text = asStr(args.text ?? args.body, 2000).trim();
     if (!text) return { ok: false, error: "缺少进度内容：`nex note --text <进度>`" };
     const ts = this.clock();
-    this.store.run("UPDATE cli_team_workers SET updated_at=? WHERE id=?", ts, String(worker.id));
+    this.store.run("UPDATE cli_team_workers SET progress_note=?,progress_at=?,updated_at=? WHERE id=?",
+      this.store.encrypt(text), ts, ts, worker.id);
     this.store.audit("team.note", "cli_team_worker", String(worker.id), {
       actor: `team:${String(run.id)}:${String(worker.name)}`,
       length: text.length,
@@ -6766,7 +6768,7 @@ export class CliAgentTeamScheduler {
 
   private reopenWorkerFollowUp(runId: string, workerId: string, taskId: string, ts: number, spec: FollowUpSpec): void {
     const dispatchId = id();
-    this.store.run("UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=?", ts, workerId);
+    this.store.run("UPDATE cli_team_workers SET status='active', progress_note=NULL, progress_at=NULL, updated_at=? WHERE id=?", ts, workerId);
     this.store.run("UPDATE cli_team_tasks SET status='running', rounds=rounds+1, updated_at=? WHERE id=?", ts, taskId);
     this.store.insert("cli_team_dispatches", {
       id: dispatchId,
