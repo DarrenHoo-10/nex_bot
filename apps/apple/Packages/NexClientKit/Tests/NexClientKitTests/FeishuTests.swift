@@ -114,10 +114,17 @@ final class FeishuTests: XCTestCase {
         XCTAssertEqual(jevGroup.summary, "普通群 · 6 人 · 智能插话（Jev） · 直接回复")
         XCTAssertEqual(jevGroup.jevConfig.aliases, ["Man"])
         XCTAssertEqual(jevGroup.jevConfig.botContextCount, 8)
-        XCTAssertEqual(jevGroup.jevConfig.interactionStyle, "natural")
-        XCTAssertFalse(jevGroup.jevConfig.observeSocial)
-        let social = FeishuJevConfig(interactionStyle: "quiet", observeSocial: true)
-        XCTAssertEqual(try JSONDecoder().decode(FeishuJevConfig.self, from: JSONEncoder().encode(social)), social)
+        let legacyGroup = FeishuGroup(row: [
+            "chatId": "oc_jev_legacy", "name": "测试群", "kind": "group", "members": 6, "claimed": true,
+            "trigger": "jev", "replyInThread": false, "context": "", "version": 1,
+            "jevConfig": .object([
+                "aliases": .array([.string("测试别名")]), "directThreshold": .number(0.4), "banterThreshold": .number(0.85),
+                "banterEnabled": .bool(false), "interactionStyle": .string("quiet"), "observeSocial": .bool(true),
+            ]),
+        ])
+        let custom = FeishuJevConfig(aliases: ["测试别名"], directThreshold: 0.4, banterThreshold: 0.85, banterEnabled: false)
+        XCTAssertEqual(legacyGroup.jevConfig, custom)
+        XCTAssertEqual(try JSONDecoder().decode(FeishuJevConfig.self, from: JSONEncoder().encode(custom)), custom)
     }
 
     func testFeishuGuardsWithoutApp() async throws {
