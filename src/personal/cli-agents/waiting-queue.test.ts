@@ -74,8 +74,8 @@ function makeSession(overrides: Partial<CliSessionView> = {}): CliSessionView {
     engine: "claude",
     nativeId: "sess-1",
     configDir: "~/.claude",
-    cwd: "/Users/fan/work/nex_bot",
-    repoRoot: "/Users/fan/work/nex_bot",
+    cwd: "/Users/dev/work/nex_bot",
+    repoRoot: "/Users/dev/work/nex_bot",
     title: "登录接口限流方案",
     state: "waiting",
     lastActivityAt: 1_000_000,
@@ -563,11 +563,11 @@ describe("buildWaitingQueue sorting, filtering, snoozes, and badges", () => {
 
 describe("parsePermissionDetail structured rendering and 4000-char truncation", () => {
   it("shortens macOS, Linux, and Windows home directories to ~", () => {
-    expect(shortenHomeDir("/Users/fan/work/nex_bot")).toBe("~/work/nex_bot");
-    expect(shortenHomeDir("/Users/fan")).toBe("~");
+    expect(shortenHomeDir("/Users/dev/work/nex_bot")).toBe("~/work/nex_bot");
+    expect(shortenHomeDir("/Users/dev")).toBe("~");
     expect(shortenHomeDir("/home/alice/projects/app")).toBe("~/projects/app");
     expect(shortenHomeDir("C:\\Users\\fan\\work\\nex_bot")).toBe("~\\work\\nex_bot");
-    expect(shortenHomeDir("D:/Users/fan/code")).toBe("~/code");
+    expect(shortenHomeDir("D:/Users/dev/code")).toBe("~/code");
     expect(shortenHomeDir("/opt/app")).toBe("/opt/app");
   });
 
@@ -595,7 +595,7 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
       "pnpm deploy",
       JSON.stringify({
         command: ["pnpm", "run", "deploy", "--env", "staging"],
-        cwd: "/Users/fan/work/nexbot",
+        cwd: "/Users/dev/work/nexbot",
         reason: "需要将最新构建部署到预发环境并验证接口",
         additionalPermissions: {
           fileSystem: { write: ["/tmp/nexbot-release"] },
@@ -611,7 +611,7 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(parsed.isTruncated).toBe(false);
     expect(parsed.mode).toBe("command");
     expect(parsed.commandText).toBe("pnpm run deploy --env staging");
-    expect(parsed.cwd).toEqual({ short: "~/work/nexbot", full: "/Users/fan/work/nexbot" });
+    expect(parsed.cwd).toEqual({ short: "~/work/nexbot", full: "/Users/dev/work/nexbot" });
     expect(parsed.metaLines).toEqual([
       "需要将最新构建部署到预发环境并验证接口",
     ]);
@@ -753,7 +753,7 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     const descOnly = parsePermissionDetail(
       "Bash",
       "只是一句说明",
-      JSON.stringify({ description: "只是一句说明", cwd: "/Users/fan/work" }),
+      JSON.stringify({ description: "只是一句说明", cwd: "/Users/dev/work" }),
       "claude",
     );
     expect(descOnly.result).toBe("none");
@@ -761,13 +761,13 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
       key: KEY_1,
       tool: "Bash",
       summary: "只是一句说明",
-      detail: JSON.stringify({ description: "只是一句说明", cwd: "/Users/fan/work" }),
+      detail: JSON.stringify({ description: "只是一句说明", cwd: "/Users/dev/work" }),
     })).toBe("none");
     expect(isPermissionRequestIncomplete({
       key: KEY_1,
       tool: "Bash",
       summary: "只是一句说明",
-      detail: JSON.stringify({ description: "只是一句说明", cwd: "/Users/fan/work" }),
+      detail: JSON.stringify({ description: "只是一句说明", cwd: "/Users/dev/work" }),
     })).toBe(true);
 
     // 6) Truncated JSON whose long description pushed command past 4000 chars -> result="none"
@@ -860,7 +860,7 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     const longBotExec = parsePermissionDetail(
       "device.exec",
       "",
-      JSON.stringify({ command: "echo " + "a".repeat(4500), cwd: "/Users/fan/work" }),
+      JSON.stringify({ command: "echo " + "a".repeat(4500), cwd: "/Users/dev/work" }),
     );
     expect(longBotExec.result).toBe("full");
     expect(longBotExec.isTruncated).toBe(false);
@@ -908,10 +908,10 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(formatAgentWaitingLine(patchBoard, patchReq)).toBe("要改动 3 个文件，删除 1 个");
 
     // Multi-line question heading splits line 1 as title and highlights path lines.
-    expect(splitQuestionHeading("Do you trust this directory?\n/Users/fan/work/nex_bot\n只读检查")).toEqual({
+    expect(splitQuestionHeading("Do you trust this directory?\n/Users/dev/work/nex_bot\n只读检查")).toEqual({
       title: "Do you trust this directory?",
       subtitles: [
-        { text: "/Users/fan/work/nex_bot", isPath: true },
+        { text: "/Users/dev/work/nex_bot", isPath: true },
         { text: "只读检查", isPath: false },
       ],
     });
