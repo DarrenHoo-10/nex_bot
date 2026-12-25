@@ -8,17 +8,56 @@ import type { JobModule } from "../jobs.ts";
 import { dispatchText } from "./progress-line.ts";
 import { DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
 
+const processing = "t.ended_at IS NULL AND t.status NOT IN ('paused','needs_reconciliation')";
+
 // A queued topic input / group delivery may not have a task yet. Derive liveness
 // from the durable queue, including after restart, cancellation or failed delivery.
 export const decisionColumns = `d.question_id,d.options_json,d.answered_id,d.answer_text,d.answer_at,
   CASE WHEN d.status='needs_user' AND d.answer_ref IS NOT NULL THEN
-    EXISTS(SELECT 1 FROM tasks t WHERE t.id=d.answer_ref AND t.ended_at IS NULL)
+    EXISTS(SELECT 1 FROM tasks t WHERE t.id=d.answer_ref AND t.bot_id=d.bot_id AND ${processing})
     OR EXISTS(SELECT 1 FROM agent_topic_inputs i LEFT JOIN tasks t ON t.id=i.task_id
-      WHERE i.bot_id=d.bot_id AND i.client_id=d.answer_ref AND (i.status='pending' OR (i.status='accepted' AND t.ended_at IS NULL)))
+      WHERE i.bot_id=d.bot_id AND i.client_id=d.answer_ref AND (i.status='pending' OR (i.status='accepted' AND ${processing})))
     OR EXISTS(SELECT 1 FROM group_deliveries g LEFT JOIN tasks t ON t.id=g.task_id
       WHERE g.message_id=d.answer_ref AND g.group_id=d.group_id AND g.bot_id=d.bot_id
-        AND g.status IN ('queued','running') AND t.ended_at IS NULL)
+        AND (g.status='queued' OR (g.status='running' AND ${processing})))
   ELSE 0 END AS answer_pending`;
+
+// These transitions can happen without settlement, including inside another
+// module's transaction. Connection-local triggers cover all cancellation and
+// recovery paths. Never query SQLite from inside the SQL callback.
+export function watchDispatchAnswers(store: CoreStore, notify: () => void) {
+  let scheduled = false;
+  const changed = () => {
+    if (scheduled) return;
+    store.afterCommit(() => {
+      if (scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => { scheduled = false; notify(); });
+    });
+  };
+  store.db.function("dispatch_answer_changed", () => { changed(); return null; });
+  store.db.exec(`
+    CREATE TEMP TRIGGER dispatch_answer_task AFTER UPDATE OF status ON main.tasks
+    WHEN (OLD.status IN ('paused','needs_reconciliation')) <> (NEW.status IN ('paused','needs_reconciliation'))
+      AND EXISTS(SELECT 1 FROM bot_cli_dispatches d WHERE d.bot_id=NEW.bot_id AND d.status='needs_user'
+        AND d.answer_ref IS NOT NULL AND (d.answer_ref=NEW.id
+          OR EXISTS(SELECT 1 FROM agent_topic_inputs WHERE bot_id=d.bot_id AND client_id=d.answer_ref AND task_id=NEW.id)
+          OR EXISTS(SELECT 1 FROM group_deliveries WHERE task_id=NEW.id AND message_id=d.answer_ref)))
+    BEGIN SELECT dispatch_answer_changed(); END;
+    CREATE TEMP TRIGGER dispatch_answer_topic AFTER UPDATE OF status ON main.agent_topic_inputs
+    WHEN OLD.status='pending' AND NEW.status='cancelled'
+      AND EXISTS(SELECT 1 FROM bot_cli_dispatches WHERE bot_id=NEW.bot_id AND status='needs_user' AND answer_ref=NEW.client_id)
+    BEGIN SELECT dispatch_answer_changed(); END;
+    CREATE TEMP TRIGGER dispatch_answer_group AFTER UPDATE OF status,bot_id ON main.group_deliveries
+    WHEN (OLD.bot_id<>NEW.bot_id OR (OLD.status IN ('queued','running')) <> (NEW.status IN ('queued','running')))
+      AND EXISTS(SELECT 1 FROM bot_cli_dispatches WHERE group_id=NEW.group_id AND status='needs_user' AND answer_ref=NEW.message_id)
+    BEGIN SELECT dispatch_answer_changed(); END;
+    CREATE TEMP TRIGGER dispatch_answer_transfer AFTER UPDATE OF bot_id ON main.bot_cli_dispatches
+    WHEN OLD.bot_id<>NEW.bot_id AND OLD.status='needs_user' AND OLD.answer_ref IS NOT NULL
+    BEGIN SELECT dispatch_answer_changed(); END;
+  `);
+  return changed;
+}
 
 export function decisionView(row: Row) {
   const waiting = row.status === "needs_user" && !!row.question && !row.answer_pending;
@@ -36,7 +75,7 @@ export function decisionView(row: Row) {
 // queue receipt at decision time, and a reset main chat can have a new ID.
 export function answeredDispatchContext(store: CoreStore, bot: string, task: string) {
   const rows = store.all(`SELECT d.id,d.session_key,d.question,d.answer_text
-    FROM bot_cli_dispatches d JOIN tasks t ON t.id=? AND t.bot_id=d.bot_id AND t.ended_at IS NULL
+    FROM bot_cli_dispatches d JOIN tasks t ON t.id=? AND t.bot_id=d.bot_id AND ${processing}
     WHERE d.bot_id=? AND d.group_id IS NULL AND d.status='needs_user' AND d.answer_ref IS NOT NULL
       AND (d.answer_ref=t.id OR EXISTS(SELECT 1 FROM agent_topic_inputs i
         WHERE i.bot_id=d.bot_id AND i.conversation_id=d.conversation_id AND i.client_id=d.answer_ref

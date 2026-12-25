@@ -471,7 +471,8 @@ export class TaskRuntime {
   }
   input(conversationId: string, content: string, clientId: string, sessionId = this.store.session, role: "user" | "system" = "user") {
     const taskId = this.store.accept(conversationId, content, clientId, sessionId, undefined, role);
-    this.notifyAcceptedInput(conversationId, taskId);
+    // A card answer also writes the dispatch receipt in the enclosing transaction.
+    this.store.afterCommit(() => this.notifyAcceptedInput(conversationId, taskId));
     return taskId;
   }
   notifyAcceptedInput(conversationId: string, taskId: string) {

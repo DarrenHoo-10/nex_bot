@@ -149,6 +149,56 @@ it("reserves room for the omitted count when four questions and a recent result 
   expect(JSON.stringify(lines).length).toBeLessThanOrEqual(640);
 });
 
+it("notifies a worker only after the answer receipt commits, never on rollback", async () => {
+  const { app, store, main, ask, decide, cards } = await fixture();
+  const choice = await ask("commit");
+  const notify = vi.spyOn(app.runtime, "notifyAcceptedInput").mockImplementation(() => {
+    expect(store.db.isTransaction).toBe(false);
+    expect(cards()[0].answer?.pending).toBe(true);
+  });
+  store.db.exec(`CREATE TEMP TRIGGER reject_answer BEFORE UPDATE OF answer_ref ON bot_cli_dispatches
+    BEGIN SELECT RAISE(ABORT, '回执写入失败'); END`);
+  expect(() => decide(choice)).toThrow("回执写入失败");
+  expect(notify).not.toHaveBeenCalled();
+  expect(cards()[0].answer).toBeUndefined();
+  store.db.exec("DROP TRIGGER reject_answer");
+  decide(choice);
+  expect(notify).toHaveBeenCalledExactlyOnceWith(main.conversationId, main.taskId);
+});
+
+it.each(["paused", "needs_reconciliation"])("restores attention while an answer task is %s", async status => {
+  const { app, store, bot, main, ask, decide, cards } = await fixture();
+  const choice = await ask("pause");
+  decide(choice);
+  const notify = vi.spyOn(app.cliAttention, "notify");
+  store.run("UPDATE tasks SET status=? WHERE id=?", status, main.taskId);
+  await Promise.resolve();
+  expect(notify).toHaveBeenCalled();
+  expect(cards()[0]).toMatchObject({ question: "限流吗", answer: { pending: false } });
+  expect(app.botLinks.attentionData().dispatches.get(choice.key)?.status).toBe("needs_user");
+  expect(JSON.parse(app.agents.context(bot, main.taskId))).not.toHaveProperty("answeredDispatch");
+  notify.mockClear();
+  store.run("UPDATE tasks SET status='queued' WHERE id=?", main.taskId);
+  await Promise.resolve();
+  expect(notify).toHaveBeenCalled();
+  expect(cards()[0].answer?.pending).toBe(true);
+});
+
+it.each(["cancel", "edit"])("refreshes attention on %s of a queued topic answer", async action => {
+  const { app, store, bot, ask, decide, cards } = await fixture();
+  const topic = app.agents.send(bot, "新话题", randomUUID(), store.session, { newConversation: true });
+  const choice = await ask("queue", topic.taskId!);
+  decide(choice);
+  const message = String(store.get("SELECT message_id FROM agent_topic_inputs WHERE status='pending'")!.message_id);
+  const notify = vi.spyOn(app.cliAttention, "notify");
+  if (action === "cancel") app.agents.cancelMessage(bot, topic.conversationId, message);
+  else app.agents.editTopic(bot, topic.conversationId, message, "新的消息", randomUUID());
+  await Promise.resolve();
+  expect(notify).toHaveBeenCalled();
+  expect(cards()[0].answer?.pending).toBe(false);
+  expect(app.botLinks.attentionData().dispatches.get(choice.key)?.status).toBe("needs_user");
+});
+
 it("accepts one owner answer, hides pending decisions and reissues an unanswered question after settlement", async () => {
   const { app, store, main, bot, cards, ask, decide } = await fixture();
   const choice = await ask("limit");
@@ -197,6 +247,11 @@ it("tracks a topic answer even when the topic is busy and the answer has no task
   const input = store.get("SELECT task_id FROM agent_topic_inputs WHERE status='accepted' AND content='topic：放行'")!;
   expect(JSON.parse(app.agents.context(bot, String(input.task_id))).answeredDispatch)
     .toEqual({ dispatchId: choice.id, key: choice.key, question: "限流吗", answer: "放行" });
+  const notify = vi.spyOn(app.cliAttention, "notify");
+  store.run("UPDATE tasks SET status='paused' WHERE id=?", input.task_id);
+  await Promise.resolve();
+  expect(notify).toHaveBeenCalled();
+  expect(cards()[0].answer?.pending).toBe(false);
 });
 
 it("delivers a job answer only to the receiving job, then drops the context on continuation", async () => {
@@ -238,6 +293,77 @@ it("rejects closed topics and stopped jobs without redirecting them into the mai
   expect(store.all("SELECT id FROM agent_messages WHERE role='user' AND content LIKE '%放行%'")).toHaveLength(0);
 });
 
+const drain = () => new Promise<void>(resolve => setImmediate(resolve));
+
+async function groupAnswer() {
+  const base = await fixture();
+  const { app, bot, other, store, ask, decide } = base;
+  const actor = { session: store.session };
+  const { id: groupId } = app.groups.handle("create", { name: "协作", memberIds: [bot, other], leadId: bot,
+    clientId: randomUUID() }, actor) as { id: string };
+  app.groups.handle("send", { groupId, content: "开始", mentions: [bot], clientId: randomUUID() }, actor);
+  await drain();
+  const task = String(store.get("SELECT task_id FROM group_deliveries WHERE group_id=?", groupId)!.task_id);
+  store.insert("group_cli_sessions", { session_key: "dev:codex:handover", group_id: groupId });
+  const choice = await ask("handover", task);
+  store.run("UPDATE bot_cli_dispatches SET question=? WHERE id=?", "npm 依赖升级 sk-1234567890123456", choice.id);
+  decide(choice);
+  const messageId = store.get("SELECT answer_ref FROM bot_cli_dispatches WHERE id=?", choice.id)!.answer_ref;
+  const delivery = () => store.get("SELECT * FROM group_deliveries WHERE message_id=?", messageId)!;
+  const transfer = () => app.groups.handle("update", { groupId, leadId: other, clientId: randomUUID(),
+    version: store.get("SELECT version FROM native_groups WHERE id=?", groupId)!.version }, actor);
+  return { ...base, choice, groupId, actor, task, messageId, delivery, transfer };
+}
+
+it.each(["queued", "running"])("moves a %s group answer without another owner message", async phase => {
+  const { app, store, other, task, choice, cards, messageId, transfer, delivery } = await groupAnswer();
+  if (phase === "running") {
+    app.runtime.finishTask(task, "succeeded", "");
+    await drain();
+  }
+  const before = delivery();
+  expect(before.status).toBe(phase);
+  const notify = vi.spyOn(app.cliAttention, "notify");
+  transfer();
+  expect(delivery()).toMatchObject({ id: before.id, bot_id: other, message_id: messageId, status: "queued", task_id: null });
+  if (before.task_id) expect(store.get("SELECT status FROM tasks WHERE id=?", before.task_id)?.status).toBe("cancelled");
+  await drain();
+  expect(notify).toHaveBeenCalled();
+  expect(cards()[0]).toMatchObject({ botId: other, answer: { pending: true } });
+  expect(delivery().status).toBe("running");
+  const prompt = String(store.get("SELECT objective FROM tasks WHERE id=?", delivery().task_id)!.objective);
+  expect(prompt).toContain(choice.id);
+  expect(prompt).toContain("npm 依赖升级");
+  expect(prompt).not.toContain("sk-12345");
+  notify.mockClear();
+  store.run("UPDATE tasks SET status='needs_reconciliation' WHERE id=?", delivery().task_id);
+  await Promise.resolve();
+  expect(notify).toHaveBeenCalled();
+  expect(cards()[0].answer?.pending).toBe(false);
+  expect(store.all("SELECT id FROM group_messages WHERE sender_id IS NULL AND content='放行'")).toHaveLength(1);
+});
+
+it.each(["stop", "failure"])("refreshes an unstarted group answer on %s and clears it on transfer", async action => {
+  const { app, store, task, choice, groupId, actor, messageId, cards, delivery, transfer } = await groupAnswer();
+  if (action === "failure") {
+    app.runtime.finishTask(task, "succeeded", "");
+    await Promise.resolve();
+    vi.spyOn(store, "accept").mockImplementationOnce(() => { throw new Error("启动失败"); });
+  }
+  const notify = vi.spyOn(app.cliAttention, "notify");
+  if (action === "stop") app.groups.handle("stop", { groupId, messageId, deliveryId: delivery().id, clientId: randomUUID() }, actor);
+  await drain();
+  expect(notify).toHaveBeenCalled();
+  expect(delivery().status).toBe(action === "stop" ? "stopped" : "failed");
+  expect(cards()[0].answer?.pending).toBe(false);
+  expect(app.botLinks.attentionData().dispatches.get(choice.key)?.status).toBe("needs_user");
+  notify.mockClear();
+  transfer();
+  await Promise.resolve();
+  expect(notify).toHaveBeenCalled();
+  expect(store.get("SELECT answer_ref FROM bot_cli_dispatches WHERE id=?", choice.id)?.answer_ref).toBeNull();
+});
+
 it("keeps the two groups and the main chat separate and replies to the group's lead", async () => {
   const { app, store, bot, other, main, reader, send, ask, decide } = await fixture();
   const group = async (name: string) => {
@@ -259,6 +385,86 @@ it("keeps the two groups and the main chat separate and replies to the group's l
   expect(store.get(`SELECT m.group_id,m.sender_id,g.bot_id FROM group_messages m JOIN group_deliveries g ON g.message_id=m.id
     WHERE m.content=?`, first.answer)).toMatchObject({ group_id: a.id, sender_id: null, bot_id: bot });
   expect(() => app.groups.checkToolScope(a.task, "cli.send", { dispatchId: first.id, key: first.key })).not.toThrow();
+});
+
+async function teamCard(round = 0) {
+  const base = await fixture();
+  const { store, send, cards } = base;
+  const work = await send("team");
+  const at = Date.now();
+  store.run("UPDATE bot_cli_dispatches SET rework_count=?,relay_json=? WHERE id=?",
+    round, JSON.stringify(round ? [{ round, at }] : []), work.id);
+  store.insert("cli_team_runs", { id: "run", lead_key: work.key, device_id: "dev", title: "团队", cwd: "/repo",
+    limits_json: "{}", status: "active", created_at: at, updated_at: at });
+  const worker = (name: string, start: number, end?: number, role = "实现") => {
+    const times = { created_at: at + start, updated_at: at + (end ?? start) };
+    store.insert("cli_team_workers", { ...times, id: name, run_id: "run", name, engine: "codex",
+      device_id: "dev", cwd: "/repo", title: "处理", role, permissions: "full", status: "active" });
+    store.insert("cli_team_tasks", { ...times, id: name, run_id: "run", worker_id: name,
+      title: "处理", spec: store.encrypt("处理"), status: end ? "succeeded" : "running", rounds: 1 });
+    store.insert("cli_team_dispatches", { ...times, id: name, task_id: name, worker_id: name,
+      status: end ? "reported" : "running", settled_at: end ? at + end : null });
+  };
+  return { ...base, work, worker, card: () => cards().find(c => c.id === work.id)! };
+}
+
+it("masks secrets before clipping worker activity and next in both card and status", async () => {
+  const { store, worker, card, reader, main, work } = await teamCard();
+  worker("writer", 1);
+  worker("later", 2);
+  const secret = "sk-12345678901234567890";
+  store.run("UPDATE cli_team_workers SET progress_note=? WHERE id='writer'", store.encrypt("甲".repeat(50) + " " + secret));
+  store.run("DELETE FROM cli_team_dispatches WHERE worker_id='later'");
+  store.run("UPDATE cli_team_tasks SET status='waiting',title=? WHERE id='later'", "乙".repeat(20) + " " + secret);
+  expect(card().members.find(m => m.name === "writer")?.activity).toBe("已隐藏");
+  expect(card().next).toBe("later 已隐藏");
+  expect(JSON.stringify(reader.read(main.taskId, { key: work.key }))).not.toContain("sk-123");
+  expect(JSON.stringify(reader.summary(main.taskId))).not.toContain("sk-123");
+});
+
+it("preserves a replaced reviewer's actual result but never prioritizes that reviewer", async () => {
+  const { store, worker, card, reader, main, work, send } = await teamCard();
+  worker("old", 1, 2, "审查");
+  worker("new", 3, 4, "审查");
+  store.run("UPDATE cli_team_workers SET status='failed',review_replaced_by='new' WHERE id='old'");
+  expect(card().members.find(m => m.name === "old")).toMatchObject({ status: "reported", replaced: true });
+  store.run("UPDATE cli_team_tasks SET status='failed' WHERE id='old'");
+  expect(card().members.find(m => m.name === "old")?.status).toBe("failed");
+  const latest = await send("latest");
+  expect(reader.read(main.taskId, {}).dispatches).toMatchObject([
+    { dispatchId: latest.id }, { dispatchId: work.id, members: [{ name: "lead" }] },
+  ]);
+});
+
+it("marks overlap with an earlier long step even after an intervening step ends", async () => {
+  const { worker, card } = await teamCard();
+  worker("long", 1, 9);
+  worker("short", 2, 3);
+  worker("third", 4, 5);
+  worker("after", 9, 10);
+  const steps = card().steps!;
+  expect(steps.map(s => [s.member, !!s.parallel])).toEqual([["long", false], ["short", true], ["third", true], ["after", false]]);
+});
+
+it("shows workers instead of a duplicate lead step for the same rework round", async () => {
+  const { worker, card } = await teamCard(1);
+  worker("writer", 1);
+  expect(card().steps?.map(step => step.member)).toEqual(["writer"]);
+});
+
+it("omits an unobserved solo step for a legacy question without a result time", async () => {
+  const { ask, store, cards } = await fixture();
+  const work = await ask("legacy");
+  store.run("UPDATE bot_cli_dispatches SET question_id=NULL,result_at=NULL,relay_json=NULL WHERE id=?", work.id);
+  expect(cards()[0]).toMatchObject({ question: "限流吗", steps: [] });
+});
+
+it("falls back to aggregate finding counts when the review has an empty findings array", async () => {
+  const { worker, card, store } = await teamCard();
+  worker("reviewer", 1, 2, "审查");
+  const report = { outcome: "succeeded", verdict: "fail", findings: [], findingCounts: [{ count: 1 }, { count: 2 }] };
+  store.run("UPDATE cli_team_dispatches SET review_result=?", store.encrypt(JSON.stringify(report)));
+  expect(card().steps?.[0].label).toBe("提了 3 处");
 });
 
 it("uses the real rework boundary and retains a failed attempt without inventing old rounds", async () => {

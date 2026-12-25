@@ -71,7 +71,7 @@ function linkedWorkers(store: CoreStore, ids: string[]) {
   const rows = store.all(
     `SELECT d.id AS dispatch_id,r.id AS linked_run,r.status AS run_status,r.cwd AS lead_cwd,
             g.phase,g.reviewer,g.implementer,g.round AS review_round,g.max_rounds,g.decision_id,
-            json_extract(link.value,'$.round')=d.rework_count AS current_round,
+            json_extract(link.value,'$.round') AS link_round,
             CASE WHEN json_extract(link.value,'$.round')=d.rework_count THEN r.summary END AS run_summary,w.*
      FROM json_each(?) selected
      JOIN bot_cli_dispatches d ON d.id=selected.value
@@ -147,14 +147,18 @@ export function collaborationSnapshot(
       }, taskRow);
       // Keep past participants for clickable history, but never show an unused reservation as work.
       if (worker.unused || (w.review_replaced_by && !taskRow?.assignment_id)) continue;
-      if (w.current_round && (taskRow?.assignment_status === "reported" || taskRow?.status === "succeeded")) hasCurrentReport = true;
+      if (w.link_round === d.reworkCount && (taskRow?.assignment_status === "reported" || taskRow?.status === "succeeded")) hasCurrentReport = true;
       const seenAt = Math.max(Number(w.progress_at ?? 0), Number(taskRow?.assignment_settled_at ?? 0), relay.seen.get(worker.id) ?? 0,
         live && worker.sessionKey ? observed.get(worker.sessionKey) || 0 : 0);
       if (worker.stats?.changes) {
         const key = `${worker.deviceId}:${cwdKey(worker.cwd)}`;
         if (sampledAt >= (samples.get(key)?.at ?? 0)) samples.set(key, { at: sampledAt, changes: worker.stats.changes });
       }
-      const active = isWorkerLive(worker.status);
+      // The scheduler fences the replaced session with a failed worker row.
+      // A completed review remains a report, even if its verdict requested fixes.
+      const replaced = !!w.review_replaced_by;
+      const status = replaced && taskRow?.status !== "failed" && taskRow?.assignment_status !== "failed" ? "reported" : worker.status;
+      const active = isWorkerLive(status);
       const task = worker.phase === "fixing" ? "按意见修改"
         : worker.phase === "reviewing" && (worker.reviewRound ?? round) > 1 ? "复查修改"
         : worker.title;
@@ -162,12 +166,12 @@ export function collaborationSnapshot(
       members.set(worker.name, {
         name: worker.name, lead: false, engine: worker.engine, role: worker.role || "工人", sessionKey: worker.sessionKey,
         ...(worker.phase && { phase: worker.phase, reviewRound: worker.reviewRound, reviewRounds: worker.reviewRounds, reviewIssues: worker.reviewIssues }),
-        status: worker.status, round, ...(findings !== undefined && { findings }),
+        status, ...(replaced && { replaced: true }), round, ...(findings !== undefined && { findings }),
         ...(seenAt >= Number(w.created_at) && seenAt > 0 && { seenAt }),
         activity: activity(tails, current, active ? decryptBoardText(store, w.progress_note) : worker.summary)
           || (observedOnly ? "" : plainLine(active ? task : worker.title, true) || "协作任务"),
       });
-      if (current) currentKeys.add(current.key);
+      if (current && !replaced) currentKeys.add(current.key);
     }
     // On collection the lead has the dispatch baseline. Prefer it over the shared directory's worker samples.
     if (row.git_changes_json) {

@@ -524,7 +524,7 @@ export class AgentModule {
         this.store.run('UPDATE agent_messages SET task_id=? WHERE id=?',taskId,input.message_id);
       });
       const taskId=String(this.store.get('SELECT task_id FROM agent_topic_inputs WHERE position=?',input.position)!.task_id);
-      queueMicrotask(()=>{if(!this.runtime.closing)this.runtime.kick(taskId);});
+      this.store.afterCommit(() => queueMicrotask(()=>{if(!this.runtime.closing)this.runtime.kick(taskId);}));
     }
   }
   topicTasks(botId: string, conversationId: string) {
