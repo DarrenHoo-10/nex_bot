@@ -473,10 +473,13 @@ describe("buildWaitingQueue sorting, filtering, snoozes, and badges", () => {
     const withOptions = buildWaitingQueue({
       boardWaiting: [decideWithOptions, perm],
       collaborations: [collabWithOptions],
+      bots: [{ id: "bot-1", name: "工作助手" }],
       snoozes: {},
       now: 5000,
     });
     expect(withOptions.items[0]?.canHandleInSheet).toBe(true);
+    expect(withOptions.items[0]?.title).toBe("工作助手");
+    expect(withOptions.items[0]?.side === "agent" && withOptions.items[0]?.bot?.id).toBe("bot-1");
     expect(nextAutoAdvanceSheetItem(withOptions.items)?.id).toBe("decide:d-opt");
 
     const answered = buildWaitingQueue({

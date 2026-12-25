@@ -1875,6 +1875,7 @@ export interface AgentWaitingEntry {
   boardItem: CliBoardWaitingItem;
   request?: CliRequestView;
   collaboration?: BotCollaboration;
+  bot?: RecordRow;
   canHandleInSheet: boolean;
 }
 
@@ -2005,11 +2006,14 @@ export function buildWaitingQueue(input: BuildWaitingQueueInput): WaitingQueueRe
     const session = sessionByKey.get(boardItem.sessionKey);
     const device = session ? deviceById.get(session.deviceId) : undefined;
     const wbTitle = workbenchTitles?.get(boardItem.sessionKey);
-    const title = boardItem.sessionTitle.trim()
+    const decideBot = boardItem.kind === "decide" && collaboration ? botById.get(collaboration.botId) : undefined;
+    const title = (decideBot ? str(decideBot.name).trim() : "")
+      || boardItem.sessionTitle.trim()
       || (session ? listTitle(session, wbTitle) : "")
       || wbTitle?.trim()
       || "Agent 会话";
-    const meta = formatAgentSessionMeta(session, device);
+    const meta = (boardItem.kind === "decide" && collaboration?.title.trim())
+      || formatAgentSessionMeta(session, device);
     const summaryLine = (boardItem.kind === "decide" && collaboration?.question?.trim())
       || formatAgentWaitingLine(boardItem, request);
     const sheetTitle = (boardItem.kind === "decide" && collaboration?.question?.trim())
@@ -2027,6 +2031,7 @@ export function buildWaitingQueue(input: BuildWaitingQueueInput): WaitingQueueRe
       boardItem,
       ...(request ? { request } : {}),
       ...(collaboration ? { collaboration } : {}),
+      ...(decideBot ? { bot: decideBot } : {}),
       canHandleInSheet: canHandleAgentItemInSheet(boardItem, request, collaboration),
     });
   }

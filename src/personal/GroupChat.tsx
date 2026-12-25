@@ -235,7 +235,7 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   useLayoutEffect(() => { scroll.applyLayout(); }, [messages.length, last, open.length, scroll.applyLayout]);
   useLayoutEffect(() => { if (sendPin) scroll.pinToBottom("auto"); }, [sendPin, scroll.pinToBottom]);
   useEffect(() => {
-    if (!jumpCollab || !data) return;
+    if (!jumpCollab || !data || data.group.id !== jumpCollab.groupId) return;
     const frame = window.requestAnimationFrame(() => {
       const card = document.getElementById(collaborationAnchor(jumpCollab.id));
       if (card) {
