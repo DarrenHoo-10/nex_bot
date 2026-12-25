@@ -143,6 +143,15 @@ const refsOf = (row: Row): string[] => {
   try { const refs = JSON.parse(String(row.refs_json)) as Array<{ id?: unknown }>; return Array.isArray(refs) ? refs.map((ref) => String(ref?.id ?? '')) : []; } catch { return []; }
 };
 
+/** Whether a document was originally written while working for a public topic (group chat). */
+export function documentWrittenInPublic(store: CoreStore, row: Row): boolean {
+  let call: unknown;
+  try { call = (JSON.parse(String(row.source_json ?? '{}')) as { callId?: unknown }).callId; } catch { return false; }
+  if (typeof call !== 'string' || !call) return false;
+  // A changing native group membership must never reclassify old private documents as public sources.
+  return !!publicTopic(store, store.get('SELECT task_id FROM tool_calls WHERE id=?', call)?.task_id);
+}
+
 /** Whether a pool row ('memory', 'episode' or 'document') may be shown in a public task (L1/L2 documents are open to groups; L3 is owner-only). */
 export function publicItem(store: CoreStore, kind: string, row: Row, _group?: ChatGroup): boolean {
   if (kind === 'memory') { const refs = refsOf(row); return refs.length > 0 && refs.every((ref) => !!ref && publicSource(store, ref)); }

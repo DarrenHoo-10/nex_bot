@@ -70,15 +70,16 @@ describe('document access migration 138', () => {
 
   it('backfills personal, sensitive, and project matter/decision docs to L3, others to L1, and retires memory_document_shares', () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'nex-shares-')), key = randomBytes(32);
+    let store: CoreStore | undefined;
     try {
-      let store = new CoreStore(root, key, 'synthetic');
+      store = new CoreStore(root, key, 'synthetic');
       const ts = now();
       const insertDoc = (docId: string, title: string, content: string, extra: Record<string, unknown> = {}) => {
-        store.insert('memory_documents', {
-          id: docId, ...store.scope(), scope: 'workspace', bot_id: null, title, storage_key: `memory/${docId}`,
-          content_hash: 'h', source_json: JSON.stringify({ actor: 'owner' }), status: 'active', created_at: ts, updated_at: ts, version: 1, ...extra,
+        store!.insert('memory_documents', {
+          id: docId, ...store!.scope(), scope: 'workspace', bot_id: null, title, storage_key: `memory/${docId}`,
+          content_hash: '0'.repeat(64), source_json: JSON.stringify({ actor: 'owner' }), status: 'active', created_at: ts, updated_at: ts, version: 1, ...extra,
         });
-        store.run('INSERT INTO memory_content(document_id, content) VALUES(?, ?)', docId, content);
+        store!.run('INSERT INTO memory_content(document_id, content) VALUES(?, ?)', docId, content);
       };
       store.insert('kb_books', {
         id: 'book-me', ...store.scope(), slug: 'about-me', title: '我的记录', description: '', scope: 'workspace', bot_id: null, cover: 'me',
@@ -111,7 +112,11 @@ describe('document access migration 138', () => {
       store = new CoreStore(root, key, 'synthetic');
       expect(store.get("SELECT 1 AS ok FROM sqlite_schema WHERE type='table' AND name='memory_document_shares'")).toBeUndefined();
       store.close();
-    } finally { rmSync(root, { recursive: true, force: true }); }
+      store = undefined;
+    } finally {
+      try { store?.close(); } catch { /* ignore */ }
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('classifies default access levels accurately for new documents', () => {
