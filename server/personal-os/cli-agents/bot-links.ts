@@ -734,8 +734,8 @@ export class BotLinks {
 
   private restore(row: Row, expected: { afterTurn: number; sentAt: number }) {
     this.store.run(
-      "UPDATE bot_cli_dispatches SET status=?,rework_count=?,relay_json=?,after_turn=?,base_turn=?,base_ended_at=?,prompt_hash=?,sent_at=?,question=?,updated_at=? WHERE id=? AND status='running' AND after_turn=? AND sent_at=?",
-      row.status, row.rework_count, row.relay_json ?? null, row.after_turn, row.base_turn, row.base_ended_at, row.prompt_hash ?? null, row.sent_at, row.question, this.clock(), row.id, expected.afterTurn, expected.sentAt,
+      "UPDATE bot_cli_dispatches SET status=?,rework_count=?,relay_json=?,after_turn=?,base_turn=?,base_ended_at=?,prompt_hash=?,sent_at=?,question=?,shots_tasks_json=COALESCE(?,shots_tasks_json),updated_at=? WHERE id=? AND status='running' AND after_turn=? AND sent_at=?",
+      row.status, row.rework_count, row.relay_json ?? null, row.after_turn, row.base_turn, row.base_ended_at, row.prompt_hash ?? null, row.sent_at, row.question, row.shots_tasks_json ?? null, this.clock(), row.id, expected.afterTurn, expected.sentAt,
     );
   }
 
