@@ -760,6 +760,8 @@ export interface CliAttentionDispatch {
   status: CliAttentionDispatchStatus;
   reworkCount: number;
   question?: string;
+  questionId?: string;
+  options?: import("./task-asks.ts").AskOption[];
   doneWhen: string[];
 }
 export type CliSeenSource = "explicit" | "desktop-auto" | "mobile";
@@ -2401,6 +2403,11 @@ function attentionDispatch(value: unknown): CliAttentionDispatch {
     status: oneOf(o.status, CLI_ATTENTION_DISPATCH_STATUSES),
     reworkCount: int(o.reworkCount, 0, 100),
     question: optStr(o, "question", CLI_LIMITS.requestQuestion),
+    questionId: optStr(o, "questionId", 128),
+    options: o.options === undefined ? undefined : arr(o.options, 4).map(entry => {
+      const option = rec(entry);
+      return pick({ label: str(option.label, 40, 1), detail: optStr(option, "detail", 160) });
+    }),
     doneWhen: arr(o.doneWhen, 20).map((entry) => str(entry, 500)),
   });
 }

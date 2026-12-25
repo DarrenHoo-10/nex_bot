@@ -36,6 +36,7 @@ const ROUTINE_RETRY_SAFE_READ_TOOLS = new Set<string>([
   "image.models",
   "job.list",
   "cli.list",
+  "cli.status",
   "cli.read",
   "web.fetch",
 ]);

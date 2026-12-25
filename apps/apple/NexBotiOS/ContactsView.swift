@@ -9,6 +9,7 @@ struct ContactsView: View {
     @Bindable var nav: Navigation
     @Environment(ContactPreferences.self) private var preferences
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.defaultMinListRowHeight) private var minimumRowHeight
     @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
     @State private var groupSearch = GroupSearch()
@@ -82,6 +83,11 @@ struct ContactsView: View {
                     }
                 }
                 .tabViewStyle(.automatic)
+                .overlay {
+                    if UIDevice.current.userInterfaceIdiom == .phone {
+                        PhoneWaitingHost(nav: nav, agents: agents, workspace: workspace)
+                    }
+                }
             }
         }
         .onChange(of: nav.missingConversation) { _, missing in
@@ -326,11 +332,18 @@ struct ContactsView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if tab != .me && !nav.showMenu && !searchOpen {
-                    PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
-                        if $0 != tab { nav.selectTab($0) }
+                    VStack(spacing: 0) {
+                        if AgentSessionLayout.isPhone {
+                            WaitingBarHost(agents: agents, workspace: workspace, nav: nav, tab: tab,
+                                           unread: totalBotUnread, covered: searching || showCreate || showCreateHub || errorText != nil)
+                        } else {
+                            PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
+                                if $0 != tab { nav.selectTab($0) }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
+                        }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
                     .padding(.bottom, 10)
                     .frame(maxWidth: .infinity)
                     .background(
@@ -502,16 +515,18 @@ struct ContactsView: View {
         return List {
             // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text("助手").font(.footnote).foregroundStyle(Theme.muted)
-                    Spacer()
-                    if hasDirectory {
-                        Text("\(workspace.bots.count)").font(.footnote.monospacedDigit()).foregroundStyle(Theme.muted)
+                if !AgentSessionLayout.isPhone {
+                    HStack {
+                        Text("助手").font(.footnote).foregroundStyle(Theme.muted)
+                        Spacer()
+                        if hasDirectory {
+                            Text("\(workspace.bots.count)").font(.footnote.monospacedDigit()).foregroundStyle(Theme.muted)
+                        }
                     }
+                    .frame(minHeight: WorkspaceDirectory.labelHeight)
                 }
-                .frame(minHeight: WorkspaceDirectory.labelHeight)
                 if hasDirectory {
-                    if workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
+                    if UIDevice.current.userInterfaceIdiom != .phone && workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
                     NativeGroupRows(workspace: workspace, query: trimmedQuery) { nav.groupTarget = $0 }.padding(.top, 2)
                 }
             }
@@ -533,6 +548,7 @@ struct ContactsView: View {
             }
         }
         .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, AgentSessionLayout.isPhone ? 0 : minimumRowHeight)
         .environment(groupSearch)
         .scrollContentBackground(.hidden)
         .refreshable { await workspace.refresh() }
@@ -545,7 +561,7 @@ struct ContactsView: View {
                 .listRowInsets(EdgeInsets(top: 8, leading: 22, bottom: 2, trailing: 22)).plainRow()
         }
         ForEach(bots) { bot in
-            Button {
+            let select = {
                 preferences.selectedAgentID = bot.id
                 nav.closeTopic(botID: bot.id)
                 if bot.topicCount > 0 || bot.startsNewTopic {
@@ -555,10 +571,11 @@ struct ContactsView: View {
                     workspace.openLatestChat(botID: bot.id)
                 }
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
-            } label: {
+            }
+            Button(action: select) {
                 ContactRow(bot: bot, workspace: workspace)
                     .background {
-                        if selectedID == bot.id {
+                        if UIDevice.current.userInterfaceIdiom != .phone && selectedID == bot.id {
                             let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
                             shape.fill(Theme.selectedRow).overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
                         }
@@ -592,6 +609,10 @@ struct ContactsView: View {
                     }
                 }
                 Button { nav.openAgentDetail(bot.id) } label: { Label("助手详情", systemImage: "info.circle") }
+            }
+            if !workspace.collaborations.open(.bot(bot.id)).isEmpty {
+                CollaborationJobs(workspace: workspace, scope: .bot(bot.id), select: select)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 2, trailing: 12)).plainRow()
             }
         }
     }
@@ -641,7 +662,7 @@ struct ContactsView: View {
             Group {
                 if tab == .bot {
                     Button { showCreateHub = true } label: {
-                        Image(systemName: "square.and.pencil").frame(width: 44, height: 44)
+                        Image(systemName: AgentSessionLayout.isPhone ? "plus" : "square.and.pencil").frame(width: 44, height: 44)
                     }.accessibilityLabel("新建")
                 } else if tab == .agent && agents.devices.contains(where: \.online) {
                     Button { nav.newSessionRequest += 1 } label: {
@@ -808,40 +829,62 @@ extension View {
 }
 
 struct ContactRow: View {
+    @Environment(Navigation.self) private var nav: Navigation?
     @Environment(\.dynamicTypeSize) private var typeSize
     let bot: Bot
     let workspace: WorkspaceStore
 
     var body: some View {
         let work = workspace.collaborationLine(.bot(bot.id))
-        let phrase = work?.waiting == true ? work!.text : workspace.state?.workingPhrase(botID: bot.id).flatMap { $0.isEmpty ? nil : $0 } ?? work?.text ?? ""
+        let pending = pendingApproval
+        let phrase = pending ?? work ?? (workspace.collaborations.open(.bot(bot.id)).isEmpty ? workspace.state?.workingPhrase(botID: bot.id) ?? "" : "")
         HStack(spacing: 12) {
-            workspace.avatar(of: bot, size: 46)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .center, spacing: 6) {
-                    Text(bot.name).font(typeSize >= .xxLarge ? .callout.weight(.medium) : Theme.font(14, weight: .medium)).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
-                }
-                HStack(alignment: .center) {
-                    Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(work?.waiting == true ? Theme.approval : phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let date = bot.lastMessageAt {
-                        Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
+            workspace.avatar(of: bot, size: AgentSessionLayout.isPhone ? 40 : 46)
+            if AgentSessionLayout.isPhone {
+                PhoneSessionSummary(title: bot.name, time: bot.lastMessageAt.map { TimeFormat.formatShortTime($0) } ?? "",
+                                    line: phrase.isEmpty ? Self.preview(bot) : phrase,
+                                    waiting: pending != nil || work != nil, history: false, children: bot.unreadCount > 0, menu: bot.row.int("memory_epoch") != nil)
+                    .overlay(alignment: .bottomTrailing) {
+                        if bot.unreadCount > 0 {
+                            Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
+                                .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.primaryForeground)
+                                .padding(.horizontal, 4).frame(minWidth: 18, minHeight: 18)
+                                .background(Theme.primary, in: Capsule())
+                                .accessibilityLabel("\(bot.unreadCount) 条未读")
+                        }
                     }
-                    if bot.unreadCount > 0 {
-                        Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
-                            .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.primaryForeground)
-                            .frame(minWidth: 18, minHeight: 18).padding(.horizontal, 2)
-                            .background(Theme.primary, in: Capsule())
-                            .accessibilityLabel("\(bot.unreadCount) 条未读")
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(bot.name).font(typeSize >= .xxLarge ? .callout.weight(.medium) : Theme.font(14, weight: .medium)).lineLimit(1)
+                        Spacer(minLength: 4)
+                        if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
+                    }
+                    HStack(alignment: .center) {
+                        Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(pending != nil || work != nil ? Theme.approval : phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let date = bot.lastMessageAt {
+                            Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
+                        }
+                        if bot.unreadCount > 0 {
+                            Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.primaryForeground)
+                                .frame(minWidth: 18, minHeight: 18).padding(.horizontal, 2)
+                                .background(Theme.primary, in: Capsule())
+                                .accessibilityLabel("\(bot.unreadCount) 条未读")
+                        }
                     }
                 }
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 10)
-        .overlay(alignment: .bottom) { Divider().padding(.leading, 66) }
+        .overlay(alignment: .bottom) { if !AgentSessionLayout.isPhone { Divider().padding(.leading, 66) } }
         .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
+    }
+
+    private var pendingApproval: String? {
+        guard AgentSessionLayout.isPhone else { return nil }
+        return nav?.inbox.line(for: "bot:" + bot.id)
     }
 
     // A snapshot re-evaluates every row; the last message rarely changed and stripping its Markdown takes nine regexes.

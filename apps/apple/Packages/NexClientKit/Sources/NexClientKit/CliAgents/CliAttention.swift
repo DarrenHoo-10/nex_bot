@@ -33,6 +33,8 @@ public struct CliAttentionDispatch: Sendable, Hashable, Decodable {
     public var status: CliAttentionDispatchStatus
     public var reworkCount: Int
     public var question: String?
+    public var questionId: String?
+    public var options: [BotCollaboration.Option] = []
     public var doneWhen: [String]
 
     public init(
@@ -53,7 +55,7 @@ public struct CliAttentionDispatch: Sendable, Hashable, Decodable {
         self.doneWhen = doneWhen
     }
 
-    enum CodingKeys: String, CodingKey { case id, botId, title, status, reworkCount, question, doneWhen }
+    enum CodingKeys: String, CodingKey { case id, botId, title, status, reworkCount, question, questionId, options, doneWhen }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -68,6 +70,8 @@ public struct CliAttentionDispatch: Sendable, Hashable, Decodable {
         self.status = try c.decode(CliAttentionDispatchStatus.self, forKey: .status)
         self.reworkCount = max(0, try c.decodeIfPresent(Int.self, forKey: .reworkCount) ?? 0)
         self.question = try c.decodeIfPresent(String.self, forKey: .question)
+        questionId = try? c.decode(String.self, forKey: .questionId)
+        options = (try? c.decode(LossyList<BotCollaboration.Option>.self, forKey: .options))?.values ?? []
         self.doneWhen = try c.decodeIfPresent([String].self, forKey: .doneWhen) ?? []
     }
 }

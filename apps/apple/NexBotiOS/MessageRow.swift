@@ -94,7 +94,7 @@ struct MessageRow: View {
             if message.isJobStart {
                 JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { if let id = message.jobID { onOpenJob(id) } }
             } else if message.isCliDispatch {
-                BotDispatchRow(message: message, workspace: workspace, reply: onReplyCollaboration) { AgentNotifier.shared.onOpenCliSession?($0) }
+                BotDispatchRow(message: message, workspace: workspace, reply: onReplyCollaboration, inputFocus: onInlineInputFocusChange) { AgentNotifier.shared.onOpenCliSession?($0) }
             } else if message.isJobReport {
                 HStack(alignment: .bottom, spacing: 8) {
                     if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22) }

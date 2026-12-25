@@ -719,7 +719,7 @@ export class CliAttention {
     // filtered by `child` below, while worker failures and questions still
     // need to reach the lead inbox.
     const visible = this.hub.directoryVisibleSessions(true);
-    const { dispatches } = this.botLinks.attentionData();
+    const { dispatches, pendingAnswers } = this.botLinks.attentionData();
     const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
 
     const visibleKeysList = visible.map((session) => session.key);
@@ -789,6 +789,10 @@ export class CliAttention {
         phase = "decide";
       } else if (queueFailed) {
         phase = "error";
+      } else if (dispatch && pendingAnswers.has(dispatch.id)) {
+        // Includes an owner answer still with the Bot. Do not resurface the
+        // previous turn's question as an unread result while it is being handled.
+        phase = "dispatched";
       } else if (asked) {
         // Migration 99 stores asked as done. The question is actionable even
         // when the worker's ordinary result would go only to its coordinator.

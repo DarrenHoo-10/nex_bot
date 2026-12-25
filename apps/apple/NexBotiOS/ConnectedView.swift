@@ -30,6 +30,7 @@ private struct ConnectedWorkspace: View {
         self.model = model
         self.workspace = workspace
         let agents = CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope })
+        agents.tracksWaitingSnapshot = AgentSessionLayout.isPhone
         agents.setNotifications(false, persist: false)
         _agents = State(initialValue: agents)
         _nav = State(initialValue: Navigation(workspace: workspace, agents: agents))
@@ -266,14 +267,30 @@ private struct ConnectedWorkspace: View {
         AgentNotifier.shared.currentNotificationPreference = {
             RemoteNotifications.shared.hasLoadedPreference ? RemoteNotifications.shared.preference : nil
         }
+        AgentNotifier.shared.onOpenWaiting = { target in
+            guard model.workspace === workspace, UIDevice.current.userInterfaceIdiom == .phone else { return false }
+            nav.groupTarget = nil
+            nav.showMenu = false
+            nav.inbox.current = nil
+            nav.inbox.boardOpen = nil
+            agents.start()
+            nav.inbox.notification = target
+            return true
+        }
         AgentNotifier.shared.onOpenBot = { botID in
             guard model.workspace === workspace else { return }
+            nav.inbox.notification = nil
+            nav.inbox.current = nil
+            nav.inbox.boardOpen = nil
             nav.groupTarget = nil
             nav.selectTab(.bot, target: botID)
             if workspace.selectedBotID == botID { preferences.selectedAgentID = botID }
         }
         AgentNotifier.shared.onOpenCliSession = { key in
             guard model.workspace === workspace else { return }
+            nav.inbox.notification = nil
+            nav.inbox.current = nil
+            nav.inbox.boardOpen = nil
             nav.groupTarget = nil
             agents.start()
             nav.selectTab(.agent, target: key)

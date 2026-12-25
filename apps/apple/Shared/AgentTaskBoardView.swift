@@ -4,6 +4,7 @@ import NexClientKit
 /// Agent area phase 3: Task overview ("任务") showing Bot dispatches and multi-agent collaboration runs,
 /// shared between macOS and iOS.
 struct AgentTaskBoardView: View {
+    @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     let model: CliAgentsModel
     var storageScope: String? = nil
     let onOpenSession: (CliSessionKey) -> Void
@@ -73,9 +74,9 @@ struct AgentTaskBoardView: View {
                 errorRow(error)
             }
             #if os(iOS)
-            if isPhoneLayout, let board = model.board {
+            if isPhoneLayout, model.board != nil || AgentSessionLayout.isPhone {
                 PhoneTaskList(
-                    model: model, board: board, tab: tab, snoozed: snoozedWaiting,
+                    model: model, board: model.board ?? .empty, tab: tab, snoozed: snoozedWaiting,
                     busy: busyWaiting, errors: waitingErrors, accepting: acceptingDispatches,
                     open: onOpenSession, peek: peekAction, snooze: snoozeWaiting, restore: restoreWaiting,
                     answer: answerWaiting, accept: acceptDispatch, cancel: { confirmingCancelDispatch = $0 }
@@ -464,6 +465,11 @@ struct AgentTaskBoardView: View {
             if expanded, item.isPermissionRequest, let detail {
                 Text(detail).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
+            if let question = item.decision, let workspace {
+                CollaborationDecision(question: question, workspace: workspace, answered: { Task { await model.refreshBoard() } })
+                    .id(question.key)
+                    .padding(.leading, 18)
+            }
             HStack(spacing: 6) {
                 if item.isPermissionRequest && detail != nil && !expanded {
                     waitingActionButton("查看详情", tone: .neutral) { expandedWaiting.insert(item.id) }
@@ -488,7 +494,7 @@ struct AgentTaskBoardView: View {
                     waitingActionButton("打开", tone: .neutral) {
                         onOpenSession(item.sessionKey)
                     }
-                } else {
+                } else if item.decision == nil || workspace == nil {
                     waitingActionButton(item.isSecretRequest || item.isPermissionRequest ? "去处理" : "去回复", tone: .neutral) {
                         onOpenSession(item.sessionKey)
                     }
