@@ -17,6 +17,8 @@ export const decisionColumns = `d.question_id,d.options_json,d.answered_id,d.ans
     EXISTS(SELECT 1 FROM tasks t WHERE t.id=d.answer_ref AND t.bot_id=d.bot_id AND ${processing})
     OR EXISTS(SELECT 1 FROM agent_topic_inputs i LEFT JOIN tasks t ON t.id=i.task_id
       WHERE i.bot_id=d.bot_id AND i.client_id=d.answer_ref AND (i.status='pending' OR (i.status='accepted' AND ${processing})))
+    OR EXISTS(SELECT 1 FROM group_dispatch_waits w
+      WHERE w.group_id=d.group_id AND w.bot_id=d.bot_id AND w.message_id=d.answer_ref)
     OR EXISTS(SELECT 1 FROM group_deliveries g LEFT JOIN tasks t ON t.id=g.task_id
       WHERE g.message_id=d.answer_ref AND g.group_id=d.group_id AND g.bot_id=d.bot_id
         AND (g.status='queued' OR (g.status='running' AND ${processing})))
@@ -51,6 +53,12 @@ export function watchDispatchAnswers(store: CoreStore, notify: () => void) {
     CREATE TEMP TRIGGER dispatch_answer_group AFTER UPDATE OF status,bot_id ON main.group_deliveries
     WHEN (OLD.bot_id<>NEW.bot_id OR (OLD.status IN ('queued','running')) <> (NEW.status IN ('queued','running')))
       AND EXISTS(SELECT 1 FROM bot_cli_dispatches WHERE group_id=NEW.group_id AND status='needs_user' AND answer_ref=NEW.message_id)
+    BEGIN SELECT dispatch_answer_changed(); END;
+    CREATE TEMP TRIGGER dispatch_answer_wait AFTER INSERT ON main.group_dispatch_waits
+    WHEN EXISTS(SELECT 1 FROM bot_cli_dispatches WHERE group_id=NEW.group_id AND status='needs_user' AND answer_ref=NEW.message_id)
+    BEGIN SELECT dispatch_answer_changed(); END;
+    CREATE TEMP TRIGGER dispatch_answer_wait_end AFTER DELETE ON main.group_dispatch_waits
+    WHEN EXISTS(SELECT 1 FROM bot_cli_dispatches WHERE group_id=OLD.group_id AND status='needs_user' AND answer_ref=OLD.message_id)
     BEGIN SELECT dispatch_answer_changed(); END;
     CREATE TEMP TRIGGER dispatch_answer_transfer AFTER UPDATE OF bot_id ON main.bot_cli_dispatches
     WHEN OLD.bot_id<>NEW.bot_id AND OLD.status='needs_user' AND OLD.answer_ref IS NOT NULL

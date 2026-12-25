@@ -452,17 +452,27 @@ export class GroupChats {
 
   private transferAnswer(row: Row, lead: string) {
     if (row.status !== "needs_user" || !row.answer_ref) return row.answer_ref;
-    // An answer is an ordinary quoted owner message, not a review delivery.
-    // Fence its old task before reusing the queue row so a late result cannot post.
-    const delivery = this.store.get(`SELECT d.id,m.deleted_at,r.stopped
-      FROM group_deliveries d JOIN group_messages m ON m.id=d.message_id JOIN group_roots r ON r.id=d.root_id
-      WHERE d.group_id=? AND d.message_id=? AND d.bot_id=? AND d.stage='reply' AND d.status IN ('queued','running')
-        AND m.sender_id IS NULL AND m.quote_id=?`, row.group_id, row.answer_ref, row.bot_id, row.group_message_id);
-    if (!delivery) return null;
-    this.cancelWhere("id=?", [delivery.id]);
-    if (delivery.deleted_at || delivery.stopped) return null;
+    const answer = this.store.get(`SELECT m.deleted_at,r.stopped,w.message_id AS waiting
+      FROM group_messages m JOIN group_roots r ON r.id=m.root_id
+      LEFT JOIN group_dispatch_waits w ON w.group_id=m.group_id AND w.root_id=m.root_id AND w.message_id=m.id AND w.bot_id=?
+      WHERE m.group_id=? AND m.id=? AND m.sender_id IS NULL AND m.quote_id=?`,
+      row.bot_id, row.group_id, row.answer_ref, row.group_message_id);
+    if (!answer) return null;
+    const deliveries = this.store.all(`SELECT id,status FROM group_deliveries
+      WHERE group_id=? AND message_id=? AND bot_id=? AND (stage='reply' OR stage LIKE 'consent:%')
+        AND status IN ('queued','running') ORDER BY rowid DESC`, row.group_id, row.answer_ref, row.bot_id);
+    // Consent may already be waiting or queued while the preceding attempt is
+    // still running. Fence the old task and transfer only the newest stage.
+    const valid = !answer.deleted_at && !answer.stopped;
+    const next = valid && !answer.waiting ? deliveries[0] : undefined;
+    for (const delivery of deliveries) {
+      if (delivery !== next || delivery.status === "running") this.cancelWhere("id=?", [delivery.id]);
+    }
+    if (!next) return valid && answer.waiting ? row.answer_ref : null;
     const moved = this.store.run(`UPDATE OR IGNORE group_deliveries SET bot_id=?,status='queued',task_id=NULL,
-      attempt=attempt+1,detail='' WHERE id=? AND status='stopped'`, lead, delivery.id);
+      attempt=attempt+?,detail='' WHERE id=? AND status IN ('queued','stopped')`,
+      lead, Number(next.status === "running"), next.id);
+    if (!moved.changes) this.cancelWhere("id=?", [next.id]);
     return moved.changes ? row.answer_ref : null;
   }
 
@@ -470,8 +480,6 @@ export class GroupChats {
     const open = this.openWork(group);
     if (this.store.isExternalBot(lead) && (open.length || this.store.get("SELECT 1 FROM group_dispatch_waits WHERE group_id=?", group)))
       throw new IdentityError(409, "群协作进行中，请选择本地负责助手");
-    this.store.run("UPDATE group_dispatch_waits SET bot_id=? WHERE group_id=?", lead, group);
-    this.store.run(`UPDATE group_deliveries SET bot_id=? WHERE group_id=? AND stage LIKE 'consent:%' AND status='queued'`, lead, group);
     for (const row of open) {
       this.withdrawResult(String(row.id));
       const answerRef = this.transferAnswer(row, lead);
@@ -479,6 +487,8 @@ export class GroupChats {
         delivery_attempts=0,updated_at=? WHERE id=?`, lead, answerRef, now(), row.id);
       if (row.status === "reviewing") this.queueDispatch({ ...row, bot_id: lead, delivery_attempts: 0 });
     }
+    this.store.run("UPDATE group_dispatch_waits SET bot_id=? WHERE group_id=?", lead, group);
+    this.store.run(`UPDATE group_deliveries SET bot_id=? WHERE group_id=? AND stage LIKE 'consent:%' AND status='queued'`, lead, group);
   }
 
   /** The dispatch row is the durable payload. The queue only stores its identity and turn. */
@@ -1185,7 +1195,12 @@ export class GroupChats {
 
   settle(taskId: string): boolean {
     const d = this.store.get("SELECT * FROM group_deliveries WHERE task_id=?", taskId);
-    if (!d) return this.isExecution(taskId);
+    if (!d) {
+      if (!this.isExecution(taskId)) return false;
+      // A transferred delivery has detached this task, but it still occupied its queue.
+      this.schedule();
+      return true;
+    }
     const task = this.store.get("SELECT status,result_summary,ended_at FROM tasks WHERE id=?", taskId);
     if (!task?.ended_at) return true;
     if (d.status !== "running") { this.schedule(); return true; }
