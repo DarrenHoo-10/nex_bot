@@ -2,7 +2,7 @@
 //! association is independent of the chat row, which withdrawal removes.
 use super::*;
 use crate::postgres::PgRead;
-use core_domain::CoreError;
+use core_domain::{CoreError, domains::bots};
 
 type Links = dyn References<PgRead, PgWrite>;
 
@@ -38,17 +38,52 @@ pub enum ObjectDisposition {
 pub struct AttachmentLifecycle {
     links: std::sync::Arc<Links>,
 }
+impl bots::Cleaner<PgWrite> for AttachmentLifecycle {
+    fn clean<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        page: bots::Cleanup<'a>,
+    ) -> bots::Pending<'a, bots::Page> {
+        Box::pin(async move {
+            let next = self.clean(tx, page).await?;
+            Ok(bots::Page { next })
+        })
+    }
+
+    fn verify<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        operation: &'a str,
+        bot: &'a str,
+    ) -> bots::Pending<'a, bool> {
+        Box::pin(self.verify(tx, operation, bot))
+    }
+}
+
+impl<M: Send> bots::AttachmentStatus<PgTx<M>> for AttachmentLifecycle {
+    fn attachment_status<'a>(
+        &'a self,
+        tx: &'a mut PgTx<M>,
+        operation: &'a str,
+        bot: &'a str,
+    ) -> bots::Pending<'a, bots::AttachmentState> {
+        Box::pin(async move {
+            Ok(match tx.attachment_progress(operation, bot).await? {
+                AttachmentProgress::Pending => bots::AttachmentState::Pending,
+                AttachmentProgress::NeedsRetry => bots::AttachmentState::NeedsRetry,
+                AttachmentProgress::Complete => bots::AttachmentState::Complete,
+            })
+        })
+    }
+}
+
 impl AttachmentLifecycle {
     pub fn new(links: std::sync::Arc<Links>) -> Self {
         Self { links }
     }
 
-    pub async fn clean(
-        &self,
-        tx: &mut PgWrite,
-        page: core_domain::domains::bots::Cleanup<'_>,
-    ) -> Result<Option<String>> {
-        if page.phase != core_domain::domains::bots::Phase::Attachments {
+    pub async fn clean(&self, tx: &mut PgWrite, page: bots::Cleanup<'_>) -> Result<Option<String>> {
+        if page.phase != bots::Phase::Attachments {
             return Err(CoreError::Invalid);
         }
         tx.clean_attachment_page(
@@ -78,7 +113,9 @@ impl AttachmentLifecycle {
     /// immutable key may have several waiters. D06 forgets *all* waiters
     /// when this returns false, so link all of them in this transaction.
     pub async fn reserve_object(&self, tx: &mut PgWrite, key: &str, token: &str) -> Result<bool> {
-        tx.lock_workflow().await?;
+        // start_bot_object already holds the claim, cleanup row and key.
+        // Never acquire the workflow lock behind them. Recheck the token
+        // and take the same row/key pair for direct adapter calls as well.
         let wid = tx.context().wid();
         let operation=sqlx::query_scalar::<_,Option<String>>(
             "SELECT operation_id FROM app.bot_object_cleanup WHERE wid=$1 AND token=$2 AND object_key=$3 FOR UPDATE")
@@ -441,29 +478,6 @@ impl PgWrite {
                 Ok(ObjectDisposition::Managed)
             }
         }
-    }
-}
-
-// b1417f7be predates D06's inherent method. Keep the compatibility
-// implementation local to D14. The D06 method takes precedence on integration.
-pub trait BotObjectGuard {
-    fn guard_bot_object_reference(&mut self, key: &str) -> impl Future<Output = Result<()>> + Send;
-}
-impl BotObjectGuard for PgWrite {
-    async fn guard_bot_object_reference(&mut self, key: &str) -> Result<()> {
-        self.lock_attachment_object(key).await?;
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM app.bot_object_reservations
-          WHERE wid=app.current_wid() AND object_key=$1)",
-        )
-        .bind(key)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)?
-        {
-            return Err(CoreError::Conflict);
-        }
-        Ok(())
     }
 }
 
