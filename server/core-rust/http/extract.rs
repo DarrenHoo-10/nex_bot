@@ -12,6 +12,29 @@ use std::error::Error;
 #[derive(Clone, Copy)]
 pub(super) struct BodyLimit(pub(super) usize);
 
+/// Missing request context indicates a registration error. Keep type names
+/// in server logs only, independent of the route's business error renderer.
+pub struct Required<T>(pub T);
+
+impl<S: Send + Sync, T: Clone + Send + Sync + 'static> FromRequestParts<S> for Required<T> {
+    type Rejection = axum::response::Response;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<T>()
+            .cloned()
+            .map(Self)
+            .ok_or_else(|| {
+                eprintln!(
+                    "ERROR: missing request context {} on {:?}",
+                    std::any::type_name::<T>(),
+                    parts.extensions.get::<core_wire::public::RouteId>()
+                );
+                super::errors::api(CoreError::MissingService)
+            })
+    }
+}
+
 pub struct LegacyPath<T>(pub T);
 pub struct LegacyQuery<T>(pub T);
 
@@ -116,7 +139,15 @@ impl<S: Send + Sync, T: DeserializeOwned, const OPTIONAL: bool> FromRequest<S>
         if !input.trim_start().starts_with('{') {
             return Err(ApiError(CoreError::MalformedBody));
         }
-        let value = serde_json::from_str(input).map_err(|_| CoreError::MalformedBody)?;
+        let value = serde_json::from_str(input).map_err(|error| {
+            // A type mismatch can precede a syntax error later in the same
+            // object. Only valid JSON may receive a domain validation code.
+            if error.is_data() && serde_json::from_str::<serde::de::IgnoredAny>(input).is_ok() {
+                CoreError::Invalid
+            } else {
+                CoreError::MalformedBody
+            }
+        })?;
         Ok(Self { value, raw })
     }
 }

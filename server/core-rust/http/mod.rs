@@ -25,11 +25,12 @@ mod lease;
 pub use lease::supervise;
 #[cfg(unix)]
 pub mod private_socket;
-pub use extract::{BoundedBody, LegacyJson, LegacyPath, LegacyQuery, VaultJson};
+pub use extract::{BoundedBody, LegacyJson, LegacyPath, LegacyQuery, Required, VaultJson};
 mod state;
 mod streams;
 pub use state::{AppState, Config, RequestAuth};
-pub use streams::{Drain, StreamContext, websocket};
+use streams::Drain;
+pub use streams::{StreamContext, websocket};
 
 #[derive(Clone, Copy)]
 enum Access {
@@ -129,6 +130,9 @@ impl From<CoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if matches!(self.0, CoreError::MissingService) {
+            return errors::api(self.0);
+        }
         // Only this typed marker opts into the route renderer.
         let mut response = StatusCode::BAD_REQUEST.into_response();
         response.extensions_mut().insert(self.0);
@@ -157,7 +161,7 @@ pub fn public_error(error: PublicError) -> Response {
 }
 
 pub(crate) async fn missing(uri: Uri) -> Response {
-    if uri.path().starts_with("/api/") {
+    if uri.path() == "/api" || uri.path().starts_with("/api/") {
         errors::api(CoreError::NotFound)
     } else {
         StatusCode::NOT_FOUND.into_response()
@@ -165,7 +169,11 @@ pub(crate) async fn missing(uri: Uri) -> Response {
 }
 
 pub fn router(registry: &[&[Route]], state: AppState) -> Router {
-    with_request_ids(routes(registry, &state).fallback(missing))
+    with_request_ids(
+        routes(registry, &state)
+            .method_not_allowed_fallback(missing)
+            .fallback(missing),
+    )
 }
 
 pub(crate) fn routes(registry: &[&[Route]], state: &AppState) -> Router {
@@ -177,8 +185,7 @@ pub(crate) fn routes(registry: &[&[Route]], state: &AppState) -> Router {
         ));
         app = app.route(route.path, methods);
     }
-    app.method_not_allowed_fallback(missing)
-        .with_state(state.clone())
+    app.with_state(state.clone())
 }
 
 pub(crate) fn with_request_ids(app: Router) -> Router {
@@ -223,9 +230,9 @@ async fn bounded(
                 (route.render)(error)
             } else {
                 guard.disarm();
-                streams::close_sse(
+                streams::watch_body(
                     response,
-                    streams::StreamContext::for_state(call.cancel, &state),
+                    StreamContext::for_state(call.cancel, &state, None),
                 )
             }
         }
@@ -293,9 +300,10 @@ async fn dispatch(
         parts.extensions.insert(ctx);
     }
     if route.timeout == Timeout::Stream {
+        let drain = parts.extensions.remove::<Drain>();
         parts
             .extensions
-            .insert(StreamContext::for_state(call.cancel.clone(), state));
+            .insert(StreamContext::for_state(call.cancel.clone(), state, drain));
     } else {
         parts.extensions.insert(call.clone());
     }
@@ -350,7 +358,7 @@ where
     L::Addr: std::fmt::Debug,
 {
     let (sender, mut drain) = tokio::sync::mpsc::channel(1);
-    let router = router.layer(axum::Extension(Drain(sender)));
+    let router = router.layer(axum::Extension(Drain { _sender: sender }));
     let server = axum::serve(listener, router.into_make_service())
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .into_future();

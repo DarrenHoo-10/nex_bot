@@ -22,6 +22,7 @@ pub enum CoreError {
     Busy,
     UnknownEffect,
     Internal,
+    MissingService,
     Timeout,
     TooLarge,
     Identity {
@@ -83,6 +84,7 @@ impl CoreError {
             Self::StaleFence => failure(503, "服务正在重启，请稍后重试", None),
             Self::Busy => failure(503, "", None),
             Self::UnknownEffect | Self::Internal => failure(400, "请求失败", None),
+            Self::MissingService => failure(500, "", None),
             Self::Timeout => failure(408, "", None),
             Self::TooLarge => failure(400, "请求过大", None),
             Self::Identity {

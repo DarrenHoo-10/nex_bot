@@ -11,11 +11,14 @@ async fn main() -> std::io::Result<()> {
     let private = http::local_listener("CORE_EDGE_INTERNAL_ADDR", 8802).await?;
 
     let shutdown = CancellationToken::new();
-    let state = http::AppState::locked(shutdown.clone());
-    http::supervise(&state, async {
+    // Supply distinct authenticators here: browser/API credentials outside,
+    // signed service requests only inside. Share the same store and permit.
+    let public_state = http::AppState::locked(shutdown.clone());
+    let internal_state = http::AppState::locked(shutdown.clone());
+    http::supervise(&public_state, async {
         tokio::try_join!(
-            http::serve(public, router(state.clone()), shutdown.clone()),
-            http::serve(private, internal_router(state.clone()), shutdown),
+            http::serve(public, router(public_state.clone()), shutdown.clone()),
+            http::serve(private, internal_router(internal_state), shutdown),
         )?;
         Ok(())
     })

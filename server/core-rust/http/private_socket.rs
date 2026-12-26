@@ -1,6 +1,6 @@
 use std::{
     fs, io,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -12,6 +12,7 @@ use tokio::{
 pub struct BoundPath {
     path: PathBuf,
     original: fs::Metadata,
+    _lock: fs::File,
 }
 
 fn remove_same_socket(path: &Path, original: &fs::Metadata) -> io::Result<()> {
@@ -26,14 +27,38 @@ fn remove_same_socket(path: &Path, original: &fs::Metadata) -> io::Result<()> {
 
 impl Drop for BoundPath {
     fn drop(&mut self) {
-        // If a new launcher owns the directory, let it handle any stale name.
-        if let Some(parent) = self.path.parent()
-            && let Ok(dir) = fs::File::open(parent)
-            && dir.try_lock().is_ok()
-        {
-            let _ = remove_same_socket(&self.path, &self.original);
+        let _ = remove_same_socket(&self.path, &self.original);
+    }
+}
+
+// Keep the lock inode across restarts. Unlinking it while contenders have
+// open descriptors would allow two launchers to hold separate locks.
+async fn lock_socket(path: &Path) -> io::Result<fs::File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(name)?;
+    if !lock.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for attempt in 0..=10 {
+        match lock.try_lock().map_err(io::Error::from) {
+            Ok(()) => return Ok(lock),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if attempt < 10 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
+    Err(io::ErrorKind::AddrInUse.into())
 }
 
 pub async fn bind(variable: &'static str) -> io::Result<(UnixListener, BoundPath)> {
@@ -44,6 +69,16 @@ pub async fn bind(variable: &'static str) -> io::Result<(UnixListener, BoundPath
 }
 
 async fn bind_path(path: PathBuf) -> io::Result<(UnixListener, BoundPath)> {
+    bind_with(path, |path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o660))
+    })
+    .await
+}
+
+async fn bind_with(
+    path: PathBuf,
+    permissions: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<(UnixListener, BoundPath)> {
     let parent = path
         .parent()
         .filter(|p| p.is_absolute())
@@ -54,8 +89,7 @@ async fn bind_path(path: PathBuf) -> io::Result<(UnixListener, BoundPath)> {
     }
     // Serialize probe/unlink/bind across launchers. Never infer staleness
     // from a timeout, denied access, symlink or an unexpected connect error.
-    let dir = fs::File::open(parent)?;
-    dir.try_lock().map_err(io::Error::from)?;
+    let lock = lock_socket(&path).await?;
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_socket() => {
             match timeout(Duration::from_secs(1), UnixStream::connect(&path)).await {
@@ -73,9 +107,10 @@ async fn bind_path(path: PathBuf) -> io::Result<(UnixListener, BoundPath)> {
     let listener = UnixListener::bind(&path)?;
     let socket = BoundPath {
         original: fs::symlink_metadata(&path)?,
+        _lock: lock,
         path,
     };
-    fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o660))?;
+    permissions(&socket.path)?;
     Ok((listener, socket))
 }
 
@@ -109,6 +144,7 @@ mod tests {
         UnixStream::connect(&path).await?;
         drop((listener, replacement));
         fs::remove_file(path)?;
+        fs::remove_file(dir.join("w.sock.lock"))?;
         fs::remove_dir(dir)
     }
 
@@ -126,13 +162,51 @@ mod tests {
         fs::remove_file(link)?;
         fs::remove_file(&path)?;
         drop(UnixListener::bind(&path)?);
-        let lock = fs::File::open(&dir)?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock = lock_socket(&path).await?;
         assert!(bind_path(path.clone()).await.is_err());
         assert!(path.exists());
         drop(lock);
         drop(bind_path(path.clone()).await?);
         assert!(!path.exists());
+        fs::remove_file(dir.join("g.sock.lock"))?;
+        fs::remove_file(dir.join("link.lock"))?;
+        fs::remove_dir(dir)
+    }
+
+    #[tokio::test]
+    async fn concurrent_names_retry_and_failed_permissions_cleanup() -> io::Result<()> {
+        let dir = directory();
+        let path = dir.join("one.sock");
+        let lock = lock_socket(&path).await?;
+        let second = bind_path(dir.join("two.sock")).await?;
+        let release = async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(lock);
+        };
+        let (first, ()) = tokio::join!(bind_path(path.clone()), release);
+        drop(first?);
+        drop(second);
+        let failed = bind_with(
+            path.clone(),
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        )
+        .await;
+        assert!(matches!(failed,Err(e) if e.kind()==io::ErrorKind::PermissionDenied));
+        assert!(!path.exists());
+        drop(UnixListener::bind(&path)?);
+        let active = UnixListener::bind(dir.join("other.sock"))?;
+        assert!(bind_path(dir.join("other.sock")).await.is_err());
+        UnixStream::connect(dir.join("other.sock")).await?;
+        drop(active);
+        for name in [
+            "one.sock",
+            "one.sock.lock",
+            "two.sock.lock",
+            "other.sock",
+            "other.sock.lock",
+        ] {
+            fs::remove_file(dir.join(name))?;
+        }
         fs::remove_dir(dir)
     }
 }

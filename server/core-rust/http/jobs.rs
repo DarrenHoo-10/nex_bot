@@ -55,18 +55,83 @@ pub fn start(
     context: &WorkspaceContext,
     jobs: &'static [Job],
 ) -> Result<JoinSet<Result<()>>> {
-    let mut set = JoinSet::new();
-    for job in jobs {
+    start_jobs(state, context, jobs.iter())
+}
+
+fn start_jobs(
+    state: &AppState,
+    context: &WorkspaceContext,
+    jobs: impl Iterator<Item = &'static Job>,
+) -> Result<JoinSet<Result<()>>> {
+    // Reject the complete registry before any recovery callback can run.
+    let jobs: Vec<_> = jobs.collect();
+    let mut names = std::collections::BTreeSet::new();
+    for job in &jobs {
         if job.owner != crate::OWNER
             || job.name.is_empty()
+            || !names.insert(job.name)
             || matches!(job.schedule,Schedule::Every(d) if d.is_zero())
         {
             return Err(CoreError::Invalid);
         }
+    }
+    let mut set = JoinSet::new();
+    for job in jobs {
         set.spawn(supervise(state.clone(), context.clone(), job));
     }
     Ok(set)
 }
+/// Only the composition root supplies this verified local job identity.
+/// It must never be taken from a current HTTP request.
+pub struct Authorization(pub WorkspaceContext);
+
+pub(crate) async fn run_registered(
+    state: &AppState,
+    registry: &'static [&'static [Job]],
+    server: impl Future<Output = std::io::Result<()>>,
+) -> std::io::Result<()> {
+    use std::io;
+    if registry.iter().all(|jobs| jobs.is_empty()) {
+        return server.await;
+    }
+    let auth = state
+        .service::<Authorization>()
+        .map_err(|_| io::Error::other("missing job authorization"))?;
+    if !matches!(auth.0.principal(), core_domain::access::Principal::Job(_)) {
+        return Err(io::Error::other("invalid job principal"));
+    }
+    let mut set = start_jobs(
+        state,
+        &auth.0,
+        registry.iter().flat_map(|group| group.iter()),
+    )
+    .map_err(|_| io::Error::other("invalid job registration"))?;
+    tokio::pin!(server);
+    let result = tokio::select! {
+        done=&mut server=>done,
+        result=set.join_next()=>{
+            let expected=state.shutdown.is_cancelled() && matches!(result,Some(Ok(Ok(()))));
+            state.shutdown.cancel();
+            server.await?;
+            if expected {Ok(())} else {Err(io::Error::other("background job stopped"))}
+        }
+    };
+    state.shutdown.cancel();
+    let drain = async {
+        while let Some(job) = set.join_next().await {
+            if !matches!(job, Ok(Ok(()))) {
+                return Err(io::Error::other("background job failed"));
+            }
+        }
+        Ok(())
+    };
+    match timeout(super::DRAIN_TIMEOUT, drain).await {
+        Ok(status) => status?,
+        Err(_) => eprintln!("WARN: job drain timed out"),
+    }
+    result
+}
+
 async fn supervise(state: AppState, context: WorkspaceContext, job: &'static Job) -> Result<()> {
     let store = state.store()?;
     let revoked = store.revoked();

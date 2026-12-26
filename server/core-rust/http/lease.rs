@@ -11,6 +11,7 @@ pub async fn supervise(
     state: &AppState,
     server: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
+    let server = super::jobs::run_registered(state, crate::domains::JOB_REGISTRY, server);
     let (Ok(store), Ok(config)) = (state.store(), state.config()) else {
         return server.await;
     };

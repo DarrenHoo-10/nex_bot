@@ -1,6 +1,5 @@
 use super::*;
 use axum::{
-    Extension,
     body::to_bytes,
     http::Request as HttpRequest,
     routing::{get, post},
@@ -148,7 +147,7 @@ async fn sse_survives_request_timeout_and_drains_on_shutdown() {
     let stop = CancellationToken::new();
     let app = router(
         &[&[Route::new("/events", Timeout::Stream, || {
-            get(|Extension(ctx): Extension<StreamContext>| async move {
+            get(|Required(ctx): Required<StreamContext>| async move {
                 let data = stream::once(async move {
                     let old = ctx.operation();
                     tokio::time::sleep(Duration::from_secs(100)).await;
@@ -185,20 +184,15 @@ async fn sse_survives_request_timeout_and_drains_on_shutdown() {
 
 #[tokio::test]
 async fn websocket_survives_deadline_and_sends_close_on_shutdown() {
-    use axum::{
-        Extension,
-        extract::ws::{Message, WebSocketUpgrade},
-    };
+    use axum::extract::ws::{Message, WebSocketUpgrade};
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message as Client;
     let stop = CancellationToken::new();
     let app = router(
         &[&[Route::new("/ws", Timeout::Stream, || {
             get(
-                |upgrade: WebSocketUpgrade,
-                 Extension(ctx): Extension<StreamContext>,
-                 Extension(drain): Extension<Drain>| async move {
-                    websocket(upgrade, ctx.clone(), drain, move |socket| {
+                |upgrade: WebSocketUpgrade, Required(ctx): Required<StreamContext>| async move {
+                    websocket(upgrade, ctx.clone(), move |socket| {
                         Box::pin(async move {
                             tokio::time::sleep(Duration::from_secs(100)).await;
                             assert_eq!(ctx.operation().check(), Ok(()));
@@ -641,10 +635,14 @@ async fn drain_timeout_exits_normally_but_io_errors_propagate() {
 async fn disconnect_cancels_stream_operations_without_stopping_server() {
     let stop = CancellationToken::new();
     let cancel = stop.child_token();
-    let ctx = StreamContext::for_state(cancel, &AppState::locked(stop.clone()));
+    let ctx = StreamContext::for_state(cancel, &AppState::locked(stop.clone()), None);
     let op = ctx.operation();
-    let response = ([(header::CONTENT_TYPE, "text/event-stream")], Body::empty()).into_response();
-    drop(streams::close_sse(response, ctx));
+    let response = (
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(futures_util::stream::pending::<Result<String, io::Error>>()),
+    )
+        .into_response();
+    drop(streams::watch_body(response, ctx));
     assert_eq!(op.check(), Err(CoreError::Busy));
     assert!(!stop.is_cancelled());
 }
@@ -699,4 +697,138 @@ async fn raw_forwarders_are_bounded_without_prebuffering() {
         .status(),
         204
     );
+}
+
+#[tokio::test]
+async fn missing_context_and_services_have_safe_diagnostics() {
+    use core_domain::access::{WorkspaceContext, WriteFence};
+    let app = fixture(&[
+        Route::new("/context", Timeout::Normal, || {
+            get(|_: Required<WorkspaceContext>| async {})
+        })
+        .public(),
+        Route::new("/fence", Timeout::Normal, || {
+            get(|_: Required<WriteFence>| async {})
+        })
+        .public(),
+        Route::new("/stream", Timeout::Normal, || {
+            get(|_: Required<StreamContext>| async {})
+        })
+        .public(),
+        Route::new("/call", Timeout::Stream, || {
+            get(|_: Required<Call>| async {})
+        })
+        .public(),
+        Route::new("/service", Timeout::Normal, || {
+            get(|State(state): State<AppState>| async move {
+                state
+                    .service::<String>()
+                    .map(|_| StatusCode::OK)
+                    .map_err(ApiError)
+            })
+        })
+        .public(),
+    ]);
+    for path in ["/context", "/fence", "/stream", "/call", "/service"] {
+        let response = send(
+            &app,
+            HttpRequest::get(path).body(Body::empty()).expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), 500);
+        assert_eq!(
+            body(response).await,
+            json!({"error":"服务出错了，请稍后重试"})
+        );
+    }
+    let state = AppState::locked(CancellationToken::new())
+        .with_service(String::from("one"))
+        .with_service(2u32);
+    assert_eq!(
+        *state.clone().service::<String>().expect("configured"),
+        "one"
+    );
+    assert_eq!(*state.service::<u32>().expect("other"), 2);
+    assert!(matches!(
+        state.service::<u64>(),
+        Err(CoreError::MissingService)
+    ));
+}
+
+#[tokio::test]
+async fn cli_typed_json_distinguishes_invalid_fields_from_syntax() {
+    #[derive(serde::Deserialize)]
+    struct Input {
+        count: u64,
+    }
+    let app = fixture(&[Route::new("/cli", Timeout::Normal, || {
+        post(|v: LegacyJson<Input>| async move { v.value.count.to_string() })
+    })
+    .public()
+    .errors(errors::cli)]);
+    for (payload, data) in [
+        ("{}", true),
+        (r#"{"count":"x"}"#, true),
+        (r#"{"count":"x","b":}"#, false),
+        ("[]", false),
+        ("{", false),
+    ] {
+        let response = send(
+            &app,
+            HttpRequest::post("/cli")
+                .body(Body::from(payload))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            body(response).await,
+            if data {
+                json!({"error":"参数不合法","code":"invalid"})
+            } else {
+                json!({"error":"请求失败，请稍后重试"})
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn streaming_download_cancels_on_disconnect_and_bytes_keep_length() {
+    use axum::body::HttpBody;
+    let app = fixture(&[
+        Route::new("/download", Timeout::Long, || {
+            get(|Required(call): Required<Call>| async move {
+                let mut response =
+                    Body::from_stream(futures_util::stream::pending::<Result<String, io::Error>>())
+                        .into_response();
+                response.extensions_mut().insert(call);
+                response
+            })
+        })
+        .public(),
+        Route::new("/fixed", Timeout::Normal, || get(|| async { "bytes" })).public(),
+    ]);
+    let mut response = send(
+        &app,
+        HttpRequest::get("/download")
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    let call = response
+        .extensions_mut()
+        .remove::<Call>()
+        .expect("operation");
+    assert!(!call.cancel.is_cancelled());
+    drop(response);
+    assert!(call.cancel.is_cancelled());
+    let response = send(
+        &app,
+        HttpRequest::get("/fixed")
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(response.body().size_hint().exact(), Some(5));
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "5");
 }

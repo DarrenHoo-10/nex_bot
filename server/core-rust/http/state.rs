@@ -30,6 +30,7 @@ pub struct Config {
 pub struct AppState {
     pub shutdown: CancellationToken,
     configured: Option<Arc<Services>>,
+    services: Arc<axum::http::Extensions>,
 }
 struct Services {
     config: Config,
@@ -42,6 +43,7 @@ impl AppState {
     pub fn locked(shutdown: CancellationToken) -> Self {
         Self {
             shutdown,
+            services: Arc::default(),
             configured: None,
         }
     }
@@ -53,6 +55,7 @@ impl AppState {
     ) -> Self {
         Self {
             shutdown,
+            services: Arc::default(),
             configured: Some(Arc::new(Services {
                 config,
                 store,
@@ -60,6 +63,22 @@ impl AppState {
             })),
         }
     }
+    /// Register in the composition root before cloning the state into routers.
+    pub fn with_service<T: Send + Sync + 'static>(mut self, service: T) -> Self {
+        Arc::make_mut(&mut self.services).insert(Arc::new(service));
+        self
+    }
+
+    pub fn service<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {
+        self.services.get::<Arc<T>>().cloned().ok_or_else(|| {
+            eprintln!(
+                "ERROR: missing application service {}",
+                std::any::type_name::<T>()
+            );
+            CoreError::MissingService
+        })
+    }
+
     pub fn store(&self) -> Result<&PgStore> {
         self.configured
             .as_ref()
@@ -72,7 +91,7 @@ impl AppState {
             .map(|s| &s.config)
             .ok_or(CoreError::Busy)
     }
-    pub(super) async fn authorize(
+    pub(crate) async fn authorize(
         &self,
         route: RouteId,
         parts: &Parts,
