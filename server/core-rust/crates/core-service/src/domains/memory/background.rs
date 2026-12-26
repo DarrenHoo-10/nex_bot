@@ -236,8 +236,16 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
             allowed.push(bot.clone());
         }
     }
+    let mut windows = std::collections::HashMap::new();
+    for bot in &allowed {
+        if let Some(pair) = store.read(ctx).await?.dedupe_window(OWNER, bot).await? {
+            windows.insert(bot.clone(), pair);
+        }
+    }
     let mut tx = store.write(ctx, fence).await?;
-    let moved = tx.memory_batch(OWNER, &*config.ports, &allowed).await?;
+    let moved = tx
+        .memory_batch(OWNER, &*config.ports, &allowed, &windows)
+        .await?;
     tx.commit().await?;
     let embeddings = async {
         let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
@@ -249,7 +257,11 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                 providers: &providers,
             };
             for pool in [Pool::Note, Pool::Document] {
-                if lookup.embed(fence, pool, 8).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(2), lookup.embed(fence, pool, 8))
+                        .await,
+                    Ok(Ok(_))
+                ) {
                     eprintln!("memory.due: embedding pool unavailable");
                 }
             }
@@ -266,7 +278,11 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                     providers: &providers,
                 };
                 for pool in [Pool::Memory, Pool::Episode] {
-                    if lookup.embed(fence, pool, 8).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(2), lookup.embed(fence, pool, 8))
+                            .await,
+                        Ok(Ok(_))
+                    ) {
                         eprintln!("memory.due: embedding pool unavailable");
                     }
                 }

@@ -92,32 +92,26 @@ impl<M: Send> PgTx<M> {
             search_allowed: true,
         };
         let rows = self
-            .memory_rows(
+            .memory_counts(
                 &reader,
                 Pool::Memory,
                 &Filter {
                     exact: true,
                     ..Default::default()
                 },
-                i64::MAX,
             )
             .await?;
-        let mut counts = std::collections::BTreeMap::new();
-        let mut topics = Vec::new();
-        for r in rows.into_iter().filter(|r| r.extra["botId"] == bot) {
-            *counts
-                .entry(string(&r.extra, "kind").to_owned())
-                .or_insert(0) += 1;
-            if r.extra["kind"] == "topic" {
-                topics.push(r.header());
-            }
-        }
         v["counts"] = json!(
-            counts
-                .iter()
-                .map(|(k, n)| json!({"kind":k,"count":n}))
+            rows["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|g| json!({"kind":g["projectKey"],"count":g["active"]}))
                 .collect::<Vec<_>>()
         );
+        let query=format!("WITH visible AS ({}) SELECT jsonb_build_object('ref','personal:'||id,'title',title,'kind','memory','version',version,'updatedAt',updated_at)
+            FROM visible WHERE extra->>'botId'=$3 AND extra->>'kind'='topic' ORDER BY updated_at DESC,id LIMIT 100",super::read::permitted_memories());
+        let topics: Vec<Value> = vals!(self, &query, owner, false, bot);
         v["topics"] = json!(topics);
         if v["settings"]["cursor_offset"].as_i64().unwrap_or(0) > 0 {
             v["pending"] = json!(v["pending"].as_i64().unwrap_or(0) + 1);
@@ -278,9 +272,17 @@ impl PgWrite {
             }
             if v.get("closeWorkId").is_some() {
                 let key = required(v, "closeWorkId", 100)?;
+                // Close accepted-but-unanswered jobs as well. The
+                // memory_closed trigger records the terminal unknown state.
+                exec!(
+                    self,
+                    "UPDATE app.memory_work SET uncertain=true WHERE id=$1 AND bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$2)",
+                    key,
+                    owner
+                );
                 let bot: Option<String> = opt!(
                     self,
-                    "DELETE FROM app.memory_work w WHERE w.id=$1 AND w.uncertain AND w.bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$2) RETURNING bot_id",
+                    "DELETE FROM app.memory_work w WHERE w.id=$1 AND w.bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$2) RETURNING bot_id",
                     key,
                     owner
                 );

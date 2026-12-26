@@ -8,6 +8,7 @@ impl PgWrite {
             return Ok(());
         }
         self.lock_workflow().await?;
+        self.check_internal()?;
         exec!(
             self,
             "INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at)
@@ -88,7 +89,37 @@ impl PgWrite {
                 self.memory_document_delete(owner, key, version).await?;
             }
             "retire" => self.retire_memories(&[key.to_owned()]).await?,
-            "keep" => {}
+            "keep" if doc => {}
+            "keep" => {
+                // Keep the entire text, but never its deleted citations.
+                // Re-evaluate all references here, not just the 24 excerpts
+                // sent for review. Episode hashes use the archived body.
+                let query=format!("WITH {SOURCES}
+                 SELECT coalesce(jsonb_agg(r.ref ORDER BY r.ord),'[]')
+                 FROM app.assistant_memories m CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) WITH ORDINALITY r(ref,ord)
+                 LEFT JOIN app.assistant_topics t ON t.topic_id=m.id
+                 WHERE m.id=$3 AND m.status='active' AND m.version=$4 AND
+                  (EXISTS(SELECT FROM originals o WHERE o.id=r.ref->>'id' AND (m.bot_id=o.bot_id OR t.owner='user') AND encode(sha256(convert_to(o.content,'UTF8')),'hex')=r.ref->>'hash')
+                   OR EXISTS(SELECT FROM episodes e WHERE 'episode:'||e.id=r.ref->>'id' AND (m.bot_id=e.bot_id OR t.owner='user') AND encode(sha256(convert_to(e.body,'UTF8')),'hex')=r.ref->>'hash'))");
+                let refs: Value = val!(self, &query, owner, false, key, version);
+                if refs.as_array().is_none_or(Vec::is_empty) {
+                    self.retire_memories(&[key.to_owned()]).await?;
+                } else {
+                    if exec!(
+                        self,
+                        "UPDATE app.assistant_memories SET refs_json=$3,version=version+1,updated_at=$4 WHERE id=$1 AND version=$2 AND status='active'",
+                        key,
+                        version,
+                        refs.to_string(),
+                        now()
+                    ) != 1
+                    {
+                        return Err(CoreError::Conflict);
+                    }
+                    self.version_memory(key).await?;
+                    self.drop_refs(&[key.to_owned()], &[]).await?;
+                }
+            }
             "revise" if !doc => {
                 let title = required(out, "title", 160)?;
                 let body = required(out, "content", 12000)?;

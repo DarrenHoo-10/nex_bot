@@ -48,7 +48,7 @@ pub(super) async fn open(
             json!({"ok":true,"text":format!("{REFERENCE}\n{body}"),"data":{"item":item,"projectKey":item["projectKey"]}}),
         );
     }
-    let mut rows = tx.agent_rows(s, None, true).await?;
+    let mut rows = tx.agent_lookup(s, key).await?;
     let note = rows[1].iter().find(|r| matches_ref(r, key));
     if let Some(n) = note {
         let detail = tx.device_note(s.owner, &n.id).await?;
@@ -194,31 +194,15 @@ pub(super) async fn find(
             _ => degraded.push("embedding"),
         }
     }
-    let mut tx = store.read(ctx).await?;
-    let model = vector.as_ref().map(|v| (v.model.as_str(), v.values.len()));
-    let rows = tx
-        .agent_rows(s, model, false)
-        .await?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    let stored = if let Some(v) = &vector {
-        let ids: Vec<_> = rows
-            .iter()
-            .filter(|r| r.pool != Pool::Memory)
-            .map(|r| r.id.clone())
-            .collect();
-        tx.library_vectors(
-            &ids,
-            &core_domain::domains::library::Vector {
-                model: v.model.clone(),
-                values: v.values.clone(),
-            },
-        )
-        .await?
+    let winners = if let Some(v) = &vector {
+        store.read(ctx).await?.agent_dense(s, v).await?
     } else {
-        vec![]
+        Vec::new()
     };
+    // Start a fresh read transaction before resolving the winning IDs.
+    let mut tx = store.read(ctx).await?;
+    let (groups, stored) = tx.agent_search(s, q, vector.as_ref(), &winners).await?;
+    let rows = groups.into_iter().flatten().collect::<Vec<_>>();
     drop(tx);
     let query = q.to_owned();
     let home = s.project.map(str::to_owned);
@@ -293,7 +277,11 @@ async fn revalidate(
     s: &AgentScope<'_>,
     entries: &mut Vec<Candidate>,
 ) -> Result<()> {
-    let live = store.read(ctx).await?.agent_rows(s, None, false).await?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = entries.iter().map(|e| e.row.id.clone()).collect();
+    let live = store.read(ctx).await?.agent_recheck(s, &ids).await?;
     let current: HashMap<_, _> = live.iter().flatten().map(|r| (r.reference(), r)).collect();
     entries.retain(|e| {
         current.get(&e.row.reference()).is_some_and(|v| {

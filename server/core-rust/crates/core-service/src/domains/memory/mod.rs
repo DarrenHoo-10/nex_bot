@@ -36,6 +36,7 @@ pub use search::{Results, Search};
 const OWNER: &str = "local-owner";
 pub struct Config {
     pub cipher: WorkspaceCipher,
+    pub local_day: Arc<core_store::domains::memory::LocalDay>,
     pub journal_state: Arc<background::JournalState>,
     pub allow_local: bool,
     pub journal: PathBuf,
@@ -222,7 +223,7 @@ async fn read(
 async fn summary(
     store: &PgStore,
     ctx: &WorkspaceContext,
-    _config: &Config,
+    config: &Config,
     bot: Option<&str>,
     days: i64,
 ) -> Result<Value> {
@@ -233,7 +234,7 @@ async fn summary(
         tx.memory_settings(OWNER).await?
     };
     let usage = tx
-        .memory_statistics(OWNER, bot, days, "Asia/Shanghai")
+        .memory_statistics(OWNER, bot, days, &*config.local_day)
         .await?;
     v.as_object_mut()
         .ok_or(CoreError::Internal)?
@@ -298,7 +299,7 @@ async fn write(
             json!({"text":text})
         }
         "recall" | "reflect" | "expand" | "items/recall" | "items/embed" => {
-            lookup(store, &ctx, &fence, &config, op, v).await?
+            lookup(store, &ctx, Some(&fence), &config, op, v).await?
         }
         _ => {
             let mut tx = store.write(&ctx, &fence).await?;
@@ -341,7 +342,7 @@ async fn write(
 async fn lookup(
     store: &PgStore,
     ctx: &WorkspaceContext,
-    fence: &WriteFence,
+    fence: Option<&WriteFence>,
     config: &Config,
     op: &str,
     v: &Value,
@@ -371,7 +372,11 @@ async fn lookup(
     };
     if op == "items/embed" {
         return search
-            .embed(fence, Pool::Note, limit(v, 64, 512) as usize)
+            .embed(
+                fence.ok_or(CoreError::Forbidden)?,
+                Pool::Note,
+                limit(v, 64, 512) as usize,
+            )
             .await;
     }
     if op == "expand" {
@@ -450,137 +455,5 @@ async fn lookup(
         json!({"status":"available","answers":[{"scope":"bot","text":required(&answer,"text",12000)?,"refs":refs}]}),
     )
 }
-
-/// D24 must validate the device and bind approval to this session and
-/// version. These values cannot be overridden via the command's arguments.
-pub struct DeviceCall<'a> {
-    pub command: &'a str,
-    pub args: &'a Value,
-    pub project: Option<&'a str>,
-    pub public_group: bool,
-    pub approved: Option<(&'a str, i64)>,
-}
-pub async fn device_memory(
-    state: &AppState,
-    ctx: &WorkspaceContext,
-    fence: &WriteFence,
-    call: DeviceCall<'_>,
-) -> Result<Value> {
-    if !matches!(ctx.principal(), Principal::Device(_)) || call.public_group {
-        return Err(CoreError::Forbidden);
-    }
-    let config = state.service::<Config>()?;
-    let store = state.store()?;
-    let mut v = call.args.clone();
-    if !v.is_object() {
-        return Err(CoreError::Invalid);
-    }
-    let named = !matches!(string(&v, "project").trim(), "" | "all" | "auto");
-    if matches!(string(&v, "project"), "" | "auto") && v["all"] != true {
-        v["project"] = json!(call.project);
-    }
-    if !v["id"].is_string() && v["memoryId"].is_string() {
-        v["id"] = v["memoryId"].clone();
-    }
-    let filters = filter(&v);
-    let scope = core_store::domains::memory::AgentScope {
-        owner: OWNER,
-        project: filters.project,
-        others: !named && !filters.project_only,
-        only: filters.project_only,
-    };
-    if matches!(call.command, "show" | "open" | "source")
-        || (call.command == "find" && (v["open"].is_string() || v["source"].is_string()))
-    {
-        let key = v["source"]
-            .as_str()
-            .or_else(|| v["open"].as_str())
-            .unwrap_or_else(|| string(&v, "id"));
-        return agent::open(&mut store.read(ctx).await?, &scope, key, &config).await;
-    }
-    if matches!(call.command, "recall" | "find") && filters.kind.is_none() && v["includeKb"] != true
-    {
-        return agent::find(store, ctx, &config, &scope, &v).await;
-    }
-    if let Some(raw) = v["id"].as_str() {
-        v["id"] = json!(
-            raw.strip_prefix("memory:")
-                .or_else(|| raw.strip_prefix("note:"))
-                .unwrap_or(raw)
-        );
-    }
-    let command = match call.command {
-        "find" => "recall",
-        "save" if v["id"].is_string() => "update",
-        "save" => "create",
-        "delete" if v["purge"] == true => "forget",
-        other => other,
-    };
-    let data = match command {
-        "list" => {
-            let f = filter(&v);
-            let n = limit(&v, 30, 500) as usize;
-            let rows = store
-                .read(ctx)
-                .await?
-                .memory_rows(&Reader::owner(OWNER), Pool::Note, &f, i64::MAX)
-                .await?;
-            json!({"items":rows.iter().take(n).map(Row::item).collect::<Vec<_>>(),"total":rows.len(),"truncated":rows.len()>n,"projectKey":f.project})
-        }
-        "recall" | "embed" => {
-            lookup(store, ctx, fence, &config, &format!("items/{command}"), &v).await?
-        }
-        "status" => {
-            let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
-            Search {
-                store,
-                ctx,
-                reader: Reader::owner(OWNER),
-                providers: &providers,
-            }
-            .status()
-            .await?
-        }
-        "delete" | "forget" | "create" | "update" => {
-            if !v["content"].is_string() && (v["body"].is_string() || v["text"].is_string()) {
-                v["content"] = v.get("body").unwrap_or(&v["text"]).clone();
-            }
-            if command != "create" {
-                v["id"] = json!(required(&v, "id", 110)?.trim_start_matches("note:"));
-            }
-            if matches!(command, "delete" | "forget") {
-                let (id, version) = call.approved.ok_or(CoreError::Forbidden)?;
-                if string(&v, "id") != id
-                    || v["expectedVersion"].as_i64().is_some_and(|n| n != version)
-                {
-                    return Err(CoreError::Forbidden);
-                }
-                v["expectedVersion"] = json!(version);
-            }
-            let mut tx = store.write(ctx, fence).await?;
-            let response = tx
-                .device_note_write(command, &v, call.approved, config.erasers.as_deref())
-                .await?;
-            tx.commit().await?;
-            response
-        }
-        _ => return Err(CoreError::Invalid),
-    };
-    let text = if let Some(items) = data["items"].as_array().or_else(|| data["hits"].as_array()) {
-        items
-            .iter()
-            .map(|h| {
-                format!(
-                    "{} [note:{}]\n{}",
-                    string(h, "title"),
-                    string(h, "id"),
-                    string(h, "content")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        data.to_string()
-    };
-    Ok(json!({"ok":true,"text":text,"data":data}))
-}
+mod device;
+pub use device::MemoryCommands;

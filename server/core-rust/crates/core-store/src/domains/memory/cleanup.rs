@@ -34,6 +34,7 @@ impl PgWrite {
         owner: &str,
         bot: &str,
         kind: &str,
+        ids: &[String],
     ) -> Result<Vec<Value>> {
         let visible = permitted_memories();
         if kind == "classes-v1" {
@@ -48,79 +49,36 @@ impl PgWrite {
                   AND m.legacy_seq>q.triaged_rowid AND m.legacy_seq<=q.snapshot_rowid ORDER BY m.legacy_seq LIMIT 40");
             return Ok(vals!(self, &sql, owner, false, bot));
         }
-        // Identical parent and ACL required even for normal topics. A lower
-        // confidence vector, a stale hash or a revoked child cannot vote.
-        let sql=format!("WITH RECURSIVE {TOPIC_CTES}, visible AS ({visible})
-            SELECT jsonb_build_object('id',v.id,'title',v.title,'content',v.content,'version',v.version,'summary',t.summary,
-             'refs',v.extra->'refs','owner',t.owner,'parent',t.parent_id,'sensitivity',CASE WHEN v.extra->>'sensitivity'='restricted' THEN 'restricted' ELSE t.sensitivity END,
-             'mine',t.owner='bot' OR t.maintainer=$3 OR a.role='steward',
-             'permissions',coalesce((SELECT jsonb_object_agg(u.principal,u.role) FROM app.user_topic_access u WHERE u.topic_id=t.topic_id),'{{}}'),
-             'judged',coalesce((SELECT jsonb_agg(j.b ORDER BY j.b) FROM app.topic_pairs_judged j WHERE j.a=m.id),'[]')),
-             m.title,x.vector
-            FROM visible v JOIN app.assistant_topics t ON t.topic_id=v.id JOIN app.assistant_memories m ON m.id=t.topic_id
-            LEFT JOIN topic_access a ON a.topic_id=m.id
-            JOIN app.assistant_memory_migrations q ON q.bot_id=$3 AND q.name='dedupe-v1'
-            LEFT JOIN app.memory_retrieval_settings c ON c.kind='embedding' AND c.enabled=1
-            LEFT JOIN app.memory_vectors x ON x.kind='memory' AND x.ref_id=v.id AND x.model=c.model
-             AND x.content_hash=encode(sha256(convert_to(v.title||E'\n'||v.content,'UTF8')),'hex')
-            WHERE t.role='leaf' AND t.special IS NULL AND m.legacy_seq<=q.snapshot_rowid AND q.state='running'
-            AND (t.owner='user' OR t.bot_id=$3) ORDER BY m.legacy_seq");
-        let mut rows: Vec<(Value, String, Option<Vec<u8>>)> = sqlx::query_as(&sql)
-            .bind(owner)
-            .bind(false)
-            .bind(bot)
-            .fetch_all(self.connection())
-            .await
-            .map_err(db_error)?;
-        for (_, name, _) in &mut rows {
-            *name = normalize_topic(name);
+        if ids.len() != 2 {
+            return Ok(vec![]);
         }
-        let mut best = 0.82;
-        let mut pair = vec![];
-        for (i, (a, title, raw)) in rows.iter().enumerate() {
-            let vector = raw.as_deref().map(|bytes| {
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(f32::from_le_bytes)
-                    .collect::<Vec<_>>()
-            });
-            for (b, name, other) in &rows[i + 1..] {
-                if (a["mine"] != true && b["mine"] != true)
-                    || ["owner", "sensitivity", "permissions", "parent"]
-                        .iter()
-                        .any(|k| a[*k] != b[*k])
-                    || a["judged"].as_array().is_some_and(|v| v.contains(&b["id"]))
-                {
-                    continue;
+        let rows = self.pair_window(owner, bot, ids, 0, 2).await?;
+        if rows.len() != 2
+            || !compatible(&rows[0].0, &rows[1].0)
+            || val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.topic_pairs_judged WHERE a=$1 AND b=$2)",
+                &ids[0],
+                &ids[1]
+            )
+        {
+            return Ok(vec![]);
+        }
+        Ok(rows
+            .into_iter()
+            .map(|(mut item, _, _)| {
+                if let Some(o) = item.as_object_mut() {
+                    o.remove("permissions");
                 }
-                let score = if title.chars().count() >= 2 && title == name {
-                    1.
-                } else if let (Some(x), Some(y)) = (&vector, other) {
-                    similarity(x, y).unwrap_or_default()
-                } else {
-                    0.
-                };
-                if score >= best && (pair.is_empty() || score > best) {
-                    best = score;
-                    pair = vec![a.clone(), b.clone()];
-                }
-            }
-        }
-        for item in &mut pair {
-            if let Some(obj) = item.as_object_mut() {
-                obj.remove("permissions");
-                obj.remove("judged");
-            }
-        }
-        Ok(pair)
+                item
+            })
+            .collect())
     }
     pub(super) async fn cleanup_next(
         &mut self,
         owner: &str,
         bot: &str,
+        proposal: Option<&DedupeWindow>,
     ) -> Result<Option<(&'static str, Vec<Value>)>> {
         let active:Vec<String>=vals!(self,"SELECT name FROM app.assistant_memory_migrations WHERE bot_id=$1 AND state='running' AND name IN ('classes-v1','dedupe-v1')
             AND EXISTS(SELECT FROM app.assistant_memory_migrations WHERE bot_id=$1 AND name='topics-v1' AND state='done')",bot);
@@ -128,7 +86,40 @@ impl PgWrite {
             if !active.iter().any(|x| x == name) {
                 continue;
             }
-            let batch = self.cleanup_batch(owner, bot, name).await?;
+            let ids = if name == "dedupe-v1" {
+                let Some(p) = proposal else { return Ok(None) };
+                let advanced = exec!(
+                    self,
+                    "UPDATE app.assistant_memory_migrations SET triaged_rowid=$4,scan_after=$5 WHERE bot_id=$1 AND name='dedupe-v1' AND state='running' AND triaged_rowid=$2 AND scan_after=$3",
+                    bot,
+                    p.prev.0,
+                    p.prev.1,
+                    p.next.0,
+                    p.next.1
+                );
+                if advanced != 1 {
+                    return Ok(None);
+                }
+                if p.ids.is_empty() && !p.done {
+                    return Ok(None);
+                }
+                &p.ids[..]
+            } else {
+                &[]
+            };
+            let batch = self.cleanup_batch(owner, bot, name, ids).await?;
+            if name == "dedupe-v1"
+                && !ids.is_empty()
+                && proposal.is_some_and(|p| {
+                    batch.len() != 2
+                        || batch
+                            .iter()
+                            .zip(&p.versions)
+                            .any(|(row, version)| row["version"] != *version)
+                })
+            {
+                return Ok(None);
+            }
             if !batch.is_empty() {
                 return Ok(Some((name, batch)));
             }
@@ -316,5 +307,150 @@ impl PgWrite {
             ts
         );
         Ok(())
+    }
+}
+
+pub struct DedupeWindow {
+    prev: (i64, i64),
+    next: (i64, i64),
+    done: bool,
+    ids: Vec<String>,
+    versions: Vec<i64>,
+}
+impl DedupeWindow {
+    pub(super) fn advanced(&self) -> bool {
+        self.prev != self.next
+    }
+}
+fn compatible(a: &Value, b: &Value) -> bool {
+    (a["mine"] == true || b["mine"] == true)
+        && ["owner", "parent", "permissions", "sensitivity"]
+            .iter()
+            .all(|k| a[*k] == b[*k])
+}
+type Leaf = (Value, String, Option<Vec<u8>>);
+impl<M: Send> PgTx<M> {
+    async fn pair_window(
+        &mut self,
+        owner: &str,
+        bot: &str,
+        ids: &[String],
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<Leaf>> {
+        let visible = permitted_memories();
+        // The read-only scan never returns body text. On a write, load
+        // only the proposed pair including current grants and versions.
+        let payload = if ids.is_empty() {
+            "'{}'::jsonb"
+        } else {
+            "jsonb_build_object('content',v.content,'refs',v.extra->'refs','summary',t.summary)"
+        };
+        let sql = format!(
+            r#"WITH RECURSIVE {TOPIC_CTES},visible AS ({visible})
+            SELECT {payload}||jsonb_build_object('id',v.id,'seq',m.legacy_seq,'title',v.title,'version',v.version,
+             'owner',t.owner,'parent',t.parent_id,'sensitivity',CASE WHEN m.sensitivity='restricted' THEN 'restricted' ELSE t.sensitivity END,
+             'mine',t.owner='bot' OR t.maintainer=$3 OR a.role='steward',
+             'permissions',coalesce((SELECT jsonb_object_agg(u.principal,u.role) FROM app.user_topic_access u WHERE u.topic_id=t.topic_id),'{{}}')),
+             m.title,x.vector
+            FROM app.assistant_memories m JOIN app.assistant_topics t ON t.topic_id=m.id JOIN visible v ON m.id=v.id
+            LEFT JOIN topic_access a ON a.topic_id=m.id
+            JOIN app.assistant_memory_migrations q ON q.bot_id=$3 AND q.name='dedupe-v1' AND q.state='running'
+            LEFT JOIN app.memory_retrieval_settings c ON c.kind='embedding' AND c.enabled=1
+            LEFT JOIN app.memory_vectors x ON x.kind='memory' AND x.ref_id=v.id AND x.model=c.model AND x.dims<=8192 AND cardinality($4::text[])=0
+             AND x.content_hash=encode(sha256(convert_to(v.title||E'\n'||v.content,'UTF8')),'hex')
+            WHERE t.role='leaf' AND t.special IS NULL AND m.legacy_seq<=q.snapshot_rowid AND m.legacy_seq>$5
+            AND (t.owner='user' OR t.bot_id=$3) AND (cardinality($4::text[])=0 OR v.id=ANY($4))
+            ORDER BY m.legacy_seq LIMIT $6"#
+        );
+        sqlx::query_as(&sql)
+            .bind(owner)
+            .bind(false)
+            .bind(bot)
+            .bind(ids)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
+}
+impl PgRead {
+    pub async fn dedupe_window(&mut self, owner: &str, bot: &str) -> Result<Option<DedupeWindow>> {
+        self.check_manager(owner)?;
+        let current:Option<(i64,i64)>=sqlx::query_as("SELECT triaged_rowid,scan_after FROM app.assistant_memory_migrations WHERE bot_id=$1 AND name='dedupe-v1' AND state='running'
+         AND EXISTS(SELECT FROM app.assistant_memory_migrations WHERE bot_id=$1 AND name='topics-v1' AND state='done')").bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some(prev) = current else { return Ok(None) };
+        let mut pair = DedupeWindow {
+            prev,
+            next: prev,
+            ids: vec![],
+            versions: vec![],
+            done: false,
+        };
+        let mut left = self.pair_window(owner, bot, &[], prev.0, 16).await?;
+        let mut right = self
+            .pair_window(owner, bot, &[], prev.0.max(prev.1), 128)
+            .await?;
+        for (_, name, _) in left.iter_mut().chain(right.iter_mut()) {
+            *name = normalize_topic(name);
+        }
+        // Query only the bounded Cartesian window, never all judgments for
+        // a popular topic. Rows are sorted by legacy_seq in both passes.
+        let left_ids: Vec<_> = left.iter().map(|r| string(&r.0, "id")).collect();
+        let right_ids: Vec<_> = right.iter().map(|r| string(&r.0, "id")).collect();
+        let judged:Vec<(String,String)>=sqlx::query_as("SELECT a,b FROM app.topic_pairs_judged WHERE wid=app.current_wid() AND a=ANY($1) AND b=ANY($2) LIMIT 2048")
+            .bind(&left_ids).bind(&right_ids).fetch_all(self.connection()).await.map_err(db_error)?;
+        let seen: std::collections::HashSet<_> = judged
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut best = 0.82;
+        for (a, name, raw) in &left {
+            let vector = raw.as_deref().map(|b| {
+                b.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
+                    .collect::<Vec<_>>()
+            });
+            for (b, other, bytes) in &right {
+                if a["seq"].as_i64() >= b["seq"].as_i64()
+                    || !compatible(a, b)
+                    || seen.contains(&(string(a, "id"), string(b, "id")))
+                {
+                    continue;
+                }
+                let score = if name.chars().count() >= 2 && name == other {
+                    1.
+                } else if let (Some(v), Some(x)) = (&vector, bytes) {
+                    similarity(v, x).unwrap_or_default()
+                } else {
+                    0.
+                };
+                if score >= best && (pair.ids.is_empty() || score > best) {
+                    best = score;
+                    pair.ids = vec![string(a, "id").to_owned(), string(b, "id").to_owned()];
+                    pair.versions = vec![
+                        a["version"].as_i64().unwrap_or_default(),
+                        b["version"].as_i64().unwrap_or_default(),
+                    ];
+                }
+            }
+        }
+        if pair.ids.is_empty() {
+            if left.is_empty() || (left.len() < 16 && right.len() < 128) {
+                pair.done = true;
+            } else if right.len() == 128 {
+                pair.next = (
+                    prev.0,
+                    right[127].0["seq"].as_i64().ok_or(CoreError::Internal)?,
+                );
+            } else {
+                pair.next = (left[15].0["seq"].as_i64().ok_or(CoreError::Internal)?, 0);
+            }
+        }
+        Ok(Some(pair))
     }
 }

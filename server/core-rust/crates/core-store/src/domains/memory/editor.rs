@@ -147,17 +147,20 @@ impl PgWrite {
         }
         let current = self.memory_core(owner, bot).await?;
         let mut content:Value=opt!(self,"SELECT content::jsonb FROM app.assistant_core_memory WHERE scope='bot' AND bot_id=$1 FOR UPDATE",bot).unwrap_or_else(||json!({"about":[],"topics":[]}));
-        if content != current["bot"]["content"] {
-            return Ok(());
-        }
+        // Keep hidden/manual lines intact. Only visible lines consume
+        // the rendered budget. A revoked reference must not stop indexing.
+        let visible_count = current["bot"]["content"]["topics"]
+            .as_array()
+            .map_or(0, Vec::len);
         let mut used = current["tokens"].as_u64().unwrap_or(1500) as usize;
         let Some(lines) = content["topics"].as_array_mut() else {
             return Ok(());
         };
         let ts = now();
         let mut changed = false;
+        let mut added = 0;
         for row in rows {
-            if lines.len() >= 100 {
+            if visible_count + added >= 100 {
                 break;
             }
             let key = string(&row, "id");
@@ -190,6 +193,7 @@ impl PgWrite {
             }
             used += cost;
             changed = true;
+            added += 1;
             lines.push(json!({"title":title,"line":summary,"ref":reference}));
             if row["owner"] == "user" {
                 exec!(self,"INSERT INTO app.user_topic_indexed(wid,topic_id,bot_id,title,summary,indexed_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5)

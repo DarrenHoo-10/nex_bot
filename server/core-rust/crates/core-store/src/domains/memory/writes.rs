@@ -210,6 +210,17 @@ impl PgWrite {
         if !matches!(self.context().principal(), Principal::Device(_)) {
             return Err(CoreError::Forbidden);
         }
+        if matches!(action, "delete" | "forget") {
+            let key = required(data, "id", 100)?;
+            let version: Option<i64> = opt!(
+                self,
+                "SELECT version FROM app.workspace_memories WHERE id=$1 AND status='active' AND owner_user_id='local-owner' AND scope<>'bot' FOR UPDATE",
+                key
+            );
+            if approved != Some((key, version.ok_or(CoreError::NotFound)?)) {
+                return Err(CoreError::Conflict);
+            }
+        }
         match action {
             "create" | "update" => {}
             "delete" | "forget"

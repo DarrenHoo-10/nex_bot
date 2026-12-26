@@ -407,15 +407,62 @@ impl Search<'_> {
             model: vector.as_ref().map(|v| (v.model.as_str(), v.values.len())),
             ..Default::default()
         };
-        {
-            let mut tx = self.store.read(self.ctx).await?;
-            if route && pools.contains(&Pool::Memory) && pools.len() > 1 {
-                members = tx.routing_members(&self.reader).await?;
+        for &pool in pools {
+            if pool == Pool::Message {
+                continue;
             }
-            for &pool in pools {
-                if pool != Pool::Message {
-                    groups.push(tx.memory_rows(&self.reader, pool, &f, i64::MAX).await?);
+            let ids = if let Some(v) = &vector {
+                self.store
+                    .read(self.ctx)
+                    .await?
+                    .memory_vector_ids(&self.reader, pool, &f, v)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            // PgRead is REPEATABLE READ. Only a new snapshot will see an
+            // erasure or permission change committed during ranking.
+            let mut tx = self.store.read(self.ctx).await?;
+            let mut rows = tx
+                .memory_rows(&self.reader, pool, &Filter { model: None, ..f }, 200)
+                .await?;
+            if !ids.is_empty() {
+                let winners = tx
+                    .memory_rows(
+                        &self.reader,
+                        pool,
+                        &Filter {
+                            ids: &ids,
+                            query: None,
+                            ..f
+                        },
+                        50,
+                    )
+                    .await?;
+                for winner in winners.into_iter().filter(Row::fresh) {
+                    if let Some(existing) = rows.iter_mut().find(|r| r.id == winner.id) {
+                        *existing = winner;
+                    } else {
+                        rows.push(winner);
+                    }
                 }
+            }
+            groups.push(rows);
+        }
+        if route && pools.contains(&Pool::Memory) && pools.len() > 1 {
+            let targets: Vec<_> = groups
+                .iter()
+                .flatten()
+                .filter(|r| matches!(r.pool, Pool::Document | Pool::Episode))
+                .map(|r| r.id.clone())
+                .collect();
+            if !targets.is_empty() {
+                members = self
+                    .store
+                    .read(self.ctx)
+                    .await?
+                    .routing_members(&self.reader, &targets)
+                    .await?;
             }
         }
         let query = q.to_owned();
@@ -454,15 +501,29 @@ impl Search<'_> {
         Ok(out)
     }
     pub async fn embed(&self, fence: &WriteFence, pool: Pool, limit: usize) -> Result<Value> {
+        let prepared = self.prepare_embeddings(pool, limit).await?;
+        if prepared.rows.is_empty() {
+            return Ok(prepared.result(0));
+        }
+        let mut tx = self.store.write(self.ctx, fence).await?;
+        let result = prepared.save(&mut tx, &self.reader).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub(super) async fn prepare_embeddings(
+        &self,
+        pool: Pool,
+        limit: usize,
+    ) -> Result<PreparedEmbeddings> {
         let Some(model) = self.providers.model() else {
-            return Ok(json!({"embedded":0,"pending":0,"embeddingEnabled":false}));
+            return Ok(PreparedEmbeddings::default());
         };
         // The maintenance loop takes one bounded page. A user-requested
         // run also reports the exact pending count, including stale digests.
         let background = matches!(self.ctx.principal(), Principal::Job(_));
         let filter = Filter {
             all: true,
-            missing_vector: background,
+            missing_vector: true,
             model: Some(model),
             exact: true,
             ..Default::default()
@@ -470,29 +531,28 @@ impl Search<'_> {
         let config_version = self.providers.view()["embedding"]["version"]
             .as_i64()
             .unwrap_or_default();
-        let mut rows = self
-            .store
-            .read(self.ctx)
-            .await?
-            .memory_rows(
-                &self.reader,
-                pool,
-                &filter,
-                if background {
-                    limit.min(512) as i64 + 1
-                } else {
-                    i64::MAX
-                },
-            )
+        let mut tx = self.store.read(self.ctx).await?;
+        let pending = if background {
+            0
+        } else {
+            let counts = tx.memory_counts(&self.reader, pool, &filter).await?;
+            (counts["active"].as_u64().unwrap_or_default()
+                - counts["embedded"].as_u64().unwrap_or_default()) as usize
+        };
+        let mut rows = tx
+            .memory_rows(&self.reader, pool, &filter, limit.min(512) as i64)
             .await?;
+        drop(tx);
         rows.retain(|r| {
             !r.fresh()
                 && !r.embedding().trim().is_empty()
                 && validate_content(&r.title, &r.text()).is_ok()
         });
-        let pending = rows.len();
-        rows.truncate(limit.min(512));
-        let mut embedded = 0;
+        let mut prepared = PreparedEmbeddings {
+            rows: vec![],
+            pending,
+            version: Some(config_version),
+        };
         for batch in rows.chunks(8) {
             let ids: Vec<_> = batch.iter().map(|r| r.id.clone()).collect();
             let mut tx = self.store.read(self.ctx).await?;
@@ -533,23 +593,14 @@ impl Search<'_> {
             let Some(vectors) = self.providers.embed(&inputs).await? else {
                 break;
             };
-            let mut tx = self.store.write(self.ctx, fence).await?;
-            for (row, vector) in live.iter().zip(&vectors) {
-                embedded += usize::from(
-                    tx.store_embedding(&self.reader, row, vector, config_version)
-                        .await?,
-                );
-            }
-            tx.commit().await?;
+            prepared.rows.extend(live.into_iter().zip(vectors));
         }
-        Ok(
-            json!({"embedded":embedded,"pending":pending.saturating_sub(embedded),"embeddingEnabled":true}),
-        )
+        Ok(prepared)
     }
     pub async fn status(&self) -> Result<Value> {
         let mut tx = self.store.read(self.ctx).await?;
-        let notes = tx
-            .memory_rows(
+        let counts = tx
+            .memory_counts(
                 &self.reader,
                 Pool::Note,
                 &Filter {
@@ -557,28 +608,15 @@ impl Search<'_> {
                     model: self.providers.model(),
                     ..Default::default()
                 },
-                i64::MAX,
             )
             .await?;
-        let mut projects = BTreeMap::new();
-        let mut embedded = 0;
-        for row in &notes {
-            let e = projects
-                .entry(row.extra["projectKey"].as_str().unwrap_or("(workspace)"))
-                .or_insert((0, 0));
-            e.0 += 1;
-            if self.providers.model().is_some() && row.fresh() {
-                e.1 += 1;
-                embedded += 1;
-            }
-        }
-        let mut projects:Vec<_>=projects.into_iter().map(|(project,(active,embedded))|json!({"projectKey":project,"active":active,"embedded":embedded})).collect();
-        projects.sort_by_key(|p| std::cmp::Reverse(p["active"].as_i64()));
-        projects.truncate(30);
+        let projects = &counts["projects"];
+        let active = counts["active"].as_i64().unwrap_or_default();
+        let embedded = counts["embedded"].as_i64().unwrap_or_default();
         let enabled = self.providers.model().is_some();
         Ok(
-            json!({"projects":projects,"totalActive":notes.len(),"totalSuperseded":tx.superseded_count(self.reader.owner).await?,"embeddedCount":embedded,
-      "pendingEmbedCount":if enabled{notes.len()-embedded}else{0},"embeddingEnabled":enabled,"embeddingModel":self.providers.view()["embedding"]["model"],"rerankEnabled":self.providers.ranked(),"rerankModel":self.providers.view()["rerank"]["model"]}),
+            json!({"projects":projects,"totalActive":active,"totalSuperseded":tx.superseded_count(self.reader.owner).await?,"embeddedCount":embedded,
+      "pendingEmbedCount":if enabled{active-embedded}else{0},"embeddingEnabled":enabled,"embeddingModel":self.providers.view()["embedding"]["model"],"rerankEnabled":self.providers.ranked(),"rerankModel":self.providers.view()["rerank"]["model"]}),
         )
     }
 }
@@ -779,4 +817,30 @@ fn legacy_query_matrix() {
     assert_eq!(counts.len(), 16);
     assert!(counts.values().all(|n| *n > 100));
     assert!(diff.is_empty());
+}
+
+#[derive(Default)]
+pub(super) struct PreparedEmbeddings {
+    rows: Vec<(Row, Vector)>,
+    pending: usize,
+    version: Option<i64>,
+}
+impl PreparedEmbeddings {
+    fn result(&self, n: usize) -> Value {
+        json!({"embedded":n,"pending":self.pending.saturating_sub(n),"embeddingEnabled":self.version.is_some()})
+    }
+    pub(super) async fn save(
+        &self,
+        tx: &mut core_store::postgres::PgWrite,
+        reader: &Reader<'_>,
+    ) -> Result<Value> {
+        tx.lock_workflow().await?;
+        let mut count = 0;
+        if let Some(version) = self.version {
+            for (row, vector) in &self.rows {
+                count += usize::from(tx.store_embedding(reader, row, vector, version).await?);
+            }
+        }
+        Ok(self.result(count))
+    }
 }

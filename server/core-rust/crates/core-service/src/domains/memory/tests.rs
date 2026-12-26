@@ -133,6 +133,7 @@ fn config(journal: PathBuf) -> Config {
     Config {
         cipher: WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap(),
         journal_state: Default::default(),
+        local_day: Arc::new(|_| Err(CoreError::MissingService)),
         allow_local: true,
         journal,
         ports: Arc::new(Finance),
@@ -300,5 +301,60 @@ async fn journal_io_failure_and_concurrent_replay_are_source_scoped() {
         assert_eq!(entries.len(),2);
         tokio::fs::remove_file(&cfg.journal).await.unwrap();
         tokio::fs::remove_dir(folder).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn device_writes_and_safe_receipts_commit_together_and_reads_are_fresh() {
+    use core_domain::domains::cli_environment::calls::{self, Commands, GroupScope, Live};
+    use core_store::domains::cli_environment::CommandReceipt;
+    isolated(|db| async move {
+        let store=db.store().await;
+        let auth=Arc::new(Auth(db.wid));
+        let raw=serde_json::to_vec(&RouteEnvelope {
+            version:ROUTE_VERSION,wid:db.wid,target:Target::Workspace,route:"CLI /memory".into(),
+            session_id:None,session_version:None,cut_epoch:1,request_id:Uuid::new_v4(),deadline:i64::MAX,nonce:"fixture".into(),
+        }).unwrap();
+        let ctx=auth.check(SignedEnvelope{raw:&raw,signature:b"fixture"},"CLI",RouteId("/memory"),&call()).await.unwrap();
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+         INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active')").await;
+        let cmd=MemoryCommands(AppState::new(Default::default(),HttpConfig{core_id:"test".into(),now:SystemTime::now},store,auth).with_service(config(PathBuf::new())));
+        let store=cmd.0.store().unwrap();
+        let mut live=Live{group:GroupScope::Personal,key:"device:pi:s".into(),socket:Uuid::new_v4(),generation:Uuid::new_v4(),stopped:false,live_in:"nexbot".into(),via:"rpc".into(),started_or_continued:true,project:None};
+        let frame=|id:&str,name:&str,args:Value|json!({"type":"cli.memory.call","callId":id,"command":name,"ref":"pi:s","args":args});
+        let val=frame("list","list",json!({}));
+        let list=calls::Request::parse("device",&val).unwrap();
+        let first=cmd.execute(&ctx,&live,&list,"",&call()).await.unwrap().data.unwrap();
+        assert_eq!(first["total"],0);
+        let val=frame("create","create",json!({"scope":"workspace","content":"private words","title":"private heading"}));
+        let create=calls::Request::parse("device",&val).unwrap();
+        let result=cmd.execute(&ctx,&live,&create,"first",&call()).await.unwrap().data.unwrap();
+        assert!(!result.to_string().contains("private"));
+        assert_eq!(result["created"],true);
+        assert_eq!(cmd.execute(&ctx,&live,&create,"second",&call()).await.unwrap().data.unwrap(),result);
+        assert_eq!(cmd.replay(&ctx,&live,&create,"first",&call()).await.unwrap().data.unwrap(),result);
+        let other=frame("create","create",json!({"scope":"workspace","content":"different"}));
+        assert!(matches!(cmd.execute(&ctx,&live,&calls::Request::parse("device",&other).unwrap(),"other",&call()).await,Err(CoreError::InputMismatch)));
+        let next=cmd.execute(&ctx,&live,&list,"",&call()).await.unwrap().data.unwrap();
+        assert_eq!(next["total"],1);
+        assert_eq!(next["items"][0]["content"],"private words");
+        let invalid=frame("bad","create",json!({"scope":"workspace","content":""}));
+        let bad=calls::Request::parse("device",&invalid).unwrap();
+        assert!(cmd.execute(&ctx,&live,&bad,"bad",&call()).await.is_err());
+        let mut read=store.read(&ctx).await.unwrap();
+        assert_eq!(read.cli_command_receipt(&bad).await.unwrap(),CommandReceipt::Missing);
+        assert_eq!(read.cli_command_receipt(&create).await.unwrap(),CommandReceipt::Committed("first".into()));
+        drop(read);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(matches!(tx.save_memory_settings(OWNER,&json!({"enabled":false})).await,Err(CoreError::Forbidden)));
+        assert!(matches!(tx.invalidate_document(OWNER,"doc",true).await,Err(CoreError::Forbidden)));
+        assert!(matches!(tx.memory_preview(OWNER,&json!({})).await,Err(CoreError::Forbidden)));
+        let id=string(&result,"id");
+        let mutation=json!({"id":id,"expectedVersion":2});
+        assert!(matches!(tx.device_note_write("delete",&mutation,Some((id,2)),None).await,Err(CoreError::Conflict)));
+        drop(tx);
+        live.group=GroupScope::External;
+        assert!(matches!(cmd.replay(&ctx,&live,&create,"first",&call()).await,Err(CoreError::Forbidden)));
     }).await;
 }

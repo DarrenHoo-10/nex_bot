@@ -117,6 +117,7 @@ mod editor;
 mod read;
 mod review;
 mod stats;
+pub use stats::LocalDay;
 mod topics;
 
 mod privacy;
@@ -130,7 +131,9 @@ pub use work::Ports;
 mod agent;
 mod bridge;
 mod cleanup;
+mod device;
 pub use agent::AgentScope;
+pub use cleanup::DedupeWindow;
 mod mirrors;
 mod project;
 pub use bridge::{LibraryBridge, LibraryGate, LibraryGrant};

@@ -205,7 +205,10 @@ pub fn permission_memory(value: &str) -> bool {
 pub fn validate_outbound(value: &Value) -> Result<()> {
     match value {
         Value::String(s) => validate_content("", s),
-        Value::Object(o) => o.values().try_for_each(validate_outbound),
+        Value::Object(o) => o.iter().try_for_each(|(key, value)| {
+            validate_content("", key)?;
+            validate_outbound(value)
+        }),
         Value::Array(a) => a.iter().try_for_each(validate_outbound),
         _ => Ok(()),
     }
