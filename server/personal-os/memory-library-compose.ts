@@ -81,6 +81,7 @@ const inputsFor = (input: ChapterInput) => ({ title: input.title,
 export class LibraryComposer {
   private readonly active = new Map<string, AbortController>();
   private readonly clean = new Map<string, { changes: number; version: unknown; settingsVersion: unknown; retryAt: number }>();
+  private cleanWorkspace?: { changes: number; version: unknown; settingsVersion: unknown; organized: boolean; retryAt: number };
   private due = 0;
   constructor(
     readonly memory: MemoryModule,
@@ -92,6 +93,7 @@ export class LibraryComposer {
     if (librarySettings(store).composeEnabled === enabled) return;
     for (const controller of this.active.values()) controller.abort();
     this.clean.clear();
+    this.cleanWorkspace = undefined;
     this.due = 0;
     store.transaction(() => {
       store.run("UPDATE library_settings SET compose_enabled=?, version=version+1 WHERE id=1", enabled ? 1 : 0);
@@ -120,23 +122,63 @@ export class LibraryComposer {
     return shelf.books.flatMap(book => book.chapters);
   }
 
-  async process(settings: Row, parent: AbortSignal) {
-    const { store, personal } = this.memory, bot = String(settings.bot_id), at = now();
-    const organized = personal.organizing(bot);
-    if (parent.aborted || this.active.has(bot) || (!organized && (this.active.size || this.due > at))) return;
+  /** Workspace-level single pass: scans the bookshelf once and only dispatches bots with pending chapters. */
+  async processWorkspace(botIds: readonly string[], parent: AbortSignal) {
+    const { store, personal } = this.memory, at = now();
+    const organized = !!personal.organizer?.ready();
+    if (parent.aborted || !botIds.length || (!organized && (this.active.size || this.due > at))) return;
     const options = librarySettings(store);
-    if (!options.composeEnabled || !personal.enabled(bot)) return;
-    if (!this.idle()) return;
+    if (!options.composeEnabled || !this.idle()) return;
+    const changes = store.contentChanges, dataVersion = store.get("PRAGMA data_version")!.data_version;
+    const prev = this.cleanWorkspace;
+    if (prev && prev.changes === changes && prev.version === dataVersion && prev.settingsVersion === options.version && prev.organized === organized && at < prev.retryAt) return;
+    let minRetryAt = Infinity;
+    let dispatched = false;
+    for (const bot of botIds) {
+      if (parent.aborted || !personal.enabled(bot)) continue;
+      if (this.active.has(bot)) { dispatched = true; continue; }
+      const settings = personal.settings(bot);
+      const laneName = `library:${bot}`;
+      if (organized) {
+        if (personal.busy(laneName)) { dispatched = true; continue; }
+        const check = this.planBot(settings, options, at, true);
+        if (check.inputs.length) {
+          dispatched = true;
+          personal.lane(laneName, () => this.process(settings, parent, laneName));
+        } else {
+          minRetryAt = Math.min(minRetryAt, check.retryAt);
+        }
+        continue;
+      }
+      const check = this.planBot(settings, options, at, false);
+      if (check.inputs.length) {
+        dispatched = true;
+        await this.process(settings, parent);
+        break;
+      }
+      minRetryAt = Math.min(minRetryAt, check.retryAt);
+    }
+    if (!dispatched) {
+      this.cleanWorkspace = { changes, version: dataVersion, settingsVersion: options.version, organized, retryAt: minRetryAt };
+    } else {
+      this.cleanWorkspace = undefined;
+    }
+  }
+
+  private planBot(settings: Row, options: ReturnType<typeof librarySettings>, at: number, organized: boolean) {
+    const { store, personal } = this.memory, bot = String(settings.bot_id);
     const changes = store.contentChanges, dataVersion = store.get("PRAGMA data_version")!.data_version;
     const prevClean = this.clean.get(bot);
-    if (prevClean && prevClean.changes === changes && prevClean.version === dataVersion && prevClean.settingsVersion === options.version && at < prevClean.retryAt) return;
+    if (prevClean && prevClean.changes === changes && prevClean.version === dataVersion && prevClean.settingsVersion === options.version && at < prevClean.retryAt) {
+      return { inputs: [] as ChapterInput[], failuresOf: new Map<string, number>(), retryAt: prevClean.retryAt };
+    }
     const midnight = () => { const d = new Date(at); d.setHours(24, 0, 0, 0); return d.getTime(); };
     const budgetLimit = effectiveDailyBudget(Number(settings.daily_budget));
     const remaining = budgetLimit === null ? null : budgetLimit - memoryUsage(store, bot);
-    // Leave room for both completion reservations and the next extraction pass when a daily budget is active.
     if (remaining !== null && remaining < 16_000) {
-      this.clean.set(bot, { changes, version: dataVersion, settingsVersion: options.version, retryAt: midnight() });
-      return;
+      const retryAt = midnight();
+      this.clean.set(bot, { changes, version: dataVersion, settingsVersion: options.version, retryAt });
+      return { inputs: [] as ChapterInput[], failuresOf: new Map<string, number>(), retryAt };
     }
     const candidates = this.chapters().filter(c => this.eligible(bot, c));
     const failuresOf = new Map<string, number>();
@@ -161,9 +203,22 @@ export class LibraryComposer {
     }).slice(0, organized ? TOGETHER : 1);
     if (!inputs.length) {
       this.clean.set(bot, { changes, version: dataVersion, settingsVersion: options.version, retryAt: nextRetryAt });
-      return;
+    } else {
+      this.clean.delete(bot);
     }
-    this.clean.delete(bot);
+    return { inputs, failuresOf, retryAt: nextRetryAt };
+  }
+
+  async process(settings: Row, parent: AbortSignal, laneName?: string) {
+    const { store, personal } = this.memory, bot = String(settings.bot_id), at = now();
+    const organized = personal.organizing(laneName ?? bot);
+    if (parent.aborted || this.active.has(bot) || (!organized && (this.active.size || this.due > at))) return;
+    const options = librarySettings(store);
+    if (!options.composeEnabled || !personal.enabled(bot)) return;
+    if (!this.idle()) return;
+    const { inputs, failuresOf } = this.planBot(settings, options, at, organized);
+    if (!inputs.length) return;
+    this.cleanWorkspace = undefined;
     this.due = at + 60_000;
     const controller = new AbortController(); this.active.set(bot, controller);
     const signal = AbortSignal.any([parent, controller.signal]);
