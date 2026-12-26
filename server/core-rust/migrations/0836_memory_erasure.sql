@@ -45,6 +45,11 @@ SELECT kind,id FROM (
  SELECT kind,id FROM ids WHERE kind IN ('bots','tasks','kbBooks','matchedKbBooks')
  UNION ALL SELECT 'messages',id FROM affected_messages
  UNION ALL SELECT 'documents',id FROM docs
+ -- Hide a decision mirror until prune_decisions removes the affected
+ -- lines. Do not expand docs, which would also erase unrelated notes.
+ UNION ALL SELECT 'documents',split_part(n.source_ref,':',2)
+   FROM notes a JOIN app.workspace_memories n ON n.wid=app.current_wid() AND n.id=a.id
+   WHERE n.source_ref ~ '^doc:nexagent-[0-9A-Fa-f]+(:|$)'
  UNION ALL SELECT 'workspaceMemories',id FROM notes
  UNION ALL SELECT 'memories',id FROM memories
  UNION ALL SELECT 'episodes',id FROM episodes

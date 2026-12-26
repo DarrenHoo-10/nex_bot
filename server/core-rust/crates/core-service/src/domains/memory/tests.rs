@@ -114,10 +114,10 @@ impl RequestAuth for Auth {
     }
 }
 
-struct Finance;
+struct Finance(bool);
 impl MemoryPorts<PgRead, PgWrite> for Finance {
     fn finance<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, bool> {
-        Box::pin(async { Ok(true) })
+        Box::pin(async { Ok(self.0) })
     }
     fn allowed<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, bool> {
         panic!("blocked before handler")
@@ -136,11 +136,94 @@ fn config(journal: PathBuf) -> Config {
         zone: Arc::new(core_domain::zone::Zone::parse("Asia/Shanghai").unwrap()),
         allow_local: true,
         journal,
-        ports: Arc::new(Finance),
+        ports: Arc::new(Finance(true)),
         erasers: None,
         chat: None,
     }
 }
+#[tokio::test]
+async fn title_only_forget_hides_pending_decision_mirror_until_pruned() {
+    use core_store::domains::memory::{LibraryBridge, LibraryGate, LibraryGrant};
+    struct Owner;
+    impl LibraryGate for Owner {
+        fn verify(&self, _: &WorkspaceContext) -> Result<LibraryGrant> {
+            Ok(LibraryGrant {
+                owner: OWNER.into(),
+                finance: false,
+                public_group: false,
+            })
+        }
+    }
+    impl ForgetHooks<PgWrite> for Owner {
+        fn redact_routine_receipts<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a [String],
+        ) -> Reply<'a, ()> {
+            panic!("no tasks")
+        }
+        fn redact_job_receipts<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Reply<'a, ()> {
+            panic!("no tasks")
+        }
+        fn redact_related<'a>(&'a self, _: &'a mut PgWrite, p: &'a ForgetPlan) -> Reply<'a, ()> {
+            assert!(p.documents.is_empty() && p.tasks.is_empty());
+            Box::pin(async { Ok(()) })
+        }
+    }
+    isolated(|db|async move{
+        let store=db.store().await;
+        let auth=Arc::new(Auth(db.wid));
+        let get=|| Request::get("/api/memory/document?id=nexagent-a2").header("authorization","owner").body(Body::empty()).unwrap();
+        let ctx=auth.authorize(RouteId("/api/memory/document"),&get().into_parts().0,&call()).await.unwrap();
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'a','local-owner','active');").await;
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        tx.memory_document_write(OWNER,&json!({"botId":"a","documentId":"nexagent-a2","title":"决策","scope":"workspace","content":"- 2026-12-01 · 原始条目\n- 2026-12-02 · 保留条目"}),None).await.unwrap();
+        for (title,content) in [("待清代号","原始条目"),("另一条","保留条目")] {
+            tx.memory_note(OWNER,"create",&json!({"title":title,"content":content,"sourceRef":"doc:nexagent-a2:v1"}),true).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let cfg=Config{ports:Arc::new(Finance(false)),..config(PathBuf::new())};
+        let state=AppState::new(Default::default(),HttpConfig{core_id:"test".into(),now:SystemTime::now},store.clone(),auth).with_service(cfg);
+        let app=http::router(&[ROUTES],state);
+        let bridge=LibraryBridge{wid:db.wid,gate:Arc::new(Owner)};
+        for phase in ["before","pending","completed"] {
+            if phase=="pending" {
+                let mut tx=store.write(&ctx,&f).await.unwrap();
+                let plan=tx.memory_preview(OWNER,&json!({"botId":"a","query":"待清代号"})).await.unwrap();
+                assert!(plan.documents.is_empty());
+                assert_eq!(plan.workspace_memories.len(),1);
+                tx.queue_forget(&JournalEntry{id:"pending".into(),plan}).await.unwrap();
+                tx.commit().await.unwrap();
+            } else if phase=="completed" {
+                let mut tx=store.write(&ctx,&f).await.unwrap();
+                tx.apply_forget(OWNER,"pending",None,Some(&Owner)).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+            let res=app.clone().oneshot(get()).await.unwrap();
+            let code=res.status().as_u16();
+            let body=String::from_utf8(to_bytes(res.into_body(),65536).await.unwrap().to_vec()).unwrap();
+            let mut tx=store.read(&ctx).await.unwrap();
+            let rows=tx.memory_rows(&Reader::owner(OWNER),Pool::Document,&Filter::default(),10).await.unwrap();
+            let snapshot=bridge.owned_snapshot(&mut tx).await.unwrap().source;
+            if phase=="pending" {
+                assert_eq!(code,404,"{body}");
+                assert!(!body.contains("原始条目"));
+                assert!(rows.is_empty() && snapshot.documents.is_empty());
+            } else {
+                assert_eq!(code,200,"{body}");
+                assert_eq!((rows.len(),snapshot.documents.len()),(1,1));
+                for text in [&body,&rows[0].content,&snapshot.documents[0].page.content] {
+                    assert_eq!(text.contains("原始条目"),phase=="before");
+                    assert!(text.contains("保留条目"));
+                }
+            }
+        }
+    }).await;
+}
+
 #[tokio::test]
 async fn delegated_finance_rejected_on_all_memory_routes() {
     isolated(|db| async move {
