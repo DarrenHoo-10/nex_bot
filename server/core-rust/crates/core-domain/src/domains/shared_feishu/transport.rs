@@ -181,7 +181,7 @@ impl Api {
             .body(body)
             .send()
             .await
-            .map_err(|_| CoreError::UnknownEffect)?
+            .map_err(dispatch_error)?
             .json()
             .await
             .map_err(|_| CoreError::UnknownEffect)?;
@@ -246,7 +246,7 @@ impl Api {
             .bearer_auth(&*self.token)
             .send()
             .await
-            .map_err(|_| CoreError::UnknownEffect)?;
+            .map_err(dispatch_error)?;
         let status = resp.status();
         let v: Value = resp.json().await.map_err(|_| CoreError::UnknownEffect)?;
         let code = v["code"].as_i64().ok_or(CoreError::UnknownEffect)?;
@@ -279,6 +279,17 @@ impl Api {
             message_id: id.filter(|_| state == "sent"),
             evidence: Some(format!("api:{code}")),
         })
+    }
+}
+/// Connection establishment and request construction cannot have sent a
+/// provider operation. Never infer this from a timeout or a broken response.
+pub fn dispatch_error(error: reqwest::Error) -> CoreError {
+    if error.is_builder() {
+        CoreError::Invalid
+    } else if error.is_connect() {
+        CoreError::Busy
+    } else {
+        CoreError::UnknownEffect
     }
 }
 pub fn before_send(error: &CoreError) -> Outcome {
@@ -485,7 +496,7 @@ impl Api {
             ))
             .bearer_auth(&*self.token)
             .json(&json!({"i18ns":[{"i18n_key":locale,"name":name}]}));
-        let response = request.send().await.map_err(|_| CoreError::UnknownEffect)?;
+        let response = request.send().await.map_err(dispatch_error)?;
         if response.status().is_server_error() {
             return Err(CoreError::UnknownEffect);
         }
@@ -566,6 +577,19 @@ mod network_tests {
             content: json!({"zh_cn":{"content":[[{"tag":"md","text":"**body**"}]]}}).to_string(),
             inline: false,
         }
+    }
+    #[tokio::test]
+    async fn refused_connection_has_no_external_effect() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let api = Api {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            origin: format!("http://{}", socket.local_addr().unwrap()),
+            token: Zeroizing::new("fixture".into()),
+        };
+        let outcome = send_outcome(api.send(&send_part()).await);
+        assert_eq!(outcome.state, "retry");
+        assert_eq!(outcome.evidence.as_deref(), Some("before_send"));
     }
     #[tokio::test]
     async fn provider_disconnect_after_body_is_unknown() {

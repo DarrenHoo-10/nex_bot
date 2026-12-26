@@ -236,6 +236,30 @@ impl Link {
             client: http.build().map_err(|_| CoreError::Internal)?,
         })
     }
+    /// The G request itself has a side effect. A proxy error or damaged
+    /// response cannot prove absence, even when G is currently unreachable.
+    pub async fn dispatch(&self, cmd: &Command) -> Outcome {
+        if !matches!(cmd, Command::Send(_) | Command::Upload { .. }) {
+            return transport::before_send(&CoreError::Invalid);
+        }
+        let packet = match sign(&self.outbound, self.target, self.epoch, COMMAND, cmd) {
+            Ok(p) => p,
+            Err(e) => return transport::before_send(&e),
+        };
+        match self
+            .client
+            .post(format!("{}{COMMAND}", self.base))
+            .json(&packet)
+            .send()
+            .await
+        {
+            Err(e) => transport::send_outcome(Err(transport::dispatch_error(e))),
+            Ok(r) if r.status().as_u16() == 200 => {
+                r.json().await.unwrap_or_else(|_| transport::unknown())
+            }
+            Ok(_) => transport::unknown(),
+        }
+    }
     pub async fn post<T: Serialize, R: DeserializeOwned>(&self, path: &str, body: &T) -> Result<R> {
         let packet = sign(&self.outbound, self.target, self.epoch, path, body)?;
         let response = self
