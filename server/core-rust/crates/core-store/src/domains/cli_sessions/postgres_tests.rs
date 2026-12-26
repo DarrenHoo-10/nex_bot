@@ -1334,3 +1334,73 @@ async fn d24_branch_receipts_bind_only_original_device_and_avoid_unbound_deletes
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn team_receipts_prove_one_origin_and_never_turn_missing_into_failure() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let key = "d:pi:sample";
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        let a = json!({"op":"send","id":"bot-msg","dispatchId":"x","toolCallId":"call","key":key,"actor":"bot:b","sentAt":13});
+        let absent = tx.cli_team_evidence(&a, &c).await.unwrap();
+        assert_eq!(absent["status"], "unknown");
+        assert!(absent.get("notExecuted").is_none());
+        let queued=tx.cli_submit(key,&json!({"requestId":"bot-msg","clientMessageId":"bot-msg","text":"hello","delivery":"send","actor":"bot:b"}),&c).await.unwrap();
+        let id = queued["messageId"].as_str().unwrap();
+        let op = tx
+            .cli_claim_for(key, socket, Some("rpc"), &c, Some(id))
+            .await
+            .unwrap()
+            .unwrap();
+        tx.cli_bind_team_effect(&a, Some(&op.id), Some(id), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.cli_late_team_effect(&op.id).await.unwrap(),
+            Some(("bot-send".into(), "bot-msg".into()))
+        );
+        assert!(tx.cli_late_team_effect("other").await.unwrap().is_none());
+        assert_eq!(
+            tx.cli_team_evidence(&a, &c).await.unwrap()["status"],
+            "unknown"
+        );
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op.id,"ok":true,"result":{"started":true,"turn":3}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        let wake = json!({"id":"wake:run","op":"wake","deviceId":"d"});
+        tx.cli_bind_team_effect(&wake, None, None, true)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut r = store.read(&ctx).await.unwrap();
+        let v = r.cli_team_evidence(&a, &c).await.unwrap();
+        for k in ["actor", "key", "sentAt", "dispatchId", "toolCallId"] {
+            assert_eq!(v[k], a[k]);
+        }
+        assert_eq!(v["sourceKey"], "bot-msg");
+        assert_eq!(v["status"], "sent");
+        assert_eq!(v["outboxId"], id);
+        let mut other = a.clone();
+        other["sentAt"] = json!(12);
+        assert_eq!(
+            r.cli_team_evidence(&other, &c).await,
+            Err(CoreError::Conflict)
+        );
+        let done = r.cli_team_evidence(&wake, &c).await.unwrap();
+        assert_eq!(done["sourceKey"], "wake:run");
+        assert_eq!(done["deviceId"], "d");
+    }
+    isolated(run).await;
+}
