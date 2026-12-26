@@ -25,14 +25,13 @@ impl PgWrite {
             }
             version = Some(num(&current, "version")?)
         }
-        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND operation='revoke' AND result IS NULL)").bind(wid).fetch_one(self.connection()).await.map_err(db_error)?{return Err(invalid("正在断开连接，请稍后重试"))}
         self.prune_oauth(svc.port, now).await?;
         let cancelled:Vec<Option<String>>=sqlx::query_scalar("UPDATE app.connector_oauth SET status='cancelled',verifier=NULL,device=NULL WHERE wid=$1 AND session_id=$2 AND provider=$3 AND target IS NOT DISTINCT FROM $4 AND status IN ('pending','exchanging') RETURNING state_hash")
  .bind(wid).bind(&session.0).bind(p).bind(target).fetch_all(self.connection()).await.map_err(db_error)?;
         for s in cancelled.iter().flatten() {
             svc.port.route(self, RouteChange::Consumed(s)).await?
         }
-        if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.connector_oauth WHERE wid=$1")
+        if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.connector_oauth WHERE wid=$1 AND status IN ('pending','exchanging')")
             .bind(wid)
             .fetch_one(self.connection())
             .await
@@ -75,9 +74,10 @@ impl PgWrite {
             json!({"id":id,"expiresAt":expires,"authorizationUrl":authorization(svc.config,p,&state,&verifier,&uri)?}),
         ))
     }
-    async fn prune_oauth(&mut self, port: &Port, now: i64) -> Result<()> {
+    async fn prune_oauth(&mut self, port: &Port, now: i64) -> Result<bool> {
         let hashes: Vec<Option<String>> = sqlx::query_scalar(
-            "DELETE FROM app.connector_oauth WHERE wid=$1 AND expires_at<=$2 RETURNING state_hash",
+            "DELETE FROM app.connector_oauth WHERE wid=$1 AND ctid IN
+                (SELECT ctid FROM app.connector_oauth WHERE wid=$1 AND expires_at<=$2 ORDER BY expires_at LIMIT 32) RETURNING state_hash",
         )
         .bind(self.context().wid())
         .bind(now)
@@ -87,7 +87,7 @@ impl PgWrite {
         for hash in hashes.iter().flatten() {
             port.route(self, RouteChange::Consumed(hash)).await?
         }
-        Ok(())
+        Ok(hashes.len() == 32)
     }
     pub async fn cancel_connector_session(&mut self, port: &Port, session: &str) -> Result<()> {
         if !matches!(self.context().principal(), Principal::Job(_))
@@ -103,24 +103,34 @@ impl PgWrite {
         }
         Ok(())
     }
-    pub(super) async fn connector_status(
+    pub(super) async fn connector_cancel(
         &mut self,
         svc: &Services<'_>,
         id: &str,
         session: (String, i64),
-        cancel: bool,
         now: i64,
     ) -> Result<Value> {
         let wid = self.context().wid();
-        let v:Value=sqlx::query_scalar("SELECT to_jsonb(o) FROM app.connector_oauth o WHERE wid=$1 AND id=$2 AND expires_at>$3 AND session_id=$4 AND session_version=$5 FOR UPDATE")
- .bind(wid).bind(id).bind(now).bind(&session.0).bind(session.1).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid(STALE))?;
-        if cancel {
-            if let Some(hash) = v["state_hash"].as_str() {
-                svc.port.route(self, RouteChange::Consumed(hash)).await?
-            }
-            sqlx::query("UPDATE app.connector_oauth SET status='cancelled',verifier=NULL,device=NULL WHERE wid=$1 AND id=$2 AND status IN ('pending','exchanging')").bind(wid).bind(id).execute(self.connection()).await.map_err(db_error)?;
-            return Ok(json!({"ok":true}));
+        let hash:Option<String>=sqlx::query_scalar("SELECT state_hash FROM app.connector_oauth WHERE wid=$1 AND id=$2 AND expires_at>$3 AND session_id=$4 AND session_version=$5 FOR UPDATE")
+            .bind(wid).bind(id).bind(now).bind(&session.0).bind(session.1).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid(STALE))?;
+        if let Some(hash) = hash {
+            svc.port.route(self, RouteChange::Consumed(&hash)).await?
         }
+        self.close_unknown_work(svc, id, None).await?;
+        sqlx::query("UPDATE app.connector_oauth SET status='cancelled',verifier=NULL,device=NULL,state_hash=NULL WHERE wid=$1 AND id=$2 AND status IN ('pending','exchanging')").bind(wid).bind(id).execute(self.connection()).await.map_err(db_error)?;
+        Ok(json!({"ok":true}))
+    }
+}
+impl PgRead {
+    pub async fn connector_status(&mut self, svc: &Services<'_>, input: &Value) -> Result<Value> {
+        let session = subject(self)?;
+        if !svc.port.session(self, &session.0, session.1).await? {
+            return Err(CoreError::Unauthorized);
+        }
+        let id = text(&input["id"], 100)?;
+        let v:Value=sqlx::query_scalar("SELECT jsonb_build_object('expires_at',expires_at,'status',status,'error',error,'connector_id',connector_id,'device',device)
+            FROM app.connector_oauth WHERE wid=$1 AND id=$2 AND expires_at>$3 AND session_id=$4 AND session_version=$5")
+            .bind(self.context().wid()).bind(id).bind(self.connector_now().await?).bind(&session.0).bind(session.1).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid(STALE))?;
         let mut out = json!({"id":id,"expiresAt":v["expires_at"],"status":v["status"]});
         if !v["error"].is_null() {
             out["error"] = v["error"].clone()
@@ -136,6 +146,8 @@ impl PgWrite {
         }
         Ok(out)
     }
+}
+impl PgWrite {
     pub async fn connector_callback(
         &mut self,
         svc: &Services<'_>,
@@ -194,38 +206,52 @@ impl PgWrite {
             .await
             .map(Some)
     }
-    pub(super) async fn expire_connectors(&mut self, svc: &Services<'_>, now: i64) -> Result<()> {
+    pub(super) async fn expire_connectors(&mut self, svc: &Services<'_>, now: i64) -> Result<bool> {
         let wid = self.context().wid();
-        self.prune_oauth(svc.port, now).await?;
-        // A lost response can have rotated a refresh token upstream. Fence only the
-        // exact credential used by the abandoned attempt, never a later authorization.
-        let abandoned:Vec<(String,i64,String)>=sqlx::query_as("SELECT w.target,w.version,w.stamp FROM app.connector_work w JOIN app.outbox o ON o.wid=w.wid AND o.payload_ref=w.id
-            WHERE w.wid=$1 AND w.operation='refresh' AND w.result IS NULL AND o.kind='connectors.work' AND o.state='unknown'")
-            .bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
-        for (target, version, expected) in abandoned {
-            let current:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(c) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND version=$3 FOR UPDATE")
-                .bind(wid).bind(&target).bind(version).fetch_optional(self.connection()).await.map_err(db_error)?;
-            if current.is_some_and(|row| stamp(&row) == expected) {
-                sqlx::query("UPDATE app.personal_connectors SET error=$4,credential=NULL,version=version+1 WHERE wid=$1 AND id=$2 AND version=$3")
-                   .bind(wid).bind(target).bind(version).bind(GMAIL_AUTH).execute(self.connection()).await.map_err(db_error)?;
+        let mut more = self.prune_oauth(svc.port, now).await?;
+        // Never infer upstream refusal from a timeout, abandoned send or lost commit.
+        // In particular, an unknown refresh releases single-flight without touching credentials.
+        let expired=sqlx::query("UPDATE app.connector_work SET material=NULL,result='{\"unknown\":true}'
+            WHERE wid=$1 AND ctid=ANY(ARRAY(SELECT w.ctid FROM app.connector_work w
+            WHERE w.wid=$1 AND w.result IS NULL AND EXISTS(
+                SELECT FROM app.outbox o WHERE o.wid=$1 AND o.kind='connectors.work' AND o.payload_ref=w.id AND o.state='unknown')
+            ORDER BY w.created_at LIMIT 500))")
+            .bind(wid).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        more |= expired == 500;
+        if expired > 0 {
+            self.notify_on_commit("connector.result");
+        }
+        sqlx::query("UPDATE app.connector_oauth SET status='error',error='连接结果未确认，请重新连接',verifier=NULL,device=NULL
+            WHERE wid=$1 AND status IN ('pending','exchanging') AND EXISTS(SELECT FROM app.connector_work w
+                WHERE w.wid=$1 AND w.target=connector_oauth.id AND w.operation IN ('device_begin','device_poll','exchange') AND w.result->>'unknown'='true')")
+            .bind(wid).execute(self.connection()).await.map_err(db_error)?;
+        // One-time codes cannot be replayed. Once an attempt is cancelled,
+        // superseded, or expired, discard its local wait and keep the audit trail.
+        let abandoned:Vec<String>=sqlx::query_scalar("SELECT w.target FROM app.connector_work w
+            WHERE w.wid=$1 AND w.result->>'unknown'='true' AND w.operation IN ('exchange','device_begin','device_poll')
+            AND NOT EXISTS(SELECT FROM app.connector_oauth o WHERE o.wid=w.wid AND o.id=w.target
+                AND o.status IN ('pending','exchanging','error') AND o.expires_at>$2) LIMIT 16")
+            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        more |= abandoned.len() == 16;
+        for id in abandoned {
+            self.close_unknown_work(svc, &id, None).await?;
+        }
+        let devices:Vec<(String,String)>=sqlx::query_as("SELECT id,device FROM app.connector_oauth WHERE wid=$1 AND status='pending' AND device IS NOT NULL AND poll_after<=$2 AND expires_at>$2 ORDER BY poll_after LIMIT 20 FOR UPDATE")
+            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        for (id, d) in devices {
+            self.begin_workflow_item().await?;
+            let result = async {
+                let device:Value = serde_json::from_str(&svc.key.decrypt(&d)?).map_err(|_|CoreError::Internal)?;
+                sqlx::query("UPDATE app.connector_oauth SET status='exchanging',poll_after=NULL WHERE wid=$1 AND id=$2")
+                    .bind(wid).bind(&id).execute(self.connection()).await.map_err(db_error)?;
+                self.queue_connector(svc,Intent::oauth("device_poll","github",&id,&device),now).await
+            }.await;
+            let busy = matches!(result, Err(CoreError::Busy));
+            if self.finish_workflow_item(result).await?.is_none() && !busy {
+                self.oauth_error(&id, STALE).await?;
             }
         }
-        sqlx::query("UPDATE app.connector_work SET material=NULL,result='{\"unknown\":true}' WHERE wid=$1 AND result IS NULL AND (created_at<$2 OR EXISTS(SELECT FROM app.outbox o WHERE o.wid=$1 AND o.kind='connectors.work' AND o.payload_ref=connector_work.id AND o.state='unknown'))").bind(wid).bind(now-120000).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("UPDATE app.connector_oauth SET status='error',error='连接请求已失效',verifier=NULL,device=NULL WHERE wid=$1 AND status IN ('pending','exchanging') AND EXISTS(SELECT FROM app.connector_work w WHERE w.wid=$1 AND w.target=connector_oauth.id AND w.result->>'unknown'='true')").bind(wid).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("DELETE FROM app.connector_work WHERE wid=$1 AND created_at<$2 AND result IS NOT NULL AND operation='device_begin'").bind(wid).bind(now-600000).execute(self.connection()).await.map_err(db_error)?;
-        let devices:Vec<(String,String)>=sqlx::query_as("SELECT id,device FROM app.connector_oauth WHERE wid=$1 AND status='pending' AND device IS NOT NULL AND poll_after<=$2 FOR UPDATE").bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
-        for (id, d) in devices {
-            let device: Value =
-                serde_json::from_str(&svc.key.decrypt(&d)?).map_err(|_| CoreError::Internal)?;
-            sqlx::query("UPDATE app.connector_oauth SET status='exchanging',poll_after=NULL WHERE wid=$1 AND id=$2").bind(wid).bind(&id).execute(self.connection()).await.map_err(db_error)?;
-            self.queue_connector(
-                svc,
-                Intent::oauth("device_poll", "github", &id, &device),
-                now,
-            )
-            .await?;
-        }
-        Ok(())
+        Ok(more)
     }
     pub(super) async fn save_authorization(
         &mut self,
@@ -263,7 +289,7 @@ impl PgWrite {
             return Ok(json!({"pending":true}));
         }
         let account = get(answer, "account")?;
-        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND operation='revoke' AND result IS NULL)").bind(wid).fetch_one(self.connection()).await.map_err(db_error)?{
+        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND operation='revoke' AND provider=$2 AND revoke_account=lower($3) AND result IS NULL)").bind(wid).bind(p).bind(account).fetch_one(self.connection()).await.map_err(db_error)?{
             return self.oauth_error(id,"正在断开该账号，请稍后重新连接").await
         }
         let cid = old["target"].as_str().map_or_else(super::id, str::to_owned);
@@ -295,6 +321,21 @@ impl PgWrite {
                     },
                 )
                 .await;
+        }
+        // The owner completed a new authorization for this exact account.
+        let revoked: Vec<String> = sqlx::query_scalar(
+            "SELECT target FROM app.connector_work WHERE wid=$1 AND provider=$2 AND
+            revoke_account=lower($3) AND operation='revoke' AND result->>'unknown'='true' LIMIT 16",
+        )
+        .bind(wid)
+        .bind(p)
+        .bind(account)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for target in revoked {
+            self.close_unknown_work(svc, &target, Some("revoke"))
+                .await?;
         }
         let credential = svc.key.encrypt_json(&answer["credential"])?;
         let n=sqlx::query("INSERT INTO app.personal_connectors AS c(wid,id,name,provider,account,url,transport,credential,tools_json,checked_at,created_at) VALUES($1,$2,$3,$4,$5,$6,'http',$7,$8,$9,$9)

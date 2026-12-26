@@ -30,24 +30,34 @@ CREATE TABLE app.connector_oauth(
  expires_at bigint NOT NULL,status text NOT NULL,connector_id text,error text,device text,poll_after bigint,interval_ms bigint,
  PRIMARY KEY(wid,id),UNIQUE(wid,state_hash)
 );
+CREATE INDEX connector_oauth_expiry ON app.connector_oauth(wid,expires_at);
+CREATE INDEX connector_oauth_active ON app.connector_oauth(wid,poll_after) WHERE status IN ('pending','exchanging');
 CREATE TABLE app.connector_work(
  wid uuid REFERENCES control.workspace,id text,operation text NOT NULL,provider text NOT NULL,target text NOT NULL,version bigint,
- stamp text,request_hash text NOT NULL,session_id text,session_version bigint,material text,created_at bigint NOT NULL,result jsonb,
+ stamp text,request_hash text NOT NULL,revoke_account text,monitor_id text,session_id text,session_version bigint,material text,created_at bigint NOT NULL,result jsonb,
  PRIMARY KEY(wid,id)
 );
 CREATE UNIQUE INDEX connector_single_flight ON app.connector_work(wid,target,version,operation,stamp)
  WHERE operation IN ('refresh','scan') AND result IS NULL;
 CREATE INDEX connector_pending ON app.connector_work(wid,created_at) WHERE result IS NULL;
+CREATE INDEX connector_finished ON app.connector_work(wid,created_at)
+ WHERE result IS NOT NULL AND (result->>'unknown') IS DISTINCT FROM 'true';
+CREATE INDEX connector_unknown ON app.connector_work(wid,target,operation) WHERE result->>'unknown'='true';
+CREATE INDEX connector_abandoned ON app.outbox(wid,payload_ref) WHERE kind='connectors.work' AND state='unknown';
 CREATE TABLE app.connector_matches(
  wid uuid REFERENCES control.workspace,monitor_id text,identity text,fingerprint text,via_hook boolean NOT NULL,
  seen_at bigint NOT NULL,paired boolean NOT NULL DEFAULT false,
  PRIMARY KEY(wid,monitor_id,identity,fingerprint),
  FOREIGN KEY(wid,monitor_id) REFERENCES app.personal_connector_monitors ON DELETE CASCADE
 );
+CREATE INDEX connector_match_age ON app.connector_matches(wid,seen_at);
+CREATE INDEX connector_match_clear ON app.connector_matches(wid,monitor_id,fingerprint);
 DO $$ DECLARE t regclass; BEGIN
   FOREACH t IN ARRAY ARRAY['app.personal_connectors','app.personal_connector_monitors','app.personal_connector_deliveries','app.connector_oauth','app.connector_work','app.connector_matches']::regclass[] LOOP
     PERFORM control.protect(t);
     PERFORM control.guard(t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY['app.personal_connectors','app.personal_connector_monitors','app.personal_connector_deliveries']::regclass[] LOOP
     EXECUTE format('CREATE TRIGGER connector_state AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION app.state_event()',t);
   END LOOP;
 END $$;

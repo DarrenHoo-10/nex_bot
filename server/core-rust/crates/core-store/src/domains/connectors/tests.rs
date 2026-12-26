@@ -62,10 +62,17 @@ async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
 use core_domain::domains::connectors::provider;
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Mock(AtomicUsize);
-impl Runtime<PgWrite> for Mock {
-    fn session<'a>(&'a self, _: &'a mut PgWrite, id: &'a str, v: i64) -> Pending<'a, bool> {
+impl<M: Send> SessionCheck<crate::postgres::PgTx<M>> for Mock {
+    fn session<'a>(
+        &'a self,
+        _: &'a mut crate::postgres::PgTx<M>,
+        id: &'a str,
+        v: i64,
+    ) -> Pending<'a, bool> {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
+}
+impl Runtime<PgWrite, PgRead> for Mock {
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
             match change {
@@ -150,7 +157,7 @@ impl provider::Transport for Mock {
         &'a self,
         _: &'a str,
         _: &'a str,
-        _: &'a str,
+        _: provider::McpCredentials<'a>,
         _: Vec<std::net::IpAddr>,
     ) -> Pending<'a, Value> {
         Box::pin(async { Err(CoreError::Forbidden) })
@@ -209,7 +216,11 @@ async fn oauth_consume_refresh_race_and_revocation() {
         tx.commit().await.expect("save");
         let mut tx = store.write(&cb, &f).await.expect("tx");
         assert!(
-            tx.connector_command(&svc, "oauth/status", &start)
+            store
+                .read(&cb)
+                .await
+                .expect("cb")
+                .connector_status(&svc, &start)
                 .await
                 .is_err()
         );
@@ -232,6 +243,7 @@ async fn oauth_consume_refresh_race_and_revocation() {
         let ticket = a.or(b).expect("one");
         let dispatch = async || {
             let mut tx = store.write(&worker, &f).await.expect("tx");
+            tx.lock_workflow().await.expect("workflow");
             let mut due = tx.claim_due(WORK, 5).await.expect("due");
             assert_eq!(due.len(), 1);
             let a = due.remove(0);
@@ -243,9 +255,8 @@ async fn oauth_consume_refresh_race_and_revocation() {
                 .expect("prepare")
                 .expect("live");
             tx.commit().await.expect("sending");
-            let mut tx = store.write(&worker, &f).await.expect("tx");
-            assert!(tx.connector_live(&svc, &a).await.expect("valid"));
-            tx.commit().await.expect("ok");
+            let mut read = store.read(&worker).await.expect("snapshot");
+            assert!(read.connector_live(&svc, &a).await.expect("valid"));
             (a, provider::execute(&mock, svc.config, &task).await)
         };
         let (a, completion) = dispatch().await;
@@ -263,17 +274,15 @@ async fn oauth_consume_refresh_race_and_revocation() {
             true
         );
         tx.commit().await.expect("done");
-        let mut tx = store.write(&ctx, &f).await.expect("tx");
-        let Answer::Done(status) = tx
-            .connector_command(&svc, "oauth/status", &start)
+        let status = store
+            .read(&ctx)
             .await
-            .expect("status")
-        else {
-            panic!("status")
-        };
+            .expect("read")
+            .connector_status(&svc, &start)
+            .await
+            .expect("status");
         assert_eq!(status["status"], "connected");
         let data = json!({"id":status["connectorId"],"version":1});
-        tx.commit().await.expect("done");
         let begin = async || {
             let mut tx = store.write(&ctx, &f).await?;
             let Answer::Refresh(ticket) = tx.connector_command(&svc, "test", &data).await? else {
@@ -284,11 +293,40 @@ async fn oauth_consume_refresh_race_and_revocation() {
         };
         let (left, right) = tokio::join!(begin(), begin());
         assert_eq!(left.expect("left"), right.expect("right"));
+        for restart in [false, true] {
+            let (a, _) = dispatch().await;
+            let mut tx = store.write(&worker, &f).await.expect("worker");
+            if restart {
+                tx.lock_workflow().await.expect("workflow");
+                tx.finish(&a, Outcome::Unknown)
+                    .await
+                    .expect("restart recovery");
+                tx.connector_tick(&svc).await.expect("recover");
+            } else {
+                tx.settle_connector(&svc, &a, Completion::Unknown)
+                    .await
+                    .expect("timeout");
+            }
+            let current = tx
+                .connector(get(&data, "id").expect("id"))
+                .await
+                .expect("retained");
+            assert_eq!(
+                secret(&svc, &current, 0).expect("credential")["accessToken"],
+                "original"
+            );
+            assert_eq!(current["version"], 1);
+            tx.commit().await.expect("commit");
+            begin().await.expect("new user-triggered refresh");
+        }
         let (a, completion) = dispatch().await;
         let mut tx = store.write(&worker, &f).await.expect("tx");
-        tx.settle_connector(&svc, &a, completion)
+        tx.settle_connector(&svc, &a, completion.clone())
             .await
             .expect("refreshed");
+        tx.settle_connector(&svc, &a, completion)
+            .await
+            .expect("lost COMMIT response");
         let c = tx
             .connector(get(&data, "id").expect("id"))
             .await
@@ -304,6 +342,26 @@ async fn oauth_consume_refresh_race_and_revocation() {
             Ok(Answer::Pending(_))
         ));
         tx.commit().await.expect("queued");
+        let (a, _) = dispatch().await;
+        let mut tx = store.write(&worker, &f).await.expect("tx");
+        tx.settle_connector(&svc, &a, Completion::Denied)
+            .await
+            .expect("401");
+        assert!(matches!(
+            tx.gmail_call(&svc, "mail", "call", &input).await,
+            Ok(Answer::Refresh(_))
+        ));
+        tx.commit().await.expect("refresh queued");
+        let (a, completion) = dispatch().await;
+        let mut tx = store.write(&worker, &f).await.expect("tx");
+        tx.settle_connector(&svc, &a, completion)
+            .await
+            .expect("new token");
+        assert!(matches!(
+            tx.gmail_call(&svc, "mail", "call", &input).await,
+            Ok(Answer::Pending(_))
+        ));
+        tx.commit().await.expect("retry queued");
         let (a, completion) = dispatch().await;
         let mut tx = store.write(&worker, &f).await.expect("tx");
         tx.settle_connector(&svc, &a, completion)
@@ -319,7 +377,13 @@ async fn oauth_consume_refresh_race_and_revocation() {
         assert_eq!(answer["structured"]["body"], "hello");
         assert_eq!(answer["structured"]["snippet"], "[redacted] [redacted]");
         let now = tx.connector_lock().await.expect("clock");
-        tx.refresh_connector(&svc, &c, now).await.expect("another");
+        let current = tx
+            .connector(get(&data, "id").expect("id"))
+            .await
+            .expect("latest");
+        tx.refresh_connector(&svc, &current, now)
+            .await
+            .expect("another");
         tx.commit().await.expect("commit");
         let (a, completion) = dispatch().await;
         let mut tx = store.write(&ctx, &f).await.expect("tx");
@@ -362,11 +426,6 @@ async fn hook_poll_delivery_once_after_takeover() {
         };
         let m=tx.monitor_command(&svc,"save",&json!({"connectorId":c["id"],"botId":"b","repos":["org/repo","muted/repo"],"delivery":"task","ignoreBranches":["draft/*"],"mutedRepos":["muted/repo"],"ciMode":"off","enableWebhook":true})).await.expect("monitor");
         let mid = get(&m, "id").expect("id");
-        let list = tx
-            .monitor_command(&svc, "list", &json!({}))
-            .await
-            .expect("list");
-        assert!(list["monitors"][0].get("webhookSecret").is_none());
         assert!(
             tx.monitor_command(
                 &svc,
@@ -377,8 +436,17 @@ async fn hook_poll_delivery_once_after_takeover() {
             .is_err()
         );
         tx.commit().await.expect("save");
+        let list = store
+            .read(&ctx)
+            .await
+            .expect("read")
+            .connector_monitors(&svc)
+            .await
+            .expect("list");
+        assert!(list["monitors"][0].get("webhookSecret").is_none());
+        assert_eq!(list["monitors"][0]["webhookConfigured"], true);
         let hook = context(db.wid, Principal::Callback(format!("github.hook:{mid}"))).await;
-        let raw=br#"{ "repository":{"full_name":"org/repo"},"action":"opened","pull_request":{"number":4,"title":"sample","head":{"ref":"feat"}} }"#;
+        let raw=br#"{ "repository":{"full_name":"Org/Repo"},"action":"opened","pull_request":{"number":4,"title":"sample","head":{"ref":"feat"}} }"#;
         let sig = monitor::fixture_signature(get(&m, "webhookSecret").expect("issued"), raw);
         let h = Hook {
             monitor: mid,
@@ -394,17 +462,80 @@ async fn hook_poll_delivery_once_after_takeover() {
             tx.github_hook(&svc, &Hook { raw: b"{}", ..h })
                 .await
                 .expect("check"),
-            Err("bad signature")
+            HookAnswer::Reply(Err("bad signature"))
+        );
+        tx.commit().await.expect("done");
+        // A first signed review request for a fresh PAT must be checked against /user.
+        let review=br#"{"repository":{"full_name":"org/repo"},"action":"review_requested","requested_reviewer":{"login":"other"},"pull_request":{"number":4}}"#;
+        let signature = monitor::fixture_signature(get(&m, "webhookSecret").expect("key"), review);
+        let unknown_login = Hook {
+            raw: review,
+            signature: &signature,
+            delivery: "review",
+            ..h
+        };
+        let mut tx = store.write(&hook, &f).await.expect("identify");
+        let HookAnswer::Identify(ticket) = tx
+            .github_hook(&svc, &unknown_login)
+            .await
+            .expect("identify")
+        else {
+            panic!("missing PAT lookup")
+        };
+        tx.commit().await.expect("queued");
+        let mut tx = store.write(&worker, &f).await.expect("claim");
+        tx.lock_workflow().await.expect("workflow");
+        let identify = tx.claim_due(WORK, 1).await.expect("due").remove(0);
+        tx.commit().await.expect("claim");
+        let mut tx = store.write(&worker, &f).await.expect("start");
+        let task = tx
+            .start_connector(&svc, &identify)
+            .await
+            .expect("start")
+            .expect("task");
+        tx.commit().await.expect("sending");
+        let result = provider::execute(&mock, svc.config, &task).await;
+        let mut tx = store.write(&worker, &f).await.expect("finish");
+        tx.settle_connector(&svc, &identify, result)
+            .await
+            .expect("settle");
+        tx.commit().await.expect("finish");
+        assert_eq!(
+            store
+                .read(&hook)
+                .await
+                .expect("read")
+                .connector_result(&ticket)
+                .await
+                .expect("ok"),
+            Some(json!({"ok":true}))
+        );
+        let mut tx = store.write(&hook, &f).await.expect("review");
+        assert_eq!(
+            tx.github_hook(&svc, &unknown_login)
+                .await
+                .expect("verified"),
+            HookAnswer::Reply(Ok(monitor::accepted("event not mapped")))
         );
         tx.commit().await.expect("done");
         let mut tx = store.write(&worker, &f).await.expect("tx");
         tx.connector_tick(&svc).await.expect("scan");
         tx.connector_tick(&svc).await.expect("no overlap");
+        let ran: Option<i64> = sqlx::query_scalar(
+            "SELECT last_run_at FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2",
+        )
+        .bind(db.wid)
+        .bind(mid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("not advanced");
+        assert!(ran.is_none());
         tx.commit().await.expect("saved");
         sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1").bind(db.wid).execute(&db.admin).await.expect("expiry");
         let store = db.fresh_store().await;
         let f = worker.claim(&store, &call()).await.expect("restart");
         let mut tx = store.write(&worker, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("workflow");
         let mut attempts = tx.claim_due(WORK, 5).await.expect("due");
         assert_eq!(attempts.len(), 1);
         let attempt = attempts.remove(0);
@@ -426,8 +557,8 @@ async fn hook_poll_delivery_once_after_takeover() {
         let webhook = async || {
             let mut tx = store.write(&hook, &f).await?;
             assert_eq!(
-                tx.github_hook(&svc, &h).await?.expect("hook")["accepted"],
-                true
+                tx.github_hook(&svc, &h).await?,
+                HookAnswer::Reply(Ok(monitor::accepted("")))
             );
             tx.commit().await
         };
@@ -441,10 +572,39 @@ async fn hook_poll_delivery_once_after_takeover() {
             .monitor_history(get(&c, "id").expect("connector"), mid)
             .await
             .expect("history");
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
+        // Both fingerprints must survive a switch back to the legacy sender.
+        for repo in ["org/repo", "Org/Repo"] {
+            let fingerprint = sha(&format!("pr_opened|{repo}|4"));
+            assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.personal_connector_deliveries WHERE wid=$1 AND monitor_id=$2 AND fingerprint=$3)")
+                .bind(db.wid).bind(mid).bind(fingerprint).fetch_one(tx.connection()).await.expect("legacy row"));
+        }
         assert!(tx.monitor_history("different", mid).await.is_err());
         assert!(tx.monitor_history("different", "missing").await.is_err());
         drop(tx);
+        // No delivery id: Node hashes the UTF-8 replacement characters, not "".
+        for tail in *b"ab" {
+            let mut raw = br#"{"repository":{"full_name":"org/repo"},"data":""#.to_vec();
+            raw.extend([0xff, tail, b'"', b'}']);
+            let sig = monitor::fixture_signature(get(&m, "webhookSecret").expect("key"), &raw);
+            let mut tx = store.write(&hook, &f).await.expect("ping");
+            let ping = Hook {
+                delivery: "",
+                event: "ping",
+                signature: &sig,
+                raw: &raw,
+                ..h
+            };
+            assert_eq!(
+                tx.github_hook(&svc, &ping).await.expect("ping"),
+                HookAnswer::Reply(Ok(monitor::accepted("")))
+            );
+            let fingerprint = format!("webhook:{}", sha(&String::from_utf8_lossy(&raw)));
+            assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.personal_connector_deliveries WHERE wid=$1 AND monitor_id=$2 AND fingerprint=$3)")
+                .bind(db.wid).bind(mid).bind(fingerprint).fetch_one(tx.connection()).await.expect("hashed lossy UTF8"));
+            tx.commit().await.expect("receipt");
+        }
+
         let mut tx = store.write(&ctx, &f).await.expect("delete");
         tx.connector_command(&svc, "delete", &c)
             .await
@@ -453,7 +613,7 @@ async fn hook_poll_delivery_once_after_takeover() {
         let mut tx = store.write(&hook, &f).await.expect("tx");
         assert_eq!(
             tx.github_hook(&svc, &h).await.expect("unknown"),
-            Err("unknown monitor")
+            HookAnswer::Reply(Err("unknown monitor"))
         );
     }
     isolated(scenario).await;
@@ -503,13 +663,19 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                     .execute(tx.connection())
                     .await
                     .expect("change");
+            }
+            tx.commit().await.expect("saved");
+            if mode != "cancel" {
                 assert!(
-                    tx.connector_command(&svc, "oauth/status", &start)
+                    store
+                        .read(&ctx)
+                        .await
+                        .expect("read")
+                        .connector_status(&svc, &start)
                         .await
                         .is_err()
                 );
             }
-            tx.commit().await.expect("saved");
             let mut tx = store.write(&cb, &fence).await.expect("tx");
             let ticket = tx
                 .connector_callback(&svc, "gmail", &query)
@@ -521,6 +687,7 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                 continue;
             }
             let mut tx = store.write(&worker, &fence).await.expect("sender");
+            tx.lock_workflow().await.expect("workflow");
             let a = tx.claim_due(WORK, 1).await.expect("due").remove(0);
             tx.commit().await.expect("claim committed");
             let mut tx = store.write(&worker, &fence).await.expect("start");
@@ -544,6 +711,174 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
         }
         let mut tx = store.read(&ctx).await.expect("snapshot");
         assert!(tx.connectors().await.expect("list").is_empty());
+    }
+    isolated(scenario).await
+}
+
+#[test]
+fn canonical_request_hash_survives_key_order() {
+    assert_eq!(
+        work::request_hash(&json!({"a":1,"b":{"k":3,"l":2}})),
+        work::request_hash(&json!({"b":{"l":2,"k":3},"a":1}))
+    );
+}
+#[tokio::test]
+async fn read_only_checks_while_locked_and_damaged_credential_removal() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.personal_connectors(wid,id,provider,name,url,transport,credential,created_at,error) VALUES
+            (app.current_wid(),'gh','github','GitHub','https://api.github.com','http','damaged',1,'GitHub 授权已失效，请重新连接'),
+            (app.current_wid(),'mail','gmail','Gmail','https://gmail.googleapis.com/','http','damaged',2,'bad SDK secret'),
+            (app.current_wid(),'custom','mcp','Custom','https://service.example/','http',NULL,3,NULL)").await;
+        let mock = Mock(AtomicUsize::new(0));
+        let svc = Services {
+            port: &mock,
+            config: &config(),
+            key: &VaultKey::from_root(&[2; 32], None).expect("key"),
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("workflow");
+        let mut read = store.read(&ctx).await.expect("snapshot");
+        for id in ["gh", "mail", "custom"] {
+            assert_eq!(
+                read.connector_needs_dns(&json!({"id":id,"url":""}))
+                    .await
+                    .expect("preflight"),
+                id == "custom"
+            );
+        }
+        let connectors = read.connectors().await.expect("connectors");
+        assert_eq!(connectors[0]["error"], "GitHub 授权已失效，请重新连接");
+        assert_eq!(connectors[1]["error"], "连接失败，请稍后重试");
+        assert!(read.connector_monitors(&svc).await.is_ok());
+        let Answer::Done(v) = tx
+            .connector_command(&svc, "delete", &json!({"id":"gh","version":1}))
+            .await
+            .expect("delete")
+        else {
+            panic!("revoke damaged credential")
+        };
+        assert!(v["warning"].is_string());
+        assert!(tx.connector("gh").await.is_err());
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn cleanup_plan_is_bounded_and_preserves_unknown() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::Job(TICK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.personal_connectors(wid,id,provider,name,url,transport,created_at) VALUES
+            (app.current_wid(),'g','github','GitHub','https://api.github.com','http',1);
+            INSERT INTO app.personal_connector_monitors(wid,id,connector_id,bot_id,name,created_at)
+            VALUES(app.current_wid(),'m','g','b','Test',1);
+            INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at,result)
+            VALUES(app.current_wid(),'lost','refresh','gmail','connector','hash',0,'{\"unknown\":true}')").await;
+        for start in (1..=10000).step_by(500) {
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at,result)
+                SELECT app.current_wid(),i::text,'scan','github','m','hash',i,'{{}}'::jsonb FROM generate_series({start},{end}) AS i;
+                INSERT INTO app.connector_matches(wid,monitor_id,identity,fingerprint,via_hook,seen_at)
+                SELECT app.current_wid(),'m',i::text,i::text,false,i FROM generate_series({start},{end}) AS i;
+                INSERT INTO app.personal_connector_deliveries(wid,monitor_id,fingerprint,kind,summary,delivered_at)
+                SELECT app.current_wid(),'m',i::text,'mention','summary',i FROM generate_series({start},{end}) AS i;",end=start+499)).await;
+            store.renew(&ctx, &f).await.expect("keep fixture lease");
+        }
+        for table in [
+            "connector_work",
+            "connector_matches",
+            "personal_connector_deliveries",
+        ] {
+            sqlx::query(&format!("ANALYZE app.{table}"))
+                .execute(&db.admin)
+                .await
+                .expect("stats");
+        }
+        for ((sql, _), index) in monitors::CLEANUP.into_iter().zip([
+            "connector_delivery_age",
+            "connector_match_age",
+            "connector_finished",
+        ]) {
+            let mut tx = store.write(&ctx, &f).await.expect("tx");
+            tx.lock_workflow().await.expect("workflow");
+            let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN (COSTS OFF) {sql}"))
+                .bind(db.wid)
+                .bind(10001_i64)
+                .fetch_all(tx.connection())
+                .await
+                .expect("plan");
+            let plan = plan.join("\n");
+            println!("{plan}");
+            assert!(plan.contains(index) && plan.contains("Limit"), "{plan}");
+            let rows = sqlx::query(sql)
+                .bind(db.wid)
+                .bind(10001_i64)
+                .execute(tx.connection())
+                .await
+                .expect("delete");
+            assert_eq!(rows.rows_affected(), 500);
+            tx.commit().await.expect("commit");
+        }
+        let mut read = store.read(&ctx).await.expect("snapshot");
+        let unknown:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND id='lost' AND result->>'unknown'='true')")
+            .bind(db.wid).fetch_one(read.connection()).await.expect("unknown");
+        assert!(unknown);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn corrupt_device_poll_isolated_and_busy_before_send_is_retryable() {
+    async fn scenario(db: Database) {
+        let worker = context(db.wid, Principal::Job(WORK.into())).await;
+        let store = db.store().await;
+        let f = worker.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &worker, &f, SEED).await;
+        let mock = Mock(AtomicUsize::new(0));
+        let svc = Services {
+            port: &mock,
+            config: &config(),
+            key: &VaultKey::from_root(&[3; 32], None).expect("key"),
+        };
+        let device = svc
+            .key
+            .encrypt_json(&json!({"deviceCode":"fixture"}))
+            .expect("device");
+        let mut tx = store.write(&worker, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("workflow");
+        sqlx::query("INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,redirect,expires_at,status,device,poll_after,interval_ms)
+            VALUES($1,'bad','owner',1,'github','',9999999999999,'pending','corrupt',0,5000),
+            ($1,'good','owner',1,'github','',9999999999999,'pending',$2,1,5000)")
+            .bind(db.wid).bind(&device).execute(tx.connection()).await.expect("seed");
+        tx.connector_tick(&svc).await.expect("one bad item");
+        let states: Vec<String> =
+            sqlx::query_scalar("SELECT status FROM app.connector_oauth WHERE wid=$1 ORDER BY id")
+                .bind(db.wid)
+                .fetch_all(tx.connection())
+                .await
+                .expect("states");
+        assert_eq!(states, ["error", "exchanging"]);
+        let a = tx.claim_due(WORK, 1).await.expect("claim").remove(0);
+        tx.commit().await.expect("commit");
+        let mut tx = store.write(&worker, &f).await.expect("start");
+        assert!(tx.start_connector(&svc, &a).await.expect("start").is_some());
+        tx.commit().await.expect("sending");
+        let mut tx = store.write(&worker, &f).await.expect("tx");
+        tx.settle_connector(&svc, &a, Completion::Busy)
+            .await
+            .expect("safe retry");
+        assert!(matches!(
+            tx.effect_state(&a.key).await,
+            Ok(Some(crate::events::EffectState::Ready))
+        ));
+        let pending:bool=sqlx::query_scalar("SELECT result IS NULL AND material IS NOT NULL FROM app.connector_work WHERE wid=$1 AND id=$2")
+            .bind(db.wid).bind(&a.payload_ref).fetch_one(tx.connection()).await.expect("pending");
+        assert!(pending);
     }
     isolated(scenario).await
 }

@@ -452,8 +452,8 @@ pub fn response(url: &str, head: bool, res: Received, masks: &Masks, max: usize)
         Regex::new(r"(?i)\b(?:text/html|application/xhtml\+xml)\b").expect("constant")
     });
     let mut hits = 0;
-    let url = masks.redact_counted(url, &mut hits);
-    let content_type = masks.redact_counted(&res.content_type, &mut hits);
+    let mut result = json!({"status":res.status,"ok":(200..300).contains(&res.status),"url":url,"contentType":res.content_type});
+    Masks::redact_strings(&mut result, |s| masks.redact_counted(s, &mut hits));
     let cut = !head && (res.truncated || res.text.len() > MAX);
     let mut text = String::new();
     if !head {
@@ -479,8 +479,9 @@ pub fn response(url: &str, head: bool, res: Received, masks: &Masks, max: usize)
         }
     }
     let n = text.encode_utf16().count();
-    let mut result = json!({"status":res.status,"ok":(200..300).contains(&res.status),"url":url,"contentType":content_type,
-        "text":prefix(&text,max),"totalChars":n,"truncated":cut||n>max});
+    result["text"] = json!(prefix(&text, max));
+    result["totalChars"] = json!(n);
+    result["truncated"] = json!(cut || n > max);
     if hits > 0 {
         result["masked"] = json!(hits);
     }

@@ -54,7 +54,7 @@ pub fn accepted(reason: &str) -> Value {
 }
 pub fn view(m: &Value) -> Value {
     json!({"id":m["id"],"connectorId":m["connector_id"],"botId":m["bot_id"],"name":m["name"],"repos":decode(m,"repos_json"),"ciMode":m["ci_mode"],"mutedRepos":decode(m,"muted_repos_json"),"ignoreBranches":decode(m,"ignore_branches_json"),
- "delivery":m["delivery"],"enabled":m["enabled"]==1,"intervalSeconds":m["interval_seconds"],"webhookConfigured":m["secret_enc"].is_string(),"lastRunAt":m["last_run_at"],"lastError":m["last_error"],"version":m["version"]})
+ "delivery":m["delivery"],"enabled":m["enabled"]==1,"intervalSeconds":m["interval_seconds"],"webhookConfigured":m["secret_enc"].is_string() || m["has_secret"]==true,"lastRunAt":m["last_run_at"],"lastError":m["last_error"],"version":m["version"]})
 }
 pub fn repo_name(s: &str) -> bool {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -126,6 +126,7 @@ pub fn failed(s: &str) -> bool {
         "failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure" | "stale"
     )
 }
+#[derive(Clone)]
 pub struct Event {
     pub kind: &'static str,
     pub fingerprint: String,
@@ -172,6 +173,28 @@ impl Event {
         (summary, content)
     }
 }
+fn stable_id(resource: &str, id: &Value) -> String {
+    id.as_u64()
+        .filter(|n| *n > 0)
+        .map(|n| format!("{resource}/{n}"))
+        .unwrap_or_default()
+}
+/// A thread URL, latest_comment_url, base branch or head SHA cannot identify
+/// the particular comment or failed check that caused a notification.
+pub(super) fn notification_id(kind: &str, repo: &str, url: &str) -> String {
+    let resource = match kind {
+        "mention" => "issues/comments",
+        "ci_failed" => "check-suites",
+        _ => return String::new(),
+    };
+    let Some((base, id)) = url.rsplit_once('/') else {
+        return String::new();
+    };
+    if !base.eq_ignore_ascii_case(&format!("{GITHUB}/repos/{repo}/{resource}")) {
+        return String::new();
+    }
+    stable_id(resource, &json!(id.parse::<u64>().ok()))
+}
 pub fn webhook(
     m: &Value,
     h: &Hook<'_>,
@@ -195,22 +218,36 @@ pub fn webhook(
     let action = p["action"].as_str().unwrap_or("");
     let n = pull["number"].as_i64().unwrap_or(0);
     let title = clipped(&pull["title"], 300);
-    let delivery = h.delivery;
+    let fallback;
+    let delivery = if h.delivery.is_empty() {
+        fallback = sha(&String::from_utf8_lossy(h.raw));
+        &fallback
+    } else {
+        h.delivery
+    };
     let id = format!("{n}|{delivery}");
     let alias = |event: Event| event.alias(repo, &n.to_string());
     Ok(match (h.event, action) {
-        ("pull_request", "opened") if pull.is_object() => alias(Event::new(
+        ("pull_request", "opened") if n > 0 => alias(Event::new(
             "pr_opened",
             repo,
             &n.to_string(),
             format!("{repo}：新 PR #{n} {title}"),
         )),
-        ("pull_request", "review_requested") if pull.is_object() => alias(Event::new(
-            "review_requested",
-            repo,
-            &id,
-            format!("{repo}：PR #{n} {title} 请求评审"),
-        )),
+        ("pull_request", "review_requested")
+            if n > 0
+                && !login.is_empty()
+                && p["requested_reviewer"]["login"]
+                    .as_str()
+                    .is_some_and(|user| user.eq_ignore_ascii_case(login)) =>
+        {
+            Event::new(
+                "review_requested",
+                repo,
+                &id,
+                format!("{repo}：PR #{n} {title} 请求评审"),
+            )
+        }
         ("pull_request", "closed") if pull.is_object() => Event::new(
             "pr_closed",
             repo,
@@ -231,6 +268,11 @@ pub fn webhook(
                 .filter_map(Value::as_str)
                 .filter(|s| failed(s))
                 .collect();
+            if failures.is_empty()
+                && let Some(conclusion) = suite["conclusion"].as_str().filter(|s| failed(s))
+            {
+                failures.push(conclusion);
+            }
             if failures.is_empty() {
                 return Err("event not mapped");
             }
@@ -241,7 +283,8 @@ pub fn webhook(
                 &format!("{branch}|{}", failures.join(",")),
                 format!("{repo}（{branch}）CI 失败 —— {}", failures.join("、")),
             )
-            .alias(repo, suite["head_sha"].as_str().unwrap_or(""))
+            // A commit can have several unrelated check suites.
+            .alias(repo, &stable_id("check-suites", &suite["id"]))
         }
         ("issue_comment", "created") => {
             let body = clipped(&p["comment"]["body"], 600);
@@ -249,10 +292,7 @@ pub fn webhook(
                 return Err("not a mention");
             }
             let issue = &p["issue"];
-            let alias = issue["number"]
-                .as_i64()
-                .map(|n| n.to_string())
-                .unwrap_or_default();
+            let alias = stable_id("issues/comments", &p["comment"]["id"]);
             Event::new(
                 "mention",
                 repo,
@@ -268,6 +308,7 @@ pub fn webhook(
         _ => return Err("event not mapped"),
     })
 }
+#[derive(Clone)]
 pub struct Scan {
     pub state: Value,
     pub events: Vec<Event>,
@@ -359,6 +400,86 @@ mod hook_tests {
                 b"example"
             ),
             Err("payload too large")
+        );
+    }
+}
+
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+    fn event(kind: &str, body: Value) -> Option<Event> {
+        let hook = Hook {
+            monitor: "monitor",
+            event: kind,
+            delivery: "delivery",
+            hook: None,
+            signature: "",
+            form: false,
+            raw: b"",
+        };
+        webhook(&json!({}), &hook, &body, "org/repo", "me").ok()
+    }
+    #[test]
+    fn same_thread_is_not_the_same_comment() {
+        let mention = event(
+            "issue_comment",
+            json!({"action":"created","comment":{"body":"@me","id":41},"issue":{"number":42}}),
+        )
+        .expect("mention");
+        assert!(
+            notification_id(
+                "mention",
+                "org/repo",
+                "https://api.github.com/repos/org/repo/issues/42"
+            )
+            .is_empty()
+        );
+        let id = notification_id(
+            "mention",
+            "org/repo",
+            "https://api.github.com/repos/org/repo/issues/comments/41",
+        );
+        assert!(mention.shared.is_some());
+        assert_eq!(
+            mention.shared,
+            Event::new("mention", "org/repo", "thread", String::new())
+                .alias("ORG/Repo", &id)
+                .shared
+        );
+    }
+    #[test]
+    fn review_requests_are_personal_and_can_repeat() {
+        let request = |login: &str| {
+            event(
+                "pull_request",
+                json!({"action":"review_requested","pull_request":{"number":42},"requested_reviewer":{"login":login}}),
+            )
+        };
+        assert!(request("somebody-else").is_none());
+        assert!(request("ME").expect("mine").shared.is_none());
+    }
+    #[test]
+    fn checks_on_the_same_commit_do_not_pair() {
+        let check = |id: i64| {
+            event("check_suite",json!({"action":"completed","check_suite":{"id":id,"head_sha":"abcdef123","head_branch":"main","conclusions":["failure"]}})).expect("failure")
+        };
+        assert_ne!(check(21).shared, check(22).shared);
+        let id = notification_id(
+            "ci_failed",
+            "org/repo",
+            "https://api.github.com/repos/org/repo/check-suites/21",
+        );
+        assert_eq!(
+            check(21).shared,
+            Event::new("ci_failed", "org/repo", "lint", String::new())
+                .alias("org/repo", &id)
+                .shared
+        );
+        assert_ne!(
+            check(21).shared,
+            Event::new("ci_failed", "org/repo", "e2e", String::new())
+                .alias("org/repo", "abcdef123")
+                .shared
         );
     }
 }

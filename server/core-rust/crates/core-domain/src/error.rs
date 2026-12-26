@@ -4,6 +4,11 @@ use time::{OffsetDateTime, UtcOffset};
 
 mod wording;
 pub use wording::task_failure;
+
+/// Shared publicFailureText for failure fields. Do not pass successful model output here.
+pub fn public_failure_text<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    wording::public_text(value, fallback)
+}
 pub type Result<T> = std::result::Result<T, CoreError>;
 
 /// Dynamic diagnostics, parser messages and database errors do not belong here.

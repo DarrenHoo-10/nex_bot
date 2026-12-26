@@ -60,10 +60,17 @@ async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Mock(AtomicUsize);
-impl Runtime<PgWrite> for Mock {
-    fn session<'a>(&'a self, _: &'a mut PgWrite, id: &'a str, v: i64) -> Pending<'a, bool> {
+impl<M: Send> SessionCheck<core_store::postgres::PgTx<M>> for Mock {
+    fn session<'a>(
+        &'a self,
+        _: &'a mut core_store::postgres::PgTx<M>,
+        id: &'a str,
+        v: i64,
+    ) -> Pending<'a, bool> {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
+}
+impl Runtime<PgWrite, PgRead> for Mock {
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
             match change {
@@ -109,6 +116,33 @@ impl Runtime<PgWrite> for Mock {
 impl provider::Transport for Mock {
     fn request<'a>(&'a self, r: provider::Request) -> Pending<'a, provider::Reply> {
         Box::pin(async move {
+            if r.url == "https://github.com/login/device/code"
+                && self.0.fetch_add(1, Ordering::SeqCst) > 0
+            {
+                return Ok(provider::Reply {
+                    status: 500,
+                    body: Value::Null,
+                    modified: String::new(),
+                });
+            }
+            if r.headers["Authorization"] == "Bearer limited" {
+                return Ok(provider::Reply {
+                    status: 429,
+                    body: Value::Null,
+                    modified: String::new(),
+                });
+            }
+            if r.url == "https://oauth2.googleapis.com/token"
+                && r.body
+                    .as_str()
+                    .is_some_and(|s| s.contains("grant_type=refresh_token"))
+            {
+                return Ok(provider::Reply {
+                    status: 400,
+                    body: json!({"error":"invalid_grant"}),
+                    modified: String::new(),
+                });
+            }
             let body = match r.url.as_str() {
                 "https://github.com/login/device/code" => {
                     json!({"device_code":"opaque","user_code":"XXXX-TEST","expires_in":900,"interval":1,"verification_uri":"https://github.com/login/device"})
@@ -151,7 +185,7 @@ impl provider::Transport for Mock {
         &'a self,
         _: &'a str,
         _: &'a str,
-        _: &'a str,
+        _: provider::McpCredentials<'a>,
         _: Vec<std::net::IpAddr>,
     ) -> Pending<'a, Value> {
         Box::pin(async { Err(CoreError::Forbidden) })
@@ -319,6 +353,95 @@ async fn routes_csrf_cancel_markup_and_device_flow() {
         )
         .await;
         assert_eq!(status.1["status"], "connected");
+        let pump = async || {
+            for _ in 0..6 {
+                sleep(Duration::from_millis(50)).await;
+                tick(1).await;
+            }
+        };
+        let ((status, error), _) =
+            tokio::join!(send(url, json!({"provider":"github"}), false), pump());
+        assert_eq!(status, 400);
+        assert_eq!(error["error"], "GitHub 连接失败，请重试");
+        let (_, github) = send(
+            "/api/connectors/save",
+            json!({"provider":"github","token":"limited"}),
+            false,
+        )
+        .await;
+        let (status, updated) = send(
+            "/api/connectors/save",
+            json!({"id":github["id"],"version":1,"name":"Edited","url":""}),
+            false,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let ((status, error), _) =
+            tokio::join!(send("/api/connectors/test", updated, false), pump());
+        assert_eq!(status, 400);
+        assert_eq!(error["error"], "GitHub 请求过于频繁，请稍后重试");
+        let (_, gmail) = send(url, json!({"provider":"gmail"}), false).await;
+        let query = gmail["authorizationUrl"]
+            .as_str()
+            .expect("url")
+            .split_once('?')
+            .expect("params")
+            .1;
+        let nonce = callback_query(query)
+            .into_iter()
+            .find(|(k, _)| k == "state")
+            .expect("state")
+            .1;
+        let cb = format!("/api/connectors/oauth/google/callback?state={nonce}&code=fixture");
+        let ((status, _), _) = tokio::join!(send(&cb, Value::Null, false), pump());
+        assert_eq!(status, 200);
+        let (_, gmail) = send(
+            &format!(
+                "/api/connectors/oauth/status?id={}",
+                gmail["id"].as_str().expect("id")
+            ),
+            Value::Null,
+            false,
+        )
+        .await;
+        let id = &gmail["connectorId"];
+        let (status, _) = send(
+            "/api/connectors/toggle",
+            json!({"id":id,"version":1,"enabled":false}),
+            false,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let ((status, error), _) = tokio::join!(
+            send("/api/connectors/test", json!({"id":id,"version":2}), false),
+            pump()
+        );
+        assert_eq!(status, 400);
+        assert_eq!(error["error"], GMAIL_AUTH);
+        assert_eq!(
+            send("/api/connector-monitors/list", json!({}), false)
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            send("/api/connector-monitors/list", json!({}), true)
+                .await
+                .0,
+            403
+        );
     }
     isolated(scenario).await
+}
+
+#[test]
+fn transient_callback_errors_are_retryable() {
+    for error in [CoreError::Busy, CoreError::StaleFence, CoreError::Timeout] {
+        assert!(transient(&error));
+        assert_eq!(hook_error(error).status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(
+        hook_error(CoreError::TooLarge).status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
 }
