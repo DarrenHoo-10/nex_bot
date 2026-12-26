@@ -86,11 +86,12 @@ async fn process(
     if !tx.library_current(t).await? {
         return Ok(());
     }
-    let source = svc.read(&mut tx).await?;
+    let source = tx.library_index_view(&*svc.reader, t).await?;
     drop(tx);
-    let Some((_, before)) = input(&source, t, &*svc.reader) else {
+    let Some((_, mut before)) = input(&source, t, &*svc.reader) else {
         let mut tx = state.store()?.write(ctx, fence).await?;
-        let inv = svc.write(&mut tx).await?;
+        tx.library_lock().await?;
+        let inv = tx.library_index_view(&*svc.memory, t).await?;
         if input(&inv, t, &*svc.memory).is_none() {
             tx.library_finish_index(t, None, &[], &[], now(state)?)
                 .await?;
@@ -98,6 +99,34 @@ async fn process(
         tx.commit().await?;
         return Ok(());
     };
+    // A ticket is invalidated by every document or ACL change. Publish the
+    // catalog before the first external call, even if the provider is down.
+    if t.kind != "note"
+        && let Some((book, page)) = source
+            .books
+            .iter()
+            .find_map(|b| b.pages.iter().find(|p| p.id == t.id).map(|p| (b, p)))
+    {
+        let mut writer = state.store()?.write(ctx, fence).await?;
+        writer.library_lock().await?;
+        if !writer.library_current_locked(t).await? {
+            return Ok(());
+        }
+        writer.library_chunks(page).await?;
+        writer
+            .library_cache_pages(book, std::slice::from_ref(page))
+            .await?;
+        writer.commit().await?;
+    }
+    let all_lines = (t.kind == "backfill").then(|| before.clone());
+    if all_lines.is_some() {
+        state
+            .store()?
+            .read(ctx)
+            .await?
+            .library_missing_lines(&t.id, &mut before)
+            .await?;
+    }
     let mut vectors = vec![];
     for (index, batch) in before.chunks(64).enumerate() {
         if index != 0 {
@@ -106,15 +135,21 @@ async fn process(
             if !tx.library_current(t).await? {
                 return Ok(());
             }
-            let current = svc.read(&mut tx).await?;
-            if input(&current, t, &*svc.reader).is_none_or(|(_, lines)| lines != before) {
+            let current = tx.library_index_view(&*svc.reader, t).await?;
+            if input(&current, t, &*svc.reader)
+                .is_none_or(|(_, lines)| &lines != all_lines.as_ref().unwrap_or(&before))
+            {
                 return Ok(());
             }
         }
         let texts = batch.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
         let Some(mut data) = svc.retrieval.embed(&texts).await? else {
-            vectors.clear();
-            break;
+            // Metadata is already usable. Keep the outstanding embedding
+            // work retryable when a provider is not configured yet.
+            let mut tx = state.store()?.write(ctx, fence).await?;
+            tx.library_retry(t, now(state)?).await?;
+            tx.commit().await?;
+            return Ok(());
         };
         if data.len() != batch.len() || data.iter().any(|v| !v.valid()) {
             return Err(CoreError::Invalid);
@@ -122,11 +157,12 @@ async fn process(
         vectors.append(&mut data)
     }
     let mut tx = state.store()?.write(ctx, fence).await?;
-    let inv = svc.write(&mut tx).await?;
+    tx.library_lock().await?;
+    let inv = tx.library_index_view(&*svc.memory, t).await?;
     if let Some((page, latest)) = input(&inv, t, &*svc.memory)
-        && latest == before
+        && &latest == all_lines.as_ref().unwrap_or(&before)
     {
-        tx.library_finish_index(t, page, &latest, &vectors, now(state)?)
+        tx.library_finish_index(t, page, &before, &vectors, now(state)?)
             .await?;
     } else {
         tx.library_retry(t, now(state)?).await?
@@ -155,6 +191,11 @@ async fn index(r: Run) -> Result<Option<Instant>> {
         .await?
         .library_due(now(&r.state)?)
         .await?;
+    if tickets.is_empty() && store.read(&r.context).await?.library_needs_scan().await? {
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        tx.library_scan_missing(&*svc.memory).await?;
+        tx.commit().await?;
+    }
     for t in &tickets {
         if r.stop.is_cancelled() {
             break;
@@ -178,14 +219,14 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
     let prefs = store
         .read(&r.context)
         .await?
-        .library_reminders(&svc.cipher)
+        .library_reminders(&svc.cipher, at)
         .await?;
     if !prefs.due(at)? && prefs.review_day(at)?.is_none() {
         return Ok(None);
     }
     let mut tx = store.write(&r.context, &r.fence).await?;
     let inv = svc.write(&mut tx).await?;
-    let mut state = tx.library_reminders(&svc.cipher).await?;
+    let mut state = tx.library_reminders(&svc.cipher, at).await?;
     let bot = string(&state.state["options"]["botId"]).to_owned();
     if !inv.source.bots.iter().any(|v| v["id"] == bot) {
         return Ok(None);
@@ -201,6 +242,7 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
         at,
     );
     let candidates = state.candidates(&s, &input, at);
+    let mut changed = false;
     if let Some(day) = state.review_day(at)? {
         let count = |kind: &str| {
             candidates
@@ -215,41 +257,118 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
         svc.publisher
             .review(&mut tx, &day, count("stale"), count("conflict"))
             .await?;
+        state.state["reviewedDay"] = json!(day);
+        changed = true;
     }
-    if let Some((source, content)) = state.digest(&candidates, input.unread_digest, at)?
+    let mut delivery = state.clone();
+    if let Some((source, content)) = delivery.digest(&candidates, input.unread_digest, at)?
         && svc
             .publisher
             .publish(&mut tx, &bot, &source, &content, at)
             .await?
     {
+        state = delivery;
+        changed = true;
+    }
+    if changed {
         tx.library_save_reminders(&mut state, &svc.cipher, at)
             .await?;
     }
     tx.commit().await?;
     Ok(None)
 }
-async fn answer(
-    tx: &mut PgWrite,
-    w: &Workers,
-    bot: &str,
-    purpose: &'static str,
-    data: &Value,
-    stamp: &Value,
-    valid: impl Fn(&Value) -> bool,
-) -> Result<Answer> {
-    let key = hash(&json!([purpose, bot, stamp, data]).to_string());
-    let request = || Request {
-        purpose,
-        bot,
-        data,
-        key: &key,
-    };
-    match w.0.inbox(tx, request()).await? {
-        Answer::Pending => return Ok(Answer::Pending),
-        Answer::Ready(v) if valid(&v) => return Ok(Answer::Ready(v)),
-        _ => {}
+fn delivery(reply: Result<Answer>) -> Result<Answer> {
+    match reply {
+        Err(CoreError::UnknownEffect) => Ok(Answer::Pending),
+        other => other,
     }
-    w.0.model(tx, request()).await
+}
+/// Resume the exact stage of a draft. Never re-enqueue composition just to
+/// reconstruct a review candidate. It is encrypted with the draft ticket.
+pub(super) async fn draft_step(
+    tx: &mut PgWrite,
+    svc: &Services,
+    w: &Workers,
+    c: &shelf::Chapter,
+    stamp: &Value,
+    ticket: uuid::Uuid,
+    at: i64,
+) -> Result<Option<Option<String>>> {
+    let bot = string(&c.material["composeBot"]);
+    let mut data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
+    let (mut saved, mut review) = tx.library_draft_flight(&c.id, ticket).await?;
+    if !review.is_empty() {
+        data["draft"] = svc.cipher.decrypt_json(&review)?;
+        if edition(c, &data["draft"], &*svc.memory).is_none() {
+            return Ok(Some(None));
+        }
+    }
+    loop {
+        let reviewing = !review.is_empty();
+        let purpose = if reviewing {
+            "library-review"
+        } else {
+            "library-compose"
+        };
+        let instruction = prompts::instruction(purpose, &data);
+        let digest = hash(&json!([purpose, bot, stamp, &instruction, &data]).to_string());
+        let valid = |v: &Value| {
+            if reviewing {
+                v["supported"].is_boolean()
+            } else {
+                edition(c, v, &*svc.memory).is_some()
+            }
+        };
+        let resumed = saved.is_some();
+        let mut f = saved.take().unwrap_or_else(|| Flight {
+            key: digest.clone(),
+            started: at,
+            external: w.0.organized(&format!("library:{bot}")),
+            ..Default::default()
+        });
+        let req = || Request {
+            instruction: &instruction,
+            purpose,
+            bot,
+            data: &data,
+            key: &digest,
+        };
+        let mut answer = if resumed {
+            let a = tx.library_receipt(&*w.0, &f).await?;
+            if !matches!(a, Answer::Pending) && digest != f.key {
+                return Ok(Some(None));
+            }
+            a
+        } else if f.external {
+            delivery(w.0.inbox(tx, req()).await)?
+        } else {
+            delivery(w.0.model(tx, req()).await)?
+        };
+        if f.external
+            && !matches!(&answer, Answer::Pending)
+            && !matches!(&answer,Answer::Ready(v) if valid(v))
+        {
+            f.external = false;
+            f.started = at;
+            f.polls = 0;
+            answer = delivery(w.0.model(tx, req()).await)?;
+        }
+        match answer {
+            Answer::Pending => {
+                f.defer(at);
+                tx.library_wait_draft(&c.id, ticket, &f, &review).await?;
+                return Ok(None);
+            }
+            Answer::Ready(v) if valid(&v) && !reviewing => {
+                review = svc.cipher.encrypt_json(&v)?;
+                data["draft"] = v;
+            }
+            Answer::Ready(v) if reviewing && v["supported"] == true => {
+                return Ok(Some(Some(review)));
+            }
+            _ => return Ok(Some(None)),
+        }
+    }
 }
 async fn compose(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
@@ -262,12 +381,29 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
     let w = r.state.service::<Workers>()?;
     let at = now(&r.state)?;
     let s = inv.render(&*svc.memory);
+    let mut per_bot = HashMap::new();
+    let mut model_busy = false;
     for c in s.chapters.iter().filter(|c| eligible(c, &*svc.memory)) {
+        if r.stop.is_cancelled() {
+            break;
+        }
         let bot = string(&c.material["composeBot"]);
+        let organized = w.0.organized(&format!("library:{bot}"));
+        let count = per_bot.entry(bot).or_insert(0);
+        if organized && *count >= 8 || !organized && model_busy {
+            continue;
+        }
+        let data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
+        if prompts::tokens(&data.to_string()) > w.0.window(bot).min(5000) {
+            continue;
+        }
         let Some((n, ticket)) = tx.library_draft(c, bot, at).await? else {
             continue;
         };
-        let mut data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
+        *count += 1;
+        if !organized {
+            model_busy = tx.library_draft_flight(&c.id, ticket).await?.0.is_none();
+        }
         let stamp = json!([
             ticket,
             inv.settings_version,
@@ -276,275 +412,398 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
             c.material["settingsVersion"],
             n
         ]);
-        let valid = |v: &Value| edition(c, v, &*svc.memory).is_some();
-        let result = answer(&mut tx, &w, bot, "library-compose", &data, &stamp, valid).await?;
-        let value = match result {
-            Answer::Ready(draft) if valid(&draft) => {
-                data["draft"] = draft;
-                match answer(&mut tx, &w, bot, "library-review", &data, &stamp, |v| {
-                    v["supported"].is_boolean()
-                })
-                .await?
-                {
-                    Answer::Pending | Answer::Unavailable => break,
-                    Answer::Ready(v) if v["supported"] == true => {
-                        Some(svc.cipher.encrypt_json(&data["draft"])?)
-                    }
-                    _ => None,
-                }
-            }
-            Answer::Pending | Answer::Unavailable => break,
-            _ => None,
+        let Some(value) = draft_step(&mut tx, &svc, &w, c, &stamp, ticket, at).await? else {
+            continue;
         };
         tx.library_edition(c, n, ticket, value, at).await?;
-        break;
     }
     tx.commit().await?;
     Ok(None)
 }
+
+/// New delivery and lookup are separate operations. Request data is never
+/// reconstructed for a pending receipt. Only definitive failure can switch
+/// an external request to the model lane.
+pub(super) async fn dispatch(
+    tx: &mut PgWrite,
+    w: &Workers,
+    bot: &str,
+    data: &Value,
+    stamp: &Value,
+    f: &mut Flight,
+    field: &str,
+) -> Result<Answer> {
+    let purpose = "nexagent-matters";
+    let instruction = prompts::instruction(purpose, data);
+    f.key = hash(&json!([purpose, bot, stamp, &instruction, data]).to_string());
+    let request = || Request {
+        instruction: &instruction,
+        purpose,
+        bot,
+        data,
+        key: &f.key,
+    };
+    if f.external {
+        match delivery(w.0.inbox(tx, request()).await)? {
+            Answer::Pending => return Ok(Answer::Pending),
+            Answer::Ready(v) if v[field].is_array() => return Ok(Answer::Ready(v)),
+            _ => f.external = false,
+        }
+    }
+    delivery(w.0.model(tx, request()).await)
+}
+pub(super) async fn poll(tx: &mut PgWrite, w: &Workers, flight: &mut Flight) -> Result<Answer> {
+    let reply = tx.library_receipt(&*w.0, flight).await?;
+    flight.unknown = false;
+    flight.next_at = 0;
+    Ok(reply)
+}
+
+enum Outcome {
+    Idle,
+    Waiting,
+    Applied(usize),
+    More,
+}
+
 async fn matters_job(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
     let store = r.state.store()?;
     let w = r.state.service::<Workers>()?;
     let at = now(&r.state)?;
     let mut tx = store.write(&r.context, &r.fence).await?;
-    let inv = svc.write(&mut tx).await?;
+    tx.library_lock().await?;
+    let mut inv = tx.library_projects(&*svc.memory).await?;
     let mut again = tx.library_gc(at).await?;
     if !inv.source.enabled {
         tx.commit().await?;
         return Ok(next(again));
     }
-    if regroup(&mut tx, &svc, &w, &inv, at).await? {
+    if super::regroup::regroup(&mut tx, &svc, &w, &mut inv, at).await? {
         tx.commit().await?;
         return Ok(next(true));
     }
+    let organized = w.0.organized("matters");
     let mut after = String::new();
-    'folders: loop {
+    let mut queue = vec![];
+    loop {
         let folders = w.0.folders(&mut tx, &after, 32).await?;
         if folders.is_empty() {
             break;
         }
         let last = folders.last().unwrap().0.clone();
-        if last <= after {
+        if last <= after || folders.len() > 32 {
             return Err(CoreError::Invalid);
         }
         after = last;
-        for c in tx
-            .library_folders(&folders, &inv.source.legacy_cursor, at)
-            .await?
-        {
-            let Some(batch) = w.0.turns(&mut tx, &c).await? else {
-                continue;
-            };
-            let end = batch.end(&c)?;
-            let pages = inv
-                .books
-                .iter()
-                .filter(|b| b.project_key.as_deref() == Some(&batch.project))
-                .flat_map(|b| &b.pages)
-                .filter(|p| p.matter.is_some())
-                .collect::<Vec<_>>();
-            let shown=pages.iter().filter(|p|!svc.memory.looks_secret(&p.content)&&!p.content.lines().any(|l|svc.memory.permission_memory(l))).map(|p|json!({"slug":p.slug,"version":p.version,"title":p.title,"conclusion":p.summary,"lines":p.content.lines().enumerate().map(|(i,l)|format!("L{}: {l}",i+1)).collect::<Vec<_>>()})).collect::<Vec<_>>();
-            let data = json!({"project":batch.project,"turns":batch.turns,"pages":shown});
-            let stamp = json!([c.key, c.covered, c.failures, end]);
-            let valid = |v: &Value| {
-                v["pages"].as_array().is_some_and(|items| {
-                    items.iter().all(|item| {
-                        let old = pages.iter().find(|p| p.slug == item["slug"]).copied();
-                        matters::validate(item, old, &batch.turns, &*svc.memory).is_ok()
-                    })
-                })
-            };
-            match answer(
-                &mut tx,
-                &w,
-                &c.bot,
-                "nexagent-matters",
-                &data,
-                &stamp,
-                valid,
-            )
-            .await?
-            {
-                Answer::Pending | Answer::Unavailable => continue,
-                Answer::Ready(v) if v["pages"].is_array() => {
-                    let errors = tx
-                        .library_apply_matters(
-                            &*svc.memory,
-                            &svc.cipher,
-                            &batch,
-                            array(&v["pages"]),
-                            at,
-                        )
-                        .await?;
-                    tx.library_progress(&c, end, at, false, errors).await?;
-                    again = true
-                }
-                _ => tx.library_progress(&c, end, at, true, None).await?,
-            }
-            break 'folders;
-        }
+        queue.extend(
+            tx.library_folders(&folders, &inv.source.legacy_cursor, at)
+                .await?,
+        );
         if folders.len() < 32 {
             break;
+        }
+    }
+
+    let (lanes, serial) = work::lanes(queue, &inv.source, organized);
+    let n = lanes.len();
+    let mut budget = WRITE_BATCH;
+    'jobs: for (i, lane) in lanes.into_iter().chain([serial]).enumerate() {
+        'lane: for mut c in lane {
+            if c.waiting {
+                if i < n {
+                    break 'lane;
+                }
+                continue;
+            }
+            for pass in 0..3 {
+                if r.stop.is_cancelled() {
+                    break 'jobs;
+                }
+                match organize(&mut tx, &svc, &w, &mut inv, &c, at, budget).await? {
+                    Outcome::Idle => break,
+                    Outcome::Waiting => {
+                        // Preserve ordering within a single project. Other
+                        // folders in the serial scan are independent.
+                        if i < n {
+                            break 'lane;
+                        }
+                        break;
+                    }
+                    Outcome::More => {
+                        again = true;
+                        break 'jobs;
+                    }
+                    Outcome::Applied(n) => {
+                        budget -= n;
+                        if budget == 0 {
+                            again = true;
+                            break 'jobs;
+                        }
+                        if pass == 2 {
+                            again = true;
+                            break;
+                        }
+                        let Some(next) = tx
+                            .library_folders(
+                                &[(c.key.clone(), c.bot.clone())],
+                                &inv.source.legacy_cursor,
+                                at,
+                            )
+                            .await?
+                            .pop()
+                        else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+            }
         }
     }
     tx.commit().await?;
     Ok(next(again))
 }
 
-/// Only imported books that still carry their folder name may be regrouped.
-/// Model requests expose titles and conclusions with transient numbered IDs.
-/// Any new project needs at least two votes from distinct live pages.
-async fn regroup(
+fn source_hash(bot: &str, batch: &Batch) -> String {
+    hash(&json!([bot, batch.project, batch.turns]).to_string())
+}
+
+async fn organize(
     tx: &mut PgWrite,
     svc: &Services,
     w: &Workers,
-    inv: &Inventory,
+    fresh: &mut Inventory,
+    c: &Cursor,
     at: i64,
-) -> Result<bool> {
-    let Some(state) = tx.library_sorting(at).await? else {
-        return Ok(false);
+    budget: usize,
+) -> Result<Outcome> {
+    let mut flight = c.flight.clone().unwrap_or_default();
+    let mut reply = None;
+    if c.flight.is_some() {
+        let answer = poll(tx, w, &mut flight).await?;
+        if matches!(answer, Answer::Pending) {
+            flight.defer(at);
+            tx.library_save_flight(Some(&c.key), &flight).await?;
+            return Ok(Outcome::Waiting);
+        }
+        reply = Some(answer);
+    }
+    let bounded = Cursor {
+        retry: if reply.is_some() {
+            flight.end.clone()
+        } else {
+            c.retry.clone()
+        },
+        ..c.clone()
     };
-    let Some(bot) = inv.source.compose_bot.as_deref() else {
-        return Ok(false);
+    let Some(mut batch) = w.0.turns(tx, &bounded).await? else {
+        if reply.is_some() {
+            tx.library_progress(c, flight.end, at, false, Some("整理来源已撤回".into()))
+                .await?;
+        }
+        return Ok(Outcome::Idle);
     };
-    let safe = |s: &str| !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s);
-    let mut pages = vec![];
-    let mut projects = vec![];
-    for b in &inv.books {
-        let Some(key) = b.project_key.as_deref() else {
-            continue;
-        };
-        if key == "日常" || inv.source.hidden_books.contains(&b.id) || !safe(key) {
-            continue;
-        }
-        let targets = inv.source.folder_targets.get(key);
-        let former = b.created_at < state.since && b.title.trim_start_matches("事项 · ") == key;
-        let loose = targets.is_some_and(|v| !v.is_empty() && v.iter().all(String::is_empty));
-        if !loose {
-            projects.push(json!({"key":key,"name":b.title.trim_start_matches("事项 · ")}))
-        }
-        if !former {
-            continue;
-        }
-        if let Some(targets) = targets
-            && !loose
+    if reply.is_some() {
+        batch.turns.retain(|t| {
+            (shelf::number(&t["at"]), string(&t["turnId"])) <= (flight.end.0, flight.end.1.as_str())
+        });
+        if batch.turns.is_empty()
+            || batch.end(&bounded)? != flight.end
+            || source_hash(&c.bot, &batch) != flight.source_hash
         {
-            if targets.iter().any(|v| v == key) {
-                continue;
-            }
-            let mut counts = HashMap::new();
-            for t in targets.iter().filter(|v| !v.is_empty() && safe(v)) {
-                *counts.entry(t).or_insert(0) += 1
-            }
-            if let Some(target) = targets
+            tx.library_progress(c, flight.end, at, false, Some("整理来源已变化".into()))
+                .await?;
+            return Ok(Outcome::Idle);
+        }
+    }
+    batch.end(c)?;
+    let fallback = flight.external
+        && flight.result_hash.is_empty()
+        && reply
+            .as_ref()
+            .is_some_and(|a| !matches!(a,Answer::Ready(v) if v["pages"].is_array()));
+    let result = if let Some(answer) = reply.filter(|_| !fallback) {
+        answer
+    } else {
+        let loose = batch.project.is_empty();
+        let all = fresh
+            .books
+            .iter()
+            .filter(|b| {
+                projects::visible(fresh, b)
+                    && (loose || b.project_key.as_deref() == Some(&batch.project))
+            })
+            .flat_map(|b| &b.pages)
+            .filter(|p| p.matter.is_some())
+            .collect::<Vec<_>>();
+        let mut related = prompts::related(&all, &batch.turns, &*svc.retrieval);
+        if loose {
+            let mut seen = std::collections::HashSet::new();
+            related.retain(|p| seen.insert(&p.slug));
+        }
+        let pages = if loose { &related } else { &all };
+        let names = loose.then(|| {
+            fresh
+                .books
                 .iter()
-                .filter(|t| counts.contains_key(t))
-                .max_by_key(|t| counts.get(t))
+                .filter(|b| projects::visible(fresh, b))
+                .map(projects::name)
+                .chain(
+                    fresh
+                        .source
+                        .repositories
+                        .iter()
+                        .take(40)
+                        .map(String::as_str),
+                )
+                .filter(|s| {
+                    *s != "日常" && !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s)
+                })
+                .take(60)
+                .map(String::from)
+                .collect()
+        });
+        let Some(data) = prompts::model_input(
+            &batch.turns,
+            pages,
+            &related,
+            &*svc.memory,
+            names,
+            w.0.window(&c.bot),
+        ) else {
+            return Ok(Outcome::Idle);
+        };
+        batch.turns.truncate(array(&data["turns"]).len());
+        let end = batch.end(c)?;
+        let stamp = json!([
+            c.key,
+            c.covered,
+            c.failures,
+            end,
+            batch.project,
+            batch.turns.iter().map(|v| &v["ref"]).collect::<Vec<_>>(),
+            pages.iter().map(|p| (&p.id, p.version)).collect::<Vec<_>>()
+        ]);
+
+        let shown = array(&data["index"])
+            .iter()
+            .chain(array(&data["details"]))
+            .map(|v| string(&v["slug"]))
+            .collect::<std::collections::HashSet<_>>();
+        let bindings = fresh
+            .books
+            .iter()
+            .filter_map(|b| b.project_key.as_deref().map(|k| (b, k)))
+            .flat_map(|(b, k)| b.pages.iter().map(move |p| (p.id.as_str(), k)))
+            .collect::<HashMap<_, _>>();
+        flight = Flight {
+            external: !fallback && w.0.organized("matters"),
+            started: at,
+            end,
+            source_hash: source_hash(&c.bot, &batch),
+            pages: pages
+                .iter()
+                .filter(|p| shown.contains(p.slug.as_str()))
+                .map(|p| {
+                    PageRef::new(
+                        p,
+                        bindings[p.id.as_str()],
+                        array(&data["details"]).iter().any(|v| v["slug"] == p.slug),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        dispatch(tx, w, &c.bot, &data, &stamp, &mut flight, "pages").await?
+    };
+    match result {
+        Answer::Pending => {
+            flight.defer(at);
+            tx.library_save_flight(Some(&c.key), &flight).await?;
+            Ok(Outcome::Waiting)
+        }
+        Answer::Ready(v) if v["pages"].is_array() => {
+            let changes = array(&v["pages"]);
+            let end = changes.len().min(flight.offset + budget);
+            let digest = hash(&v.to_string());
+            if !flight.result_hash.is_empty() && flight.result_hash != digest || flight.offset > end
             {
-                let mut moved = false;
-                for p in b.pages.iter().filter(|p| p.slug != "index").take(16) {
-                    moved |= tx
-                        .library_sort_move(&*svc.memory, &svc.cipher, &p.id, target, at)
-                        .await?;
-                }
-                if moved {
-                    return Ok(true);
-                }
+                flight.park();
+                tx.library_save_flight(Some(&c.key), &flight).await?;
+                return Ok(Outcome::Waiting);
             }
-        } else if !state.finished && state.due {
-            for p in b
+            let refs = flight
                 .pages
                 .iter()
-                .filter(|p| p.id > state.cursor && p.matter.is_some())
-            {
-                if safe(&p.title) && safe(&p.summary) {
-                    pages.push((p, key, loose))
+                .map(|r| (r.id.as_str(), r))
+                .collect::<HashMap<_, _>>();
+            let mut available = HashMap::new();
+            let wanted = changes[flight.offset..end]
+                .iter()
+                .map(|v| slug(string(&v["slug"]), "item"))
+                .collect::<std::collections::HashSet<_>>();
+            for b in fresh.books.iter().filter(|b| projects::visible(fresh, b)) {
+                let key = b.project_key.as_deref().unwrap();
+                for p in b
+                    .pages
+                    .iter()
+                    .filter(|p| p.matter.is_some() && wanted.contains(&p.slug))
+                {
+                    let Some(r) = refs.get(p.id.as_str()).filter(|r| r.matches(p, key)) else {
+                        continue;
+                    };
+                    match tx.library_protected(&*svc.memory, p).await {
+                        Ok(protected) => {
+                            available.insert(p.slug.clone(), (protected, r.numbered));
+                        }
+                        Err(CoreError::Legacy { status: 409, .. }) => continue,
+                        Err(e) => return Err(e),
+                    }
                 }
             }
-        }
-    }
-    if state.finished || !state.due {
-        return Ok(false);
-    }
-    pages.sort_by_key(|v| &v.0.id);
-    if pages.is_empty() {
-        tx.library_sorted(&state.cursor, 0, true, at).await?;
-        return Ok(false);
-    }
-    let done = pages.len() <= 150;
-    pages.truncate(150);
-    let items = pages
-        .iter()
-        .enumerate()
-        .map(|(i, (p, key, loose))| {
-            let mut v = json!({"id":(i+1).to_string(),"title":p.title,"conclusion":p.summary});
-            if !loose {
-                v["from"] = json!(key)
+            let applied = end - flight.offset;
+            let errors = tx
+                .library_apply_matters(
+                    &*svc.memory,
+                    fresh,
+                    &batch,
+                    &available,
+                    &changes[flight.offset..end],
+                    at,
+                )
+                .await?;
+            if !errors.is_empty() {
+                let err = errors
+                    .iter()
+                    .map(|n| format!("第{}页校验或版本冲突", flight.offset + n + 1))
+                    .collect::<Vec<_>>()
+                    .join("，");
+                flight.errors = Some(match flight.errors {
+                    Some(prev) => format!("{prev}，{err}"),
+                    None => err,
+                });
             }
-            v
-        })
-        .collect::<Vec<_>>();
-    let data = json!({"projects":projects,"items":items});
-    let stamp = json!([
-        state.since,
-        state.cursor,
-        state.failures,
-        pages
-            .iter()
-            .map(|(p, _, _)| (&p.id, p.version))
-            .collect::<Vec<_>>()
-    ]);
-    let response = answer(tx, w, bot, "nexagent-matters", &data, &stamp, |v| {
-        v["items"].is_array()
-    })
-    .await?;
-    let reply = match response {
-        Answer::Pending | Answer::Unavailable => return Ok(false),
-        Answer::Ready(v) if v["items"].is_array() => v,
-        _ if state.failures < 3 => {
-            tx.library_sorted(&state.cursor, state.failures + 1, false, at)
+            if end < changes.len() {
+                flight.result_hash = digest;
+                flight.offset = end;
+                tx.library_save_flight(Some(&c.key), &flight).await?;
+                return Ok(Outcome::More);
+            }
+            tx.library_progress(c, flight.end, at, false, flight.errors)
                 .await?;
-            return Ok(false);
+            Ok(Outcome::Applied(applied))
         }
-        _ => json!({"items":[]}),
-    };
-    let mut choice = HashMap::new();
-    let mut counts = HashMap::new();
-    for item in array(&reply["items"]) {
-        let Some(i) = string(&item["id"])
-            .parse::<usize>()
-            .ok()
-            .and_then(|k| k.checked_sub(1))
-            .filter(|i| *i < pages.len())
-        else {
-            continue;
-        };
-        let target = string(&item["project"]).trim();
-        if choice.contains_key(&i) || !safe(target) || target.is_empty() || units(target) > 64 {
-            continue;
+        _ if !flight.result_hash.is_empty() => {
+            // A missing receipt cannot authorize a second dispatch of pages
+            // already committed. Keep the original key for reconciliation.
+            flight.park();
+            tx.library_save_flight(Some(&c.key), &flight).await?;
+            Ok(Outcome::Waiting)
         }
-        if target != "日常" && projects::folder_key(target).as_deref() != Some(target) {
-            continue;
-        }
-        choice.insert(i, target);
-        *counts.entry(target).or_insert(0) += 1;
-    }
-    for (i, (p, old, loose)) in pages.iter().enumerate() {
-        let target = choice.get(&i).copied().filter(|t| {
-            *t == "日常"
-                || projects.iter().any(|k| k["key"] == *t)
-                || counts.get(t).copied().unwrap_or(0) > 1 && units(t) <= 12
-        });
-        let Some(target) = target.or(loose.then_some("日常")) else {
-            continue;
-        };
-        if target != *old {
-            tx.library_sort_move(&*svc.memory, &svc.cipher, &p.id, target, at)
-                .await?;
+        _ => {
+            tx.library_progress(c, flight.end, at, true, None).await?;
+            Ok(Outcome::Idle)
         }
     }
-    tx.library_sorted(&pages.last().unwrap().0.id, 0, done, at)
-        .await?;
-    Ok(true)
 }

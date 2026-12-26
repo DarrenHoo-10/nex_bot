@@ -70,7 +70,7 @@ pub fn edition(c: &Chapter, raw: &Value, policy: &dyn Policy) -> Option<Vec<Valu
     }
     (covered.len() == c.sources.len()).then_some(out)
 }
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Line {
     pub chunk: i64,
     pub line: i64,
@@ -126,20 +126,34 @@ pub fn lines(
 /// Both return a previously recorded receipt when the stable key already exists.
 /// A send with an unknown result remains Pending until reconciliation.
 pub enum Answer {
+    /// Accepted, in transit or outcome unknown. Never submit again.
     Pending,
+    /// No provider at enqueue time. During lookup this means unreachable,
+    /// not evidence that the previous operation was never performed.
     Unavailable,
+    /// A definitive terminal failure or authoritative proof of non-execution.
     Failed,
     Ready(Value),
 }
 pub struct Request<'a> {
+    pub instruction: &'a str,
     pub purpose: &'static str,
     pub key: &'a str,
     pub bot: &'a str,
     pub data: &'a Value,
 }
 pub trait Organizer<T>: Send + Sync {
+    /// The adapter only queues work. Independent external lanes may have
+    /// outstanding requests at the same time. The model lane stays serial.
+    fn organized(&self, lane: &str) -> bool;
+    fn window(&self, bot: &str) -> usize;
+
     fn inbox<'a>(&'a self, tx: &'a mut T, request: Request<'a>) -> Reply<'a, Answer>;
     fn model<'a>(&'a self, tx: &'a mut T, request: Request<'a>) -> Reply<'a, Answer>;
+    /// Look up a previously committed D22/D15 request only. Never enqueue
+    /// here. Ready results must stay immutable across restart and pagination.
+    /// Unknown delivery remains Pending until the provider reconciles it.
+    fn receipt<'a>(&'a self, tx: &'a mut T, key: &'a str, external: bool) -> Reply<'a, Answer>;
     /// D25 supplies visible, sanitized turns ordered by (at, turnId). The
     /// retry upper bound is inclusive. A batch must address a single project.
     fn turns<'a>(&'a self, tx: &'a mut T, cursor: &'a Cursor) -> Reply<'a, Option<Batch>>;
@@ -151,14 +165,111 @@ pub trait Organizer<T>: Send + Sync {
         limit: i64,
     ) -> Reply<'a, Vec<(String, String)>>;
 }
-#[derive(Default)]
+pub const WRITE_BATCH: usize = 8;
+/// No prompts, page bodies or replies are retained in D26. The adapter owns
+/// the durable response. Match numbered references against the original IDs.
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Flight {
+    pub key: String,
+    pub external: bool,
+    pub started: i64,
+    pub end: (i64, String),
+    pub source_hash: String,
+    pub pages: Vec<PageRef>,
+    pub offset: usize,
+    pub errors: Option<String>,
+    pub result_hash: String,
+    pub groups_done: bool,
+    pub merge: Option<(String, String, Vec<String>)>,
+    pub last: bool,
+    pub unknown: bool,
+    pub polls: u32,
+    pub next_at: i64,
+    /// Stable original key for a detached range, including model fallback.
+    pub range_key: String,
+}
+impl Flight {
+    /// Core wall clock only. Wait at most five minutes between lookups and
+    /// stop after 30 minutes. A matching receipt or owner close can resume.
+    pub fn defer(&mut self, at: i64) {
+        let deadline = self.started.saturating_add(1_800_000);
+        self.unknown = at >= deadline;
+        self.next_at = if self.unknown {
+            i64::MAX
+        } else {
+            let delay = (30_000i64 << self.polls.min(4)).min(300_000);
+            at.saturating_add(delay).min(deadline)
+        };
+        self.polls = self.polls.saturating_add(1);
+    }
+    pub fn park(&mut self) {
+        self.unknown = true;
+        self.next_at = i64::MAX;
+    }
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PageRef {
+    pub id: String,
+    pub version: i64,
+    pub binding: String,
+    pub numbered: bool,
+    pub loose: bool,
+}
+impl PageRef {
+    pub fn new(p: &Page, project: &str, numbered: bool) -> Self {
+        Self {
+            id: p.id.clone(),
+            version: p.version,
+            binding: crate::legacy_digest::hash(
+                &json!([project, p.slug, p.access_level]).to_string(),
+            ),
+            numbered,
+            loose: false,
+        }
+    }
+    pub fn matches(&self, p: &Page, project: &str) -> bool {
+        self.id == p.id
+            && self.version == p.version
+            && self.binding == Self::new(p, project, false).binding
+    }
+}
+#[derive(Default, Clone)]
 pub struct Cursor {
     pub key: String,
     pub bot: String,
     pub covered: (i64, String),
     pub retry: (i64, String),
     pub failures: i64,
+    pub last_success: i64,
     pub limit: usize,
+    pub flight: Option<Flight>,
+    /// Waiting folders reserve their project, never the entire serial queue.
+    pub waiting: bool,
+}
+/// The first outstanding folder per single-project lane runs concurrently.
+/// Ambiguous and unassigned folders are visited serially. A delayed
+/// receipt in another folder cannot suppress their own work.
+pub fn lanes(
+    mut queue: Vec<Cursor>,
+    snapshot: &Snapshot,
+    external: bool,
+) -> (Vec<Vec<Cursor>>, Vec<Cursor>) {
+    queue.sort_by_key(|c| (c.flight.is_none(), c.last_success));
+    let mut lanes = indexmap::IndexMap::<&str, Vec<Cursor>>::new();
+    let mut serial = Vec::new();
+    for c in queue {
+        let lane = snapshot.folder_targets.get(&c.key).and_then(|targets| {
+            let k = targets.first()?;
+            (!k.is_empty() && targets.iter().all(|s| s == k)).then_some(k.as_str())
+        });
+        if external && let Some(k) = lane {
+            lanes.entry(k).or_default().push(c);
+        } else {
+            serial.push(c)
+        }
+    }
+    (lanes.into_values().collect(), serial)
 }
 pub struct Batch {
     pub project: String,
@@ -166,7 +277,7 @@ pub struct Batch {
 }
 impl Batch {
     pub fn end(&self, c: &Cursor) -> Result<(i64, String)> {
-        if self.turns.is_empty() || self.turns.len() > c.limit || self.project.trim().is_empty() {
+        if self.turns.is_empty() || self.turns.len() > c.limit {
             return Err(CoreError::Invalid);
         }
         let mut prev = c.covered.clone();

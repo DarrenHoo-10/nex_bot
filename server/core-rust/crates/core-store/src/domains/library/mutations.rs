@@ -36,8 +36,8 @@ impl Mutation {
 impl PgWrite {
     pub(super) async fn insert_book(&mut self, inv: &Inventory, b: &Book, at: i64) -> Result<()> {
         sqlx::query("INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,bot_id,cover,index_document_id,status,version,created_at,updated_at,project_key)
-         VALUES($1,$2,$3,'local-owner',$4,$5,$6,$7,$8,$9,$10,'active',1,$11,$11,$12)")
-        .bind(self.context().wid()).bind(&b.id).bind(&inv.source.workspace).bind(&b.slug).bind(&b.title).bind(&b.description).bind(&b.scope).bind(&b.bot_id).bind(&b.cover).bind(&b.index_document_id).bind(at).bind(&b.project_key).execute(self.connection()).await.map_err(db_error)?;
+         VALUES($1,$2,$3,$13,$4,$5,$6,$7,$8,$9,$10,'active',1,$11,$11,$12)")
+        .bind(self.context().wid()).bind(&b.id).bind(&inv.source.workspace).bind(&b.slug).bind(&b.title).bind(&b.description).bind(&b.scope).bind(&b.bot_id).bind(&b.cover).bind(&b.index_document_id).bind(at).bind(&b.project_key).bind(&inv.source.owner_user_id).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub(super) async fn persist_book(&mut self, b: &Book, at: i64) -> Result<()> {
@@ -269,7 +269,9 @@ impl PgWrite {
             )
             .await?;
         self.library_invalidate(&page.id, false).await?;
-        self.library_chunks(page).await
+        self.library_chunks(page).await?;
+        self.library_cache_pages(b, std::slice::from_ref(page))
+            .await
     }
     pub async fn library_share(
         &mut self,
@@ -285,6 +287,15 @@ impl PgWrite {
                 .change(self, Change::Share { page, level }, "owner", at)
                 .await?;
             self.library_invalidate(&page.id, false).await?;
+            let src = memory.snapshot(self).await?;
+            if let Some(d) = src.documents.iter().find(|d| d.page.id == page.id)
+                && let Some(b) = inv.books.iter().find(|b| {
+                    b.id == d.book_id.as_deref().unwrap_or(&d.page.id) && b.scope == d.scope
+                })
+            {
+                self.library_cache_pages(b, std::slice::from_ref(&d.page))
+                    .await?;
+            }
         }
         Ok(res)
     }

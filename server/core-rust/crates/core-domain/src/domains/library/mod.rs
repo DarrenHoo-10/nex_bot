@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::{borrow::Cow, future::Future, pin::Pin};
 
 pub type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
 pub struct Vector {
     pub model: String,
     pub values: Vec<f32>,
@@ -25,11 +26,15 @@ pub trait Retrieval: Send + Sync {
 #[derive(Default)]
 pub struct Snapshot {
     pub workspace: String,
+    /// Verified by the source adapter for this workspace, never from the request.
+    pub owner_user_id: String,
     pub enabled: bool,
     pub finance_session: bool,
     /// D25 session-folder destinations in observed order. Empty destination
     /// means a loose folder. No entry means the historical target is unknown.
     pub folder_targets: std::collections::HashMap<String, Vec<String>>,
+    /// D25's most recently active repositories with no project book (90 days).
+    pub repositories: Vec<String>,
     pub legacy_cursor: (i64, String),
     pub compose_bot: Option<String>,
     pub documents: Vec<Document>,
@@ -52,7 +57,27 @@ pub trait Policy: Send + Sync {
     fn looks_secret(&self, text: &str) -> bool;
     fn permission_memory(&self, text: &str) -> bool;
 }
+/// The catalog query projects authorized headers only. Page bodies, historical
+/// versions and document vectors must use the same D27 visibility predicates.
 pub trait Sources<T>: Policy {
+    fn catalog<'a>(&'a self, tx: &'a mut T) -> Reply<'a, Snapshot>;
+    /// Only the requested live IDs. Readers cap each fetch at 32.
+    fn pages<'a>(&'a self, tx: &'a mut T, ids: &'a [String]) -> Reply<'a, Vec<Document>>;
+    /// D27's document index, ranked over all visible pages in scope. Apply
+    /// 4:1 title/body weight and return at most the first 40 document IDs.
+    fn lexical_pages<'a>(
+        &'a self,
+        tx: &'a mut T,
+        query: &'a str,
+        allowed: &'a [String],
+    ) -> Reply<'a, Vec<String>>;
+    /// The memory_vectors rows for this authorized batch, model and dimension.
+    fn page_vectors<'a>(
+        &'a self,
+        tx: &'a mut T,
+        ids: &'a [String],
+        query: &'a Vector,
+    ) -> Reply<'a, Vec<search::PageVector>>;
     /// Also revalidate the user session, reject finance sessions and public CLI
     /// groups and check that this service is bound to the request wid.
     fn snapshot<'a>(&'a self, tx: &'a mut T) -> Reply<'a, Snapshot>;
@@ -63,9 +88,9 @@ pub enum Change<'a> {
         page: &'a wiki::Page,
         previous: Option<i64>,
     },
-    Delete {
-        page: &'a wiki::Page,
-    },
+    /// Whole-book deletion supplies the locked header only. Match the
+    /// live row by ID and version and never rely on the old body.
+    Delete { page: &'a wiki::Page },
     Share {
         page: &'a wiki::Page,
         level: &'a str,
@@ -77,7 +102,43 @@ pub enum Change<'a> {
         order: i64,
     },
 }
+impl Change<'_> {
+    /// D27 checks this on the original Put, before it inserts the new history
+    /// row. Never derive an exemption from an earlier version's saved actor.
+    pub fn automatic_matter(&self, actor: &str) -> bool {
+        matches!(self,Self::Put{book,page,previous:Some(previous)}
+            if actor=="nexagent-matters" && page.source["actor"]==actor
+            && book.scope=="workspace" && page.matter.is_some()
+            && page.version.checked_sub(1)==Some(*previous))
+    }
+}
 pub trait MemoryWrite<T>: Sources<T> {
+    /// Scan ALL authorized D27 documents, including those without a catalog
+    /// entry or a first chunk. Return at most limit IDs in byte order after
+    /// the exclusive cursor. Use the source index, never the vector tables.
+    fn document_ids_after<'a>(
+        &'a self,
+        tx: &'a mut T,
+        after: &'a str,
+        limit: usize,
+    ) -> Reply<'a, Vec<String>>;
+    /// Serialize D27 membership changes and lock the active documents before
+    /// taking the deletion snapshot. For a book, include pending/hidden pages
+    /// and hold the parent lock through commit. For a single page, lock by ID.
+    fn lock_delete_target<'a>(
+        &'a self,
+        tx: &'a mut T,
+        id: &'a str,
+        whole_book: bool,
+    ) -> Reply<'a, ()>;
+
+    /// Called only for a live manually edited matter in this write transaction.
+    fn automatic_body<'a>(
+        &'a self,
+        tx: &'a mut T,
+        id: &'a str,
+        version: i64,
+    ) -> Reply<'a, Option<String>>;
     /// D27 owns the document, content, history, recall, embeddings and audit.
     /// Match the old version, withdraw every old projection and update atomically.
     fn change<'a>(
@@ -99,9 +160,15 @@ pub fn error(status: u16, message: impl Into<Cow<'static, str>>) -> CoreError {
         code: None,
     }
 }
-pub fn owner(ctx: &WorkspaceContext, finance: bool) -> Result<()> {
+pub fn owner(ctx: &WorkspaceContext, source: &Snapshot) -> Result<()> {
     match ctx.principal() {
-        Principal::User(id) if id == "local-owner" && !finance => Ok(()),
+        Principal::User(id)
+            if !source.owner_user_id.is_empty()
+                && id == &source.owner_user_id
+                && !source.finance_session =>
+        {
+            Ok(())
+        }
         _ => Err(error(403, "此账号没有查看知识库的权限")),
     }
 }
@@ -113,6 +180,7 @@ pub mod feed;
 pub mod insights;
 pub mod matters;
 pub mod projects;
+pub mod prompts;
 pub mod reminders;
 pub mod search;
 #[cfg(test)]

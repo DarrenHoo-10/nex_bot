@@ -26,8 +26,11 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 mod cli;
+mod commands;
+mod regroup;
 mod worker;
-pub use cli::{CliContext, kb};
+use commands::CommandReply;
+pub use commands::register_commands;
 pub use worker::{JOBS, Workers};
 
 pub struct Services {
@@ -65,10 +68,11 @@ pub const ROUTES: &[Route] = &[
     read_route!("/collected"),
     read_route!("/toc"),
     read_route!("/memories"),
+    read_route!("/unknown"),
+    write_route!("close-unknown"),
     Route::new("/api/memory/library/memory", Timeout::Normal, || {
         get(detail)
-    })
-    .write(),
+    }),
     Route::new("/api/memory/library/shares", Timeout::Normal, || {
         get(read).post(write)
     })
@@ -140,12 +144,56 @@ async fn read(
     p: MatchedPath,
     LegacyQuery(q): LegacyQuery<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    owner(&ctx, false)?;
+    if !matches!(ctx.principal(), Principal::User(_)) {
+        return Err(CoreError::Forbidden.into());
+    }
     let svc = state.service::<Services>()?;
     let mut tx = state.store()?.read(&ctx).await?;
-    let inv = svc.read(&mut tx).await?;
+    if path(&p) == "unknown" {
+        let source = svc.reader.catalog(&mut tx).await?;
+        return Ok(ok(
+            json!({"items":tx.library_unknown(&source,now(&state)?,None).await?}),
+        ));
+    }
+    let mut inv = if matches!(path(&p), "shelf" | "toc" | "book" | "collected") {
+        tx.library_catalog(&*svc.reader, &svc.cipher).await?
+    } else {
+        svc.read(&mut tx).await?
+    };
     let output = match path(&p) {
+        "shelf" => {
+            drop(tx);
+            inv.catalog(&*svc.reader)
+        }
+        "collected" => inv.collected(),
+        "book" => {
+            let id = string(&q["bookId"]);
+            if let Some(b) = inv.books.iter_mut().find(|b| !b.legacy && b.id == id) {
+                let range = if let Some(key) = q["page"].as_str().filter(|s| !s.is_empty()) {
+                    let i = b.resolve(key, false)?;
+                    i..i + 1
+                } else {
+                    0..b.pages.len()
+                };
+                tx.library_load_pages(&*svc.reader, b, range.clone())
+                    .await?;
+                if q["page"].as_str().is_some_and(|s| !s.is_empty()) {
+                    return Ok(ok(b.detail(range.start)));
+                }
+            } else {
+                for b in inv
+                    .books
+                    .iter_mut()
+                    .filter(|b| Inventory::matches_book(b, id))
+                {
+                    tx.library_load_pages(&*svc.reader, b, 0..b.pages.len())
+                        .await?;
+                }
+            }
+            inv.render_book(&*svc.reader, id).book(&q["bookId"])?["book"].clone()
+        }
         "toc" => {
+            drop(tx);
             let key = string(q.get("book").unwrap_or(&q["bookId"])).trim();
             if key.is_empty() {
                 return Err(error(400, "缺少知识库标识").into());
@@ -159,13 +207,10 @@ async fn read(
             let s = inv.render(&*svc.reader);
             match name {
                 "" => s.snapshot,
-                "shelf" => s.shelf,
-                "book" => s.book(&q["bookId"])?["book"].clone(),
-                "collected" => s.collected,
                 "memories" => s.feed(&inv),
                 "reminders" => {
                     let at = now(&state)?;
-                    let prefs = tx.library_reminders(&svc.cipher).await?;
+                    let prefs = tx.library_reminders(&svc.cipher, at).await?;
                     let mut input = svc.reminders.inputs(&mut tx, &prefs.state, at).await?;
                     insights::evaluate(
                         &inv,
@@ -183,20 +228,64 @@ async fn read(
     };
     Ok(ok(output))
 }
-// As in memory-feed.ts, opening a matter acknowledges an existing bookmark.
+fn may_ack(method: &axum::http::Method, headers: &axum::http::HeaderMap) -> bool {
+    method == axum::http::Method::GET
+        && !["sec-purpose", "purpose"].iter().any(|k| {
+            headers.get_all(*k).iter().any(|h| {
+                h.to_str()
+                    .map_or(true, |v| v.to_ascii_lowercase().contains("prefetch"))
+            })
+        })
+        && !headers.get_all("sec-fetch-site").iter().any(|h| {
+            h.as_bytes()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"cross-site")
+        })
+}
+
 async fn detail(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
-    Required(fence): Required<WriteFence>,
+    Required(call): Required<core_domain::ports::Call>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
     LegacyQuery(q): LegacyQuery<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    owner(&ctx, false)?;
+    if !matches!(ctx.principal(), Principal::User(_)) {
+        return Err(CoreError::Forbidden.into());
+    }
     let svc = state.service::<Services>()?;
-    let mut tx = state.store()?.write(&ctx, &fence).await?;
-    let s = svc.write(&mut tx).await?.render(&*svc.memory);
-    let output = s.detail(&q["id"])?;
-    tx.library_mark_seen(&s, &q["id"], None).await?;
-    tx.commit().await?;
+    let store = state.store()?;
+    let mut tx = store.read(&ctx).await?;
+    let inv = svc.read(&mut tx).await?;
+    let shelf = inv.render(&*svc.reader);
+    let output = shelf.detail(&q["id"])?;
+    let entry = shelf.entry(&q["id"])?;
+    if may_ack(&method, &headers)
+        && entry["matter"] == true
+        && inv.initialized
+        && let Some(row) = inv.readings.get(string(&entry["chapter"]))
+        && row["saved"] == true
+        && let Some(chapter) = shelf
+            .views
+            .iter()
+            .flat_map(|v| array(&v["book"]["chapters"]))
+            .find(|c| c["id"] == entry["chapter"] && c["revision"] != row["seen_revision"])
+        && tx.library_writer_active().await.unwrap_or(false)
+    {
+        drop(tx);
+        // Legacy open-to-ack is best effort. Never overwrite a newer read
+        // or wait behind the workflow lock just to open an existing bookmark.
+        let _ = tokio::time::timeout(Duration::from_millis(150), async {
+            let fence = ctx.claim(store, &call).await?;
+            let mut writer = store.write(&ctx, &fence).await?;
+            writer
+                .library_ack_matter(chapter, row["seen_revision"].as_str())
+                .await?;
+            writer.commit().await
+        })
+        .await;
+    }
     Ok(ok(output))
 }
 async fn write(
@@ -206,22 +295,40 @@ async fn write(
     p: MatchedPath,
     input: LegacyJson<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    owner(&ctx, false)?;
+    if !matches!(ctx.principal(), Principal::User(_)) {
+        return Err(CoreError::Forbidden.into());
+    }
     let svc = state.service::<Services>()?;
     let at = now(&state)?;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
-    let inv = svc.write(&mut tx).await?;
     let body = &input.value;
     let op = path(&p);
+    if op == "close-unknown" {
+        if body["confirmed"] != true {
+            return Err(CoreError::Invalid.into());
+        }
+        let key = text(&body["key"], 64)?;
+        tx.library_lock().await?;
+        let source = svc.memory.catalog(&mut tx).await?;
+        tx.library_close_unknown(&source, key, at).await?;
+        tx.commit().await?;
+        return Ok(ok(json!({"ok":true})));
+    }
+    let inv = if op == "reading-state" {
+        tx.library_lock().await?;
+        tx.library_catalog(&*svc.memory, &svc.cipher).await?
+    } else {
+        svc.write(&mut tx).await?
+    };
     let output = match op {
         "options" => tx.library_options(body).await?,
         "reading-state" => {
-            tx.library_reading(&inv.render(&*svc.memory), body, at)
+            tx.library_reading(&inv.reading_view(&*svc.memory, body), body, at)
                 .await?
         }
         "shares" => tx.library_share(&inv, &*svc.memory, body, at).await?,
         "reminders" => {
-            let mut prefs = tx.library_reminders(&svc.cipher).await?;
+            let mut prefs = tx.library_reminders(&svc.cipher, at).await?;
             let s = inv.render(&*svc.memory);
             let mut before = svc.publisher.inputs(&mut tx, &prefs.state, at).await?;
             insights::evaluate(
@@ -233,6 +340,12 @@ async fn write(
                 at,
             );
             let view = prefs.view(&inv.source.bots, &prefs.candidates(&s, &before, at), at)?;
+            if let Some(zone) = body["timeZone"]
+                .as_str()
+                .filter(|s| s.len() <= 100 && *s != prefs.state["options"]["timeZone"])
+            {
+                tx.library_offset(&mut prefs, zone, at).await?;
+            }
             prefs.update(body, &view, &*svc.memory, at)?;
             tx.library_save_reminders(&mut prefs, &svc.cipher, at)
                 .await?;
@@ -286,12 +399,28 @@ async fn lookup(
     p: MatchedPath,
     input: LegacyJson<Value>,
 ) -> std::result::Result<Response, ApiError> {
-    owner(&ctx, false)?;
-    let svc = state.service::<Services>()?;
-    let s = svc.inventory(&state, &ctx).await?.render(&*svc.reader);
-    if path(&p) == "sources" {
-        return Ok(ok(s.sources(&input.value)?));
+    if !matches!(ctx.principal(), Principal::User(_)) {
+        return Err(CoreError::Forbidden.into());
     }
+    let svc = state.service::<Services>()?;
+    if path(&p) == "sources" {
+        let id = string(&input.value["bookId"]);
+        let mut tx = state.store()?.read(&ctx).await?;
+        let mut inv = tx.library_catalog(&*svc.reader, &svc.cipher).await?;
+        for b in inv
+            .books
+            .iter_mut()
+            .filter(|b| Inventory::matches_book(b, id))
+        {
+            tx.library_load_pages(&*svc.reader, b, 0..b.pages.len())
+                .await?;
+        }
+        drop(tx);
+        return Ok(ok(inv
+            .render_book(&*svc.reader, id)
+            .sources(&input.value)?));
+    }
+    let s = svc.inventory(&state, &ctx).await?.render(&*svc.reader);
     let q = text(&input.value["query"], 200)?;
     let mut hits = s.search(q, &[]);
     if hits.len() < 5 && q.chars().count() >= 2 {
@@ -319,6 +448,43 @@ async fn lookup(
     Ok(ok(json!({"hits":hits})))
 }
 impl Services {
+    async fn hydrate(
+        &self,
+        tx: &mut PgRead,
+        inv: &mut Inventory,
+        ids: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        for b in &mut inv.books {
+            b.pages.retain(|p| ids.contains(&p.id));
+            if !b.pages.is_empty() {
+                tx.library_load_pages(&*self.reader, b, 0..b.pages.len())
+                    .await?
+            }
+        }
+        inv.books.retain(|b| !b.pages.is_empty());
+        Ok(())
+    }
+    async fn live_hits(
+        &self,
+        state: &AppState,
+        ctx: &WorkspaceContext,
+        hits: &[search::Hit],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut tx = state.store()?.read(ctx).await?;
+        let mut input = self.reader.catalog(&mut tx).await?;
+        let ids = hits
+            .iter()
+            .map(|h| string(&h.value["documentId"]).to_owned())
+            .collect::<std::collections::HashSet<_>>();
+        input.documents.retain(|d| ids.contains(&d.page.id));
+        let mut inv = tx.library_inventory(input, &self.cipher).await?;
+        self.hydrate(&mut tx, &mut inv, &ids).await?;
+        Ok(inv
+            .books
+            .iter()
+            .flat_map(|b| b.pages.iter().map(move |p| search::stamp(b, p)))
+            .collect())
+    }
     async fn search(
         &self,
         state: &AppState,
@@ -341,7 +507,8 @@ impl Services {
             .and_then(|v| v.first())
             .filter(|v| v.valid());
         let mut tx = state.store()?.read(ctx).await?;
-        let mut inv = self.read(&mut tx).await?;
+        let source = self.reader.catalog(&mut tx).await?;
+        let mut inv = tx.library_inventory(source, &self.cipher).await?;
         if let Some(key) = scope {
             inv.books.retain(|b| b.scope == "workspace");
             if !key.is_empty() {
@@ -349,10 +516,56 @@ impl Services {
                 inv.books.retain(|b| Some(&b.id) == target.as_ref())
             }
         }
+        let ids = inv
+            .books
+            .iter()
+            .flat_map(|b| b.pages.iter().map(|p| p.id.clone()))
+            .collect::<Vec<_>>();
+        let lexical = self.reader.lexical_pages(&mut tx, q, &ids).await?;
+        let mut scan = search::PageScan::default();
+        // A legacy page can have chunk vectors without a document vector.
+        // Select it before fetching bodies. Recheck all line hashes below.
+        let mut chunk_rank = Vec::new();
+        if let Some(vec) = vector {
+            for batch in ids.chunks(128) {
+                let rows = self.reader.page_vectors(&mut tx, batch, vec).await?;
+                scan.batch(batch, rows, vec, &*self.retrieval);
+                let mut best = HashMap::<String, f64>::new();
+                for row in tx.library_vectors(batch, vec).await? {
+                    if let Some(score) = self
+                        .retrieval
+                        .similarity(vec, &row.bytes)
+                        .filter(|n| n.is_finite())
+                    {
+                        best.entry(row.id)
+                            .and_modify(|n| *n = n.max(score))
+                            .or_insert(score);
+                    }
+                }
+                chunk_rank.extend(
+                    batch
+                        .iter()
+                        .filter_map(|id| best.get(id).map(|score| (id.clone(), *score))),
+                );
+                chunk_rank.sort_by(|a, b| b.1.total_cmp(&a.1));
+                chunk_rank.truncate(50);
+            }
+        }
+        let selected = lexical
+            .iter()
+            .take(40)
+            .cloned()
+            .chain(scan.ids().map(String::from))
+            .chain(chunk_rank.into_iter().map(|v| v.0))
+            .collect();
+        self.hydrate(&mut tx, &mut inv, &selected).await?;
         let mut dense = HashMap::<(String, i64), f64>::new();
         if let Some(vec) = vector {
             let docs = inv.books.iter().flat_map(|b| &b.pages).collect::<Vec<_>>();
             let ids = docs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+            for (id, score) in scan.verified(&docs) {
+                dense.insert((id, -1), score);
+            }
             let expected = docs
                 .iter()
                 .flat_map(|p| {
@@ -384,17 +597,12 @@ impl Services {
             }
         }
         drop(tx);
-        let mut hits = search::candidates(&inv.books, q, &*self.retrieval, &dense);
+        let mut hits = search::candidates(&inv.books, q, &*self.retrieval, &dense, &lexical);
         let mut scores = None;
         // Local scoring can take long enough for a revocation to commit. Take
         // a fresh snapshot before disclosing candidate text to the reranker.
         if !hits.is_empty() {
-            let current = self.inventory(state, ctx).await?;
-            let live = current
-                .books
-                .iter()
-                .flat_map(|b| b.pages.iter().map(move |p| search::stamp(b, p)))
-                .collect::<std::collections::HashSet<_>>();
+            let live = self.live_hits(state, ctx, &hits).await?;
             hits.retain(|h| live.contains(&h.hash));
         }
         if !hits.is_empty() {
@@ -403,12 +611,7 @@ impl Services {
                 Ok(v) => scores = v,
                 Err(_) => degraded.push("rerank"),
             }
-            let current = self.inventory(state, ctx).await?;
-            let live = current
-                .books
-                .iter()
-                .flat_map(|b| b.pages.iter().map(move |p| search::stamp(b, p)))
-                .collect::<std::collections::HashSet<_>>();
+            let live = self.live_hits(state, ctx, &hits).await?;
             if let Some(values) = scores.as_mut()
                 && values.len() == hits.len()
             {
@@ -447,7 +650,7 @@ pub async fn can_notify(
     if !inv.source.bots.iter().any(|b| b["id"] == bot) {
         return Ok(false);
     }
-    let prefs = tx.library_reminders(&svc.cipher).await?;
+    let prefs = tx.library_reminders(&svc.cipher, at).await?;
     let mut inputs = svc.reminders.inputs(&mut tx, &prefs.state, at).await?;
     let shelf = inv.render(&*svc.reader);
     insights::evaluate(

@@ -16,10 +16,13 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+mod catalog;
+mod commands;
 mod index;
 mod jobs;
 mod mutations;
 mod projects;
+mod reconciliation;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 
@@ -27,13 +30,67 @@ fn parse(raw: &str) -> Result<Value> {
     serde_json::from_str(raw).map_err(|_| CoreError::Internal)
 }
 impl<M: Send> PgTx<M> {
+    /// A successful runtime read already checked this boot's active lease.
+    /// A shadow reader must never try to activate a writer.
+    pub async fn library_writer_active(&mut self) -> Result<bool> {
+        sqlx::query_scalar("SELECT control.allowed(app.current_wid(), ARRAY['runtime'])")
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
+    }
     pub async fn library_inventory(
         &mut self,
-        mut input: Snapshot,
+        input: Snapshot,
         cipher: &WorkspaceCipher,
     ) -> Result<Inventory> {
+        self.load_inventory(input, Some(cipher)).await
+    }
+    /// Resolve only this index ticket. The catalog supplies the verified
+    /// owner and scope, and D27 supplies at most one authorized body.
+    pub async fn library_index_view(
+        &mut self,
+        reader: &dyn Sources<Self>,
+        ticket: &Ticket,
+    ) -> Result<Inventory> {
+        let mut source = reader.catalog(self).await?;
+        source
+            .documents
+            .retain(|d| ticket.kind != "note" && d.page.id == ticket.id);
+        source
+            .notes
+            .retain(|n| ticket.kind == "note" && n["id"] == ticket.id);
+        let mut inv = self.load_inventory(source, None).await?;
+        for b in &mut inv.books {
+            self.library_load_pages(reader, b, 0..b.pages.len()).await?;
+        }
+        Ok(inv)
+    }
+    // Organizing matters needs neither decrypted drafts nor unrelated bodies.
+    pub async fn library_projects(&mut self, reader: &dyn Sources<Self>) -> Result<Inventory> {
+        let input = reader.catalog(self).await?;
+        let mut inv = self.load_inventory(input, None).await?;
+        for b in inv
+            .books
+            .iter_mut()
+            .filter(|b| b.project_key.is_some() && !inv.source.hidden_books.contains(&b.id))
+        {
+            self.library_load_pages(reader, b, 0..b.pages.len()).await?;
+        }
+        Ok(inv)
+    }
+    async fn load_inventory(
+        &mut self,
+        mut input: Snapshot,
+        cipher: Option<&WorkspaceCipher>,
+    ) -> Result<Inventory> {
         let wid = self.context().wid();
-        if input.finance_session {
+        if matches!(
+            self.context().principal(),
+            core_domain::access::Principal::User(_)
+        ) {
+            owner(self.context(), &input)?;
+        }
+        if input.finance_session || input.owner_user_id.is_empty() {
             return Err(error(403, "此账号没有查看知识库的权限"));
         }
         let mut inv = Inventory::default();
@@ -78,8 +135,8 @@ impl<M: Send> PgTx<M> {
         }
         let keys = by_book.keys().cloned().collect::<Vec<_>>();
         for batch in keys.chunks(256) {
-            let rows:Vec<String>=sqlx::query_scalar("SELECT (to_jsonb(b)-'wid')::text FROM app.kb_books b WHERE wid=$1 AND workspace_id=$2 AND owner_user_id='local-owner' AND id=ANY($3) AND status='active' LIMIT 256")
-                .bind(wid).bind(&input.workspace).bind(batch).fetch_all(self.connection()).await.map_err(db_error)?;
+            let rows:Vec<String>=sqlx::query_scalar("SELECT (to_jsonb(b)-'wid')::text FROM app.kb_books b WHERE wid=$1 AND workspace_id=$2 AND owner_user_id=$4 AND id=ANY($3) AND status='active' LIMIT 256")
+                .bind(wid).bind(&input.workspace).bind(batch).bind(&input.owner_user_id).fetch_all(self.connection()).await.map_err(db_error)?;
             for raw in rows {
                 let mut b: Book = serde_json::from_str(&raw).map_err(|_| CoreError::Internal)?;
                 for d in by_book.remove(&b.id).unwrap_or_default() {
@@ -121,7 +178,9 @@ impl<M: Send> PgTx<M> {
                 break;
             }
         }
-        if inv.compose {
+        if inv.compose
+            && let Some(cipher) = cipher
+        {
             let mut cursor = None::<String>;
             loop {
                 let rows=sqlx::query_as::<_,(String,String,String)>("SELECT chapter_id,fingerprint,ciphertext FROM app.library_drafts WHERE wid=$1 AND ciphertext IS NOT NULL AND ($2::text IS NULL OR chapter_id>$2) ORDER BY chapter_id LIMIT 128").bind(wid).bind(&cursor).fetch_all(self.connection()).await.map_err(db_error)?;
@@ -218,6 +277,17 @@ impl PgWrite {
                 .bind(wid).bind(string(&c["id"])).bind(string(&body["bookId"])).bind(body["saved"].as_bool()).bind((body["seen"]==true).then(||string(&c["revision"]))).bind((body["seen"]==true).then(||block_ids(c))).bind(position["blockId"].as_str()).bind(position["offset"].as_f64()).bind(position.is_object().then_some(now)).execute(self.connection()).await.map_err(db_error)?;
         }
         Ok(json!({"ok":true}))
+    }
+    pub async fn library_ack_matter(
+        &mut self,
+        chapter: &Value,
+        previous: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE app.library_reading SET seen_revision=$3, seen_blocks=$4
+            WHERE wid=$1 AND chapter_id=$2 AND saved AND seen_revision IS NOT DISTINCT FROM $5 AND seen_revision IS DISTINCT FROM $3")
+            .bind(self.context().wid()).bind(string(&chapter["id"])).bind(string(&chapter["revision"]))
+            .bind(block_ids(chapter)).bind(previous).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
     }
     pub async fn library_mark_seen(
         &mut self,

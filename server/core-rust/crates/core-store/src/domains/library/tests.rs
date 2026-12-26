@@ -66,8 +66,27 @@ async fn rollback_revoke_and_late_completion() {
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
         assert!(db.other.write(&ctx, &fence).await.is_err());
-        assert!(owner(&ctx, true).is_err());
-        assert!(owner(&crate::test_support::workspace(db.wid, 1).0, false).is_err());
+        assert!(
+            owner(
+                &ctx,
+                &Snapshot {
+                    owner_user_id: "local-owner".into(),
+                    finance_session: true,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            owner(
+                &crate::test_support::workspace(db.wid, 1).0,
+                &Snapshot {
+                    owner_user_id: "other".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
         sqlx::raw_sql("CREATE TABLE app.memory_documents(wid uuid,id text,access_level text,version bigint,status text,summary text,content_hash text, PRIMARY KEY(wid,id));
          CREATE TABLE app.memory_content(wid uuid,document_id text,content text, PRIMARY KEY(wid,document_id));
          SELECT control.protect('app.memory_content'),control.guard('app.memory_content');
@@ -270,4 +289,429 @@ async fn library_work_plan_and_restartable_matter_cursor() {
         let current=tx.library_folders(&folders,&legacy,600011).await.unwrap().remove(0);
         assert_eq!(current.covered,end);assert_eq!(current.failures,0);
     }).await
+}
+
+use crate::postgres::PgRead;
+struct CatalogReader(std::sync::atomic::AtomicUsize);
+impl Policy for CatalogReader {
+    fn looks_secret(&self, _: &str) -> bool {
+        false
+    }
+    fn sensitive_words(&self, _: &str) -> Vec<String> {
+        vec![]
+    }
+    fn permission_memory(&self, _: &str) -> bool {
+        false
+    }
+}
+fn doc(i: i32, content: String) -> Document {
+    Document {
+        book_id: Some("atlas".into()),
+        scope: "workspace".into(),
+        bot_id: None,
+        bot_name: None,
+        page: Page {
+            id: format!("d{i}"),
+            slug: format!("p{i}"),
+            title: format!("合成页{i}"),
+            version: 1,
+            page_order: i.into(),
+            content,
+            access_level: "L1".into(),
+            ..Default::default()
+        },
+    }
+}
+impl Sources<PgRead> for CatalogReader {
+    fn snapshot<'a>(&'a self, _: &'a mut PgRead) -> Reply<'a, Snapshot> {
+        panic!("unexpected full snapshot")
+    }
+    fn lexical_pages<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a str,
+        _: &'a [String],
+    ) -> Reply<'a, Vec<String>> {
+        panic!("unexpected search")
+    }
+    fn page_vectors<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a [String],
+        _: &'a Vector,
+    ) -> Reply<'a, Vec<search::PageVector>> {
+        panic!("unexpected vectors")
+    }
+    fn catalog<'a>(&'a self, tx: &'a mut PgRead) -> Reply<'a, Snapshot> {
+        Box::pin(async move {
+            let mut s = Snapshot {
+                workspace: "w".into(),
+                owner_user_id: "local-owner".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            let mut after = 0i32;
+            loop {
+                let ids:Vec<i32>=sqlx::query_scalar("SELECT n FROM app.catalog_fixture WHERE wid=app.current_wid() AND n>$1 ORDER BY n LIMIT 256")
+                .bind(after).fetch_all(tx.connection()).await.map_err(crate::postgres::db_error)?;
+                if ids.is_empty() {
+                    break;
+                }
+                after = *ids.last().unwrap();
+                s.documents
+                    .extend(ids.into_iter().map(|i| doc(i, String::new())));
+            }
+            Ok(s)
+        })
+    }
+    fn pages<'a>(&'a self, tx: &'a mut PgRead, ids: &'a [String]) -> Reply<'a, Vec<Document>> {
+        Box::pin(async move {
+            assert!(ids.len() <= 32);
+            let ids = ids
+                .iter()
+                .map(|id| id[1..].parse::<i32>().unwrap())
+                .collect::<Vec<_>>();
+            let rows=sqlx::query_as::<_,(i32,String)>("SELECT n,body FROM app.catalog_fixture WHERE wid=app.current_wid() AND n=ANY($1) LIMIT 32").bind(ids)
+            .fetch_all(tx.connection()).await.map_err(crate::postgres::db_error)?;
+            self.0
+                .fetch_add(rows.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(rows.into_iter().map(|(i, body)| doc(i, body)).collect())
+        })
+    }
+}
+
+#[tokio::test]
+async fn ten_thousand_page_catalog_reads_only_requested_bodies() {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;let store=db.store().await;let fence=ctx.claim(&store,&call()).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE app.catalog_fixture(wid uuid,n int,body text,PRIMARY KEY(wid,n));
+         SELECT control.protect('app.catalog_fixture'), control.guard('app.catalog_fixture');
+         SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,index_document_id,status,version,created_at,updated_at)
+             VALUES(app.current_wid(),'atlas','w','local-owner','atlas','合成书','', 'workspace','d1','active',1,1,1);
+            INSERT INTO app.catalog_fixture SELECT app.current_wid(),n,repeat('示例',128)||' [[p'||(n%10000+1)||']]' FROM generate_series(1,10000)n;").await;
+        let b=Book{id:"atlas".into(),scope:"workspace".into(),index_document_id:Some("d1".into()),..Default::default()};
+        for from in (1..=10000).step_by(500){
+            let mut tx=store.write(&ctx,&fence).await.unwrap();tx.library_lock().await.unwrap();
+            let rows=sqlx::query_as::<_,(i32,String)>("SELECT n,body FROM app.catalog_fixture WHERE wid=app.current_wid() AND n>=$1 ORDER BY n LIMIT 500")
+                .bind(from).fetch_all(tx.connection()).await.unwrap();
+            let pages=rows.into_iter().map(|(n,body)|doc(n,body).page).collect::<Vec<_>>();
+            tx.library_cache_pages(&b,&pages).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        sqlx::raw_sql("ANALYZE app.library_page_catalog;ANALYZE app.catalog_fixture").execute(&db.admin).await.unwrap();
+        let mut tx=store.read(&ctx).await.unwrap();
+        let plan:Value=sqlx::query_scalar("EXPLAIN (ANALYZE,FORMAT JSON) SELECT document_id,book_id,scope,version,meta FROM app.library_page_catalog WHERE wid=$1 AND document_id=ANY($2) LIMIT 256")
+            .bind(db.wid).bind((1..257).map(|i|format!("d{i}")).collect::<Vec<_>>()).fetch_one(tx.connection()).await.unwrap();
+        assert!(plan.to_string().contains("library_page_catalog_pkey"),"{plan}");
+        let reader=CatalogReader(Default::default());
+        let start=Instant::now();
+        let mut inv=tx.library_catalog(&reader,&WorkspaceCipher::from_root(&[4;32],None).unwrap()).await.unwrap();
+        assert_eq!(inv.books[0].summary()["pageCount"],10000);
+        drop(tx); // The list, TOC and subsequent read are separate requests.
+        let headers=start.elapsed();
+        let shelf=inv.catalog(&reader);
+        assert_eq!(array(&shelf["books"][0]["chapters"]).len(),10000);
+        let summary=start.elapsed()-headers;
+        drop(shelf);
+        let b=&mut inv.books[0];
+        let toc=b.toc();
+        let toc_time=start.elapsed()-summary-headers;
+        assert_eq!(array(&toc["pages"]).len(),10000);
+        assert_eq!(toc["pages"][9999]["outLinkCount"],1);
+        assert!(array(&toc["orphanSlugs"]).is_empty());
+        assert_eq!(reader.0.load(Ordering::SeqCst),0);
+        assert!(b.pages.iter().all(|p|p.content.capacity()==0));
+        let page=Instant::now();
+        let mut tx=store.read(&ctx).await.unwrap();
+        tx.library_load_pages(&reader,b,9234..9235).await.unwrap();
+        assert_eq!(reader.0.load(Ordering::SeqCst),1);
+        let detail=b.detail(9234);
+        assert_eq!(detail["backLinks"][0]["pageSlug"],"p9234");
+        assert_eq!(detail["outLinks"][0]["pageSlug"],"p9236");
+        assert!(string(&detail["content"]).starts_with("示例"));
+        let detail_time=page.elapsed();
+        drop(tx);
+        db.seed(&store,&ctx,&fence,"DELETE FROM app.library_page_catalog WHERE document_id='d3';
+            UPDATE app.library_page_catalog SET version=0 WHERE document_id='d4'").await;
+        let mut tx=store.read(&ctx).await.unwrap();
+        let repaired=tx.library_catalog(&reader,&WorkspaceCipher::from_root(&[4;32],None).unwrap()).await.unwrap();
+        assert_eq!(reader.0.load(Ordering::SeqCst),3);
+        assert_eq!(repaired.books[0].pages.len(),10000);
+        assert!(repaired.books[0].pages.iter().all(|p|p.content.capacity()==0 && p.catalog.is_some()));
+        eprintln!("D26 10000 pages headers={headers:?} shelf={summary:?} toc={toc_time:?} detail={:?} bodies=0/1, repair=2 library_page_catalog_pkey",detail_time);
+    }).await
+}
+
+#[tokio::test]
+async fn automatic_version_coalesces_without_privacy_reset() {
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        // D27's source tables and the privacy branch of its content trigger.
+        sqlx::raw_sql("CREATE TABLE app.memory_documents(wid uuid,id text,scope text,status text,version bigint,source_json text,PRIMARY KEY(wid,id));
+            CREATE TABLE app.memory_document_versions(wid uuid,document_id text,version bigint,PRIMARY KEY(wid,document_id,version));
+            CREATE TABLE app.memory_content(wid uuid,document_id text,content text,PRIMARY KEY(wid,document_id));
+            SELECT control.protect('app.memory_documents'),control.guard('app.memory_documents');
+            SELECT control.protect('app.memory_document_versions'),control.guard('app.memory_document_versions');
+            SELECT control.protect('app.memory_content'),control.guard('app.memory_content');
+            CREATE TRIGGER edited AFTER UPDATE OF content ON app.memory_content FOR EACH ROW
+              WHEN (OLD.content IS DISTINCT FROM NEW.content AND NOT app.library_automatic_content(NEW.wid,NEW.document_id)) EXECUTE FUNCTION app.privacy_event();
+            CREATE TRIGGER deleted AFTER DELETE ON app.memory_content FOR EACH ROW EXECUTE FUNCTION app.privacy_event();
+            SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.memory_documents VALUES(app.current_wid(),'d','workspace','active',1,'{}');
+            INSERT INTO app.memory_content VALUES(app.current_wid(),'d','initial');
+            INSERT INTO app.matter_pages(wid,document_id,project_key,aliases_json,open,ongoing,concluded_at,turns_json,absorbed_json,auto_version,edits_json,updated_at)
+            VALUES(app.current_wid(),'d','project','[]','',false,1,'[]','[]',1,'{}',1);"#).await;
+        let head="SELECT revision,privacy_epoch FROM app.sync_head WHERE wid=app.current_wid()";
+        let initial=sqlx::query_as::<_,(i64,i64)>(head).fetch_one(store.read(&ctx).await.unwrap().connection()).await.unwrap();
+        for (step,sql) in [
+            r#"UPDATE app.memory_documents SET version=2,source_json='{"actor":"nexagent-matters"}';
+            UPDATE app.memory_content SET content='next';
+            INSERT INTO app.memory_document_versions VALUES(app.current_wid(),'d',2);
+            UPDATE app.matter_pages SET auto_version=2;UPDATE app.matter_pages SET updated_at=2;"#,
+            "UPDATE app.memory_content SET content='redacted';UPDATE app.matter_pages SET updated_at=3;",
+            r#"UPDATE app.memory_documents SET version=3,source_json='{"actor":"owner"}';
+            UPDATE app.memory_content SET content='manual'; UPDATE app.matter_pages SET updated_at=4;"#,
+            "DELETE FROM app.memory_content;DELETE FROM app.matter_pages;"
+        ].iter().enumerate(){
+            db.seed(&store,&ctx,&fence,sql).await;
+            let current=sqlx::query_as::<_,(i64,i64)>(head).fetch_one(store.read(&ctx).await.unwrap().connection()).await.unwrap();
+            assert_eq!(current,(initial.0+step as i64+1,initial.1+step as i64));
+        }
+    }).await
+}
+
+#[tokio::test]
+async fn reminder_uses_routine_zone_offsets_across_dst() {
+    isolated(|db| async move {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let _fence = ctx.claim(&store, &call()).await.unwrap();
+        let cipher = WorkspaceCipher::from_root(&[42; 32], None).unwrap();
+        let mut prefs = reminders::Reminders::load(
+            1,
+            json!({"options":{"enabled":true,"timeZone":"America/New_York","hour":10}}),
+            &cipher,
+        )
+        .unwrap();
+        let mut tx = store.read(&ctx).await.unwrap();
+        // Ten local o'clock on either side of the spring transition.
+        let before = 1772895600000i64;
+        for (delta, hour_ten) in [(0, true), (23, true), (24, false)] {
+            let at = before + delta * 3600000;
+            tx.library_offset(&mut prefs, "America/New_York", at)
+                .await
+                .unwrap();
+            assert_eq!(prefs.due(at).unwrap(), hour_ten)
+        }
+        assert!(
+            tx.library_offset(&mut prefs, "Invalid/Zone", before)
+                .await
+                .is_err()
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn command_receipt_commits_with_book_and_retires_payload() {
+    isolated(|db| async move {
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())").await;
+        let cipher=WorkspaceCipher::from_root(&[6;32],None).unwrap();
+        let receipt=core_domain::legacy_digest::hash("receipt");
+        let request=core_domain::legacy_digest::hash("request");
+        let book=Book{id:"demo".into(),title:"测试".into(),slug:"demo".into(),scope:"workspace".into(),..Default::default()};
+        let mut inv=Inventory::default();
+        inv.source.workspace="w".into();
+        let page=Page{id:"a".into(),slug:"a".into(),title:"测试页".into(),content:"合成原文".into(),version:1,..Default::default()};
+        let data=json!({"receipt":receipt,"request":request,"response":page.content,"refs":[{"book":"demo","doc":"a"}]});
+        for commit in [false,true]{
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.library_lock().await.unwrap();
+            tx.insert_book(&inv,&book,100).await.unwrap();
+            tx.library_cache_pages(&book,std::slice::from_ref(&page)).await.unwrap();
+            tx.library_command_save(&receipt,&request,Some(&data),&cipher,100).await.unwrap();
+            if commit{tx.commit().await.unwrap();}else{drop(tx)}
+            let mut read=store.read(&ctx).await.unwrap();
+            let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.kb_books WHERE wid=app.current_wid() AND id='demo')")
+                .fetch_one(read.connection()).await.unwrap();
+            assert_eq!(exists,commit);
+            assert_eq!(read.library_command_result(&receipt,&request,&cipher).await.unwrap(),commit.then(||data.clone()));
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        let raw:String=sqlx::query_scalar("SELECT ciphertext FROM app.library_command_results WHERE wid=app.current_wid()").fetch_one(tx.connection()).await.unwrap();
+        assert!(!raw.contains("合成原文"));
+        tx.library_invalidate("a",true).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        assert_eq!(read.library_command_result(&receipt,&request,&cipher).await,Err(CoreError::Forbidden));
+        let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.library_command_receipts),(SELECT count(*) FROM app.library_command_results),(SELECT count(*) FROM app.library_command_refs)")
+            .fetch_one(read.connection()).await.unwrap();
+        assert_eq!(counts,(1,0,0));
+    }).await;
+}
+
+#[tokio::test]
+async fn command_replay_and_revocation_use_indexes() {
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())").await;
+        for i in 0..10{
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.library_lock().await.unwrap();
+            for sql in [
+                "INSERT INTO app.library_command_receipts SELECT app.current_wid(),lpad(n::text,64,'0'),repeat('a',64),n FROM generate_series($1::int,$2::int)n",
+                "INSERT INTO app.library_command_results SELECT app.current_wid(),lpad(n::text,64,'0'),'fixture' FROM generate_series($1::int,$2::int)n",
+                "INSERT INTO app.library_command_refs SELECT app.current_wid(),lpad(n::text,64,'0'),'book','d'||n FROM generate_series($1::int,$2::int)n"
+            ]{
+                sqlx::query(sql).bind(i*1000).bind(i*1000+999).execute(tx.connection()).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        sqlx::raw_sql("ANALYZE app.library_command_receipts;ANALYZE app.library_command_results;ANALYZE app.library_command_refs;").execute(&db.admin).await.unwrap();
+        let mut tx=store.read(&ctx).await.unwrap();
+        for (sql,index) in [
+            ("EXPLAIN (ANALYZE,FORMAT JSON) SELECT k.request_hash,r.ciphertext FROM app.library_command_receipts k LEFT JOIN app.library_command_results r USING(wid,receipt) WHERE k.wid=$1 AND k.receipt=lpad('1234',64,'0')","library_command_receipts_pkey"),
+            ("EXPLAIN (ANALYZE,FORMAT JSON) SELECT r.receipt FROM app.library_command_results r JOIN app.library_command_refs d USING(wid,receipt) WHERE d.wid=$1 AND d.book_id='book' AND d.document_id IN ('','d1234')","library_command_page"),
+        ]{
+            let plan:Value=sqlx::query_scalar(sql).bind(db.wid).fetch_one(tx.connection()).await.unwrap();
+            let plan=plan.to_string();
+            let indexed = plan.contains(index) || (index=="library_command_page" && plan.contains("library_command_doc"));
+            assert!(indexed && !plan.contains("Seq Scan"),"{plan}");
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn deletion_locks_only_the_approved_book_by_primary_key() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        for start in (0..10000).step_by(500) {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.library_lock().await.unwrap();
+            sqlx::query(
+                "INSERT INTO app.kb_books
+                 (wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+                 SELECT app.current_wid(),'b'||i,'w','local-owner','s'||i,'合成书'||i,'','workspace','active',1,i,i
+                 FROM generate_series($1::int,$2::int) i",
+            )
+            .bind(start).bind(start+499).execute(tx.connection()).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        sqlx::query("ANALYZE app.kb_books")
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        let sql = format!(
+            "EXPLAIN (ANALYZE,FORMAT JSON) {}",
+            super::commands::LOCK_DELETE_BOOK
+        );
+        let plan: Value = sqlx::query_scalar(&sql)
+            .bind(db.wid)
+            // EXPLAIN ANALYZE acquires the lock too. Use another book so
+            // this query cannot mask a missing lock in the call below.
+            .bind("b1111")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        let plan = plan.to_string();
+        assert!(
+            plan.contains("kb_books_pkey") && !plan.contains("Seq Scan"),
+            "{plan}"
+        );
+        tx.library_lock_delete_book("b5555").await.unwrap();
+        let visible: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM app.kb_books WHERE wid=$1 AND id IN ('b5555','b5556')
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(visible, ["b5556"]);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn forgotten_matter_does_not_resurface_after_body_erasure() {
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE app.memory_documents(wid uuid,id text,status text,book_id text,title text,summary text,access_level text,PRIMARY KEY(wid,id));
+            CREATE TABLE app.memory_content(wid uuid,document_id text,content text,PRIMARY KEY(wid,document_id));
+            SELECT control.protect('app.memory_documents'),control.guard('app.memory_documents');
+            SELECT control.protect('app.memory_content'),control.guard('app.memory_content');
+            SELECT control.attach_library_sources();
+            SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.memory_documents VALUES(app.current_wid(),'d','active','book','合成事项','旧摘要','L1');
+            INSERT INTO app.memory_content VALUES(app.current_wid(),'d','');
+            INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,ciphertext,failures,next_at) VALUES(app.current_wid(),'ch','f',NULL,0,0);
+            INSERT INTO app.library_inputs VALUES(app.current_wid(),'document:d','ch');").await;
+        db.seed(&store,&ctx,&fence,"UPDATE app.memory_content SET content='合成遗忘正文'").await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.library_command_receipts VALUES(app.current_wid(),repeat('c',64),repeat('a',64),1);
+            INSERT INTO app.library_command_results VALUES(app.current_wid(),repeat('c',64),'fixture');
+            INSERT INTO app.library_command_refs VALUES(app.current_wid(),repeat('c',64),'book','d');
+            UPDATE app.memory_documents SET access_level='L3'").await;
+        let cached:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_command_results").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(cached,0);
+        let check:(String,i64)=sqlx::query_as("SELECT summary,(SELECT count(*) FROM app.library_drafts) FROM app.memory_documents").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(check,(String::new(),0));
+        let chapter=anchor(json!(["wiki-page","book","d"]));
+        db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved) VALUES(app.current_wid(),'{chapter}','book',true);
+            INSERT INTO app.matter_pages VALUES(app.current_wid(),'d','project','[\"合成别名\"]','合成未决事项',true,1,'[]','[]',1,'{{}}',1);
+            INSERT INTO app.document_chunks VALUES(app.current_wid(),'d',0,'',1,1,'合成遗忘正文','h',1);
+            INSERT INTO app.document_chunks VALUES(app.current_wid(),'d',1,'',1,1,'多余分块','h',1);
+            INSERT INTO app.document_chunk_vectors VALUES(app.current_wid(),'d',1,0,'m',1,decode('0000803f','hex'),'a',0);
+            INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,ciphertext,failures,next_at) VALUES(app.current_wid(),'ch','f',NULL,0,0);
+            INSERT INTO app.library_inputs VALUES(app.current_wid(),'document:d','ch');")).await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_chunks(&Page{id:"d".into(),content:"合成遗忘正文".into(),..Default::default()}).await.unwrap();
+        let count:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.document_chunks),(SELECT count(*) FROM app.document_chunk_vectors)")
+            .fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(count,(1,0));
+        tx.commit().await.unwrap();
+        db.seed(&store,&ctx,&fence,"DELETE FROM app.document_chunks;
+            INSERT INTO app.library_page_catalog VALUES(app.current_wid(),'d','book','workspace',1,'{}');
+            INSERT INTO app.library_command_receipts VALUES(app.current_wid(),repeat('r',64),repeat('a',64),1);
+            INSERT INTO app.library_command_results VALUES(app.current_wid(),repeat('r',64),'fixture');
+            INSERT INTO app.library_command_refs VALUES(app.current_wid(),repeat('r',64),'book','d');
+            UPDATE app.memory_documents SET status='deleted',title='[已遗忘]',summary='';
+            UPDATE app.memory_content SET content=''").await;
+        let rows:Vec<String>=sqlx::query_scalar(
+            "SELECT tablename FROM pg_tables WHERE schemaname='app' AND tablename ~ '^(kb_|library_|document_chunk|matter_)'")
+            .fetch_all(&db.admin).await.unwrap();
+        assert!(rows.len()>=19);
+        for table in rows {
+            let sql=format!("SELECT count(*) FROM app.{table} t WHERE wid=$1 AND (to_jsonb(t)::text ~ '合成遗忘正文|合成别名|合成未决事项' OR $2)");
+            let count:i64=sqlx::query_scalar(&sql).bind(db.wid).bind(matches!(table.as_str(),"matter_pages"|"library_reading"|"library_work"|"library_inputs"|"library_drafts"|"library_page_catalog"|"library_command_results"|"library_command_refs"))
+                .fetch_one(&db.admin).await.unwrap();
+            assert_eq!(count,0,"{table}");
+        }
+    }).await;
 }

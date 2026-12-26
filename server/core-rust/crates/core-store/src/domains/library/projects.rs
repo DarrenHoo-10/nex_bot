@@ -1,5 +1,5 @@
 use super::*;
-use core_domain::domains::library::shelf::number;
+use core_domain::domains::library::{projects, shelf::number};
 use core_domain::legacy_digest::hash;
 fn internal(k: &str) -> &str {
     if k == "@me" { "me" } else { k }
@@ -71,7 +71,7 @@ impl PgWrite {
         old: Option<&Page>,
         mut data: Value,
         edit: (&str, i64),
-    ) -> Result<String> {
+    ) -> Result<(String, Book)> {
         let (actor, at) = edit;
         let mut b = self.project_book(inv, key, key, mem, at).await?;
         let op = if let Some(old) = old {
@@ -101,7 +101,10 @@ impl PgWrite {
         self.persist_book(&b, at).await?;
         self.store_matter(&b.pages[i], key, &data["meta"], at)
             .await?;
-        Ok(format!("document:{}", b.pages[i].id))
+        data["meta"]["auto_version"] = json!(b.pages[i].version);
+        data["meta"]["project_key"] = json!(key);
+        b.pages[i].matter = Some(data["meta"].take());
+        Ok((format!("document:{}", b.pages[i].id), b))
     }
     pub(super) async fn move_pages(
         &mut self,
@@ -111,9 +114,9 @@ impl PgWrite {
         to: &mut Book,
         ids: &[String],
         at: i64,
-    ) -> Result<()> {
+    ) -> Result<Book> {
         if from.id == to.id {
-            return Ok(());
+            return Ok(from.clone());
         }
         if inv.source.hidden_books.contains(&from.id) {
             return Err(stale());
@@ -159,6 +162,8 @@ impl PgWrite {
                     .bind(wid).bind(old).bind(&new).bind(&to.id).bind(seen.then(||revision(&new,&to.scope,&pass))).bind(seen.then(||json!(after.iter().map(|v|&v["id"]).collect::<Vec<_>>()).to_string())).bind(block).execute(self.connection()).await.map_err(db_error)?;
             }
             src.pages.retain(|v| v.id != p.id);
+            self.library_cache_pages(to, std::slice::from_ref(&page))
+                .await?;
             to.pages.push(page);
         }
         if src
@@ -184,7 +189,72 @@ impl PgWrite {
         src.version += 1;
         to.version += 1;
         self.persist_book(&src, at).await?;
-        self.persist_book(to, at).await
+        self.persist_book(to, at).await?;
+        Ok(src)
+    }
+    /// A user merge remains one atomic operation. The organizer records
+    /// the already moved IDs with its receipt and finalizes history once.
+    pub async fn library_merge(
+        &mut self,
+        inv: &Inventory,
+        mem: &dyn MemoryWrite<Self>,
+        key: &str,
+        into: &str,
+        previous: Option<&mut Vec<String>>,
+        at: i64,
+    ) -> Result<bool> {
+        let existing = book_for(inv, key);
+        let wid = self.context().wid();
+        let mut docs: Vec<String> = vec![];
+        if let Some(b) = existing {
+            let mut target = self.project_book(inv, into, into, mem, at).await?;
+            docs = b
+                .pages
+                .iter()
+                .filter(|p| p.slug != "index")
+                .map(|p| p.id.clone())
+                .collect();
+            if let Some(previous) = previous {
+                if docs.len() > work::WRITE_BATCH {
+                    docs.truncate(work::WRITE_BATCH);
+                    self.move_pages(inv, mem, b, &mut target, &docs, at).await?;
+                    previous.extend(docs);
+                    return Ok(false);
+                }
+                self.move_pages(inv, mem, b, &mut target, &docs, at).await?;
+                docs.extend(
+                    previous
+                        .iter()
+                        .filter(|id| target.pages.iter().any(|p| p.id == **id))
+                        .cloned(),
+                );
+            } else {
+                self.move_pages(inv, mem, b, &mut target, &docs, at).await?;
+            }
+        }
+        let aliases = inv
+            .merged
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|v| internal(string(&v["key"])))
+            .collect::<Vec<_>>();
+        mem.write_memory(self,"project-merge-notes",&json!({"key":key,"into":into,"name":existing.map_or(key,|b|b.title.trim_start_matches("事项 · ")),"cover":existing.and_then(|b|b.cover.as_deref()),"documents":docs,"notes":core_domain::domains::library::projects::notes(inv,key,None),"aliases":aliases})).await?;
+        sqlx::query("UPDATE app.matter_aliases SET target=$3 WHERE wid=$1 AND target=$2")
+            .bind(wid)
+            .bind(key)
+            .bind(into)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        sqlx::query("DELETE FROM app.matter_aliases WHERE wid=$1 AND project_key=$2")
+            .bind(wid)
+            .bind(into)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        sqlx::query("INSERT INTO app.matter_aliases(wid,project_key,target) VALUES($1,$2,$3) ON CONFLICT(wid,project_key) DO UPDATE SET target=$3").bind(wid).bind(key).bind(into).execute(self.connection()).await.map_err(db_error)?;
+        Ok(true)
     }
     pub async fn library_memory(
         &mut self,
@@ -194,7 +264,6 @@ impl PgWrite {
         body: &Value,
         at: i64,
     ) -> Result<Value> {
-        let s = inv.render(mem);
         let wid = self.context().wid();
         let valid = |key: &str| {
             key == "日常"
@@ -261,41 +330,7 @@ impl PgWrite {
                     if body["into"] == "me" || key == into || !valid(into) {
                         return Err(error(400, "不能并入这个项目"));
                     }
-                    let mut docs = vec![];
-                    if let Some(b) = existing {
-                        let mut target = self.project_book(inv, into, into, mem, at).await?;
-                        docs = b
-                            .pages
-                            .iter()
-                            .filter(|p| p.slug != "index")
-                            .map(|p| p.id.clone())
-                            .collect();
-                        self.move_pages(inv, mem, b, &mut target, &docs, at).await?;
-                    }
-                    let aliases = inv
-                        .merged
-                        .get(key)
-                        .into_iter()
-                        .flatten()
-                        .map(|v| internal(string(&v["key"])))
-                        .collect::<Vec<_>>();
-                    mem.write_memory(self,"project-merge-notes",&json!({"key":key,"into":into,"name":existing.map_or(key,|b|b.title.trim_start_matches("事项 · ")),"cover":existing.and_then(|b|b.cover.as_deref()),"documents":docs,"aliases":aliases})).await?;
-                    sqlx::query(
-                        "UPDATE app.matter_aliases SET target=$3 WHERE wid=$1 AND target=$2",
-                    )
-                    .bind(wid)
-                    .bind(key)
-                    .bind(into)
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-                    sqlx::query("DELETE FROM app.matter_aliases WHERE wid=$1 AND project_key=$2")
-                        .bind(wid)
-                        .bind(into)
-                        .execute(self.connection())
-                        .await
-                        .map_err(db_error)?;
-                    sqlx::query("INSERT INTO app.matter_aliases(wid,project_key,target) VALUES($1,$2,$3) ON CONFLICT(wid,project_key) DO UPDATE SET target=$3").bind(wid).bind(key).bind(into).execute(self.connection()).await.map_err(db_error)?;
+                    self.library_merge(inv, mem, key, into, None, at).await?;
                 }
                 "project-unmerge" => {
                     let into:String=sqlx::query_scalar("DELETE FROM app.matter_aliases WHERE wid=$1 AND project_key=$2 RETURNING target").bind(wid).bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"没有可拆开的合并记录"))?;
@@ -312,16 +347,38 @@ impl PgWrite {
                             .filter(|id| from.pages.iter().any(|p| &p.id == id))
                             .collect::<Vec<_>>();
                         if !ids.is_empty() {
+                            let historical = history["name"]
+                                .as_str()
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or(key);
+                            let wanted = projects::plain_name(historical);
+                            let taken = wanted.is_empty()
+                                || wanted == "日常"
+                                || units(historical) > 24
+                                || inv.books.iter().any(|b| {
+                                    b.project_key.as_deref() != Some(key)
+                                        && projects::plain_name(projects::name(b)) == wanted
+                                })
+                                || inv.source.notes.iter().any(|n| {
+                                    n["scope"] == "project"
+                                        && n["project_key"] != key
+                                        && book_for(inv, string(&n["project_key"])).is_none()
+                                        && projects::plain_name(string(&n["project_key"])) == wanted
+                                });
                             let mut b = self
                                 .project_book(
                                     inv,
                                     key,
-                                    history["name"].as_str().unwrap_or(key),
+                                    if taken { key } else { historical },
                                     mem,
                                     at,
                                 )
                                 .await?;
-                            b.cover = history["cover"].as_str().map(String::from);
+                            if let Some(cover) =
+                                history["cover"].as_str().filter(|s| cover_valid(s))
+                            {
+                                b.cover = Some(cover.into());
+                            }
                             self.move_pages(inv, mem, from, &mut b, &ids, at).await?;
                         }
                     }
@@ -346,7 +403,7 @@ impl PgWrite {
             if !valid(key) {
                 return Err(error(404, "项目不存在"));
             }
-            let id = self
+            let (id, _) = self
                 .write_matter(
                     inv,
                     mem,
@@ -358,6 +415,7 @@ impl PgWrite {
                 .await?;
             return Ok(json!({"ok":true,"id":id}));
         }
+        let s = inv.render(mem);
         let e = s.entry(&body["id"])?;
         let action = op.strip_prefix("memory-").ok_or(CoreError::Invalid)?;
         if action != "done" && !array(&e["can"]).contains(&json!(action)) {
@@ -408,9 +466,11 @@ impl PgWrite {
                 .await?;
             }
             "fix" => {
+                let protected = self.library_protected(mem, p).await?;
+                let p = &protected;
                 let data =
                     matters::manual(string(&body["text"]), Some(p), body["replace"] == true, at)?;
-                let id = self
+                let (id, _) = self
                     .write_matter(inv, mem, key, Some(p), data, ("owner", at))
                     .await?;
                 return Ok(json!({"ok":true,"id":id}));
@@ -430,11 +490,16 @@ impl PgWrite {
                 {
                     return Err(error(400, "项目名须为 1 到 24 个字"));
                 }
-                let key = body["project"]
-                    .as_str()
-                    .map(internal)
-                    .map(String::from)
-                    .unwrap_or_else(|| slug(name, "item"));
+                let mut key = if let Some(raw) = body["project"].as_str() {
+                    internal(raw).to_owned()
+                } else {
+                    core_domain::domains::library::projects::named(inv, name, mem)
+                        .ok_or_else(|| error(400, "项目名须为 1 到 24 个字"))?
+                        .0
+                };
+                if body["name"].is_string() && self.library_retired(&key).await? {
+                    key = format!("{}-{}", clip(&key, 50), &hash(&format!("{key}{at}"))[..8]);
+                }
                 if !valid(&key) && !body["name"].is_string() {
                     return Err(error(404, "项目不存在"));
                 }
