@@ -712,9 +712,18 @@ async fn apply_transfer(
     .await;
     match result {
         Err(e) if is_unsent(&e) => {
-            channel
-                .finish(&p, ChannelOutcome::Unsent, previous == "core")
-                .await?;
+            let reason = ChannelOutcome::Unsent;
+            if previous == "core" {
+                // Stopping the receiver takes a while. Ask again who owns the
+                // channel, with the obligation to resume already on record.
+                channel
+                    .record(TransferResult::NeedResume(&p, reason))
+                    .await?;
+                (p.unknown, p.resume) = (true, Some(reason));
+                channel.reconcile(&p, None).await?;
+            } else {
+                channel.finish(&p, reason, false).await?;
+            }
             Err(e.into())
         }
         Ok(v) if observed(&v, app, &p.operation) => {
