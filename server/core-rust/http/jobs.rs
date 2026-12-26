@@ -143,8 +143,11 @@ async fn serve_with_jobs(
                 }
             }
         };
-        if timeout(super::DRAIN_TIMEOUT, joins).await.is_err() {
+        // A job may drain for DRAIN_TIMEOUT itself. Leave it time to report.
+        let limit = super::DRAIN_TIMEOUT + Duration::from_secs(1);
+        if timeout(limit, joins).await.is_err() {
             eprintln!("WARN: job drain timed out, {} remaining", set.len());
+            failures += set.len();
             set.abort_all();
         }
         failures
@@ -165,6 +168,8 @@ async fn serve_with_jobs(
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 const LOG_INTERVAL: Duration = Duration::from_secs(30);
+/// New work ends a long backoff early, but never adds to a busy database.
+const WAKE_RETRY: Duration = Duration::from_secs(2);
 
 struct Retry {
     delay: Duration,
@@ -310,7 +315,7 @@ async fn run_loop(
             }
             return result.map(|_| ());
         }
-        let earliest = Instant::now() + FIRST_RETRY;
+        let mut earliest = Instant::now() + FIRST_RETRY;
         let (due, wait_for_notice, backoff) = match result {
             Ok(_) if recover => {
                 retry.delay = FIRST_RETRY;
@@ -331,11 +336,9 @@ async fn run_loop(
                     recover = true;
                 }
                 let wake = wake.filter(|_| matches!(error, CoreError::Busy | CoreError::Timeout));
-                (
-                    Instant::now() + retry.failed(job, reason(&error)),
-                    wake,
-                    true,
-                )
+                let delay = retry.failed(job, reason(&error));
+                earliest = Instant::now() + delay.min(WAKE_RETRY);
+                (Instant::now() + delay, wake, true)
             }
         };
         tokio::select! {
@@ -344,8 +347,8 @@ async fn run_loop(
             ()=state.shutdown.cancelled()=>return Ok(()),
             ()=tokio::time::sleep_until(due)=>{},
             ()=async {
-                notified(wait_for_notice, context.wid(), job.name).await;
-                if backoff {
+                let lagged = notified(wait_for_notice, context.wid(), job.name).await;
+                if backoff || lagged {
                     // Keep a burst (including our own commits) to one early retry.
                     tokio::time::sleep_until(earliest).await;
                 }
@@ -376,13 +379,15 @@ async fn run_once(job: &Job, run: Run, revoked: &CancellationToken) -> Result<Op
     }
 }
 
-async fn notified(notices: Option<Notices>, wid: uuid::Uuid, topic: &'static str) {
+/// Returns true if notices were lost: the caller must read the database again.
+async fn notified(notices: Option<Notices>, wid: uuid::Uuid, topic: &'static str) -> bool {
     use tokio::sync::broadcast::error::RecvError;
     if let Some(mut rx) = notices {
         loop {
             match rx.recv().await {
-                Ok(n) if n.wid == wid && n.topic == topic => return,
-                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Ok(n) if n.wid == wid && n.topic == topic => return false,
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => return true,
                 Err(RecvError::Closed) => break,
             }
         }

@@ -1,12 +1,8 @@
 use super::*;
 use crate::access::SignedEnvelope;
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as URL},
-};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as URL};
 use core_wire::internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget};
 use ring::{
-    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     digest::{SHA256, digest},
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -38,29 +34,12 @@ pub fn token() -> Result<String> {
 pub fn challenge(verifier: &str) -> String {
     URL.encode(sha(verifier.as_bytes()))
 }
-pub struct Vault(LessSafeKey, Option<hmac::Key>);
+use crate::legacy_crypto::WorkspaceCipher;
+pub struct Vault(WorkspaceCipher, Option<hmac::Key>);
 impl Vault {
     pub fn new(root: &[u8], workspace: Option<&str>) -> Result<Self> {
-        if root.len() != 32 {
-            return Err(CoreError::Invalid);
-        }
-        let mut key = Zeroizing::new(root.to_vec());
-        if let Some(name) = workspace {
-            if name.len() != 64
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
-            {
-                return Err(CoreError::Invalid);
-            }
-            let derived = hmac::sign(
-                &hmac::Key::new(hmac::HMAC_SHA256, root),
-                format!("nexbot-workspace-v1:{name}").as_bytes(),
-            );
-            key.copy_from_slice(derived.as_ref());
-        }
         Ok(Self(
-            LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).map_err(|_| CoreError::Invalid)?),
+            WorkspaceCipher::from_root(root, workspace)?,
             workspace
                 .is_none()
                 .then(|| hmac::Key::new(hmac::HMAC_SHA256, root)),
@@ -76,25 +55,10 @@ impl Vault {
         Ok(Zeroizing::new(hex(derived.as_ref())))
     }
     pub fn seal<T: Serialize>(&self, value: &T) -> Result<String> {
-        let iv = random::<12>()?;
-        let mut data = Zeroizing::new(serde_json::to_vec(value).map_err(|_| CoreError::Internal)?);
-        self.0
-            .seal_in_place_append_tag(Nonce::assume_unique_for_key(iv), Aad::empty(), &mut *data)
-            .map_err(|_| CoreError::Internal)?;
-        Ok(STANDARD.encode([iv.as_slice(), data.as_slice()].concat()))
+        self.0.encrypt_json(value)
     }
     pub fn open<T: DeserializeOwned>(&self, value: &str) -> Result<T> {
-        let mut bytes = Zeroizing::new(STANDARD.decode(value).map_err(|_| CoreError::Internal)?);
-        if bytes.len() < 28 {
-            return Err(CoreError::Internal);
-        }
-        let (iv, data) = bytes.split_at_mut(12);
-        let nonce = Nonce::try_assume_unique_for_key(iv).map_err(|_| CoreError::Internal)?;
-        let plain = self
-            .0
-            .open_in_place(nonce, Aad::empty(), data)
-            .map_err(|_| CoreError::Internal)?;
-        serde_json::from_slice(plain).map_err(|_| CoreError::Internal)
+        self.0.decrypt_json(value)
     }
 }
 pub const TTL: i64 = 10_000;
@@ -160,7 +124,7 @@ impl Key {
         epoch: u64,
         path: &str,
     ) -> Result<()> {
-        hmac::verify(&self.0, signed.raw, signed.signature).map_err(|_| CoreError::Unauthorized)?;
+        hmac::verify(&self.0, signed.raw, signed.signature).map_err(|_| CoreError::Busy)?;
         if env.target != target.target
             || env.wid != target.wid
             || env.cut_epoch != epoch
@@ -168,7 +132,7 @@ impl Key {
             || env.deadline > now() + TTL + 2_000
             || !matches!(env.nonce.split_once('.'),Some((salt,d)) if salt.split('~').next().is_some_and(|s|s.len()==43) && d==hash(path))
         {
-            return Err(CoreError::Unauthorized);
+            return Err(CoreError::Busy);
         }
         Ok(())
     }
@@ -183,11 +147,11 @@ impl Proof {
     }
     pub fn decode(raw: &str, signature: &str) -> Result<Self> {
         if raw.len() > 8192 || signature.len() != 43 {
-            return Err(CoreError::Unauthorized);
+            return Err(CoreError::Busy);
         }
         Ok(Self {
-            raw: URL.decode(raw).map_err(|_| CoreError::Unauthorized)?,
-            signature: URL.decode(signature).map_err(|_| CoreError::Unauthorized)?,
+            raw: URL.decode(raw).map_err(|_| CoreError::Busy)?,
+            signature: URL.decode(signature).map_err(|_| CoreError::Busy)?,
         })
     }
     pub fn signed(&self) -> SignedEnvelope<'_> {
