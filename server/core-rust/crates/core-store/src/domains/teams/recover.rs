@@ -26,6 +26,13 @@ impl PgWrite {
         if !facts.synced {
             return Ok(n == 50 || approvals);
         }
+        let online: Vec<_> = facts
+            .devices
+            .iter()
+            .filter(|d| d["online"] == true && d["syncing"] != true)
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        let wake_more = self.team_wake_mail(&online, false).await? == 50;
         let more_bots = self.team_expire_bots(facts, now).await?;
         let due = rows!(
             self,
@@ -56,7 +63,7 @@ impl PgWrite {
                 now + if result.is_err() { 30000 } else { 5000 }
             );
         }
-        Ok(approvals || more_bots || due.len() == 4 || n == 50)
+        Ok(approvals || more_bots || wake_more || due.len() == 4 || n == 50)
     }
     async fn team_resume_run(
         &mut self,
@@ -102,6 +109,9 @@ impl PgWrite {
             }
             changed = true
         }
+        if automate {
+            self.team_restore_mail(run).await?;
+        }
         let mails = rows!(
             self,
             "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND coalesce(hold_reason,'')<>'pull' AND (status IN ('queued','pending') OR hold_reason='uncertain' AND status IN ('held','read')) AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=m.wid AND (e.mail_id=m.id OR EXISTS(SELECT FROM app.cli_team_mail anchor WHERE anchor.wid=m.wid AND anchor.id=e.mail_id AND anchor.run_id=m.run_id AND anchor.recipient=m.recipient AND anchor.delivery_request_id=m.delivery_request_id))) ORDER BY seq LIMIT 20",
@@ -124,14 +134,19 @@ impl PgWrite {
             let op_id = m["delivery_request_id"]
                 .as_str()
                 .map_or_else(|| format!("team-mail:{mid}"), str::to_owned);
+            let body = if legacy {
+                String::new()
+            } else {
+                cipher.decrypt(s(&m, "body"))?.to_string()
+            };
             let text = if legacy {
                 String::new()
             } else if m["type"] == "task" {
                 "[NexAgent] The lead assigned you a task. Run `nex task` and follow it.".into()
             } else {
-                cipher.decrypt(s(&m, "body"))?.to_string()
+                body.clone()
             };
-            self.team_stage(cipher,json!({"op":"send","lookupOnly":legacy,"boundRequest":m["delivery_request_id"].is_string(),"createdAt":m["created_at"],"deliveredAt":m["delivered_at"],"id":op_id,"runId":run,"workerId":worker,"mailId":mid,"outboxId":m["outbox_id"],"sessionKey":target,"text":text,"payload":parse(&m,"payload_json")}),now).await?;
+            self.team_stage(cipher,json!({"op":"send","lookupOnly":legacy,"boundRequest":m["delivery_request_id"].is_string(),"createdAt":m["created_at"],"deliveredAt":m["delivered_at"],"id":op_id,"runId":run,"workerId":worker,"mailId":mid,"outboxId":m["outbox_id"],"sessionKey":target,"text":text,"body":body,"type":m["type"],"payload":parse(&m,"payload_json")}),now).await?;
             changed = true
         }
         if automate {

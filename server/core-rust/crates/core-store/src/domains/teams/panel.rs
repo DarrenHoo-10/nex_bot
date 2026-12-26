@@ -252,6 +252,17 @@ impl PgWrite {
                 if !pause && r["status"] != "paused" {
                     return Err(conflict("当前协作未暂停"));
                 }
+                if !pause {
+                    self.team_restore_mail(run).await?;
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_effects e SET due_ms=0,retry_device=NULL
+                        FROM app.outbox o WHERE e.wid=app.current_wid() AND e.run_id=$1
+                        AND (e.wid,e.effect_key)=(o.wid,o.effect_key) AND e.operation='send'
+                        AND NOT e.lookup_only AND o.state='ready' AND o.attempts>0",
+                        run
+                    );
+                }
                 exec!(
                     self,
                     "UPDATE app.cli_team_runs SET status=$2,updated_at=$3,next_check=0 WHERE wid=app.current_wid() AND id=$1",

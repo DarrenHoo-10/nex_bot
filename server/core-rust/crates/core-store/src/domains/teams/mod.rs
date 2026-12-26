@@ -532,6 +532,7 @@ mod bot_approvals;
 mod bots;
 mod cards;
 mod closure;
+mod delivery;
 mod dispatch;
 mod groups;
 mod models;

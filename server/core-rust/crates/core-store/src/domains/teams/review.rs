@@ -293,6 +293,10 @@ impl PgWrite {
         let waiting =
             matches!(s(&last, "type"), "question" | "escalation") && g["action"].is_null();
         if !facts.synced
+            || (last["type"] == "task"
+                && last["status"] == "pending"
+                && last["read_at"].is_null()
+                && g["action"].is_null())
             || session["state"] == "running"
             || active["state"] == "running"
             || !session["pendingRequest"].is_null()

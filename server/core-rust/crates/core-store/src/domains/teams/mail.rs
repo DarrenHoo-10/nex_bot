@@ -130,6 +130,7 @@ impl PgWrite {
                 return Ok(fail("当前没有可执行的审查指派"));
             }
         }
+        self.team_restore_mail(run).await?;
         for m in self.team_unread(c).await?.into_iter().take(50) {
             let mid = s(&m, "id");
             let sender = s(&m, "label");
@@ -188,6 +189,7 @@ impl PgWrite {
         {
             return Ok(fail("目前没有可执行的审查流程指派，请结束本轮等待。"));
         }
+        self.team_restore_mail(run).await?;
         let initial = one!(
             self,
             "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND type='task' ORDER BY seq DESC LIMIT 1",

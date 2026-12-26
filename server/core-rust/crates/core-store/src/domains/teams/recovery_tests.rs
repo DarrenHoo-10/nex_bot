@@ -27,6 +27,118 @@ fn facts() -> Snapshot {
 }
 const HEAD: &str =
     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());";
+
+#[tokio::test]
+async fn offline_mail_keeps_the_same_key_until_read_or_delivered() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let facts = facts();
+        let first = tx
+            .team_call(&start("first"), &facts, &cipher)
+            .await
+            .unwrap();
+        let run = s(&first["data"], "runId");
+        let launch = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.team_settle(
+            &cipher,
+            launch,
+            &json!({"ok":true,"sessionKey":"dev:pi:worker"}),
+        )
+        .await
+        .unwrap();
+        let mut request = V::Null;
+        for i in 0..7 {
+            let mail = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+            assert_eq!(mail.operation["type"], "task");
+            if i == 0 {
+                request = mail.operation["id"].clone();
+            }
+            assert_eq!(mail.operation["id"], request);
+            tx.team_settle(
+                &cipher,
+                mail,
+                &json!({"ok":false,"notExecuted":true,"retryable":true,"code":"busy"}),
+            )
+            .await
+            .unwrap();
+            assert!(
+                tx.team_claim(&cipher, false, false)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            tx.team_device_ready("dev").await.unwrap();
+        }
+        let mut worker = facts.clone();
+        worker.key = "dev:pi:worker".into();
+        let mut task = start("read");
+        task.command = "task".into();
+        task.r#ref = Some("pi:worker".into());
+        task.args = json!({});
+        assert_eq!(
+            tx.team_call(&task, &worker, &cipher).await.unwrap()["ok"],
+            true
+        );
+        assert!(
+            tx.team_claim(&cipher, false, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tx.team_notice(&cipher, run, "report", 1).await.unwrap();
+        let report = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.team_settle(&cipher,report,&json!({"ok":false,"notExecuted":true,"retryable":true,"code":"device_offline","waitOnline":true})).await.unwrap();
+        let mut inbox = start("check");
+        inbox.command = "inbox".into();
+        inbox.args = json!({});
+        assert_eq!(
+            tx.team_call(&inbox, &facts, &cipher).await.unwrap()["data"]["messages"][0]["body"],
+            "report"
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn imported_mail_requires_definite_pre_dispatch_evidence() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let first = tx
+            .team_call(&start("first"), &facts(), &cipher)
+            .await
+            .unwrap();
+        let run = s(&first["data"], "runId");
+        for (id, reason, proof) in [
+            ("busy", "busy", false),
+            ("lost", "denied", true),
+            ("denied", "denied", false),
+            ("steer", "busy", true),
+            ("unknown", "uncertain", false),
+        ] {
+            sqlx::query("INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,payload_json,status,hold_reason,delivery_request_id,created_at)
+                SELECT app.current_wid(),$1,$2,count(*)+1,'nex','lead','notice','title',$3,$4,'held',$5,$6,1 FROM app.cli_team_mail WHERE run_id=$2")
+                .bind(id).bind(run).bind(cipher.encrypt("notice").unwrap())
+                .bind(json!({"notExecuted":proof,"errorCode":"device_offline"}).to_string()).bind(reason)
+                .bind(if id=="steer" {"team-steer:x"} else {"team-mail:x"}).execute(tx.connection()).await.unwrap();
+        }
+        tx.team_restore_mail(run).await.unwrap();
+        let pending:Vec<String>=sqlx::query_scalar("SELECT id FROM app.cli_team_mail WHERE status='pending' AND delivery_request_id IS NULL ORDER BY id")
+            .fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(pending, ["busy", "lost"]);
+    }
+    isolated(scenario).await
+}
 #[tokio::test]
 async fn stop_unknown_closes_receipt_releases_worker_and_contains_late_start() {
     async fn scenario(db: Database) {

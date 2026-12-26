@@ -205,8 +205,25 @@ impl PgWrite {
             );
             (key, None, proof)
         } else {
-            let Some(a) = self.claim_due(TOPIC, 1).await?.pop() else {
-                return Ok(None);
+            // The shared outbox forbids ready -> ready. Keep the wakeable
+            // backoff on the team envelope, without changing its delivery ID.
+            let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
+            let Some((raw,attempt_id,payload_ref))=sqlx::query_as::<_,(String,Uuid,String)>(
+                "WITH picked AS (
+                    SELECT o.wid,o.effect_key FROM app.outbox o JOIN app.cli_team_effects e USING(wid,effect_key)
+                    WHERE o.wid=app.current_wid() AND o.kind=$1 AND o.state='ready'
+                    AND o.due_at<=clock_timestamp() AND e.due_ms<=$2
+                    ORDER BY o.due_at,o.effect_key LIMIT 1 FOR UPDATE OF o SKIP LOCKED)
+                 UPDATE app.outbox o SET state='claimed',claim_epoch=$3,attempt_id=gen_random_uuid(),
+                 claim_until=clock_timestamp()+interval '15 seconds' FROM picked p
+                 WHERE (o.wid,o.effect_key)=(p.wid,p.effect_key)
+                 RETURNING o.effect_key,o.attempt_id,o.payload_ref")
+                .bind(TOPIC).bind(now).bind(epoch).fetch_optional(self.connection()).await.map_err(db_error)? else {return Ok(None)};
+            let a = Attempt {
+                key: EffectKey::from_stored(&raw)?,
+                attempt_id,
+                kind: TOPIC.into(),
+                payload_ref,
             };
             (a.key.clone(), Some(a), None)
         };
@@ -241,13 +258,13 @@ impl PgWrite {
             "WITH picked AS (
              SELECT o.wid,o.effect_key FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
              WHERE e.wid=app.current_wid() AND e.caller_key=$1 AND e.command=$2 AND e.request_id=$3
-               AND NOT e.lookup_only AND o.kind=$4 AND o.state='ready' AND o.due_at<=clock_timestamp()
+               AND NOT e.lookup_only AND o.kind=$4 AND o.state='ready' AND o.due_at<=clock_timestamp() AND e.due_ms<=$6
              ORDER BY o.due_at,o.effect_key LIMIT 1 FOR UPDATE OF o SKIP LOCKED)
              UPDATE app.outbox o SET state='claimed',claim_epoch=$5,attempt_id=gen_random_uuid(),
               claim_until=clock_timestamp()+interval '15 seconds' FROM picked p
               WHERE (o.wid,o.effect_key)=(p.wid,p.effect_key)
               RETURNING o.effect_key,o.attempt_id,o.payload_ref")
-            .bind(&caller).bind(&call.command).bind(&request).bind(TOPIC).bind(epoch)
+            .bind(&caller).bind(&call.command).bind(&request).bind(TOPIC).bind(epoch).bind(now)
             .fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some((raw, attempt_id, payload_ref)) = selected else {
             return Ok(None);
@@ -528,6 +545,26 @@ impl PgWrite {
             || !reply["ok"].is_boolean();
         let reference = s(&op, "id");
         if let Some(attempt) = job.attempt {
+            if !lookup
+                && !uncertain
+                && !ok
+                && op["op"] == "send"
+                && op["mode"] != "steer"
+                && !reference.starts_with("team-steer:")
+                && reply["retryable"] == true
+                && reply["notExecuted"] == true
+                && reply["outboxId"].is_null()
+                && !matches!(s(reply, "status"), "withdrawn" | "cancelled" | "denied")
+                && matches!(
+                    s(reply, "code"),
+                    "device_offline" | "busy" | "syncing" | "snapshot_unavailable"
+                )
+                && self
+                    .team_defer_mail(&attempt, &op, reply["waitOnline"] == true, now)
+                    .await?
+            {
+                return Ok(());
+            }
             self.finish(
                 &attempt,
                 if uncertain {

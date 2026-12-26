@@ -152,17 +152,36 @@ fn request(op: &Value) -> Value {
     }
     action
 }
+fn deferred(code: &str, wait_online: bool) -> Value {
+    json!({"ok":false,"code":code,"notExecuted":true,"retryable":true,"waitOnline":wait_online})
+}
 fn response(op: &Value, outcome: Result<Value>) -> Value {
     let unknown = || json!({"ok":false,"status":"unknown","uncertain":true});
     let mut v = match outcome {
         Ok(v) if v.is_object() => v,
         Err(CoreError::Cli {
+            code: code @ (CliErrorCode::DeviceOffline | CliErrorCode::Busy),
+            ..
+        }) if op["op"] == "send" && op["mode"] != "steer" => {
+            return deferred(code.details().1, false);
+        }
+        Err(CoreError::Cli {
             code: CliErrorCode::Unknown | CliErrorCode::DeviceOffline | CliErrorCode::HcUnavailable,
             ..
         }) => return unknown(),
-        Err(err @ CoreError::Cli { .. }) => return json!({"ok":false,"error":err.public().message}),
+        Err(err @ CoreError::Cli { .. }) => {
+            return json!({"ok":false,"code":err.public().code,"error":err.public().message});
+        }
         _ => return unknown(),
     };
+    if v["notExecuted"] == true
+        && matches!(
+            v["code"].as_str(),
+            Some("device_offline" | "syncing" | "busy")
+        )
+    {
+        v["retryable"] = true.into();
+    }
     // The lookup adapter returns the original operation's sourceKey. A
     // transport error is never proof that the device rejected the operation.
     if v["notExecuted"] != true
@@ -283,6 +302,7 @@ pub(super) async fn invoke(
     if !lookup && op["op"] == "send" {
         let snapshot = match sessions.0.snapshot(ctx) {
             Ok(snapshot) => snapshot,
+            Err(_) if op["mode"] != "steer" => return Ok(deferred("snapshot_unavailable", false)),
             Err(_) => {
                 return Ok(
                     json!({"ok":false,"notExecuted":true,"error":"读取设备状态失败，操作尚未发出"}),
@@ -290,6 +310,25 @@ pub(super) async fn invoke(
             }
         };
         let key = op["sessionKey"].as_str().unwrap_or_default();
+        if op["mode"] != "steer" {
+            let device = key.split_once(':').map(|p| p.0).unwrap_or_default();
+            if !snapshot.synced
+                || snapshot
+                    .devices
+                    .iter()
+                    .find(|d| d["id"] == device)
+                    .is_none_or(|d| d["online"] != true || d["syncing"] == true)
+            {
+                return Ok(deferred("device_offline", true));
+            }
+            if snapshot.automation_paused
+                || snapshot.sessions.get(key).is_some_and(|s| {
+                    s["busy"] == true || s["syncing"] == true || s["online"] == false
+                })
+            {
+                return Ok(deferred("busy", false));
+            }
+        }
         action["body"]["text"] =
             delivery(op, snapshot.sessions.get(key).unwrap_or(&Value::Null)).into();
     }
@@ -319,6 +358,27 @@ pub(super) async fn invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_definite_unsent_mail_can_retry() {
+        let mail = json!({"op":"send","id":"team-mail:m"});
+        for code in [CliErrorCode::DeviceOffline, CliErrorCode::Busy] {
+            let v = response(
+                &mail,
+                Err(CoreError::Cli {
+                    code,
+                    message: "".into(),
+                }),
+            );
+            assert_eq!(v["notExecuted"], true);
+            assert_eq!(v["retryable"], true);
+            assert_eq!(v["code"], code.details().1);
+        }
+        assert_eq!(response(&mail, Err(CoreError::Timeout))["uncertain"], true);
+        assert_eq!(
+            response(&mail, Ok(json!({"ok":false,"code":"device_offline"})))["uncertain"],
+            true
+        );
+    }
     #[test]
     fn bot_send_retains_the_authorizing_call_and_round() {
         let action = request(
