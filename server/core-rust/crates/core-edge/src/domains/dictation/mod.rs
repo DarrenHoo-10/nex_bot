@@ -63,10 +63,10 @@ fn check_origin(proxy: &dyn Proxy, h: &HeaderMap) -> core_domain::Result<()> {
         return Err(CoreError::Forbidden);
     }
     let token = bearer.or_else(|| {
-        h.get("cookie")?
-            .to_str()
-            .ok()?
-            .split(';')
+        h.get_all("cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|line| line.split(';'))
             .map(str::trim)
             .find_map(|s| s.strip_prefix("nex="))
     });
@@ -104,8 +104,22 @@ async fn open(
         stream,
         move |client| {
             Box::pin(async move {
-                if ticket.activate().is_ok() {
-                    tokio::select! {_=relay.forward(client)=>{},()=ticket.cancelled.cancelled()=>{}}
+                let revoked = if ticket.activate().is_ok() {
+                    tokio::select! {
+                        biased;
+                        ()=ticket.cancelled.cancelled()=>true,
+                        _=relay.forward(client)=>false,
+                    }
+                } else {
+                    ticket.cancelled.is_cancelled()
+                };
+                if revoked {
+                    let msg = axum::extract::ws::Message::Text(
+                        r#"{"type":"error","code":"unauthorized"}"#.into(),
+                    );
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(1), client.send(msg))
+                            .await;
                 }
             })
         },
@@ -185,6 +199,7 @@ mod tests {
                 Arc::new(Mock(ctx)),
             )
             .with_service(gate);
+            let gate = app.service::<Gate>().unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(http::serve(
@@ -212,7 +227,9 @@ mod tests {
             );
             let mut same = request();
             same.headers_mut()
-                .insert("cookie", "nex=test".parse().unwrap());
+                .append("cookie", "theme=light".parse().unwrap());
+            same.headers_mut()
+                .append("cookie", "nex=test".parse().unwrap());
             same.headers_mut()
                 .insert("origin", format!("http://{addr}").parse().unwrap());
             let (mut ws, _) = tokio_tungstenite::connect_async(same).await.unwrap();
@@ -220,6 +237,15 @@ mod tests {
                 ws.next().await.unwrap().unwrap().to_text().unwrap(),
                 "ready"
             );
+            gate.permits.revoke(db.wid, "fixture");
+            assert_eq!(
+                ws.next().await.unwrap().unwrap().to_text().unwrap(),
+                r#"{"type":"error","code":"unauthorized"}"#
+            );
+            assert!(matches!(
+                ws.next().await,
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+            ));
             drop(ws);
             stop.cancel();
             server.await.unwrap().unwrap();

@@ -300,3 +300,31 @@ async fn isolated_stream_does_not_replay_after_disconnect() {
     }
     isolated(run).await
 }
+
+#[tokio::test(start_paused = true)]
+async fn burst_preserves_finish_and_stalled_consumer_times_out() {
+    let capacity = Arc::new(tokio::sync::Semaphore::new(MAX_QUEUE));
+    let (audio, mut rx) = audio_queue();
+    for _ in 0..MAX_QUEUE / 2 {
+        assert!(
+            audio
+                .try_send(queued(vec![0, 1], &capacity).unwrap())
+                .is_ok()
+        );
+    }
+    assert_eq!(capacity.available_permits(), 0);
+    assert!(audio.try_send(Input::Finish).is_ok());
+    drop(audio);
+    let mut seen = 0;
+    while let Some(input) = rx.recv().await {
+        match input {
+            Input::Audio(sample, _) => seen += sample.len(),
+            Input::Finish => assert_eq!(seen, MAX_QUEUE),
+        }
+    }
+    assert_eq!(seen, MAX_QUEUE);
+    assert_eq!(capacity.available_permits(), MAX_QUEUE);
+    let (events, _stalled) = mpsc::channel(1);
+    emit(&events, Event::Ready).await.unwrap();
+    assert_eq!(emit(&events, Event::Ready).await, Err(CoreError::Timeout));
+}

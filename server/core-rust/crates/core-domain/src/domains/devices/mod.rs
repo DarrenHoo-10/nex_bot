@@ -15,6 +15,9 @@ pub struct Owner {
 }
 #[derive(Default)]
 pub struct Login {
+    /// D02 vouches for an owner login with a verified native Bearer credential.
+    /// Never infer this from a forwarded Authorization header.
+    pub phone_grant_allowed: bool,
     pub client: Option<String>,
     pub machine: Option<String>,
     pub platform: Option<String>,
@@ -80,6 +83,27 @@ impl Operation {
         }
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptReview {
+    pub device: String,
+    pub call: String,
+    pub argument_hash: String,
+    pub wire_hash: Option<String>,
+    pub source_cut: Uuid,
+    pub source_epoch: i64,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    NotExecuted,
+    Stopped,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptStatus {
+    Settled,
+    Duplicate,
+    NeedsReview,
+}
+
 pub struct ReceiptProof<'a> {
     pub id: &'a str,
     pub device: &'a str,
@@ -99,8 +123,20 @@ pub trait Runtime<W>: Send + Sync {
         proof: &'a ReceiptProof<'a>,
         masked: &'a Value,
     ) -> Pending<'a, bool>;
+    /// D08 closes the corresponding unknown tool without applying its
+    /// untrusted response. A reviewed device call can never be reissued.
+    fn reviewed<'a>(
+        &'a self,
+        tx: &'a mut W,
+        review: &'a ReceiptReview,
+        decision: Resolution,
+    ) -> Pending<'a, ()>;
     fn unknown<'a>(&'a self, tx: &'a mut W, ids: &'a [String]) -> Pending<'a, ()>;
     fn retired<'a>(&'a self, tx: &'a mut W, proof: &'a ReceiptProof<'a>) -> Pending<'a, bool>;
+}
+pub trait FinanceSessions<R>: Send + Sync {
+    /// D21 checks the authoritative session binding under the caller's scope.
+    fn has_session<'a>(&'a self, tx: &'a mut R, id: &'a str) -> Pending<'a, bool>;
 }
 /// D02 enforces session/Origin and authenticates local host access before
 /// returning facts. No peer-supplied forwarding header conveys a local grant.
@@ -131,7 +167,29 @@ pub trait Views<R>: Send + Sync {
         start: f64,
         seq: f64,
     ) -> Pending<'a, Value>;
-    fn wakeable<'a>(&'a self, read: &'a mut R, device: &'a str) -> Pending<'a, bool>;
+}
+
+/// D22 resolves active owner links in one scoped read, enforces lease/cooldown
+/// policy and sends a single hold request under the supplied outbox key.
+/// Never infer liveness from the HTTP acknowledgement. Only DCP proves that.
+pub trait WakePort<R>: Send + Sync {
+    fn info<'a>(
+        &'a self,
+        read: &'a mut R,
+        devices: &'a [String],
+    ) -> Pending<'a, std::collections::HashMap<String, core_wire::domains::devices::WakeInfo>>;
+    fn request<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        key: &'a str,
+        device: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, WakeAck>;
+}
+pub enum WakeAck {
+    Accepted,
+    /// A definite negative acknowledgement with public, masked detail.
+    Rejected(String),
 }
 pub struct Release {
     pub version: String,
@@ -149,10 +207,6 @@ pub trait Updates: Send + Sync {
     ) -> Pending<'a, Option<Release>>;
 }
 pub enum Auxiliary {
-    Wake {
-        device: String,
-        wait_ms: u64,
-    },
     Rename {
         session: Option<String>,
         machine: Option<String>,
@@ -168,15 +222,27 @@ pub enum Auxiliary {
     Bootstrap {
         device: String,
     },
-    Paired {
+    /// D02 applies this snapshot atomically, keyed by workspace + device.
+    /// Ignore older versions even if a delayed registration follows revocation.
+    Directory {
         device: String,
-        digest: String,
-    },
-    Revoked {
-        device: String,
+        version: i64,
+        name: String,
+        session: Option<String>,
+        machine: Option<String>,
+        // None removes the device from the routing index.
+        digest: Option<String>,
     },
 }
 pub trait AuxiliaryPort: Send + Sync {
+    /// Read the directory's durable receipt for this effect key. False requires
+    /// proof of non-execution. Inconclusive lookups must return an error.
+    fn directory_applied<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        key: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, bool>;
     fn perform<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,

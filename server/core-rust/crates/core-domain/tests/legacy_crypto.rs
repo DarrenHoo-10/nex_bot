@@ -191,3 +191,35 @@ fn old_node_decrypts_fresh_rust_frames_and_encrypts_them_back() {
         assert!(cipher.decrypt(&reply).unwrap().as_str() == case.text);
     }
 }
+
+#[test]
+fn json_frame_fits_escaped_utf8_and_rejects_length_changes() {
+    use std::cell::Cell;
+
+    let cipher = WorkspaceCipher::from_root(&ROOT, Some(DIRECTORY)).unwrap();
+    let value = serde_json::json!({"text": "中文\n\u{0}\"🗝".repeat(8192), "empty": []});
+    let frame = cipher.encrypt_json(&value).unwrap();
+    let expected = serde_json::to_vec(&value).unwrap();
+    assert_eq!(
+        STANDARD.decode(&frame).unwrap().len(),
+        12 + expected.len() + 16
+    );
+    assert!(cipher.decrypt(&frame).unwrap().as_bytes() == expected);
+    assert!(cipher.decrypt_json::<Value>(&frame).unwrap() == value);
+
+    // A stateful serializer must not grow the buffer or leave padding.
+    struct Changing(Cell<bool>);
+    impl Serialize for Changing {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let long = self.0.get();
+            self.0.set(!long);
+            serializer.serialize_str(if long { "longer" } else { "x" })
+        }
+    }
+    for long_first in [true, false] {
+        assert!(matches!(
+            cipher.encrypt_json(&Changing(Cell::new(long_first))),
+            Err(CoreError::Internal)
+        ));
+    }
+}
