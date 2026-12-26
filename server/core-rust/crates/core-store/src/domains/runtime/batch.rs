@@ -1,25 +1,16 @@
 use super::*;
 
 impl PgWrite {
-    /// A savepoint isolates row and hook failures. Transaction/connection
-    /// failures still escape, including a failed rollback or retry write.
-    pub(super) async fn begin_item(&mut self) -> Result<()> {
-        exec!(self, "SAVEPOINT runtime_item");
-        Ok(())
-    }
-
-    pub(super) async fn end_item(
+    /// Only a rolled-back item can be deferred. Losing the fence or failing
+    /// to restore the transaction must abort the whole batch.
+    pub(super) async fn finish_runtime_item(
         &mut self,
         kind: &str,
         key: &str,
         at: i64,
         result: Result<bool>,
     ) -> Result<bool> {
-        if result.is_err() {
-            exec!(self, "ROLLBACK TO SAVEPOINT runtime_item");
-        }
-        exec!(self, "RELEASE SAVEPOINT runtime_item");
-        let reason = match result {
+        let reason = match self.end_item(result).await? {
             Ok(true) => {
                 exec!(
                     self,
@@ -32,7 +23,6 @@ impl PgWrite {
             Ok(false) => "in_use",
             Err(CoreError::Conflict) => "conflict",
             Err(CoreError::Busy) => "busy",
-            Err(CoreError::StaleFence) => "stale",
             Err(CoreError::Timeout) => "timeout",
             Err(CoreError::MissingService) => "unavailable",
             Err(CoreError::Invalid) => "invalid",

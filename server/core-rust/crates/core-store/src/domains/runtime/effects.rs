@@ -1,7 +1,17 @@
 use super::*;
 use crate::postgres::Decision;
 
-type Expiring = (String, String, String, String, String, String, String, i64);
+type Expiring = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+);
 
 pub enum Reply {
     Result(ToolResult),
@@ -544,19 +554,31 @@ impl PgWrite {
     }
 
     pub async fn prune_calls(&mut self, ports: &Ports, at: i64) -> Result<usize> {
+        self.lock_workflow().await?;
+        if self.batch_full() {
+            self.notify_on_commit("runtime.prune");
+            return Ok(0);
+        }
         let due:Vec<Expiring>=rows!(self,"SELECT c.id,c.task_id,c.runtime_session_id,c.assistant_entry_id,c.provider_tool_call_id,
-             c.tool_name,c.status,t.ended_at FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
+             c.tool_name,c.status,t.ended_at,c.retention_stage FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
              WHERE c.retention_stage<2 AND c.created_at<=$1 AND t.ended_at<=CASE WHEN c.retention_stage=0 THEN $1 ELSE $2 END
              AND c.status IN ('succeeded','failed','rejected','cancelled') AND NOT EXISTS(SELECT FROM app.pending_tool p WHERE p.call_id=c.id)
              AND NOT EXISTS(SELECT FROM app.runtime_deliveries d WHERE d.tool_call_id=c.id AND d.status='pending')
              AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='prune' AND b.item=c.id AND b.next_ms>$3)
              ORDER BY c.created_at,c.legacy_seq LIMIT 64 FOR UPDATE OF c SKIP LOCKED",at-7*DAY,at-30*DAY,at);
-        let full = due.len() == 64;
+        let mut full = due.len() == 64;
         let mut count = 0;
         for item in due {
+            if self.batch_full() {
+                full = true;
+                break;
+            }
             self.begin_item().await?;
             let result = self.prune_item(ports, at, &item).await;
-            if self.end_item("prune", &item.0, at, result).await? {
+            if self
+                .finish_runtime_item("prune", &item.0, at, result)
+                .await?
+            {
                 count += 1;
             }
         }
@@ -567,7 +589,7 @@ impl PgWrite {
     }
 
     async fn prune_item(&mut self, ports: &Ports, at: i64, item: &Expiring) -> Result<bool> {
-        let (call, task, runtime, entry, provider, tool, status, ended) = item;
+        let (call, task, runtime, entry, provider, tool, status, ended, stage) = item;
         let Retention::Eligible {
             settled_ms,
             receipt_key,
@@ -576,7 +598,9 @@ impl PgWrite {
             return Ok(false);
         };
         let since = at - (*ended).max(settled_ms);
-        if since < 7 * DAY {
+        // A late receipt can postpone retirement even after the task is
+        // 30 days old. Back off instead of reclaiming the same first page.
+        if since < 7 * DAY || (*stage == 1 && since < 30 * DAY) {
             return Ok(false);
         }
         let retire = since >= 30 * DAY;

@@ -220,7 +220,7 @@ impl Dependencies<PgWrite> for Fake {
     fn retention<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, Retention> {
         Box::pin(async move {
             Ok(Retention::Eligible {
-                settled_ms: 0,
+                settled_ms: if id.starts_with("late-") { 10 * DAY } else { 0 },
                 receipt_key: None,
             })
         })
@@ -1386,3 +1386,5 @@ mod registration;
 mod wake;
 
 mod masking;
+
+mod batch;

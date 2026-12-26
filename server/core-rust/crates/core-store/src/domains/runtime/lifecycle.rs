@@ -44,6 +44,11 @@ impl PgWrite {
     /// Read first, then take the normal inbox > lease > task lock sequence.
     pub async fn reap_expired_runs(&mut self, ports: &Ports) -> Result<bool> {
         self.lock_workflow().await?;
+        if self.batch_full() {
+            return Ok(true);
+        }
+        // Cancellation revokes the generation before releasing the lease.
+        // Leave those leases to drain_stops, not the live-run fence check.
         type Expired = (
             String,
             i64,
@@ -56,10 +61,16 @@ impl PgWrite {
         );
         let expired:Vec<Expired>=rows!(self,"SELECT l.run_id,l.generation,l.task_id,c.bot_id,l.conversation_id,l.runtime_id,l.deadline_ms,l.through
           FROM app.run_lease l JOIN app.conversations c ON c.id=l.conversation_id WHERE l.owner_epoch=$1 AND l.deadline_ms<=$2
+          AND c.status='open' AND (
+             (l.task_id IS NULL AND EXISTS(SELECT FROM app.maintenance_runs WHERE id=l.run_id AND status='active'))
+             OR EXISTS(SELECT FROM app.tasks t WHERE t.id=l.task_id AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL))
           AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='expire' AND b.item=l.run_id AND b.next_ms>$2)
           ORDER BY c.bot_id,l.conversation_id LIMIT 8",number(self.fence().epoch())?,now());
         let full = expired.len() == 8;
         for (id, generation, task, bot, conversation, runtime, deadline, through) in expired {
+            if self.batch_full() {
+                return Ok(true);
+            }
             let run = Run {
                 id,
                 generation,
@@ -72,7 +83,7 @@ impl PgWrite {
             };
             self.begin_item().await?;
             let result = self.interrupt_run(&run, RunOutcome::Cancelled, ports).await;
-            self.end_item("expire", &run.id, now(), result.map(|_| true))
+            self.finish_runtime_item("expire", &run.id, now(), result.map(|_| true))
                 .await?;
         }
         Ok(full)
@@ -82,19 +93,27 @@ impl PgWrite {
     /// result cannot match the generation increment performed by D07.
     pub async fn drain_stops(&mut self, ports: &Ports) -> Result<u64> {
         self.lock_workflow().await?;
+        if self.batch_full() {
+            return Ok(0);
+        }
         let jobs: Vec<(String,)> = rows!(
             self,
             "SELECT t.id FROM app.tasks t WHERE t.status='cancelling' AND t.ended_at IS NULL
                AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='stop' AND b.item=t.id AND b.next_ms>$1)
                ORDER BY t.created_at,t.legacy_seq LIMIT 32 FOR UPDATE SKIP LOCKED",now()
         );
+        let mut attempted = 0;
         for (task,) in &jobs {
+            if self.batch_full() {
+                break;
+            }
             self.begin_item().await?;
             let result = self.finalize_stop(task, ports).await;
-            self.end_item("stop", task, now(), result.map(|_| true))
+            self.finish_runtime_item("stop", task, now(), result.map(|_| true))
                 .await?;
+            attempted += 1;
         }
-        Ok(jobs.len() as u64)
+        Ok(attempted)
     }
     async fn finalize_stop(&mut self, task: &str, ports: &Ports) -> Result<()> {
         exec!(
@@ -136,16 +155,18 @@ impl PgWrite {
     pub async fn recover_runs(&mut self, ports: &Ports) -> Result<()> {
         self.lock_workflow().await?;
         self.recover_effects().await?;
-        self.drain_stops(ports).await?;
         let at = now();
         exec!(
             self,
             "UPDATE app.model_invocations SET status='unknown',finished_at=$1 WHERE status='in_flight'",
             at
         );
+        // A cancelled generation is already fenced. Only the bounded stop
+        // batch below may touch its run and lease, even during recovery.
         exec!(
             self,
-            "UPDATE app.task_runs SET status='interrupted',ended_at=$1 WHERE ended_at IS NULL",
+            "UPDATE app.task_runs r SET status='interrupted',ended_at=$1 WHERE r.ended_at IS NULL
+             AND NOT EXISTS(SELECT FROM app.tasks t WHERE t.id=r.task_id AND t.status='cancelling')",
             at
         );
         exec!(
@@ -153,7 +174,11 @@ impl PgWrite {
             "UPDATE app.maintenance_runs SET status='interrupted',ended_at=$1 WHERE status='active'",
             at
         );
-        exec!(self, "DELETE FROM app.run_lease");
+        exec!(
+            self,
+            "DELETE FROM app.run_lease l WHERE NOT EXISTS(
+             SELECT FROM app.tasks t WHERE t.id=l.task_id AND t.status='cancelling')"
+        );
         exec!(
             self,
             "UPDATE app.tool_calls SET status='unknown',version=version+1 WHERE status='executing'"
@@ -163,7 +188,7 @@ impl PgWrite {
            run_generation=greatest(run_generation,coalesce((SELECT run_no FROM app.task_runs WHERE task_id=t.id ORDER BY run_no DESC LIMIT 1),0))+1,
            version=version+1 WHERE status IN ('running','paused','queued')");
         exec!(self,"INSERT INTO app.chat_dispatch(wid,task_id,selection,due_ms) SELECT wid,id,'{}',$1 FROM app.tasks
-             WHERE ended_at IS NULL ON CONFLICT(wid,task_id) DO UPDATE SET stream_text=''",at);
+             WHERE ended_at IS NULL AND status<>'cancelling' ON CONFLICT(wid,task_id) DO UPDATE SET stream_text=''",at);
         // A migrated workspace has no due rows yet. Re-arm idle owner
         // sessions in the same order as the old startup timer, without
         // fetching any event payloads or overriding an existing backoff.
@@ -179,6 +204,7 @@ impl PgWrite {
           AND NOT EXISTS(SELECT FROM app.agent_topic_children WHERE conversation_id=c.id)
           AND NOT EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
          ON CONFLICT DO NOTHING",at);
+        self.drain_stops(ports).await?;
         self.notify_on_commit(MAINTAIN);
         self.notify_on_commit(DISPATCH);
         self.notify_on_commit(TOOLS);
