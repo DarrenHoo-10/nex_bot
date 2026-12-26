@@ -473,3 +473,36 @@ async fn sparse_approval_history_retains_the_last_hundred_requests() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn latest_approval_uses_index_on_ten_thousand_rows() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        for first in (1..=10000).step_by(500) {
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
+            SELECT app.current_wid(),n::text,'call'||(n%500),'personal','local-owner',repeat('a',64),1,'expired',n,n+1
+            FROM generate_series({first},{})n",first+499)).await;
+            store.renew(&ctx, &f).await.expect("renew");
+        }
+        sqlx::query("ANALYZE app.approvals")
+            .execute(&db.admin)
+            .await
+            .expect("stats");
+        let mut tx = store.read(&ctx).await.expect("read");
+        let plan: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN (COSTS OFF) SELECT id,argument_hash,bot_policy_version FROM app.approvals
+            WHERE wid=$1 AND tool_call_id=$2 ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
+        )
+        .bind(db.wid)
+        .bind("call1")
+        .fetch_all(tx.connection())
+        .await
+        .expect("plan");
+        println!("{plan:?}");
+        assert!(plan.join(" ").contains("approval_call_latest"));
+    }
+    isolated(scenario).await;
+}
