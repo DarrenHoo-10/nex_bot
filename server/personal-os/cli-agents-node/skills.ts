@@ -90,3 +90,18 @@ export async function claudeSkills(configDir: string, cwd: string, includeComman
     ...(commands.size && { commands: [...commands.values()] }),
   };
 }
+
+export async function piSkills(dir: string, cwd: string) {
+  const skills = new Map<string, SkillOption>(), commands = new Map<string, SkillOption>();
+  for (const base of [path.join(cwd, ".pi"), path.join(cwd, ".agents"), dir]) {
+    await readCommands(path.join(base, "prompts"), "", commands);
+    const root = path.join(base, "skills");
+    for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
+      if (skills.size >= SKILL_LIMIT) break;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const row = await skillRow(path.join(root, entry.name, "SKILL.md"), "skill:");
+      if (row && !skills.has(row.name)) skills.set(row.name, row);
+    }
+  }
+  return { skills: [...skills.values()], commands: [...commands.values()] };
+}

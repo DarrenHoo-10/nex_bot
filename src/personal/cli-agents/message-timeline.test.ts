@@ -230,4 +230,107 @@ describe("NexAgent MessageTimeline", () => {
       clearLocalCache();
     }
   });
+
+  it("highlights the latest visible turn while following the tail and jumps without calling scrollIntoView", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
+    let nextFrameId = 1;
+    const frames = new Map<number, FrameRequestCallback>();
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      frames.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { frames.delete(id); });
+    const flushRaf = async () => {
+      await act(async () => {
+        const queued = [...frames.values()];
+        frames.clear();
+        for (const cb of queued) cb(performance.now());
+      });
+    };
+    const rect = (top: number, height = 40): DOMRect =>
+      ({ top, left: 0, right: 300, bottom: top + height, width: 300, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+
+    let socket!: SocketLike & { open(): void; push(message: unknown): void };
+    const stream = new CliStream({
+      url: "ws://localhost/test",
+      createSocket: () => {
+        socket = {
+          binaryType: "blob",
+          readyState: 0,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send() {},
+          close() {},
+          open() { this.readyState = 1; this.onopen?.({}); },
+          push(message: unknown) { this.onmessage?.({ data: JSON.stringify(message) }); },
+        };
+        return socket;
+      },
+    });
+    const scrollIntoViewSpy = vi.spyOn(Element.prototype, "scrollIntoView");
+
+    try {
+      stream.start();
+      await act(async () => {
+        root.render(createElement(TranscriptView, {
+          stream,
+          sessionKey: SESSION_KEY,
+          engine: "codex",
+          onNotes: () => {},
+        }));
+      });
+      await act(async () => {
+        socket.open();
+        socket.push({
+          type: "items",
+          key: SESSION_KEY,
+          reset: true,
+          items: [
+            userItem("u1", 1000, "上一个问题"),
+            { id: "a1", kind: "assistant", ts: 1200, text: "上一次回复", replyPhase: "final" },
+            userItem("u2", 2000, "怎么样了"),
+            { id: "a2", kind: "assistant", ts: 2200, text: "最新回复内容", replyPhase: "final" },
+          ],
+        });
+      });
+
+      const scroller = container.querySelector<HTMLElement>("[data-testid=cli-transcript]")!;
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 600 });
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 1200 });
+      scroller.scrollTop = 600;
+      scroller.getBoundingClientRect = () => rect(0, 600);
+      const scrollToSpy = vi.fn();
+      scroller.scrollTo = scrollToSpy as HTMLElement["scrollTo"];
+
+      // Latest user message sits in the lower half of the viewport (below the top 140px threshold)
+      // while the transcript is following the bottom: the last dot should still be active.
+      const u1 = container.querySelector<HTMLElement>('[data-turn-id="u1"]')!;
+      const u2 = container.querySelector<HTMLElement>('[data-turn-id="u2"]')!;
+      u1.getBoundingClientRect = () => rect(40);
+      u2.getBoundingClientRect = () => rect(340);
+
+      await flushRaf();
+      const dots = container.querySelectorAll<HTMLButtonElement>(".na-timeline-dot-btn");
+      expect(dots).toHaveLength(2);
+      expect(dots[1]?.dataset.active).toBe("1");
+
+      // Clicking the last dot scrolls only the transcript scroller and never calls scrollIntoView.
+      await act(async () => { dots[1]!.click(); });
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+      expect(scrollToSpy).toHaveBeenCalled();
+
+      // Clicking the first dot scrolls only the transcript scroller to its clamped top.
+      scrollToSpy.mockClear();
+      u1.getBoundingClientRect = () => rect(-200);
+      await act(async () => { dots[0]!.click(); });
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+      expect(scrollToSpy).toHaveBeenCalledWith({ top: 400, behavior: "smooth" });
+    } finally {
+      scrollIntoViewSpy.mockRestore();
+      stream.stop();
+    }
+  });
 });

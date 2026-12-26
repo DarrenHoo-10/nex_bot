@@ -57,6 +57,20 @@ body.login-host { margin: 0; font-family: "Inter", -apple-system, BlinkMacSystem
 .login-screen .login-error { color: #dc2626; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; margin: 16px 0 0; }
 .login-screen .login-error:empty { display: none; }
 .login-screen .login-registration-notice { margin: 12px 0 0; font-size: 13px; line-height: 1.7; color: var(--login-muted); text-align: center; }
+main.login-screen.registration-complete { align-items: center; padding-block: 24px; }
+.registration-complete .login-card { grid-template-columns: minmax(0, 1fr); text-align: center; }
+.registration-complete .login-card > :is(.registration-mark, picture) { position: relative; justify-self: center; margin-bottom: 16px; }
+.registration-complete .login-card :is(.mark, .nex-brand-mark) { width: 60px; height: 60px; }
+.registration-complete .login-card > :is(.registration-mark, picture)::after {
+  content: ""; position: absolute; bottom: -1px; right: -1px; width: 22px; height: 22px;
+  border: 2px solid var(--login-card); border-radius: 50%; background: var(--login-blue);
+}
+.registration-complete .login-card > :is(.registration-mark, picture)::before {
+  content: ""; position: absolute; z-index: 1; bottom: 7px; right: 5px; width: 10px; height: 5px;
+  border: solid white; border-width: 0 0 2px 2px; transform: rotate(-45deg);
+}
+.registration-complete .login-card > h1 { margin-bottom: 0; }
+.registration-complete .login-card .primary { margin: 26px 0 14px; }
 body.login-host:not(.ready) { visibility: hidden; }
 .login-screen [hidden] { display: none !important; }
 .login-screen #retry { border: 1px solid var(--login-input-border); border-radius: 12px; padding: 10px 14px; background: var(--login-card); color: var(--login-blue); font-weight: 500; }

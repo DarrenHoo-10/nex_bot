@@ -1470,11 +1470,11 @@ struct AgentRevisionTarget: Equatable {
 
 private extension CliSession {
     var managedProtocol: Bool {
-        (engine == .agy && sendVia == "acp") || (engine == .zcode && sendVia == "host" && liveIn == .background)
+        (engine == .pi && sendVia == "rpc" && liveIn == .background) || (engine == .agy && sendVia == "acp") || (engine == .zcode && sendVia == "host" && liveIn == .background)
     }
     /// External idle `agy` / `zcode` session without a host-only route; can be resumed into a managed process on send.
     var canTakeOverProtocol: Bool {
-        (engine == .agy && sendVia != "acp") || (engine == .zcode && sendVia == nil)
+        (engine == .agy && sendVia != "acp") || ((engine == .pi || engine == .zcode) && sendVia == nil)
     }
 }
 
@@ -2341,7 +2341,7 @@ struct AgentSessionDetail: View {
     #endif
 
     private func canMaterializeTerminal(_ session: CliSession) -> Bool {
-        session.online && model.workbenchMeta(for: session.key)?.hasPendingHandoff == true && session.engine != .agy && session.engine != .zcode
+        session.online && model.workbenchMeta(for: session.key)?.hasPendingHandoff == true && session.engine != .pi && session.engine != .agy && session.engine != .zcode
     }
 
     private func consumePendingTerminal() {
@@ -7879,7 +7879,7 @@ private struct AgentComposer: View {
     private var effectiveChosenModel: String {
         hydratedKey == session.key ? chosenModel : (AgentDrafts.savedModel(for: session.key, launchedFrom: model.launchedFrom[session.key]) ?? chosenModel)
     }
-    private var isDynamicCatalogEngine: Bool { session.engine == .agy || session.engine == .zcode }
+    private var isDynamicCatalogEngine: Bool { session.engine == .pi || session.engine == .agy || session.engine == .zcode }
     private var isDynamicChosenModelConfirmedUnavailable: Bool {
         let modelId = effectiveChosenModel
         guard isDynamicCatalogEngine, !modelId.isEmpty else { return false }
@@ -7931,7 +7931,7 @@ private struct AgentComposer: View {
     private func offeredEfforts(for modelId: String) -> [String] {
         let effectiveModel = modelId.isEmpty ? fallbackModel : modelId
         let explicit = activeCatalog.models.first { $0.id == effectiveModel }?.efforts
-        if session.engine == .agy || session.engine == .zcode {
+        if session.engine == .pi || session.engine == .agy || session.engine == .zcode {
             return explicit ?? []
         }
         if let explicit, !explicit.isEmpty { return explicit }
@@ -7950,7 +7950,7 @@ private struct AgentComposer: View {
         if nextOffered.isEmpty {
             effort = nil
             AgentDrafts.efforts[canonicalSessionKey] = nil
-        } else if session.engine == .agy || session.engine == .zcode {
+        } else if session.engine == .pi || session.engine == .agy || session.engine == .zcode {
             if !nextModel.isEmpty {
                 let current = (effectiveEffort?.isEmpty == false ? effectiveEffort : nil)
                     ?? (session.effort?.isEmpty == false ? session.effort : nil)
@@ -7968,7 +7968,7 @@ private struct AgentComposer: View {
             AgentDrafts.efforts[canonicalSessionKey] = calibrated
         }
     }
-    private var effortLevels: [String] { session.engine == .agy || session.engine == .zcode ? offered : CliLaunches.reasoningLevels }
+    private var effortLevels: [String] { session.engine == .pi || session.engine == .agy || session.engine == .zcode ? offered : CliLaunches.reasoningLevels }
     private var selectedEffort: String {
         if isDynamicCatalogEngine {
             return CliLaunches.dynamicSessionEffort(
@@ -9580,7 +9580,7 @@ private struct AgentComposer: View {
     }
 
     private var modelChipBlocked: Bool {
-        (session.engine == .agy || session.engine == .zcode) && session.state != .stopped && !canConfigureProtocol
+        (session.engine == .pi || session.engine == .agy || session.engine == .zcode) && session.state != .stopped && !canConfigureProtocol
     }
 
     private var modelChipBlockedNote: String {

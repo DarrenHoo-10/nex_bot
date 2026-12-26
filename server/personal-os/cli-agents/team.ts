@@ -20,6 +20,7 @@ import {
   isCliEffort,
   isCliEngine,
   isCliModel,
+  isExternalCliSession,
   isSafeCliArg,
   parseCliKey,
   utf8ByteLength,
@@ -194,7 +195,12 @@ const ENGINE_DISPLAY: Record<CliEngine, string> = {
   codex: "Codex",
   agy: "AGY",
   zcode: "ZCode",
+  pi: "Pi",
 };
+
+function usesDirectProtocol(session: CliSessionView): boolean {
+  return session.engine === "pi" || session.sendVia === "rpc" || session.engine === "agy" || session.sendVia === "acp";
+}
 
 function formatModelEntry(model: CliModelOption): string {
   const label = model.label && model.label.trim() && model.label.trim().toLowerCase() !== model.id.toLowerCase()
@@ -1754,6 +1760,7 @@ export class CliAgentTeamScheduler {
     return (
       session.liveIn === "nexbot" ||
       (session.engine === "agy" && session.sendVia === "acp" && session.liveIn === "background") ||
+      (session.engine === "pi" && session.sendVia === "rpc" && session.liveIn === "background") ||
       (session.engine === "zcode" && session.sendVia === "host" && session.liveIn === "background")
     );
   }
@@ -1786,7 +1793,8 @@ export class CliAgentTeamScheduler {
       session.sendVia === "inbox" ||
       session.sendVia === "daemon" ||
       session.sendVia === "host" ||
-      session.sendVia === "acp"
+      session.sendVia === "acp" ||
+      session.sendVia === "rpc"
     );
   }
 
@@ -2441,7 +2449,7 @@ export class CliAgentTeamScheduler {
     let targets: CliEngine[];
     if (rawEngine) {
       if (!isCliEngine(rawEngine) || !(SUPPORTED_TEAM_ENGINES as readonly string[]).includes(rawEngine)) {
-        return { ok: false, error: `不支持的 Agent：${rawEngine}。可用：claude, codex, agy` };
+        return { ok: false, error: `不支持的 Agent：${rawEngine}。可用：claude, codex, agy, pi` };
       }
       const checked = validateTargetEngine(target, cap, rawEngine, current.enabledEngines, ENGINE_DISPLAY[rawEngine]);
       if (!checked.ok) return { ok: false, error: checked.error };
@@ -2633,7 +2641,7 @@ export class CliAgentTeamScheduler {
 
     const rawEngine = asStr(args.agent ?? args.engine, 32).trim().toLowerCase();
     if (!isCliEngine(rawEngine) || !(SUPPORTED_TEAM_ENGINES as readonly string[]).includes(rawEngine)) {
-      return { ok: false, error: `不支持的 Agent：${rawEngine || "(空)"}。可用：claude, codex, agy` };
+      return { ok: false, error: `不支持的 Agent：${rawEngine || "(空)"}。可用：claude, codex, agy, pi` };
     }
     const engine = rawEngine;
     if (!settings.enabledEngines.includes(engine)) return { ok: false, error: `${ENGINE_DISPLAY[engine]} 已在协作设置中停用` };
@@ -6696,8 +6704,8 @@ export class CliAgentTeamScheduler {
   }
 
   private supportsStructuredChannel(session: CliSessionView, isLead: boolean, workerRow?: Row): boolean {
-    if (session.sendVia === "acp" || session.sendVia === "host") return true;
-    if (session.engine === "agy" && session.liveIn === "background") return true;
+    if (session.sendVia === "acp" || session.sendVia === "rpc" || session.sendVia === "host") return true;
+    if ((session.engine === "agy" || session.engine === "pi") && session.liveIn === "background") return true;
     if (session.engine === "codex" && (session.sendVia === "daemon" || session.sendVia === "inbox" || session.liveIn === "nexbot")) return true;
     if (session.engine === "claude") {
       // External inbox sessions, OR managed Claude sessions running in full mode (Phase 0 verified direct inbox delivery)
@@ -6725,8 +6733,7 @@ export class CliAgentTeamScheduler {
     // First task to a worker (design §7.5)
     if (!isLead && type === "task") {
       const canSendStructuredTask =
-        session.engine === "agy" ||
-        session.sendVia === "acp" ||
+        usesDirectProtocol(session) ||
         session.sendVia === "inbox" ||
         session.sendVia === "daemon";
       if (canSendStructuredTask) {
@@ -6770,7 +6777,7 @@ export class CliAgentTeamScheduler {
           "",
           body,
         ].filter(Boolean).join("\n"));
-        const maxBytes = session.engine === "agy" || session.sendVia === "acp" ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
+        const maxBytes = usesDirectProtocol(session) ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
         const fullText = buildTeamEnvelope(cardMeta, fullBody);
         // Never exceed the channel send limit; oversized tasks stay in the ledger for `nex task`
         // while keeping the compact card envelope so clients still render a rich dispatch card with summary.
@@ -6889,7 +6896,7 @@ export class CliAgentTeamScheduler {
             : "";
       const bodyWithDetails = leadExtra.length ? `${body}\n\n${leadExtra.join("\n")}` : body;
       const fullText = buildTeamEnvelope(cardMeta, `[NexAgent team] From ${senderLabel} · ${type} · ${String(first.subject)}\n\n${bodyWithDetails}${footer}`);
-      const maxBytes = session.engine === "agy" || session.sendVia === "acp" ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
+      const maxBytes = usesDirectProtocol(session) ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
       if (utf8ByteLength(fullText) <= maxBytes) {
         return { text: fullText, coalesceAll: false };
       }
@@ -8471,7 +8478,7 @@ export class CliAgentTeamScheduler {
     // run. Close only the managed session, keeping the workbench and transcript.
     if (retire) {
       const session = this.hub.session(sessionKey);
-      if (!session?.online || session.state === "stopped" || (session.liveIn !== "nexbot" && session.sendVia !== "acp")) return;
+      if (!session?.online || session.state === "stopped" || isExternalCliSession(session)) return;
       if (session.state === "idle") {
         try {
           if ((await this.hub.stopSession(actor, sessionKey)).stopped) return;

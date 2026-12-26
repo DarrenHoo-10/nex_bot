@@ -9,7 +9,7 @@
 import os from "node:os";
 import path from "node:path";
 import {
-  cliRef,
+  cliRef, parseCliRef,
   type CliEngine,
   type CliErrorCode,
   type CliLaunchOptions,
@@ -26,6 +26,7 @@ import type { SessionDiscovery } from "./discovery.ts";
 import { harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
 import { InboxError, sendToInbox } from "./inbox.ts";
 import { validateCwd } from "./launch.ts";
+import type { PiRuntime } from "./pi.ts";
 import { claudeSkills } from "./skills.ts";
 import type { ZcodeHostChannel } from "./zcode.ts";
 import type { ZcodeRuntime } from "./zcode-runtime.ts";
@@ -39,6 +40,8 @@ export interface HarnessDriverHost {
   readonly env: NodeJS.ProcessEnv | undefined;
   readonly homedir: string | undefined;
   readonly discovery: SessionDiscovery;
+  readonly pi: PiRuntime;
+  readonly shouldProbePi: boolean;
   readonly agy: AgyRuntime;
   readonly zcode: ZcodeRuntime;
   readonly codexDaemons: CodexDaemons;
@@ -357,6 +360,60 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
     },
   };
 
+  const piDriver: HarnessDriver = {
+    id: "pi",
+    async probe() {
+      if (!host.shouldProbePi) return { available: false, version: null };
+      const probe = await host.probeCli("pi");
+      host.pi.setVersion(probe.version);
+      return probe;
+    },
+    watchSource(_ref, row) { return { chat: { threadId: row.nativeId }, db: host.pi }; },
+    read(_ref, row, before, limit) { return host.pi.page(row.nativeId, { before, limit }); },
+    async start(args, cwd, budget) {
+      const parent = args.forkFrom && parseCliRef(args.forkFrom);
+      if (args.forkFrom && (!parent || parent.engine !== "pi")) throw host.fail("invalid");
+      const id = await host.pi.start(cwd, launchOptionsOf(args, "full"), !!args.team, parent?.nativeId, args.forkAt?.itemId);
+      const ref = cliRef("pi", id);
+      await host.awaitRow(ref, budget - 1000);
+      return { ref, cwd };
+    },
+    async continueSession(args, row) {
+      if (args.accountId) throw host.fail("invalid");
+      await validateCwd(row.cwd, { platform: host.platform, env: host.env });
+      await host.pi.resume(row, launchOptionsOf(args));
+      return { ref: args.ref };
+    },
+    async sendOutside(args, row) {
+      if (!host.pi.hasManagedSession(row.nativeId)) {
+        await validateCwd(row.cwd, { platform: host.platform, env: host.env });
+        await host.pi.resume(row, {});
+      }
+      return host.pi.send(row.nativeId, args.text);
+    },
+    async steer(args, row) {
+      if (row.sendVia !== "rpc") return null;
+      const result = await host.pi.send(row.nativeId, args.text, true);
+      return { accepted: true, started: result.started };
+    },
+    async interruptOutside(_args, row) {
+      return row.sendVia === "rpc" ? host.pi.interrupt(row.nativeId) : null;
+    },
+    async regenerate(request) {
+      if (request.row.sendVia !== "rpc") return null;
+      return host.pi.send(request.row.nativeId, request.guidance, false, request);
+    },
+    compact: (args, row, deadline) => host.pi.compact(row, args.instructions, deadline),
+    models: (_accountId, deadline) => host.pi.models(deadline),
+    skills: (row, cwd) => host.pi.skills(row?.nativeId, cwd),
+    hasRequest: id => host.pi.hasRequest(id),
+    answerRequest: args => host.pi.answer(args),
+    archive: (_ref, row, archived) => host.pi.archiveSession(row.nativeId, archived),
+    deleteSession: (_ref, row) => host.pi.deleteSession(row.nativeId),
+    relink: () => host.pi.relink(),
+    close: () => host.pi.close(),
+  };
+
   const agyDriver: HarnessDriver = {
     id: "agy",
     async skills(session) {
@@ -458,5 +515,6 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
     ["codex", codexDriver],
     ["zcode", zcodeDriver],
     ["agy", agyDriver],
+    ["pi", piDriver],
   ]);
 }

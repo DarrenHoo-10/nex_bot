@@ -63,7 +63,7 @@ node scripts/smoke-personal-workspace.mjs
 | --- | --- | --- |
 | 登录 | [login-light.png](login-light.png) | Web 登录页；与桌面入口共用样式 |
 | 桌面登录 | [login-desktop-light.png](login-desktop-light.png) | 打包客户端的独立登录入口；启动、退出、登录失效后统一使用 |
-| 邀请码注册 | [register-light.png](register-light.png) | 注册入口；空表单截图，无真实账号或邀请码 |
+| 旧版邀请码注册 | [register-light.png](register-light.png) | 用户中心的历史入口，截图为空表单 |
 | 退出确认 | [logout-confirm-light.png](logout-confirm-light.png) | 账号菜单和设置共用的应用内弹窗 |
 | 聊天与右侧工作详情 | [workspace-light.png](workspace-light.png) | 点击联系人，展开助手详情 → 工作 |
 | 聊天深色模式 | [workspace-dark.png](workspace-dark.png) | 账号菜单 → 切换深色模式 |
@@ -119,7 +119,7 @@ node scripts/smoke-personal-workspace.mjs
 - 头像选择器的状态按钮用于预览。聊天中的思考、执行、待确认和完成表情由真实任务状态驱动；左侧联系人在思考、执行工具时也播放对应动画，空闲及等待确认时静止；静态截图不能证明动效，应结合演示验收脚本。
 - 拉取 `main` 后，以本目录截图和源码为准。默认薄客户端仍加载服务端页面，拉取源码本身不会更新正式站点；本机 Windows 使用可选的本地 UI 包。Mac 对照可运行下面的独立验收脚本，正式客户端构建与发布另行处理。
 - Mac 端沿用同一 Web UI；原生标题栏、字体渲染、系统权限和桌面连接页需在 macOS 单独验收。不要据此复制 Windows 系统装饰。
-- 窗口标题统一为 `NexBot`。登录页共用 `electron/client/style.css`，去掉英文标语和说明段落，桌面自动提供设备名。注册入口已接入账号中心 `/register/nexbot`，需要邀请码与邮箱验证码；注册实现位于 `nex_user` 项目。
+- 窗口标题统一为 `NexBot`。Web 与 Windows 登录页共用 `electron/client/style.css`，桌面自动提供设备名。Web 通过 `#register` 打开注册页，Windows、Android、macOS 和 iOS 均在应用内注册。邮箱默认排在左侧，其他方式按 Core 返回的可用列表显示。仅在用户中心要求时显示邀请码输入框。
 - 退出确认在 `src/personal/auth.tsx` 中统一处理，用应用内 dialog 替代系统确认框；桌面退出和失效时直接返回独立登录页，避免先出现 Web 登录表单。
 
 ## 重新生成

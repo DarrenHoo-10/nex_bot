@@ -1240,6 +1240,8 @@ private struct StatsDashboard: View {
             AgentEngineIcon(engine: .codex, tone: .idle, size: 18)
         } else if lower == "agy" || lower == "antigravity" {
             AgentEngineIcon(engine: .agy, tone: .idle, size: 18)
+        } else if lower == "pi" || lower == "pi-coding-agent" {
+            AgentEngineIcon(engine: .pi, tone: .idle, size: 18)
         } else if lower == "zcode" {
             AgentEngineIcon(engine: .zcode, tone: .idle, size: 18)
         } else {

@@ -128,7 +128,8 @@ export async function resolveCli(engine: CliEngine, options: PlatformOptions & {
   const pathValue = envValue(env, "PATH", platform) ?? "";
   const pathExt = isWindows(platform) ? (envValue(env, "PATHEXT", platform) ?? ".COM;.EXE;.BAT;.CMD") : "";
   const home = platform === "darwin" || platform === "linux" ? (envValue(env, "HOME", platform) || os.homedir()) : "";
-  const key = `${platform}\n${engine}\n${pathValue}\n${pathExt}\n${home}`;
+  const npmHome = engine === "pi" && isWindows(platform) ? envValue(env, "APPDATA", platform) : "";
+  const key = `${platform}\n${engine}\n${pathValue}\n${pathExt}\n${home}\n${npmHome ?? ""}`;
   const useCache = options.cache !== false;
   if (useCache && resolveCache.has(key)) return resolveCache.get(key) ?? null;
 
@@ -139,7 +140,9 @@ export async function resolveCli(engine: CliEngine, options: PlatformOptions & {
   const directories = pathValue
     .split(isWindows(platform) ? ";" : ":")
     .map((directory) => directory.trim().replace(/^"(.*)"$/, "$1"))
-    .filter((directory) => directory && path.isAbsolute(directory));
+    .filter((directory) => directory && path.isAbsolute(directory))
+    // A development or packaged Core may prepend its own dependency bin directory.
+    .filter(directory => engine !== "pi" || !/[\\/]node_modules[\\/]\.bin[\\/]*$/i.test(directory));
   // A Mac app does not start from a login shell, so PATH can lack the folders
   // the CLIs install into. They are tried after the PATH entries, never before.
   if (platform === "darwin") {
@@ -355,6 +358,16 @@ const LAUNCH_STRATEGIES = new Map<string, HarnessLaunchStrategy>([
     },
   ],
   [
+    "pi",
+    {
+      windowsExtraDirs(env) {
+        const appData = envValue(env, "APPDATA", "win32");
+        return appData && path.isAbsolute(appData) ? [path.join(appData, "npm")] : [];
+      },
+      modeArgs() { throw new LaunchError("invalid_argument", "Pi requires RPC"); },
+    },
+  ],
+  [
     "zcode",
     {
       modeArgs(mode, ids) {
@@ -522,6 +535,7 @@ export function terminalName(engine: CliEngine, nativeId: string): string {
 const CONFIG_HOME_VARIABLES: Record<CliEngine, { variable: string; fallback: string }> = {
   claude: { variable: "CLAUDE_CONFIG_DIR", fallback: ".claude" },
   codex: { variable: "CODEX_HOME", fallback: ".codex" },
+  pi: { variable: "PI_CODING_AGENT_DIR", fallback: ".pi/agent" },
   zcode: { variable: "ZCODE_CONFIG_DIR", fallback: ".zcode" },
   agy: { variable: "ANTIGRAVITY_CLI_CONFIG_DIR", fallback: ".gemini/antigravity-cli" },
 };

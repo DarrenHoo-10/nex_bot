@@ -12,7 +12,7 @@
 .na-stage .cli-app .glass{backdrop-filter:none;-webkit-backdrop-filter:none;background:var(--na-paper);box-shadow:none;border-radius:0}
 .na-stage .cli-app .contact-sidebar{position:relative;background:var(--na-nav);border:0;padding:0 12px 10px;grid-column:1}
 .na-stage .cli-app .workspace-brand{color:var(--na-ink)}
-.na-stage .cli-app .cli-main{grid-column:2;overflow:hidden}
+.na-stage .cli-app .cli-main{grid-column:2;overflow:clip}
 .na-stage .cli-app .cli-main>header{color:var(--na-ink);display:flex;gap:8px;border:0}
 .na-fixture-label{color:var(--na-muted);font-size:12px}
 .na-stage .cli-app .cli-body{padding:0;gap:0;position:relative;min-width:0}

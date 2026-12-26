@@ -176,7 +176,7 @@ public struct CliTeamRole: Codable, Sendable, Equatable, Identifiable {
     }
 
     public static let limit = 6
-    public static let engines: [CliEngine] = [.claude, .codex, .agy]
+    public static let engines: [CliEngine] = [.claude, .codex, .agy, .pi]
     public static let usual = [CliTeamRole(role: "把关", engine: .claude), .init(role: "实现", engine: .agy), .init(role: "审查", engine: .codex)]
 }
 

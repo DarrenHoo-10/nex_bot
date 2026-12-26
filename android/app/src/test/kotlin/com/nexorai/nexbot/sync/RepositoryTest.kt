@@ -322,6 +322,24 @@ class RepositoryTest {
     // ---- tests -----------------------------------------------------------
 
     @Test
+    fun `email registration validates the chosen Core without starting login or saving a connection`() = runBlocking {
+        val repo = repository()
+        for (bad in listOf("http://public.example.test", origin() + "/workspace", origin() + "?token=bad")) {
+            assertFailsWith<CoreException> { repo.requestRegistrationCode(bad, "new@example.test", null) }
+            assertFailsWith<CoreException> { repo.registerEmail(bad, "林", "new@example.test", "012345", "synthetic", null) }
+        }
+        assertEquals(0, server.requestCount)
+        val initial = repo.state.value
+        fixture.enqueue(json("""{"status":"accepted"}""").setResponseCode(202))
+        fixture.enqueue(json("""{"status":"registered"}""").setResponseCode(201))
+        repo.requestRegistrationCode(origin() + "/", "new@example.test", null)
+        repo.registerEmail(origin(), "林", "new@example.test", "012345", "synthetic", null)
+        assertEquals(2, server.requestCount)
+        assertEquals(initial, repo.state.value)
+        assertNull(store.saved)
+    }
+
+    @Test
     fun `login stores the session and shows the fleet`() = runBlocking {
         fixture.enqueue(json(identityBody()))
         fixture.enqueue(json("""{"transactionId":"tx-1","bindingToken":"bind-1","stepId":"step-1","challenge":"password","expiresAt":0}"""))

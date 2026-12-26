@@ -263,8 +263,168 @@ final class AuthTests: XCTestCase {
         let unsupportedOnly = LoginMethods(["one-time-code"])
         XCTAssertEqual(unsupportedOnly.formModes, [.password])
         XCTAssertEqual(LoginMode.current(nil, unsupportedOnly), .password)
+    }
 
-        XCTAssertEqual(CoreOrigin.registerURL.absoluteString, "https://bot.nexorai.com.cn/#register")
+    @MainActor func testRegistrationPostsOnlyEmailThenCreatesWithoutLogin() async throws {
+        let core = StubCore(), store = InMemoryCredentialStore()
+        core.handle { request in
+            request.path == "/api/auth/register/code"
+                ? .json(["status": "accepted"], status: 202)
+                : .json(["status": "registered"], status: 201)
+        }
+        let model = appModel(core, store: store)
+        await model.start()
+        model.beginRegistration()
+        let draft = try XCTUnwrap(model.registration)
+        draft.displayName = "  小明  "
+        draft.email = "  test@example.com "
+        draft.password = "  password  "
+        draft.invite = "ignored"
+        var prefill: String?
+        let send = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+        XCTAssertNil(model.performRegistration(.sendCode) { _ in XCTFail() })
+        await send.value
+        let deadline = try XCTUnwrap(draft.resendAt)
+        XCTAssertEqual(draft.resendWait(at: deadline.addingTimeInterval(-59.5)), 60)
+        XCTAssertEqual(draft.resendWait(at: deadline), 0)
+        XCTAssertNil(model.performRegistration(.sendCode) { _ in XCTFail() })
+        draft.code = "012345"
+        let create = try XCTUnwrap(model.performRegistration(.createAccount) { prefill = $0 })
+        XCTAssertNil(model.performRegistration(.createAccount) { _ in XCTFail() })
+        await create.value
+        XCTAssertEqual(prefill, "test@example.com")
+        XCTAssertNil(model.registration)
+        XCTAssertEqual(draft.password, ""); XCTAssertEqual(draft.code, ""); XCTAssertEqual(draft.invite, "")
+        XCTAssertEqual(model.phase, .loggedOut(error: nil))
+        XCTAssertNil(model.credential); XCTAssertNil(try store.load())
+        let requests = core.recorded()
+        XCTAssertEqual(requests.map(\.path), ["/api/auth/register/code", "/api/auth/register"])
+        for request in requests {
+            XCTAssertEqual(request.method, "POST"); XCTAssertTrue(request.query.isEmpty)
+            XCTAssertTrue(request.headers.keys.allSatisfy { !["authorization", "cookie"].contains($0.lowercased()) })
+        }
+        XCTAssertEqual(requests.first?.json as? [String: String], ["email": "test@example.com"])
+        XCTAssertEqual(requests.last?.json as? [String: String],
+                       ["email": "test@example.com", "displayName": "小明", "code": "012345", "password": "  password  "])
+    }
+
+    @MainActor func testRegistrationRequiresBothInviteStatusAndCode() async throws {
+        let core = StubCore()
+        let model = appModel(core)
+        await model.start()
+        model.beginRegistration()
+        let draft = try XCTUnwrap(model.registration)
+        draft.email = "test@example.com"
+        draft.displayName = "小明"; draft.password = "password"; draft.code = "123456"
+        for (status, text) in [(409, "该邮箱已注册"), (401, "验证码错误或已过期"), (429, "请稍后重试")] {
+            core.handle { _ in .json(["error": text, "code": status == 409 ? "conflict" : "invite_required"], status: status) }
+            let attempt = try XCTUnwrap(model.performRegistration(.createAccount) { _ in XCTFail() })
+            await attempt.value
+            XCTAssertEqual(draft.error, text)
+            XCTAssertFalse(draft.requiresInvite)
+            XCTAssertEqual(model.phase, .loggedOut(error: nil))
+        }
+        core.handle { _ in .json(["code": "invite_required"], status: 409) }
+        let refused = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+        await refused.value
+        XCTAssertTrue(draft.requiresInvite)
+        XCTAssertNil(core.recorded().last?.json["invite"])
+        XCTAssertNil(model.performRegistration(.sendCode) { _ in XCTFail() })
+        draft.invite = "  ABC  "
+        core.handle { _ in .json(["status": "accepted"], status: 202) }
+        let sent = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+        await sent.value
+        XCTAssertEqual(core.recorded().last?.json["invite"] as? String, "ABC")
+        draft.code = "654321"
+        core.handle { _ in .json(["status": "registered"], status: 201) }
+        let create = try XCTUnwrap(model.performRegistration(.createAccount) { _ in })
+        await create.value
+        XCTAssertEqual(core.recorded().last?.json["invite"] as? String, "ABC")
+        XCTAssertNil(model.registration)
+    }
+
+    @MainActor func testRegistrationRejectsUnexpectedResponseAndUnsafeOrigin() async throws {
+        let core = StubCore()
+        let model = appModel(core)
+        await model.start()
+        model.beginRegistration()
+        let draft = try XCTUnwrap(model.registration)
+        draft.email = "test@example.com"
+        for (status, reply) in [(200, "accepted"), (202, "registered")] {
+            core.handle { _ in .json(["status": reply], status: status) }
+            let send = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+            await send.value
+            XCTAssertNil(draft.resendAt); XCTAssertNotNil(draft.error)
+        }
+        model.origin = "http://public.example.org"
+        model.beginRegistration()
+        let next = try XCTUnwrap(model.registration)
+        next.email = "test@example.com"
+        let invalid = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+        await invalid.value
+        XCTAssertEqual(next.error, "请填写 HTTPS 或私有网络 HTTP 的 Core 根地址")
+    }
+
+    @MainActor func testRegistrationAndSMSHaveIndependentDraftsAndDeadlines() async throws {
+        let core = methodsCore()
+        let model = appModel(core)
+        await model.start()
+        await model.loadLoginMethods()
+        model.beginRegistration()
+        let draft = try XCTUnwrap(model.registration)
+        draft.email = "test@example.com"; draft.displayName = "小明"; draft.password = "password"
+        let sent = await model.sendSMSCode(phone: "13800138000")
+        XCTAssertTrue(sent)
+        let sms = try XCTUnwrap(model.smsLogin)
+        core.handle { _ in .json(["status": "accepted"], status: 202) }
+        let send = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+        await send.value
+        XCTAssertEqual(model.smsLogin, sms)
+        XCTAssertNotNil(draft.resendAt); XCTAssertEqual(draft.displayName, "小明")
+        draft.code = "123456"
+        let rejected = try XCTUnwrap(model.performRegistration(.createAccount) { _ in XCTFail() })
+        await rejected.value
+        XCTAssertNotNil(draft.error)
+        XCTAssertTrue(model.registration === draft)
+        model.cancelRegistration()
+        XCTAssertNil(model.smsLogin); XCTAssertNil(draft.resendAt)
+    }
+
+    @MainActor func testRegistrationResetsOnEmailChangeBackAndCoreChange() async throws {
+        let core = StubCore()
+        let model = appModel(core)
+        await model.start()
+        model.beginRegistration()
+        let draft = try XCTUnwrap(model.registration)
+        draft.email = "test@example.com"
+        core.handle { _ in .json(["status": "accepted"], status: 202) }
+        let sent = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+        await sent.value
+        draft.code = "123456"
+        draft.email = "new@example.com"
+        XCTAssertNil(draft.resendAt); XCTAssertEqual(draft.code, "")
+        let gate = AsyncStream<Void>.makeStream()
+        core.handle { _ in
+            var reply = StubResponse.json(["status": "registered"], status: 201)
+            reply.release = gate.stream
+            return reply
+        }
+        draft.displayName = "小明"; draft.password = "password"; draft.code = "123456"
+        let create = try XCTUnwrap(model.performRegistration(.createAccount) { _ in XCTFail() })
+        await eventually { !core.recorded("/api/auth/register").isEmpty }
+        model.cancelRegistration()
+        model.beginRegistration()
+        let next = try XCTUnwrap(model.registration)
+        next.email = "next@example.com"
+        gate.continuation.finish()
+        await create.value
+        XCTAssertTrue(model.registration === next)
+        XCTAssertEqual(draft.password, ""); XCTAssertEqual(draft.code, "")
+        let pending = try XCTUnwrap(model.performRegistration(.sendCode) { _ in XCTFail() })
+        model.origin = StubCore().origin.string
+        await pending.value
+        XCTAssertNil(model.registration); XCTAssertNil(next.resendAt); XCTAssertNil(next.error)
+        XCTAssertEqual(next.email, "")
     }
 
     func testAppleThroughTheBrowserNeedsBrowserApple() async throws {

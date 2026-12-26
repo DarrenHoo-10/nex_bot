@@ -96,7 +96,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy"];
+const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy", "pi"];
 
 /** Resolves a collaborator's real target device ID.
  * Prefers `worker.sessionKey` for legacy-Core compatibility, falling back to explicit `worker.deviceId`

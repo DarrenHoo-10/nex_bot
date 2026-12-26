@@ -2,7 +2,7 @@
 //
 // Replaces the legacy 200-item text-matching lookback window and blind 40-item `reset: true`
 // polling diff with two deterministic invariants:
-//   1. Persisted unit U (AGY `step_index`, ZCode `message.sequence`; U >= 0) occupies
+//   1. Persisted unit U (Pi active path index, AGY `step_index`, ZCode `message.sequence`; U >= 0) occupies
 //      monotonic `seq` in `[(U + 1) * 1000, (U + 1) * 1000 + 499]`.
 //   2. Ephemeral live overlay turns anchored after `baseUnit` (`>= -1`) occupy
 //      `seq` in `[(baseUnit + 1) * 1000 + 500, (baseUnit + 1) * 1000 + 999]`, strictly
@@ -156,6 +156,8 @@ export function reconcileOverlayTurns<T extends OverlayTurn>(
       const persistedActivity = persistedReply.filter((item) => item.kind === "tool" || item.kind === "thinking").length;
       const graceElapsed = turn.endedAt !== undefined && now - turn.endedAt >= graceMs;
 
+      const errorPersisted = turn.completed && !turn.error && turn.items.some(i => i.kind === "notice" && i.level === "error") &&
+        persistedReply.some(i => i.kind === "notice" && i.level === "error");
       const normalCaughtUp =
         !turn.error &&
         !turn.stopping &&
@@ -172,7 +174,7 @@ export function reconcileOverlayTurns<T extends OverlayTurn>(
       // An unpersisted errored turn stays pinned at its exact `baseUnit` overlay seq until it slides off the page.
       const superseded = (hasLaterPersistedUser || hasLaterOverlay) && !turn.error;
 
-      if (normalCaughtUp || stoppingCaughtUp || superseded) {
+      if (errorPersisted || normalCaughtUp || stoppingCaughtUp || superseded) {
         settled.add(turn);
         continue;
       }

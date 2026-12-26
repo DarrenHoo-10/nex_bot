@@ -236,9 +236,9 @@ export const DEFAULT_TEAM_SETTINGS: CliTeamSettings = {
   maxWorkers: 5,
   allowNexInAsk: true,
   networkProxy: "system",
-  enabledEngines: ["claude", "codex", "agy"],
-  installedEngines: ["claude", "codex", "agy"],
-  defaultPermissions: { claude: "default", codex: "default", agy: "default" },
+  enabledEngines: ["claude", "codex", "agy", "pi"],
+  installedEngines: ["claude", "codex", "agy", "pi"],
+  defaultPermissions: { claude: "default", codex: "default", agy: "default", pi: "full" },
   script: "",
   limits: {
     mailPerHour: 60,
@@ -1563,7 +1563,7 @@ export function detectDirectAgentCliBypass(command: unknown, depth = 0): { engin
 // ---------------------------------------------------------------------------
 // Wire parsers (no runtime import from cli-agents.ts to avoid circular deps)
 
-const ENGINES: readonly CliEngine[] = ["claude", "codex", "zcode", "agy"];
+const ENGINES: readonly CliEngine[] = ["claude", "codex", "zcode", "agy", "pi"];
 const PERMISSION_MODES: readonly CliPermissionMode[] = ["full", "ask", "edits", "plan", "auto", "readonly"];
 const DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const NATIVE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._=-]{0,199}$/;

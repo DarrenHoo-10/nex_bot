@@ -2102,18 +2102,18 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        agent: { type: "string", enum: ["claude", "codex", "agy"] },
+        agent: { type: "string", enum: ["claude", "codex", "agy", "pi"] },
         account: { type: "string", description: "可选：nex_agents 列出的账号名，查看该账号的模型（需同时传 agent）" },
         device: { type: "string", description: "可选：同账号电脑的设备 ID 或唯一名称（先通过 nex_devices 查看）" },
       },
     },
   },
   {
-    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy）。跨仓库或已有工作树可传 cwd；跨设备先用 nex_devices 确认设备再传 device 与目标设备 cwd（跨设备工人看不到主会话本机文件，任务说明需写全）；用 review 自动送审、修复和复审，手动多轮评审用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
+    name: "nex_start", command: "start", description: "派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy/pi）。跨仓库或已有工作树可传 cwd；跨设备先用 nex_devices 确认设备再传 device 与目标设备 cwd（跨设备工人看不到主会话本机文件，任务说明需写全）；用 review 自动送审、修复和复审，手动多轮评审用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
     inputSchema: {
       type: "object",
       properties: {
-        agent: { type: "string", enum: ["claude", "codex", "agy"] },
+        agent: { type: "string", enum: ["claude", "codex", "agy", "pi"] },
         title: { type: "string" },
         body: { type: "string", description: "任务说明正文（直接传 UTF-8 字符串）" },
         role: { type: "string" },
@@ -2121,7 +2121,7 @@ const TOOLS = [
         in: { type: "string", description: "here | worktree | <工人名>" },
         cwd: { type: "string", description: "目标设备上的绝对目录（本机跨仓库/已有工作树可选；跨设备时必填，也支持 ~/...；不能与 in=<工人名> 同时使用）" },
         after: { type: "string", description: "逗号分隔的依赖工人名，验收后才启动" },
-        review: { type: "string", enum: ["claude", "codex", "agy"], description: "在实现者目录自动审查，预留一个工人名额" },
+        review: { type: "string", enum: ["claude", "codex", "agy", "pi"], description: "在实现者目录自动审查，预留一个工人名额" },
         reviewModel: { type: "string" },
         reviewEffort: { type: "string" },
         reviewRounds: { type: "integer", minimum: 1, maximum: 5, description: "启用 review 时默认 3 轮" },
@@ -2194,7 +2194,7 @@ const TOOLS = [
       properties: {
         worker: { type: "string", description: "实现者名称" }, assignmentId: { type: "string", description: "裁决通知中的编号" },
         decision: { type: "string", enum: ["accept", "extend", "cancel"] },
-        review: { type: "string", enum: ["claude", "codex", "agy"], description: "仅 extend 可更换审查者" },
+        review: { type: "string", enum: ["claude", "codex", "agy", "pi"], description: "仅 extend 可更换审查者" },
         reviewModel: { type: "string" },
         reviewEffort: { type: "string" },
       },

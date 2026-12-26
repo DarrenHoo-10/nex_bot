@@ -26,7 +26,7 @@ const DISPATCH_OPTIONS: Array<{ mode: CliTeamDispatchMode; hint: string; crew: P
 
 const NETWORK_PROXY_OPTIONS = CLI_NETWORK_PROXY_MODES.map((mode) => ({ value: mode, label: CLI_NETWORK_PROXY_LABEL[mode] }));
 
-const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy"];
+const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy", "pi"];
 
 const SCRIPT_PLACEHOLDER = [
   "用自然语言描述协作规则，主会话开启协作时注入提示词，例如：",

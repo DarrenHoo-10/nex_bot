@@ -855,16 +855,16 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
         maxWorkers: 5,
         allowNexInAsk: true,
         networkProxy: .system,
-        enabledEngines: [.claude, .codex, .agy],
-        installedEngines: [.claude, .codex, .agy],
-        defaultPermissions: ["claude": "default", "codex": "default", "agy": "default"],
+        enabledEngines: [.claude, .codex, .agy, .pi],
+        installedEngines: [.claude, .codex, .agy, .pi],
+        defaultPermissions: ["claude": "default", "codex": "default", "agy": "default", "pi": "full"],
         script: "",
         limits: .defaults
     )
 
     public init(dispatchMode: CliTeamDispatchMode = .prompt, maxWorkers: Int = 5, allowNexInAsk: Bool = true,
                 networkProxy: CliNetworkProxyMode = .system,
-                enabledEngines: [CliEngine] = [.claude, .codex, .agy], installedEngines: [CliEngine] = [.claude, .codex, .agy],
+                enabledEngines: [CliEngine] = [.claude, .codex, .agy, .pi], installedEngines: [CliEngine] = [.claude, .codex, .agy, .pi],
                 defaultPermissions: [String: String] = [:], script: String = "", limits: CliTeamLimits = .defaults) {
         self.dispatchMode = dispatchMode
         self.maxWorkers = max(1, min(Self.maxWorkerLimit, maxWorkers))

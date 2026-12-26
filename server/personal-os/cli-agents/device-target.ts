@@ -104,7 +104,7 @@ export function validateTargetEngine(
     return { ok: false, error: CLI_OUTDATED_TEXT };
   }
   if (!(SUPPORTED_TEAM_ENGINES as readonly string[]).includes(engine)) {
-    return { ok: false, error: `不支持的 Agent：${engine}。可用：claude, codex, agy` };
+    return { ok: false, error: `不支持的 Agent：${engine}。可用：${SUPPORTED_TEAM_ENGINES.join(", ")}` };
   }
   if (!enabled.includes(engine)) {
     return { ok: false, error: `${displayName} 已在协作设置中停用` };
