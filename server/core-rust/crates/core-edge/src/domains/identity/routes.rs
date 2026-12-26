@@ -175,7 +175,7 @@ impl Gateway {
             tx.block_subject(&l).await?;
             tx.tombstone(&l).await?;
             tx.finish_identity_effect(&id.to_string(), "done").await?;
-            self.protected_commit(tx).await?;
+            self.protected_commit_as(tx, &id.to_string()).await?;
         } else {
             // A temporary gate is reversible. No session, subject version,
             // or rollback record is ever invalidated on an uncertain answer.

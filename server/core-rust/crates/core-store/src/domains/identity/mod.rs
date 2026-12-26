@@ -1,4 +1,5 @@
-//! G-only queries; all operations use the caller's scoped transaction.
+//! Scoped identity queries and the shared durable protection journal.
+pub mod protection;
 use crate::{
     ReadTx,
     postgres::{PgTx, PgWrite, db_error},

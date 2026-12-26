@@ -72,6 +72,6 @@ impl Gateway {
         self.allow_legacy(wid).await?;
         let mut tx = self.write(call).await?;
         tx.confirm_deleted(id, wid, evidence).await?;
-        self.protected_commit(tx).await
+        self.protected_commit_as(tx, &id.to_string()).await
     }
 }

@@ -1664,6 +1664,11 @@ async fn receipt_survives_stage_rollback_lost_reply_and_confirmation_crashes() {
             }
             inject(&f, 7);
             f.g.bindings.protection.fail_once();
+            assert!(matches!(
+                f.g.resolve_token(next, false, &call()).await,
+                Err(CoreError::Busy)
+            ));
+            assert!(alive(&f, t).await);
             assert!(alive(&f, next).await);
             assert!(!alive(&f, t).await);
             let mut tx = f.g.write(&call()).await.unwrap();

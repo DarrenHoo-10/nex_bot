@@ -190,10 +190,18 @@ impl Gateway {
             tx.record_legacy(&l, &sha(reply.token.as_bytes()), r.expires)
                 .await?;
         }
-        let reference = serde_json::to_string(&(&r.previous, r.session.version))
-            .map_err(|_| CoreError::Internal)?;
-        tx.queue_identity("rotation_log", &reference).await?;
         self.fault(6)?;
+        use core_store::domains::identity::protection::{Action, Protection};
+        tx.protect_changes(
+            &self.bindings.protection,
+            &format!("refresh:{}", r.replacement),
+            vec![Protection::new(
+                Action::SessionReplacement,
+                &r.previous,
+                r.session.version as i64,
+            )],
+        )
+        .await?;
         let committed = tx.commit().await;
         if committed.is_err() || self.fault(7).is_err() {
             // Never infer a commit from a transport failure, or a rollback
@@ -206,17 +214,7 @@ impl Gateway {
             }
         }
         self.fault(8)?;
-        // PG enforces the revocation immediately. A durable, idempotent job
-        // repairs a missing rollback-log entry after I/O failure or a crash.
-        let _ = self
-            .bindings
-            .protection
-            .protect(vec![(
-                "session".into(),
-                r.previous,
-                r.session.version as i64,
-            )])
-            .await;
+        self.bindings.protection.confirm_replacement(&r.previous)?;
         if primary && self.cached(&r.session.id, r.session.version).await {
             self.remember(&r.session.id, r.session.version + 1).await;
         }
@@ -277,10 +275,15 @@ impl Gateway {
             "rotation_log" => {
                 let (digest, version): (String, i64) =
                     serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;
-                self.bindings
-                    .protection
-                    .protect(vec![("session".into(), digest, version)])
-                    .await
+                use core_store::domains::identity::protection::{Action, Protection};
+                let tx = self.write(call).await?;
+                tx.commit_protected(
+                    &self.bindings.protection,
+                    &change.id,
+                    vec![Protection::new(Action::Session, digest, version)],
+                )
+                .await?;
+                Ok(())
             }
             _ => self.bindings.events.deliver(change, call).await,
         }

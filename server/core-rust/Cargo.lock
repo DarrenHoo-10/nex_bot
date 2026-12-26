@@ -494,6 +494,8 @@ version = "0.1.0"
 dependencies = [
  "core-domain",
  "core-wire",
+ "libc",
+ "serde",
  "serde_json",
  "sqlx",
  "subtle",
