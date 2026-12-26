@@ -539,7 +539,6 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
         let bot = create(&app, "one").await;
         let other = create(&app, "other").await;
         let old = preview(&app, &other, "delete").await;
-        let ticket = preview(&app, &bot, "reset_memory").await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.change_bot_skill(
             &bot,
@@ -549,6 +548,7 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
         .await
         .unwrap();
         tx.commit().await.unwrap();
+        let ticket = preview(&app, &bot, "reset_memory").await;
         let (s, result) = execute(&app, &ticket, "op").await;
         assert_eq!(s, 202, "{result}");
         assert_eq!(result["status"], "cleaning");
@@ -806,7 +806,7 @@ async fn bulk_changes_keep_per_child_counts_and_reject_a_retired_destination() {
         .fetch_all(&db.admin)
         .await
         .unwrap();
-        assert_eq!(revisions, [5, 4]);
+        assert_eq!(revisions, [7, 6]); // Plus policy and public profile on create.
         // The net child count is zero, but an old ticket must still be invalid.
         assert_eq!(execute(&app, &old, "old").await.0, 409);
         let ticket = preview(&app, &first, "delete").await;
@@ -957,7 +957,7 @@ async fn scope_writers_share_the_bot_but_retirement_fences_children() {
         tokio::join!(add_chat,add_todo);
         let revision:i64=sqlx::query_scalar("SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=$1 AND bot_id=$2")
             .bind(db.wid).bind(&bot).fetch_one(&db.admin).await.unwrap();
-        assert_eq!(revision,2);
+        assert_eq!(revision,4); // Includes both profile rows created by D06.
         let ticket=preview(&app,&bot,"delete").await;
         let mut retire=state.store().unwrap().write(&ctx,&fence).await.unwrap();
         retire.execute_bot(partners.as_ref(),"retire",ticket["previewId"].as_str().unwrap(),None).await.unwrap();
@@ -1196,17 +1196,29 @@ async fn legacy_archive_ignores_queued_topics_but_never_open_tasks_and_leaves_no
 #[tokio::test]
 async fn all_bot_relations_have_a_declared_cleanup_policy() {
     isolated(|db|async move{
-        let mut declared=std::collections::BTreeSet::new();
-        for line in include_str!("../../../../../fixtures/D06/bot-scope.tsv").lines(){
-            let fields:Vec<_>=line.split('\t').collect();
-            assert_eq!(fields.len(),4);
-            assert!(matches!(fields[1],"清理"|"保留"|"不适用"));
-            assert!(!fields[2].is_empty()&&!fields[3].is_empty());
-            assert!(declared.insert(format!("app.{}",fields[0])));
-        }
-        let live:Vec<String>=sqlx::query_scalar("SELECT table_schema||'.'||table_name FROM information_schema.columns WHERE column_name='bot_id'
-            AND table_schema IN ('app','control')").fetch_all(&db.admin).await.unwrap();
-        assert_eq!(declared,live.into_iter().collect());
+        use core_store::postgres::{Migration,migrate};
+        let dir=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let missing:Vec<String>=sqlx::query_scalar("SELECT c.oid::regclass::text FROM pg_class c
+          JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='bot_id' AND NOT a.attisdropped
+          LEFT JOIN control.bot_table_policy p ON p.relation_name=c.oid::regclass::text
+          WHERE c.relnamespace IN ('app'::regnamespace,'control'::regnamespace) AND c.relkind IN ('r','p')
+            AND (p.category IS NULL OR btrim(p.reason)='' OR (p.category='清理' AND
+                (SELECT count(*) FROM pg_trigger t WHERE t.tgrelid=c.oid AND t.tgfoid='app.bump_bot_scope()'::regprocedure)<>3))")
+          .fetch_all(&db.admin).await.unwrap();
+        assert!(missing.is_empty(),"{missing:?}");
+        sqlx::raw_sql("CREATE TABLE app.late_domain(wid uuid,bot_id text);
+            CREATE TABLE control.late_control(wid uuid,bot_id text);").execute(&db.admin).await.unwrap();
+        let err=migrate(&db.admin,Migration::Apply(&dir)).await.unwrap_err().to_string();
+        assert!(err.contains("app.late_domain") && err.contains("control.late_control"),"{err}");
+        sqlx::raw_sql("SELECT control.register_bot_table('app.late_domain','清理','test');
+          SELECT control.register_bot_table('control.late_control','不适用','test');
+          DROP TRIGGER bot_scope_insert ON app.file_annotations;").execute(&db.admin).await.unwrap();
+        assert!(migrate(&db.import,Migration::VerifyImport).await.is_err());
+        for _ in 0..2 {migrate(&db.admin,Migration::Apply(&dir)).await.unwrap();}
+        migrate(&db.import,Migration::VerifyImport).await.unwrap();
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM pg_trigger WHERE tgfoid='app.bump_bot_scope()'::regprocedure
+            AND tgrelid IN ('app.file_annotations'::regclass,'app.late_domain'::regclass)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(n,6);
     }).await;
 }
 
@@ -1644,3 +1656,5 @@ async fn preview_rejects_a_scope_change_between_count_and_ticket() {
     })
     .await;
 }
+
+mod scope;

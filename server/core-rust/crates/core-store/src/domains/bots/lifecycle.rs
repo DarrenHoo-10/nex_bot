@@ -399,6 +399,11 @@ impl PgWrite {
         if retired != "deleted" {
             return Err(CoreError::Conflict);
         }
+        sqlx::query("SELECT set_config('app.bot_cleanup_operation',$1,true)")
+            .bind(&w.id)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         let step = usize::try_from(w.step).map_err(|_| CoreError::Invalid)?;
         let owner = phase.owners().get(step).ok_or(CoreError::Invalid)?;
         let page = cleaners
