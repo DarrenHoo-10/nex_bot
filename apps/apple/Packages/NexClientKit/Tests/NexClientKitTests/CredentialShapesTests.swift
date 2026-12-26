@@ -34,6 +34,13 @@ final class CredentialShapesTests: XCTestCase {
         XCTAssertNil(CredentialShapes.providerKind("公司 API"))
     }
 
+    func testCredentialScopeUsesTheNormalizedBaseAddress() {
+        let address = "https://api.example.test/v1"
+        XCTAssertTrue(CredentialShapes.sameEndpoint(address + "/", address + "/chat/completions", provider: "openai"))
+        XCTAssertFalse(CredentialShapes.sameEndpoint(address, "https://other.example.test/v1", provider: "openai"))
+        XCTAssertFalse(CredentialShapes.sameEndpoint(address, address + "/other", provider: "openai"))
+    }
+
     func testTidyEndpointDropsPathAndFollowsFormat() {
         XCTAssertEqual(
             CredentialShapes.tidyEndpoint("https://api.example.test/v1", provider: "openai"),
