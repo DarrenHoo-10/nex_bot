@@ -664,8 +664,7 @@ impl Hub {
                 tx.commit().await?;
                 self.emit(json!({"type":"queue","queue":queue}));
                 let _ = self.pump(&key).await;
-                self.publish_queue(&key).await?;
-                Ok(json!({"queue":self.0.store.read(ctx).await?.cli_queue(&key,c).await?}))
+                Ok(json!({"queue":self.publish_queue(&key).await.unwrap_or(queue)}))
             }
             "interrupt" => {
                 let (d, r) = split(&key)?;
@@ -711,7 +710,7 @@ impl Hub {
                 };
                 tx.commit().await?;
                 if let Some(k) = changed {
-                    self.publish_queue(&k).await?;
+                    let _ = self.publish_queue(&k).await;
                     if matches!(path, "queue/resume" | "queue/withdraw") {
                         let _ = self.pump(&k).await;
                     }

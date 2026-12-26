@@ -23,7 +23,9 @@ impl Hub {
                 self.deliver_media(&mut tx, d, &mut op.args).await?;
             }
             self.commit_dispatch(tx, op, socket, call).await?;
-            self.publish_queue(&key).await?;
+            if self.publish_queue(&key).await.is_none() {
+                return Ok(result);
+            }
             self.wait_delivery(ctx, id, call).await?;
             result = self
                 .0

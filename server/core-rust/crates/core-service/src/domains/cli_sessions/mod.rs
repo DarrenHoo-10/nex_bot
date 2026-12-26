@@ -133,6 +133,7 @@ struct Inner {
     dropped_frames: std::sync::atomic::AtomicU64,
     segment_ids: Mutex<segments::ShortIds>,
     queries: Mutex<queries::PendingReads>,
+    queue_notices: Mutex<HashMap<String, (Instant, u8)>>,
     teams: OnceLock<Arc<dyn TeamHooks>>,
     assistance: OnceLock<Arc<dyn Assistance>>,
     drafts: Mutex<HashMap<String, i64>>,
@@ -208,6 +209,7 @@ impl Hub {
             dropped_frames: Default::default(),
             segment_ids: Mutex::default(),
             queries: Mutex::default(),
+            queue_notices: Mutex::default(),
             teams: OnceLock::new(),
             assistance: OnceLock::new(),
             drafts: Mutex::default(),
@@ -662,7 +664,9 @@ impl Hub {
                     self.deliver_media(&mut tx, device, &mut op.args).await?;
                 }
                 self.commit_dispatch(tx, op, socket, call).await?;
-                self.publish_queue(key).await?;
+                if self.publish_queue(key).await.is_none() {
+                    return Ok(v);
+                }
                 return self.wait_delivery(ctx, id, call).await;
             }
         }
@@ -678,7 +682,11 @@ impl Hub {
         if v["status"] == "pending" {
             let _ = self.pump(key).await;
         }
-        self.publish_queue(key).await?;
+        // Admission is durable. Never turn a failed notification into a
+        // pre-dispatch error that invites the caller to send again.
+        if self.publish_queue(key).await.is_none() {
+            return Ok(v);
+        }
         if immediate {
             self.wait_delivery(ctx, string(&v, "messageId")?, call)
                 .await
@@ -708,7 +716,7 @@ impl Hub {
         }
     }
 
-    async fn publish_queue(&self, key: &str) -> Result<()> {
+    async fn try_publish_queue(&self, key: &str) -> Result<Value> {
         let q = self
             .0
             .store
@@ -717,8 +725,67 @@ impl Hub {
             .cli_queue(key, &self.0.cipher)
             .await?;
         self.emit(json!({"type":"queue","queue":q}));
-        Ok(())
+        Ok(q)
     }
+
+    // Only session keys are retained. A retry reads a fresh snapshot and
+    // cannot enqueue, claim or send a device operation. New subscribers get
+    // the same snapshot on watch, including after a process restart.
+    async fn publish_queue(&self, key: &str) -> Option<Value> {
+        match self.try_publish_queue(key).await {
+            Ok(queue) => Some(queue),
+            Err(_) => {
+                self.defer_queue_notice(key, Instant::now(), 0);
+                None
+            }
+        }
+    }
+
+    fn defer_queue_notice(&self, key: &str, now: Instant, attempt: u8) {
+        if attempt >= 4 {
+            eprintln!("CLI queue notification retries exhausted");
+            return;
+        }
+        let mut pending = self
+            .0
+            .queue_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.entry(key.to_owned()).or_insert_with(|| {
+            eprintln!("CLI queue notification deferred");
+            (now + Duration::from_secs(1 << attempt), attempt)
+        });
+    }
+
+    async fn retry_queue_notices(&self, now: Instant, stop: &tokio_util::sync::CancellationToken) {
+        let due: Vec<_> = self
+            .0
+            .queue_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, (at, _))| *at <= now)
+            .take(8)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            if stop.is_cancelled() {
+                break;
+            }
+            let notice = self
+                .0
+                .queue_notices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if let Some((_, attempt)) = notice
+                && self.try_publish_queue(&key).await.is_err()
+            {
+                self.defer_queue_notice(&key, now, attempt + 1);
+            }
+        }
+    }
+
     async fn pump(&self, key: &str) -> Result<()> {
         let (d, _) = split(key)?;
         let (socket, via) = {
@@ -988,6 +1055,7 @@ pub const JOBS: &[jobs::Job] = &[
                         eprintln!("CLI queue dispatch deferred")
                     }
                 }
+                h.retry_queue_notices(Instant::now(), &run.stop).await;
                 Ok(None)
             })
         },

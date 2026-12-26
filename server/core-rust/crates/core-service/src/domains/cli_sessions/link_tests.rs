@@ -276,6 +276,74 @@ async fn history(h: &Hub, socket: Uuid, v: Value) {
 }
 
 #[tokio::test]
+async fn committed_team_send_survives_queue_notification_failure_without_redispatch() {
+    async fn run(db: Database, delivery: &'static str) {
+        let (h, socket) = linked(&db).await;
+        let job = &h.0.job;
+        let key = "d:pi:test";
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        let (frames, mut rx) = mpsc::channel(4);
+        h.0.test_frames.set(frames).unwrap();
+        let mut events = h.0.events.subscribe();
+
+        // This failed sibling is visible in a snapshot but cannot be claimed.
+        // Corrupting only its ciphertext makes the post-commit read fail.
+        let mut tx = h.write(job, &call()).await.unwrap();
+        tx.cli_submit(
+            key,
+            &json!({"delivery":"queue","text":"old","requestId":"old","clientMessageId":"old"}),
+            &h.0.cipher,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&h.0.store,job,&f,"UPDATE app.cli_agent_outbox SET status='failed',body='invalid' WHERE wid=app.current_wid() AND request_id='old'").await;
+        let request = "team-message";
+        let action = || Action::Send {
+            key: key.into(),
+            body: json!({"actor":"team:run:worker","delivery":delivery,"text":"once"}),
+        };
+        let receipt = h.perform(job, request, action(), &call()).await.unwrap();
+        assert_eq!(receipt["queued"], true);
+        assert_eq!(receipt["status"], "pending");
+        assert!(receipt["messageId"].is_string());
+        let (_, generation, frame) = rx.try_recv().unwrap();
+        assert_eq!(generation, socket);
+        assert_eq!(frame["op"], "send");
+        assert_eq!(frame["args"]["clientMessageId"], request);
+        assert!(events.try_recv().is_err());
+        let again = h.perform(job, request, action(), &call()).await.unwrap();
+        assert_eq!(again["messageId"], receipt["messageId"]);
+        assert_eq!(again["operationId"], frame["opId"]);
+        assert_eq!(h.0.queue_notices.lock().unwrap().len(), 1);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let now = Instant::now() + Duration::from_secs(2);
+        h.retry_queue_notices(now, &stop).await;
+        assert!(events.try_recv().is_err());
+        db.seed(&h.0.store,job,&f,"UPDATE app.cli_agent_outbox SET status='withdrawn' WHERE wid=app.current_wid() AND request_id='old'").await;
+        h.retry_queue_notices(now + Duration::from_secs(1), &stop)
+            .await;
+        assert!(events.try_recv().is_err());
+        h.retry_queue_notices(now + Duration::from_secs(2), &stop)
+            .await;
+        let event = events.try_recv().unwrap();
+        assert_eq!(event["type"], "queue");
+        let entries = event["queue"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], receipt["messageId"]);
+        assert_eq!(entries[0]["status"], "claimed");
+        h.retry_queue_notices(now + Duration::from_secs(20), &stop)
+            .await;
+        assert!(h.0.queue_notices.lock().unwrap().is_empty());
+        assert!(events.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+    }
+    for delivery in ["queue", "send"] {
+        isolated(move |db| run(db, delivery)).await;
+    }
+}
+
+#[tokio::test]
 async fn environment_receipts_require_an_active_generation_and_definitive_result() {
     use core_domain::domains::cli_environment::sessions::{Executor, ReceiptStatus};
     async fn run(db: Database) {
