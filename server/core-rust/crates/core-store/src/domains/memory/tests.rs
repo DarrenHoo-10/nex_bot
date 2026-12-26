@@ -349,9 +349,8 @@ async fn settings_and_task_scope() {
    assert_eq!(tx.memory_monitor("fixture","a").await.unwrap()["pending"],0);
  }).await;
 }
-// Each insert also runs the posting and library triggers. Keep seed
-// transactions below the production two-second bound on shared hosts.
-const SEED_BATCH: usize = 100;
+// Keep the original 250-row workload, including all source triggers.
+const NOTE_SEED_BATCH: usize = 250;
 
 #[tokio::test]
 async fn thirty_thousand_notes() {
@@ -359,10 +358,10 @@ async fn thirty_thousand_notes() {
    let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
    db.seed(&store,&ctx,&fence,BASE).await;
    let start_seed=std::time::Instant::now();
-   for start in (1..=30000).step_by(SEED_BATCH){
+   for start in (1..=30000).step_by(NOTE_SEED_BATCH){
    if (start-1)%500==0 {store.renew(&ctx,&fence).await.unwrap();}
    db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
-    SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','记录',CASE WHEN i=27 THEN '晴天' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({start},{}) i",start+SEED_BATCH-1)).await;
+    SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','记录',CASE WHEN i=27 THEN '晴天' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({start},{}) i",start+NOTE_SEED_BATCH-1)).await;
    }
    eprintln!("D27 seed 30k: {:?}",start_seed.elapsed());
    sqlx::query("ANALYZE app.memory_posting,app.workspace_memories").execute(&db.admin).await.unwrap();
@@ -373,15 +372,20 @@ async fn thirty_thousand_notes() {
    assert!(plan.iter().any(|l|l.contains("workspace_memories_pkey")));
    drop(tx);
    let mut timings=Vec::new();
+   let mut peak=0;
    for _ in 0..112{
    let begin=std::time::Instant::now();
    let mut tx=store.read(&ctx).await.unwrap();
+   let before=automatic::scans(&mut tx).await;
    let result=tx.memory_rows(&Reader::owner("fixture"),Pool::Note,&Filter{query:Some("晴天"),unified:true,..Default::default()},50).await.unwrap();
    assert_eq!(result.len(),1);assert_eq!(result[0].id,"27");
    timings.push(begin.elapsed());
+   peak=peak.max(automatic::scans(&mut tx).await-before);
    }
    timings.sort();
-   eprintln!("D27 30k notes / 112 rare pair searches incl. tx: median {:?}, p95 {:?}, max {:?}",timings[55],timings[106],timings[111]);
+   eprintln!("D27 30k notes / 112 memory_rows calls incl. tx: median {:?}, p95 {:?}, max {:?}, peak scanned {peak}",timings[55],timings[106],timings[111]);
+   assert!(timings[111]<std::time::Duration::from_secs(2));
+   assert!(peak>0 && peak<1000,"read {peak} rows for one note");
  }).await;
 }
 
@@ -1339,14 +1343,14 @@ async fn ten_thousand_dense_ids_revalidate_before_hydration() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        for n in (1..=10000).step_by(SEED_BATCH){
+        for n in (1..=10000).step_by(NOTE_SEED_BATCH){
             if (n-1)%500==0{store.renew(&ctx,&fence).await.unwrap();}
             db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
                 SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','索引',CASE WHEN i=27 THEN '命中' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({n},{}) i;
                 INSERT INTO app.memory_vectors(wid,kind,ref_id,model,dims,vector,content_hash,updated_at)
                 SELECT wid,'workspace_memory',id,'test',2,CASE WHEN id='27' THEN decode('0000803f00000000','hex') ELSE decode('000000000000803f','hex') END,
                   encode(sha256(convert_to(title||E'\\n'||content,'UTF8')),'hex'),updated_at
-                 FROM app.workspace_memories WHERE updated_at BETWEEN {n} AND {}",n+SEED_BATCH-1,n+SEED_BATCH-1)).await;
+                 FROM app.workspace_memories WHERE updated_at BETWEEN {n} AND {}",n+NOTE_SEED_BATCH-1,n+NOTE_SEED_BATCH-1)).await;
         }
         sqlx::query("ANALYZE app.memory_vectors,app.memory_posting,app.workspace_memories").execute(&db.admin).await.unwrap();
         store.renew(&ctx,&fence).await.unwrap();
@@ -1357,8 +1361,20 @@ async fn ten_thousand_dense_ids_revalidate_before_hydration() {
         assert!(plan.iter().any(|l|l.contains("Index")&&l.contains("memory_vectors")));
         let r=Reader::owner("fixture");
         let f=Filter{model:Some(("test",2)),all:true,query:Some("命中"),..Default::default()};
+        let before=automatic::scans(&mut tx).await;
+        let start=std::time::Instant::now();
         let list=tx.memory_rows(&r,Pool::Note,&f,200).await.unwrap();
+        let elapsed=start.elapsed();
+        let scanned=automatic::scans(&mut tx).await-before;
+        eprintln!("D27 10k dense memory_rows lexical {elapsed:?} scanned={scanned}");
+        assert!(elapsed<std::time::Duration::from_secs(2) && scanned>0 && scanned<1000);
         assert_eq!(list.len(),1);assert_eq!(list[0].id,"27");
+        // Only selective terms can use the short list. A common term
+        // still sees all ten thousand candidates before sorting.
+        let common=tx.memory_rows(&r,Pool::Note,&Filter{query:Some("索引"),..f},50).await.unwrap();
+        assert_eq!(common.len(),50);
+        assert_eq!(common[0].id,"10000");
+        assert_eq!(common[49].id,"9951");
         let stats=tx.memory_counts(&r,Pool::Note,&f).await.unwrap();
         assert_eq!(stats["active"],10000);assert_eq!(stats["embedded"],10000);
         drop(tx);
@@ -1368,7 +1384,15 @@ async fn ten_thousand_dense_ids_revalidate_before_hydration() {
         eprintln!("D27 dense 10000 rows top-50 {:?}",start.elapsed());
         assert_eq!(ids.len(),50);assert_eq!(ids[0],"27");
         db.seed(&store,&ctx,&fence,"UPDATE app.workspace_memories SET status='deleted' WHERE id='27'").await;
-        let hydrated=store.read(&ctx).await.unwrap().memory_rows(&r,Pool::Note,&Filter{ids:&ids,query:None,..f},50).await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        let before=automatic::scans(&mut read).await;
+        let start=std::time::Instant::now();
+        let hydrated=read.memory_rows(&r,Pool::Note,&Filter{ids:&ids,query:None,..f},50).await.unwrap();
+        let elapsed=start.elapsed();
+        let scanned=automatic::scans(&mut read).await-before;
+        eprintln!("D27 10k dense memory_rows recheck {elapsed:?} scanned={scanned}");
+        assert!(elapsed<std::time::Duration::from_secs(2) && scanned>0 && scanned<1000);
+        drop(read);
         assert_eq!(hydrated.len(),49);
         assert!(!hydrated.iter().any(|r|r.id=="27"));
         let scope=AgentScope{owner:"fixture",project:None,others:true,only:false};

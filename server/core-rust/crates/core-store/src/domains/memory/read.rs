@@ -167,6 +167,22 @@ impl<M: Send> PgTx<M> {
             }
         }
         if pool == Pool::Note {
+            // The note and its source document share one erasure set. In a
+            // read-only repeatable snapshot, an empty barrier can never gain
+            // a rule. Avoid planning its recursive graph on every retrieval.
+            // Writers still resolve the barrier in the statement reading data.
+            let clear: bool = val!(self,"SELECT current_setting('transaction_read_only')='on'
+                AND current_setting('transaction_isolation')='repeatable read'
+                AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE wid=app.current_wid() AND status<>'completed')");
+            let blocked = if clear {
+                "SELECT NULL::text kind,NULL::text id WHERE false"
+            } else {
+                "SELECT kind,id FROM app.memory_blocked WHERE kind IN ('workspaceMemories','documents')"
+            };
+            body = format!(
+                "WITH note_blocked AS MATERIALIZED ({blocked}) {}",
+                body.replace("app.memory_blocked", "note_blocked")
+            );
             if filter.unified || matches!(self.context().principal(), Principal::ExternalBot(_)) {
                 body.push_str(" AND n.sensitivity='normal'");
             }
@@ -197,6 +213,27 @@ impl<M: Send> PgTx<M> {
             return Ok(vec![]);
         };
         let grams = posting_keys(filter.query);
+        if pool == Pool::Note && !grams.is_empty() && filter.ids.is_empty() {
+            // For selective grams, start with an index-only probe and pass
+            // concrete primary keys to the authorization query. A frequent
+            // gram must keep the complete search and global ordering.
+            let ids: Vec<String> = vals!(
+                self,
+                "SELECT ref FROM app.memory_posting WHERE wid=app.current_wid()
+                    AND kind='workspace_memory' AND gram=ANY($1) LIMIT 513",
+                &grams
+            );
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            if ids.len() <= 512 {
+                let current = Filter {
+                    ids: &ids,
+                    ..*filter
+                };
+                return self.hydrate(reader, pool, &current, limit, body, &[]).await;
+            }
+        }
         if pool == Pool::Memory {
             let mut page = Page::default();
             let limit = limit.clamp(0, 512);

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 // PostgreSQL's transaction-local counters include all statements issued
 // by the method, including each page, and exclude concurrent tests.
-async fn scans(tx: &mut PgRead) -> i64 {
+pub(super) async fn scans(tx: &mut PgRead) -> i64 {
     sqlx::query_scalar(
         "SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0)::bigint
         FROM pg_stat_xact_user_tables WHERE schemaname='app'",
@@ -27,6 +27,7 @@ async fn ten_thousand_automatic_memories_under_forced_rls() {
             INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'a','fixture');
             INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','a','fixture','open');
             INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at) VALUES(app.current_wid(),'chat','a','public','{}',0)").await;
+        const SEED_BATCH: usize = 100;
         for lo in (1..=10000).step_by(SEED_BATCH) {
             if (lo-1)%500==0 {store.renew(&ctx,&fence).await.unwrap();}
             db.seed(&store,&ctx,&fence,&format!(r#"
