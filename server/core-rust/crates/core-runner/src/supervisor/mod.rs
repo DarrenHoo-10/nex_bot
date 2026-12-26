@@ -116,6 +116,9 @@ impl Runner for Supervisor {
             slot = slots.clone().acquire_owned() => slot.map_err(|_| CoreError::Busy)?,
         };
         let ids = protocol::Ids::history(&spec.history);
+        if start.mode == Mode::Maintain {
+            spec.start.prepared_handover = None;
+        }
         spec.history
             .project_for(&mut spec.start.prepared_handover)
             .map_err(|_| CoreError::Invalid)?;

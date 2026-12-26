@@ -125,8 +125,11 @@ pub struct Protocol {
     proposals: HashMap<String, (String, ToolCall)>,
     delivered: HashMap<String, ToolResult>,
     ids: Ids,
+    // Immutable across Ack. through/head above are commit cursors.
+    snapshot_head: String,
     snapshot_through: u64,
-    generated_through: u64,
+    run_water: u64,
+    excerptable: HashSet<String>,
     retained: HashSet<String>,
     branch_seq: HashSet<u64>,
     prepared: Option<PreparedHandover>,
@@ -180,12 +183,20 @@ impl Protocol {
             effects: spec.pending_calls.clone(),
             proposals: HashMap::new(),
             delivered: HashMap::new(),
+            snapshot_head: cp.branch_head.clone(),
             snapshot_through: cp.through,
-            generated_through: spec
+            run_water: spec
                 .start
                 .prepared_handover
                 .as_ref()
                 .map_or(cp.through, |p| cp.through.min(p.history_through)),
+            excerptable: spec
+                .history
+                .events
+                .iter()
+                .filter(|r| r.excerptable())
+                .map(|r| r.event_id.clone())
+                .collect(),
             retained: spec
                 .history
                 .events
@@ -248,7 +259,7 @@ impl Protocol {
                 .stamp(if matches!(record.event, Event::Excerpt { .. }) {
                     self.snapshot_through
                 } else {
-                    self.generated_through
+                    self.run_water
                 });
             d.through = d.through.checked_add(1).ok_or(SequenceGap)?;
             record.check(d.through).map_err(|e| match e {
@@ -278,7 +289,7 @@ impl Protocol {
                 }) && content.iter().all(|p| matches!(p, Content::Text { .. })) => {}
                 Event::Excerpt {
                     content, target_id, ..
-                } if position(target_id).is_some()
+                } if (self.excerptable.contains(target_id) || d.retained.contains(target_id))
                     && content.iter().all(|c| matches!(c, Content::Text { .. })) => {}
                 Event::Handover {
                     keep_from,
@@ -384,6 +395,8 @@ impl Protocol {
                 .map(|(id, position)| (id, Some(position))),
         );
         self.summary_id = d.summary_id;
+        // New deltas cannot contain redactions or structural records.
+        self.excerptable.extend(d.retained.iter().cloned());
         self.retained.extend(d.retained);
         self.ids.calls.extend(d.proposals.keys().cloned());
         self.proposals.extend(d.proposals);
@@ -407,15 +420,24 @@ impl Protocol {
         let key = frame.request_id.as_deref().unwrap_or_default();
         let mut assembled = None;
         if let Message::Compact(c) = &mut frame.message {
-            let (water, epoch) = if matches!(c.compact_mode, CompactMode::ActivatePrepared) {
+            let (head, water, epoch) = if matches!(c.compact_mode, CompactMode::ActivatePrepared) {
                 let p = self.prepared.take().ok_or(InvalidFrame)?;
                 if p.first_entry != c.first_entry || p.last_entry != c.last_entry {
                     return Err(InvalidFrame);
                 }
-                (p.history_through, p.privacy_epoch)
+                (p.branch_head, p.history_through, p.privacy_epoch)
             } else {
-                (self.snapshot_through, self.privacy_epoch)
+                (
+                    self.snapshot_head.clone(),
+                    if matches!(c.compact_mode, CompactMode::Prepare) {
+                        self.snapshot_through
+                    } else {
+                        self.run_water
+                    },
+                    self.privacy_epoch,
+                )
             };
+            c.branch_head = head;
             c.history_through = water;
             c.privacy_epoch = epoch;
         }

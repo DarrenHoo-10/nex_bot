@@ -78,7 +78,7 @@ pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
     Ok(hash.finish().as_ref().to_vec())
 }
 
-pub(super) struct Source(Connection);
+pub(super) struct Source(pub(super) Connection);
 pub(super) struct Page {
     pub rows: Vec<Vec<Value>>,
     pub last: Vec<Value>,

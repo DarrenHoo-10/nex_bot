@@ -314,6 +314,13 @@ pub async fn load(
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
 
+### 组 9 切换步骤中的遗忘核销与会话恢复
+
+1. 冻结前按工作区执行旧 Core 的遗忘日志重放及后续清理，等待遗忘规则全部完成。用对应工作区的 `Secrets` 调用 `core_admin::import::verify_forget_state`，参数依次是只读 core.db 连接、工作区目录、可选密钥。旧版保留已完成的加密 `forget-journal.json`。检查每个日志 ID 都有 completed 记录，同时拒绝 pending、cleaning、日志损坏、缺少密钥或缺少对应规则。失败时回到旧 Core 处理，禁止跳过或删除日志。
+2. 停止写入后再次核销。同一次冻结中用 Backup API 复制 core.db、runtime.db，原工作区若有日志就将它原样放在该工作区的 core.db 副本旁。逐区核对日志存在性和摘要，不能把未复制当作源端不存在。`Plan::run` 在装载前及封存前重复核销。使用新的映射版本，禁止续接旧版未完成的会话导入批次。
+3. 在同一个 Plan 声明核心表和 `mapping::runtime::PROJECTIONS`，由所属域登记 `memory_forget_rules`、`memory_forgotten_tasks` 和 `group_projection_cleanup`。`Plan::run` 在核验后、封存前从这两份只读快照自动转换会话。普通表对账通过后仍须核对 `Report.sessions`。先用 `seal=false` 试导入。核对占位、清理重建、丢弃及保留的预备交接和检查点数量。按 `unmatched_inputs`、`unmatched_history`、`unmatched_messages` 分别记录缺少原消息依据的输入、历史引用和普通执行记录数量，逐项解释后才用同一批次封存。报告不包含 ID 和正文。
+4. 旧版私聊和话题删除可能只改 agent_messages。转换时同时对照删除时间、遗忘和替换标记、任务遗忘表、输入及任务来源，原位置写占位。缺失原始输入或找不到对应消息的显式历史引用也写占位。无会话删除痕迹时保留有输入收据或仅存在于执行器的普通记录并计数，有删除痕迹时隐藏无法核实的记录。群聊清理队列命中的运行直接跳过旧投影、预备交接和旧检查点，只从按序可见的消息恢复，禁止另从 stock_history_compactions 回填。检查旧准备绑定的分支头以及旧摘要、交接、节选的零水位，抽样对照模型请求后再切换。
+
 ### 保留 SQLite 写入顺序
 
 冻结写入后用 SQLite Backup API 直接生成一致副本，关闭副本再导入。同时保留 `sqlite_sequence` 和使用旧行号的分页、删除及迁移进度。普通表的隐式行号可能因 `VACUUM` 改变，取快照前后不要做 `VACUUM`、`VACUUM INTO`、导出重建、补列或重新插入。已重排的副本无法从主键或时间戳推回原行号。

@@ -66,22 +66,22 @@ impl Secrets {
         ))
     }
     pub fn verify(&self, encoded: &str) -> bool {
-        let Ok(data) = STANDARD.decode(encoded) else {
-            return false;
-        };
-        let mut data = Zeroizing::new(data);
+        self.open(encoded, |_| Ok(())).is_ok()
+    }
+
+    /// Process authenticated text without returning a copy of the plaintext.
+    pub(super) fn open(&self, encoded: &str, check: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        let mut data = Zeroizing::new(STANDARD.decode(encoded).map_err(|_| Error::Key)?);
         if data.len() < 28 {
-            return false;
+            return Err(Error::Key);
         }
         let (iv, body) = data.split_at_mut(12);
-        let Ok(nonce) = Nonce::try_assume_unique_for_key(iv) else {
-            return false;
-        };
-        let Ok(key) = self.key() else {
-            return false;
-        };
-        key.open_in_place(nonce, Aad::empty(), body)
-            .is_ok_and(|s| std::str::from_utf8(s).is_ok())
+        let nonce = Nonce::try_assume_unique_for_key(iv).map_err(|_| Error::Key)?;
+        let clear = self
+            .key()?
+            .open_in_place(nonce, Aad::empty(), body)
+            .map_err(|_| Error::Key)?;
+        check(std::str::from_utf8(clear).map_err(|_| Error::Invalid)?)
     }
 }
 

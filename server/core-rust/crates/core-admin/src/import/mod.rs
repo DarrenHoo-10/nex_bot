@@ -1,6 +1,8 @@
 //! Offline import of closed SQLite backup copies. No SQL, row values,
 //! credential material or paths are retained in errors or progress reports.
 mod order;
+mod privacy;
+pub use privacy::verify_forget_state;
 pub mod preferences;
 mod secrets;
 mod source;
@@ -258,6 +260,7 @@ pub struct Report {
     pub filtered: u64,
     pub ignored_columns: u64,
     pub mappings: Vec<Audit>,
+    pub sessions: Option<crate::mapping::conversations::sessions::SessionReport>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -301,7 +304,36 @@ impl Plan<'_> {
         import.report.batch = dst.batch;
         import.load(&mut conn, &dst, &mut progress).await?;
         import.verify(&mut conn, &dst, &mut progress).await?;
-        for ((_, hash), file) in import.sources.iter().zip(files) {
+        // Rebuild only from the same frozen SQLite transactions we just
+        // verified. A caller cannot accidentally seal a batch without the
+        // privacy pass, or supply a different runtime.db on a retry.
+        let find = |name: &str| import.inputs.iter().find(|i| i.mapping.source == name);
+        if let Some(core) =
+            find("runtime_sessions").filter(|i| i.mapping.target == "app.runtime_sessions")
+        {
+            let runtime = find("projections")
+                .filter(|i| i.mapping.disposition == Disposition::Rebuild)
+                .ok_or(Error::Unmapped)?;
+            let [(core, _), (runtime, _)] = import
+                .sources
+                .get_disjoint_mut([core.snapshot, runtime.snapshot])
+                .map_err(|_| Error::Mapping)?;
+            import.report.sessions = Some(
+                crate::mapping::conversations::sessions::import_sessions(
+                    &mut conn,
+                    self.wid,
+                    dst.batch,
+                    &mut core.0,
+                    &mut runtime.0,
+                )
+                .await?,
+            );
+            if !progress(&import.report) {
+                return Err(Error::Interrupted);
+            }
+        }
+        for ((db, hash), file) in import.sources.iter().zip(files) {
+            privacy::preflight(&db.0, file, self.secrets)?;
             if source::fingerprint(file.path)? != *hash {
                 return Err(Error::Integrity);
             }
@@ -334,6 +366,7 @@ impl<'a> Import<'a> {
         for (snapshot, file) in files.iter().enumerate() {
             let hash = source::fingerprint(file.path)?;
             let db = source::Source::open(file.path, file.tables)?;
+            privacy::preflight(&db.0, file, plan.secrets)?;
             for m in file.tables {
                 let key = format!("{snapshot}:{}:{}", m.source, m.target);
                 if !seen.insert(key.clone()) {

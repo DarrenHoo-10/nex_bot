@@ -20,7 +20,7 @@ export type Start = {
   contextBudget?: number; calibration?: number; calibrationTrusted?: boolean;
   blockedRanges: { firstEntry: string; lastEntry: string }[];
   openingGap?: { inputId: string; gapMs: number; topic: boolean };
-  preparedHandover?: { historyThrough: number; privacyEpoch: number; firstEntry: string; lastEntry: string; startedAt: number; endedAt: number; body: string; createdAt: number };
+  preparedHandover?: { branchHead: string; historyThrough: number; privacyEpoch: number; firstEntry: string; lastEntry: string; startedAt: number; endedAt: number; body: string; createdAt: number };
   handoverIdleTimeoutMs?: number; handoverTotalTimeoutMs?: number; handoverExtendedTimeoutMs?: number;
   restrictPrivateNetwork?: boolean; allowedPrivateModelHosts?: string[];
 };

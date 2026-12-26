@@ -477,8 +477,12 @@ async fn compact_proof_backoff_and_background_preemption() {
         let (run,start)=d.claim(false).await;
         assert_eq!(d.run_one(&run,start).await.unwrap(),RunOutcome::Completed);
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.runtime_maintenance_due SET due_ms=0,reason='budget'").await;
-        let (bg,_)=d.claim(true).await;
+        let (bg,bg_start)=d.claim(true).await;
         assert!(bg.task.is_none());
+        let mut outdated=bg.clone();
+        outdated.through=run.through;
+        assert!(outdated.through < bg.through);
+        assert!(matches!(d.store.read(&d.ctx).await.unwrap().load_run(&outdated,bg_start.clone()).await,Err(CoreError::StaleFence)));
         let mut compact:Compact=serde_json::from_value(json!({"historyThrough":2,"privacyEpoch":0,
             "compactMode":"record_failure","firstEntry":"i","lastEntry":"i","startedAt":0,"endedAt":0,"failure":"service_busy"})).unwrap();
         for n in 1..=3{
@@ -494,15 +498,26 @@ async fn compact_proof_backoff_and_background_preemption() {
         tx.usage(&bg,&Usage{invoke_id:invoke_id.clone(),purpose:Purpose::Compact,status:ModelStatus::Succeeded,input_tokens:10,
             output_tokens:1,cache_read:0,cache_write:0,estimated_tokens:None}).await.unwrap();
         compact.compact_mode=CompactMode::Prepare;
+        let head = d.store.read(&d.ctx).await.unwrap().load_run(&bg,bg_start.clone()).await.unwrap().history.checkpoint;
+        compact.branch_head=head.branch_head.clone();
+        compact.privacy_epoch=head.privacy_epoch;
+        compact.history_through=head.through;
         compact.invoke_id=Some(invoke_id);
         compact.text=Some("干净摘要".into());
         tx.compact_run(&bg,&compact,4,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let mut view=d.store.read(&d.ctx).await.unwrap();
-        assert_eq!(view.prepared("c").await.unwrap().unwrap().body,"干净摘要");
+        let proof=view.prepared("c").await.unwrap().unwrap();
+        assert_eq!(proof.body,"干净摘要");
+        assert_eq!(proof.branch_head,head.branch_head);
+        assert_eq!(proof.history_through,head.through);
+        assert!(view.load_run(&bg,bg_start).await.unwrap().start.prepared_handover.is_none());
         assert!(view.blocked("r").await.unwrap().is_empty());
         drop(view);
         compact.compact_mode=CompactMode::ActivatePrepared;
+        let mut wrong=compact.clone();
+        wrong.branch_head="sibling".into();
+        assert!(matches!(d.tx().await.compact_run(&bg,&wrong,5,&Fake).await,Err(CoreError::StaleFence)));
         let mut tx=d.tx().await;
         assert!(matches!(tx.compact_run(&bg,&compact,5,&Fake).await.unwrap(),Message::Activated{summary,..} if summary=="干净摘要"));
         tx.commit().await.unwrap();

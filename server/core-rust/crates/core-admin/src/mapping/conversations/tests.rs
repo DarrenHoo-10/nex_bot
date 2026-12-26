@@ -48,9 +48,10 @@ async fn import_and_resume_conversation_without_reordering_or_duplicate_events()
         db.phase("IMPORTING").await;
         let mut plan=Plan{wid:db.wid,version:"test-d07",chunk_size:2,secrets:None,seal:false};
         let first=plan.run(&db.import,&files,|_|true).await.unwrap();
-        for _ in 0..2{
-            assert_eq!(sessions::import_sessions(&db.import,db.wid,first.batch,&runtime.0).await.unwrap(),3);
-        }
+        assert_eq!(first.sessions.as_ref().unwrap().events,3);
+        let second=plan.run(&db.import,&files,|_|true).await.unwrap();
+        assert_eq!(second.batch,first.batch);
+        assert_eq!(second.sessions.unwrap().events,3);
         plan.seal=true;
         let replay=plan.run(&db.import,&files,|_|true).await.unwrap();
         assert_eq!(replay.inserted,0);

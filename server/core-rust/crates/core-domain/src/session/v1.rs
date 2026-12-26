@@ -158,6 +158,11 @@ pub struct Anchor {
 }
 
 impl SessionEvent {
+    // Even a visible placeholder must not be overwritten with an excerpt.
+    pub fn excerptable(&self) -> bool {
+        self.visible() && !matches!(self.event, Event::Redaction { .. })
+    }
+
     // Mirrors isKeptEntry in the adapter. A standalone withdrawal changes
     // visibility, but has no model message and cannot be a compaction boundary.
     pub fn visible(&self) -> bool {
@@ -280,11 +285,8 @@ impl Snapshot {
                 }
 
                 for id in event_ids {
-                    // An in-place tombstone is already projected data. Its
-                    // position is not the sequence of a new withdrawal.
-                    if *id == event.event_id {
-                        continue;
-                    }
+                    // Imported in-place deletions count at their own
+                    // position. A later explicit withdrawal wins globally.
                     let last = withdrawn_at.entry(id.clone()).or_insert(0u64);
                     if *last <= event.seq {
                         *last = event.seq;
@@ -301,6 +303,13 @@ impl Snapshot {
             if records.insert(event.event_id.clone(), event).is_some() {
                 return Err(SessionError::SequenceGap);
             }
+        }
+        if withdrawn_at.keys().any(|id| {
+            records
+                .get(id)
+                .is_some_and(|e| matches!(e.event, Event::SessionStart { .. }))
+        }) {
+            return Err(SessionError::InvalidCoverage);
         }
         let mut next = Some(cp.branch_head.clone());
         while let Some(id) = next {
@@ -424,23 +433,18 @@ impl Snapshot {
             }
             // A stripped tool changes excerpts of its enclosing assistant,
             // even if the assistant still contains text or other calls.
-            target_hits.insert(id.clone(), direct.max(paired).unwrap_or(0));
-            latest = latest.max(direct.unwrap_or(0));
-        }
-        if let Some(p) = prepared {
-            let find = |id: &str| self.events.iter().find(|r| r.event_id == id);
-            if p.history_through > cp.through
-                || latest > p.history_through
-                || !find(&p.first_entry)
-                    .zip(find(&p.last_entry))
-                    .is_some_and(|(first, last)| {
-                        first.seq <= last.seq
-                            && first.created_ms == p.started_at
-                            && last.created_ms == p.ended_at
-                    })
-            {
-                *prepared = None;
+            if record.excerptable() {
+                target_hits.insert(id.clone(), paired.unwrap_or(0));
             }
+            latest = latest.max(direct.max(paired).unwrap_or(0));
+        }
+        // Check the complete path including events added *after* preparing.
+        // Otherwise min(run, preparation) could poison every subsequent run.
+        if let Some(p) = prepared
+            && (latest > p.history_through
+                || !self.events.iter().any(|e| e.event_id == p.branch_head))
+        {
+            *prepared = None;
         }
         self.cut_prefix(&calls)?;
         self.validate_anchor()

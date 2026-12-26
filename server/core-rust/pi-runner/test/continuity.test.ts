@@ -405,7 +405,7 @@ test("foreground topic activates an existing summary or discards an invalid one"
     const history = fixture();
     const frames = await attempt(history, fake.endpoint, [input("fresh", 2)], { override: {
       openingGap: { inputId: "fresh", gapMs: 1, topic: true },
-      preparedHandover: { historyThrough:4,privacyEpoch:1,firstEntry: "masked", lastEntry: valid ? "masked" : "gone", startedAt: 1, endedAt: 2, body: "summary", createdAt: 3 },
+      preparedHandover: { branchHead: "masked", historyThrough:4,privacyEpoch:1,firstEntry: "masked", lastEntry: valid ? "masked" : "gone", startedAt: 1, endedAt: 2, body: "summary", createdAt: 3 },
     } });
     if (valid) assert(frames.some(f => f.type === "Compact" && f.payload.compactMode === "activate_prepared"));
     else assert(frames.some(f => f.type === "HandoverDiscard"));
@@ -539,7 +539,7 @@ test("cropped source bounds preserve backoff, preparation and activation across 
   assert.equal(p?.privacyEpoch, undefined);
   const next = trimmed();
   const frames = await attempt(next, fake.endpoint, [input("fresh", 2)], { override: {
-    preparedHandover: { firstEntry: "old", lastEntry: "masked", historyThrough: 4, privacyEpoch: 1,
+    preparedHandover: { branchHead: "masked", firstEntry: "old", lastEntry: "masked", historyThrough: 4, privacyEpoch: 1,
       startedAt: 1000, endedAt: 1000, createdAt: 5000, body: "saved" },
     openingGap: { topic: true, inputId: "fresh", gapMs: 1 },
   } });

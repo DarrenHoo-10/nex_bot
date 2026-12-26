@@ -113,44 +113,12 @@ pub const TABLES: &[Mapping] = &[
             Column::new("updated_at", Kind::Integer),
         ],
     ),
-    Mapping::copy(
-        "context_checkpoints",
-        "app.context_checkpoints",
-        &["id"],
-        &[
-            Column::new("id", Kind::Text),
-            Column::new("bot_id", Kind::Text),
-            Column::new("task_id", Kind::Text),
-            Column::new("conversation_id", Kind::Text),
-            Column::new("summary", Kind::Text),
-            Column::new("first_entry", Kind::Text),
-            Column::new("last_entry", Kind::Text),
-            Column::new("tokens_before", Kind::Integer),
-            Column::new("created_at", Kind::Integer),
-        ],
-    ),
-    Mapping::copy(
+    // They may still contain deleted material. Restore only after checking
+    // the projection, never as unconditional copies during the first pass.
+    Mapping::omit("context_checkpoints", crate::import::Disposition::Rebuild),
+    Mapping::omit(
         "conversation_handovers",
-        "app.conversation_handovers",
-        &["conversation_id"],
-        &[
-            Column::new("conversation_id", Kind::Text),
-            Column::new("bot_id", Kind::Text),
-            Column::new("first_entry", Kind::Text),
-            Column::new("last_entry", Kind::Text),
-            Column::new("started_at", Kind::Integer),
-            Column::new("ended_at", Kind::Integer),
-            Column::new("body", Kind::Text),
-            Column::new("model", Kind::Text),
-            Column::new("input_tokens", Kind::Integer),
-            Column::new("output_tokens", Kind::Integer),
-            Column::new("cache_read", Kind::Integer),
-            Column::new("cache_write", Kind::Integer),
-            Column::new("duration_ms", Kind::Integer),
-            Column::new("notes_snapshot_json", Kind::Text),
-            Column::new("gathered_at", Kind::Integer),
-            Column::new("created_at", Kind::Integer),
-        ],
+        crate::import::Disposition::Rebuild,
     ),
     Mapping::copy(
         "maintenance_runs",
@@ -443,7 +411,7 @@ pub const TABLES: &[Mapping] = &[
 ];
 
 // Both source formats are converted by the D07 offline session reader.
-pub use super::conversations::sessions::{PROJECTIONS, import_sessions};
+pub use super::conversations::sessions::PROJECTIONS;
 
 // Called inside the same import transaction. Project once while the events
 // are already in memory. Never infer a safe cut from the newest row alone.
@@ -495,11 +463,10 @@ pub(super) async fn index_session(
         sqlx::query("INSERT INTO app.pending_tool VALUES(app.current_wid(),$1,$2,$3,$4) ON CONFLICT DO NOTHING")
           .bind(&conv).bind(through).bind(call).bind(&origin.event_id).execute(&mut *conn).await?;
     }
-    // Active legacy preparations use the same frozen import watermark.
-    // project_for still checks the selected branch and exact timestamps.
-    sqlx::query("INSERT INTO app.runtime_handover_proof(wid,conversation_id,history_through,privacy_epoch)
-        SELECT wid,conversation_id,$2,$3 FROM app.conversation_handovers WHERE conversation_id=$1 ON CONFLICT DO NOTHING")
-        .bind(&conv).bind(through).bind(cp.privacy_epoch as i64).execute(&mut *conn).await?;
+    // A clean legacy preparation is bound to the branch we reconstructed.
+    sqlx::query("INSERT INTO app.runtime_handover_proof(wid,conversation_id,history_through,privacy_epoch,branch_head)
+        SELECT wid,conversation_id,0,$2,$3 FROM app.conversation_handovers WHERE conversation_id=$1 ON CONFLICT DO NOTHING")
+        .bind(&conv).bind(cp.privacy_epoch as i64).bind(&cp.branch_head).execute(&mut *conn).await?;
     sqlx::query("INSERT INTO app.runtime_proposal(wid,call_id,conversation_id,event_id,task_id,provider_id)
       SELECT c.wid,c.id,c.conversation_id,p.event_id,c.task_id,c.provider_tool_call_id FROM app.pending_tool p
       JOIN app.tool_calls c ON c.id=p.call_id AND c.conversation_id=p.conversation_id

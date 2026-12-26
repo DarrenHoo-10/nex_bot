@@ -179,7 +179,7 @@ CREATE TABLE app.runtime_proposal(
 );
 CREATE INDEX task_proposals ON app.runtime_proposal(wid,task_id);
 CREATE TABLE app.runtime_handover_proof (
- wid uuid,conversation_id text,history_through bigint NOT NULL,privacy_epoch bigint NOT NULL,
+ wid uuid,conversation_id text,history_through bigint NOT NULL,privacy_epoch bigint NOT NULL,branch_head text NOT NULL CHECK(branch_head<>''),
  PRIMARY KEY(wid,conversation_id), FOREIGN KEY(wid,conversation_id) REFERENCES app.conversation_handovers(wid,conversation_id) ON DELETE CASCADE
 );
 CREATE TABLE app.runtime_receipt (

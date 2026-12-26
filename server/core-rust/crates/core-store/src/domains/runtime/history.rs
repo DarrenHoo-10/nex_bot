@@ -39,12 +39,17 @@ impl PgRead {
         if !self.run_alive(run).await? {
             return Err(CoreError::StaleFence);
         }
-        let (head,branch,summary,epoch,progress):(String,String,Option<String>,i64,i64)=get!(self,
-          "SELECT branch_head,branch_id,summary_id,privacy_epoch,progress_length FROM app.session_checkpoint
-           WHERE conversation_id=$1 AND through=$2",&run.conversation,run.through).ok_or(CoreError::StaleFence)?;
+        let (head,branch,summary,epoch,progress,through):(String,String,Option<String>,i64,i64,i64)=get!(self,
+          "SELECT branch_head,branch_id,summary_id,privacy_epoch,progress_length,through FROM app.session_checkpoint
+           WHERE conversation_id=$1 ORDER BY through DESC LIMIT 1",&run.conversation).ok_or(CoreError::StaleFence)?;
+        // A revocation can land between claiming work and opening this
+        // repeatable read. Never silently start from the claimed older tip.
+        if through != run.through {
+            return Err(CoreError::StaleFence);
+        }
         type Meta = (i64, String, Option<String>, i32, String, Value, i64);
         let meta:Vec<Meta>=rows!(self,"SELECT seq,event_id,parent_id,schema_version,kind,metadata,created_ms FROM app.session_event
-           WHERE conversation_id=$1 AND seq<=$2 ORDER BY seq",&run.conversation,run.through);
+           WHERE conversation_id=$1 AND seq<=$2 ORDER BY seq",&run.conversation,through);
         let events = meta
             .into_iter()
             .map(
@@ -93,7 +98,11 @@ impl PgRead {
                 pending_input_ids.push(id)
             }
         }
-        start.prepared_handover = self.prepared(&run.conversation).await?;
+        start.prepared_handover = if start.mode == Mode::Maintain {
+            None
+        } else {
+            self.prepared(&run.conversation).await?
+        };
         start.blocked_ranges = self.blocked(&run.runtime).await?;
         let mut history = Snapshot {
             schema_version: 1,
@@ -109,7 +118,7 @@ impl PgRead {
             checkpoint: SessionCheckpoint {
                 schema_version: 1,
                 conversation_id: run.conversation.clone(),
-                through: run.through as u64,
+                through: through as u64,
                 branch_id: branch,
                 branch_head: head,
                 privacy_epoch: epoch as u64,
@@ -123,7 +132,8 @@ impl PgRead {
         // Keep the full structure so Supervisor can independently validate
         // input identities, reject reused IDs and stamp the actual snapshot.
         let mut view = history.clone();
-        view.project().map_err(|_| CoreError::Invalid)?;
+        view.project_for(&mut start.prepared_handover)
+            .map_err(|_| CoreError::Invalid)?;
         let hydrate: Vec<i64> = view
             .events
             .iter()

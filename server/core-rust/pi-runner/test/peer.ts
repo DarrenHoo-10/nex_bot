@@ -75,9 +75,23 @@ pipe.onStart = (_start, history) => {
       if (scenario === "sibling") { payload.source_last_id = "sibling"; payload.through = 6; }
       return { ...event, kind: "handover" as const, payload };
     };
-    if (scenario === "prepare") {
+    if (scenario === "excerpt" || scenario === "tombstone" || scenario === "cut") {
+      const event = { ...history.events[0], event_id: "new-excerpt", parent_id: cp.branch_head, seq: ++cp.through };
+      cp.branch_head = event.event_id;
+      const target_id = scenario === "tombstone" ? "keep" : scenario === "cut" ? "i" : "continued";
+      void pipe.save({ ...history, anchor: null, events: [{ ...event, kind: "excerpt", payload: {
+        history_through: 999999, target_id, content: [{ type: "text", text: "edited" }] } }] });
+    } else if (scenario === "fuzz") {
+      const last = history.events.findLast(e => e.kind === "assistant")!;
+      const next = make("next-" + cp.through);
+      Object.assign(next.payload, { from: last.seq, through: last.seq, source_first_id: last.event_id,
+        source_last_id: last.event_id, keep_from: last.event_id, history_through: 999999 });
+      void pipe.save({ ...history, anchor: null, events: [next] });
+    } else if (scenario === "maintenance" && _start.preparedHandover) {
+      pipe.send("Failure", { code: "internal" });
+    } else if (scenario === "prepare" || scenario === "maintenance") {
       void pipe.request("Compact", { compactMode: "prepare", firstEntry: "continued", lastEntry: "continued", startedAt: 0, endedAt: 0,
-        historyThrough: 999999, privacyEpoch: 999999 }, "Ack");
+        historyThrough: 999999, privacyEpoch: 999999, branchHead: "forged" }, "Ack");
     } else if (["future", "branch", "summary"].includes(scenario)) {
       const next = make("next");
       const events = [{ ...next, kind: "summary" as const, payload: { from: 5, through: scenario === "future" ? 7 : scenario === "branch" ? 6 : 5,

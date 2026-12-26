@@ -1181,7 +1181,7 @@ fn projected_history() -> RunSpec {
     run.start.prepared_handover = Some(
         serde_json::from_value(json!({
             "firstEntry":"i","lastEntry":"continued","startedAt":0,"endedAt":0,"createdAt":100,
-            "body":"prepared","historyThrough":5,"privacyEpoch":1
+            "body":"prepared","branchHead":"continued","historyThrough":5,"privacyEpoch":1
         }))
         .unwrap(),
     );

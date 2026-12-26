@@ -59,7 +59,7 @@ pub(super) async fn model_payload(supervisor: &Supervisor, mut run: RunSpec) -> 
 fn prepared(first: &str, last: &str, through: u64) -> core_wire::runner::v1::PreparedHandover {
     serde_json::from_value(json!({
         "firstEntry":first,"lastEntry":last,"startedAt":0,"endedAt":0,"createdAt":100,
-        "body":"prepared","historyThrough":through,"privacyEpoch":1
+        "body":"prepared","branchHead":last,"historyThrough":through,"privacyEpoch":1
     }))
     .unwrap()
 }
@@ -391,13 +391,37 @@ async fn supervisor_rejects_precut_history() {
 #[tokio::test]
 async fn core_stamps_each_acked_delta_and_checks_branch_boundaries() {
     for mode in [
-        "valid", "summary", "prepare", "sibling", "branch", "unknown", "time", "future", "hidden",
+        "valid",
+        "summary",
+        "prepare",
+        "sibling",
+        "branch",
+        "unknown",
+        "time",
+        "future",
+        "hidden",
+        "excerpt",
+        "tombstone",
+        "cut",
+        "maintenance",
     ] {
         let mut run = projected_history();
         append(&mut run.history, "sibling", text("sibling"));
         run.history.events.last_mut().unwrap().parent_id = Some("i".into());
         run.history.checkpoint.branch_head = "continued".into();
         run.start.committed_through = 6;
+        if mode == "tombstone" {
+            withdraw(&mut run.history, "keep", "forgotten");
+            run.history.events.last_mut().unwrap().parent_id = Some("continued".into());
+            run.start.committed_through = 7;
+        }
+        if mode == "maintenance" {
+            run.start.mode = core_wire::runner::v1::Mode::Maintain;
+            run.start.maintain_reason = Some(core_wire::runner::v1::MaintainReason::Prepare);
+            run.start.task_id = None;
+            run.start.inputs.clear();
+            run.start.task_input_ids.clear();
+        }
         let mut handle = runner(&format!("water-{mode}"))
             .start(run, &call())
             .await
@@ -438,12 +462,24 @@ async fn core_stamps_each_acked_delta_and_checks_branch_boundaries() {
                     }
                 }
             }
-            "prepare" => {
+            "excerpt" => {
+                let Some(RunEvent::Checkpoint { snapshot, .. }) = handle.events.recv().await else {
+                    panic!("excerpt")
+                };
+                assert!(matches!(
+                    snapshot.events[0].event,
+                    Event::Excerpt {
+                        history_through: 6,
+                        ..
+                    }
+                ));
+            }
+            "prepare" | "maintenance" => {
                 let Some(RunEvent::Message(f)) = handle.events.recv().await else {
                     panic!()
                 };
                 assert!(
-                    matches!(f.message, Message::Compact(c) if c.history_through==6&&c.privacy_epoch==1)
+                    matches!(f.message, Message::Compact(c) if c.history_through==6&&c.privacy_epoch==1&&c.branch_head=="continued")
                 );
             }
             _ => {
@@ -490,8 +526,9 @@ async fn random_forks_tool_pairs_and_concurrent_withdrawals() {
         h.checkpoint.pending_input_ids.clear();
         let mut markers = HashMap::<String, String>::new();
         let mut forbidden = HashSet::<String>::new();
+        let mut dormant = None;
         let mut starts = vec![];
-        let mut heads = vec!["root".to_owned()];
+        let mut heads = vec![("root".to_owned(), "main".to_owned())];
         let projected = |snapshot: &Snapshot,
                          saved: &mut Option<core_wire::runner::v1::PreparedHandover>,
                          erased: &HashSet<String>| {
@@ -512,9 +549,10 @@ async fn random_forks_tool_pairs_and_concurrent_withdrawals() {
             );
             body
         };
+        let malicious_round = roll(36);
         for round in 0..36 {
             if round > 0 && (round % 5 == 0 || roll(5) == 0) {
-                let fork = &heads[roll(heads.len())];
+                let fork = &heads[roll(heads.len())].0;
                 let id = format!("branch{round}");
                 append(
                     &mut h,
@@ -547,7 +585,8 @@ async fn random_forks_tool_pairs_and_concurrent_withdrawals() {
             let last = format!("tail{round}");
             append(&mut h, &last, text("visible tail"));
             let n = h.checkpoint.through;
-            let body = projected(&h, &mut None, &forbidden);
+            // A preparation may be carried forward unused for many forks.
+            let body = projected(&h, &mut dormant, &forbidden);
             let visible = markers
                 .values()
                 .filter(|m| body.contains(m.as_str()))
@@ -556,6 +595,13 @@ async fn random_forks_tool_pairs_and_concurrent_withdrawals() {
                 .into_iter()
                 .collect::<Vec<_>>()
                 .join(" ");
+            if round == malicious_round {
+                let reply = forged_delta(&h, dormant.clone()).await;
+                let expected = dormant.as_ref().map_or(n, |p| p.history_through.min(n));
+                assert!(
+                    matches!(reply.event,Event::Handover{history_through,..} if history_through==expected)
+                );
+            }
             let mut saved = prepared(&first, &last, n);
             saved.body = visible.clone();
             let late = roll(2) == 0;
@@ -593,7 +639,11 @@ async fn random_forks_tool_pairs_and_concurrent_withdrawals() {
             let watermark = h.checkpoint.through;
             let id = format!("rebuilt{round}");
             let mut saved = prepared(&last, &last, watermark);
+            saved.branch_head.clone_from(&h.checkpoint.branch_head);
             saved.body = visible.clone();
+            if dormant.is_none() || roll(8) == 0 {
+                dormant = Some(saved.clone());
+            }
             let mut saved = Some(saved);
             append(&mut h, &id, handover(&last, n, &last, watermark, &visible));
             let actual = projected(&h, &mut saved, &forbidden);
@@ -602,7 +652,18 @@ async fn random_forks_tool_pairs_and_concurrent_withdrawals() {
                 actual.contains(&format!("\"summary_id\":\"{id}\"")),
                 "{seed} round {round}"
             );
-            heads.push(id);
+            if round > 0 && roll(3) == 0 {
+                // Revisit a tip older than the most recent withdrawal.
+                // The selected lineage changes, the global watermark does not.
+                let (head, branch) = &heads[roll(heads.len())];
+                let mut sibling = h.clone();
+                sibling.checkpoint.branch_head.clone_from(head);
+                sibling.checkpoint.branch_id.clone_from(branch);
+                let mut preparation = saved.clone();
+                projected(&sibling, &mut preparation, &forbidden);
+                assert!(preparation.is_none(), "sibling {seed} {round}");
+            }
+            heads.push((id, h.checkpoint.branch_id.clone()));
         }
         // Sample both a repeatable seed and a fresh one on the real adapter.
         if seed == 17 || seed == random {
@@ -621,4 +682,162 @@ async fn random_forks_tool_pairs_and_concurrent_withdrawals() {
             }
         }
     }
+}
+
+#[test]
+fn preparation_is_bound_to_snapshot_head_even_if_covered_prefix_is_shared() {
+    let mut h = spec().history;
+    append(&mut h, "common", text("public"));
+    append(&mut h, "private", text("branch A"));
+    let mut saved = prepared("common", "common", 2);
+    saved.branch_head = "private".into();
+    append(
+        &mut h,
+        "fork",
+        json!({"kind":"branch","payload":{"from_event_id":"common","branch_id":"B"}}),
+    );
+    h.events.last_mut().unwrap().parent_id = Some("common".into());
+    h.checkpoint.branch_id = "B".into();
+    for erase in [false, true] {
+        let mut saved = Some(saved.clone());
+        let mut other = h.clone();
+        if erase {
+            withdraw(&mut other, "private", "forgotten")
+        }
+        other.project_for(&mut saved).unwrap();
+        assert!(saved.is_none());
+    }
+}
+
+#[test]
+fn excerpt_never_overwrites_a_tombstone_or_an_entirely_hidden_tool_exchange() {
+    for reason in ["forgotten", "deleted", "replaced"] {
+        for target in ["text", "req", "res"] {
+            let mut h = spec().history;
+            append(&mut h, "text", text("sensitive"));
+            append(
+                &mut h,
+                "req",
+                json!({"kind":"tool_request","payload":{"callId":"c","name":"f","providerId":"p","arguments":{}}}),
+            );
+            append(
+                &mut h,
+                "res",
+                json!({"kind":"tool_result","payload":{"callId":"c","outcome":"succeeded","result":"private","media":[]}}),
+            );
+            withdraw(&mut h, target, reason);
+            let ids = if target == "text" {
+                vec!["text"]
+            } else {
+                vec!["req", "res"]
+            };
+            for id in ids {
+                append(
+                    &mut h,
+                    &format!("ex-{id}"),
+                    json!({"kind":"excerpt","payload":{"target_id":id,
+                    "history_through":4,"content":[{"type":"text","text":"leaking-excerpt"}]}}),
+                );
+            }
+            h.project().unwrap();
+            assert!(
+                !serde_json::to_string(&h)
+                    .unwrap()
+                    .contains("leaking-excerpt")
+            );
+        }
+    }
+    let mut h = spec().history;
+    withdraw(&mut h, "root", "deleted");
+    assert_eq!(h.project(), Err(SessionError::InvalidCoverage));
+}
+
+#[test]
+fn paired_withdrawal_precedes_the_prefix_scan() {
+    let mut h = spec().history;
+    append(
+        &mut h,
+        "req",
+        json!({"kind":"tool_request","payload":{"callId":"c","name":"f","providerId":"p","arguments":{}}}),
+    );
+    append(&mut h, "between", summary(1, 1, 1, "sensitive"));
+    append(
+        &mut h,
+        "res",
+        json!({"kind":"tool_result","payload":{"callId":"c","outcome":"succeeded","result":"private","media":[]}}),
+    );
+    withdraw(&mut h, "res", "deleted");
+    h.project().unwrap();
+    assert!(h.checkpoint.summary_id.is_none());
+}
+
+// The peer supplies 999999 for every watermark, even on the second turn.
+async fn forged_delta(
+    h: &Snapshot,
+    saved: Option<core_wire::runner::v1::PreparedHandover>,
+) -> core_domain::session::v1::SessionEvent {
+    let mut run = spec();
+    run.history = h.clone();
+    run.start.inputs.clear();
+    run.start.task_input_ids.clear();
+    run.start.committed_through = h.checkpoint.through;
+    run.start.prepared_handover = saved;
+    let mut handle = runner("water-fuzz").start(run, &call()).await.unwrap();
+    let Some(RunEvent::Checkpoint { mut snapshot, .. }) = handle.events.recv().await else {
+        panic!("no delta")
+    };
+    handle.cancel.cancel();
+    assert_eq!(handle.outcome.await.unwrap(), RunOutcome::Cancelled);
+    snapshot.events.pop().unwrap()
+}
+
+#[tokio::test]
+async fn later_sibling_withdrawal_and_three_clean_rounds_ignore_dormant_preparation() {
+    let mut h = spec().history;
+    h.checkpoint.pending_input_ids.clear();
+    append(&mut h, "common", text("public"));
+    let saved = prepared("common", "common", 1);
+    append(&mut h, "new", text("erased"));
+    append(&mut h, "tip", text("keep"));
+    append(&mut h, "sibling", text("elsewhere"));
+    h.events.last_mut().unwrap().parent_id = Some("new".into());
+    withdraw(&mut h, "new", "forgotten");
+    h.checkpoint.branch_head = "tip".into();
+    for _ in 0..3 {
+        let delta = forged_delta(&h, Some(saved.clone())).await;
+        assert!(
+            matches!(&delta.event,Event::Handover{history_through,..} if *history_through==h.checkpoint.through)
+        );
+        h.checkpoint.through = delta.seq;
+        h.checkpoint.branch_head.clone_from(&delta.event_id);
+        h.events.push(delta);
+        let mut view = h.clone();
+        let mut unused = Some(saved.clone());
+        view.project_for(&mut unused).unwrap();
+        assert!(unused.is_none());
+        assert_eq!(
+            view.checkpoint.summary_id,
+            Some(h.checkpoint.branch_head.clone())
+        );
+    }
+}
+
+#[tokio::test]
+async fn imported_deletion_reaches_real_pi_without_legacy_summary_or_excerpt() {
+    // This same file is compared with every event read back from the
+    // isolated SQLite -> PostgreSQL import by core-admin.
+    let Some(supervisor) = pi() else { return };
+    let mut run = spec();
+    let h = &mut run.history;
+    h.events = serde_json::from_str(include_str!(
+        "../../../../fixtures/D07/deleted-history.json"
+    ))
+    .unwrap();
+    h.checkpoint.branch_head = "stock".into();
+    h.checkpoint.through = 6;
+    h.checkpoint.privacy_epoch = 0;
+    run.start.committed_through = 6;
+    let request = model_payload(&supervisor, run).await;
+    assert!(request.contains("SURVIVING-MESSAGE"));
+    assert!(!request.contains("ERASED-MARKER"));
 }
