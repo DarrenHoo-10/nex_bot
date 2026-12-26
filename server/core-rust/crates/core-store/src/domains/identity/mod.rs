@@ -17,6 +17,7 @@ mod challenges;
 mod directory;
 mod links;
 mod recovery;
+mod resolution;
 pub use recovery::Receipt;
 mod resources;
 mod sessions;

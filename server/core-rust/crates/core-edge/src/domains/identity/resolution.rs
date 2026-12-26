@@ -1,0 +1,77 @@
+use super::*;
+
+/// Installed only on G. Implementations may query an authoritative receipt;
+/// lack of a response (including a normal session lookup) is never evidence.
+pub trait DeletionChecks: Send + Sync {
+    fn lookup<'a>(
+        &'a self,
+        target: Uuid,
+        operation: Uuid,
+        call: &'a Call,
+    ) -> Pending<'a, Option<DeletionReceipt>>;
+}
+pub struct DeletionReceipt {
+    pub target: Uuid,
+    pub operation: Uuid,
+    pub reference: String,
+    pub deleted: bool,
+}
+pub struct DeletionVerifier(pub Arc<dyn DeletionChecks>);
+
+impl Gateway {
+    // Run only when the operation was never dispatched. Use a new short
+    // deadline so cancellation of the original request cannot prevent cleanup.
+    pub(super) async fn unsent(&self, id: &str, claim: Option<&PendingLogin>) -> Result<()> {
+        let cleanup = Call {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        };
+        let mut tx = self.write(&cleanup).await?;
+        tx.cancel_unsent(id, claim).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(super) async fn check_deletion(
+        &self,
+        checks: &dyn DeletionChecks,
+        call: &Call,
+    ) -> Result<()> {
+        let mut tx = self.write(call).await?;
+        let next = tx.next_deletion_probe().await?;
+        tx.commit().await?;
+        let Some((id, wid)) = next else { return Ok(()) };
+        let Some(receipt) = checks.lookup(wid, id, call).await? else {
+            return Ok(());
+        };
+        if receipt.operation != id || receipt.target != wid || receipt.reference.trim().is_empty() {
+            return Err(CoreError::Busy);
+        }
+        if receipt.deleted {
+            self.reconcile_deleted(wid, id, &receipt.reference, call)
+                .await
+        } else {
+            self.reconcile_not_deleted(wid, id, &receipt.reference, call)
+                .await
+        }
+    }
+
+    /// Trusted controller API, never mounted as a user endpoint. No second
+    /// deletion request is issued. The audit hash and tombstone commit together.
+    pub async fn reconcile_deleted(
+        &self,
+        wid: Uuid,
+        id: Uuid,
+        evidence: &str,
+        call: &Call,
+    ) -> Result<()> {
+        let _guard = self
+            .exchange_lock(&format!("delete:{wid}"))
+            .await
+            .try_lock_owned()
+            .map_err(|_| CoreError::Busy)?;
+        self.allow_legacy(wid).await?;
+        let mut tx = self.write(call).await?;
+        tx.confirm_deleted(id, wid, evidence).await?;
+        self.protected_commit(tx).await
+    }
+}

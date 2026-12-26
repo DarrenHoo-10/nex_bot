@@ -156,12 +156,19 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
                     deadline: Instant::now() + Duration::from_secs(5),
                     cancel: run.stop.clone(),
                 };
-                publisher
-                    .0
-                    .publish(run.context.wid(), run.context.cut_epoch(), &route, &call)
-                    .await?;
+                let result = tokio::time::timeout_at(
+                    call.deadline,
+                    publisher
+                        .0
+                        .publish(run.context.wid(), run.context.cut_epoch(), &route, &call),
+                )
+                .await;
                 let mut tx = store.write(&run.context, &run.fence).await?;
-                tx.ack_callback(&route).await?;
+                if matches!(result, Ok(Ok(()))) {
+                    tx.ack_callback(&route).await?;
+                } else {
+                    tx.defer_callback(&route).await?;
+                }
                 tx.commit().await?;
             }
             Ok(Some(Instant::now()))

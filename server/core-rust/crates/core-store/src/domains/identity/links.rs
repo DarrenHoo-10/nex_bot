@@ -73,8 +73,8 @@ impl<M: Send> PgTx<M> {
     pub async fn pending_callback(&mut self) -> Result<Option<CallbackRoute>> {
         let row = sqlx::query(
             "SELECT kind,digest,principal,expires,version FROM app.identity_callbacks
-          WHERE wid=app.current_wid() AND pending ORDER BY kind,digest LIMIT 1",
-        )
+          WHERE wid=app.current_wid() AND pending AND failures<10 AND due_ms<=$1 ORDER BY due_ms,kind,digest LIMIT 1",
+        ).bind(now())
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
@@ -127,7 +127,7 @@ impl PgWrite {
                 if enabled { 253402300799000 } else { 0 },
             ),
             RouteChange::Consumed(digest) => {
-                sqlx::query("UPDATE app.identity_callbacks SET pending=true,version=version+1,expires=0
+                sqlx::query("UPDATE app.identity_callbacks SET pending=true,failures=0,due_ms=0,version=version+1,expires=0
                  WHERE wid=app.current_wid() AND kind IN ('google_oauth','github_oauth') AND digest=$1 AND expires<>0")
                  .bind(digest).execute(self.connection()).await.map_err(db_error)?;
                 self.notify_on_commit("identity.callbacks");
@@ -136,8 +136,24 @@ impl PgWrite {
         };
         sqlx::query("INSERT INTO app.identity_callbacks AS c(wid,kind,digest,principal,expires,version,pending)
           VALUES(app.current_wid(),$1,$2,$3,$4,2,true) ON CONFLICT(wid,kind,digest) DO UPDATE SET
-          version=c.version+1,expires=excluded.expires,pending=true")
+          version=c.version+1,expires=excluded.expires,pending=true,failures=0,due_ms=0")
           .bind(kind).bind(digest).bind(principal).bind(expires).execute(self.connection()).await.map_err(db_error)?;
+        self.notify_on_commit("identity.callbacks");
+        Ok(())
+    }
+    pub async fn defer_callback(&mut self, r: &CallbackRoute) -> Result<()> {
+        sqlx::query("UPDATE app.identity_callbacks SET due_ms=$4+1000*(1 << least(failures,9)),failures=failures+1
+          WHERE wid=app.current_wid() AND kind=$1 AND digest=$2 AND version=$3 AND pending AND failures<10")
+          .bind(&r.kind).bind(&r.digest).bind(r.version).bind(now()).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn resume_callback(&mut self, kind: &str, digest: &str) -> Result<()> {
+        let n=sqlx::query("UPDATE app.identity_callbacks SET due_ms=0,failures=0 WHERE wid=app.current_wid() AND kind=$1
+           AND digest=$2 AND pending AND failures>=10")
+           .bind(kind).bind(digest).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if n != 1 {
+            return Err(CoreError::Conflict);
+        }
         self.notify_on_commit("identity.callbacks");
         Ok(())
     }

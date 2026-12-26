@@ -133,7 +133,7 @@ impl Gateway {
             .prepare_delete(id, l.wid, &l.session, token, call)
             .await?;
         if upstream.subject != l.subject {
-            return Err(CoreError::Forbidden);
+            return Err(CoreError::Busy);
         }
         if !provider::scoped(&upstream.cookie) {
             return Err(error(403, "请重新登录后再注销账号"));
@@ -142,7 +142,7 @@ impl Gateway {
             return Err(CoreError::Busy);
         }
         if self.provider.status(&upstream).await?.subject != l.subject {
-            return Err(CoreError::Forbidden);
+            return Err(CoreError::Busy);
         }
         let mut tx = self.write(call).await?;
         tx.lock_owner().await?;
@@ -156,8 +156,14 @@ impl Gateway {
         }
         tx.start_identity_effect(&id.to_string(), "delete", &l.wid.to_string())
             .await?;
-        tx.commit().await?;
-        self.fault(13)?;
+        if let Err(e) = tx.commit().await {
+            self.unsent(&id.to_string(), None).await?;
+            return Err(e);
+        }
+        if let Err(e) = call.check().and_then(|_| self.fault(13)) {
+            self.unsent(&id.to_string(), None).await?;
+            return Err(e);
+        }
         let (result, rejected) = self.provider.delete(&upstream, ip).await;
         let mut tx = self.write(call).await?;
         if rejected {
@@ -191,6 +197,11 @@ impl Gateway {
         evidence: &str,
         call: &Call,
     ) -> Result<()> {
+        let _guard = self
+            .exchange_lock(&format!("delete:{wid}"))
+            .await
+            .try_lock_owned()
+            .map_err(|_| CoreError::Busy)?;
         if evidence.trim().is_empty()
             || self.read().await?.deletion_status(id, wid).await? != "unknown"
         {
@@ -251,11 +262,31 @@ impl Gateway {
             _ => return Err(CoreError::NotFound),
         };
         let route = path.replacen("/api/", "/v1/nexbot/", 1);
+        if matches!(path, "/api/account/methods" | "/api/account/link/poll") {
+            return Ok(reply(
+                200,
+                self.provider
+                    .action(&route, &payload, Some(u), client.ip)
+                    .await?,
+            ));
+        }
+        let scope = self.bindings.index_key.routing_digest(
+            &route,
+            &format!(
+                "{}:{}",
+                s.session.id,
+                payload["provider"]
+                    .as_str()
+                    .or_else(|| payload["ticket"].as_str())
+                    .unwrap_or_default()
+            ),
+        );
         let out = self
             .external(
                 &route,
-                &s.session.id,
+                &scope,
                 call,
+                None,
                 self.provider.action(&route, &payload, Some(u), client.ip),
             )
             .await?;
@@ -320,8 +351,9 @@ impl Gateway {
         let response = self
             .external(
                 route,
-                "registration",
+                &self.bindings.index_key.routing_digest(route, &mail),
                 call,
+                None,
                 self.provider.action(route, &payload, None, ip),
             )
             .await?;

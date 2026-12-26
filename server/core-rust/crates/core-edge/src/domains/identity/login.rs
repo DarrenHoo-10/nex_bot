@@ -202,6 +202,7 @@ impl Gateway {
                         SMS,
                         id,
                         call,
+                        None,
                         self.provider.action(SMS, &json!({"phone":phone}), None, ip),
                     )
                     .await
@@ -254,14 +255,20 @@ impl Gateway {
     async fn exchange_login(
         &self,
         route: &str,
-        id: &str,
+        p: &PendingLogin,
         payload: &Value,
         ip: Option<IpAddr>,
         call: &Call,
     ) -> Result<Verified> {
+        let claim = match route {
+            SMS_LOGIN => Some((p, 5)),
+            CHOICE => Some((p, i64::MAX)),
+            EXCHANGE => Some((p, 1)),
+            _ => None,
+        };
         let mut acquired = None;
         let result = self
-            .external(route, id, call, async {
+            .external(route, &p.id, call, claim, async {
                 let v = self.provider.login(route, payload, ip).await?;
                 if let Verified::Session(s) = &v {
                     acquired = Some(s.clone());
@@ -388,11 +395,12 @@ impl Gateway {
                 instance,
                 name: &p.secret.name,
             };
-            let login = self
-                .external(
+            let (effect, login) = self
+                .send_interactive(
                     "accept",
                     &p.id,
                     call,
+                    None,
                     self.bindings.legacy.accept(grant, call),
                 )
                 .await?;
@@ -402,7 +410,7 @@ impl Gateway {
                 || login.token.is_empty()
                 || login.expires_at > u.expires_at
             {
-                return Err(CoreError::Forbidden);
+                return Err(CoreError::Busy);
             }
             let locator = Locator {
                 wid: target,
@@ -418,6 +426,7 @@ impl Gateway {
             tx.consume_login(&p.id).await?;
             tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
                 .await?;
+            tx.finish_identity_effect(&effect, "done").await?;
             tx.commit().await?;
             login
         };
@@ -492,9 +501,7 @@ impl Gateway {
                     Ok(user) if user.subject == s.subject => user,
                     other => {
                         let _ = self.provider.revoke(&s).await;
-                        return Err(other
-                            .err()
-                            .unwrap_or_else(|| error(410, "该账号已注销，请重新注册")));
+                        return Err(other.err().unwrap_or(CoreError::Busy));
                     }
                 };
                 s.display_name = user.display;
@@ -551,14 +558,10 @@ impl Gateway {
                 self.close(id, call).await?;
                 return Err(error(401, "验证码错误次数过多，请重新获取"));
             }
-            let mut tx = self.write(call).await?;
-            tx.claim_login(&p, if route == SMS_LOGIN { 5 } else { i64::MAX })
-                .await?;
-            tx.commit().await?;
         } else {
             self.close(id, call).await?
         }
-        let result = self.exchange_login(route, id, &payload, ip, call).await;
+        let result = self.exchange_login(route, &p, &payload, ip, call).await;
         if retryable
             && (result.is_ok()
                 || matches!(
@@ -568,7 +571,15 @@ impl Gateway {
                         ..
                     })
                 )
-                || (route == SMS_LOGIN && p.attempts >= 4))
+                || (route == SMS_LOGIN
+                    && p.attempts >= 4
+                    && matches!(
+                        result,
+                        Err(CoreError::Identity {
+                            status: 400..=499,
+                            ..
+                        })
+                    )))
             && let Err(e) = self.close(id, call).await
         {
             if let Ok(Verified::Session(u)) = &result {
@@ -639,14 +650,8 @@ impl Gateway {
             self.close(&p.id, call).await?;
             return Err(invalid_challenge());
         }
-        let mut tx = self.write(call).await?;
-        tx.claim_login(&p, 1).await?;
-        tx.commit().await?;
         let payload = json!({"code":code,"codeVerifier":p.secret.verifier,"redirectUri":p.secret.redirect_uri});
-        match self
-            .exchange_login(EXCHANGE, &p.id, &payload, ip, call)
-            .await
-        {
+        match self.exchange_login(EXCHANGE, &p, &payload, ip, call).await {
             Ok(Verified::Choice(c)) => p.secret.choice = Some(c),
             Ok(Verified::Session(u)) => p.secret.upstream = Some(u),
             Err(e) => {

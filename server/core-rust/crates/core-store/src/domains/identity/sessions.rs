@@ -471,7 +471,7 @@ impl PgWrite {
         let sql = "SELECT f.id,f.kind,f.ref,s.version,c.client_instance_hash FROM control.identity_effect f
                    LEFT JOIN control.user_sessions s ON f.wid=s.wid AND s.id=f.ref
                    LEFT JOIN control.client_sessions c ON c.wid=s.wid AND c.session_id=s.id
-                   WHERE f.wid=$1 AND f.state='ready' AND f.due_ms<=$2 AND f.kind IN ('legacy_logout','rotation_log','legacy_hold','login','revoked','rotated','deleted','isolate','profile')
+                   WHERE f.wid=$1 AND f.state='ready' AND NOT f.paused AND f.due_ms<=$2 AND f.kind IN ('legacy_logout','rotation_log','legacy_hold','login','revoked','rotated','deleted','isolate','profile')
                    ORDER BY f.updated_at, CASE f.kind WHEN 'revoked' THEN 0 WHEN 'isolate' THEN 0 ELSE 1 END,f.id LIMIT 1
                    FOR UPDATE OF f SKIP LOCKED";
         let row = sqlx::query_as::<_, (String, String, String, Option<i64>, Option<String>)>(sql)

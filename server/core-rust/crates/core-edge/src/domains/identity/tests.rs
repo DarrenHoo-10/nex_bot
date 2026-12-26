@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 mod csp;
+mod resolution;
 struct Dependencies;
 impl Devices for Dependencies {
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
@@ -144,6 +145,7 @@ struct Counters {
     code: AtomicUsize,
     choice: AtomicUsize,
     delete: AtomicUsize,
+    delete_sent: AtomicUsize,
 }
 struct Fixture {
     auth: Arc<WorkspaceAuth>,
@@ -253,6 +255,7 @@ async fn fixture(db: &Database) -> Fixture {
         }))
         .route("/v1/nexbot/logout",post(|Extension(c):Stats|async move{c.logout.fetch_add(1,SeqCst);Json(json!({}))}))
         .route(provider::DELETE,post(|Extension(c):Stats|async move{
+            c.delete_sent.fetch_add(1,SeqCst);
             let status=c.delete.load(SeqCst) as u16;
             (StatusCode::from_u16(status).unwrap(),Json(json!({"error":"admin_cannot_delete"})))
         }))
@@ -289,7 +292,7 @@ async fn fixture(db: &Database) -> Fixture {
         .route(
             "/v1/nexbot/account/methods",
             post(|| async { Json(json!({"canBind":true,"available":["apple","invalid"]})) }),
-        );
+        ).route("/v1/nexbot/account/link/poll",post(||async{Json(json!({"status":"pending"}))}));
     let vault = Vault::new(&[4; 32], None).unwrap();
     let s = Upstream {
         cookie: format!("nexbot_{}", "2".repeat(64)),
@@ -1520,10 +1523,12 @@ async fn register_routes_omit_empty_invites_and_support_in_place_retry() {
         // Only the operation reference is persisted. Malformed requests
         // never create an outbox row or contact the provider.
         let (total,redacted):(i64,i64)=sqlx::query_as(
-            "SELECT count(*),count(*) FILTER(WHERE ref='registration')
+            "SELECT count(*),count(*) FILTER(WHERE ref ~ '^[a-f0-9]{64}$')
              FROM control.identity_effect WHERE kind IN ('/v1/nexbot/register','/v1/nexbot/register/code')")
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!((total, redacted), (10, 10));
+        let unique:i64=sqlx::query_scalar("SELECT count(DISTINCT ref) FROM control.identity_effect WHERE kind IN ('/v1/nexbot/register','/v1/nexbot/register/code')").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(unique, 6);
     }
     isolated(scenario).await
 }
@@ -1767,9 +1772,13 @@ async fn deletion_preflight_refusal_ambiguity_recovery_and_confirmation() {
             run(&f.public, delete("delete"), public).await;
             assert!(alive(&f, "delete").await);
         }
-        for point in [0, 13] {
+        inject(&f,13);
+        run(&f.public,delete("delete"),503).await;
+        assert!(alive(&f,"delete").await);
+        let released:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.identity_effect WHERE kind='delete' AND state='failed' AND resolution='not_dispatched')").fetch_one(&db.admin).await.unwrap();
+        assert!(released);
+        {
             f.counts.delete.store(503, SeqCst);
-            inject(&f, point);
             run(&f.public, delete("delete"), 503).await;
             assert!(matches!(
                 f.g.resolve_token("delete", false, &call()).await,

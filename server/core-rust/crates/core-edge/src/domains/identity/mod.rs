@@ -22,6 +22,8 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 mod auth;
+mod resolution;
+pub use resolution::{DeletionChecks, DeletionReceipt, DeletionVerifier};
 mod directory;
 pub use directory::DeviceDirectory;
 mod security;
@@ -193,31 +195,70 @@ impl Gateway {
         }
         Ok(config)
     }
-    // The edge principal has no privileges on business outboxes. Mark the
-    // operation sending before I/O. A cancelled future is recovered as unknown.
     async fn external<T>(
         &self,
         kind: &str,
         reference: &str,
         call: &Call,
+        claim: Option<(&PendingLogin, i64)>,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        let (id, value) = self
+            .send_interactive(kind, reference, call, claim, work)
+            .await?;
+        // A provider acknowledgement is an audit record only. It is never
+        // consulted to skip business processing on a later login.
+        let mut tx = self.write(call).await?;
+        tx.finish_identity_effect(&id, "done").await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+    async fn send_interactive<T>(
+        &self,
+        kind: &str,
+        reference: &str,
+        call: &Call,
+        claim: Option<(&PendingLogin, i64)>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<(String, T)> {
         let id = Uuid::new_v4().to_string();
         let mut tx = self.write(call).await?;
-        tx.start_identity_effect(&id, kind, reference).await?;
-        tx.commit().await?;
-        let result = work.await;
-        let state = match &result {
-            Ok(_) => "done",
-            Err(CoreError::Identity {
+        if let Some((p, max)) = claim {
+            tx.claim_login(p, max).await?;
+        }
+        tx.begin_interactive(&id, kind, reference).await?;
+        if let Err(e) = tx.commit().await {
+            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            return Err(e);
+        }
+        if let Err(e) = call.check().and_then(|_| self.fault(14)) {
+            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            return Err(e);
+        }
+        let failure = match work.await {
+            Ok(value) => return Ok((id, value)),
+            Err(e) => e,
+        };
+        if matches!(
+            failure,
+            CoreError::Identity {
+                code: Some("not_dispatched"),
+                ..
+            }
+        ) {
+            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            return Err(provider::unreachable());
+        }
+        let state = match &failure {
+            CoreError::Identity {
                 status: 400..=499, ..
-            }) => "failed",
-            Err(_) => "unknown",
+            } => "failed",
+            _ => "unknown",
         };
         let mut tx = self.write(call).await?;
         tx.finish_identity_effect(&id, state).await?;
         tx.commit().await?;
-        result
+        Err(failure)
     }
 }
 
@@ -311,6 +352,18 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 tx.finish_revoke(&id, result).await?;
                 tx.commit().await?;
+            }
+            if let Ok(checks) = run.state.service::<DeletionVerifier>() {
+                let call = Call {
+                    cancel: run.stop.child_token(),
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                };
+                // A failed receipt query never holds up unrelated deliveries.
+                let _ = tokio::time::timeout_at(
+                    call.deadline,
+                    g.check_deletion(checks.0.as_ref(), &call),
+                )
+                .await;
             }
             dispatch_changes(run).await
         })

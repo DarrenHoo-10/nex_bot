@@ -23,13 +23,16 @@ impl PgWrite {
         }
         Ok(())
     }
-    // Lock even on a miss. A negative answer is authoritative only after
-    // any racing application has either committed or rolled back.
+}
+
+impl<M: Send> PgTx<M> {
+    // The single active G fences the receipt key before taking the snapshot.
     pub async fn directory_applied(&mut self, target: Uuid, key: &str) -> Result<bool> {
-        self.lock_directory(target, key).await?;
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.directory_receipt WHERE wid=app.current_wid() AND target_wid=$1 AND effect_key=$2)")
          .bind(target).bind(key).fetch_one(self.connection()).await.map_err(db_error)
     }
+}
+impl PgWrite {
     async fn lock_directory(&mut self, target: Uuid, key: &str) -> Result<()> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('d02:'||app.current_wid()::text||$1::uuid::text||$2,0))")
         .bind(target).bind(key).execute(self.connection()).await.map_err(db_error)?;

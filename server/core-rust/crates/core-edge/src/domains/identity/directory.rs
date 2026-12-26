@@ -47,10 +47,18 @@ impl AuxiliaryPort for DeviceDirectory {
     ) -> Pending<'a, bool> {
         Box::pin(async move {
             self.scope(ctx)?;
-            let mut tx = self.gateway.write(call).await?;
-            let applied = tx.directory_applied(ctx.wid(), key).await?;
-            tx.commit().await?;
-            Ok(applied)
+            call.check()?;
+            let _gate = self
+                .gateway
+                .exchange_lock(&format!("directory:{key}"))
+                .await
+                .try_lock_owned()
+                .map_err(|_| CoreError::Busy)?;
+            self.gateway
+                .read()
+                .await?
+                .directory_applied(ctx.wid(), key)
+                .await
         })
     }
     fn perform<'a>(
@@ -66,7 +74,6 @@ impl AuxiliaryPort for DeviceDirectory {
             if matches!(&op, Auxiliary::Node { .. } | Auxiliary::Bootstrap { .. }) {
                 return Err(CoreError::Forbidden);
             }
-            let mut tx = g.write(call).await?;
             if let Auxiliary::Directory {
                 device,
                 version,
@@ -74,6 +81,12 @@ impl AuxiliaryPort for DeviceDirectory {
                 ..
             } = op
             {
+                let _gate = g
+                    .exchange_lock(&format!("directory:{key}"))
+                    .await
+                    .try_lock_owned()
+                    .map_err(|_| CoreError::Busy)?;
+                let mut tx = g.write(call).await?;
                 tx.apply_device(ctx.wid(), key, &device, version, digest.as_deref())
                     .await?;
                 tx.commit().await?;
@@ -82,6 +95,7 @@ impl AuxiliaryPort for DeviceDirectory {
             if !matches!(ctx.principal(),Principal::User(id) if id=="local-owner") {
                 return Err(CoreError::Forbidden);
             }
+            let mut tx = g.write(call).await?;
             tx.lock_owner().await?;
             let owner = ctx.session().ok_or(CoreError::Forbidden)?;
             let active = tx

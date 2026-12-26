@@ -40,7 +40,7 @@ pub(super) fn scoped(s: &str) -> bool {
 fn bad() -> CoreError {
     error(502, "用户中心返回了无效的身份结果")
 }
-fn unreachable() -> CoreError {
+pub(super) fn unreachable() -> CoreError {
     error(503, "用户中心暂时无法连接，请稍后重试")
 }
 fn failure(path: &str, s: u16, code: &str) -> CoreError {
@@ -278,6 +278,7 @@ impl ProviderClient {
         Ok(Self {
             base: ISSUER.into(),
             client: Client::builder()
+                .retry(reqwest::retry::never())
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .timeout(Duration::from_secs(5))
@@ -361,7 +362,33 @@ impl ProviderClient {
             .header("accept", "application/json")
             .send()
             .await
-            .map_err(|_| unreachable())?;
+            .map_err(|e| {
+                // Builder/connection failures precede transmission. A read
+                // timeout or broken response is deliberately inconclusive.
+                *rejected = e.is_builder() || e.is_connect();
+                if *rejected
+                    && matches!(
+                        path,
+                        SMS | SMS_LOGIN
+                            | CHOICE
+                            | EXCHANGE
+                            | PASSWORD
+                            | APPLE
+                            | REGISTER
+                            | CODE
+                            | "/v1/login"
+                            | "/v1/nexbot/account/link/start"
+                            | "/v1/nexbot/account/link/confirm"
+                    )
+                {
+                    return CoreError::Identity {
+                        status: 503,
+                        message: "用户中心暂时无法连接，请稍后重试".into(),
+                        code: Some("not_dispatched"),
+                    };
+                }
+                unreachable()
+            })?;
         let status = res.status().as_u16();
         let ok = res.status().is_success();
         *rejected = matches!(status, 400 | 401 | 403 | 404 | 429);
