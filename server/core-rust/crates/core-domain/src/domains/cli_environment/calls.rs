@@ -5,6 +5,7 @@ use crate::{
     legacy_digest::{canonical, hash},
     ports::Call,
 };
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,6 +109,22 @@ fn plain(v: &Value, depth: u8) -> bool {
 pub const RECEIPT_SOURCE: &str = "cli.environment";
 
 impl Command {
+    pub fn one_shot(self) -> bool {
+        matches!(
+            self,
+            Self::Secret(Secret::Material) | Self::Todo(Todo::LinuxCommand)
+        )
+    }
+
+    pub fn deletes_target(self) -> bool {
+        matches!(
+            self,
+            Self::Secret(Secret::Delete)
+                | Self::Memory(Memory::Delete | Memory::Forget)
+                | Self::Kb(Kb::Delete)
+        )
+    }
+
     pub fn read_only(self) -> bool {
         matches!(
             self,
@@ -206,6 +223,15 @@ fn version(family: Family, args: &Value) -> std::result::Result<Option<i64>, App
         .ok_or(ApprovalError::Invalid("参数 version 必须为整数"))
 }
 
+pub const SESSION_ENDED: CoreError = CoreError::Legacy {
+    status: 409,
+    message: std::borrow::Cow::Borrowed("会话已结束，没有执行"),
+    code: None,
+};
+
+/// Bound by the authenticated router, never deserialized from a device frame.
+pub type WriteCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
 pub struct Request<'a> {
     pub id: &'a str,
     pub request: &'a str,
@@ -213,6 +239,7 @@ pub struct Request<'a> {
     pub key: String,
     pub args: &'a Value,
     approved: Option<Preview>,
+    check: Option<WriteCheck>,
 }
 impl<'a> Request<'a> {
     pub fn parse(dev: &str, v: &'a Value) -> Result<Self> {
@@ -235,7 +262,14 @@ impl<'a> Request<'a> {
             key,
             args,
             approved: None,
+            check: None,
         })
+    }
+    pub fn bind_write_check(&mut self, check: WriteCheck) {
+        self.check = Some(check);
+    }
+    pub fn write_check(&self) -> Option<&WriteCheck> {
+        self.check.as_ref()
     }
     pub fn allowed(&self) -> bool {
         // Never allow a CLI argument to replace the authenticated principal or link.
@@ -512,6 +546,12 @@ pub struct Confirmation<'a> {
 /// Resolve group via D13's durable session binding and active external members,
 /// project via device-specific cwd/repo_root. Re-read on every lookup.
 pub trait LiveSessions: Send + Sync {
+    /// Local liveness only. This runs while holding the workflow lock and
+    /// immediately before commit. Never wait on I/O. Fail closed if unavailable.
+    fn is_current(&self, _key: &str, _socket: Uuid, _generation: Uuid) -> bool {
+        false
+    }
+
     /// D25 issues a ten-minute core permission card bound to the original
     /// workspace, socket, session generation, command, receipt, id and version.
     /// Close the card before returning on deadline, disconnection or cancellation.
@@ -539,7 +579,8 @@ pub trait LiveSessions: Send + Sync {
 /// Validate resource visibility and version inside the domain transaction.
 /// Persist a domain receipt under (wid, receipt) with any mutation. replay
 /// must only read that result, re-authorize it, and fail closed if missing,
-/// forgotten or pending. Never cache raw secret material or issue a new grant.
+/// forgotten or pending. A committed deletion is acknowledged by the router
+/// without reopening the deleted target. Never cache raw secrets or issue a new grant.
 pub trait Commands: Send + Sync {
     /// Only called on fresh commands requiring permission. Resolve the
     /// target from this workspace and refuse unsupported operations.
@@ -550,8 +591,9 @@ pub trait Commands: Send + Sync {
         req: &'a Request<'_>,
         call: &'a Call,
     ) -> Pending<'a, Preview>;
-    /// For writes call tx.cli_accept_command(req, receipt) inside the same
-    /// transaction as the mutation and domain result. On Some(id), do not
+    /// For writes call tx.cli_accept_command(req, receipt) immediately after
+    /// lock_workflow(), before business writes. It installs the final session
+    /// check on the same transaction. On Some(id), do not
     /// mutate again. Compare approved() and approved_snapshot() to the
     /// locked target. Pure reads never claim a write fence or a receipt.
     fn execute<'a>(

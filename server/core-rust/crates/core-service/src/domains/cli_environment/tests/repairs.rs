@@ -508,3 +508,237 @@ async fn device_registration_retries_database_only_and_replays_exact_receipt() {
     })
     .await
 }
+
+#[tokio::test]
+async fn lost_commit_reply_replays_deletes_without_reopening_the_resource() {
+    async fn run(db: Database) {
+        let f = setup(&db).await;
+        let fake = &f.fake;
+        let router = || {
+            f.run.state.clone().with_service(dcp::Router::new(
+                fake.clone(),
+                [Family::Memory, Family::Kb, Family::Secret, Family::Todo]
+                    .into_iter()
+                    .map(|family| (family, fake.clone() as Arc<dyn Commands>))
+                    .collect(),
+            ))
+        };
+        let first = router();
+        let retry = router();
+        let c = call();
+        let ctx = fake
+            .context(RouteId("/dcp/v1/connect"), "GET", true, &c)
+            .await
+            .unwrap();
+        let input = |state| dcp::Incoming {
+            state,
+            ctx: &ctx,
+            fence: None,
+            call: &c,
+            device: "a",
+            socket: fake.socket,
+        };
+        for (family, command) in [
+            ("kb", "delete"),
+            ("memory", "delete"),
+            ("memory", "forget"),
+            ("secret", "delete"),
+            ("memory", "update"),
+        ] {
+            let mut frame = json!({"type":format!("cli.{family}.call"),"command":command,"ref":"pi:s","callId":"lost","requestId":format!("{family}-{command}"),"args":{"id":"visible","expectedVersion":3}});
+            let done = dcp::receive(input(&first), &frame).await.unwrap();
+            assert_eq!(done["ok"], true);
+            let cards = fake.cards.load(Ordering::SeqCst);
+            frame["callId"] = json!("retry");
+            let again = dcp::receive(input(&retry), &frame).await.unwrap();
+            if command == "update" {
+                assert_eq!(again["text"], done["text"]);
+                assert_eq!(again["ok"], true);
+            } else {
+                assert_eq!(
+                    again,
+                    json!({"type":format!("cli.{family}.result"),"callId":"retry","ok":true,"text":"已完成"})
+                );
+            }
+            assert_eq!(fake.cards.load(Ordering::SeqCst), cards);
+            frame["args"]["id"] = json!("other");
+            assert_eq!(
+                dcp::receive(input(&retry), &frame).await.unwrap()["error"],
+                "请求编号已用于不同内容"
+            );
+        }
+        assert_eq!(fake.exec.load(Ordering::SeqCst), 5);
+        assert_eq!(fake.replay.load(Ordering::SeqCst), 1);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn approved_nex_write_checks_live_session_after_waiting_and_before_commit() {
+    use core_store::domains::cli_environment::CommandReceipt;
+    use tokio::time::{Duration, Instant, sleep, sleep_until, timeout};
+    async fn run(db: Database) {
+        let f = setup(&db).await;
+        let fake = &f.fake;
+        let store = &fake.store;
+        let ctx = fake
+            .context(RouteId("/dcp/v1/connect"), "GET", true, &call())
+            .await
+            .unwrap();
+        let state = f.run.state.clone().with_service(dcp::Router::new(
+            fake.clone(),
+            HashMap::from([(Family::Kb, fake.clone() as Arc<dyn Commands>)]),
+        ));
+        let mut tx = store.write(&ctx, &f.run.fence).await.unwrap();
+        let alias = tx
+            .cli_save_alias("a", "/repo", "/repo/work", "sample")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        for stage in [
+            "generation",
+            "socket",
+            "cancel",
+            "timeout",
+            "before-commit",
+            "normal",
+        ] {
+            let mut c = call();
+            let mut blocker = store.write(&ctx, &f.run.fence).await.unwrap();
+            blocker.lock_workflow().await.unwrap();
+            if stage == "timeout" {
+                c.deadline = Instant::now() + Duration::from_millis(900);
+            }
+            let frame = json!({"type":"cli.kb.call","command":"delete","ref":"pi:s","callId":stage,
+                "args":{"id":alias["id"],"expectedVersion":3,"fixture":stage}});
+            let input = dcp::Incoming {
+                state: &state,
+                ctx: &ctx,
+                fence: None,
+                call: &c,
+                device: "a",
+                socket: fake.socket,
+            };
+            let cards = fake.cards.load(Ordering::SeqCst);
+            let during = async {
+                // Wait until PostgreSQL actually reports a waiter in this isolated database.
+                timeout(Duration::from_secs(1),async {
+                    loop {
+                        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks
+                            WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
+                            .fetch_one(&db.admin).await.unwrap(){break}
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.expect("the approved writer must queue for the workflow lock");
+                assert_eq!(fake.cards.load(Ordering::SeqCst), cards + 1);
+                match stage {
+                    "generation" => {
+                        fake.generation.fetch_add(1, Ordering::SeqCst);
+                    }
+                    "socket" => fake.mode.store(91, Ordering::SeqCst),
+                    "cancel" => c.cancel.cancel(),
+                    "timeout" => sleep_until(c.deadline).await,
+                    _ => {}
+                }
+                blocker.commit().await.unwrap();
+                if stage == "before-commit" {
+                    timeout(Duration::from_secs(2), fake.waiting.notified())
+                        .await
+                        .unwrap();
+                    fake.generation.fetch_add(1, Ordering::SeqCst);
+                    fake.release.notify_one();
+                }
+            };
+            let (reply, ()) = tokio::join!(dcp::receive(input, &frame), during);
+            fake.mode.store(0, Ordering::SeqCst);
+            let reply = reply.unwrap();
+            let mut read = store.read(&ctx).await.unwrap();
+            let row = read.cli_alias("a", "/repo/work").await.unwrap();
+            let receipt = read
+                .cli_command_receipt(&calls::Request::parse("a", &frame).unwrap())
+                .await
+                .unwrap();
+            if stage == "normal" {
+                assert_eq!(reply["ok"], true);
+                assert!(row.is_none());
+                assert!(matches!(receipt, CommandReceipt::Committed(_)));
+            } else {
+                assert_eq!(reply["error"], "会话已结束，没有执行", "{stage}");
+                assert_eq!(row.as_ref(), Some(&alias), "{stage}");
+                assert_eq!(receipt, CommandReceipt::Missing, "{stage}");
+            }
+        }
+        assert_eq!(fake.exec.load(Ordering::SeqCst), 1);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn concurrent_one_shot_calls_use_replay_or_elect_one_retry_after_rollback() {
+    async fn run(db: Database) {
+        let f = setup(&db).await;
+        let fake = &f.fake;
+        let state = f.run.state.clone().with_service(dcp::Router::new(
+            fake.clone(),
+            [Family::Todo, Family::Secret]
+                .into_iter()
+                .map(|family| (family, fake.clone() as Arc<dyn Commands>))
+                .collect(),
+        ));
+        let router = state.service::<dcp::Router>().unwrap();
+        let ctx = fake
+            .context(RouteId("/dcp/v1/connect"), "GET", true, &call())
+            .await
+            .unwrap();
+        for (family, command, commit) in [
+            ("secret", "material", true),
+            ("todo", "linux.command", true),
+            ("secret", "request", true),
+            ("secret", "material", false),
+            ("todo", "linux.command", false),
+        ] {
+            fake.sent.store(0, Ordering::SeqCst);
+            let c = call();
+            let input = || dcp::Incoming {
+                state: &state,
+                ctx: &ctx,
+                fence: None,
+                call: &c,
+                device: "a",
+                socket: fake.socket,
+            };
+            let frame = json!({"type":format!("cli.{family}.call"),"command":command,"ref":"pi:s","requestId":format!("{command}-{commit}"),"callId":"first","args":{"single":commit}});
+            let mut retry = frame.clone();
+            retry["callId"] = json!("second");
+            let control = async {
+                fake.waiting.notified().await;
+                let mut waiter = Box::pin(dcp::receive(input(), &retry));
+                tokio::select! {
+                    _=async{while !router.has_waiter(){tokio::task::yield_now().await;}}=>{},
+                    _=&mut waiter=>panic!("duplicate answered before commit"),
+                }
+                fake.release.notify_one();
+                waiter.await.unwrap()
+            };
+            let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                tokio::join!(dcp::receive(input(), &frame), control)
+            })
+            .await
+            .unwrap();
+            let a = a.unwrap();
+            assert_eq!(a["ok"], commit);
+            assert_eq!(b["callId"], "second");
+            assert_eq!(b["ok"], !commit);
+            let (winner, loser) = if commit { (a, b) } else { (b, a) };
+            assert_eq!(winner["text"], "single-use-test-value");
+            assert!(!loser.to_string().contains("single-use-test-value"));
+            if commit {
+                assert_eq!(loser["error"], "已签发，请重新发起请求");
+            }
+            assert_eq!(fake.sent.load(Ordering::SeqCst), if commit { 1 } else { 2 });
+        }
+        assert_eq!(fake.exec.load(Ordering::SeqCst), 5);
+        assert_eq!(fake.replay.load(Ordering::SeqCst), 3);
+    }
+    isolated(run).await
+}
