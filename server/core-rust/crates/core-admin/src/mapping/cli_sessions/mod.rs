@@ -671,3 +671,5 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod legacy;

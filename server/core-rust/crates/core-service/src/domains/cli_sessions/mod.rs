@@ -538,3 +538,5 @@ pub const JOBS: &[jobs::Job] = &[
         },
     },
 ];
+#[cfg(test)]
+mod tests;
