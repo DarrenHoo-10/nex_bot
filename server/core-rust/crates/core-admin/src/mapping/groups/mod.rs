@@ -33,7 +33,6 @@ pub const TABLES: &[Mapping] = &[
         ],
     ),
     Mapping {
-        sequence: Some("position"),
         defaults: &["external_join"],
         ..Mapping::copy(
             "group_members",
@@ -311,7 +310,7 @@ INSERT INTO group_handoffs VALUES('r','b','c');"#).expect("schema");
                 .await
                 .expect("claim");
             db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-                INSERT INTO app.group_members(wid,group_id,bot_id,manager) VALUES(app.current_wid(),'g','c',0);
+                INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES(app.current_wid(),'g','c',801,0);
                 INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
                 VALUES(app.current_wid(),'new','g','r','owner','next','[]','quiet','',2,0);
                 INSERT INTO app.group_handoffs(wid,root_id,sender,recipient) VALUES(app.current_wid(),'r','b','c');").await;

@@ -1,21 +1,3 @@
--- Imported positions are assigned by 0010. For an empty new workspace,
--- serialize initialization once before its first business insert.
-CREATE FUNCTION app.chat_position() RETURNS trigger LANGUAGE plpgsql
-SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-BEGIN
-  IF NOT app.importing(NEW.wid) AND NOT EXISTS (
-    SELECT FROM control.legacy_sequence WHERE wid=NEW.wid AND target=TG_RELID
-  ) THEN
-    PERFORM control.check_writer(NEW.wid);
-    PERFORM pg_advisory_xact_lock(hashtextextended(NEW.wid::text||':'||TG_RELID::text,0));
-    IF NOT EXISTS (SELECT FROM control.legacy_sequence WHERE wid=NEW.wid AND target=TG_RELID) THEN
-      PERFORM control.init_legacy_seq(NEW.wid,TG_RELID);
-    END IF;
-  END IF;
-  RETURN NEW;
-END $$;
-REVOKE ALL ON FUNCTION app.chat_position() FROM PUBLIC;
-
 -- Extend shared identities, retaining the old workspace key for public rows.
 -- A reference without a legacy workspace (e.g. an FK seed) isn't published.
 CREATE TABLE app.a2a_messages (
@@ -71,9 +53,8 @@ SELECT control.protect('app.agent_journal'), control.guard('app.agent_journal');
 ALTER TABLE app.message
   ADD COLUMN workspace_id text NOT NULL DEFAULT '',
   ADD COLUMN legacy_seq bigint NOT NULL;
-CREATE UNIQUE INDEX message_legacy ON app.message(wid,legacy_seq);
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.message FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.message FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+ALTER TABLE app.message ADD CONSTRAINT message_legacy UNIQUE(wid,legacy_seq);
+SELECT control.attach_legacy_seq('app.message','legacy_seq');
 CREATE TRIGGER message_insert AFTER INSERT ON app.message FOR EACH ROW WHEN (NEW.workspace_id <> '') EXECUTE FUNCTION app.state_event();
 CREATE TRIGGER message_state AFTER UPDATE OR DELETE ON app.message FOR EACH ROW EXECUTE FUNCTION app.state_event();
 
@@ -111,8 +92,7 @@ CREATE TABLE app.agent_topic_inputs (
   UNIQUE(wid, bot_id,client_id)
 );
 SELECT control.protect('app.agent_topic_inputs'), control.guard('app.agent_topic_inputs');
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.agent_topic_inputs FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.agent_topic_inputs FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+SELECT control.attach_legacy_seq('app.agent_topic_inputs','legacy_seq');
 CREATE TRIGGER agent_topic_inputs_state AFTER INSERT OR UPDATE OR DELETE ON app.agent_topic_inputs FOR EACH ROW EXECUTE FUNCTION app.state_event();
 
 CREATE TABLE app.agent_topics (
@@ -215,9 +195,8 @@ ALTER TABLE app.conversations
   ADD COLUMN created_at bigint NOT NULL DEFAULT 1,
   ADD COLUMN version bigint NOT NULL DEFAULT 1 CHECK (version > 0),
   ADD COLUMN legacy_seq bigint NOT NULL;
-CREATE UNIQUE INDEX conversations_legacy ON app.conversations(wid,legacy_seq);
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.conversations FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.conversations FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+ALTER TABLE app.conversations ADD CONSTRAINT conversations_legacy UNIQUE(wid,legacy_seq);
+SELECT control.attach_legacy_seq('app.conversations','legacy_seq');
 
 CREATE TABLE app.message_deletion_jobs (
   wid uuid NOT NULL REFERENCES control.workspace,
@@ -260,9 +239,8 @@ CREATE TABLE app.transcript (
   UNIQUE(wid, source_key)
 );
 SELECT control.protect('app.transcript'), control.guard('app.transcript');
-CREATE UNIQUE INDEX transcript_legacy ON app.transcript(wid,legacy_seq);
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.transcript FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.transcript FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+ALTER TABLE app.transcript ADD CONSTRAINT transcript_legacy UNIQUE(wid,legacy_seq);
+SELECT control.attach_legacy_seq('app.transcript','legacy_seq');
 
 
 CREATE UNIQUE INDEX conversation_thread ON app.conversations(wid,legacy_thread_id);

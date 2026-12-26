@@ -105,7 +105,7 @@ pub const TABLES: &[Mapping] = &[
             "auto_approval_settings",
             "app.auto_approval_scripts",
             &["id"],
-            &[Column::new("script", Kind::Ciphertext)],
+            &[Column::new("script", Kind::OptionalCiphertext)],
         )
     },
     Mapping {

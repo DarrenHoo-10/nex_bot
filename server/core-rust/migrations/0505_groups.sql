@@ -59,8 +59,6 @@ CREATE TABLE app.group_messages (
   created_at bigint NOT NULL,
   return_pending bigint NOT NULL,
   deleted_at bigint,
-  legacy_seq bigint NOT NULL CHECK (legacy_seq=seq),
-  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,seq),
   UNIQUE(wid,id),FOREIGN KEY(wid,group_id) REFERENCES app.native_groups(wid,id) ON DELETE CASCADE,FOREIGN KEY(wid,root_id) REFERENCES app.group_roots(wid,id)
 );
