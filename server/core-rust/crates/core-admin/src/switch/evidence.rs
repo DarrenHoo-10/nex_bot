@@ -195,6 +195,7 @@ impl Evidence {
                 | StartSafe
                 | CheckNode
                 | ResumeNode
+                | ResumeDomain
                 | Cancel
         ) && (others.is_empty()
             || others.contains(&s.wid)
@@ -314,7 +315,7 @@ impl Evidence {
                 AuthChecked,
             ],
             RouteNode => &[SafeMode, QuarantineApplied, ProxyNode, OriginalOnly],
-            CheckNode | ResumeNode => &[
+            CheckNode | ResumeNode | ResumeDomain => &[
                 OriginalOnly,
                 ProxyNode,
                 NodeProbed,
@@ -332,7 +333,7 @@ impl Evidence {
         }
         if matches!(
             s.next,
-            StartSafe | RouteNode | CheckNode | ResumeNode | Preserve
+            StartSafe | RouteNode | CheckNode | ResumeNode | ResumeDomain | Preserve
         ) && (self.paused != s.paused || self.policy != s.policy || s.policy.is_none())
         {
             return Err(Failure::Ledger);

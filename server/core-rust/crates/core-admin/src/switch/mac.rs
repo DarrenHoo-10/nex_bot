@@ -192,7 +192,7 @@ fn reconcile_with(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
         }
         Step::RouteLegacy => node(ops, s, "legacy-only"),
         Step::StartSafe => node(ops, s, "node-safe"),
-        Step::ResumeNode => node(
+        Step::ResumeNode | Step::ResumeDomain => node(
             ops,
             s,
             if s.paused.is_empty() {

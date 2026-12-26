@@ -45,6 +45,7 @@ pub enum Step {
     RouteNode,
     CheckNode,
     ResumeNode,
+    ResumeDomain,
     Preserve,
     Cancel,
     Complete,
@@ -79,7 +80,7 @@ impl Step {
             RouteNode => CheckNode,
             CheckNode => ResumeNode,
             ResumeNode => Preserve,
-            Preserve | Cancel | Complete => Complete,
+            ResumeDomain | Preserve | Cancel | Complete => Complete,
         }
     }
 }
@@ -277,7 +278,9 @@ impl State {
             RoutePublic => self.public_live_ms = Some(now()),
             EnableWork => self.work_live_ms = Some(now()),
             StartSafe => self.phase = Phase::NodeSafe,
-            ResumeNode | Cancel if self.paused.is_empty() => self.phase = Phase::NodeActive,
+            ResumeNode | ResumeDomain | Cancel if self.paused.is_empty() => {
+                self.phase = Phase::NodeActive
+            }
             _ => (),
         }
         self.pending = false;

@@ -445,7 +445,7 @@ pub fn resume_domain(dir: &Path, s: &mut State, d: Domain, p: &ReturnProof) -> R
     }
     s.policy = Some(files::hash(&path)?);
     s.paused = next;
-    s.next = Step::ResumeNode;
+    s.next = Step::ResumeDomain;
     Ok(())
 }
 

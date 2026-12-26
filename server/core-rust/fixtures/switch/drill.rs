@@ -186,7 +186,7 @@ impl Sandbox {
 struct Node {
     root: PathBuf,
     drills: Vec<Drill>,
-    applied: BTreeSet<(Uuid, u64, Step)>,
+    applied: BTreeMap<(Uuid, u64, Step, Option<String>), (BTreeSet<Domain>, Option<String>)>,
     accounts: BTreeSet<Uuid>,
     node_primary: bool,
     node_public: bool,
@@ -195,10 +195,11 @@ struct Node {
     pg: bool,
     off: bool,
     fail: Option<Step>,
-    missing: Option<Domain>,
+    missing: BTreeSet<Domain>,
     visited: BTreeSet<Domain>,
     claims: usize,
     freeze: usize,
+    preserve_calls: usize,
     freeze_failure: Option<Failure>,
     held: bool,
 }
@@ -207,7 +208,7 @@ impl Node {
         Self {
             root: x.root.clone(),
             drills: Vec::new(),
-            applied: BTreeSet::new(),
+            applied: BTreeMap::new(),
             accounts: x.source.accounts.keys().copied().collect(),
             node_primary: true,
             node_public: true,
@@ -216,13 +217,18 @@ impl Node {
             pg: false,
             off: false,
             fail: None,
-            missing: None,
+            missing: BTreeSet::new(),
             visited: BTreeSet::new(),
             claims: 0,
             freeze: 0,
+            preserve_calls: 0,
             freeze_failure: None,
             held: false,
         }
+    }
+    fn receipt_key(s: &State) -> (Uuid, u64, Step, Option<String>) {
+        let policy = (s.next == Step::ResumeDomain).then(|| s.policy.clone()).flatten();
+        (s.cut_id, s.epoch(), s.next, policy)
     }
     fn check(&self) {
         assert!(!(self.node_primary && (self.workspace || self.pg)));
@@ -439,17 +445,22 @@ impl Platform for Node {
         Ok(())
     }
     fn probe(&mut self, s: &State) -> Result<Option<Evidence>> {
-        Ok(self
-            .applied
-            .contains(&(s.cut_id, s.epoch(), s.next))
-            .then(|| self.proof(s)))
+        let Some((paused, policy)) = self.applied.get(&Self::receipt_key(s)).cloned() else {
+            return Ok(None);
+        };
+        let mut proof = self.proof(s);
+        proof.paused = paused;
+        proof.policy = policy;
+        Ok(Some(proof))
     }
     fn perform(&mut self, s: &State) -> Result<()> {
         if self.fail == Some(s.next) {
             return Err(Failure::Uncertain);
         }
         assert!(
-            self.applied.insert((s.cut_id, s.epoch(), s.next)),
+            self.applied
+                .insert(Self::receipt_key(s), (s.paused.clone(), s.policy.clone()))
+                .is_none(),
             "replayed host action"
         );
         match s.next {
@@ -486,6 +497,9 @@ impl Platform for Node {
                 self.node_primary = true;
                 self.node_public = true;
                 self.held = true;
+            }
+            Preserve => {
+                self.preserve_calls += 1;
             }
             _ => (),
         }
@@ -527,7 +541,7 @@ impl Platform for Node {
 impl ReturnProvider for Node {
     fn prepare_return(&mut self, s: &State, domain: Domain) -> Result<ReturnProof> {
         self.visited.insert(domain);
-        if self.missing == Some(domain) {
+        if self.missing.contains(&domain) {
             return Err(Failure::Uncertain);
         }
         let effects = if domain == Domain::Teams {
@@ -731,7 +745,7 @@ fn offline_rollback_torn_tail_and_one_failed_domain() {
     n.off = true;
     n.workspace = false;
     n.gateway = false;
-    n.missing = Some(Domain::Routines);
+    n.missing.insert(Domain::Routines);
     x.deny(&s);
     use std::io::Write;
     fs::OpenOptions::new()
@@ -942,9 +956,15 @@ fn paused_domain_has_an_audited_operator_exit_and_unknown_keys_stay_blocked() {
     let mut j = Journal::init(&x.root, &s).unwrap();
     drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
     rollback(&mut j, &mut s).unwrap();
-    n.missing = Some(Domain::Conversations);
+    n.missing.extend([Domain::Conversations, Domain::Routines]);
     drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
-    assert_eq!(s.exit(), 10);
+    assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeSafe, Complete, 10));
+    assert_eq!(
+        s.paused,
+        BTreeSet::from([Domain::Conversations, Domain::Routines])
+    );
+    assert_eq!(n.preserve_calls, 1);
+
     let dir = x.root.join(s.cut_id.to_string());
     let pending = returning::pending(&dir, &s).unwrap();
     assert_eq!(pending["pending"].as_array().unwrap().len(), 2);
@@ -960,11 +980,35 @@ fn paused_domain_has_an_audited_operator_exit_and_unknown_keys_stay_blocked() {
             .len(),
         1
     );
-    n.missing = None;
+
+    // Unpause first domain via dedicated ResumeDomain step: must NOT rerun Preserve
+    // (whose cached receipt still carries the original 2-domain policy digest).
+    n.missing.remove(&Domain::Conversations);
     let proof = n.prepare_return(&s, Domain::Conversations).unwrap();
     returning::resume_domain(&dir, &mut s, Domain::Conversations, &proof).unwrap();
-    assert_eq!(s.next, ResumeNode);
-    assert!(s.paused.is_empty());
+    assert_eq!(s.next, ResumeDomain);
+    j.append(&s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeSafe, Complete, 10));
+    assert_eq!(s.paused, BTreeSet::from([Domain::Routines]));
+    assert_eq!(n.preserve_calls, 1);
+
+    // Unpause second domain with a simulated crash before drive() finishes:
+    // resuming via drive() completes ResumeDomain and restores Phase::NodeActive (exit 0).
+    n.missing.remove(&Domain::Routines);
+    let proof = n.prepare_return(&s, Domain::Routines).unwrap();
+    returning::resume_domain(&dir, &mut s, Domain::Routines, &proof).unwrap();
+    assert_eq!(s.next, ResumeDomain);
+    j.append(&s).unwrap();
+    drop(j);
+    let (mut j, mut resumed) = Journal::resume(&x.root).unwrap();
+    drive(&mut j, &mut resumed, &mut x.engine(&mut n)).unwrap();
+    assert_eq!(
+        (resumed.phase, resumed.next, resumed.exit()),
+        (Phase::NodeActive, Complete, 0)
+    );
+    assert!(resumed.paused.is_empty());
+    assert_eq!(n.preserve_calls, 1);
 }
 
 #[test]
