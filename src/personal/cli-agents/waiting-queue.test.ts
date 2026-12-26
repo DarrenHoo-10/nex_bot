@@ -195,7 +195,7 @@ describe("waiting-queue one-line formatting", () => {
       tool: undefined,
       text: "端口被占用\n第二行堆栈",
     });
-    expect(formatAgentWaitingLine(errorItem)).toBe("出错了：端口被占用");
+    expect(formatAgentWaitingLine(errorItem)).toBe("出错了：任务未能完成，请稍后再试。");
   });
 
   it("formats live CliRequestView lines and Bot approvals cleanly", () => {
@@ -614,6 +614,7 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
     expect(parsed.cwd).toEqual({ short: "~/work/nexbot", full: "/Users/dev/work/nexbot" });
     expect(parsed.metaLines).toEqual([
       "需要将最新构建部署到预发环境并验证接口",
+      "pnpm deploy",
     ]);
     expect(parsed.extraPermissions).toEqual([
       "额外权限：写入 /tmp/nexbot-release、允许联网",
@@ -813,6 +814,12 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
         else if (v && typeof v === "object") Object.values(v).forEach(walk);
       };
       walk(parsed);
+      // The viewer renders the highlighted pieces together on each diff line.
+      for (const file of parsed.editAnalysis?.diffs ?? []) {
+        for (const row of file.lines) {
+          if ("pieces" in row) strings.push(row.pieces.map(piece => piece.text).join(""));
+        }
+      }
       const joined = strings.join("\n");
       for (const expectedText of c.shows) {
         expect(joined).toContain(expectedText);
@@ -883,7 +890,7 @@ describe("parsePermissionDetail structured rendering and 4000-char truncation", 
       "*** Update File: src/auth/a.ts",
       "*** Move to: src/auth/c.ts",
       "*** Update File: src/auth/rate.ts",
-      "@@ -1,2 +1,2 @@",
+      "@@ -1,1 +1,1 @@",
       "-const limit = 60;",
       "+const limit = 120;",
       "*** End Patch",

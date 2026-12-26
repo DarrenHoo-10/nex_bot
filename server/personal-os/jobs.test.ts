@@ -343,7 +343,7 @@ describe('Background jobs in disposable Core fixtures', () => {
     const sent = model.main.requests.at(-1)!.body;
     expect(sent).toContain('jobReports'); expect(sent).toContain('长时间整理的结论'); expect(sent).toContain('currentMessages');
     expect(sent).toContain('job.start(title'); expect(sent).toContain('你是主对话');
-    expect(lane.requests[0].body).toContain('你在执行一项后台任务'); expect(lane.requests[0].body).toContain('job.report(state');
+    expect(lane.requests[0].body).toContain('你在执行一项后台子代理任务'); expect(lane.requests[0].body).toContain('job.report(state');
     expect(lane.requests[0].body).not.toContain('你是主对话');
   }, 60_000);
 

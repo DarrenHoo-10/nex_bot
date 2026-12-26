@@ -650,10 +650,12 @@ describe("the toolbar under the message", () => {
     expect(level()).toBe("中");
   });
 
-  it("shows the model on one button just left of the context ring", async () => {
+  it("shows the model on one button before the photo picker and context ring", async () => {
     await show(session({ model: "claude-opus-5" }));
     const labels = actionLabels();
-    expect(labels.indexOf("模型设置")).toBe(labels.indexOf("上下文用量") - 1);
+    expect(labels.filter(label => label === "模型设置")).toHaveLength(1);
+    expect(labels.indexOf("模型设置")).toBeLessThan(labels.indexOf("选择图片"));
+    expect(labels.indexOf("选择图片")).toBe(labels.indexOf("上下文用量") - 1);
     expect(container.querySelector('button[aria-label="模型设置"] span')?.textContent).toBe("claude-opus-5");
   });
 

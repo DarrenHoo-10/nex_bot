@@ -1564,7 +1564,7 @@ it("shows existing topics for a non-finance assistant with topic_count > 0, mark
   expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "agent", seq: 12, conversationId: topic.conversationId });
 });
 
-it("keeps the loaded workspace on foreground and refetches only when the sync revision advances", async () => {
+it("keeps a connected workspace on foreground and refetches on revision advance or SSE reconnect", async () => {
   const version = { ...sync, revision: 1 };
   state = { ...state, sync: version };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "warm-workspace" })); });
@@ -1574,7 +1574,6 @@ it("keeps the loaded workspace on foreground and refetches only when the sync re
   fixture.api.mockClear();
   await act(async () => {
     document.dispatchEvent(new Event("visibilitychange"));
-    events.onopen?.(new Event("open"));
     events.emit("change", version);
     await new Promise((resolve) => setTimeout(resolve, 220));
   });
@@ -1583,6 +1582,15 @@ it("keeps the loaded workspace on foreground and refetches only when the sync re
 
   state = { ...state, sync: { ...version, revision: 2 } };
   await act(async () => {
+    events.emit("change", state.sync);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  expect(fixture.api.mock.calls.filter(([route]) => route.startsWith("state?view=workspace"))).toHaveLength(1);
+
+  // A second open is a reconnect, even when the next event repeats the last revision.
+  fixture.api.mockClear();
+  await act(async () => {
+    events.onopen?.(new Event("open"));
     events.emit("change", state.sync);
     await new Promise((resolve) => setTimeout(resolve, 220));
   });
@@ -1607,6 +1615,8 @@ it("marks loaded messages read as soon as the window regains focus", async () =>
 });
 
 it("opens a notification on the current bot at the latest reply without waiting for state before starting the feed", async () => {
+  fixture.desktop = { platform: "android" };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "android-notification" })); });
   await type("未发送的文字");
   const scroller = container.querySelector<HTMLDivElement>(".transcript")!;
   let top = 60;
@@ -1643,6 +1653,8 @@ it("opens a notification on the current bot at the latest reply without waiting 
 });
 
 it("rechecks the notification tail when the state read covers a newer privacy generation", async () => {
+  fixture.desktop = { platform: "android" };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "android-privacy-notification" })); });
   const newer = { ...sync, cursor: 42, privacyEpoch: sync.privacyEpoch + 1 };
   let reads = 0;
   fixture.api.mockImplementation(async (route: string) => {
