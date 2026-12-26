@@ -4,6 +4,7 @@ use crate::{
     postgres::fixture::{call, isolated},
     test_support::workspace,
 };
+mod automatic;
 const BASE: &str = r#"
 INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'fixture','active'),(app.current_wid(),'other','active');

@@ -18,34 +18,34 @@ pub const DOCUMENT_VISIBLE: &str = r#"
 /// across levels. A revoked topic vetoes even otherwise readable evidence.
 pub const TOPIC_CTES: &str = r#"
 active_topics AS (
- SELECT t.topic_id,t.parent_id,(t.sensitivity='restricted' OR m.sensitivity='restricted') restricted
+ SELECT t.wid,t.topic_id,t.parent_id,(t.sensitivity='restricted' OR m.sensitivity='restricted') restricted
  FROM app.assistant_topics t JOIN app.assistant_memories m ON m.wid=t.wid AND m.id=t.topic_id
  JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
  WHERE t.wid=app.current_wid() AND t.owner='user' AND m.status='active' AND b.owner_user_id=$1
 ), ancestors AS (
- SELECT topic_id AS leaf,topic_id,parent_id,restricted,ARRAY[topic_id] AS path FROM active_topics
+ SELECT wid,topic_id AS leaf,topic_id,parent_id,restricted,ARRAY[topic_id] AS path FROM active_topics
  UNION ALL
- SELECT a.leaf,p.topic_id,p.parent_id,p.restricted,a.path||p.topic_id
- FROM ancestors a JOIN active_topics p ON p.topic_id=a.parent_id WHERE NOT p.topic_id=ANY(a.path)
+ SELECT a.wid,a.leaf,p.topic_id,p.parent_id,p.restricted,a.path||p.topic_id
+ FROM ancestors a JOIN active_topics p ON p.wid=a.wid AND p.topic_id=a.parent_id WHERE NOT p.topic_id=ANY(a.path)
 ), topic_access AS (
- SELECT a.leaf AS topic_id,bool_or(a.restricted) AS restricted,
+ SELECT a.wid,a.leaf AS topic_id,bool_or(a.restricted) AS restricted,
    (array_agg(u.role ORDER BY cardinality(a.path), (u.principal=$3) DESC)
        FILTER(WHERE u.role IS NOT NULL AND cardinality(a.path)<=3))[1] AS role
- FROM ancestors a LEFT JOIN app.user_topic_access u ON u.wid=app.current_wid()
+ FROM ancestors a LEFT JOIN app.user_topic_access u ON u.wid=a.wid
     AND u.topic_id=a.topic_id AND u.principal IN ('*',$3)
- GROUP BY a.leaf
+ GROUP BY a.wid,a.leaf
 ), topic_rights AS (
- SELECT topic_id,coalesce(role<>'none',NOT ($2::boolean AND restricted)) AS readable FROM topic_access
+ SELECT wid,topic_id,coalesce(role<>'none',NOT ($2::boolean AND restricted)) AS readable FROM topic_access
 ), memory_rights AS (
- SELECT topic_id AS id,readable FROM topic_rights
+ SELECT wid,topic_id AS id,readable FROM topic_rights
  UNION ALL
- SELECT e.memory_id,t.readable FROM app.assistant_topic_evidence e JOIN topic_rights t USING(topic_id)
+ SELECT e.wid,e.memory_id,t.readable FROM app.assistant_topic_evidence e JOIN topic_rights t ON t.wid=e.wid AND t.topic_id=e.topic_id
  WHERE e.wid=app.current_wid()
 )
 "#;
 pub const TOPIC_VISIBLE: &str = r#"
  (m.bot_id=$3 OR EXISTS(SELECT FROM memory_rights r WHERE r.id=m.id AND r.readable))
- AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='memories')
+ AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='memories' AND h.ids ? m.id)
  AND NOT EXISTS(SELECT FROM memory_rights r WHERE r.id=m.id AND NOT r.readable)
 "#;
 

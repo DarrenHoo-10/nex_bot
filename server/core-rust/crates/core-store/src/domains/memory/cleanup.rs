@@ -43,7 +43,7 @@ impl PgWrite {
                  'roles',coalesce((SELECT jsonb_agg(coalesce(s.role,'episode') ORDER BY r.ord)
                  FROM jsonb_array_elements(m.refs_json::jsonb) WITH ORDINALITY r(ref,ord)
                  LEFT JOIN app.message s ON s.id=r.ref->>'id'),'[]'))
-                FROM app.assistant_memories m JOIN visible v ON v.id=m.id
+                FROM app.assistant_memories m JOIN visible v ON v.wid=m.wid AND v.id=m.id
                 JOIN app.assistant_memory_migrations q ON q.bot_id=m.bot_id AND q.name='classes-v1'
                 WHERE m.bot_id=$3 AND m.asserted_by IS NULL AND m.kind IN ('fact','experience') AND q.state='running'
                   AND m.legacy_seq>q.triaged_rowid AND m.legacy_seq<=q.snapshot_rowid ORDER BY m.legacy_seq LIMIT 40");
@@ -338,7 +338,7 @@ impl<M: Send> PgTx<M> {
         after: i64,
         limit: i64,
     ) -> Result<Vec<Leaf>> {
-        let visible = permitted_memories();
+        let visible = read::authorized(&read::keys("$4"), read::Access::Bot, "true");
         // The read-only scan never returns body text. On a write, load
         // only the proposed pair including current grants and versions.
         let payload = if ids.is_empty() {
@@ -347,32 +347,58 @@ impl<M: Send> PgTx<M> {
             "jsonb_build_object('content',v.content,'refs',v.extra->'refs','summary',t.summary)"
         };
         let sql = format!(
-            r#"WITH RECURSIVE {TOPIC_CTES},visible AS ({visible})
+            r#"WITH RECURSIVE {TOPIC_CTES},visible AS MATERIALIZED ({visible})
             SELECT {payload}||jsonb_build_object('id',v.id,'seq',m.legacy_seq,'title',v.title,'version',v.version,
              'owner',t.owner,'parent',t.parent_id,'sensitivity',CASE WHEN m.sensitivity='restricted' THEN 'restricted' ELSE t.sensitivity END,
              'mine',t.owner='bot' OR t.maintainer=$3 OR a.role='steward',
-             'permissions',coalesce((SELECT jsonb_object_agg(u.principal,u.role) FROM app.user_topic_access u WHERE u.topic_id=t.topic_id),'{{}}')),
+             'permissions',coalesce((SELECT jsonb_object_agg(u.principal,u.role) FROM app.user_topic_access u WHERE u.wid=t.wid AND u.topic_id=t.topic_id),'{{}}')),
              m.title,x.vector
-            FROM app.assistant_memories m JOIN app.assistant_topics t ON t.topic_id=m.id JOIN visible v ON m.id=v.id
-            LEFT JOIN topic_access a ON a.topic_id=m.id
-            JOIN app.assistant_memory_migrations q ON q.bot_id=$3 AND q.name='dedupe-v1' AND q.state='running'
+            FROM visible v
+            JOIN LATERAL (SELECT legacy_seq,sensitivity,id,wid,title FROM app.assistant_memories z
+                WHERE z.wid=v.wid AND z.id=v.id LIMIT 1) m ON true
+            JOIN LATERAL (SELECT * FROM app.assistant_topics z WHERE z.wid=v.wid AND z.topic_id=v.id LIMIT 1) t ON true
+            LEFT JOIN topic_access a ON a.wid=v.wid AND a.topic_id=v.id
+            JOIN app.assistant_memory_migrations q ON q.wid=m.wid AND q.bot_id=$3 AND q.name='dedupe-v1' AND q.state='running'
             LEFT JOIN app.memory_retrieval_settings c ON c.kind='embedding' AND c.enabled=1
-            LEFT JOIN app.memory_vectors x ON x.kind='memory' AND x.ref_id=v.id AND x.model=c.model AND x.dims<=8192 AND cardinality($4::text[])=0
-             AND x.content_hash=encode(sha256(convert_to(v.title||E'\n'||v.content,'UTF8')),'hex')
+            LEFT JOIN LATERAL (SELECT x.vector FROM app.memory_vectors x WHERE x.wid=v.wid AND x.kind='memory'
+             AND x.ref_id=v.id AND x.model=c.model AND x.dims<=8192 AND $7
+             AND x.content_hash=encode(sha256(convert_to(v.title||E'\n'||v.content,'UTF8')),'hex') LIMIT 1) x ON true
             WHERE t.role='leaf' AND t.special IS NULL AND m.legacy_seq<=q.snapshot_rowid AND m.legacy_seq>$5
             AND (t.owner='user' OR t.bot_id=$3) AND (cardinality($4::text[])=0 OR v.id=ANY($4))
             ORDER BY m.legacy_seq LIMIT $6"#
         );
-        sqlx::query_as(&sql)
-            .bind(owner)
-            .bind(false)
-            .bind(bot)
-            .bind(ids)
-            .bind(after)
-            .bind(limit)
-            .fetch_all(self.connection())
-            .await
-            .map_err(db_error)
+        let mut result = Vec::new();
+        let mut cursor = after;
+        while (result.len() as i64) < limit {
+            let page:Vec<(String,i64)>=sqlx::query_as("SELECT m.id,m.legacy_seq FROM app.assistant_memories m
+                JOIN LATERAL (SELECT 1 FROM app.assistant_topics t WHERE t.wid=m.wid AND t.topic_id=m.id
+                    AND t.role='leaf' AND t.special IS NULL AND (t.owner='user' OR t.bot_id=$1) LIMIT 1) leaf ON true
+                WHERE m.wid=app.current_wid() AND m.status='active' AND m.legacy_seq>$2
+                  AND m.legacy_seq<=(SELECT snapshot_rowid FROM app.assistant_memory_migrations
+                      WHERE wid=app.current_wid() AND bot_id=$1 AND name='dedupe-v1' AND state='running')
+                AND (cardinality($3::text[])=0 OR m.id=ANY($3))
+                ORDER BY m.legacy_seq LIMIT $4")
+                .bind(bot).bind(cursor).bind(ids).bind(limit).fetch_all(self.connection()).await.map_err(db_error)?;
+            let Some((_, last)) = page.last() else { break };
+            let keys: Vec<_> = page.iter().map(|(id, _)| id.as_str()).collect();
+            let leaves: Vec<Leaf> = sqlx::query_as(&sql)
+                .bind(owner)
+                .bind(false)
+                .bind(bot)
+                .bind(&keys)
+                .bind(cursor)
+                .bind(limit - result.len() as i64)
+                .bind(ids.is_empty())
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+            result.extend(leaves);
+            if (page.len() as i64) < limit || !ids.is_empty() {
+                break;
+            }
+            cursor = *last;
+        }
+        Ok(result)
     }
 }
 impl PgRead {
@@ -388,13 +414,24 @@ impl PgRead {
             versions: vec![],
             done: false,
         };
-        let mut left = self.pair_window(owner, bot, &[], prev.0, 16).await?;
         let mut right = self
             .pair_window(owner, bot, &[], prev.0.max(prev.1), 128)
             .await?;
-        for (_, name, _) in left.iter_mut().chain(right.iter_mut()) {
+        for (_, name, _) in &mut right {
             *name = normalize_topic(name);
         }
+        // At the start of a sweep both windows have the same lower bound.
+        // Reuse the already authorized prefix, including any skipped pages.
+        let mut earlier;
+        let left = if prev.1 <= prev.0 {
+            &right[..right.len().min(16)]
+        } else {
+            earlier = self.pair_window(owner, bot, &[], prev.0, 16).await?;
+            for (_, name, _) in &mut earlier {
+                *name = normalize_topic(name);
+            }
+            &earlier[..]
+        };
         // Query only the bounded Cartesian window, never all judgments for
         // a popular topic. Rows are sorted by legacy_seq in both passes.
         let left_ids: Vec<_> = left.iter().map(|r| string(&r.0, "id")).collect();
@@ -406,7 +443,7 @@ impl PgRead {
             .map(|(a, b)| (a.as_str(), b.as_str()))
             .collect();
         let mut best = 0.82;
-        for (a, name, raw) in &left {
+        for (a, name, raw) in left {
             let vector = raw.as_deref().map(|b| {
                 b.as_chunks::<4>()
                     .0

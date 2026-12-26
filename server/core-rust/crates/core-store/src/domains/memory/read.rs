@@ -1,7 +1,14 @@
 use super::*;
 
+mod automatic;
+pub(super) use automatic::{Access, CandidateQuery, Page, authorized, keys};
+
 pub(super) const SOURCES: &str = r#"
- public_chat AS (
+ hidden AS MATERIALIZED (
+   SELECT kind,jsonb_object_agg(id,true) ids FROM app.memory_blocked
+   WHERE EXISTS(SELECT FROM app.memory_forget_rules WHERE wid=app.current_wid() AND status<>'completed')
+   GROUP BY kind
+ ), public_chat AS (
     SELECT conversation_id FROM app.agent_topics WHERE audience='public'
     UNION ALL SELECT c.conversation_id FROM app.agent_topic_children c JOIN app.agent_topics t
     ON t.conversation_id=c.root_conversation_id AND t.audience='public'
@@ -10,7 +17,7 @@ pub(super) const SOURCES: &str = r#"
    SELECT e.*,concat_ws(E'\n',e.title,e.summary,e.open_items,e.refs_json,e.detail_json) AS body
    FROM app.conversation_episodes e JOIN app.bots b ON b.id=e.bot_id
    WHERE b.owner_user_id=$1 AND b.status<>'deleted'
-    AND e.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='episodes')
+    AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='episodes' AND h.ids ? e.id)
     AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.id=e.conversation_id AND c.status='deleted')
     AND (NOT $2 OR e.conversation_id IN (SELECT conversation_id FROM public_chat))
     AND NOT EXISTS(SELECT FROM app.message m LEFT JOIN app.memory_forgotten_tasks f ON m.task_id=f.task_id
@@ -19,25 +26,25 @@ pub(super) const SOURCES: &str = r#"
  ), originals AS NOT MATERIALIZED (
    SELECT m.id,m.content,m.bot_id,m.created_at,m.role FROM app.chat_visible m JOIN app.bots b ON b.id=m.bot_id
     WHERE m.owner_user_id=$1 AND b.owner_user_id=$1 AND b.status<>'deleted' AND m.content<>'[已遗忘]'
-    AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages')
+    AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='messages' AND h.ids ? m.id)
     AND (NOT $2 OR m.conversation_id IN (SELECT conversation_id FROM public_chat))
     AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
  )
 "#;
+// Keep the primary-key probe inside the scalar subquery. PostgreSQL can
+// otherwise pull a NOT EXISTS up into a hash anti-join that scans all chat
+// messages for every individual memory under the runtime RLS policies.
 pub(super) const VERIFIED: &str = r#"
   (jsonb_array_length(m.refs_json::jsonb)>0 AND NOT EXISTS(
    SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
-   WHERE NOT EXISTS(SELECT FROM originals s WHERE s.id=ref->>'id'
+   WHERE (SELECT 1 FROM originals s WHERE s.id=ref->>'id'
      AND (s.bot_id=$3 OR m.bot_id<>$3 OR t.owner='user')
-     AND encode(sha256(convert_to(s.content,'UTF8')),'hex')=ref->>'hash')
-   AND NOT EXISTS(SELECT FROM episodes e WHERE 'episode:'||e.id=ref->>'id'
+     AND encode(sha256(convert_to(s.content,'UTF8')),'hex')=ref->>'hash' LIMIT 1) IS NULL
+   AND CASE WHEN starts_with(ref->>'id','episode:') THEN
+     (SELECT 1 FROM episodes e WHERE e.id=substr(ref->>'id',9)
      AND (e.bot_id=$3 OR m.bot_id<>$3 OR t.owner='user')
-     AND encode(sha256(convert_to(e.body,'UTF8')),'hex')=ref->>'hash')))
-"#;
-const CONTAINER: &str = r#"
-  (NOT $2 AND t.role='container' AND t.overview_stale=0 AND NOT EXISTS(
-    SELECT FROM app.assistant_topics child JOIN topic_rights r ON r.topic_id=child.topic_id
-    WHERE child.parent_id=t.topic_id AND NOT r.readable))
+     AND encode(sha256(convert_to(e.body,'UTF8')),'hex')=ref->>'hash' LIMIT 1) IS NULL
+   ELSE true END))
 "#;
 pub(super) const NOTE: &str = r#"
  SELECT n.id,n.title,n.content,n.version,n.updated_at,
@@ -60,15 +67,6 @@ const DOCUMENT: &str = r#"
  'bookSlug',(SELECT k.slug FROM app.kb_books k WHERE k.wid=d.wid AND k.id=d.book_id AND k.owner_user_id=$1 AND k.status='active' AND k.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='matchedKbBooks'))) extra
  FROM app.memory_documents d JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
  WHERE (d.scope='workspace' OR EXISTS(SELECT FROM app.bots b WHERE b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted')) AND "#;
-const AUTO: &str = r#"
- SELECT m.id,t.parent_id
- FROM app.assistant_memories m JOIN app.bots b ON b.id=m.bot_id
- LEFT JOIN app.assistant_topics t ON m.id=t.topic_id
- WHERE b.owner_user_id=$1 AND b.status<>'deleted' AND m.status='active' AND m.kind IN ('topic','fact','experience')
- AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE id=1 AND enabled=1)
- AND EXISTS(SELECT FROM app.assistant_memory_settings WHERE bot_id=$3 AND enabled=1)
- AND "#;
-
 pub(super) fn permitted_memories() -> String {
     select(Pool::Memory, true).replace("$12", "true")
 }
@@ -83,20 +81,10 @@ fn select(pool: Pool, exact: bool) -> String {
             "WITH {SOURCES} SELECT id,title,{} AS content,1::bigint AS version,ended_at updated_at,jsonb_build_object('conversationId',conversation_id) extra FROM episodes WHERE bot_id=$3",
             if exact { "body" } else { "summary" }
         ),
-        Pool::Memory => format!(
-            "WITH RECURSIVE {TOPIC_CTES}, {SOURCES},
-             leaves AS NOT MATERIALIZED ({AUTO} {TOPIC_VISIBLE} AND t.role IS DISTINCT FROM 'container' AND {VERIFIED}),
-             permitted AS NOT MATERIALIZED (
-                SELECT * FROM leaves
-                UNION ALL
-                {AUTO} {TOPIC_VISIBLE} AND {CONTAINER}
-                 AND EXISTS(SELECT FROM leaves l WHERE l.parent_id=m.id)
-                 AND NOT EXISTS(SELECT FROM app.assistant_topics c WHERE c.parent_id=m.id AND NOT EXISTS(SELECT FROM leaves l WHERE l.id=c.topic_id)))
-             SELECT m.id,m.title,m.content,m.version,m.updated_at,
-              jsonb_build_object('botId',m.bot_id,'kind',m.kind,'assertedBy',m.asserted_by,'refs',m.refs_json::jsonb,'sensitivity',m.sensitivity,'role',t.role,'anchor',t.anchor,'aliases',t.aliases_json::jsonb,'parent',t.parent_id,'summary',t.summary,'special',t.special) extra
-             FROM permitted p JOIN app.assistant_memories m ON m.wid=app.current_wid() AND m.id=p.id
-              LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id WHERE ($12 OR NOT EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN permitted t ON t.id=e.topic_id WHERE e.memory_id=p.id))
-              AND NOT EXISTS(SELECT FROM app.assistant_topic_evidence e WHERE e.topic_id=p.id AND NOT EXISTS(SELECT FROM leaves l WHERE l.id=e.memory_id))"
+        Pool::Memory => authorized(
+            "SELECT wid,id FROM app.assistant_memories WHERE wid=app.current_wid() AND status='active'",
+            Access::Bot,
+            "$12",
         ),
     }
 }
@@ -208,7 +196,55 @@ impl<M: Send> PgTx<M> {
         let Some(body) = self.visible_sql(reader, pool, filter).await? else {
             return Ok(vec![]);
         };
-        let keys = posting_keys(filter.query);
+        let grams = posting_keys(filter.query);
+        if pool == Pool::Memory {
+            let mut page = Page::default();
+            let limit = limit.clamp(0, 512);
+            let mut rows = Vec::new();
+            while (rows.len() as i64) < limit {
+                let more = page
+                    .next(
+                        self,
+                        CandidateQuery {
+                            ids: filter.ids,
+                            grams: &grams,
+                            agent: false,
+                            any: filter.ids.is_empty() && grams.is_empty(),
+                            message: None,
+                            missing: filter.model.filter(|_| filter.missing_vector),
+                        },
+                    )
+                    .await?;
+                if page.ids.is_empty() {
+                    break;
+                }
+                let body = authorized(&keys("$4"), Access::Bot, "$12");
+                let current = Filter {
+                    ids: &page.ids,
+                    ..*filter
+                };
+                rows.extend(
+                    self.hydrate(reader, pool, &current, limit - rows.len() as i64, body, &[])
+                        .await?,
+                );
+                if !more {
+                    break;
+                }
+            }
+            return Ok(rows);
+        }
+        self.hydrate(reader, pool, filter, limit, body, &grams)
+            .await
+    }
+    async fn hydrate(
+        &mut self,
+        reader: &Reader<'_>,
+        pool: Pool,
+        filter: &Filter<'_>,
+        limit: i64,
+        body: String,
+        keys: &[String],
+    ) -> Result<Vec<Row>> {
         // The first trigram of every long term is a necessary condition.
         // Exact substring and frequency are checked on the live fields.
         let candidates = if keys.is_empty() || pool == Pool::Message {
@@ -267,7 +303,7 @@ impl<M: Send> PgTx<M> {
             .bind(filter.project_only)
             .bind(filter.all)
             .bind(filter.exact)
-            .bind(&keys)
+            .bind(keys)
             .bind("")
             .bind(
                 filter.unified
@@ -418,28 +454,28 @@ impl<M: Send> PgTx<M> {
         let sql=format!("WITH {SOURCES}, valid AS (
       SELECT m.*,t.owner AS topic_owner,t.sensitivity AS topic_sensitivity,
        coalesce(to_jsonb(b)->>'name',b.id) AS name
-      FROM app.assistant_memories m JOIN app.bots b ON b.id=m.bot_id LEFT JOIN app.assistant_topics t ON t.topic_id=m.id
+      FROM app.assistant_memories m JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
       WHERE m.wid=app.current_wid() AND m.status='active' AND b.status<>'deleted' AND b.owner_user_id=$1
         AND m.kind IN ('topic','fact','experience') AND t.role IS DISTINCT FROM 'container'
-        AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='memories')
+        AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='memories' AND h.ids ? m.id)
         AND {}
      ), current_material AS (
        SELECT v.* FROM valid v WHERE NOT EXISTS(
-        SELECT FROM app.assistant_topic_evidence e LEFT JOIN valid f ON e.memory_id=f.id
-        WHERE e.topic_id=v.id AND (f.id IS NULL OR f.kind='topic' OR (v.topic_owner='bot' AND v.bot_id<>f.bot_id)
+        SELECT FROM app.assistant_topic_evidence e LEFT JOIN valid f ON f.wid=e.wid AND e.memory_id=f.id
+        WHERE e.wid=v.wid AND e.topic_id=v.id AND (f.id IS NULL OR f.kind='topic' OR (v.topic_owner='bot' AND v.bot_id<>f.bot_id)
          OR (f.kind='experience' AND (v.bot_id<>f.bot_id OR v.topic_owner='user'))))
      )
      SELECT jsonb_build_object('item',jsonb_build_object('id','memory:'||v.id,'kind',v.kind,'title',v.title,'content',v.content,
         'updatedAt',v.updated_at,'scope',CASE WHEN v.sensitivity='restricted' OR v.topic_sensitivity='restricted'
-           OR EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN valid f ON f.id=e.memory_id WHERE e.topic_id=v.id AND f.sensitivity='restricted')
+           OR EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id WHERE e.wid=v.wid AND e.topic_id=v.id AND f.sensitivity='restricted')
            THEN 'restricted' WHEN v.topic_owner='user' THEN 'workspace' ELSE 'bot' END,
         'assistants',jsonb_build_array(v.name),'origin',CASE WHEN v.kind='topic' THEN 'summary' WHEN v.asserted_by='user' THEN 'user' ELSE 'assistant' END,
         'evidence',coalesce((SELECT jsonb_agg(jsonb_build_object('content',f.content,'updatedAt',f.updated_at,'assistant',f.name,'origin',CASE WHEN f.asserted_by='user' THEN 'user' ELSE 'assistant' END)
-           ORDER BY e.added_at DESC,e.legacy_seq DESC) FROM app.assistant_topic_evidence e JOIN valid f ON f.id=e.memory_id WHERE e.topic_id=v.id),'[]')),
+           ORDER BY e.added_at DESC,e.legacy_seq DESC) FROM app.assistant_topic_evidence e JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id WHERE e.wid=v.wid AND e.topic_id=v.id),'[]')),
         'botId',v.bot_id,'contributor',v.name,'aboutUser',coalesce(v.about='user',false),'createdAt',v.created_at,'version',v.version,'refs',v.refs_json::jsonb,
         'evidence',coalesce((SELECT jsonb_agg(jsonb_build_object('item',jsonb_build_object('id','memory:'||f.id,'title',f.title,'kind',f.kind,'content',f.content,'updatedAt',f.updated_at),'refs',f.refs_json::jsonb,'botId',f.bot_id,'version',f.version,'evidence','[]'::jsonb) ORDER BY e.legacy_seq DESC)
-        FROM app.assistant_topic_evidence e JOIN valid f ON f.id=e.memory_id WHERE e.topic_id=v.id),'[]'))
-        FROM current_material v WHERE NOT EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN current_material t ON t.id=e.topic_id WHERE e.memory_id=v.id)
+        FROM app.assistant_topic_evidence e JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id WHERE e.wid=v.wid AND e.topic_id=v.id),'[]'))
+        FROM current_material v WHERE NOT EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN current_material t ON t.wid=e.wid AND t.id=e.topic_id WHERE e.wid=v.wid AND e.memory_id=v.id)
         AND ($3::bigint IS NULL OR v.updated_at<$3 OR (v.updated_at=$3 AND v.id>$4))
         ORDER BY v.updated_at DESC,v.id LIMIT 256",VERIFIED.replace("$3","m.bot_id"));
         let mut results = vec![];
@@ -616,7 +652,7 @@ impl PgRead {
 /// Only ids and vectors cross the database boundary during the dense scan.
 /// Each returned id is still a candidate, never proof of permission. Read
 /// the winning rows through memory_rows again and verify the input hash.
-impl<M: Send> PgTx<M> {
+impl PgRead {
     pub async fn memory_vector_ids(
         &mut self,
         reader: &Reader<'_>,
@@ -627,6 +663,22 @@ impl<M: Send> PgTx<M> {
         let Some(body) = self.visible_sql(reader, pool, filter).await? else {
             return Ok(vec![]);
         };
+        if pool == Pool::Memory {
+            return Ok(self
+                .automatic_vectors(
+                    reader.owner,
+                    reader.bot,
+                    reader.public,
+                    filter.exact,
+                    Access::Bot,
+                    query,
+                )
+                .await?
+                .into_iter()
+                .take(50)
+                .map(|(_, id)| id)
+                .collect());
+        }
         let sql = format!(
             "{PARAMS},live AS ({body})
           SELECT v.ref_id,v.vector FROM app.memory_vectors v
@@ -680,7 +732,8 @@ impl<M: Send> PgTx<M> {
         }
         Ok(top.into_iter().map(|(_, id)| id).collect())
     }
-
+}
+impl<M: Send> PgTx<M> {
     pub async fn memory_counts(
         &mut self,
         reader: &Reader<'_>,
@@ -689,6 +742,15 @@ impl<M: Send> PgTx<M> {
     ) -> Result<Value> {
         let Some(body) = self.visible_sql(reader, pool, filter).await? else {
             return Ok(json!({"active":0,"embedded":0,"projects":[]}));
+        };
+        let body = if pool == Pool::Memory {
+            authorized(
+                "SELECT wid,id FROM app.assistant_memories WHERE wid=app.current_wid() AND status='active' AND bot_id=$3 AND (cardinality($4)=0 OR id=ANY($4))",
+                Access::Bot,
+                "$12",
+            )
+        } else {
+            body
         };
         let by = match pool {
             Pool::Note => "coalesce(l.extra->>'projectKey','(workspace)')",
