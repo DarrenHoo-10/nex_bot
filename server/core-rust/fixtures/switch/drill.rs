@@ -34,7 +34,7 @@ impl Sandbox {
         db.execute_batch("CREATE TABLE user_sessions(token_hash TEXT,version INTEGER,revoked_at INTEGER);
             CREATE TABLE agent_routines(id TEXT,enabled INTEGER,version INTEGER,next_due_at INTEGER,
                 schedule_kind TEXT,interval_ms INTEGER,local_time TEXT,time_zone TEXT);
-            CREATE TABLE routine_occurrences(id TEXT,routine_id TEXT,scheduled_at INTEGER,status TEXT,reason TEXT,retry_at INTEGER,finished_at INTEGER,trigger_source TEXT DEFAULT 'schedule');
+            CREATE TABLE routine_occurrences(id TEXT,routine_id TEXT,scheduled_at INTEGER,status TEXT,reason TEXT,retry_at INTEGER,finished_at INTEGER,trigger_source TEXT DEFAULT 'schedule',attempt INTEGER NOT NULL DEFAULT 0);
             INSERT INTO agent_routines VALUES('plan',1,4,20,'interval',20,NULL,'UTC');
             INSERT INTO routine_occurrences(id,routine_id,scheduled_at,status) VALUES('run','plan',20,'pending');").unwrap();
         db.execute(

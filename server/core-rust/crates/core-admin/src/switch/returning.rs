@@ -807,7 +807,7 @@ mod tests {
     fn scheduler_rejects_a_ledger_from_an_earlier_authority_epoch() {
         let (mut db, s, mut proof, _) = setup();
         db.execute_batch("CREATE TABLE agent_routines(id TEXT,enabled INTEGER,version INTEGER,next_due_at INTEGER);
-            CREATE TABLE routine_occurrences(id TEXT,routine_id TEXT,scheduled_at INTEGER,status TEXT,reason TEXT,retry_at INTEGER,finished_at INTEGER,trigger_source TEXT);
+            CREATE TABLE routine_occurrences(id TEXT,routine_id TEXT,scheduled_at INTEGER,status TEXT,reason TEXT,retry_at INTEGER,finished_at INTEGER,trigger_source TEXT,attempt INTEGER NOT NULL DEFAULT 0);
             INSERT INTO agent_routines VALUES('plan',1,4,20);").unwrap();
         proof.domain = Domain::Routines;
         proof.effects.clear();
