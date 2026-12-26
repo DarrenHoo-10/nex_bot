@@ -78,7 +78,7 @@ CREATE TABLE control.feishu_router_inbox (
   binding_version bigint,
   actor_open_id text,
   PRIMARY KEY(wid,app_id,tenant_key,chat_id,message_id),
-  target_wid uuid, identity_version bigint, kind text NOT NULL DEFAULT 'message', next_at bigint NOT NULL DEFAULT 0, receipt_id text, digest text
+  target_wid uuid, identity_version bigint, kind text NOT NULL DEFAULT 'message', next_at bigint NOT NULL DEFAULT 0, receipt_id text, digest text, card_response jsonb
 );
 
 -- A private actor is not a capability to send to arbitrary chats.
@@ -88,17 +88,19 @@ CREATE TABLE control.feishu_private_chats(
 CREATE TABLE control.feishu_sends(
  wid uuid NOT NULL REFERENCES control.workspace, target_wid uuid, source_key text, app_id text, chat_id text, part bigint,
  payload jsonb NOT NULL, digest text NOT NULL, provider_uuid text NOT NULL, attempt uuid NOT NULL,
- epoch bigint NOT NULL, state text NOT NULL, message_id text, first_at bigint NOT NULL, evidence text,
+ epoch bigint NOT NULL, started_at bigint NOT NULL, state text NOT NULL, message_id text, first_at bigint NOT NULL, evidence text,
  PRIMARY KEY(wid,target_wid,source_key,app_id,chat_id,part), UNIQUE(wid,app_id,provider_uuid));
 CREATE TABLE control.feishu_handoffs(
  wid uuid NOT NULL REFERENCES control.workspace, app_id text, generation uuid,
- last_key text, disconnected_at bigint NOT NULL, authenticated_at bigint, first_key text, catchup text,
+ last_key text, disconnected_at bigint NOT NULL, authenticated_at bigint, first_key text, catchup text, closed_at bigint, latest_key text,
+ pending_count bigint NOT NULL, sending_count bigint NOT NULL, unknown_count bigint NOT NULL,
  PRIMARY KEY(wid,app_id,generation));
 CREATE UNIQUE INDEX feishu_one_actor ON control.feishu_account_bindings(wid,app_id,tenant_key,issuer,subject) WHERE enabled;
 CREATE INDEX feishu_due ON control.feishu_router_inbox(wid,target_wid,next_at,app_id,tenant_key,chat_id,message_id) WHERE state='pending';
 CREATE INDEX feishu_target ON control.feishu_router_inbox(wid,target_issuer,target_subject) WHERE state='pending';
 CREATE INDEX feishu_actor ON control.feishu_account_bindings(wid,issuer,subject,app_id);
 CREATE INDEX feishu_code_owner ON control.feishu_account_codes(wid,app_id,issuer,subject) WHERE consumed_at IS NULL;
+CREATE INDEX feishu_unconfirmed ON control.feishu_sends(wid,app_id,state) WHERE state IN ('unknown','sending');
 CREATE INDEX feishu_inflight ON control.feishu_sends(wid,epoch) WHERE state='sending';
 CREATE INDEX feishu_chat_approval ON control.feishu_sends(wid,app_id,message_id) WHERE state='sent';
 DO $$
