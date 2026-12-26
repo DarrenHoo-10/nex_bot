@@ -470,3 +470,65 @@ async fn trusted_team_entry_requires_matching_device_and_both_generations() {
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn cancelled_confirmation_releases_decision_before_waiting_for_workflow() {
+    async fn run(db: Database) {
+        let (h, _, device, socket) = prepare(&db).await;
+        let mut events = h.0.events.subscribe();
+        let live = h.lookup(&device, KEY, socket).await.unwrap().unwrap();
+        let payload = frame();
+        let request = Request::parse("d", &payload).unwrap();
+        let (receipt, digest) = request.receipt();
+        let preview = Preview {
+            id: "opaque".into(),
+            version: 3,
+            snapshot: None,
+            summary: "Confirm".into(),
+            detail: "fixture".into(),
+        };
+        let input = Confirmation {
+            tool: "nexbot:secret:confirm",
+            receipt: &receipt,
+            digest,
+            command: request.command,
+            preview: &preview,
+        };
+        let c = call();
+        let mut prompt = Box::pin(h.confirm(&device, &live, input, &c));
+        let event =
+            tokio::select! {r=events.recv()=>r.unwrap(),result=&mut prompt=>panic!("{result:?}")};
+        let id = event["requests"][0]["id"].as_str().unwrap();
+        let waiter = h.get_card(id).unwrap().unwrap();
+        let tx = h.write(&h.0.job, &call()).await.unwrap();
+        c.cancel.cancel();
+        let answer = async {
+            tokio::time::timeout(Duration::from_secs(1),async {
+                while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))").fetch_one(&db.admin).await.unwrap(){
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            tokio::time::timeout(
+                Duration::from_millis(400),
+                h.commit_choice(tx, &waiter, true),
+            )
+            .await
+            .expect("click cannot block on the cancellation holding decision")
+        };
+        let (closed, clicked) = tokio::join!(prompt, answer);
+        assert_eq!(clicked, Err(CoreError::Conflict));
+        assert_eq!(closed, Err(CoreError::Busy));
+        assert!(h.get_card(id).unwrap().is_none());
+        assert!(
+            h.0.store
+                .read(&device)
+                .await
+                .unwrap()
+                .cli_requests(Some(KEY), &h.0.cipher)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    isolated(run).await;
+}

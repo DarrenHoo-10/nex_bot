@@ -15,7 +15,7 @@ pub(super) struct Waiter {
     project: Option<String>,
     group: GroupScope,
     restricted: bool,
-    decision: tokio::sync::Mutex<Option<oneshot::Sender<bool>>>,
+    decision: Mutex<Option<oneshot::Sender<bool>>>,
 }
 pub(super) type Cards = Mutex<HashMap<String, Arc<Waiter>>>;
 pub(super) type Scope = OnceLock<Arc<dyn NexScope<PgRead>>>;
@@ -198,21 +198,23 @@ impl Hub {
         waiter: &Waiter,
         allow: bool,
     ) -> Result<()> {
-        let mut decision = waiter.decision.lock().await;
-        if decision.is_none() {
-            return Err(CoreError::Conflict);
-        }
+        tx.lock_workflow().await?;
+        // Taking the sender elects the single decision owner. The mutex
+        // protects only this handoff, never a database or channel wait.
+        let send = waiter
+            .decision
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .take()
+            .ok_or(CoreError::Conflict)?;
         let card = &waiter.card;
         let id = &card.id;
-        tx.lock_workflow().await?;
         tx.cli_decide_nex_card(card, allow, &self.0.cipher).await?;
         if !self.card_current(card) {
             return Err(CoreError::Conflict);
         }
         tx.commit().await?;
-        if let Some(send) = decision.take() {
-            let _ = send.send(allow);
-        }
+        let _ = send.send(allow);
         self.emit(json!({"type":"request.resolved","key":card.key,"id":id,"by":"nexbot"}));
         Ok(())
     }
@@ -299,7 +301,7 @@ impl Hub {
             project: live.project.clone(),
             group: live.group,
             restricted: matches!(family, Family::Memory | Family::Kb),
-            decision: tokio::sync::Mutex::new(Some(send)),
+            decision: Mutex::new(Some(send)),
         });
         let mut tx = self.write(&self.0.job, call).await?;
         tx.cli_open_nex_card(&waiter.card, &p.summary, &p.detail, &self.0.cipher)
@@ -334,8 +336,11 @@ impl Hub {
             }
             tokio::select! {
                 answer=&mut rx=>{
+                    // An aborted decision drops its sender. Keep the card
+                    // cleanup armed unless the database commit succeeded.
+                    let answer = answer.map_err(|_|CoreError::Busy)?;
                     registration.armed=false;
-                    return answer.map_err(|_|CoreError::Busy)
+                    return Ok(answer)
                 },
                 _=revoked.cancelled()=>break CoreError::Busy,
                 _=call.cancel.cancelled()=>break CoreError::Busy,
@@ -343,14 +348,19 @@ impl Hub {
                 _=changes.changed()=>{}
             }
         };
-        let mut decision = waiter.decision.lock().await;
-        if decision.is_none()
-            && let Ok(answer) = rx.try_recv()
+        let cancelled = waiter
+            .decision
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .take();
+        // If an answer already won, observe its commit outside the mutex.
+        if cancelled.is_none()
+            && let Ok(answer) = rx.await
         {
             registration.armed = false;
             return Ok(answer);
         }
-        decision.take();
+        drop(cancelled);
         self.close_card(
             &id,
             &live.key,
