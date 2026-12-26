@@ -9,7 +9,8 @@ CREATE TABLE app.job_splits (
   stopped_at bigint,
   merged_at bigint,
   created_at bigint NOT NULL,
-  legacy_seq bigint NOT NULL DEFAULT 0,
+  legacy_seq bigint NOT NULL,
+  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,id),
   UNIQUE(wid,source_key)
 );
@@ -30,7 +31,8 @@ CREATE TABLE app.agent_jobs (
   split_id text,
   split_position bigint,
   kept_bot_id text,
-  legacy_seq bigint NOT NULL DEFAULT 0,
+  legacy_seq bigint NOT NULL,
+  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,id),
   UNIQUE(wid,source_key), UNIQUE(wid,conversation_id), UNIQUE(wid,split_id,split_position),
   FOREIGN KEY(wid,split_id) REFERENCES app.job_splits(wid,id), FOREIGN KEY(wid,todo_id) REFERENCES app.todos(wid,id),
@@ -49,7 +51,8 @@ CREATE TABLE app.agent_job_reports (
   message_id text,
   created_at bigint NOT NULL,
   detail text,
-  legacy_seq bigint NOT NULL DEFAULT 0,
+  legacy_seq bigint NOT NULL,
+  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,id),
   UNIQUE(wid,task_id), FOREIGN KEY(wid,job_id) REFERENCES app.agent_jobs(wid,id),
   CHECK(state IN ('ready','question','blocked','failed','dropped') AND (state='question')=(question IS NOT NULL) AND automatic IN (0,1))
@@ -85,7 +88,8 @@ CREATE TABLE app.job_archive_batches (
   action text NOT NULL,
   result_json text NOT NULL,
   created_at bigint NOT NULL,
-  legacy_seq bigint NOT NULL DEFAULT 0,
+  legacy_seq bigint NOT NULL,
+  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,id),
   UNIQUE(wid,request_key), CHECK(json_typeof(result_json::json)='object')
 );

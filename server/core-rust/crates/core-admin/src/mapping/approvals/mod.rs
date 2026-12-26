@@ -108,18 +108,21 @@ pub const TABLES: &[Mapping] = &[
             &[Column::new("script", Kind::Ciphertext)],
         )
     },
-    Mapping::copy(
-        "auto_approval_log",
-        "app.auto_approval_log",
-        &["id"],
-        &[
-            Column::new("id", Kind::Integer),
-            Column::new("source", Kind::Text),
-            Column::new("request_id", Kind::Text),
-            Column::new("created_at", Kind::Integer),
-            Column::new("body", Kind::Ciphertext),
-        ],
-    ),
+    Mapping {
+        sequence: Some("id"),
+        ..Mapping::copy(
+            "auto_approval_log",
+            "app.auto_approval_log",
+            &["id"],
+            &[
+                Column::new("id", Kind::Integer),
+                Column::new("source", Kind::Text),
+                Column::new("request_id", Kind::Text),
+                Column::new("created_at", Kind::Integer),
+                Column::new("body", Kind::Ciphertext),
+            ],
+        )
+    },
     Mapping::copy(
         "auto_approval_usage",
         "app.auto_approval_usage",
@@ -179,7 +182,7 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
                 let key =
                     core_domain::domains::vault::VaultKey::from_root(&[77; 32], None).expect("key");
                 conn.execute(
-                    "INSERT INTO auto_approval_log VALUES(1,'NexBot','id',1,?)",
+                    "INSERT INTO auto_approval_log VALUES(37,'NexBot','older',1,?1),(8042,'NexBot','recent',1,?1)",
                     [key.encrypt(b"{}").expect("cipher")],
                 )
                 .expect("history");
@@ -187,14 +190,15 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
             db.phase("IMPORTING").await;
             let secrets = crate::import::Secrets::from_root(&[77; 32], None).expect("key");
 
-            let plan = Plan {
+            let mut plan = Plan {
                 wid: db.wid,
-                version: "approvals.1",
+                version: "approvals.2",
                 chunk_size: 1,
                 secrets: Some(&secrets),
                 seal: false,
             };
-            for _ in 0..2 {
+            for seal in [false, true] {
+                plan.seal = seal;
                 let report = plan
                     .run(
                         &db.import,
@@ -206,7 +210,7 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
                     )
                     .await
                     .expect("import");
-                assert_eq!(report.checked, 3);
+                assert_eq!(report.checked, 4);
             }
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.auto_approval_scripts")
@@ -216,6 +220,25 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
                 0
             );
             std::fs::remove_file(path).expect("cleanup");
+            db.phase("RUST_ACTIVE").await;
+            let ctx = core_store::test_support::workspace(db.wid, 1).0;
+            let store = db.store().await;
+            let fence = ctx
+                .claim(&store, &core_store::postgres::fixture::call())
+                .await
+                .expect("claim");
+            db.seed(&store, &ctx, &fence, "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                INSERT INTO app.auto_approval_log(wid,source,request_id,created_at,body)
+                SELECT wid,source,'new',created_at,body FROM app.auto_approval_log WHERE wid=app.current_wid() AND request_id='recent';").await;
+            let ids: Vec<i64> =
+                sqlx::query_scalar("SELECT id FROM app.auto_approval_log WHERE wid=$1 ORDER BY id")
+                    .bind(db.wid)
+                    .fetch_all(&db.admin)
+                    .await
+                    .expect("newer than imported");
+            assert_eq!(ids.len(), 3);
+            assert_eq!(ids[..2], [37, 8042]);
+            assert!(ids[2] > 8042);
         }
         isolated(scenario).await;
     }

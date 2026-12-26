@@ -79,8 +79,8 @@ impl PgWrite {
             )
             .await?;
         let split = &input["split"];
-        sqlx::query("INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,todo_id,title,brief_json,source_key,created_at,split_id,split_position,legacy_seq)
-            SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,coalesce(max(legacy_seq),0)+1 FROM app.agent_jobs WHERE wid=$1")
+        sqlx::query("INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,todo_id,title,brief_json,source_key,created_at,split_id,split_position)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
             .bind(wid).bind(&id).bind(bot).bind(conversation).bind(origin).bind(todo).bind(&name).bind(meta.to_string()).bind(source).bind(now)
             .bind(split["id"].as_str()).bind(split["position"].as_i64()).execute(self.connection()).await.map_err(db_error)?;
         if split.is_null() {
@@ -256,8 +256,8 @@ impl PgWrite {
         let name = title(&args["title"], 40)?;
         let parts = parts(args)?;
         let id = Uuid::new_v4().to_string();
-        let inserted=sqlx::query("INSERT INTO app.job_splits SELECT $1,$2,$3,conversation_id,$4,$5,$6,NULL,NULL,$7,
-            (SELECT coalesce(max(legacy_seq),0)+1 FROM app.job_splits WHERE wid=$1) FROM app.tasks WHERE wid=$1 AND id=$4 AND bot_id=$3 AND owner_user_id='local-owner'")
+        let inserted=sqlx::query("INSERT INTO app.job_splits(wid,id,bot_id,conversation_id,origin_task_id,title,source_key,created_at)
+            SELECT $1,$2,$3,conversation_id,$4,$5,$6,$7 FROM app.tasks WHERE wid=$1 AND id=$4 AND bot_id=$3 AND owner_user_id='local-owner'")
             .bind(wid).bind(&id).bind(bot).bind(origin).bind(&name).bind(source).bind(now).execute(self.connection()).await.map_err(db_error)?;
         if inserted.rows_affected() != 1 {
             return Err(CoreError::Forbidden);

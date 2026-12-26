@@ -75,7 +75,7 @@ impl PgWrite {
             changed.push(t)
         }
         let result = json!({"batchId":batch,"changed":changed,"skipped":skipped});
-        sqlx::query("INSERT INTO app.job_archive_batches SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,coalesce(max(legacy_seq),0)+1 FROM app.job_archive_batches WHERE wid=$1")
+        sqlx::query("INSERT INTO app.job_archive_batches(wid,id,bot_id,request_key,argument_hash,source,message_id,action,result_json,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
             .bind(wid).bind(batch).bind(bot).bind(key).bind(signature).bind(source).bind(message).bind(action).bind(result.to_string()).bind(now).execute(self.connection()).await.map_err(db_error)?;
         Ok(result)
     }

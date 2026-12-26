@@ -129,33 +129,30 @@ pub const TABLES: &[Mapping] = &[
             },
         ],
     ),
-    Mapping {
-        defaults: &["legacy_seq"],
-        ..Mapping::copy(
-            "vault_events",
-            "app.vault_events",
-            &["id"],
-            &[
-                Column::new("id", Kind::Text),
-                Column::new("item_id", Kind::Text),
-                Column::new("actor", Kind::Text),
-                Column::new("action", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("tool_call_id", Kind::Text)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("sink", Kind::Text)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("channel", Kind::Text)
-                },
-                Column::new("created_at", Kind::Integer),
-            ],
-        )
-    },
+    Mapping::copy(
+        "vault_events",
+        "app.vault_events",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("item_id", Kind::Text),
+            Column::new("actor", Kind::Text),
+            Column::new("action", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("tool_call_id", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("sink", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("channel", Kind::Text)
+            },
+            Column::new("created_at", Kind::Integer),
+        ],
+    ),
     Mapping::copy(
         "vault_wakeups",
         "app.vault_wakeups",
@@ -229,7 +226,10 @@ pub fn stage_event_order(copy: &mut rusqlite::Connection) -> Result<Vec<Mapping>
             Column::new("legacy_seq", Kind::InternalI64),
         ],
     );
-    *event = ORDERED;
+    *event = Mapping {
+        sequence: Some("legacy_seq"),
+        ..ORDERED
+    };
     Ok(tables)
 }
 
@@ -283,7 +283,7 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
             let secrets = crate::import::Secrets::from_root(&[77; 32], None).expect("key");
             let plan = Plan {
                 wid: db.wid,
-                version: "vault.1",
+                version: "vault.2",
                 chunk_size: 1,
                 secrets: Some(&secrets),
                 seal: false,

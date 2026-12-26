@@ -11,15 +11,14 @@ impl PgWrite {
         if managers.iter().any(|b| !ids.contains(b)) {
             return Err(invalid("管理员必须是群成员"));
         }
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT bot_id,position FROM app.group_members WHERE wid=$1 AND group_id=$2",
-        )
-        .bind(wid)
-        .bind(id)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        for (bot, _) in &rows {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT bot_id FROM app.group_members WHERE wid=$1 AND group_id=$2")
+                .bind(wid)
+                .bind(id)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+        for bot in &rows {
             if !ids.contains(bot) {
                 sqlx::query(
                     "DELETE FROM app.group_members WHERE wid=$1 AND group_id=$2 AND bot_id=$3",
@@ -33,12 +32,6 @@ impl PgWrite {
                 port.membership(self, id, bot, None).await?
             }
         }
-        let mut position = rows
-            .iter()
-            .filter(|(bot, _)| ids.contains(bot))
-            .map(|r| r.1)
-            .max()
-            .unwrap_or(0);
         for bot in ids {
             let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND status='active' AND owner_user_id='local-owner' FOR SHARE)")
                 .bind(wid).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
@@ -46,15 +39,14 @@ impl PgWrite {
                 return Err(invalid("助手不存在"));
             }
             let manager = i64::from(managers.contains(bot));
-            position += 1;
             // Never ON CONFLICT here: before-insert would reset consent for a retained member.
-            if rows.iter().any(|(old, _)| old == bot) {
+            if rows.contains(bot) {
                 sqlx::query("UPDATE app.group_members SET manager=$4 WHERE wid=$1 AND group_id=$2 AND bot_id=$3 AND manager<>$4")
                     .bind(wid).bind(id).bind(bot).bind(manager).execute(self.connection()).await.map_err(db_error)?;
             } else {
                 let external = port.bot(self, bot).await?.external;
-                let joined:i64=sqlx::query_scalar("INSERT INTO app.group_members(wid,group_id,bot_id,position,manager,external_join) VALUES($1,$2,$3,$4,$5,$6) RETURNING external_join")
-                    .bind(wid).bind(id).bind(bot).bind(position).bind(manager).bind(if external{0i64}else{-1}).fetch_one(self.connection()).await.map_err(db_error)?;
+                let joined:i64=sqlx::query_scalar("INSERT INTO app.group_members(wid,group_id,bot_id,manager,external_join) VALUES($1,$2,$3,$4,$5) RETURNING external_join")
+                    .bind(wid).bind(id).bind(bot).bind(manager).bind(if external{0i64}else{-1}).fetch_one(self.connection()).await.map_err(db_error)?;
                 if external {
                     port.membership(self, id, bot, Some(joined)).await?
                 }

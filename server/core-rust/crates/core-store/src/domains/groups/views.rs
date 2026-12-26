@@ -34,13 +34,13 @@ impl PgWrite {
     ) -> Result<Value> {
         let wid = self.context().wid();
         let bad = || invalid("分页参数无效");
-        let before = if let Some(anchor) = input.get("through") {
-            sqlx::query_scalar::<_,i64>("SELECT seq+1 FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND id=$3 AND seq>$4 AND deleted_at IS NULL")
-                .bind(wid).bind(&r.group).bind(text(anchor,100)?).bind(joined).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"引用消息不存在"))?
+        let (boundary, inclusive) = if let Some(anchor) = input.get("through") {
+            (sqlx::query_scalar::<_,i64>("SELECT seq FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND id=$3 AND seq>$4 AND deleted_at IS NULL")
+                .bind(wid).bind(&r.group).bind(text(anchor,100)?).bind(joined).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"引用消息不存在"))?, true)
         } else if input["before"].is_null() {
-            9007199254740991
+            (9_007_199_254_740_991, false)
         } else {
-            integer(&input["before"]).ok_or_else(bad)?
+            (integer(&input["before"]).ok_or_else(bad)?, false)
         };
         let limit = if input["limit"].is_null() {
             80
@@ -59,8 +59,8 @@ impl PgWrite {
             FROM app.group_messages m LEFT JOIN app.group_messages q ON q.wid=m.wid AND q.id=m.quote_id AND q.group_id=m.group_id AND q.deleted_at IS NULL
             LEFT JOIN app.group_deliveries answer ON answer.wid=m.wid AND answer.task_id=m.source_task AND answer.group_id=m.group_id
             LEFT JOIN app.group_messages question ON question.wid=m.wid AND question.id=answer.message_id
-            WHERE m.wid=$1 AND m.group_id=$2 AND m.deleted_at IS NULL AND m.seq>$3 AND m.seq<$4 ORDER BY m.seq DESC LIMIT $5")
-            .bind(wid).bind(&r.group).bind(joined).bind(before).bind(limit+1).fetch_all(self.connection()).await.map_err(db_error)?;
+            WHERE m.wid=$1 AND m.group_id=$2 AND m.deleted_at IS NULL AND m.seq>$3 AND (m.seq<$4 OR ($6 AND m.seq=$4)) ORDER BY m.seq DESC LIMIT $5")
+            .bind(wid).bind(&r.group).bind(joined).bind(boundary).bind(limit+1).bind(inclusive).fetch_all(self.connection()).await.map_err(db_error)?;
         let more = messages.len() > limit as usize;
         messages.truncate(limit as usize);
         messages.reverse();
@@ -129,7 +129,7 @@ impl PgWrite {
             return Err(invalid("群附件空间已满"));
         }
         let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO app.group_files SELECT $1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,coalesce(max(legacy_seq),0)+1 FROM app.group_files WHERE wid=$1")
+        sqlx::query("INSERT INTO app.group_files(wid,id,group_id,session_id,name,size,mime,ciphertext,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
             .bind(wid).bind(&id).bind(group).bind(session).bind(&file.name).bind(file.size).bind(file.mime).bind(svc.key.encrypt(file.encoded.as_bytes())?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         Ok(json!({"id":id,"name":file.name,"size":file.size}))
     }

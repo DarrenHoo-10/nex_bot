@@ -129,7 +129,7 @@ INSERT INTO app.memory_forgotten_tasks VALUES(app.current_wid(),'t');
 INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,priority,status,task_id,created_at,updated_at,deleted_at)
 VALUES(app.current_wid(),'a','personal','local-owner','待办','普通','todo','t',5,6,NULL),
       (app.current_wid(),'b','personal','local-owner','删除','普通','todo',NULL,6,6,7);
-INSERT INTO app.todo_events VALUES(app.current_wid(),1,'a','first',1),(app.current_wid(),2,'a','last',2);
+INSERT INTO app.todo_events(wid,todo_id,label,created_at) VALUES(app.current_wid(),'a','first',1),(app.current_wid(),'a','last',2);
 INSERT INTO app.chat_attachments VALUES(app.current_wid(),'p','image','image/png',42);
 INSERT INTO app.todo_attachments VALUES(app.current_wid(),'a','p',0,1);";
 

@@ -32,17 +32,20 @@ pub const TABLES: &[Mapping] = &[
             Column::new("undated", Kind::Boolean),
         ],
     ),
-    Mapping::copy(
-        "todo_events",
-        "app.todo_events",
-        &["id"],
-        &[
-            Column::new("id", Kind::Integer),
-            Column::new("todo_id", Kind::Text),
-            Column::new("label", Kind::Text),
-            Column::new("created_at", Kind::Integer),
-        ],
-    ),
+    Mapping {
+        sequence: Some("id"),
+        ..Mapping::copy(
+            "todo_events",
+            "app.todo_events",
+            &["id"],
+            &[
+                Column::new("id", Kind::Integer),
+                Column::new("todo_id", Kind::Text),
+                Column::new("label", Kind::Text),
+                Column::new("created_at", Kind::Integer),
+            ],
+        )
+    },
     Mapping::copy(
         "todo_runs",
         "app.todo_runs",
@@ -118,7 +121,7 @@ INSERT INTO todo_tool_receipts VALUES('t','h','x');"#).expect("schema");
 
             let plan = Plan {
                 wid: db.wid,
-                version: "todos.1",
+                version: "todos.2",
                 chunk_size: 1,
                 secrets: None,
                 seal: false,

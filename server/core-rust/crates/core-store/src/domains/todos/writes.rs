@@ -48,7 +48,7 @@ impl<M: Send> PgTx<M> {
 }
 
 impl PgWrite {
-    // SQLite serialized both initial creation and max(event.id)+1. Keep the lock local to this workspace.
+    // Serialize initial creation and publication of the workspace event cursor.
     pub(in crate::domains) async fn todo_lock(&mut self) -> Result<i64> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('todos:'||$1::uuid::text,0))")
             .bind(self.context().wid())
@@ -81,8 +81,16 @@ impl PgWrite {
         label: &str,
         at: i64,
     ) -> Result<()> {
-        sqlx::query("INSERT INTO app.todo_events SELECT $1,coalesce(max(id),0)+1,$2,$3,$4 FROM app.todo_events WHERE wid=$1")
-            .bind(self.context().wid()).bind(id).bind(label).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query(
+            "INSERT INTO app.todo_events(wid,todo_id,label,created_at) VALUES($1,$2,$3,$4)",
+        )
+        .bind(self.context().wid())
+        .bind(id)
+        .bind(label)
+        .bind(at)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         self.notify_on_commit("todos");
         Ok(())
     }

@@ -230,6 +230,18 @@ async fn discussion_replay_restart_and_transfer() {
         };
         let (a, b) = tokio::join!(send(), send());
         assert_eq!(a.expect("send"), b.expect("replay"));
+        {
+            let mut discard = store.write(&ctx, &fence).await.expect("discard");
+            discard
+                .group_command(
+                    &svc,
+                    "send",
+                    &json!({"groupId":id,"clientId":"rolled-back","content":"gap"}),
+                )
+                .await
+                .expect("consume a number");
+            // The dropped transaction discards the message, leaving a sequence gap.
+        }
         let mut tx = store.write(&ctx, &fence).await.expect("tx");
         assert!(
             tx.group_command(
@@ -297,6 +309,23 @@ async fn discussion_replay_restart_and_transfer() {
             .await
             .expect("history");
         assert_eq!(history["messages"].as_array().expect("messages").len(), 4);
+        let rows = &history["messages"];
+        let seq = num(&rows[1], "seq").expect("second");
+        assert!(seq > num(&rows[0], "seq").expect("first") + 1);
+        let through = tx
+            .group_command(
+                &svc,
+                "history",
+                &json!({"groupId":id,"through":rows[1]["id"]}),
+            )
+            .await
+            .expect("inclusive history");
+        assert_eq!(through["messages"], json!([rows[0], rows[1]]));
+        let before = tx
+            .group_command(&svc, "history", &json!({"groupId":id,"before":seq}))
+            .await
+            .expect("exclusive history");
+        assert_eq!(before["messages"], json!([rows[0]]));
         assert_eq!(history["group"]["leadId"], "c");
         assert_eq!(p.starts.load(Ordering::Relaxed), 3);
         tx.commit().await.expect("done");

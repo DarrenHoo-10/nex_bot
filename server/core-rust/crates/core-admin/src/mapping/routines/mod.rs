@@ -1,91 +1,85 @@
 use crate::import::{Column, Kind, Mapping};
 pub const TABLES: &[Mapping] = &[
-    Mapping {
-        defaults: &["legacy_seq"],
-        ..Mapping::copy(
-            "agent_routines",
-            "app.agent_routines",
-            &["id"],
-            &[
-                Column::new("id", Kind::Text),
-                Column::new("bot_id", Kind::Text),
-                Column::new("name", Kind::Text),
-                Column::new("prompt", Kind::Text),
-                Column::new("schedule_kind", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("interval_ms", Kind::Integer)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("local_time", Kind::Text)
-                },
-                Column::new("time_zone", Kind::Text),
-                Column::new("enabled", Kind::Integer),
-                Column {
-                    nullable: true,
-                    ..Column::new("next_due_at", Kind::Integer)
-                },
-                Column::new("version", Kind::Integer),
-                Column::new("created_at", Kind::Integer),
-                Column::new("task_kind", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("run_at", Kind::Integer)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("deleted_at", Kind::Integer)
-                },
-            ],
-        )
-    },
-    Mapping {
-        defaults: &["legacy_seq"],
-        ..Mapping::copy(
-            "routine_occurrences",
-            "app.routine_occurrences",
-            &["id"],
-            &[
-                Column::new("id", Kind::Text),
-                Column::new("routine_id", Kind::Text),
-                Column::new("routine_version", Kind::Integer),
-                Column::new("scheduled_at", Kind::Integer),
-                Column::new("status", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("task_id", Kind::Text)
-                },
-                Column::new("created_at", Kind::Integer),
-                Column::new("name", Kind::Text),
-                Column::new("prompt", Kind::Text),
-                Column::new("task_kind", Kind::Text),
-                Column::new("trigger_source", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("expires_at", Kind::Integer)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("reason", Kind::Text)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("started_at", Kind::Integer)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("finished_at", Kind::Integer)
-                },
-                Column::new("attempt", Kind::Integer),
-                Column::new("max_attempts", Kind::Integer),
-                Column {
-                    nullable: true,
-                    ..Column::new("retry_at", Kind::Integer)
-                },
-            ],
-        )
-    },
+    Mapping::copy(
+        "agent_routines",
+        "app.agent_routines",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("name", Kind::Text),
+            Column::new("prompt", Kind::Text),
+            Column::new("schedule_kind", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("interval_ms", Kind::Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("local_time", Kind::Text)
+            },
+            Column::new("time_zone", Kind::Text),
+            Column::new("enabled", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("next_due_at", Kind::Integer)
+            },
+            Column::new("version", Kind::Integer),
+            Column::new("created_at", Kind::Integer),
+            Column::new("task_kind", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("run_at", Kind::Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("deleted_at", Kind::Integer)
+            },
+        ],
+    ),
+    Mapping::copy(
+        "routine_occurrences",
+        "app.routine_occurrences",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("routine_id", Kind::Text),
+            Column::new("routine_version", Kind::Integer),
+            Column::new("scheduled_at", Kind::Integer),
+            Column::new("status", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("task_id", Kind::Text)
+            },
+            Column::new("created_at", Kind::Integer),
+            Column::new("name", Kind::Text),
+            Column::new("prompt", Kind::Text),
+            Column::new("task_kind", Kind::Text),
+            Column::new("trigger_source", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("expires_at", Kind::Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("reason", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("started_at", Kind::Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("finished_at", Kind::Integer)
+            },
+            Column::new("attempt", Kind::Integer),
+            Column::new("max_attempts", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("retry_at", Kind::Integer)
+            },
+        ],
+    ),
     Mapping::copy(
         "routine_occurrence_attempts",
         "app.routine_occurrence_attempts",
@@ -225,7 +219,7 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
 
             let plan = Plan {
                 wid: db.wid,
-                version: "routines.1",
+                version: "routines.2",
                 chunk_size: 1,
                 secrets: None,
                 seal: false,

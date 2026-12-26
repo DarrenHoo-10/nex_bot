@@ -183,9 +183,8 @@ impl PgWrite {
             .map_err(db_error)
     }
     async fn audit_vault(&mut self, id: &str, action: &str, a: &Audit<'_>, now: i64) -> Result<()> {
-        sqlx::query("INSERT INTO app.vault_events(wid,id,item_id,actor,action,tool_call_id,sink,channel,created_at,legacy_seq)
-            SELECT $1,gen_random_uuid()::text,$2,left($3,200),$4,$5,$6,$7,$8,coalesce(max(legacy_seq),0)+1
-            FROM app.vault_events WHERE wid=$1")
+        sqlx::query("INSERT INTO app.vault_events(wid,id,item_id,actor,action,tool_call_id,sink,channel,created_at)
+            VALUES($1,gen_random_uuid()::text,$2,left($3,200),$4,$5,$6,$7,$8)")
             .bind(self.context().wid()).bind(id).bind(a.actor).bind(action).bind(a.call).bind(a.sink).bind(a.channel).bind(now)
             .execute(self.connection()).await.map_err(db_error)?;
         Ok(())

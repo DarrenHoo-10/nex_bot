@@ -50,7 +50,8 @@ CREATE INDEX vault_request_item ON app.vault_requests(wid,item_id);
 CREATE TABLE app.vault_events (
   wid uuid REFERENCES control.workspace, id text NOT NULL, item_id text NOT NULL, actor text NOT NULL,
   action text NOT NULL CHECK(action IN ('create','update','rename','reveal','use','delete','restore','purge')),
-  tool_call_id text, sink text, channel text, created_at bigint NOT NULL, legacy_seq bigint NOT NULL DEFAULT 0,
+  tool_call_id text, sink text, channel text, created_at bigint NOT NULL, legacy_seq bigint NOT NULL,
+  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,id)
 );
 CREATE INDEX vault_events_item ON app.vault_events(wid,item_id,created_at DESC,legacy_seq DESC);

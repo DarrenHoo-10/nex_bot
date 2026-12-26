@@ -103,7 +103,11 @@ impl Reviewer<PgWrite> for Fixture {
                 tool: "device.exec".into(),
                 summary: facts().args.to_string(),
                 detail: None,
-                expires: 9007199254740991,
+                expires: if id.starts_with("expired:") {
+                    1
+                } else {
+                    9007199254740991
+                },
                 origin: Origin::Bot {
                     hash: "a".repeat(64),
                     last_input: Some(self.0.load(Ordering::Relaxed)),
@@ -387,6 +391,84 @@ async fn encoded_vault_material_never_leaves_the_outbox() {
         );
         assert_eq!(tx.pending_approvals().await.expect("owner").len(), 1);
         tx.commit().await.expect("release");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn sparse_approval_history_retains_the_last_hundred_requests() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let key = VaultKey::from_root(&[42; 32], None).expect("key");
+        let p = Fixture(AtomicI64::new(0));
+        let auto = Auto {
+            key: &key,
+            runtime: &p,
+            reviewer: &p,
+        };
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        tx.save_approval_config(
+            &auto,
+            &json!({"enabled":true,"script":"","selection":null,"version":0}),
+        )
+        .await
+        .expect("config");
+        let body = key.encrypt(b"{}").expect("history");
+        // Interleaved gaps simulate deleted history or numbers consumed by other workspaces.
+        sqlx::query(
+            "INSERT INTO app.auto_approval_log(wid,source,request_id,created_at,body)
+            SELECT $1,'NexBot',n::text,1,$2 FROM generate_series(1,200) AS history(n) ORDER BY history.n",
+        )
+        .bind(db.wid)
+        .bind(body)
+        .execute(tx.connection())
+        .await
+        .expect("seed");
+        sqlx::query("DELETE FROM app.auto_approval_log WHERE wid=$1 AND request_id::int%2=0")
+            .bind(db.wid)
+            .execute(tx.connection())
+            .await
+            .expect("gaps");
+        tx.commit().await.expect("save");
+        let record = async |id: &str| {
+            let mut tx = store.write(&ctx, &fence).await?;
+            let r = p.current(&mut tx, "NexBot", id).await?.expect("context");
+            assert!(matches!(tx.queue_review(&auto, &r).await?, Gate::Ask(_)));
+            tx.commit().await
+        };
+        let (one, two) = tokio::join!(record("expired:a"), record("expired:b"));
+        one.expect("first request");
+        two.expect("second request");
+        record("expired:a").await.expect("same request");
+        let mut tx = store.write(&ctx, &fence).await.expect("read");
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT request_id FROM app.auto_approval_log WHERE wid=$1 ORDER BY id",
+        )
+        .bind(db.wid)
+        .fetch_all(tx.connection())
+        .await
+        .expect("retained");
+        assert_eq!(ids.len(), 100);
+        assert_eq!(
+            ids[..98],
+            (5..200)
+                .step_by(2)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(ids[98..].contains(&"expired:a".to_owned()));
+        assert!(ids[98..].contains(&"expired:b".to_owned()));
+        let history = tx.approval_history(&key).await.expect("history");
+        assert_eq!(history.len(), 100);
+        assert!(
+            history
+                .windows(2)
+                .all(|rows| rows[0]["id"].as_i64() > rows[1]["id"].as_i64())
+        );
+        tx.commit().await.expect("done");
     }
     isolated(scenario).await;
 }

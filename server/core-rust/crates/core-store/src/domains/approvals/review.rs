@@ -84,7 +84,7 @@ fn fingerprint(r: &Review, m: &Model) -> Result<RequestHash> {
     ))
 }
 impl PgWrite {
-    // Protect settings version zero, the 12-item cap and per-workspace review sequence together.
+    // Protect settings version zero, the 12-item cap and per-workspace history trimming together.
     async fn auto_lock(&mut self) -> Result<()> {
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtextextended('approval:'||$1::uuid::text,0))",
@@ -171,11 +171,26 @@ impl PgWrite {
             }
         }
         let cipher = key.encrypt(body.to_string().as_bytes())?;
-        sqlx::query("INSERT INTO app.auto_approval_log(wid,id,source,request_id,created_at,body)
-            SELECT $1,coalesce(max(id),0)+1,$2,$3,$4,$5 FROM app.auto_approval_log WHERE wid=$1 ON CONFLICT DO NOTHING")
-            .bind(wid).bind(&r.source).bind(&r.id).bind(start).bind(cipher).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("DELETE FROM app.auto_approval_log WHERE wid=$1 AND id<=(SELECT max(id)-100 FROM app.auto_approval_log WHERE wid=$1)")
-            .bind(wid).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query(
+            "INSERT INTO app.auto_approval_log(wid,source,request_id,created_at,body)
+            VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid,source,request_id) DO NOTHING",
+        )
+        .bind(wid)
+        .bind(&r.source)
+        .bind(&r.id)
+        .bind(start)
+        .bind(cipher)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "DELETE FROM app.auto_approval_log WHERE wid=$1 AND id IN (
+            SELECT id FROM app.auto_approval_log WHERE wid=$1 ORDER BY id DESC OFFSET 100)",
+        )
+        .bind(wid)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         self.notify_on_commit("approvals.decided");
         Ok(())
     }

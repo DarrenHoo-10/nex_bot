@@ -59,7 +59,8 @@ CREATE TABLE app.group_messages (
   created_at bigint NOT NULL,
   return_pending bigint NOT NULL,
   deleted_at bigint,
-  legacy_seq bigint NOT NULL DEFAULT 0,
+  legacy_seq bigint NOT NULL CHECK (legacy_seq=seq),
+  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,seq),
   UNIQUE(wid,id),FOREIGN KEY(wid,group_id) REFERENCES app.native_groups(wid,id) ON DELETE CASCADE,FOREIGN KEY(wid,root_id) REFERENCES app.group_roots(wid,id)
 );
@@ -78,7 +79,8 @@ CREATE TABLE app.group_deliveries (
   attempt bigint NOT NULL,
   dispatch_id text,
   dispatch_sent_at bigint,
-  legacy_seq bigint NOT NULL DEFAULT 0,
+  legacy_seq bigint NOT NULL,
+  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,id),
   UNIQUE(wid,message_id,bot_id,stage),UNIQUE(wid,task_id),FOREIGN KEY(wid,group_id) REFERENCES app.native_groups(wid,id) ON DELETE CASCADE,FOREIGN KEY(wid,root_id) REFERENCES app.group_roots(wid,id),FOREIGN KEY(wid,message_id) REFERENCES app.group_messages(wid,id) ON DELETE CASCADE
 );
@@ -87,7 +89,7 @@ CREATE TABLE app.group_handoffs (
   root_id text NOT NULL,
   sender text NOT NULL,
   recipient text NOT NULL,
-  legacy_seq bigint NOT NULL DEFAULT 0,
+  legacy_seq bigint NOT NULL,
   PRIMARY KEY(wid,legacy_seq),
   FOREIGN KEY(wid,root_id) REFERENCES app.group_roots(wid,id)
 );
@@ -102,7 +104,8 @@ CREATE TABLE app.group_files (
   mime text NOT NULL,
   ciphertext text NOT NULL,
   created_at bigint NOT NULL,
-  legacy_seq bigint NOT NULL DEFAULT 0,
+  legacy_seq bigint NOT NULL,
+  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,id),
   FOREIGN KEY(wid,group_id) REFERENCES app.native_groups(wid,id) ON DELETE CASCADE,FOREIGN KEY(wid,message_id) REFERENCES app.group_messages(wid,id) ON DELETE CASCADE
 );
@@ -143,7 +146,8 @@ CREATE TABLE app.group_dispatch_waits (
   bot_id text NOT NULL,
   root_id text NOT NULL,
   message_id text NOT NULL,
-  legacy_seq bigint NOT NULL DEFAULT 0,
+  legacy_seq bigint NOT NULL,
+  UNIQUE(wid,legacy_seq),
   PRIMARY KEY(wid,group_id,root_id),
   FOREIGN KEY(wid,group_id) REFERENCES app.native_groups(wid,id) ON DELETE CASCADE,FOREIGN KEY(wid,message_id) REFERENCES app.group_messages(wid,id) ON DELETE CASCADE
 );
@@ -220,28 +224,6 @@ DO $$ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION app.group_join(),app.group_bot_inactive(),app.group_cli_started() FROM PUBLIC;
 
-CREATE TABLE app.group_sequence(wid uuid PRIMARY KEY REFERENCES control.workspace,last_seq bigint NOT NULL CHECK(last_seq BETWEEN 0 AND 9007199254740991));
-SELECT control.protect('app.group_sequence');
-SELECT control.guard('app.group_sequence');
-CREATE TRIGGER group_sequence_state AFTER INSERT OR UPDATE OR DELETE ON app.group_sequence FOR EACH ROW EXECUTE FUNCTION app.state_event();
--- Initialize from both the imported AUTOINCREMENT watermark and retained rows.
--- Trigger-only, no caller-selected wid, no access to the control plane from runtime.
-CREATE FUNCTION app.group_allocate_seq() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-DECLARE floor_seq bigint;
-BEGIN
-  IF app.importing(NEW.wid) THEN RETURN NEW; END IF;
-  IF NEW.wid IS DISTINCT FROM app.current_wid() THEN RAISE EXCEPTION 'scope' USING ERRCODE='42501'; END IF;
-  PERFORM control.check_writer(NEW.wid);
-  SELECT greatest(coalesce((SELECT max(seq) FROM app.group_messages WHERE wid=NEW.wid),0),
-    coalesce((SELECT max(next_seq-1) FROM control.import_watermark WHERE wid=NEW.wid AND source IN ('app."group_messages"','app.group_messages')),0))
-    INTO floor_seq;
-  INSERT INTO app.group_sequence VALUES(NEW.wid,floor_seq+1) ON CONFLICT(wid) DO UPDATE
-     SET last_seq=greatest(app.group_sequence.last_seq,floor_seq)+1 RETURNING last_seq INTO NEW.seq;
-  NEW.legacy_seq=NEW.seq;
-  RETURN NEW;
-END $$;
-REVOKE EXECUTE ON FUNCTION app.group_allocate_seq FROM PUBLIC;
-CREATE TRIGGER group_allocate_seq BEFORE INSERT ON app.group_messages FOR EACH ROW EXECUTE FUNCTION app.group_allocate_seq();
 -- Pending cross-domain FKs, all scoped by wid:
 -- native_groups.lead_bot_id and group_members.bot_id -> bots.id
 -- group_conversations.bot_id -> bots.id and conversation_id -> conversations.id

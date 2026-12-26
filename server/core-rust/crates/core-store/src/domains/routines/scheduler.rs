@@ -12,9 +12,10 @@ impl PgWrite {
         let expires = manual
             .is_none()
             .then(|| due + grace(kind, r["interval_ms"].as_i64()));
-        sqlx::query("INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,expires_at,attempt,max_attempts,legacy_seq)
-            SELECT $1,$2,$3,$4,$5,'pending',$6,$7,$8,$9,$10,$11,0,5,coalesce(max(legacy_seq),0)+1 FROM app.routine_occurrences WHERE wid=$1
-            ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,expires_at,attempt,max_attempts)
+            SELECT $1,$2,$3,$4,$5,'pending',$6,$7,$8,$9,$10,$11,0,5
+            WHERE NOT EXISTS(SELECT FROM app.routine_occurrences WHERE wid=$1 AND id=$2)
+            ON CONFLICT(wid,routine_id,scheduled_at) DO NOTHING")
             .bind(self.context().wid()).bind(id).bind(s(r,"id")?).bind(n(r,"version")?).bind(due).bind(now)
             .bind(s(r,"name")?).bind(s(r,"prompt")?).bind(kind).bind(if manual.is_some(){"manual"}else{"schedule"}).bind(expires)
             .execute(self.connection()).await.map_err(db_error)?;

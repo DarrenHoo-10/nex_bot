@@ -113,8 +113,8 @@ impl PgWrite {
         } else {
             old["next_due_at"].as_i64()
         };
-        let wrote=sqlx::query("INSERT INTO app.agent_routines AS r(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,local_time,time_zone,enabled,next_due_at,version,created_at,task_kind,run_at,legacy_seq)
-            SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$15,$10,1,$11,$12,$13,coalesce(max(legacy_seq),0)+1 FROM app.agent_routines WHERE wid=$1
+        let wrote=sqlx::query("INSERT INTO app.agent_routines AS r(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,local_time,time_zone,enabled,next_due_at,version,created_at,task_kind,run_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$15,$10,1,$11,$12,$13)
             ON CONFLICT(wid,id) DO UPDATE SET name=$4,prompt=$5,schedule_kind=$6,interval_ms=$7,local_time=$8,time_zone=$9,next_due_at=$10,task_kind=$12,run_at=$13,version=r.version+1
             WHERE r.bot_id=$3 AND r.version=$14 AND r.deleted_at IS NULL")
             .bind(self.context().wid()).bind(&id).bind(bot).bind(name).bind(prompt).bind(kind).bind(interval).bind(local).bind(zone).bind(due)

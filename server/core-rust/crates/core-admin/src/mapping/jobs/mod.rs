@@ -1,115 +1,106 @@
 use crate::import::{Column, Kind, Mapping};
 pub const TABLES: &[Mapping] = &[
-    Mapping {
-        defaults: &["legacy_seq"],
-        ..Mapping::copy(
-            "job_splits",
-            "app.job_splits",
-            &["id"],
-            &[
-                Column::new("id", Kind::Text),
-                Column::new("bot_id", Kind::Text),
-                Column::new("conversation_id", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("origin_task_id", Kind::Text)
-                },
-                Column::new("title", Kind::Text),
-                Column::new("source_key", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("stopped_at", Kind::Integer)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("merged_at", Kind::Integer)
-                },
-                Column::new("created_at", Kind::Integer),
-            ],
-        )
-    },
-    Mapping {
-        defaults: &["legacy_seq"],
-        ..Mapping::copy(
-            "agent_jobs",
-            "app.agent_jobs",
-            &["id"],
-            &[
-                Column::new("id", Kind::Text),
-                Column::new("bot_id", Kind::Text),
-                Column::new("conversation_id", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("origin_task_id", Kind::Text)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("todo_id", Kind::Text)
-                },
-                Column::new("title", Kind::Text),
-                Column::new("brief_json", Kind::Text),
-                Column::new("source_key", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("progress", Kind::Text)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("progress_at", Kind::Integer)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("stopped_at", Kind::Integer)
-                },
-                Column::new("created_at", Kind::Integer),
-                Column {
-                    nullable: true,
-                    ..Column::new("split_id", Kind::Text)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("split_position", Kind::Integer)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("kept_bot_id", Kind::Text)
-                },
-            ],
-        )
-    },
-    Mapping {
-        defaults: &["legacy_seq"],
-        ..Mapping::copy(
-            "agent_job_reports",
-            "app.agent_job_reports",
-            &["id"],
-            &[
-                Column::new("id", Kind::Text),
-                Column::new("job_id", Kind::Text),
-                Column::new("task_id", Kind::Text),
-                Column::new("state", Kind::Text),
-                Column::new("summary", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("question", Kind::Text)
-                },
-                Column {
-                    nullable: true,
-                    ..Column::new("waiting_for", Kind::Text)
-                },
-                Column::new("automatic", Kind::Integer),
-                Column {
-                    nullable: true,
-                    ..Column::new("message_id", Kind::Text)
-                },
-                Column::new("created_at", Kind::Integer),
-                Column {
-                    nullable: true,
-                    ..Column::new("detail", Kind::Text)
-                },
-            ],
-        )
-    },
+    Mapping::copy(
+        "job_splits",
+        "app.job_splits",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("conversation_id", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("origin_task_id", Kind::Text)
+            },
+            Column::new("title", Kind::Text),
+            Column::new("source_key", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("stopped_at", Kind::Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("merged_at", Kind::Integer)
+            },
+            Column::new("created_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "agent_jobs",
+        "app.agent_jobs",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("conversation_id", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("origin_task_id", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("todo_id", Kind::Text)
+            },
+            Column::new("title", Kind::Text),
+            Column::new("brief_json", Kind::Text),
+            Column::new("source_key", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("progress", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("progress_at", Kind::Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("stopped_at", Kind::Integer)
+            },
+            Column::new("created_at", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("split_id", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("split_position", Kind::Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("kept_bot_id", Kind::Text)
+            },
+        ],
+    ),
+    Mapping::copy(
+        "agent_job_reports",
+        "app.agent_job_reports",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("job_id", Kind::Text),
+            Column::new("task_id", Kind::Text),
+            Column::new("state", Kind::Text),
+            Column::new("summary", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("question", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("waiting_for", Kind::Text)
+            },
+            Column::new("automatic", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("message_id", Kind::Text)
+            },
+            Column::new("created_at", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("detail", Kind::Text)
+            },
+        ],
+    ),
     Mapping::copy(
         "job_tool_receipts",
         "app.job_tool_receipts",
@@ -140,28 +131,25 @@ pub const TABLES: &[Mapping] = &[
             Column::new("batch_id", Kind::Text),
         ],
     ),
-    Mapping {
-        defaults: &["legacy_seq"],
-        ..Mapping::copy(
-            "job_archive_batches",
-            "app.job_archive_batches",
-            &["id"],
-            &[
-                Column::new("id", Kind::Text),
-                Column::new("bot_id", Kind::Text),
-                Column::new("request_key", Kind::Text),
-                Column::new("argument_hash", Kind::Text),
-                Column::new("source", Kind::Text),
-                Column {
-                    nullable: true,
-                    ..Column::new("message_id", Kind::Text)
-                },
-                Column::new("action", Kind::Text),
-                Column::new("result_json", Kind::Text),
-                Column::new("created_at", Kind::Integer),
-            ],
-        )
-    },
+    Mapping::copy(
+        "job_archive_batches",
+        "app.job_archive_batches",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("request_key", Kind::Text),
+            Column::new("argument_hash", Kind::Text),
+            Column::new("source", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("message_id", Kind::Text)
+            },
+            Column::new("action", Kind::Text),
+            Column::new("result_json", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+        ],
+    ),
 ];
 
 #[cfg(test)]
@@ -194,7 +182,7 @@ INSERT INTO job_archive_batches VALUES('batch','b','req','h','manual',NULL,'arch
 
             let plan = Plan {
                 wid: db.wid,
-                version: "jobs.1",
+                version: "jobs.2",
                 chunk_size: 1,
                 secrets: None,
                 seal: false,

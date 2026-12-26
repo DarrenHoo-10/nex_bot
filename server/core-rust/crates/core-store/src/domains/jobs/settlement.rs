@@ -29,8 +29,8 @@ impl PgWrite {
         automatic: bool,
         at: i64,
     ) -> Result<()> {
-        sqlx::query("INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,question,waiting_for,automatic,created_at,detail,legacy_seq)
-            SELECT $1,gen_random_uuid()::text,$2,$3,$4,$5,$6,$7,$8,$9,$10,coalesce(max(legacy_seq),0)+1 FROM app.agent_job_reports WHERE wid=$1
+        sqlx::query("INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,question,waiting_for,automatic,created_at,detail)
+            VALUES($1,gen_random_uuid()::text,$2,$3,$4,$5,$6,$7,$8,$9,$10)
             ON CONFLICT(wid,task_id) DO UPDATE SET state=$4,summary=$5,question=$6,waiting_for=$7,automatic=$8,created_at=$9,detail=$10
             WHERE agent_job_reports.message_id IS NULL AND agent_job_reports.job_id=$2")
             .bind(self.context().wid()).bind(job).bind(task).bind(get(data,"state")?).bind(get(data,"summary")?).bind(data["question"].as_str())

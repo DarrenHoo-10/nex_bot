@@ -136,7 +136,7 @@ impl PgWrite {
                         return Err(invalid("主人不允许在本群派活，请改用文字方式完成"));
                     }
                     if r.raw["dispatch_consent"].is_null() {
-                        sqlx::query("INSERT INTO app.group_dispatch_waits SELECT $1,$2,$3,$4,$5,coalesce(max(legacy_seq),0)+1 FROM app.group_dispatch_waits WHERE wid=$1 ON CONFLICT DO NOTHING")
+                        sqlx::query("INSERT INTO app.group_dispatch_waits(wid,group_id,bot_id,root_id,message_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid,group_id,root_id) DO NOTHING")
                             .bind(wid).bind(group).bind(bot).bind(root).bind(message).execute(self.connection()).await.map_err(db_error)?;
                         self.notify_on_commit("groups.consent");
                         return Ok(ToolPermission::ConsentRequired(

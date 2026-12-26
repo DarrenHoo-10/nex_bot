@@ -10,8 +10,8 @@ impl PgWrite {
         stage: &str,
         dispatch: Option<(&str, i64)>,
     ) -> Result<bool> {
-        let n=sqlx::query("INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt,dispatch_id,dispatch_sent_at,legacy_seq)
-            SELECT $1,gen_random_uuid()::text,$2,$3,$4,$5,$6,$7,'',0,0,$8,$9,coalesce(max(legacy_seq),0)+1 FROM app.group_deliveries WHERE wid=$1
+        let n=sqlx::query("INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt,dispatch_id,dispatch_sent_at)
+            VALUES($1,gen_random_uuid()::text,$2,$3,$4,$5,$6,$7,'',0,0,$8,$9)
             ON CONFLICT(wid,message_id,bot_id,stage) DO NOTHING")
             .bind(self.context().wid()).bind(get(msg,"group_id")?).bind(get(msg,"root_id")?).bind(get(msg,"id")?).bind(bot).bind(stage)
             .bind(if stage=="summary"{"waiting"}else{"queued"}).bind(dispatch.map(|d|d.0)).bind(dispatch.map(|d|d.1))
@@ -53,7 +53,7 @@ impl PgWrite {
                 if !self.enqueue_group(msg, to, "handoff", None).await? {
                     return Err(CoreError::Conflict);
                 }
-                sqlx::query("INSERT INTO app.group_handoffs SELECT $1,$2,$3,$4,coalesce(max(legacy_seq),0)+1 FROM app.group_handoffs WHERE wid=$1")
+                sqlx::query("INSERT INTO app.group_handoffs(wid,root_id,sender,recipient) VALUES($1,$2,$3,$4)")
                     .bind(wid).bind(root).bind(sender).bind(to).execute(self.connection()).await.map_err(db_error)?;
                 reached |= lead == Some(to.as_str());
             }
