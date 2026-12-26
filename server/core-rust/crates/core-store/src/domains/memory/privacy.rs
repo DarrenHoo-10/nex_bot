@@ -71,12 +71,13 @@ impl<M: Send> PgTx<M> {
                 );
             }
             p.kb_books=vals!(self,"SELECT id FROM app.kb_books b WHERE owner_user_id=$1 AND (id=ANY($2) OR
-       (EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND id=ANY($3))
-       AND NOT EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND status='active' AND NOT id=ANY($3)))) ORDER BY id",owner,&p.matched_kb_books,&p.documents);
+       EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND id=ANY($3)))
+       AND NOT EXISTS(SELECT FROM app.memory_documents WHERE book_id=b.id AND status='active' AND NOT id=ANY($3)) ORDER BY id",owner,&p.matched_kb_books,&p.documents);
             books = vals!(
                 self,
-                "SELECT jsonb_build_object('id',id,'status',status,'version',version,'slug',slug,'title',title) FROM app.kb_books WHERE id=ANY($1) ORDER BY id",
-                &p.kb_books
+                "SELECT jsonb_build_object('id',id,'status',status,'version',version,'slug',slug,'title',title) FROM app.kb_books WHERE id=ANY($1) OR id=ANY($2) ORDER BY id",
+                &p.kb_books,
+                &p.matched_kb_books
             );
         }
         let normalized: String = val!(self, "SELECT lower(normalize($1,NFKC))", q);
@@ -88,7 +89,7 @@ impl<M: Send> PgTx<M> {
         let mut revision = json!(p);
         if let Some(obj) = revision.as_object_mut() {
             obj.remove("revision");
-            if p.kb_books.is_empty() {
+            if p.matched_kb_books.is_empty() {
                 obj.remove("matchedKbBooks");
             }
         }
@@ -171,7 +172,9 @@ impl PgWrite {
         refs.extend_from_slice(episodes);
         exec!(
             self,
-            "DELETE FROM app.task_recall WHERE refs_json::jsonb ?| $1 OR topic_ids::jsonb ?| $2",
+            "DELETE FROM app.task_recall WHERE refs_json::jsonb ?| $1 OR topic_ids::jsonb ?| $2 OR EXISTS(
+                SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(hints_json::jsonb)='array' THEN hints_json::jsonb ELSE '[]'::jsonb END) h
+                WHERE h->>'topic'=ANY($1) OR h->>'topic'=ANY($2))",
             &refs,
             ids
         );
@@ -392,7 +395,7 @@ impl PgWrite {
         Ok(vals!(
             self,
             "SELECT f.id FROM app.memory_forget_rules f LEFT JOIN app.memory_forget_retry r ON f.wid=r.wid AND f.id=r.rule_id
-             WHERE f.status<>'completed' AND coalesce(r.attempts,0)<8 AND coalesce(r.due,0)<=$1 ORDER BY f.created_at,f.id LIMIT 16 FOR UPDATE OF f",now()
+             WHERE NOT EXISTS(SELECT FROM app.memory_journal_intents j WHERE j.rule_id=f.id) AND f.status<>'completed' AND coalesce(r.attempts,0)<8 AND coalesce(r.due,0)<=$1 ORDER BY f.created_at,f.id LIMIT 16 FOR UPDATE OF f",now()
         ))
     }
     pub async fn defer_forget(&mut self, key: &str) -> Result<()> {
@@ -424,6 +427,13 @@ impl PgWrite {
         let response = json!({"id":key,"status":"completed","documents":p.documents.len(),"messages":p.messages.len(),"workspaceMemories":p.workspace_memories.len(),"kbBooks":p.kb_books.len()});
         if status == "completed" {
             return Ok(response);
+        }
+        if val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.memory_journal_intents WHERE rule_id=$1)",
+            key
+        ) {
+            return Err(CoreError::Busy);
         }
         let erasers = erasers.ok_or(CoreError::MissingService)?;
         if !p.tasks.is_empty() {
@@ -484,9 +494,12 @@ impl PgWrite {
             );
             exec!(
                 self,
-                "UPDATE app.kb_books SET status='deleted',title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(id,'UTF8')),'hex'),1,16),index_document_id=NULL,version=version+1,updated_at=$2 WHERE id=ANY($1)",
-                &p.kb_books,
-                now()
+                "UPDATE app.kb_books b SET status='deleted',title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(id,'UTF8')),'hex'),1,16),index_document_id=NULL,version=version+1,updated_at=$2
+                  WHERE (id=ANY($1) OR id=ANY($3)) AND NOT EXISTS(SELECT FROM app.memory_documents d WHERE d.book_id=b.id AND d.status='active')",
+                &p.kb_books,now(),&p.matched_kb_books
+            );
+            exec!(self,"UPDATE app.kb_books SET title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(id,'UTF8')),'hex'),1,16),version=version+1,updated_at=$2
+                        WHERE status='active' AND id=ANY($1)",&p.matched_kb_books,now()
             );
             exec!(
                 self,
@@ -494,7 +507,7 @@ impl PgWrite {
                 &p.documents,
                 now()
             );
-        } else if !p.kb_books.is_empty() {
+        } else if !p.kb_books.is_empty() || !p.matched_kb_books.is_empty() {
             return Err(CoreError::MissingService);
         }
         let episodes: Vec<String> = vals!(
@@ -531,6 +544,9 @@ impl PgWrite {
         self.erase_automatic(&lost, true).await?;
         self.drop_refs(&p.documents, &episodes).await?;
         for table in [
+            "conversation_note_item_history",
+            "conversation_note_items",
+            "conversation_handovers",
             "assistant_working_notes",
             "assistant_memory_imports",
             "assistant_memory_steps",
@@ -631,6 +647,19 @@ impl PgWrite {
             &p.messages,
             tasks
         );
+        exec!(
+            self,
+            "DELETE FROM app.conversation_handovers WHERE conversation_id IN (SELECT conversation_id FROM app.message WHERE id=ANY($1))",
+            &p.messages
+        );
+        // Drop all versions of a note touched by a forgotten editor,
+        // including the current row created by a different task.
+        exec!(self,"WITH affected AS MATERIALIZED (
+            SELECT conversation_id,item_id AS id FROM app.conversation_note_item_history
+              WHERE edited_by_task_id=ANY($1) OR task_id=ANY($1)
+            UNION SELECT conversation_id,id FROM app.conversation_note_items WHERE task_id=ANY($1) OR deleted_by_task_id=ANY($1)
+        ), history AS (DELETE FROM app.conversation_note_item_history h USING affected a WHERE h.conversation_id=a.conversation_id AND h.item_id=a.id)
+        DELETE FROM app.conversation_note_items n USING affected a WHERE n.conversation_id=a.conversation_id AND n.id=a.id",tasks);
         for sql in [
             "UPDATE app.session_checkpoint SET summary_id=NULL,first_kept=0,privacy_epoch=(SELECT privacy_epoch+1 FROM app.sync_head),
        pending_input_ids=ARRAY(SELECT unnest(pending_input_ids) EXCEPT SELECT id FROM app.conversation_inputs WHERE task_id=ANY($1))
@@ -643,8 +672,6 @@ impl PgWrite {
             "UPDATE app.agent_journal SET objective='[已遗忘]',result='[已遗忘]' WHERE task_id=ANY($1)",
             "UPDATE app.a2a_messages SET payload='{}',result=NULL WHERE parent_task_id=ANY($1) OR child_task_id=ANY($1)",
             "UPDATE app.tool_calls SET arguments_json='{}',canonical_envelope='{}',result_json='null',authorization_snapshot_json=NULL,result_artifact_id=NULL,retention_stage=2 WHERE task_id=ANY($1)",
-            "DELETE FROM app.conversation_note_item_history WHERE task_id=ANY($1) OR edited_by_task_id=ANY($1)",
-            "DELETE FROM app.conversation_note_items WHERE task_id=ANY($1)",
             "DELETE FROM app.conversation_handovers WHERE conversation_id IN(SELECT conversation_id FROM app.tasks WHERE id=ANY($1))",
             "UPDATE app.conversations SET title='[已遗忘]',version=version+1 WHERE id IN(SELECT conversation_id FROM app.tasks WHERE id=ANY($1))",
             "UPDATE app.agent_routines SET name='[已遗忘]',prompt='[已遗忘]',enabled=0,next_due_at=NULL,version=version+1 WHERE id IN(SELECT routine_id FROM app.routine_origins WHERE task_id=ANY($1))",
@@ -696,5 +723,76 @@ impl PgWrite {
             &ids
         );
         self.drop_refs(&ids, &[]).await
+    }
+}
+
+impl PgRead {
+    /// Prepared plans survive caller cancellation, including cancellation
+    /// between the atomic rename and directory sync. Never return raw data.
+    pub async fn memory_intents(&mut self) -> Result<Journal> {
+        self.check_internal()?;
+        let rows:Vec<(String,String)>=sqlx::query_as("SELECT j.rule_id,f.plan_json FROM app.memory_journal_intents j JOIN app.memory_forget_rules f ON f.id=j.rule_id ORDER BY j.rule_id LIMIT 32")
+            .fetch_all(self.connection()).await.map_err(db_error)?;
+        rows.into_iter()
+            .map(|(id, raw)| {
+                Ok(JournalEntry {
+                    id,
+                    plan: serde_json::from_str(&raw).map_err(|_| CoreError::Internal)?,
+                })
+            })
+            .collect()
+    }
+}
+impl PgWrite {
+    /// Install a per-generation SQL barrier before publishing a journal.
+    /// No filesystem operation runs inside this transaction.
+    pub async fn prepare_memory_intent(
+        &mut self,
+        owner: &str,
+        selector: &Value,
+        entry: &JournalEntry,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_manager(owner)?;
+        let current = self.memory_preview(owner, selector).await?;
+        if current.revision != string(selector, "revision")
+            || canonical(&json!(current)) != canonical(&json!(entry.plan))
+        {
+            return Err(error("清理范围已变化，请重新预览"));
+        }
+        self.queue_forget(entry).await?;
+        exec!(
+            self,
+            "INSERT INTO app.memory_journal_intents(wid,rule_id) VALUES(app.current_wid(),$1)",
+            &entry.id
+        );
+        Ok(())
+    }
+    pub async fn confirm_memory_intent(&mut self, entry: &JournalEntry) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_internal()?;
+        self.queue_forget(entry).await?;
+        exec!(
+            self,
+            "DELETE FROM app.memory_journal_intents WHERE rule_id=$1",
+            &entry.id
+        );
+        Ok(())
+    }
+}
+
+impl PgWrite {
+    /// Only used after a failed rename with the unique source file still
+    /// present. Never cancel a confirmed, imported or concurrently applied rule.
+    pub async fn cancel_unpublished_memory_intent(&mut self, id: &str) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_internal()?;
+        exec!(
+            self,
+            "DELETE FROM app.memory_forget_rules f WHERE f.id=$1 AND f.status='pending'
+            AND EXISTS(SELECT FROM app.memory_journal_intents i WHERE i.rule_id=f.id)",
+            id
+        );
+        Ok(())
     }
 }

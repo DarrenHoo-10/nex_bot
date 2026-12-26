@@ -239,7 +239,7 @@ pub struct ForgetPlan {
     pub selector_hash: String,
     pub revision: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub id: String,
     pub plan: ForgetPlan,

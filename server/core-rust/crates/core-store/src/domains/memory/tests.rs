@@ -349,7 +349,7 @@ impl ForgetHooks<PgWrite> for FixtureCleanup {
     }
     fn redact_related<'a>(&'a self, tx: &'a mut PgWrite, plan: &'a ForgetPlan) -> Reply<'a, ()> {
         Box::pin(async move {
-            assert!(plan.kb_books.is_empty());
+            assert!(plan.kb_books.iter().all(|k| k == "empty"));
             let wid: Uuid = val!(tx, "SELECT app.current_wid()");
             assert_eq!(tx.context().wid(), wid);
             Ok(())
@@ -706,5 +706,98 @@ async fn legacy_cleanup_classifies_then_folds_only_equal_permissions() {
         assert!(tx.cleanup_next("fixture","a").await.unwrap().is_none());
         let row:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.topic_pairs_judged WHERE verdict='same'),(SELECT count(*) FROM app.assistant_memories WHERE id='f' AND asserted_by='user' AND sensitivity='restricted'),(SELECT count(*) FROM app.assistant_memory_migrations WHERE state='done')").fetch_one(tx.connection()).await.unwrap();
         assert_eq!(row,(1,1,3));
+    }).await;
+}
+
+#[tokio::test]
+async fn erasure_inventory_covers_live_bot_and_conversation_tables() {
+    use std::collections::BTreeMap;
+    isolated(|db|async move{
+        let mut registry=BTreeMap::new();
+        for line in include_str!("../../../../../fixtures/D27/erasure.tsv").lines().filter(|s|!s.starts_with('#')&&!s.trim().is_empty()){
+            let mut fields=line.split('\t');
+            let disposition=fields.next().unwrap();
+            assert!(matches!(disposition,"清理"|"保留"|"不适用"));
+            let why=fields.next().unwrap();
+            assert!(!why.is_empty());
+            for name in fields.next().unwrap().split_whitespace(){assert!(registry.insert(name,(disposition,why)).is_none(),"duplicate {name}");}
+        }
+        let tables:Vec<String>=sqlx::query_scalar("SELECT DISTINCT c.relname::text
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+         JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+         WHERE n.nspname='app' AND c.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped
+           AND a.attname::text ~ '(^|_)(bot_id|conversation_id|conversation_key|conv_id)s?$' ORDER BY 1").fetch_all(&db.admin).await.unwrap();
+        let missing:Vec<_>=tables.iter().filter(|s|!registry.contains_key(s.as_str())).collect();
+        eprintln!("D27 erasure inventory checked {} app tables",tables.len());
+        assert!(tables.len()>50);
+        assert!(missing.is_empty(),"classify these live relations in D27/erasure.tsv: {missing:?}");
+    }).await;
+}
+
+#[tokio::test]
+async fn metadata_forget_keeps_live_pages_and_index_during_and_after_replay() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,index_document_id)
+            SELECT app.current_wid(),k,'personal','fixture',k,'待清书名','待清书名简介','workspace','active',1,1,1,CASE WHEN k='book' THEN 'doc' END FROM unnest(ARRAY['book','empty']) k;
+            UPDATE app.memory_documents SET book_id='book',page_slug='weekly' WHERE id='doc'").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let p=tx.memory_preview("fixture",&json!({"botId":"a","query":"待清书名"})).await.unwrap();
+        assert_eq!(p.kb_books,["empty"]);assert_eq!(p.matched_kb_books,["book","empty"]);
+        assert!(p.documents.is_empty());
+        tx.queue_forget(&JournalEntry{id:"q".into(),plan:p}).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        let rows=read.memory_rows(&Reader::owner("fixture"),Pool::Document,&Filter::default(),10).await.unwrap();
+        assert_eq!(rows[0].id,"doc");
+        assert_eq!(read.agent_rows(&AgentScope{owner:"fixture",only:false,others:true,project:None},None,false).await.unwrap()[0][0].extra["bookSlug"],Value::Null);
+        drop(read);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.apply_forget("fixture","q",None,Some(&FixtureCleanup)).await.unwrap();
+        let books:Vec<(String,String,String,Option<String>)>=sqlx::query_as("SELECT status,title,description,index_document_id FROM app.kb_books ORDER BY id").fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(books[0],("active".into(),"[已遗忘]".into(),"".into(),Some("doc".into())));
+        assert_eq!(books[1].0,"deleted");
+        assert_eq!(tx.memory_rows(&Reader::owner("fixture"),Pool::Document,&Filter::default(),10).await.unwrap()[0].content,"secret body");
+    }).await;
+}
+#[tokio::test]
+async fn erase_bot_notes_editor_history_and_taskless_handover() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.conversation_note_items(wid,conversation_id,id,seq,bot_id,kind,text,task_id,created_at,updated_at)
+            SELECT app.current_wid(),k,k,1,k,'rule','旧正文','old',1,2 FROM unnest(ARRAY['a','b','z']) k;
+            INSERT INTO app.conversation_note_item_history(wid,id,conversation_id,item_id,bot_id,kind,text,task_id,edited_by_task_id,created_at,archived_at)
+            SELECT app.current_wid(),k,k,k,k,'rule','历史','old',CASE WHEN k='b' THEN 'edit' ELSE 'older' END,1,2 FROM unnest(ARRAY['a','b','z']) k;
+            INSERT INTO app.conversation_handovers(wid,conversation_id,bot_id,first_entry,last_entry,started_at,ended_at,body,model,notes_snapshot_json,gathered_at,created_at)
+            SELECT app.current_wid(),k,CASE WHEN k='chat' THEN 'b' ELSE k END,'start','end',1,2,'交接','model','{}',2,2 FROM unnest(ARRAY['a','chat','z']) k").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let p=ForgetPlan{bots:vec!["a".into()],messages:vec!["msg".into()],tasks:vec!["edit".into()],..Default::default()};
+        tx.queue_forget(&JournalEntry{id:"q".into(),plan:p}).await.unwrap();
+        tx.apply_forget("fixture","q",None,Some(&FixtureCleanup)).await.unwrap();
+        for table in ["conversation_note_items","conversation_note_item_history","conversation_handovers"]{
+            let remaining:Vec<String>=sqlx::query_scalar(&format!("SELECT conversation_id FROM app.{table}")).fetch_all(tx.connection()).await.unwrap();
+            assert_eq!(remaining,["z"],"{table}");
+        }
+    }).await;
+}
+#[tokio::test]
+async fn direct_mutation_invalidates_prefixed_refs_and_hints() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.task_recall(wid,task_id,bot_id,input_seq,status,block,tokens,refs_json,hints_json,created_at)
+          SELECT app.current_wid(),k,'b',1,'done','old',1,jsonb_build_array(k||':f')::text,CASE WHEN k='hint' THEN '[{\"topic\":\"f\"}]' ELSE '[]' END,1 FROM unnest(ARRAY['personal','note','hint','safe']) k;
+          UPDATE app.assistant_memories SET content='changed' WHERE id='f'").await;
+        let mut tx=store.read(&ctx).await.unwrap();
+        let left:Vec<String>=sqlx::query_scalar("SELECT task_id FROM app.task_recall").fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(left,["safe"]);
     }).await;
 }

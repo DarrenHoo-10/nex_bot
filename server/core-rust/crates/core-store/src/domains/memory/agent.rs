@@ -157,7 +157,7 @@ impl PgRead {
         let name = model.map(|m| m.0).unwrap_or_default();
         let sql=format!("SELECT d.id,d.title,c.content,d.version,d.updated_at,jsonb_build_object(
          'source',CASE WHEN coalesce(p.project_key,k.project_key) IS NULL THEN 'kb' ELSE 'matter' END,
-         'projectKey',coalesce(p.project_key,k.project_key),'pageSlug',d.page_slug,'bookSlug',k.slug,'conclusion',d.summary,
+         'projectKey',coalesce(p.project_key,k.project_key),'pageSlug',d.page_slug,'bookSlug',CASE WHEN k.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='matchedKbBooks') THEN k.slug END,'conclusion',d.summary,
          'ongoing',p.ongoing,'open',p.open,'concludedAt',p.concluded_at,'turns',coalesce(p.turns_json::jsonb,'[]'),
          'aliases',coalesce(p.aliases_json::jsonb,'[]'),'absorbed',coalesce(p.absorbed_json::jsonb,'[]')),v.vector,v.content_hash {} {DOCUMENT_VISIBLE}
          ORDER BY (coalesce(p.project_key,k.project_key) IS NOT DISTINCT FROM $3) DESC,d.updated_at DESC,d.id",

@@ -132,7 +132,7 @@ impl MemoryPorts<PgRead, PgWrite> for Finance {
 fn config(journal: PathBuf) -> Config {
     Config {
         cipher: WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap(),
-        ready: true.into(),
+        journal_state: Default::default(),
         allow_local: true,
         journal,
         ports: Arc::new(Finance),
@@ -237,4 +237,68 @@ fn auto_context_only_safe_headings_and_references() {
     for blocked in ["不注入正文", "下一步", "允许直接推送", "synthetic-secret"] {
         assert!(!text.contains(blocked));
     }
+}
+
+#[tokio::test]
+async fn journal_io_failure_and_concurrent_replay_are_source_scoped() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let auth=Auth(db.wid);
+        let parts=Request::get("/api/memory").header("authorization","owner").body(()).unwrap().into_parts().0;
+        let ctx=auth.authorize(RouteId("/api/memory"),&parts,&call()).await.unwrap();
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
+            INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at)
+            SELECT app.current_wid(),k,'personal','local-owner','workspace',k,k,repeat('a',64),'{}','active',1,1 FROM unnest(ARRAY['red','blue','safe']) k;
+            INSERT INTO app.memory_content SELECT wid,id,title FROM app.memory_documents;").await;
+        let folder=std::env::temp_dir().join(format!("d27-{}",Uuid::new_v4()));
+        let cfg=config(folder.join("forget-journal.json"));
+        let mut v=json!({"botId":"b","documentId":"red"});
+        let plan=store.read(&ctx).await.unwrap().memory_preview(OWNER,&v).await.unwrap();
+        v["revision"]=json!(plan.revision);
+        assert!(background::forget(&store,&ctx,&f,&cfg,&v).await.is_err());
+        let visible=||async{
+            store.read(&ctx).await.unwrap().memory_rows(&Reader::owner(OWNER),Pool::Document,&Filter::default(),10).await.unwrap().into_iter().map(|r|r.id).collect::<Vec<_>>()
+        };
+        assert_eq!(visible().await.len(),3);
+        tokio::fs::create_dir(&folder).await.unwrap();
+        tokio::fs::write(&cfg.journal,"corrupt").await.unwrap();
+        assert!(background::forget(&store,&ctx,&f,&cfg,&v).await.is_err());
+        assert_eq!(visible().await.len(),3);
+        let lock=cfg.journal_state.publisher.clone().lock_owned().await;
+        let red=JournalEntry{id:"red-id".into(),plan};
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        tx.prepare_memory_intent(OWNER,&v,&red).await.unwrap();
+        tx.commit().await.unwrap();
+        background::recover(&store,&ctx,&f,&cfg).await.unwrap();
+        assert_eq!(visible().await,["blue","safe"]);
+        drop(lock);
+        assert!(background::recover(&store,&ctx,&f,&cfg).await.is_err());
+        assert_eq!(visible().await,["blue","safe"]);
+        let mut v=json!({"botId":"b","documentId":"blue"});
+        let plan=store.read(&ctx).await.unwrap().memory_preview(OWNER,&v).await.unwrap();
+        v["revision"]=json!(plan.revision);
+        let blue=JournalEntry{id:"blue-id".into(),plan};
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        tx.prepare_memory_intent(OWNER,&v,&blue).await.unwrap();
+        assert!(tx.pending_forget().await.unwrap().is_empty());
+        tx.commit().await.unwrap();
+        assert_eq!(visible().await,["safe"]);
+        // Simulate loss of the response after the first rename. The second
+        // plan was prepared but not on disk yet.
+        tokio::fs::write(&cfg.journal,cfg.cipher.encrypt_json(&vec![red]).unwrap()).await.unwrap();
+        let restart=config(cfg.journal.clone());
+        background::recover(&store,&ctx,&f,&restart).await.unwrap();
+        assert_eq!(visible().await,["safe"]);
+        assert!(store.read(&ctx).await.unwrap().memory_intents().await.unwrap().is_empty());
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        assert_eq!(tx.pending_forget().await.unwrap().len(),2);
+        tx.commit().await.unwrap();
+        let entries:Journal=restart.cipher.decrypt_json(&tokio::fs::read_to_string(&restart.journal).await.unwrap()).unwrap();
+        assert_eq!(entries.len(),2);
+        tokio::fs::remove_file(&cfg.journal).await.unwrap();
+        tokio::fs::remove_dir(folder).await.unwrap();
+    }).await;
 }

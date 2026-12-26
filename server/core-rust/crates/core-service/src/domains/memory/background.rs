@@ -1,21 +1,31 @@
 use super::*;
-use std::sync::atomic::Ordering;
-use tokio::{fs, io::AsyncWriteExt, time::Instant};
+use tokio::{
+    fs,
+    io::AsyncWriteExt,
+    sync::{Mutex, OwnedMutexGuard},
+    time::Instant,
+};
 
-async fn journal(config: &Config) -> Result<Option<String>> {
+/// Only journal publishers serialize. Readers always use the committed
+/// per-plan SQL barriers, including before a publisher's first rename.
+#[derive(Default)]
+pub struct JournalState {
+    pub(super) publisher: Arc<Mutex<()>>,
+    loaded: std::sync::atomic::AtomicBool,
+}
+use std::sync::atomic::Ordering;
+
+async fn journal(config: &Config) -> Result<Journal> {
     match fs::read_to_string(&config.journal).await {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(v) => config.cipher.decrypt_json(&v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
         Err(_) => Err(CoreError::Internal),
     }
 }
-async fn append(config: &Config, entry: JournalEntry) -> Result<JournalEntry> {
-    let mut entries: Journal = match journal(config).await? {
-        Some(text) => config.cipher.decrypt_json(&text)?,
-        None => Vec::new(),
-    };
-    entries.push(entry);
-    let encrypted = config.cipher.encrypt_json(&entries)?;
+/// The only stage that can fail before we commit a barrier. A temporary
+/// file is never a journal and is never replayed.
+async fn prepare(config: &Config, entries: &Journal) -> Result<PathBuf> {
+    let encrypted = config.cipher.encrypt_json(entries)?;
     let temp = config
         .journal
         .with_extension(format!("{}.tmp", Uuid::new_v4()));
@@ -23,24 +33,94 @@ async fn append(config: &Config, entry: JournalEntry) -> Result<JournalEntry> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut f = options.open(&temp).await.map_err(|_| CoreError::Internal)?;
-    f.write_all(encrypted.as_bytes())
-        .await
-        .map_err(|_| CoreError::Internal)?;
-    f.sync_all().await.map_err(|_| CoreError::Internal)?;
-    drop(f);
-    fs::rename(&temp, &config.journal)
-        .await
-        .map_err(|_| CoreError::Internal)?;
-    #[cfg(unix)]
-    fs::File::open(config.journal.parent().ok_or(CoreError::Internal)?)
-        .await
-        .map_err(|_| CoreError::Internal)?
-        .sync_all()
-        .await
-        .map_err(|_| CoreError::Internal)?;
-    entries.pop().ok_or(CoreError::Internal)
+    let mut file = options.open(&temp).await.map_err(|_| CoreError::Internal)?;
+    let result = async {
+        file.write_all(encrypted.as_bytes()).await?;
+        file.sync_all().await
+    }
+    .await;
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(&temp).await;
+        return Err(CoreError::Internal);
+    }
+    Ok(temp)
 }
+/// If the caller times out, the blocking writer still owns the workspace
+/// journal mutex through rename and directory sync. Ambiguous failures leave
+/// their SQL intent intact for replay, never unlocking a different generation.
+async fn publish(
+    config: &Config,
+    guard: OwnedMutexGuard<()>,
+    temp: PathBuf,
+) -> Result<(OwnedMutexGuard<()>, bool)> {
+    let target = config.journal.clone();
+    tokio::task::spawn_blocking(move || {
+        if std::fs::rename(&temp, &target).is_err() {
+            if matches!(temp.try_exists(), Ok(true)) {
+                let _ = std::fs::remove_file(temp);
+                return Ok((guard, false));
+            }
+            return Err(CoreError::UnknownEffect);
+        }
+        #[cfg(unix)]
+        std::fs::File::open(target.parent().ok_or(CoreError::Internal)?)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| CoreError::UnknownEffect)?;
+        Ok((guard, true))
+    })
+    .await
+    .map_err(|_| CoreError::UnknownEffect)?
+}
+
+pub(super) async fn recover(
+    store: &PgStore,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+    config: &Config,
+) -> Result<()> {
+    let state = &config.journal_state;
+    let Ok(mut guard) = state.publisher.clone().try_lock_owned() else {
+        return Ok(());
+    };
+    let staged = store.read(ctx).await?.memory_intents().await?;
+    let initial = !state.loaded.load(Ordering::Acquire);
+    if !initial && staged.is_empty() {
+        return Ok(());
+    }
+    let mut entries = journal(config).await?;
+    for pending in &staged {
+        if let Some(old) = entries.iter().find(|e| e.id == pending.id) {
+            if json!(&old.plan) != json!(&pending.plan) {
+                return Err(CoreError::Conflict);
+            }
+        } else {
+            entries.push(pending.clone());
+        }
+    }
+    if !staged.is_empty() {
+        let temp = prepare(config, &entries).await?;
+        let (locked, published) = publish(config, guard, temp).await?;
+        if !published {
+            return Err(CoreError::Internal);
+        }
+        guard = locked;
+    }
+    // A bounded transaction for each group of already-durable generations.
+    let replay = if initial { &entries } else { &staged };
+    for chunk in replay.chunks(32) {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.lock_workflow().await?;
+        for entry in chunk {
+            tx.confirm_memory_intent(entry).await?;
+        }
+        tx.commit().await?;
+    }
+    state.loaded.store(true, Ordering::Release);
+    drop(guard);
+    Ok(())
+}
+
 pub async fn forget(
     store: &PgStore,
     ctx: &WorkspaceContext,
@@ -48,32 +128,47 @@ pub async fn forget(
     config: &Config,
     v: &Value,
 ) -> Result<Value> {
-    let mut tx = store.write(ctx, fence).await?;
-    tx.lock_workflow().await?;
-    let plan = tx.memory_preview(OWNER, v).await?;
+    let guard = config.journal_state.publisher.clone().lock_owned().await;
+    let plan = store.read(ctx).await?.memory_preview(OWNER, v).await?;
     if string(v, "revision") != plan.revision {
         return Err(error("清理范围已变化，请重新预览"));
     }
-    let id = Uuid::new_v4().to_string();
-    config.ready.store(false, Ordering::Release);
-    let entry = append(
-        config,
-        JournalEntry {
-            id: id.clone(),
-            plan,
-        },
-    )
-    .await?;
-    tx.queue_forget(&entry).await?;
-    // First make the per-source read barrier durable. A failed cleanup
-    // leaves this plan pending, never a false completion or a global outage.
+    let entry = JournalEntry {
+        id: Uuid::new_v4().to_string(),
+        plan,
+    };
+    let mut entries = journal(config).await?;
+    entries.push(entry.clone());
+    let temp = prepare(config, &entries).await?;
+    let staged = async {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.prepare_memory_intent(OWNER, v, &entry).await?;
+        tx.commit().await
+    }
+    .await;
+    if let Err(err) = staged {
+        let _ = fs::remove_file(temp).await;
+        return Err(err);
+    }
+    let guard = match publish(config, guard, temp).await {
+        Ok((guard, true)) => guard,
+        Ok((_guard, false)) => {
+            let mut tx = store.write(ctx, fence).await?;
+            tx.cancel_unpublished_memory_intent(&entry.id).await?;
+            tx.commit().await?;
+            return Err(CoreError::Internal);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut tx = store.write(ctx, fence).await?;
+    tx.confirm_memory_intent(&entry).await?;
     tx.commit().await?;
-    config.ready.store(true, Ordering::Release);
+    drop(guard);
     let mut tx = store.write(ctx, fence).await?;
     let response = tx
         .apply_forget(
             OWNER,
-            &id,
+            &entry.id,
             Some(config.chat.as_deref().ok_or(CoreError::MissingService)?),
             config.erasers.as_deref(),
         )
@@ -81,21 +176,21 @@ pub async fn forget(
     tx.commit().await?;
     Ok(response)
 }
+
 async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     let config = run.state.service::<Config>()?;
     let store = run.state.store()?;
     let ctx = &run.context;
     let fence = &run.fence;
-    let mut tx = store.write(ctx, fence).await?;
-    tx.lock_workflow().await?;
-    if (matches!(run.phase, jobs::Phase::Recover) || !config.ready.load(Ordering::Acquire))
-        && let Some(data) = journal(&config).await?
-    {
-        tx.import_forget_journal(&config.cipher, &data).await?;
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(5), recover(store, ctx, fence, &config)).await,
+        Ok(Ok(()))
+    ) {
+        eprintln!("memory.due: journal replay deferred");
     }
+    let mut tx = store.write(ctx, fence).await?;
     let pending = tx.pending_forget().await?;
     tx.commit().await?;
-    config.ready.store(true, Ordering::Release);
     let backlog = pending.len() == 16;
     if !pending.is_empty() {
         for key in pending {

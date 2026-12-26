@@ -30,13 +30,13 @@ mod client;
 mod search;
 #[cfg(test)]
 mod tests;
-pub use background::JOBS;
+pub use background::{JOBS, JournalState};
 pub use client::Providers;
 pub use search::{Results, Search};
 const OWNER: &str = "local-owner";
 pub struct Config {
     pub cipher: WorkspaceCipher,
-    pub ready: std::sync::atomic::AtomicBool,
+    pub journal_state: Arc<background::JournalState>,
     pub allow_local: bool,
     pub journal: PathBuf,
     pub ports: Arc<Ports>,
@@ -120,9 +120,6 @@ impl axum::extract::FromRequestParts<AppState> for MemoryAccess {
                 .finance(&mut state.store()?.read(&ctx).await?, &session.id)
                 .await?,
         )?;
-        if !config.ready.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(CoreError::Busy.into());
-        }
         Ok(Self(ctx, config))
     }
 }
@@ -473,9 +470,6 @@ pub async fn device_memory(
         return Err(CoreError::Forbidden);
     }
     let config = state.service::<Config>()?;
-    if !config.ready.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(CoreError::Busy);
-    }
     let store = state.store()?;
     let mut v = call.args.clone();
     if !v.is_object() {
