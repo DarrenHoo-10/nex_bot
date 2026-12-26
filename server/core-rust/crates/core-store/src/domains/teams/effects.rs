@@ -92,7 +92,7 @@ impl PgWrite {
             } else {
                 s(&m, "body")
             };
-            self.team_stage(cipher,json!({"op":"send","runId":run,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"receipt":m["receipt"],"mode":m["mode"],"taskId":m["taskId"],"follow":m["follow"],"previous":m["previous"],"idle":m["idle"],"payload":m["payload"]}),now).await?
+            self.team_stage(cipher,json!({"op":"send","runId":run,"createdAt":now,"boundRequest":true,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"receipt":m["receipt"],"mode":m["mode"],"taskId":m["taskId"],"follow":m["follow"],"previous":m["previous"],"idle":m["idle"],"payload":m["payload"]}),now).await?
         }
         Ok(mid)
     }
@@ -203,6 +203,13 @@ impl PgWrite {
                 }
                 // Hand off normal mail in run sequence even when two claimers race.
                 // A steer is addressed to a live turn and never joins this queue.
+                let baseline = op["op"] == "send"
+                    && op["payload"]["cardKind"] == "task"
+                    && one!(
+                        self,
+                        "SELECT to_jsonb(true) FROM app.cli_team_reviews WHERE wid=app.current_wid() AND implementer=$1 AND action='baseline'",
+                        s(&op, "workerId")
+                    ) == true;
                 let earlier = op["op"] == "send"
                     && op["mode"] != "steer"
                     && one!(
@@ -210,8 +217,15 @@ impl PgWrite {
                         "SELECT to_jsonb(true) FROM app.cli_team_mail m JOIN app.cli_team_mail p ON (m.wid,m.run_id,m.recipient)=(p.wid,p.run_id,p.recipient) AND p.seq<m.seq WHERE m.wid=app.current_wid() AND m.id=$1 AND p.status='pending' AND p.read_at IS NULL AND p.hold_reason IS NULL AND coalesce(p.delivery_request_id,'') NOT LIKE 'team-steer:%' LIMIT 1",
                         s(&op, "mailId")
                     ) == true;
-                if paused || earlier || state != "active" || stopped == true || closed == true {
-                    let next = if (state == "paused" || (paused || earlier) && state == "active")
+                if paused
+                    || baseline
+                    || earlier
+                    || state != "active"
+                    || stopped == true
+                    || closed == true
+                {
+                    let next = if (state == "paused"
+                        || (paused || baseline || earlier) && state == "active")
                         && stopped != true
                         && closed != true
                     {
@@ -253,11 +267,37 @@ impl PgWrite {
     ) -> Result<()> {
         self.lock_workflow().await?;
         let now = self.team_time().await?;
+        let lookup = job.lookup();
         let op = job.operation;
+        let mut evidence = reply.clone();
+        if lookup && op["op"] == "send" {
+            if !batch::matches(&op, reply) {
+                evidence = json!({"ok":false,"uncertain":true});
+            } else if (reply["uncertain"] == true || reply["status"] == "uncertain")
+                && let Some(status) = self.team_retire_steer(cipher, &op, reply, now).await?
+            {
+                if status == "unverified" {
+                    // No delivery proof. Preserve unknown in the public outbox and do
+                    // not turn the passage of time into permission for another send.
+                    if let Some(attempt) = job.attempt {
+                        self.finish(&attempt, Outcome::Unknown).await?
+                    }
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_effects SET due_ms=9223372036854775807 WHERE wid=app.current_wid() AND effect_key=$1",
+                        job.key.as_str()
+                    );
+                    self.team_changed(now).await?;
+                    return Ok(());
+                }
+                evidence = json!({"ok":status=="confirmed","status":status,"outboxId":reply["outboxId"],"error":"直接引导未送达，未自动重发。"});
+            }
+        }
+        let reply = &evidence;
         let ok = reply["ok"] == true;
         let uncertain = reply["status"] == "queued" && op["op"] == "send"
             || reply["uncertain"] == true
-            || reply["status"] == "unknown"
+            || matches!(s(reply, "status"), "unknown" | "uncertain")
             || !reply["ok"].is_boolean();
         let reference = s(&op, "id");
         if let Some(attempt) = job.attempt {
@@ -383,8 +423,7 @@ impl PgWrite {
             }
             "wake" if ok && !uncertain => dispatch::wake_reply(&reply["device"], false),
             "send" => {
-                self.team_settle_mail(cipher, &op, reply, uncertain, now)
-                    .await?;
+                self.team_batch(cipher, &op, reply, uncertain, now).await?;
                 if op["mode"] == "steer" && ok && !uncertain {
                     let name = s(&op["payload"], "workerName");
                     let follow = op["follow"] == true;
@@ -525,12 +564,6 @@ impl PgWrite {
                 task,
                 now
             );
-            exec!(
-                self,
-                "UPDATE app.cli_team_reviews SET action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1 AND action='baseline'",
-                worker,
-                now
-            );
             let spec = cipher.decrypt(s(&row, "spec"))?;
             self.team_mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":spec.as_str(),"payload":{"cardKind":"task","taskTitle":op["title"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
             let mut data = op["data"].clone();
@@ -639,7 +672,7 @@ impl PgWrite {
         .await?;
         Ok(())
     }
-    async fn team_settle_mail(
+    pub(super) async fn team_settle_mail(
         &mut self,
         cipher: &WorkspaceCipher,
         op: &V,

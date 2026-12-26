@@ -30,6 +30,20 @@ fn request(op: &Value) -> Value {
             }
             action["body"] = json!({"text":body,"delivery":if op["mode"]=="steer"{"steer"}else{"send"},"requestId":op["id"],"clientMessageId":op["id"]});
             action["outboxId"] = op["outboxId"].clone();
+            if op["op"] == "send" {
+                action["actor"] = format!(
+                    "team:{}:{}",
+                    op["runId"].as_str().unwrap_or_default(),
+                    if op["workerId"].is_null() {
+                        "lead"
+                    } else {
+                        "worker"
+                    }
+                )
+                .into();
+                action["mailId"] = op["mailId"].clone();
+                action["boundRequest"] = op["boundRequest"].clone()
+            }
         }
         "stop" => {
             action["key"] = op["sessionKey"].clone();
@@ -142,6 +156,13 @@ pub(super) async fn invoke(
                 return Ok(json!({"ok":false,"error":"所选账号已移除或不再允许协作使用"}));
             }
         }
+    }
+    let mut action = action;
+    if lookup
+        && op["op"] == "send"
+        && let Some(fields) = action.as_object_mut()
+    {
+        fields.remove("body");
     }
     let future = if lookup {
         sessions.0.reconcile(ctx, &action)

@@ -161,8 +161,11 @@ mod tests {
 
 /// The D25 adapter resolves the caller against a single authenticated link
 /// generation. Devices and accounts must be limited to this workspace.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Snapshot {
+    /// A socket generation is supplied by D25, never by the caller.
+    pub generation: Option<uuid::Uuid>,
+    pub probes: std::collections::HashMap<String, Value>,
     pub device: String,
     pub key: String,
     pub cwd: String,
@@ -179,6 +182,9 @@ pub type Reply<'a> = std::pin::Pin<Box<dyn Future<Output = crate::Result<Value>>
 /// D25 owns session operations, the workbench queue, and request lookup.
 /// Reconcile is read-only. An unknown result must never issue another command.
 pub trait Sessions: Send + Sync {
+    /// Read a fresh Git snapshot on the linked session. Never writes a branch.
+    fn git<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext, request: &'a Value)
+    -> Reply<'a>;
     fn snapshot(&self, ctx: &crate::access::WorkspaceContext) -> crate::Result<Snapshot>;
     fn perform<'a>(
         &'a self,

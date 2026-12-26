@@ -213,12 +213,13 @@ impl PgWrite {
                     .sessions
                     .get(s(&w, "session_key"))
                     .unwrap_or(&V::Null);
-                if !idle(session) || session["version"].is_null() {
+                let snapshot = probes::current(c.facts, &gate, &w);
+                if !idle(session) || snapshot.is_none() {
                     return Ok(fail(
                         "无法确认实现者空闲或目录版本，请等待空闲后重新核对再裁决",
                     ));
                 }
-                let version = session["version"].to_string();
+                let version = snapshot.ok_or(CoreError::Conflict)?.to_string();
                 if gate["decision_version_json"]
                     .as_str()
                     .or(gate["version_json"].as_str())
@@ -356,16 +357,17 @@ impl PgWrite {
         if !idle(session) || reviewing && !critic["session_key"].is_null() && !idle(other) {
             return Ok(());
         }
-        let version = &session["version"];
+        let version = probes::current(facts, g, &author).unwrap_or(&V::Null);
         if g["action"] != "fix" && version.is_null() {
             return Ok(());
         }
         if g["action"] == "baseline" {
             exec!(
                 self,
-                "UPDATE app.cli_team_workers SET base_ref=coalesce($2,base_ref) WHERE wid=app.current_wid() AND id=$1",
+                "UPDATE app.cli_team_workers SET base_ref=coalesce($2,base_ref),cwd=coalesce($3,cwd) WHERE wid=app.current_wid() AND id=$1",
                 owner,
-                version["head"].as_str()
+                version["head"].as_str(),
+                version["cwd"].as_str()
             );
             exec!(
                 self,
@@ -377,7 +379,7 @@ impl PgWrite {
         }
         if g["action"] == "recheck"
             && parse(g, "version_json") == *version
-            && !version["fingerprint"].is_null()
+            && facts.probes.get(owner).is_some_and(|v| v["strong"] == true)
         {
             exec!(
                 self,

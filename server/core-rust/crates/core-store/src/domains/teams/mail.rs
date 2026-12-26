@@ -58,6 +58,14 @@ impl PgWrite {
         if !row["outbox_id"].is_null()
             && row["status"] == "queued"
             && !s(row, "delivery_request_id").starts_with("team-steer:")
+            && one!(
+                self,
+                "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND (outbox_id=$3 OR delivery_request_id=$4) AND read_at IS NULL AND status IN ('queued','pending') LIMIT 1",
+                c.run_id(),
+                recipient(c),
+                row["outbox_id"].as_str(),
+                row["delivery_request_id"].as_str()
+            ) != true
         {
             self.team_stage(c.cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":row["outbox_id"],"sessionKey":c.key,"requestId":row["delivery_request_id"]}),c.now).await?
         }
@@ -448,7 +456,7 @@ impl PgWrite {
             self.team_follow_up(c.cipher, &task, worker, &text, c.now)
                 .await?;
         }
-        let mid=self.team_mail(c.cipher,run,json!({"sender":"lead","recipient":to,"type":if reply{"answer"}else{"message"},"replyTo":question["id"],"subject":format!("{} · {}",if reply{"答复"}else if follow{"跟进要求"}else{"补充说明"},s(&task,"title")),"body":text,"mode":mode,"receipt":steer.then(||c.receipt()),"follow":follow,"previous":task["assignment_id"],"taskId":task["id"],"idle":c.facts.sessions.get(s(&w,"session_key")).is_some_and(|v|v["state"]=="idle"),"payload":{"deliveryMode":mode,"callRequestId":c.request,"workerName":name}}),c.now).await?;
+        let mid=self.team_mail(c.cipher,run,json!({"sender":"lead","recipient":to,"type":if reply{"answer"}else{"message"},"replyTo":question["id"],"subject":format!("{} · {}",if reply{"答复"}else if follow{"跟进要求"}else{"补充说明"},s(&task,"title")),"body":text,"mode":mode,"receipt":steer.then(||c.receipt()),"follow":follow,"previous":task["assignment_id"],"taskId":task["id"],"idle":c.facts.sessions.get(s(&w,"session_key")).is_some_and(|v|v["state"]=="idle"),"payload":compact(json!({"deliveryMode":mode,"callRequestId":c.request,"workerName":name,"steerActivityAt":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["lastActivityAt"])),"previousEnd":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["turnDeviceEndedAt"]))}))}),c.now).await?;
         if reply {
             return Ok(success(
                 format!("已向 {name} 发送答复。请结束本轮等待对方继续工作并汇报。"),

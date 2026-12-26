@@ -437,9 +437,11 @@ impl PgWrite {
     }
 }
 mod approvals;
+mod batch;
 mod bots;
 mod dispatch;
 mod models;
+mod probes;
 mod pull;
 mod scripts;
 #[cfg(test)]

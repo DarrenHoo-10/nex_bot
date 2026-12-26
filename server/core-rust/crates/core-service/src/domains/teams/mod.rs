@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod bridge;
+mod git;
 mod routes;
 pub use routes::{BotTeams, ROUTES, TeamLogins};
 pub struct Teams(pub Box<dyn Sessions>);
@@ -37,6 +38,31 @@ async fn handle(
     facts: &Snapshot,
 ) -> Result<Value> {
     let cipher = state.service::<WorkspaceCipher>()?;
+    let mut refreshed;
+    let facts = if call.command == "decide"
+        && call.args["decision"] == "accept"
+        && facts.current_link
+        && call
+            .r#ref
+            .as_ref()
+            .is_some_and(|r| facts.key == format!("{}:{r}", facts.device))
+    {
+        refreshed = facts.clone();
+        git::refresh(
+            state,
+            ctx,
+            &mut refreshed,
+            Some((
+                &facts.key,
+                call.args["worker"].as_str().unwrap_or_default(),
+                call.args["assignmentId"].as_str().unwrap_or_default(),
+            )),
+        )
+        .await?;
+        &refreshed
+    } else {
+        facts
+    };
     let mut tx = state.store()?.write(ctx, fence).await?;
     let mut result = tx.team_call(call, facts, &cipher).await?;
     tx.commit().await?;
@@ -87,7 +113,8 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     run: |run| {
         Box::pin(async move {
             let sessions = run.state.service::<Teams>()?;
-            let facts = sessions.0.snapshot(&run.context)?;
+            let mut facts = sessions.0.snapshot(&run.context)?;
+            git::refresh(&run.state, &run.context, &mut facts, None).await?;
             let cipher = run.state.service::<WorkspaceCipher>()?;
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
             tx.lock_workflow().await?;
