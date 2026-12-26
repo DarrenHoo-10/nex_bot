@@ -264,7 +264,7 @@ async fn object(
             }
             if server
                 .limited
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
                 .is_ok()
             {
                 return (StatusCode::TOO_MANY_REQUESTS, Bytes::new());
