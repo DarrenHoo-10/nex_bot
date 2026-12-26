@@ -357,10 +357,22 @@ export class TopicMemory {
    * The index lines of the assistant in the order they are given up when the core memory has no room: the lines of topics
    * recalled least, then the oldest, plain topics before containers. Lines that are not topics (written by hand) are never given up.
    */
+  /** Topic index lines that do not fit are retried after WAITING_RETRY_MS; avoid rescanning while unchanged. */
+  private readonly idleIndex = new Map<string, { changes: number; version: unknown; retryAt: number }>();
+
   trimOrder(botId: string, lines: CoreTopic[]): CoreTopic[] {
     const rows = new Map(this.store.all("SELECT * FROM assistant_memories WHERE kind='topic' AND status='active' AND (bot_id=? OR id IN (SELECT value FROM json_each(?)))", botId, JSON.stringify(this.memory.access.readable(botId))).map((row) => [`memory:${row.id}`, row]));
     const containers = new Set(this.store.all("SELECT topic_id FROM assistant_topics WHERE role='container'").map((row) => `memory:${row.topic_id}`));
-    const rank = (line: CoreTopic) => { const row = rows.get(line.ref)!; return [containers.has(line.ref) ? 1 : 0, this.uses(row), Number(row.updated_at)]; };
+    const ranks = new Map<string, [number, number, number]>();
+    const rank = (line: CoreTopic): [number, number, number] => {
+      let cached = ranks.get(line.ref);
+      if (!cached) {
+        const row = rows.get(line.ref)!;
+        cached = [containers.has(line.ref) ? 1 : 0, this.uses(row), Number(row.updated_at)];
+        ranks.set(line.ref, cached);
+      }
+      return cached;
+    };
     return lines.filter((line) => rows.has(line.ref)).sort((a, b) => { const x = rank(a), y = rank(b); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; });
   }
   private line(row: Row): CoreTopic | undefined {
@@ -389,9 +401,18 @@ export class TopicMemory {
    *    next happens, unless the owner edited them (docs/plans/user-topics.md section 8.3).
    */
   indexTopics(botId: string, force = false): boolean {
-    this.store.run('INSERT OR IGNORE INTO assistant_topic_state(bot_id) VALUES(?)', botId);
-    const state = this.store.get('SELECT * FROM assistant_topic_state WHERE bot_id=?', botId)!;
-    const due = force || (Number(state.facts_since_patch) >= CORE_PATCH_FACTS && now() - Number(state.core_patched_at) >= CORE_PATCH_INTERVAL_MS);
+    const at = now();
+    let state = this.store.get('SELECT * FROM assistant_topic_state WHERE bot_id=?', botId);
+    if (!state) {
+      this.store.run('INSERT OR IGNORE INTO assistant_topic_state(bot_id) VALUES(?)', botId);
+      state = this.store.get('SELECT * FROM assistant_topic_state WHERE bot_id=?', botId)!;
+    }
+    const due = force || (Number(state.facts_since_patch) >= CORE_PATCH_FACTS && at - Number(state.core_patched_at) >= CORE_PATCH_INTERVAL_MS);
+    const changes = this.store.contentChanges, version = this.store.get('PRAGMA data_version')!.data_version;
+    if (!due) {
+      const idle = this.idleIndex.get(botId);
+      if (idle && idle.changes === changes && idle.version === version && at < idle.retryAt) return false;
+    }
     const topics = this.topics(botId), metas = new Map(this.store.all('SELECT * FROM assistant_topics WHERE bot_id=? OR topic_id IN (SELECT value FROM json_each(?))', botId, JSON.stringify(topics.map((row) => String(row.id)))).map((row) => [String(row.topic_id), row]));
     // A user topic is read by several assistants: what its line in this assistant's core memory looked like is kept per assistant.
     for (const [key, meta] of metas) if (meta.owner === 'user') { const mine = this.store.get('SELECT * FROM user_topic_indexed WHERE topic_id=? AND bot_id=?', key, botId); metas.set(key, { ...meta, indexed_title: mine?.title ?? null, indexed_summary: mine?.summary ?? null, indexed_at: mine?.indexed_at ?? null }); }
@@ -402,14 +423,20 @@ export class TopicMemory {
     // The user's own topic carries its overview in the shared "about" lines, and its sub-topics are recalled on demand: none has an index line.
     const muted = (row?: Row) => !!row && (metas.get(String(row.id))?.special != null || (!!metas.get(String(row.id))?.parent_id && metas.get(String(metas.get(String(row.id))!.parent_id))?.special != null));
     const fresh = topics.filter((row) => !parentOf(row) && !muted(row) && metas.get(String(row.id))?.indexed_at == null).sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
-    if (!due && !fresh.length) return false;
+    if (!due && !fresh.length) {
+      this.idleIndex.set(botId, { changes, version, retryAt: Infinity });
+      return false;
+    }
     // A line that does not fit waits for the cadence. Until the core memory, the waiting topics or the cadence change, a
     // pass would only measure the same lines again: the memory pump repeated that every round (2026-12-08: about 550
     // empty core memory commits an hour, each with an audit record). It is still retried every WAITING_RETRY_MS, in case
     // something it does not key on (the resident user topics) made room.
     const waitingKey = (ids: string[]) => JSON.stringify([this.core.read('bot', botId).version, this.core.read('workspace').version, [...ids].sort()]);
     const last = this.waiting.get(botId);
-    if (!due && last && now() - last.at < WAITING_RETRY_MS && last.key === waitingKey(fresh.map((row) => String(row.id)))) return false;
+    if (!due && last && at - last.at < WAITING_RETRY_MS && last.key === waitingKey(fresh.map((row) => String(row.id)))) {
+      this.idleIndex.set(botId, { changes, version, retryAt: last.at + WAITING_RETRY_MS });
+      return false;
+    }
     const all = new Map(this.store.all("SELECT * FROM assistant_memories WHERE kind='topic' AND (bot_id=? OR id IN (SELECT value FROM json_each(?)))", botId, JSON.stringify(topics.map((row) => String(row.id)))).map((row) => [`memory:${row.id}`, row]));
     const hidden = (row?: Row) => !!row && metas.get(String(row.id))?.role === 'container' && !containers.has(String(row.id));
     const lineOf = (row: Row) => containers.has(String(row.id)) ? this.containerLine(row, kids.get(String(row.id))?.length ?? 0) : this.line(row);
@@ -436,6 +463,23 @@ export class TopicMemory {
           });
         }
         const added = new Set<string>();
+        const usesCache = new Map<string, number>();
+        const usesOf = (item: Row): number => {
+          const key = String(item.id);
+          let count = usesCache.get(key);
+          if (count === undefined) { count = this.uses(item); usesCache.set(key, count); }
+          return count;
+        };
+        const rankCache = new Map<string, [number, number]>();
+        const rank = (item: Row): [number, number] => {
+          const key = String(item.id);
+          let cached = rankCache.get(key);
+          if (!cached) {
+            cached = [containers.has(key) ? (kids.get(key) ?? []).reduce((sum, kid) => sum + usesOf(kid), 0) : usesOf(item), Number(item.updated_at)];
+            rankCache.set(key, cached);
+          }
+          return cached;
+        };
         for (const row of fresh) {
           const entry = lineOf(row);
           if (!entry || lines.some((line) => line.ref === entry.ref)) continue;
@@ -445,7 +489,6 @@ export class TopicMemory {
             // Least recalled first, then oldest. Only a line that ranks below the new one goes (a well-recalled line is
             // never pushed out by a topic nobody has asked for yet); lines added in this patch and lines that are not topics stay.
             // A container ranks by what its children are asked for, and its line goes after the lines of plain topics.
-            const rank = (item: Row): [number, number] => [containers.has(String(item.id)) ? (kids.get(String(item.id)) ?? []).reduce((sum, kid) => sum + this.uses(kid), 0) : this.uses(item), Number(item.updated_at)];
             const below = (a: [number, number], b: [number, number]) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
             const newcomer = rank(row);
             const container = (candidate: CoreTopic) => containers.has(String(all.get(candidate.ref)?.id));
@@ -475,8 +518,14 @@ export class TopicMemory {
       return written.size > 0;
     });
     const left = fresh.map((row) => String(row.id)).filter((key) => !written.has(key));
-    if (!due && left.length) this.waiting.set(botId, { key: waitingKey(left), at: now() });
-    else this.waiting.delete(botId);
+    if (!due && left.length) {
+      const doneAt = now();
+      this.waiting.set(botId, { key: waitingKey(left), at: doneAt });
+      this.idleIndex.set(botId, { changes: this.store.contentChanges, version: this.store.get('PRAGMA data_version')!.data_version, retryAt: doneAt + WAITING_RETRY_MS });
+    } else {
+      this.waiting.delete(botId);
+      this.idleIndex.delete(botId);
+    }
     return placed;
   }
 
