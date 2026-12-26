@@ -184,26 +184,37 @@ impl PgWrite {
     }
     pub(super) async fn merge_jobs(&mut self, port: &dyn Runtime<Self>, now: i64) -> Result<bool> {
         let wid = self.context().wid();
-        let after = self.scan_position("merge").await?.0;
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut page = self.workflow_page("jobs.merge").await?;
+        let after = page.after.as_i64();
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(s)-'wid' FROM app.job_splits s WHERE wid=$1 AND merged_at IS NULL AND stopped_at IS NULL
-            AND ($2::bigint IS NULL OR legacy_seq>$2) ORDER BY legacy_seq LIMIT 32 FOR UPDATE").bind(wid).bind(after).fetch_all(self.connection()).await.map_err(db_error)?;
-        let more = rows.len() == 32;
-        self.advance_scan(
-            "merge",
-            rows.last().and_then(|v| v["legacy_seq"].as_i64()),
-            more,
-            false,
-        )
-        .await?;
+            AND ($2::bigint IS NULL OR legacy_seq>$2) ORDER BY legacy_seq LIMIT 32").bind(wid).bind(after).fetch_all(self.connection()).await.map_err(db_error)?;
+        let full = rows.len() == 32;
         for row in rows {
+            if self.batch_full() {
+                break;
+            }
             let id = get(&row, "id")?;
-            self.begin_workflow_item().await?;
-            let result = self.merge_one(port, now, &row, id).await;
-            if self.finish_workflow_item(result).await?.failed() {
+            self.begin_item().await?;
+            let result = async {
+                sqlx::query("SELECT FROM app.job_splits WHERE wid=$1 AND id=$2 FOR UPDATE")
+                    .bind(wid)
+                    .bind(id)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                self.merge_one(port, now, &row, id).await
+            }
+            .await;
+            let item = self.finish_workflow_item(result).await?;
+            page.advance(row["legacy_seq"].clone(), &item);
+            if item.failed() {
                 self.record_job_issue("merge", id, now).await?;
             }
         }
-        Ok(more)
+        page.finish(self, full).await
     }
     async fn merge_one(
         &mut self,
@@ -300,24 +311,24 @@ impl PgWrite {
         Ok(())
     }
     pub(super) async fn wake_jobs(&mut self, port: &dyn Runtime<Self>, now: i64) -> Result<bool> {
-        let after = self.scan_position("wake").await?.0;
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut page = self.workflow_page("jobs.wake").await?;
+        let after = page.after.as_i64();
         let rows: Vec<Value> = sqlx::query_scalar(&wake_query())
             .bind(self.context().wid())
             .bind(after)
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
-        let more = rows.len() == 32;
-        self.advance_scan(
-            "wake",
-            rows.last().and_then(|v| v["legacy_seq"].as_i64()),
-            more,
-            false,
-        )
-        .await?;
+        let full = rows.len() == 32;
         for row in rows {
+            if self.batch_full() {
+                break;
+            }
             let id = get(&row, "id")?.to_owned();
-            self.begin_workflow_item().await?;
+            self.begin_item().await?;
             let result=async{
                 let resource=get(&row,"waiting_for")?;
                 let facts=port.facts(self,get(&row,"conversation_id")?,row["task_id"].as_str(),Some(resource)).await?;
@@ -326,11 +337,13 @@ impl PgWrite {
                 }
                 Ok(())
             }.await;
-            if self.finish_workflow_item(result).await?.failed() {
+            let item = self.finish_workflow_item(result).await?;
+            page.advance(row["legacy_seq"].clone(), &item);
+            if item.failed() {
                 self.record_job_issue("wake", &id, now).await?;
             }
         }
-        Ok(more)
+        page.finish(self, full).await
     }
 }
 pub(super) fn wake_query() -> String {

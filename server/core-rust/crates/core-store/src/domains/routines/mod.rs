@@ -11,6 +11,7 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
+mod batch;
 mod commands;
 mod registration;
 mod scheduler;
@@ -114,60 +115,6 @@ impl PgWrite {
             );
         }
         self.lock_workflow().await
-    }
-    /// Only for background batches. Commit successful siblings first, then
-    /// tell the job scheduler to apply its normal backoff and warning throttle.
-    pub async fn commit_workflow_batch(mut self) -> Result<()> {
-        let deferred: bool = sqlx::query_scalar(
-            "SELECT current_setting('app.workflow_deferred',true) IS NOT DISTINCT FROM '1'",
-        )
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)?;
-        self.commit().await?;
-        if deferred {
-            Err(CoreError::Busy)
-        } else {
-            Ok(())
-        }
-    }
-    // All callers take the workflow lock before opening the first item.
-    // PostgreSQL keeps a stack of same-named savepoints for nested settlement.
-    pub(in crate::domains) async fn begin_workflow_item(&mut self) -> Result<()> {
-        sqlx::query("SAVEPOINT workflow_item")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(())
-    }
-    pub(in crate::domains) async fn finish_workflow_item<T>(
-        &mut self,
-        result: Result<T>,
-    ) -> Result<WorkflowItem<T>> {
-        if result.is_err() {
-            sqlx::query("ROLLBACK TO SAVEPOINT workflow_item")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-        }
-        sqlx::query("RELEASE SAVEPOINT workflow_item")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        match result {
-            Err(CoreError::Busy) => {
-                // Transaction-local marker spans nested recovery helpers and
-                // cannot leak to the next transaction on the pooled connection.
-                sqlx::query("SELECT set_config('app.workflow_deferred','1',true)")
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-                Ok(WorkflowItem::Deferred)
-            }
-            Err(e @ (CoreError::StaleFence | CoreError::Timeout)) => Err(e),
-            Err(_) => Ok(WorkflowItem::Failed),
-            Ok(value) => Ok(WorkflowItem::Done(value)),
-        }
     }
     async fn routines_lock(&mut self) -> Result<i64> {
         trusted(self.context())?;

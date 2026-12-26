@@ -299,6 +299,8 @@ async fn ten_thousand_history_rows_use_bounded_work_and_database_pages() {
             sqlx::query_scalar(&explain(recovery::RECOVERY))
                 .bind(db.wid)
                 .bind(100000i64)
+                .bind(None::<i64>)
+                .bind(None::<&str>)
                 .fetch_one(tx.connection())
                 .await
                 .expect("recovery"),
@@ -400,4 +402,98 @@ async fn forgotten_old_report_does_not_hide_or_complete_the_current_round() {
         );
     }
     isolated(scenario).await
+}
+
+#[tokio::test]
+async fn pending_recovery_revisits_a_deferred_first_page_after_the_tail() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[4; 32], None).expect("key");
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.job_pending(wid,task_id,due_at)
+            SELECT app.current_wid(),'orphan'||i,i FROM generate_series(1,33)i",
+        )
+        .await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut holder = db.admin.begin().await.expect("lock");
+        sqlx::query("SELECT FROM app.job_pending WHERE wid=$1 AND task_id='orphan1' FOR UPDATE")
+            .bind(db.wid)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("held");
+        for remaining in [2i64, 1] {
+            let mut tx = store.write(&ctx, &f).await.expect("page");
+            assert!(tx.recover_jobs(&p, &key).await.expect("recover"));
+            assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+            let total: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM app.job_pending WHERE wid=$1")
+                    .bind(db.wid)
+                    .fetch_one(&db.admin)
+                    .await
+                    .expect("remaining");
+            assert_eq!(total, remaining);
+        }
+        holder.rollback().await.expect("unlock");
+        let mut tx = store.write(&ctx, &f).await.expect("last");
+        assert!(!tx.recover_jobs(&p, &key).await.expect("finish"));
+        tx.commit_workflow_batch(&stop).await.expect("commit");
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM app.job_pending WHERE wid=$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("empty");
+        assert_eq!(left, 0);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn automatic_archive_wraps_before_sleep_and_keeps_unblocked_jobs_of_the_same_bot() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        db.seed(&store,&ctx,&f,"INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+            SELECT app.current_wid(),'conv'||i,'b','local-owner','open' FROM generate_series(1,101)i;
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+            SELECT app.current_wid(),'t:'||i,'b','local-owner','conv'||i,'failed',1,50,2 FROM unnest(ARRAY[1,2,101])i;
+            INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
+            SELECT app.current_wid(),'j'||i,'b','conv'||i,'test','{}','s'||i,1 FROM generate_series(1,101)i ORDER BY i;
+            INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
+            SELECT app.current_wid(),'r'||i,'j'||i,'t:'||i,'failed','test',1,'m'||i,2 FROM unnest(ARRAY[1,2,101])i;
+            INSERT INTO app.job_archive_state VALUES(app.current_wid(),'j1','t:1',1,NULL,3,'manual','restore');").await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut holder = db.admin.begin().await.expect("holder");
+        sqlx::query("SELECT FROM app.job_archive_state WHERE wid=$1 AND job_id='j1' FOR UPDATE")
+            .bind(db.wid)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("lock");
+        for archived in [1i64, 2] {
+            let mut tx = store.write(&ctx, &f).await.expect("write");
+            assert!(tx.sweep_jobs(&p).await.expect("sweep"));
+            assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+            let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.job_archive_state WHERE wid=$1 AND archived_at IS NOT NULL")
+                .bind(db.wid).fetch_one(&db.admin).await.expect("progress");
+            assert_eq!(count, archived);
+        }
+        holder.rollback().await.expect("unlock");
+        for more in [true, false] {
+            let mut tx = store.write(&ctx, &f).await.expect("retry");
+            assert_eq!(tx.sweep_jobs(&p).await.expect("wrap"), more);
+            tx.commit_workflow_batch(&stop).await.expect("commit");
+        }
+        let archived: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.job_archive_batches WHERE wid=$1 AND source='auto'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("no duplicate");
+        assert_eq!(archived, 3);
+    }
+    isolated(scenario).await;
 }

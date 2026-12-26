@@ -412,7 +412,8 @@ async fn busy_dispatch_rolls_back_only_that_item_and_backs_off_after_commit() {
             tx.routines_lock().await.expect("lock");
             tx.routine_tick_at(&Adapter, 11).await.expect("tick");
             assert!(matches!(
-                tx.commit_workflow_batch().await,
+                tx.commit_workflow_batch(&tokio_util::sync::CancellationToken::new())
+                    .await,
                 Err(CoreError::Busy)
             ));
         }
@@ -427,4 +428,90 @@ async fn busy_dispatch_rolls_back_only_that_item_and_backs_off_after_commit() {
         assert_eq!(count, 0);
     }
     isolated(scenario).await
+}
+
+#[tokio::test]
+async fn twelve_locked_plans_yield_to_foreground_and_resume_past_the_locks() {
+    async fn scenario(db: Database) {
+        use std::time::{Duration, Instant};
+        use tokio_util::sync::CancellationToken;
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.bots(wid,id,owner_user_id,status)
+              SELECT app.current_wid(),'bot'||n,'local-owner','active' FROM generate_series(1,14)n;
+            INSERT INTO app.inbox(wid,bot_id,owner_id) SELECT app.current_wid(),'bot'||n,'local-owner' FROM generate_series(1,14)n;
+            INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+              SELECT app.current_wid(),'plan'||n,'bot'||n,'ok','x','interval',60000,'UTC',1,n,1,1,'monitor' FROM generate_series(1,14)n ORDER BY n;").await;
+        let mut holder = db.admin.begin().await.expect("holder");
+        let locks=sqlx::query("SELECT id FROM app.agent_routines WHERE wid=$1 AND next_due_at BETWEEN 2 AND 13 FOR UPDATE")
+            .bind(db.wid).fetch_all(&mut *holder).await.expect("lock plans");
+        assert_eq!(locks.len(), 12);
+        let stop = CancellationToken::new();
+        let mut batch = store.write(&ctx, &f).await.expect("background");
+        batch.routines_lock().await.expect("workflow");
+        let worker = async {
+            batch.routine_tick_at(&Adapter, 15).await.expect("tick");
+            assert!(batch.batch_full());
+            assert_eq!(
+                batch.commit_workflow_batch(&stop).await,
+                Err(CoreError::Busy)
+            );
+        };
+        let foreground = async {
+            let mut writer = store.write(&ctx, &f).await.expect("foreground");
+            let start = Instant::now();
+            writer
+                .lock_workflow()
+                .await
+                .expect("foreground must not starve");
+            let elapsed = start.elapsed();
+            eprintln!(
+                "G5_FOREGROUND twelve locked plans: {} ms",
+                elapsed.as_millis()
+            );
+            assert!(elapsed < Duration::from_millis(1200));
+            let due:i64=sqlx::query_scalar("UPDATE app.agent_routines SET name='updated' WHERE wid=$1 AND id='plan1' RETURNING next_due_at")
+                .bind(db.wid).fetch_one(writer.connection()).await.expect("first sibling committed");
+            assert_eq!(due, 60001);
+            writer.commit().await.expect("foreground commit");
+        };
+        tokio::join!(worker, foreground);
+        for _ in 0..8 {
+            let mut tx = store.write(&ctx, &f).await.expect("resume");
+            tx.routines_lock().await.expect("workflow");
+            tx.routine_tick_at(&Adapter, 15).await.expect("tick");
+            let reached: bool = sqlx::query_scalar(
+                "SELECT next_due_at>15 FROM app.agent_routines WHERE wid=$1 AND id='plan14'",
+            )
+            .bind(db.wid)
+            .fetch_one(tx.connection())
+            .await
+            .expect("tail");
+            assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+            if reached {
+                break;
+            }
+        }
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.routine_occurrences WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("progress");
+        assert_eq!(
+            count, 2,
+            "the tail must run before the twelve locks are released"
+        );
+        holder.rollback().await.expect("unlock");
+        let mut tx = store.write(&ctx, &f).await.expect("wrap");
+        tx.routines_lock().await.expect("lock");
+        tx.routine_tick_at(&Adapter, 15).await.expect("retry");
+        tx.commit_workflow_batch(&stop).await.expect("commit retry");
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.routine_occurrences WHERE wid=$1 AND attempt=1 AND status='running'")
+            .bind(db.wid).fetch_one(&db.admin).await.expect("settled");
+        assert_eq!(count, 14);
+    }
+    isolated(scenario).await;
 }

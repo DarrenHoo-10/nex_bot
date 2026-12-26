@@ -990,3 +990,50 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn locked_oauth_expiry_does_not_hold_other_sessions() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::Job(TICK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,state_hash,redirect,expires_at,status)
+            SELECT app.current_wid(),n::text,'owner',1,'github',repeat(n::text,64),'local',1,'cancelled' FROM generate_series(1,2)n").await;
+        let mock = Mock(AtomicUsize::new(0));
+        let svc = Services {
+            port: &mock,
+            config: &config(),
+            key: &VaultKey::from_root(&[3; 32], None).expect("key"),
+        };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut holder = db.admin.begin().await.expect("holder");
+        sqlx::query("SELECT FROM app.connector_oauth WHERE wid=$1 AND id='1' FOR UPDATE")
+            .bind(db.wid)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("locked");
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        assert!(tx.connector_tick(&svc).await.expect("expiry"));
+        assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM app.connector_oauth WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_all(&db.admin)
+                .await
+                .expect("rows");
+        assert_eq!(ids, ["1"]);
+        holder.rollback().await.expect("unlock");
+        let mut tx = store.write(&ctx, &f).await.expect("retry");
+        assert!(!tx.connector_tick(&svc).await.expect("retry"));
+        tx.commit_workflow_batch(&stop).await.expect("commit");
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.connector_oauth WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("expired");
+        assert_eq!(count, 0);
+    }
+    isolated(scenario).await;
+}

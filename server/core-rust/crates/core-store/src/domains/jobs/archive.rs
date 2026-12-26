@@ -102,55 +102,65 @@ impl PgWrite {
     }
     pub async fn sweep_jobs(&mut self, port: &dyn Reader<Self>) -> Result<bool> {
         let now = self.job_lock().await?;
-        let mut by_bot = std::collections::BTreeMap::<String, Vec<Value>>::new();
-        let cursor = self.scan_position("archive").await?.0;
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut scan = self.workflow_page("jobs.archive").await?;
+        let cursor = scan.after.as_i64();
         let page: Vec<(String, i64)> = sqlx::query_as(SWEEP_PAGE)
             .bind(self.context().wid())
             .bind(cursor)
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
-        let more = page.len() == 100;
-        self.advance_scan("archive", page.last().map(|p| p.1), more, false)
-            .await?;
+        let full = page.len() == 100;
         if page.is_empty() {
-            return Ok(false);
+            return scan.finish(self, false).await;
         }
         let ids: Vec<&str> = page.iter().map(|p| p.0.as_str()).collect();
-        let rows = sqlx::query_scalar(&sweep_query())
+        let rows: Vec<Value> = sqlx::query_scalar(&sweep_query())
             .bind(self.context().wid())
             .bind(ids)
             .bind(now - 24 * HOUR)
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
-        for j in self.project_jobs(port, rows).await? {
-            if j.history || j.view["archiveAt"].as_i64().is_none_or(|t| t > now) {
-                continue;
+        // Auto-archive in scan order. A blocked bot must not roll back or
+        // skip a different target, including another job of the same bot.
+        for row in rows {
+            if self.batch_full() {
+                break;
             }
-            let v = j.view;
-            by_bot
-                .entry(get(&v, "botId")?.to_owned())
-                .or_default()
-                .push(json!({"id":v["id"],"taskId":v["taskId"],"version":v["version"]}));
-        }
-        for (bot, list) in by_bot {
-            for batch in list.chunks(100) {
-                self.begin_workflow_item().await?;
-                let outcome = self
-                    .change_archive(
-                        port,
-                        "archive",
-                        &json!({"botId":bot,"targets":batch,"clientId":Uuid::new_v4()}),
-                        "auto",
-                        None,
-                    )
-                    .await;
-                if self.finish_workflow_item(outcome).await?.failed() {
-                    self.record_job_issue("archive", &bot, now).await?;
+            let seq = row["legacy_seq"].clone();
+            let id = get(&row, "id")?.to_owned();
+            self.begin_item().await?;
+            let outcome = async {
+                let job = self
+                    .project_jobs(port, vec![row])
+                    .await?
+                    .pop()
+                    .ok_or(CoreError::Internal)?;
+                if !job.history && job.view["archiveAt"].as_i64().is_some_and(|at| at <= now) {
+                    let v = job.view;
+                    let request = json!({
+                        "botId":v["botId"], "clientId":Uuid::new_v4(),
+                        "targets":[{"id":v["id"], "taskId":v["taskId"], "version":v["version"]}]
+                    });
+                    self.change_archive(port, "archive", &request, "auto", None)
+                        .await?;
                 }
+                Ok(())
+            }
+            .await;
+            let item = self.finish_workflow_item(outcome).await?;
+            scan.advance(seq, &item);
+            if item.failed() {
+                self.record_job_issue("archive", &id, now).await?;
             }
         }
-        Ok(more)
+        if !self.batch_full() {
+            scan.after = json!(page.last().map(|p| p.1));
+        }
+        scan.finish(self, full).await
     }
 }
