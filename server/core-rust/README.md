@@ -40,6 +40,16 @@ G 组合根分别创建 `public_state` 和 `internal_state`，**必须注入不�
 
 `GrantVerifier::verify(request, call)` 必须对 `request.signed.raw` 和 `request.signed.signature` 验签，再核对本地目标、nonce、撤销与实时权限。用目录事实调用 `request.grant(destination, principal, capabilities, cut_epoch, session)`。用户传 `Some(Session { id, version })`，设备、外部 Bot、无会话回调分别用 `Principal::Device`、`ExternalBot`、`Callback` 和 `None`。公共校验拒绝会话字段缺半、空 ID、版本不符或主体类型不符。成功后 `ctx.session()` 保留会话，W 的 `Required<RequestId>` 与响应头沿用已验证的 `ctx.request_id()`。不得从客户端头直接构造上下文或写权。
 
+### 旧版请求摘要
+
+各域必须统一使用 `core_domain::legacy_digest`，禁止各自实现排序或数字格式化。先复现旧调用点的选字段、去重、数组顺序和文本处理，再按旧代码选择输入。
+
+- `hash(text)` 按 UTF-8 取 SHA-256 小写十六进制。普通 Bot 消息直接传处理后的正文。需要二进制收据时对同一段原文调用 `RequestHash::of(text.as_bytes())`，避免重复哈希。
+- 旧版 `hash(canonical(...))` 的固定字段用 `hash(&canonical(&value))`。默认固定 `en-US`，确认旧服务的排序环境后可用 `canonical_with_locale(&value, Locale::ZhCn)`。切换前核对原 Node 进程的 ICU 版本及 `Intl.Collator().resolvedOptions()`。
+- 外部键名或旧版 `hash(JSON.stringify(...))` 必须保留插入顺序。用 `serde_json::from_slice::<JsValue>(raw)?` 直接读原文，分别取 `value.canonical(locale)` 或 `json_stringify(&value)` 后再哈希。后者仅提前排列整数索引键。普通 `Value` 和 JSONB 无法恢复插入顺序，连 `localeCompare` 相等的不同键也可能颠倒。
+
+显式 `undefined` 用 `JsValue::Undefined` 构造，根值返回 `None`，不可当成缺字段、`null` 或空串。数字按 JS 双精度舍入，超安全整数可能合并。孤立 UTF-16 代理项和溢出数字在 JSON 解析时拒绝。见[可执行示例](crates/core-domain/src/legacy_digest.rs)。用完整 ICU 的 Node 24 运行 `node scripts/generate-legacy-digest.mjs` 可从旧版生成固定对照样本。
+
 ### 服务、提取器和后台任务
 
 在克隆状态、组装路由前，用 `state.with_service(Source("example"))` 注册具体类型。路由和后台任务通过 `state.service::<Source>()?` 取得同一个 `Arc<Source>`。相同类型后注册覆盖前者，需要多个同类客户端时用不同包装类型。缺失的服务返回 `CoreError::MissingService`，服务端记录类型，客户端收到脱敏的 500。
