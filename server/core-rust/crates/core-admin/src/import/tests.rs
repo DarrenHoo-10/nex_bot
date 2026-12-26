@@ -2,6 +2,7 @@ pub(crate) mod cross_domain;
 mod envelopes;
 mod legacy_seq;
 mod optional_ciphertext;
+mod parents;
 mod real_schema;
 mod unknown;
 

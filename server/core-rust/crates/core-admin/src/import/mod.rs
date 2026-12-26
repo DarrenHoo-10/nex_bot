@@ -3,6 +3,8 @@
 mod catalog;
 mod history;
 mod order;
+mod parents;
+pub use parents::{Rebuildable, RequiredParent};
 pub mod preferences;
 mod preflight;
 mod secrets;
@@ -185,6 +187,9 @@ pub struct Mapping {
     /// Optional audit metadata for plans outside the built-in domain catalog.
     pub domain: Option<&'static str>,
     pub filter_reason: Option<&'static str>,
+    /// Only regenerable vectors and indexes may discard missing parents.
+    /// None leaves ordinary source and target FK enforcement unchanged.
+    pub rebuildable: Option<Rebuildable>,
     /// The domain explicitly replaced source numbers in a staged projection.
     pub renumbered: bool,
     /// Bare table names default to app. Only app and control are valid.
@@ -222,6 +227,7 @@ impl Mapping {
             source,
             domain: None,
             filter_reason: None,
+            rebuildable: None,
             renumbered: false,
             target,
             keys,
@@ -326,6 +332,8 @@ pub struct SourceAudit {
     pub source_rows: u64,
     pub matched_unique_rows: u64,
     pub dropped_rows: u64,
+    /// Subset of dropped_rows, counted once across all projections.
+    pub missing_parent: u64,
     pub omitted_rows: u64,
     pub absent_ciphertext_rows: u64,
     pub destinations: BTreeMap<&'static str, u64>,
@@ -363,6 +371,8 @@ pub struct Audit {
     pub defaults: &'static [&'static str],
     pub scanned: u64,
     pub filtered: u64,
+    /// Subset of this mapping's filtered rows rejected by a parent rule.
+    pub missing_parent: u64,
     /// Source rows with at least one empty OptionalCiphertext, including filtered rows.
     pub absent_ciphertext_rows: u64,
 }
@@ -371,6 +381,7 @@ struct Input<'a> {
     mapping: &'a Mapping,
     key: String,
     count: u64,
+    routed_missing_parent: u64,
 }
 
 impl Plan<'_> {
@@ -499,6 +510,7 @@ impl<'a> Import<'a> {
                     mapping: m,
                     key,
                     count,
+                    routed_missing_parent: 0,
                 });
                 // Keep the audit in declaration order even when the graph
                 // interleaves contributions from several snapshots.
@@ -514,6 +526,7 @@ impl<'a> Import<'a> {
                     defaults: m.defaults,
                     scanned: if m.omitted() { count } else { 0 },
                     filtered: 0,
+                    missing_parent: 0,
                     absent_ciphertext_rows: 0,
                 });
             }
@@ -543,7 +556,14 @@ impl<'a> Import<'a> {
             self.report.omitted_rows += src.omitted_rows;
 
             dropped.insert((src.snapshot, src.source), src.dropped_rows);
-            if src.dropped_rows != 0 {
+            if src.missing_parent > 0 {
+                *summary.filter_reasons.entry("missing_parent").or_default() += src.missing_parent;
+            }
+            let other = src
+                .dropped_rows
+                .checked_sub(src.missing_parent)
+                .ok_or(Error::Integrity)?;
+            if other != 0 {
                 let reason = if src.destinations.len() > 1 {
                     "no_projection_matched"
                 } else {
@@ -554,7 +574,7 @@ impl<'a> Import<'a> {
                         .ok_or(Error::Mapping)?
                         .filter_reason
                 };
-                *summary.filter_reasons.entry(reason).or_default() += src.dropped_rows;
+                *summary.filter_reasons.entry(reason).or_default() += other;
             }
         }
         for (input, audit) in self.inputs.iter().zip(&self.report.mappings) {
@@ -567,12 +587,19 @@ impl<'a> Import<'a> {
                 .filtered
                 .checked_sub(dropped[&(audit.snapshot, audit.source)])
                 .ok_or(Error::Integrity)?;
-            if routed > 0 {
-                summary.routed_away_rows += routed;
+            summary.routed_away_rows += routed;
+            let other = routed
+                .checked_sub(input.routed_missing_parent)
+                .ok_or(Error::Integrity)?;
+            if input.routed_missing_parent > 0 {
+                *summary.routing_reasons.entry("missing_parent").or_default() +=
+                    input.routed_missing_parent;
+            }
+            if other > 0 {
                 *summary
                     .routing_reasons
                     .entry(audit.filter_reason)
-                    .or_default() += routed;
+                    .or_default() += other;
             }
             summary.written_rows += audit.scanned - audit.filtered;
             summary.inserted_this_run += audit.inserted_this_run;
@@ -642,6 +669,8 @@ impl<'a> Import<'a> {
                         audit.scanned += page.scanned;
                         let filtered = page.scanned - page.rows.len() as u64;
                         audit.filtered += filtered;
+                        audit.missing_parent +=
+                            page.routes.iter().filter(|r| r.missing_parent).count() as u64;
                         if !page.rows.is_empty() {
                             let dst = match &destination {
                                 Some(dst) => {
@@ -712,7 +741,7 @@ impl<'a> Import<'a> {
         let mut watermarks = 0_i64;
         // Every projection of the same physical table is ordered by its
         // checked SQLite primary key. Walk their keyset pages in lockstep.
-        // Only two bits per row need to survive across projections.
+        // Keep only route flags and the positions of parent misses across projections.
         let mut groups = BTreeMap::<_, Vec<usize>>::new();
         for (i, input) in self.inputs.iter().enumerate() {
             groups
@@ -743,8 +772,10 @@ impl<'a> Import<'a> {
             let db = &mut self.sources[snapshot].0;
             let mut after = Vec::new();
             let mut number = 0_i64;
+            let mut routed_missing = BTreeMap::<usize, u64>::new();
             loop {
                 let mut union = Vec::<source::Route>::new();
+                let mut misses = Vec::new();
                 let mut last = Vec::new();
                 for &index in &indexes {
                     let input = &self.inputs[index];
@@ -757,9 +788,13 @@ impl<'a> Import<'a> {
                     } else if page.last != last || page.routes.len() != union.len() {
                         return Err(Error::Integrity);
                     }
-                    for (combined, route) in union.iter_mut().zip(&page.routes) {
+                    for (pos, (combined, route)) in union.iter_mut().zip(&page.routes).enumerate() {
                         combined.accepted |= route.accepted;
                         combined.absent |= route.absent;
+                        combined.missing_parent |= route.missing_parent;
+                        if route.missing_parent && indexes.len() > 1 {
+                            misses.push((index, pos));
+                        }
                     }
                     let n = page.rows.len() as u64;
                     *audit.destinations.entry(m.target).or_default() += n;
@@ -788,9 +823,15 @@ impl<'a> Import<'a> {
                 if union.is_empty() {
                     break;
                 }
+                for (index, pos) in misses {
+                    if union[pos].accepted {
+                        *routed_missing.entry(index).or_default() += 1;
+                    }
+                }
                 for route in union {
                     audit.matched_unique_rows += u64::from(route.accepted);
                     audit.dropped_rows += u64::from(!route.accepted);
+                    audit.missing_parent += u64::from(!route.accepted && route.missing_parent);
                     audit.absent_ciphertext_rows += u64::from(route.absent);
                     self.report.absent_ciphertext_rows += u64::from(route.absent);
                 }
@@ -803,6 +844,9 @@ impl<'a> Import<'a> {
                     .any(|&i| verified[i] as u64 + self.report.mappings[i].filtered != first.count)
             {
                 return Err(Error::Integrity);
+            }
+            for (index, count) in routed_missing {
+                self.inputs[index].routed_missing_parent = count;
             }
             audit.additional_copies = audit
                 .destinations

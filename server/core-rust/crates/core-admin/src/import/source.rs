@@ -113,7 +113,16 @@ pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
     Ok(hash.finish().as_ref().to_vec())
 }
 
-pub(super) struct Source(pub(super) Connection);
+pub(super) struct Source(pub(super) Connection, parents::Predicates);
+
+pub(super) fn cell(value: rusqlite::types::ValueRef<'_>) -> Result<Value> {
+    match value {
+        rusqlite::types::ValueRef::Text(raw) => std::str::from_utf8(raw)
+            .map(|s| Value::Text(s.to_owned()))
+            .map_err(|_| Error::Invalid),
+        value => Ok(Value::from(value)),
+    }
+}
 
 // SQLite migration 143 changes team limits and adds a mail index. Neither
 // changes the projection. Reassess mappings before raising this ceiling.
@@ -137,6 +146,7 @@ pub(super) fn migration_version(db: &Connection) -> Result<i64> {
 pub(super) struct Route {
     pub accepted: bool,
     pub absent: bool,
+    pub missing_parent: bool,
 }
 pub(super) struct Page {
     pub routes: Vec<Route>,
@@ -174,11 +184,11 @@ impl Source {
         if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok" {
             return Err(Error::Integrity);
         }
-        Ok(Self(db))
+        Ok(Self(db, BTreeMap::new()))
     }
 
     pub fn open(path: &Path, tables: &[Mapping]) -> Result<Self> {
-        let Self(db) = Self::reader(path)?;
+        let Self(db, _) = Self::reader(path)?;
         if db.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(Error::Integrity);
         }
@@ -320,7 +330,8 @@ impl Source {
                 return Err(Error::Mapping);
             }
         }
-        Ok(Self(db))
+        let predicates = parents::prepare(&db, tables)?;
+        Ok(Self(db, predicates))
     }
 
     pub fn pages(&mut self, m: &Mapping, plan: &Plan<'_>) -> impl Iterator<Item = Result<Page>> {
@@ -362,8 +373,15 @@ impl Source {
             let slots = vec!["?"; after.len()].join(",");
             format!("WHERE ({keys})>({slots})")
         };
+        let parent = self.1.get(&(m.source, m.target));
+        if parent.is_some() != m.rebuildable.is_some() {
+            return Err(Error::Mapping);
+        }
+        // Filtering in WHERE would hide rejected physical rows from cursors,
+        // hashes and audit totals. Evaluate all parents in the page query.
+        let flag = parent.map(|expr| format!(",({expr})")).unwrap_or_default();
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {columns} FROM {} {predicate} ORDER BY {keys} LIMIT {limit}",
+            "SELECT {columns}{flag} FROM {} AS src0 {predicate} ORDER BY {keys} LIMIT {limit}",
             quote(m.source)
         ))?;
         let mut query = stmt.query(params_from_iter(after))?;
@@ -377,15 +395,7 @@ impl Source {
         let carries_history = history::projection(m);
         while let Some(row) = query.next()? {
             let raw = (0..names.len())
-                .map(|i| {
-                    use rusqlite::types::ValueRef;
-                    match row.get_ref(i)? {
-                        ValueRef::Text(raw) => std::str::from_utf8(raw)
-                            .map(|s| Value::Text(s.to_owned()))
-                            .map_err(|_| Error::Invalid),
-                        value => Ok(Value::from(value)),
-                    }
-                })
+                .map(|i| cell(row.get_ref(i)?))
                 .collect::<Result<Vec<_>>>()?;
             for (name, cell) in names.iter().zip(&raw) {
                 let internal = m
@@ -415,8 +425,17 @@ impl Source {
                 absent |= self.check_cipher(view, c, secrets)?;
             }
             absent_ciphertext_rows += u64::from(absent);
-            let accepted = (m.filter)(view)?;
-            routes.push(Route { accepted, absent });
+            let selected = (m.filter)(view)?;
+            let parents_present = parent.is_none() || row.get::<_, bool>(names.len())?;
+            if parent.is_some() {
+                hash.update(&[u8::from(parents_present)]);
+            }
+            let accepted = selected && parents_present;
+            routes.push(Route {
+                accepted,
+                absent,
+                missing_parent: selected && !parents_present,
+            });
             let preserve = carries_history
                 && matches!(view.get("status")?, Value::Text(s) if history::supported(m.source, s));
             if preserve && !accepted {

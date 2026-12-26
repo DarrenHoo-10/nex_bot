@@ -401,6 +401,26 @@ pub async fn load(
 - 装载提交后，在独立事务中逐页按主键反读，对比检查点的源摘要和预期目标摘要。再逐表核对总数、孤儿、最大序号与水位。最后按工作区和批次核对检查点及水位总数，拒绝本次未覆盖的旧分块或水位。修改映射仍须升级 `Plan.version`。`inserted` 为本次新增行数，`checked` 为已反读核对行数，`verified_tables` 为已完成汇总核对的目标数。
 - `progress` 在普通页、循环组提交后以及每个核对页、目标汇总完成后调用。返回 false 后可用相同计划续做，已提交块只复核，未提交的循环组整组重做。重跑会重新核对所有页，全部通过才允许 `seal=true` 封存。批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换、校验规则或摘要格式时升级版本。批号同时受当前切换编号和代次约束。
 
+#### 可重建向量和索引的父行规则
+
+只有可以从正文重建的派生行才能声明 `Mapping.rebuildable`。默认值为 `None`。正文、消息、任务等权威数据不得声明该选项，缺失父行时仍按源端外键检查或目标约束报错并停止。声明不会豁免源库已有的外键错误。
+
+例如 D26 的 `document_chunk_vectors` 在旧库中只引用文档，可能没有对应的分块。保留原有列映射和向量校验，在该条 `Mapping` 中增加字段即可。
+
+```rust
+use core_admin::import::{Rebuildable, RequiredParent};
+
+// Mapping { ... }
+rebuildable: Some(Rebuildable::Vector(&[RequiredParent {
+    table: "document_chunks",
+    columns: &[("document_id", "document_id"), ("chunk_index", "chunk_index")],
+}])),
+```
+
+`columns` 的每对列名依次指子表和父表的 SQLite 源列。同一规则中的列全部相等，所有规则同时满足时才接收该行。索引用 `Rebuildable::Index`。每个父表须在同一份快照中有唯一、非省略的映射。空规则、空列对、错列、歧义及循环依赖都会拒绝装载。应优先匹配父表的主键或已有索引。
+
+分页查询用 `EXISTS` 同时检查物理父行、父表的 Rust 过滤函数和上游父行规则。子行仍参与源计数、分页游标、密文校验和摘要，整页过滤也会继续向后扫描。先按本行过滤函数归因，其余因父行被排除的记录计入映射的 `filtered` 和 `missing_parent`。整行没有任何投影接收时，在域的 `filter_reasons.missing_parent` 中按物理行计一次。被其他投影接收的只记入 `routing_reasons.missing_parent`。新增或改变规则时升级计划版本。
+
 #### 中断和结果不明时的处理
 
 - 并发互斥仅限同一 wid 的导入任务。普通预检、密文核验和其他工作区不取该锁。进程内占用随任务释放，PostgreSQL 会话锁在结束时主动释放，断开专用连接时由数据库回收。控制器不应在网络超时后强行解锁。
