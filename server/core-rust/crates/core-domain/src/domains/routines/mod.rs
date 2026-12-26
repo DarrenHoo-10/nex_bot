@@ -147,6 +147,9 @@ pub struct Cursor {
     pub enabled: bool,
 }
 pub struct Cutover {
+    pub wid: uuid::Uuid,
+    pub cut_epoch: u64,
+    pub unsettled: bool,
     pub cursors: Vec<Cursor>,
     pub consumed: Vec<(String, i64)>,
     pub manual_ids: Vec<(String, String, i64)>,

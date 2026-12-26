@@ -133,17 +133,37 @@ pub const TABLES: &[Mapping] = &[
 /// Returns false if the old writer must remain in NODE_SAFE (manual requests cannot be verified).
 pub fn prepare_return(
     copy: &mut rusqlite::Connection,
+    target: (uuid::Uuid, u64),
     ledger: Option<&core_domain::domains::routines::Cutover>,
     at: i64,
 ) -> crate::import::Result<bool> {
     let tx = copy.transaction()?;
-    let Some(ledger) = ledger else {
+    let running: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM routine_occurrences WHERE status='running')",
+        [],
+        |r| r.get(0),
+    )?;
+    let Some(ledger) =
+        ledger.filter(|l| (l.wid, l.cut_epoch) == target && !l.unsettled && !running)
+    else {
         tx.execute("UPDATE agent_routines SET enabled=0 WHERE enabled=1", [])?;
         tx.execute("UPDATE routine_occurrences SET status='cancelled',reason='切换待核对',retry_at=NULL,finished_at=? WHERE status IN ('pending','retrying')",[at])?;
         tx.commit()?;
         return Ok(false);
     };
     // Never overwrite a changed old definition with a different plan's due time.
+    let old = tx
+        .prepare("SELECT id,version FROM agent_routines")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let covered = old.iter().all(|(id, version)| {
+        ledger
+            .cursors
+            .iter()
+            .any(|c| &c.id == id && c.version == *version)
+    });
+    // A cursor missing from the active ledger may have been retired since the snapshot.
+    tx.execute("UPDATE agent_routines SET enabled=0 WHERE enabled=1", [])?;
     for c in &ledger.cursors {
         tx.execute(
             "UPDATE agent_routines SET enabled=CASE WHEN version=?2 THEN ?3 ELSE 0 END,
@@ -162,8 +182,19 @@ pub fn prepare_return(
             return Err(crate::import::Error::Integrity);
         }
     }
+    // A copied retry is a candidate for replay even if its timer has since been disabled.
+    // An old running task needs a separate D08 receipt check, never a scheduler-only restart.
+    let stray: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM routine_occurrences WHERE status IN ('pending','retrying'))",
+        [],
+        |r| r.get(0),
+    )?;
+    if !covered || stray {
+        tx.execute("UPDATE agent_routines SET enabled=0 WHERE enabled=1", [])?;
+        tx.execute("UPDATE routine_occurrences SET status='cancelled',reason='切换待核对',retry_at=NULL,finished_at=? WHERE status IN ('pending','retrying')",[at])?;
+    }
     tx.commit()?;
-    Ok(true)
+    Ok(covered && !stray)
 }
 
 #[cfg(test)]
@@ -223,7 +254,10 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
             {
                 use core_domain::domains::routines::{Cursor, Cutover};
                 let mut copy = Connection::open(&path).expect("rollback fixture");
-                let ledger = Cutover {
+                let mut ledger = Cutover {
+                    wid: db.wid,
+                    cut_epoch: 1,
+                    unsettled: false,
                     cursors: vec![Cursor {
                         id: "r".into(),
                         version: 1,
@@ -234,7 +268,10 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
                     manual_ids: vec![("manual:r:x".into(), "r".into(), 4)],
                 };
                 for _ in 0..2 {
-                    assert!(prepare_return(&mut copy, Some(&ledger), 10).expect("verified"));
+                    assert!(
+                        prepare_return(&mut copy, (db.wid, 1), Some(&ledger), 10)
+                            .expect("verified")
+                    );
                 }
                 assert_eq!(
                     copy.query_row("SELECT next_due_at FROM agent_routines", [], |r| r
@@ -251,7 +288,27 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
                     .expect("replay"),
                     1
                 );
-                assert!(!prepare_return(&mut copy, None, 11).expect("safe"));
+                assert!(
+                    !prepare_return(&mut copy, (db.wid, 2), Some(&ledger), 11).expect("wrong cut")
+                );
+                assert!(
+                    !prepare_return(&mut copy, (uuid::Uuid::new_v4(), 1), Some(&ledger), 11)
+                        .expect("wrong workspace")
+                );
+                ledger.unsettled = true;
+                assert!(
+                    !prepare_return(&mut copy, (db.wid, 1), Some(&ledger), 11).expect("unsettled")
+                );
+                ledger.unsettled = false;
+                copy.execute(
+                    "UPDATE routine_occurrences SET status='running' WHERE id='o'",
+                    [],
+                )
+                .expect("old worker");
+                assert!(
+                    !prepare_return(&mut copy, (db.wid, 1), Some(&ledger), 11).expect("running")
+                );
+                assert!(!prepare_return(&mut copy, (db.wid, 1), None, 11).expect("safe"));
                 assert_eq!(
                     copy.query_row("SELECT enabled FROM agent_routines", [], |r| r
                         .get::<_, i64>(0))

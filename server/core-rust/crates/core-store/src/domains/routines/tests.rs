@@ -223,3 +223,31 @@ async fn dst_collapse_restart_and_one_dispatch() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn imported_slot_cannot_dispatch_again_even_with_a_stale_cursor() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+        assert!(db.other.write(&ctx, &fence).await.is_err());
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+            VALUES(app.current_wid(),'legacy','b','plan','test','interval',300000,'UTC',1,300001,1,1,'monitor');
+            INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
+            VALUES(app.current_wid(),'slot','legacy',1,300001,'succeeded','old-task',300001,'plan','test','monitor','schedule',1,5);").await;
+        let mut tx = store.write(&ctx, &fence).await.expect("tx");
+        tx.routines_lock().await.expect("lock");
+        tx.routine_tick_at(&Adapter, 300002)
+            .await
+            .expect("cross cut");
+        let rows = tx.recent_occurrences().await.expect("history");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["task_id"], "old-task");
+        let ledger = tx.routine_cutover().await.expect("snapshot");
+        assert_eq!(ledger.cursors[0].due, Some(600001));
+        assert!(!ledger.unsettled);
+        tx.commit().await.expect("saved");
+    }
+    isolated(scenario).await;
+}

@@ -86,7 +86,8 @@ impl<M: Send> PgTx<M> {
             json!({"occurrence":row,"attempts":attempts,"task":d.task,"messages":d.messages,"steps":d.steps,"streaming":d.streaming}),
         )
     }
-    /// Freeze before taking this snapshot. Only cursor and identity facts go to the rollback controller.
+    /// Stop dispatch and drain writers before this snapshot, while the last lease still permits reads.
+    /// The controller must fence that boot before using the snapshot on the old side.
     pub async fn routine_cutover(&mut self) -> Result<Cutover> {
         trusted(self.context())?;
         let wid = self.context().wid();
@@ -99,7 +100,12 @@ impl<M: Send> PgTx<M> {
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
+        let unsettled:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.routine_occurrences WHERE wid=$1 AND status IN ('pending','running','retrying'))")
+            .bind(wid).fetch_one(self.connection()).await.map_err(db_error)?;
         Ok(Cutover {
+            wid,
+            cut_epoch: self.context().cut_epoch(),
+            unsettled,
             cursors,
             consumed,
             manual_ids,
