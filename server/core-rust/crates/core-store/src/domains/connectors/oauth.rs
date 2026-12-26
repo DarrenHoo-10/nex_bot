@@ -211,7 +211,8 @@ impl PgWrite {
         let mut more = self.prune_oauth(svc.port, now).await?;
         // Never infer upstream refusal from a timeout, abandoned send or lost commit.
         // In particular, an unknown refresh releases single-flight without touching credentials.
-        let expired:Vec<(String,String,String,Option<i64>,Option<String>)>=sqlx::query_as("UPDATE app.connector_work SET material=NULL,result='{\"unknown\":true}'
+        type Abandoned = (String, String, String, Option<i64>, Option<String>);
+        let expired:Vec<Abandoned>=sqlx::query_as("UPDATE app.connector_work SET material=NULL,result='{\"unknown\":true}'
             WHERE wid=$1 AND ctid=ANY(ARRAY(SELECT w.ctid FROM app.connector_work w
             WHERE w.wid=$1 AND w.result IS NULL AND EXISTS(
                 SELECT FROM app.outbox o WHERE o.wid=$1 AND o.kind='connectors.work' AND o.payload_ref=w.id AND o.state='unknown')
