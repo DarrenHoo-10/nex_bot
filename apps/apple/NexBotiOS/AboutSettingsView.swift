@@ -87,7 +87,7 @@ struct AboutSettingsView: View {
 
 @MainActor @Observable
 final class IOSAppUpdater {
-    /// True when packaged for TestFlight or App Store (must not prompt or link to external .ipa files or external signup).
+    /// True when packaged for TestFlight or App Store (must not prompt or link to external .ipa files).
     static var isStoreChannel: Bool {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "NexBotDistributionChannel") as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

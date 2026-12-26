@@ -1,7 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { httpErrorText, userErrorText } from "../lib/http-errors";
 import { api, desktop } from "./api";
-import { inviteRegistrationUrl, registerUrl } from "./privacy-url";
 import { BrandMark } from "./components/BrandMark";
 import { PasswordField, RegistrationForm } from "./RegistrationForm";
 
@@ -59,23 +58,25 @@ function browserClientInstanceId(): string | undefined {
   } catch { return undefined; }
 }
 
-export function SignupLink({ setError }: { setError(message: string): void }) {
-  return <div className="login-signup">没有账号？<a href={desktop ? registerUrl : "#register"} onClick={(event) => { if (desktop?.openExternal) { event.preventDefault(); void desktop.openExternal(registerUrl).catch(() => setError("无法打开注册页，请稍后重试")); } }}>去注册</a></div>;
+export function SignupLink() {
+  return <div className="login-signup">没有账号？<a href="#register">去注册</a></div>;
 }
 
-export function RegistrationPage({ available, finish, privacyLink }: {
-  available: boolean; finish(session: LoginSession): Promise<void>; privacyLink: ReactNode;
+export function RegistrationPage({ available, finish, privacyLink, onRegistered }: {
+  available: boolean; finish(session: LoginSession): Promise<void>; privacyLink: ReactNode; onRegistered?(email: string): void;
 }) {
   const [registered, setRegistered] = useState(false);
   const [error, setError] = useState("");
-  return <main className="login-screen registration-screen">
+  return <main className={registered ? "login-screen registration-screen registration-complete" : "login-screen registration-screen"}>
     <section className="login-card">
-      <BrandMark size={40}/><h1>{registered ? "注册成功" : "注册 NexBot"}</h1>
+      {registered ? <span className="registration-mark"><BrandMark size={60}/></span> : <BrandMark size={40}/>}
+      <h1>{registered ? "注册成功" : "注册 NexBot"}</h1>
       {registered ? <>
-        <p role="status">现在可以用邮箱和密码登录 NexBot 了。</p>
+        <p role="status" className="login-registration-notice">现在可以用邮箱和密码登录 NexBot 了。</p>
         <a className="primary" href="#login">返回 NexBot 登录</a>
-      </> : available ? <LoginMethods passwordOnly={false} finish={finish} error={error} setError={setError} onRegistered={() => setRegistered(true)}/>
-        : <a className="primary" href={inviteRegistrationUrl}>前往用户中心注册</a>}
+      </> : available ? <LoginMethods passwordOnly={false} finish={finish} error={error} setError={setError}
+        onRegistered={email => { setRegistered(true); onRegistered?.(email); }}/>
+        : <><p role="alert" className="login-error">注册暂时不可用，请稍后重试</p><a className="primary" href="#login">返回 NexBot 登录</a></>}
       {privacyLink}
     </section>
   </main>;
@@ -204,8 +205,8 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
  * system-browser sign-in through the user center. Every path ends in `finish`
  * with the same Core login result.
  */
-export function LoginMethods({ passwordOnly, error, setError, finish, onRegistered }: {
-  passwordOnly: boolean; error: string; setError(message: string): void; finish(session: LoginSession): Promise<void>; onRegistered?(): void;
+export function LoginMethods({ passwordOnly, error, setError, finish, onRegistered, initialEmail }: {
+  passwordOnly: boolean; error: string; setError(message: string): void; finish(session: LoginSession): Promise<void>; onRegistered?(email: string): void; initialEmail?: string;
 }) {
   const [offered, setOffered] = useState<readonly LoginMethod[]>();
   const [tab, setTab] = useState<"sms" | "password">();
@@ -385,7 +386,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish, onRegister
     </form>}
     {onRegistered && methods.includes("password") && <RegistrationForm active={active === "password"} disabled={!!busy} setBusy={setBusy} complete={onRegistered}/>}
     {!onRegistered && methods.includes("password") && <form hidden={active !== "password"} className="login-form" onSubmit={submitPassword}>
-      <label className="field">邮箱<input ref={emailInput} name="email" type="email" required maxLength={254} autoComplete="username" disabled={!!busy || active !== "password"} placeholder="输入邮箱地址"/></label>
+      <label className="field">邮箱<input ref={emailInput} name="email" type="email" defaultValue={initialEmail} required maxLength={254} autoComplete="username" disabled={!!busy || active !== "password"} placeholder="输入邮箱地址"/></label>
       <PasswordField disabled={!!busy || active !== "password"}/>
       <button className="primary" disabled={!!busy || active !== "password"}>{busy === "login" ? "正在登录…" : "登录"}</button>
     </form>}
@@ -394,6 +395,6 @@ export function LoginMethods({ passwordOnly, error, setError, finish, onRegister
       <div className="login-providers">{providers.map((provider) => <button key={provider} type="button" className="login-provider" disabled={!!busy} onClick={() => void startBrowser(provider)}><ProviderMark provider={provider}/>{PROVIDER_LABELS[provider]}</button>)}</div>
     </>}
     {errorLine}
-    {onRegistered ? <div className="login-signup">已有账号？<a href="#login">直接登录</a></div> : <SignupLink setError={setError}/>}
+    {onRegistered ? <div className="login-signup">已有账号？<a href="#login">直接登录</a></div> : <SignupLink/>}
   </>;
 }

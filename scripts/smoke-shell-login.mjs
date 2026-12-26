@@ -101,6 +101,18 @@ try {
   }
   if (await first.evaluate("!!document.querySelector('.workspace-brand')||typeof window.nex.configureNode!=='undefined'")) throw new Error("Shell exposes business/device state without login");
   if (!await first.evaluate("window.nex.deviceState().then(s=>s.available===false&&!s.deviceId,()=>true)")) throw new Error("Unauthenticated renderer can inspect device state");
+  await showEmailLogin(first);
+  await first.evaluate("document.querySelector('#register').click();true");
+  if (!await first.evaluate("document.querySelector('#display-name').checkVisibility() && document.querySelector('#password').autocomplete==='new-password' && !document.querySelector('#invite').checkVisibility()")) throw new Error("Shell registration must open on the local email form");
+  const signupAddress = "signup@example.test";
+  await first.evaluate(`document.querySelector('#email').value=${JSON.stringify(signupAddress)};document.querySelector('#send-email-code').click();true`);
+  await until(() => first.evaluate("document.querySelector('#email-hint').checkVisibility() && !document.querySelector('#connect').disabled"));
+  const signupCode = provider.state.registerCodes.get(signupAddress);
+  if (!signupCode) throw new Error("No registration code at the fixture");
+  await first.evaluate(`document.querySelector('#display-name').value='示例用户';document.querySelector('#email-code').value=${JSON.stringify(signupCode)};document.querySelector('#password').value='synthetic registration';document.querySelector('#connect').click();true`);
+  await until(() => first.evaluate("document.querySelector('#return-login').checkVisibility()"));
+  if (!await first.evaluate(`document.querySelector('#return-login').click();document.querySelector('#email').value===${JSON.stringify(signupAddress)} && !document.querySelector('#password').value && !document.querySelector('#email-code').value && document.querySelector('#password').autocomplete==='current-password'`)) throw new Error("Shell registration must return to login with only the email");
+  cases.push("in-app-email-registration");
   await login(first, "wrong"); await until(() => first.evaluate("document.querySelector('#error').textContent.includes('密码')&&document.querySelector('#password').value===''&&document.querySelector('#password').type==='password'"));
   const savedFiles = () => [path.join(profile, "daemon", "session.bin"), path.join(profile, "connection.bin")].filter(existsSync);
   if (savedFiles().length > 0) throw new Error("Failed login was persisted");

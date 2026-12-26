@@ -6,7 +6,6 @@ public struct CoreOrigin: Hashable, Sendable, CustomStringConvertible {
     public static let defaultString = "https://bot.nexorai.com.cn"
     public static let `default` = CoreOrigin(unchecked: defaultString)
     public static let defaultPrivacyPolicyURL = URL(string: "\(defaultString)/privacy.html")!
-    public static let registerURL = URL(string: "\(defaultString)/#register")!
 
     /// Normalized `scheme://host[:port]` without a trailing slash.
     public let string: String
