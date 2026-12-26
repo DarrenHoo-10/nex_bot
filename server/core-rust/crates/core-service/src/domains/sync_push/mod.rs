@@ -51,6 +51,7 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                tx.lock_workflow().await?;
                 let more = tx.prune_sync().await?;
                 tx.commit().await?;
                 Ok(Some(

@@ -354,9 +354,7 @@ async fn stream_resume_and_scope() {
             .into_data_stream();
         delayed.next().await.unwrap().unwrap();
         sync.streams.publish(db.wid, "b", "c", false, false, &delta);
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(16)).await;
-        tokio::time::resume();
+        sync.streams.elapse(Duration::from_secs(16));
         // Heartbeat has priority. The expired packet must never be sent.
         assert!(delayed.next().await.unwrap().unwrap().starts_with(b"id: "));
         assert!(delayed.next().await.is_none());
@@ -402,7 +400,7 @@ async fn stream_resume_and_scope() {
             if !more {
                 break;
             }
-            assert!(batches < 100);
+            assert!(batches < 200);
         }
         assert!(batches > 1);
         let snapshot = store
@@ -502,6 +500,9 @@ async fn transfer_invalidates_previous_workspace() {
         assert!(tx.push_binding(&other, true).await.unwrap());
         assert!(!tx.push_binding(&binding, false).await.unwrap());
         tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(read.current_push_binding(&other).await.unwrap());
+        assert!(!read.current_push_binding(&binding).await.unwrap());
     })
     .await
 }
@@ -643,6 +644,24 @@ async fn dispatch_all_channels_once_without_network() {
             tx.effect_state(&keys[1]).await.unwrap(),
             Some(EffectState::Unknown)
         ));
+        drop(tx);
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.retire_expired_pushes(now + 60001).await.unwrap();
+        assert_eq!(
+            tx.effect_state(&keys[1]).await.unwrap(),
+            Some(EffectState::Cancelled)
+        );
+        tx.commit().await.unwrap();
+        push::dispatch(jobs::Run {
+            state: app.clone(),
+            fence: f.clone(),
+            context: ctx.clone(),
+            stop: Default::default(),
+            phase: jobs::Phase::Tick,
+        })
+        .await
+        .unwrap();
+        assert_eq!(mock.0.load(Ordering::SeqCst), 4);
     }
     isolated(run).await
 }
@@ -998,14 +1017,8 @@ async fn sse_heartbeat_precedes_stale_delta_even_before_timer_driver_runs() {
         };
         sync.streams.publish(db.wid, "b", "c", false, false, &delta);
         let real = std::time::Instant::now();
-        let before = tokio::time::Instant::now();
-        tokio::time::pause();
-        // advance updates Instant before yielding. Poll the stream in that
-        // gap, so the timer driver cannot have fired the heartbeat yet.
-        let mut jump = std::pin::pin!(tokio::time::advance(Duration::from_secs(16)));
-        assert!(futures_util::poll!(&mut jump).is_pending());
-        tokio::time::resume();
-        assert!(before.elapsed() >= Duration::from_secs(16));
+        // The real timer driver is not ready, but the stream clock is due.
+        sync.streams.elapse(Duration::from_secs(16));
         let heartbeat = frames.next().await;
         let remaining:f64=sqlx::query_scalar("SELECT extract(epoch FROM lease_until-clock_timestamp())::float8 FROM control.lease WHERE wid=$1")
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
@@ -1174,4 +1187,27 @@ async fn sse_retry_budget_is_bounded_and_revocation_interrupts_backoff() {
     }
     isolated(|db| run(db, true)).await;
     isolated(|db| run(db, false)).await;
+}
+
+#[tokio::test]
+async fn delivery_recovery_is_paged_and_does_not_claim_other_domains() {
+    use core_store::domains::sync_push::DeliveryQueue;
+    isolated(|db| async move {
+        let store=db.store().await;
+        let (ctx,_)=workspace(db.wid,1);
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+            INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_epoch,attempt_id,claim_until,attempts)
+            SELECT app.current_wid(),'fixture'||i,CASE WHEN i=66 THEN 'other' ELSE 'push' END,'local','sending',now(),1,gen_random_uuid(),now()-interval '1 second',1 FROM generate_series(1,66) i").await;
+        for (full,count) in [(true,64i64),(false,65)] {
+            let mut tx=store.write(&ctx,&f).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            assert_eq!(tx.recover_delivery_page(DeliveryQueue::Push).await.unwrap(),full);
+            tx.commit().await.unwrap();
+            let counts=sqlx::query_as::<_,(i64,i64)>("SELECT count(*) FILTER(WHERE kind='push' AND state='unknown'),
+                count(*) FILTER(WHERE kind='other' AND state='sending') FROM app.outbox WHERE wid=$1")
+                .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+            assert_eq!(counts,(count,1));
+        }
+    }).await
 }

@@ -47,7 +47,7 @@ pub(super) async fn persist(
     app: &AppState,
     ctx: &WorkspaceContext,
     fence: &WriteFence,
-    files: &Files,
+    files: &Arc<Files>,
     oss: &oss::Oss,
     id: &str,
 ) -> Result<()> {
@@ -67,12 +67,21 @@ pub(super) async fn persist(
                 Err(denied())
             };
         }
-        let Some((effect, due, false)) = read.active_upload(&key).await? else {
+        let Some((effect, due, unknown)) = read.active_upload(&key).await? else {
             return Err(bad("附件上传校验失败"));
         };
         drop(read);
+        if unknown {
+            // Only restart read-only receipt discovery on explicit demand.
+            let mut tx = store.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
+            tx.resume_object_probe(&effect).await?;
+            tx.commit().await?;
+            return Err(bad("附件上传结果待核对，请稍后重试"));
+        }
         if due {
             let mut tx = store.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
             if let Some(attempt) = tx.claim_object(&effect).await? {
                 tx.commit().await?;
                 execute(app, ctx, fence, files, oss, attempt, &app.shutdown).await?;
@@ -95,20 +104,26 @@ async fn attempt_io(
     app: &AppState,
     ctx: &WorkspaceContext,
     fence: &WriteFence,
-    files: &Files,
+    files: &Arc<Files>,
     oss: &oss::Oss,
     a: &Attempt,
+    issued: &mut bool,
 ) -> Result<Applied> {
     let store = app.store()?;
     let key = &a.payload_ref;
     oss.validate(key)?;
     if a.kind == DELETE {
         let mut tx = store.write(ctx, fence).await?;
-        if tx.object_referenced(key).await? || files.references.cli_object(&mut tx, key).await? {
+        tx.lock_workflow().await?;
+        if !tx.reserve_attachment_delete(a).await?
+            || files.references.cli_object(&mut tx, key).await?
+        {
             return Ok(Applied::Referenced);
         }
-        drop(tx);
+        // The shared reservation fences references across the network gap.
+        tx.commit().await?;
         store.validate(ctx, fence).await?;
+        *issued = true;
         return Ok(match oss.delete(key).await? {
             200..=299 | 404 => Applied::Deleted,
             400..=499 => Applied::Retry,
@@ -125,34 +140,46 @@ async fn attempt_io(
     if oss.key(&id)? != *key {
         return Ok(Applied::Failed);
     }
-    let ciphertext = if let Some(digest) = read.sealed_hash(&id).await? {
+    let (ciphertext, digest) = if let Some(digest) = read.sealed_hash(&id).await? {
         let frozen = read.wire_bytes(&id).await?;
         drop(read);
-        if hash(&frozen) != digest {
-            return Err(bad("附件完整性校验失败"));
-        }
-        frozen
+        tokio::task::spawn_blocking(move || {
+            if hash(&frozen) != digest {
+                return Err(bad("附件完整性校验失败"));
+            }
+            Ok((frozen, digest))
+        })
+        .await
+        .map_err(|_| CoreError::Internal)??
     } else {
         let Blob::Local(chunks) = read.attachment_blob(&id).await? else {
             return Ok(Applied::Failed);
         };
         drop(read);
-        if chunks.len() == 1 {
-            chunks.into_iter().next().ok_or(CoreError::Internal)?
-        } else {
-            // A new IV after a lost reply could leave a different object at
-            // this key. Freeze the exact envelope before allowing any PUT.
-            let count = chunks.len();
-            let mut encoded = zeroize::Zeroizing::new(String::new());
-            for c in chunks {
-                encoded.push_str(&files.key.decrypt(&c)?)
-            }
-            let frozen = files.key.encrypt(&encoded)?;
-            drop(encoded);
+        let count = chunks.len();
+        let files = files.clone();
+        let (frozen, digest) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let frozen = if count == 1 {
+                chunks.into_iter().next().ok_or(CoreError::Internal)?
+            } else {
+                let mut encoded = zeroize::Zeroizing::new(String::new());
+                for c in chunks {
+                    encoded.push_str(&files.key.decrypt(&c)?)
+                }
+                files.key.encrypt(&encoded)?
+            };
             let digest = hash(&frozen);
+            Ok((frozen, digest))
+        })
+        .await
+        .map_err(|_| CoreError::Internal)??;
+        if count > 1 {
+            // A new IV after a lost reply would change the object. Freeze
+            // the exact wire envelope before allowing any PUT.
             for i in 0..count {
                 let piece = &frozen[i * frozen.len() / count..(i + 1) * frozen.len() / count];
                 let mut tx = store.write(ctx, fence).await?;
+                tx.lock_workflow().await?;
                 tx.freeze_piece(
                     a,
                     &id,
@@ -163,11 +190,11 @@ async fn attempt_io(
                 .await?;
                 tx.commit().await?;
             }
-            frozen
         }
+        (frozen, digest)
     };
-    let digest = hash(&ciphertext);
     store.validate(ctx, fence).await?;
+    *issued = true;
     match oss.put(key, ciphertext.into_bytes()).await? {
         200..=299 | 409 => {}
         400..=499 => return Ok(Applied::Retry),
@@ -182,23 +209,39 @@ pub(super) async fn execute(
     app: &AppState,
     ctx: &WorkspaceContext,
     fence: &WriteFence,
-    files: &Files,
+    files: &Arc<Files>,
     oss: &oss::Oss,
     a: Attempt,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let store = app.store()?;
     let mut tx = store.write(ctx, fence).await?;
+    tx.lock_workflow().await?;
+    if stop.is_cancelled() || app.shutdown.is_cancelled() {
+        tx.release_object_claim(&a).await?;
+        tx.commit().await?;
+        return Ok(());
+    }
     tx.sending_for(&a, Duration::from_secs(300)).await?;
     tx.commit().await?;
+    let mut issued = false;
     let result = tokio::select! {
         biased;
-        ()=stop.cancelled()=>Applied::Unknown,
-        ()=app.shutdown.cancelled()=>Applied::Unknown,
-        r=attempt_io(app,ctx,fence,files,oss,&a)=>r.unwrap_or(Applied::Unknown),
+        ()=stop.cancelled()=>None,
+        ()=app.shutdown.cancelled()=>None,
+        r=attempt_io(app,ctx,fence,files,oss,&a,&mut issued)=>r.ok(),
     };
+    let result = result.unwrap_or(if issued {
+        Applied::Unknown
+    } else {
+        Applied::Retry
+    });
     let mut tx = store.write(ctx, fence).await?;
+    tx.lock_workflow().await?;
     let key = &a.payload_ref;
+    if a.kind == DELETE && !matches!(&result, Applied::Unknown) {
+        tx.release_attachment_delete(&a).await?;
+    }
     let outcome = match result {
         Applied::Uploaded(id, digest) => {
             tx.confirm_object(&id, key, &digest).await?;
@@ -224,13 +267,16 @@ pub(super) async fn execute(
     tx.commit().await?;
     Ok(())
 }
-async fn reconcile(run: &jobs::Run, files: &Files, oss: &oss::Oss) -> Result<bool> {
+async fn reconcile(run: &jobs::Run, files: &Arc<Files>, oss: &oss::Oss) -> Result<bool> {
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.recover_effects().await?;
+    tx.lock_workflow().await?;
+    let full = tx
+        .recover_delivery_page(core_store::domains::sync_push::DeliveryQueue::Attachments)
+        .await?;
     let batch = tx.unknown_objects(now_ms()).await?;
     tx.commit().await?;
-    let more = batch.len() == 16;
+    let more = full || batch.len() == 16;
     for a in batch {
         store.validate(&run.context, &run.fence).await?;
         tokio::select! {
@@ -248,7 +294,7 @@ async fn reconcile(run: &jobs::Run, files: &Files, oss: &oss::Oss) -> Result<boo
     }
     Ok(more)
 }
-async fn observe(run: &jobs::Run, files: &Files, oss: &oss::Oss, a: &Attempt) -> Result<()> {
+async fn observe(run: &jobs::Run, files: &Arc<Files>, oss: &oss::Oss, a: &Attempt) -> Result<()> {
     let store = run.state.store()?;
     let key = &a.payload_ref;
     let remote = oss.lookup_digest(key).await?;
@@ -270,33 +316,44 @@ async fn observe(run: &jobs::Run, files: &Files, oss: &oss::Oss, a: &Attempt) ->
                     return Err(CoreError::Conflict);
                 };
                 drop(read);
-                if parts.len() == 1 {
-                    if hash(&parts[0]) != *digest {
-                        return Err(CoreError::Conflict);
-                    }
+                let value = if parts.len() == 1 {
+                    None
                 } else {
-                    // Compatibility for an older attempt that predates sealed_hash.
-                    // Authenticate the actual object, pin the observed digest,
-                    // and compare all the decrypted source pieces.
-                    let value = oss.get(key).await?.ok_or(CoreError::Conflict)?;
-                    if hash(&value) != *digest {
+                    // Older attempts predate sealed_hash. Fetch without a transaction.
+                    Some(oss.get(key).await?.ok_or(CoreError::Conflict)?)
+                };
+                let expected = digest.clone();
+                let files = files.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    if let Some(value) = value {
+                        if hash(&value) != expected {
+                            return Err(CoreError::Conflict);
+                        }
+                        let mut encoded = zeroize::Zeroizing::new(String::new());
+                        for c in parts {
+                            encoded.push_str(&files.key.decrypt(&c)?)
+                        }
+                        if files.key.decrypt(&value)? != encoded {
+                            return Err(CoreError::Conflict);
+                        }
+                    } else if hash(&parts[0]) != expected {
                         return Err(CoreError::Conflict);
                     }
-                    let mut encoded = zeroize::Zeroizing::new(String::new());
-                    for c in parts {
-                        encoded.push_str(&files.key.decrypt(&c)?)
-                    }
-                    if files.key.decrypt(&value)? != encoded {
-                        return Err(CoreError::Conflict);
-                    }
-                }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| CoreError::Internal)??;
             }
             verified = Some(id)
         }
     }
     let mut tx = store.write(&run.context, &run.fence).await?;
+    tx.lock_workflow().await?;
     if tx.unknown_attempt(&a.key).await? != Some(a.attempt_id) {
         return Ok(());
+    }
+    if a.kind == DELETE {
+        tx.release_attachment_delete(a).await?;
     }
     let decision = match (a.kind.as_str(), remote.as_deref()) {
         (PUT, Some(digest)) => {
@@ -318,6 +375,7 @@ async fn observe(run: &jobs::Run, files: &Files, oss: &oss::Oss, a: &Attempt) ->
         }
         (DELETE, Some(_)) => {
             let used = tx.object_referenced(key).await?
+                || tx.avatar_references_attachment(key).await?
                 || files.references.cli_object(&mut tx, key).await?;
             if used {
                 tx.deleted_object(key).await?
@@ -343,8 +401,11 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
     };
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.recover_effects().await?;
-    let mut more = tx.queue_deletions(now_ms()).await?;
+    tx.lock_workflow().await?;
+    let full = tx
+        .recover_delivery_page(core_store::domains::sync_push::DeliveryQueue::Attachments)
+        .await?;
+    let mut more = tx.queue_deletions(now_ms()).await? || full;
     tx.commit().await?;
     for kind in [DELETE, PUT] {
         for n in 1..=16 {
@@ -352,6 +413,7 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
                 return Ok(None);
             }
             let mut tx = store.write(&run.context, &run.fence).await?;
+            tx.lock_workflow().await?;
             let Some(a) = tx.claim_due(kind, 1).await?.pop() else {
                 break;
             };

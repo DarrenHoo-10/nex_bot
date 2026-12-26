@@ -96,6 +96,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_tungstenite::tungstenite::Message as Wire;
 use tokio_util::sync::CancellationToken;
 struct Mock {
+    revoke_first: std::sync::Mutex<Option<Permits>>,
     wid: Uuid,
     cancel: CancellationToken,
     received: AtomicUsize,
@@ -156,6 +157,9 @@ impl Access for Mock {
         Box::pin(async move {
             if ctx.wid() != self.wid {
                 return Err(CoreError::Forbidden);
+            }
+            if let Some(permits) = self.revoke_first.lock().unwrap().take() {
+                permits.revoke(self.wid, "test");
             }
             Ok(Login {
                 expires_at: now_ms() + 60000,
@@ -280,7 +284,9 @@ async fn run_streams(db: Database, busy: bool) {
     )
     .await;
     let (started, mut starts) = mpsc::unbounded_channel();
+    let permits = Permits::default();
     let mock = Arc::new(Mock {
+        revoke_first: std::sync::Mutex::new(Some(permits.clone())),
         started,
         wid: db.wid,
         cancel: CancellationToken::new(),
@@ -288,7 +294,7 @@ async fn run_streams(db: Database, busy: bool) {
     });
     let stop = CancellationToken::new();
     let service = Dictation {
-        permits: Permits::default(),
+        permits,
         account_workspaces: true,
         access: mock.clone(),
         provider: Some(mock.clone()),
@@ -311,6 +317,12 @@ async fn run_streams(db: Database, busy: bool) {
         stop.clone(),
     ));
     let connect = || tokio_tungstenite::connect_async(&url);
+    let (mut revoked, _) = connect().await.unwrap();
+    assert_eq!(
+        receive(&mut revoked, "revoked before activation").await,
+        json!({"type":"error","code":"unauthorized"})
+    );
+    closed(&mut revoked, "revoked before activation close").await;
     let (mut first, _) = connect().await.unwrap();
     let (mut second, _) = connect().await.unwrap();
     assert!(
@@ -402,7 +414,14 @@ async fn run_streams(db: Database, busy: bool) {
     .fetch_one(&db.admin)
     .await
     .unwrap();
-    assert_eq!(counts, (4, 1, 3));
+    // Explicit cancel is audited and terminal. The first disconnect can
+    // commit before or after its replacement starts, but can never replay.
+    assert_eq!((counts.0, counts.1), (4, 1));
+    assert!((1..=2).contains(&counts.2));
+    let closed:i64=sqlx::query_scalar("SELECT count(*) FROM app.outbox o JOIN control.effect_decision d USING(wid,effect_key,attempt_id)
+          WHERE o.kind LIKE 'dictation.%' AND o.state='cancelled' AND d.actor='dictation-closed' AND d.decision='cancelled'")
+        .fetch_one(&db.admin).await.unwrap();
+    assert_eq!(closed + counts.2, 3);
 }
 
 #[tokio::test(start_paused = true)]

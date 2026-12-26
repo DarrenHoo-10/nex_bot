@@ -1,4 +1,5 @@
 mod protocol;
+pub mod review;
 use crate::{access::WorkspaceContext, domains::sync_push::Pending, ports::Call};
 pub use protocol::*;
 use serde_json::Value;
@@ -57,33 +58,34 @@ impl Operation {
         }
     }
     pub fn read_only(&self) -> bool {
-        match self.tool.as_str() {
-            "device.info" | "device.list" | "device.read" => true,
-            "device.phone" => matches!(
-                self.operation(),
-                Some("list_apps" | "get_state" | "screenshot")
-            ),
-            "device.computer" => matches!(
-                self.operation(),
-                Some(
-                    "tools"
-                        | "check_permissions"
-                        | "list_apps"
-                        | "list_windows"
-                        | "get_window_state"
-                        | "get_desktop_state"
-                        | "get_screen_size"
-                        | "get_cursor_position"
-                        | "zoom"
-                        | "verify_state"
-                        | "clipboard_read"
-                )
-            ),
-            _ => false,
-        }
+        device_read(&self.tool, self.operation())
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub fn device_read(tool: &str, operation: Option<&str>) -> bool {
+    match tool {
+        "device.info" | "device.list" | "device.read" => true,
+        "device.phone" => matches!(operation, Some("list_apps" | "get_state" | "screenshot")),
+        "device.computer" => matches!(
+            operation,
+            Some(
+                "tools"
+                    | "check_permissions"
+                    | "list_apps"
+                    | "list_windows"
+                    | "get_window_state"
+                    | "get_desktop_state"
+                    | "get_screen_size"
+                    | "get_cursor_position"
+                    | "zoom"
+                    | "verify_state"
+                    | "clipboard_read"
+            )
+        ),
+        _ => false,
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReceiptReview {
     pub device: String,
     pub call: String,
@@ -91,17 +93,20 @@ pub struct ReceiptReview {
     pub wire_hash: Option<String>,
     pub source_cut: Uuid,
     pub source_epoch: i64,
+    pub recorded_at: i64,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Resolution {
     NotExecuted,
     Stopped,
+    /// Close without asserting whether the operation took effect. Never retry.
+    ClosedUnknown,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptStatus {
     Settled,
     Duplicate,
-    NeedsReview,
 }
 
 pub struct ReceiptProof<'a> {
@@ -158,6 +163,17 @@ pub struct Preview {
     pub ended: Option<&'static str>,
 }
 pub trait Views<R>: Send + Sync {
+    /// D08 must validate the caller, task and original target in a read-only
+    /// snapshot before a wake. The eventual dispatch rechecks under lock.
+    fn wake_operation<'a>(&'a self, _read: &'a mut R, _id: &'a str) -> Pending<'a, Operation> {
+        Box::pin(async {
+            Err(crate::CoreError::Legacy {
+                status: 503,
+                message: "D08 设备调用授权暂不可用".into(),
+                code: Some("domain_unavailable"),
+            })
+        })
+    }
     fn preview<'a>(&'a self, read: &'a mut R, task: &'a str) -> Pending<'a, Preview>;
     fn hold<'a>(
         &'a self,

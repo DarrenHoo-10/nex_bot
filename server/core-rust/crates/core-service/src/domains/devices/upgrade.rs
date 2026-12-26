@@ -43,6 +43,7 @@ fn defaults(platform: &str, arch: &str, host: bool) -> (&'static str, Option<&'s
     }
 }
 async fn old(tx: &mut PgWrite, owner: &Owner, device: &str) -> Result<Option<Value>> {
+    tx.lock_workflow().await?;
     Ok(tx
         .devices(owner, Some(device))
         .await?
@@ -219,8 +220,18 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
     let refresh = input["refresh"] == true;
     let current = current(d.upgrade.clone(), refresh && !start);
     let busy = current.as_ref().is_some_and(active);
-    if d.upgrade != current {
+    if start && d.upgrade != current {
         let mut tx = r.write().await?;
+        tx.lock_workflow().await?;
+        if tx
+            .devices(&r.g.owner, Some(id))
+            .await?
+            .pop()
+            .and_then(|device| device.upgrade)
+            != d.upgrade
+        {
+            return Err(CoreError::Conflict.into());
+        }
         tx.device_upgrade(id, current.as_ref()).await?;
         tx.commit().await?;
     }
@@ -320,6 +331,7 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
     }
     let conn = c.ok_or(bad("设备连接已断开，请稍后重试"))?;
     let mut tx = r.write().await?;
+    tx.lock_workflow().await?;
     tx.guard_connection(&conn.link).await?;
     if tx
         .devices(&r.g.owner, Some(id))
@@ -347,6 +359,7 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
         frame["confirmDefaultProfileFor"] = json!(confirm)
     }
     let key = tx.device_intent("device.upgrade", &request, id).await?;
+    tx.retire_device_effects("device.upgrade", id, &key).await?;
     tx.device_upgrade(id, Some(&state)).await?;
     let a = tx.device_claim(&key).await?;
     tx.sending(&a).await?;

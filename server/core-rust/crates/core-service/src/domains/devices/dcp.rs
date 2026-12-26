@@ -2,8 +2,8 @@ use super::*;
 use core_wire::domains::devices::Outstanding;
 use std::collections::VecDeque;
 const OFFLINE: &str = "设备离线，请确认设备上的 NexBot 已登录并在线";
-const INTERRUPTED: &str = "设备连接中断，正在等待重新连接后核对执行结果";
-const UNCERTAIN: &str = "设备未返回确认，结果未知；不会自动再次执行";
+const INTERRUPTED: &str = "设备连接中断，结果未知。请重连原设备，或在设备页移除它。";
+const UNCERTAIN: &str = "设备未返回确认，结果未知，不会自动重试。请重连原设备，或在设备页移除它。";
 
 pub(super) async fn connect(
     State(app): State<AppState>,
@@ -50,9 +50,13 @@ pub(super) async fn connect(
         .max_message_size(36 * 1024 * 1024)
         .on_upgrade(move |mut ws| async move {
             let (send, mut rx) = mpsc::channel(256);
+            let (cli_data, mut data) = mpsc::channel(256);
             let c = Arc::new(Connection {
                 link,
                 send,
+                cli_data,
+                cli_done: watch::channel(None).0,
+                ping: Default::default(),
                 live: Mutex::default(),
                 stop: CancellationToken::new(),
                 queue: Default::default(),
@@ -67,9 +71,9 @@ pub(super) async fn connect(
                 bootstrap: Arc::new(tokio::sync::Semaphore::new(1)),
             };
             if session.install().await.is_ok() {
-                let _ = session.run(&mut ws, &mut rx).await;
-                session.cleanup().await;
+                let _ = session.run(&mut ws, &mut rx, &mut data).await;
             }
+            session.cleanup().await;
             let _ = timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await;
         }))
 }
@@ -93,24 +97,46 @@ impl Socket {
         Ok(tx)
     }
     async fn install(&self) -> Result<()> {
-        let mut tx = self.tx().await?;
-        tx.guard_connection(&self.c.link).await?;
-        if let Some(old) = self
-            .g
-            .links
-            .lock()
-            .map_err(|_| CoreError::Internal)?
-            .insert(self.c.link.device.clone(), self.c.clone())
-        {
-            old.stop.cancel();
-            self.g.preview.disconnect(&old.link.device, old.link.socket);
-            if let Some(cli) = &self.g.ports.cli {
-                cli.offline(&old.link.device, old.link.socket)
+        let store = self.app.store()?;
+        let link = &self.c.link;
+        for _ in 0..3 {
+            let observed = self
+                .g
+                .links
+                .lock()
+                .map_err(|_| CoreError::Internal)?
+                .get(&link.device)
+                .map(|c| c.link.socket);
+            store
+                .read(&self.ctx)
+                .await?
+                .check_device_connection(link)
+                .await?;
+            let previous = {
+                let mut map = self.g.links.lock().map_err(|_| CoreError::Internal)?;
+                if observed != map.get(&link.device).map(|c| c.link.socket) {
+                    continue;
+                }
+                map.insert(link.device.clone(), self.c.clone())
+            };
+            if let Some(old) = previous {
+                old.stop.cancel();
+                self.g.preview.disconnect(&old.link.device, old.link.socket);
+                if let Some(cli) = &self.g.ports.cli {
+                    cli.offline(&old.link.device, old.link.socket)
+                }
             }
+            // A revoke between the first read and registration could not
+            // see this socket. Recheck before accepting even the hello.
+            store
+                .read(&self.ctx)
+                .await?
+                .check_device_connection(link)
+                .await?;
+            self.changed();
+            return Ok(());
         }
-        drop(tx);
-        self.changed();
-        Ok(())
+        Err(CoreError::Busy)
     }
     async fn cleanup(&self) {
         let l = &self.c.link;
@@ -133,14 +159,15 @@ impl Socket {
                 let _ = pending.send(Err(bad(INTERRUPTED)));
             }
         }
-        if !current {
-            return;
+        if current {
+            if let Some(cli) = &self.g.ports.cli {
+                cli.offline(&l.device, l.socket)
+            }
+            self.g.preview.disconnect(&l.device, l.socket);
+            self.changed();
         }
-        if let Some(cli) = &self.g.ports.cli {
-            cli.offline(&l.device, l.socket)
-        }
-        self.g.preview.disconnect(&l.device, l.socket);
-        self.changed();
+        // device_disconnect compares the socket ID. This also releases
+        // an attached socket whose HTTP upgrade failed during install.
         if let Ok(mut tx) = self.tx().await
             && tx.device_disconnect(l).await == Ok(true)
             && tx
@@ -177,7 +204,12 @@ impl Socket {
         }
         Ok(())
     }
-    async fn run(&self, ws: &mut WebSocket, rx: &mut mpsc::Receiver<Outbound>) -> Result<()> {
+    async fn run(
+        &self,
+        ws: &mut WebSocket,
+        rx: &mut mpsc::Receiver<Message>,
+        data: &mut mpsc::Receiver<Message>,
+    ) -> Result<()> {
         use futures_util::{SinkExt, StreamExt};
         let (mut sink, mut source) = ws.split();
         let (send, mut queue) = mpsc::channel(256);
@@ -211,6 +243,7 @@ impl Socket {
             std::future::pending::<Result<()>>().await
         };
         let work = async {
+            let mut done = self.c.cli_done.subscribe();
             let mut round = None;
             let mut bound = false;
             let mut control = VecDeque::new();
@@ -223,11 +256,18 @@ impl Socket {
                     tokio::select! {
                         biased;
                         ()=self.c.stop.cancelled()=>break,
-                        data=rx.recv()=>match data{
-                            Some(Outbound::Frame(frame))=>Some(frame),
-                            Some(Outbound::CliDone(id))=>{self.advance(&mut control,&mut round,&json!({"type":"cli.synced","syncRoundId":id}))?;None},
-                            None=>break
+                        Some(frame)=rx.recv()=>Some(frame),
+                        Ok(())=done.changed()=>{
+                            // Release the watch read guard before advance takes
+                            // live or calls back into the CLI provider.
+                            let completed = *done.borrow_and_update();
+                            if let Some(id)=completed {
+                                self.advance(&mut control,&mut round,&json!({"type":"cli.synced","syncRoundId":id}))?;
+                            }
+                            None
                         },
+                        ()=self.c.ping.notified()=>Some(Message::Ping(Bytes::new())),
+                        Some(frame)=data.recv()=>Some(frame),
                         next=queue.recv()=>{
                             let Some((frame,_permit))=next else{break};
                             let call=self.stream.operation();
@@ -270,10 +310,7 @@ impl Socket {
                     .await?
                     .check_device_connection(&self.c.link)
                     .await?;
-                self.c
-                    .send
-                    .try_send(Outbound::Frame(Message::Ping(Bytes::new())))
-                    .map_err(|_| CoreError::Busy)?;
+                self.c.ping.notify_one();
             }
             Ok(())
         };
@@ -344,7 +381,6 @@ impl Socket {
             state.phone_supported =
                 link.phone && hello.capabilities.iter().any(|c| c == "device.phone");
             state.preview = hello.preview;
-            state.unknown.clear();
             state.synced = !hello.sync;
             state.info = hello.scope["identity"].get("nexbot").cloned();
         }
@@ -352,6 +388,11 @@ impl Socket {
         if !hello.sync {
             self.g.online.send_modify(|n| *n = n.wrapping_add(1));
         }
+        self.c
+            .live
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .cli_round = round.as_ref().map(|r| r.id);
         if let Some(port) = &self.g.ports.cli {
             port.online(&link.device, link.socket, cli, round.as_ref().map(|r| r.id))
         }
@@ -413,7 +454,13 @@ impl Socket {
             }
             _ => return Ok(()),
         };
-        let v: Value = serde_json::from_str(&text).map_err(|_| CoreError::Invalid)?;
+        let (mut v, receipt) = if text.len() > 16 * 1024 {
+            tokio::task::spawn_blocking(move || decode_frame(&text))
+                .await
+                .map_err(|_| CoreError::Internal)??
+        } else {
+            decode_frame(&text)?
+        };
         let kind = v["type"].as_str().ok_or(CoreError::Invalid)?;
         self.check_phone().await?;
         if !*bound && kind != "hello"
@@ -427,43 +474,25 @@ impl Socket {
                 *bound = true
             }
             "result" => {
-                let receipt: Receipt =
-                    serde_json::from_str(&text).map_err(|_| CoreError::Invalid)?;
-                let wire = hash(&device_result_json(receipt.result.get())?);
-                if wire != receipt.result_hash
-                    || receipt.call_id.is_empty()
-                    || receipt.call_id.len() > 100
-                {
-                    return Err(CoreError::Invalid);
-                }
+                let (id, digest, wire, failed) = receipt.ok_or(CoreError::Invalid)?;
                 let proof = ReceiptProof {
-                    id: &receipt.call_id,
+                    id: &id,
                     device: &link.device,
-                    digest: &receipt.argument_hash,
+                    digest: &digest,
                     wire_hash: &wire,
-                    failed: receipt.failed,
+                    failed,
                 };
+                let value = v["result"].take();
                 let mut tx = self.tx().await?;
                 let disposition = tx
-                    .accept_device_result(
-                        link,
-                        &proof,
-                        v["result"].clone(),
-                        self.g.ports.runtime.as_ref(),
-                    )
+                    .accept_device_result(link, &proof, value, self.g.ports.runtime.as_ref())
                     .await?;
                 tx.commit().await?;
-                if disposition == ReceiptStatus::NeedsReview {
-                    return Ok(());
-                }
-                control.push_back(message(
-                    json!({"type":"ack","callId":receipt.call_id,"resultHash":wire}),
-                ));
+                control.push_back(message(json!({"type":"ack","callId":id,"resultHash":wire})));
                 if disposition == ReceiptStatus::Duplicate {
                     return self.advance(control, round, &v);
                 }
                 let mut live = self.c.live.lock().map_err(|_| CoreError::Internal)?;
-                live.unknown.remove(proof.id);
                 if let Some(p) = live.pending.remove(proof.id) {
                     let _=p.send(Ok(json!({"callId":proof.id,"status":if proof.failed{"failed"}else{"succeeded"}})));
                 }
@@ -484,9 +513,8 @@ impl Socket {
                 .await?;
                 tx.commit().await?;
                 let mut live = self.c.live.lock().map_err(|_| CoreError::Internal)?;
-                live.unknown.insert(id.into());
                 if let Some(p) = live.pending.remove(id) {
-                    let _ = p.send(Err(bad("设备运行中断，执行结果未知；请在设备上核实")));
+                    let _ = p.send(Err(bad(INTERRUPTED)));
                 }
             }
             "dcp.sync.done" | "reconcile.page.done" => {}
@@ -605,6 +633,22 @@ impl Socket {
         self.advance(control, round, &v)
     }
 }
+type DecodedReceipt = (String, String, String, bool);
+fn decode_frame(text: &str) -> Result<(Value, Option<DecodedReceipt>)> {
+    let value: Value = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
+    let receipt = if value["type"] == "result" {
+        let receipt: Receipt = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
+        let wire = hash(&device_result_json(receipt.result.get())?);
+        if wire != receipt.result_hash || receipt.call_id.is_empty() || receipt.call_id.len() > 100
+        {
+            return Err(CoreError::Invalid);
+        }
+        Some((receipt.call_id, receipt.argument_hash, wire, receipt.failed))
+    } else {
+        None
+    };
+    Ok((value, receipt))
+}
 fn bootstrap_response(response: Result<Value>) -> Value {
     match response {
         Ok(Value::Null) => {
@@ -616,10 +660,21 @@ fn bootstrap_response(response: Result<Value>) -> Value {
         }
     }
 }
+struct PendingCall<'a> {
+    connection: &'a Connection,
+    id: &'a str,
+}
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut live) = self.connection.live.lock() {
+            live.pending.remove(self.id);
+        }
+    }
+}
 fn previous_dispatch(id: &str, state: Option<EffectState>) -> Result<Option<Value>> {
     match state {
         Some(EffectState::Sent) => Ok(Some(json!({"callId":id,"status":"received"}))),
-        Some(EffectState::Unknown | EffectState::Sending) => Err(bad("设备执行结果未知，禁止重放")),
+        Some(EffectState::Unknown | EffectState::Sending) => Err(bad(UNCERTAIN)),
         Some(EffectState::Failed | EffectState::Cancelled) => Err(CoreError::Conflict),
         _ => Ok(None),
     }
@@ -646,9 +701,9 @@ impl Gateway {
         if g.connection(device).is_none() {
             // A wake is itself an external effect. Verify the authorized
             // target before waking and reload the call after reconnect.
-            let mut tx = r.write().await?;
-            tx.lock_workflow().await?;
-            let prepared = g.ports.runtime.prepare(&mut tx, id).await?;
+            call.check()?;
+            let mut tx = app.store()?.read(ctx).await?;
+            let prepared = g.ports.views.wake_operation(&mut tx, id).await?;
             if prepared.id != id
                 || prepared.device != device
                 || !prepared.running
@@ -703,28 +758,43 @@ impl Gateway {
         if let Some(result) = previous_dispatch(id, tx.device_effect(device, id).await?)? {
             return Ok(result);
         }
+        // A full control queue is conclusive evidence that nothing was
+        // submitted. Reserve capacity before taking any durable occupancy.
+        let slot = c.send.try_reserve().map_err(|_| CoreError::Busy)?;
         let key = tx.device_intent("device.call", id, device).await?;
-        tx.commit().await?;
-        let mut tx = r.write().await?;
         let attempt = tx.device_claim(&key).await?;
         tx.commit().await?;
-        let mut tx = r.write().await?;
-        tx.lock_workflow().await?;
-        let reconciled = c
-            .live
-            .lock()
-            .map_err(|_| CoreError::Internal)?
-            .unknown
-            .clone();
-        let op = g.ports.runtime.prepare(&mut tx, id).await?;
-        if op.id != id || op.device != device || op.digest != digest || hash(&op.envelope) != digest
-        {
-            return Err(CoreError::InputMismatch);
+        let started = async {
+            let mut tx = r.write().await?;
+            tx.lock_workflow().await?;
+            let op = g.ports.runtime.prepare(&mut tx, id).await?;
+            if op.id != id
+                || op.device != device
+                || op.digest != digest
+                || hash(&op.envelope) != digest
+            {
+                return Err(CoreError::InputMismatch);
+            }
+            let at = tx.begin_device_call(&c.link, &attempt, &op).await?;
+            call.check()?;
+            if !c.ready() {
+                return Err(CoreError::Busy);
+            }
+            tx.commit().await?;
+            Ok((at, op))
         }
-        let at = tx
-            .begin_device_call(&c.link, &attempt, &op, &reconciled)
-            .await?;
-        tx.commit().await?;
+        .await;
+        let (at, op) = match started {
+            Ok(op) => op,
+            Err(error) => {
+                // Compare the attempt and state: a lost COMMIT reply may
+                // already have moved this operation to sending.
+                let mut tx = app.store()?.write(ctx, fence).await?;
+                tx.release_device_claim(&attempt).await?;
+                tx.commit().await?;
+                return Err(error);
+            }
+        };
         let cmd = Command {
             kind: "call",
             call_id: id,
@@ -744,9 +814,22 @@ impl Gateway {
             .map_err(|_| CoreError::Internal)?
             .pending
             .insert(id.into(), sender);
-        if app.store()?.validate(ctx, fence).await.is_ok()
-            && c.ready()
-            && c.frame(json!(cmd)).is_ok()
+        let _pending = PendingCall { connection: &c, id };
+        let admission = app
+            .store()?
+            .validate(ctx, fence)
+            .await
+            .and_then(|()| call.check());
+        if admission.is_err() || !c.ready() || c.send.is_closed() {
+            let mut tx = app.store()?.write(ctx, fence).await?;
+            tx.mark_interrupted(Some(device), Some(id), true, g.ports.runtime.as_ref())
+                .await?;
+            tx.close_unsent_device_call(&g.owner, device, id, g.ports.runtime.as_ref())
+                .await?;
+            tx.commit().await?;
+            return Err(admission.err().unwrap_or(CoreError::Busy));
+        }
+        slot.send(message(json!(cmd)));
         {
             tokio::select! {
             result=&mut rx=>return result.map_err(|_|bad(INTERRUPTED))?,
@@ -755,11 +838,7 @@ impl Gateway {
             ()=call.cancel.cancelled()=>{}
             }
         }
-        c.live
-            .lock()
-            .map_err(|_| CoreError::Internal)?
-            .pending
-            .remove(id);
+        drop(_pending);
         let mut tx = app.store()?.write(ctx, fence).await?;
         tx.mark_interrupted(Some(device), Some(id), true, g.ports.runtime.as_ref())
             .await?;
@@ -790,11 +869,10 @@ impl Gateway {
             .await?;
         tx.commit().await?;
         for (device, id, digest, key) in targets {
-            let Some(c) = gateway.connection(&device) else {
-                continue;
-            };
             let delivery: Result<()> = async {
+                let c = gateway.connection(&device).ok_or(CoreError::Busy)?;
                 let mut tx = store.write(ctx, fence).await?;
+                tx.lock_workflow().await?;
                 tx.guard_connection(&c.link).await?;
                 let attempt = tx.device_claim(&key).await?;
                 tx.sending(&attempt).await?;
@@ -824,7 +902,21 @@ impl Gateway {
             .await;
             match delivery {
                 Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
-                Err(_) => eprintln!("WARN: device cancellation deferred to reconciliation"),
+                Err(_) => {
+                    // A result might have raced this cleanup. Only a still
+                    // unclaimed cancellation can be retired here.
+                    let cleanup: Result<()> = async {
+                        let mut tx = store.write(ctx, fence).await?;
+                        tx.drop_unsent_cancel(&key).await?;
+                        tx.commit().await?;
+                        Ok(())
+                    }
+                    .await;
+                    if matches!(cleanup, Err(CoreError::StaleFence)) {
+                        return Err(CoreError::StaleFence);
+                    }
+                    eprintln!("WARN: device cancellation deferred to reconciliation");
+                }
                 Ok(()) => {}
             }
         }

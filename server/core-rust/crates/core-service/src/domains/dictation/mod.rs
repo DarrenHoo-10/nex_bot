@@ -108,7 +108,17 @@ async fn open(
     Ok(upgrade
         .max_message_size(FRAME_LIMIT)
         .on_upgrade(move |mut socket| async move {
-            if permit.activate().is_err() {
+            if permit.activate().is_err()
+                || login.revoked.is_cancelled()
+                || login.expires_at <= now_ms()
+            {
+                if permit.cancelled.is_cancelled()
+                    || login.revoked.is_cancelled()
+                    || login.expires_at <= now_ms()
+                {
+                    let frame = Message::Text(r#"{"type":"error","code":"unauthorized"}"#.into());
+                    let _ = timeout(Duration::from_secs(1), socket.send(frame)).await;
+                }
                 let _ = timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
                 return;
             }
@@ -117,19 +127,21 @@ async fn open(
                 ctx,
                 fence,
                 attempt: None,
+                dispatched: false,
             };
             // Cancellation stops audio immediately. Keep the HTTP drain guard
             // until the last attempt has been recorded, even during shutdown.
+            let mut cancelled = false;
             let result = tokio::select! {
                 biased;
                 ()=stream.cancelled()=>false,
-                result=utterance.run(&mut socket,&service,&login,&permit)=>result,
+                result=utterance.run(&mut socket,&service,&login,&permit,&mut cancelled)=>result,
             };
             drop(permit);
             // Neither a stalled peer nor a busy database should delay the other.
             let (_, recorded) = tokio::join!(
                 timeout(Duration::from_secs(1), socket.send(Message::Close(None))),
-                timeout(Duration::from_secs(5), utterance.record(result))
+                timeout(Duration::from_secs(5), utterance.record(result, cancelled))
             );
             if !matches!(recorded, Ok(Ok(()))) {
                 // Lease recovery will quarantine a sending attempt. Never retry PCM.
@@ -143,6 +155,7 @@ struct Utterance {
     ctx: WorkspaceContext,
     fence: WriteFence,
     attempt: Option<Attempt>,
+    dispatched: bool,
 }
 impl Utterance {
     /// Only the unique live stream owns the PCM. An interrupted attempt has
@@ -153,34 +166,43 @@ impl Utterance {
         let kind = format!("dictation.{stream}");
         let key = EffectKey::new("dictation", &stream, "stt", 0)?;
         let mut tx = store.write(&self.ctx, &self.fence).await?;
+        let session_hash = core_domain::legacy_digest::hash(session(&self.ctx)?);
+        tx.retire_dictation(&session_hash, &stream).await?;
         tx.enqueue(Effect {
             wid: self.ctx.wid(),
             key: key.clone(),
             kind: kind.clone(),
-            payload_ref: stream,
+            payload_ref: session_hash,
             due_ms: now_ms(),
         })
         .await?;
-        tx.commit().await?;
-        let mut tx = store.write(&self.ctx, &self.fence).await?;
         let attempt = tx
             .claim_due(&kind, 1)
             .await?
             .pop()
             .filter(|a| a.key == key)
             .ok_or(CoreError::Conflict)?;
+        // Cancellation may race either COMMIT. Remember the exact attempt
+        // before committing so the drain can release a pre-provider claim.
+        self.attempt = Some(attempt);
         tx.commit().await?;
         let mut tx = store.write(&self.ctx, &self.fence).await?;
-        tx.sending_for(&attempt, Duration::from_secs(350)).await?;
-        // A disconnect can race the acknowledgement of COMMIT. Keep the
-        // attempt first so cleanup can still fence a committed sender.
-        self.attempt = Some(attempt);
+        tx.sending_for(
+            self.attempt.as_ref().ok_or(CoreError::Internal)?,
+            Duration::from_secs(350),
+        )
+        .await?;
         tx.commit().await?;
         store.validate(&self.ctx, &self.fence).await
     }
-    async fn record(self, finalized: bool) -> Result<()> {
+    async fn record(self, finalized: bool, cancelled: bool) -> Result<()> {
         if let Some(a) = self.attempt {
             let mut tx = self.app.store()?.write(&self.ctx, &self.fence).await?;
+            if !self.dispatched {
+                tx.abort_unsent_dictation(&a).await?;
+                tx.commit().await?;
+                return Ok(());
+            }
             tx.finish(
                 &a,
                 if finalized {
@@ -190,6 +212,9 @@ impl Utterance {
                 },
             )
             .await?;
+            if cancelled && !finalized {
+                tx.cancel_dictation(&a).await?;
+            }
             tx.commit().await?;
         }
         Ok(())
@@ -200,6 +225,7 @@ impl Utterance {
         service: &Dictation,
         login: &Login,
         permit: &Permit,
+        cancelled: &mut bool,
     ) -> bool {
         use futures_util::StreamExt;
         let mut stream = Stream::default();
@@ -254,7 +280,10 @@ impl Utterance {
             };
             match action {
                 Action::Ignore => {}
-                Action::End(output) => break output,
+                Action::End(output) => {
+                    *cancelled = output.is_none();
+                    break output;
+                }
                 Action::Start => {
                     let Some(p) = &service.provider else {
                         break Some(Event::Error {
@@ -270,6 +299,7 @@ impl Utterance {
                     let events = events.clone();
                     upstream = Some(Box::pin(async move {
                         start.begin().await?;
+                        start.dispatched = true;
                         p.recognize(rx, events).await
                     }));
                 }

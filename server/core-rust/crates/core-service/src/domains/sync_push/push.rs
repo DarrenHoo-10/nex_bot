@@ -51,6 +51,7 @@ pub(super) async fn register(
     }
     if uri.path().ends_with("/unregister") {
         let mut tx = app.store()?.write(&ctx, &fence).await?;
+        tx.lock_workflow().await?;
         tx.unregister_push(id).await?;
         tx.commit().await?;
     } else {
@@ -65,6 +66,7 @@ pub(super) async fn register(
         // Transfer first, so even a failed local commit disables the old owner.
         push.directory.bind(&binding, &call).await?;
         let mut tx = app.store()?.write(&ctx, &fence).await?;
+        tx.lock_workflow().await?;
         tx.register_push(id, &client, &r, &push.cipher, binding.version)
             .await?;
         tx.commit().await?;
@@ -128,14 +130,20 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
         return Ok(Some(Instant::now() + Duration::from_secs(15)));
     };
     let store = run.state.store()?;
-    for _ in 0..16 {
+    for index in 0..16 {
         if run.stop.is_cancelled() {
             break;
         }
         let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.recover_effects().await?;
+        tx.lock_workflow().await?;
+        let full = tx
+            .recover_delivery_page(core_store::domains::sync_push::DeliveryQueue::Push)
+            .await?;
+        if index == 0 {
+            tx.retire_expired_pushes(now_ms()).await?;
+        }
         let Some(attempt) = tx.claim_due("push", 1).await?.pop() else {
-            let delay = tx.push_delay().await?;
+            let delay = if full { 0 } else { tx.push_delay().await? };
             tx.commit().await?;
             return Ok(Some(Instant::now() + Duration::from_millis(delay)));
         };
@@ -151,6 +159,7 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
         };
         let checked = timeout_at(call.deadline, preflight(&run, push, &p, &call)).await;
         let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.lock_workflow().await?;
         let delivery = match checked {
             Ok(Ok(Preflight::Send(d)))
                 if p.expires_ms > now_ms()
@@ -189,6 +198,7 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             _ => (Outcome::Unknown, None),
         };
         let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.lock_workflow().await?;
         tx.finish(&attempt, result).await?;
         if let Some(status) = status {
             tx.push_result(&p, status).await?

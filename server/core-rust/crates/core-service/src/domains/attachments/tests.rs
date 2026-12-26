@@ -588,6 +588,24 @@ async fn lost_multipart_and_delete_replies_recover_without_reencrypting() {
         let stopped = run();
         stopped.stop.cancel();
         objects::drain(stopped).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let pending = tx.claim_object(&put).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        objects::execute(&app, &ctx, &f, &files, oss, pending, &stop)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&put)
+                .await
+                .unwrap(),
+            Some(EffectState::Ready)
+        );
         assert!(server.puts.lock().unwrap().is_empty());
         objects::drain(run()).await.unwrap();
         let mut read = store.read(&ctx).await.unwrap();
@@ -774,6 +792,25 @@ async fn blocked_uploads_do_not_starve_probes_or_deletions() {
         let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(tx.unknown_objects(at + 59999).await.unwrap().is_empty());
         assert_eq!(tx.unknown_objects(at + 60000).await.unwrap().len(), 16);
+        tx.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.attachment_probe SET checks=8,next_check=0",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(tx.unknown_objects(now_ms()).await.unwrap().is_empty());
+        let key = object_effect(PUT, "12").unwrap();
+        tx.resume_object_probe(&key).await.unwrap();
+        let resumed = tx.unknown_objects(now_ms()).await.unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].payload_ref, "12");
+        assert_eq!(
+            tx.effect_state(&key).await.unwrap(),
+            Some(EffectState::Unknown)
+        );
     }
     isolated(run).await
 }
@@ -1011,6 +1048,154 @@ async fn sweep_isolates_bad_rows_and_bounds_deletion_scan() {
         eprintln!(
             "D14 10k deletion scan used attachment_delete_due, {}",
             plan.lines().last().unwrap_or_default()
+        );
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn lifecycle_cleanup_tracks_private_objects_and_never_duplicates_legacy_deletes() {
+    use core_store::postgres::{Decision, Outcome};
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let links = Proof(ctx.clone(), AtomicBool::new(true));
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"
+           INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at,message_id)
+            VALUES(app.current_wid(),'private','first','text/plain',4,'b','s',1,NULL),
+                  (app.current_wid(),'shared','second','text/plain',4,'b','s',1,'retained');
+           INSERT INTO app.attachment_objects VALUES(app.current_wid(),'private','key1',repeat('a',64)),
+               (app.current_wid(),'shared','key2',repeat('b',64));
+           INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase)
+             VALUES(app.current_wid(),'op','preview','b',1,'attachments'),
+                   (app.current_wid(),'legacy','previous','b',2,'done');
+           INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key,enqueue_at)
+             VALUES(app.current_wid(),'op','key1',1);
+           UPDATE app.bots SET status='deleted' WHERE id='b';").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(
+            tx.clean_attachment_page("op", "wrong", "", 1, &links)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tx.attachment_progress("op", "b").await.unwrap(),
+            AttachmentProgress::Pending
+        );
+        let cursor = tx
+            .clean_attachment_page("op", "b", "", 1, &links)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor, "private");
+        assert!(tx.attachment("private").await.unwrap().is_none());
+        tx.clean_attachment_page("op", "b", &cursor, 1, &links)
+            .await
+            .unwrap();
+        assert!(
+            tx.clean_attachment_page("op", "b", "", 2, &links)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(tx.attachment("shared").await.unwrap().is_some());
+        for _ in 0..2 {
+            assert_eq!(
+                tx.handoff_attachment_object("op", "b", "key1", &links)
+                    .await
+                    .unwrap(),
+                ObjectDisposition::Managed
+            );
+        }
+        assert_eq!(
+            tx.handoff_attachment_object("op", "b", "key2", &links)
+                .await
+                .unwrap(),
+            ObjectDisposition::Shared
+        );
+        assert_eq!(
+            tx.handoff_attachment_object("op", "b", "other", &links)
+                .await
+                .unwrap(),
+            ObjectDisposition::Unmanaged
+        );
+        tx.queue_deletions(now_ms()).await.unwrap();
+        tx.queue_deletions(now_ms()).await.unwrap();
+        let mut batch = tx.claim_due(DELETE, 4).await.unwrap();
+        assert_eq!(batch.len(), 1);
+        let a = batch.pop().unwrap();
+        tx.sending(&a).await.unwrap();
+        assert!(tx.reserve_attachment_delete(&a).await.unwrap());
+        tx.finish(&a, Outcome::Unknown).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.attachment_progress("op", "b").await.unwrap(),
+            AttachmentProgress::NeedsRetry
+        );
+        assert!(read.attachment_progress("op", "wrong").await.is_err());
+        drop(read);
+        let (other, _) = workspace(
+            sqlx::query_scalar("SELECT wid FROM control.workspace WHERE legacy_key='two'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            1,
+        );
+        other.claim(&db.other, &call()).await.unwrap();
+        assert!(
+            db.other
+                .read(&other)
+                .await
+                .unwrap()
+                .attachment_progress("op", "b")
+                .await
+                .is_err()
+        );
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        assert!(tx.stage_object("new", "key1", 1).await.is_err());
+        assert!(tx.confirm_object("new", "key1", "hash").await.is_err());
+        assert!(tx.attach_avatar_object("new", "key1").await.is_err());
+        tx.release_attachment_delete(&a).await.unwrap();
+        tx.deleted_object("key1").await.unwrap();
+        tx.reconcile(
+            &a.key,
+            a.attempt_id,
+            "attachments",
+            "404",
+            Decision::ConfirmedSent("oss-absent"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.handoff_attachment_object("legacy", "b", "key1", &links)
+                .await
+                .unwrap(),
+            ObjectDisposition::Managed
+        );
+        assert_eq!(
+            tx.attachment_progress("op", "b").await.unwrap(),
+            AttachmentProgress::Complete
+        );
+        assert_eq!(
+            tx.handoff_attachment_object("op", "b", "key1", &links)
+                .await
+                .unwrap(),
+            ObjectDisposition::Managed
+        );
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .attachment_progress("op", "b")
+                .await
+                .unwrap(),
+            AttachmentProgress::Complete
         );
     }
     isolated(run).await

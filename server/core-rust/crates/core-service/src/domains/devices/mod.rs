@@ -1,6 +1,7 @@
 mod dcp;
 mod directory;
 mod preview;
+mod review;
 mod upgrade;
 mod wake;
 use crate::http::{
@@ -41,7 +42,7 @@ use core_wire::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -60,8 +61,7 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/devices/phone", Timeout::Normal, || post(manage)),
     Route::new("/api/devices/binding", Timeout::Normal, || {
         get(binding).post(manage)
-    })
-    .write(),
+    }),
     Route::new("/api/devices/revoke", Timeout::Normal, || post(manage)),
     Route::new("/api/devices/rename", Timeout::Normal, || post(manage)),
     Route::new("/api/devices/delete", Timeout::Normal, || post(manage)),
@@ -83,6 +83,7 @@ pub const ROUTES: &[Route] = &[
 ];
 pub const JOBS: &[jobs::Job] = &[
     directory::JOB,
+    review::JOB,
     jobs::Job {
         name: "devices.recover",
         owner: jobs::Owner::Workspace,
@@ -133,31 +134,29 @@ pub struct Gateway {
 struct Connection {
     link: Link,
     stop: CancellationToken,
-    send: mpsc::Sender<Outbound>,
+    // Control frames share FIFO ordering with calls, never with CLI data.
+    send: mpsc::Sender<Message>,
+    cli_data: mpsc::Sender<Message>,
+    cli_done: watch::Sender<Option<Uuid>>,
+    ping: tokio::sync::Notify,
     live: Mutex<Live>,
     queue: tokio::sync::Mutex<()>,
-}
-enum Outbound {
-    Frame(Message),
-    CliDone(Uuid),
 }
 #[derive(Default)]
 struct Live {
     synced: bool,
     preview: bool,
     cli: bool,
+    cli_round: Option<Uuid>,
     phone_supported: bool,
     info: Option<Value>,
     telemetry: Option<Value>,
     history: Vec<f64>,
-    unknown: HashSet<String>,
     pending: HashMap<String, oneshot::Sender<Result<Value>>>,
 }
 impl Connection {
     fn frame(&self, v: Value) -> Result<()> {
-        self.send
-            .try_send(Outbound::Frame(message(v)))
-            .map_err(|_| CoreError::Busy)
+        self.send.try_send(message(v)).map_err(|_| CoreError::Busy)
     }
     fn ready(&self) -> bool {
         !self.stop.is_cancelled() && self.live.lock().is_ok_and(|l| l.synced)
@@ -203,12 +202,15 @@ impl Gateway {
         self.online(id)
     }
     pub fn cli_synced(&self, id: &str, socket: Uuid, round: Uuid) -> Result<()> {
-        self.connection(id)
+        let c = self
+            .connection(id)
             .filter(|c| c.link.socket == socket)
-            .ok_or(CoreError::Forbidden)?
-            .send
-            .try_send(Outbound::CliDone(round))
-            .map_err(|_| CoreError::Busy)
+            .ok_or(CoreError::Forbidden)?;
+        let live = c.live.lock().map_err(|_| CoreError::Internal)?;
+        if live.cli_round == Some(round) {
+            c.cli_done.send_replace(Some(round));
+        }
+        Ok(())
     }
     pub fn cli_send(&self, id: &str, socket: Uuid, frame: Message) -> Result<()> {
         let c = self
@@ -224,9 +226,7 @@ impl Gateway {
         } {
             return Err(CoreError::Invalid);
         }
-        c.send
-            .try_send(Outbound::Frame(frame))
-            .map_err(|_| CoreError::Busy)
+        c.cli_data.try_send(frame).map_err(|_| CoreError::Busy)
     }
 }
 fn message(v: Value) -> Message {
@@ -307,6 +307,27 @@ impl Request<'_> {
         self.call.check()?;
         self.app.store()?.write(self.ctx, self.fence).await
     }
+    async fn check_before_send(&self, attempt: &core_store::postgres::Attempt) -> Result<()> {
+        let store = self.app.store()?;
+        if let Err(e) = store
+            .validate(self.ctx, self.fence)
+            .await
+            .and_then(|()| self.call.check())
+        {
+            // Still before the first external poll. Never downgrade an
+            // already-fenced writer, and never guess after transport entry.
+            let mut tx = store.write(self.ctx, self.fence).await?;
+            let outcome = if attempt.kind == "device.directory" {
+                Outcome::RetryNotExecuted
+            } else {
+                Outcome::Failed
+            };
+            tx.finish(attempt, outcome).await?;
+            tx.commit().await?;
+            return Err(e);
+        }
+        Ok(())
+    }
     async fn auxiliary(&self, kind: &str, target: &str, op: Auxiliary) -> Result<Value> {
         let mut tx = self.write().await?;
         let operation = if kind == "device.collector" {
@@ -317,14 +338,12 @@ impl Request<'_> {
         let key = tx
             .device_intent(kind, &operation.to_string(), target)
             .await?;
-        tx.commit().await?;
-        let mut tx = self.write().await?;
+        tx.retire_device_effects(kind, target, &key).await?;
         let attempt = tx.device_claim(&key).await?;
-        tx.commit().await?;
-        let mut tx = self.write().await?;
+        self.call.check()?;
         tx.sending(&attempt).await?;
         tx.commit().await?;
-        self.app.store()?.validate(self.ctx, self.fence).await?;
+        self.check_before_send(&attempt).await?;
         let result = timeout_at(
             self.call.deadline,
             self.g
@@ -362,7 +381,7 @@ impl Request<'_> {
         let mut tx = self.write().await?;
         let reason = tx.revoke_device(&self.g.owner, id, input).await?;
         if reason.is_none() {
-            tx.mark_interrupted(Some(id), None, true, self.g.ports.runtime.as_ref())
+            tx.close_removed_device(&self.g.owner, id, self.g.ports.runtime.as_ref())
                 .await?;
         }
         tx.commit().await?;
@@ -425,12 +444,24 @@ async fn claim(
 async fn binding(
     State(app): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
-    Required(fence): Required<WriteFence>,
     Required(call): Required<Call>,
     LegacyQuery(q): LegacyQuery<DeviceQuery>,
 ) -> Reply {
     let g = app.service::<Gateway>()?;
     let login = g.ports.identity.owner(&ctx, &call).await?;
+    let id = text(Some(&q.id), 100)?;
+    let store = app.store()?;
+    let (snapshot, relink) = store
+        .read(&ctx)
+        .await?
+        .inspect_device_binding(&g.owner, &id, None, session(&ctx)?, &login)
+        .await?;
+    if !relink {
+        return Ok(ok(snapshot));
+    }
+    // Only the legacy machine rebind is a mutation. Revalidate inside
+    // device_binding under the workflow lock before publishing a change.
+    let fence = ctx.claim(store, &call).await?;
     Request {
         app: &app,
         ctx: &ctx,
@@ -438,7 +469,7 @@ async fn binding(
         call: &call,
         g: &g,
     }
-    .binding(&text(Some(&q.id), 100)?, None, &login)
+    .binding(&id, None, &login)
     .await
 }
 async fn manage(
@@ -552,6 +583,7 @@ async fn manage(
                     return Err(bad("请输入设备名称").into());
                 }
                 let mut tx = r.write().await?;
+                tx.lock_workflow().await?;
                 tx.rename_device(&device, &name).await?;
                 tx.commit().await?;
                 r.sync_now(&device).await;

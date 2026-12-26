@@ -23,6 +23,21 @@ fn reply(id: &str, online: bool, wakeable: bool, detail: &str) -> WakeResult {
 
 type Completion = Option<Result<WakeResult>>;
 pub(super) type Flights = Mutex<HashMap<(Uuid, String), watch::Receiver<Completion>>>;
+// The single-flight slot is process-local. Dropping a provider future
+// must also drop the map's receiver, even on shutdown or provider panic.
+struct Flight<'a> {
+    app: &'a AppState,
+    gateway: &'a Gateway,
+    key: &'a (Uuid, String),
+}
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.gateway.waking.lock() {
+            map.remove(self.key);
+        }
+        changed(self.app, self.key.0);
+    }
+}
 pub(super) fn changed(app: &AppState, wid: Uuid) {
     if let Ok(sync) = app.service::<crate::domains::sync_push::Sync>() {
         sync.streams.notify_change(wid)
@@ -206,6 +221,11 @@ impl Gateway {
                 // A short-lived caller must not abort the outbox settlement or
                 // cancel the wake for another caller waiting on this device.
                 tokio::spawn(async move {
+                    let flight = Flight {
+                        app: &app,
+                        gateway: &g,
+                        key: &key,
+                    };
                     changed(&app, key.0);
                     let call = Call {
                         deadline: limit,
@@ -219,11 +239,8 @@ impl Gateway {
                         g: &g,
                     };
                     let outcome = req.issue_wake(&operation, &key.1).await;
-                    if let Ok(mut map) = g.waking.lock() {
-                        map.remove(&key);
-                    }
+                    drop(flight);
                     sender.send_replace(Some(outcome));
-                    changed(&app, key.0);
                 });
                 rx
             }
@@ -308,16 +325,17 @@ impl Request<'_> {
                 tx.device_intent(KIND, operation, id).await?;
             }
         }
-        tx.commit().await?;
-        let mut tx = self.write().await?;
-        self.require_bound(&mut tx, id).await?;
+        if matches!(self.ctx.principal(), Principal::User(_)) {
+            tx.retire_device_effects(KIND, id, &key).await?;
+        }
+        let attempt = tx.device_claim(&key).await?;
+        self.call.check()?;
         if self.g.online(id) {
             return Ok(reply(id, true, true, "设备已在线"));
         }
-        let attempt = tx.device_claim(&key).await?;
         tx.sending(&attempt).await?;
         tx.commit().await?;
-        store.validate(self.ctx, self.fence).await?;
+        self.check_before_send(&attempt).await?;
         let revoked = store.revoked();
         let sent = tokio::select! {
             biased;
