@@ -16,15 +16,14 @@ use core_domain::{
             provider::{self, Transport},
             *,
         },
-        external_bots::net,
         todos::Pending,
         vault::VaultKey,
     },
 };
 use core_store::{
     Store, WriteTx,
-    domains::connectors::{HookAnswer, Services},
-    postgres::{Attempt, PgRead, PgWrite},
+    domains::connectors::{ConnectorPort, HookAnswer, Services},
+    postgres::Attempt,
 };
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
@@ -34,7 +33,7 @@ mod worker;
 pub use worker::JOBS;
 pub struct Connectors {
     pub config: Config,
-    pub port: Box<dyn Runtime<PgWrite, PgRead>>,
+    pub port: Box<dyn ConnectorPort>,
     pub transport: Box<dyn Transport>,
 }
 impl Connectors {
@@ -138,7 +137,6 @@ async fn write(
         .strip_prefix("/api/connectors/")
         .ok_or(CoreError::Invalid)?;
     if action == "save"
-        && !svc.config.allow_private
         && state
             .store()?
             .read(&ctx)
@@ -146,13 +144,13 @@ async fn write(
             .connector_needs_dns(data)
             .await?
     {
-        let url = connector_url(&data["url"], false)?;
-        let host = public_host(&url)?;
-        net::checked_dns(
-            timeout(Duration::from_secs(10), port.transport.resolve(&host))
-                .await
-                .map_err(|_| CoreError::Timeout)??,
-        )?;
+        let url = connector_url(&data["url"], svc.config.allow_private)?;
+        timeout(
+            Duration::from_secs(10),
+            connector_addresses(&*port.transport, &url, svc.config.allow_private),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout)??;
     }
     let mut refreshed = false;
     loop {

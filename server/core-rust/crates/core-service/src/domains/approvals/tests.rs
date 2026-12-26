@@ -453,6 +453,10 @@ async fn background_review_omits_history_and_recovers_without_replay() {
             stop: CancellationToken::new(),
         };
         let worker = JOBS.iter().find(|j| j.name == REVIEW).expect("job");
+        let stopped = run(jobs::Phase::Tick);
+        stopped.stop.cancel();
+        assert!((worker.run)(stopped).await.expect("stop").is_none());
+        assert_eq!(port.0.load(Ordering::SeqCst), 0);
         (worker.run)(run(jobs::Phase::Tick)).await.expect("tick");
         let history = send(
             &app,

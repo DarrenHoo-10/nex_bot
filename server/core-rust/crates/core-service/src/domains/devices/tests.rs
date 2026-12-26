@@ -520,6 +520,7 @@ async fn lost_ack_restart_and_late_receipt() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         db.seed(&store, &ctx, &f, CALL_PARENTS).await;
+        let empty = prepared(&store, &ctx, json!({})).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let pair = tx
             .pair_device(&owner(), "laptop", None, "windows", None, &[])
@@ -574,7 +575,7 @@ async fn lost_ack_restart_and_late_receipt() {
             failed: false,
         };
         assert!(
-            tx.accept_device_result(&link, &proof, json!({}), &fixture)
+            tx.accept_device_result(&link, &proof, &empty, &fixture)
                 .await
                 .is_err()
         );
@@ -583,7 +584,7 @@ async fn lost_ack_restart_and_late_receipt() {
         let receipt = DeviceReceipt {
             link: &fresh,
             proof: &proof,
-            result: &json!({}),
+            result: &empty,
             runtime: &fixture,
         };
         for _ in 0..2 {
@@ -609,7 +610,7 @@ async fn lost_ack_restart_and_late_receipt() {
             Err(CoreError::Conflict)
         );
         let mut tx = next.write(&ctx, &new).await.unwrap();
-        tx.accept_device_result(&fresh, &proof, json!({}), &fixture)
+        tx.accept_device_result(&fresh, &proof, &empty, &fixture)
             .await
             .unwrap();
         assert!(tx.device_claim(&key).await.is_err());
@@ -676,6 +677,7 @@ async fn loopback_call_and_read_only_preview() {
             store,
             s.clone(),
         )
+        .with_service(vault_key())
         .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
         .with_service(Gateway::new(owner(), ports));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -986,6 +988,7 @@ async fn wake_requires_owned_binding_and_never_replays_unknown() {
             store.clone(),
             s.clone(),
         )
+        .with_service(vault_key())
         .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
         .with_service(Gateway::new(
             owner(),
@@ -1158,6 +1161,7 @@ fn device_app(
         store.clone(),
         s.clone(),
     )
+    .with_service(vault_key())
     .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
     .with_service(Gateway::new(
         owner(),
@@ -1303,6 +1307,7 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         db.seed(&store, &ctx, &f, CALL_PARENTS).await;
+        let empty = prepared(&store, &ctx, json!({})).await;
         let machine = "a".repeat(64);
         let (fixture, old) = pending_call(&db, &store, &ctx, &f, &machine, "op").await;
         sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE boot IS NOT NULL").execute(&db.admin).await.unwrap();
@@ -1332,7 +1337,7 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
             failed: false,
         };
         assert_eq!(
-            tx.accept_device_result(&link, &proof, json!({}), &fixture)
+            tx.accept_device_result(&link, &proof, &empty, &fixture)
                 .await
                 .unwrap(),
             ReceiptStatus::Settled
@@ -1357,28 +1362,35 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
         );
         let fresh = attach(&mut tx, &machine).await;
         assert_eq!(
-            tx.accept_device_result(&fresh, &proof, json!({}), &fixture)
+            tx.accept_device_result(&fresh, &proof, &empty, &fixture)
                 .await
                 .unwrap(),
             ReceiptStatus::Duplicate
         );
         tx.commit().await.unwrap();
-        let masked = hash(r#"{"2":1,"10":2,"z":0}"#);
+        add_mask(&store, &ctx, &f, "redact").await;
+        let masked = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]"}"#);
         db.seed(&store,&ctx,&f,&format!("DELETE FROM app.device_dispatch WHERE id='op'; UPDATE app.device_calls SET wire_hash=NULL,result_hash='{masked}' WHERE id='op'")).await;
+        let result = prepared(
+            &store,
+            &ctx,
+            json!({"z":-0.0,"10":2,"2":1.0,"private":"redact"}),
+        )
+        .await;
+        let wrong = prepared(&store, &ctx, json!({"wrong":true})).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        let result = json!({"z":-0.0,"10":2,"2":1.0,"private":"redact"});
         let proof = ReceiptProof {
             wire_hash: &hash(r#"{"2":1,"10":2,"z":0,"private":"redact"}"#),
             ..proof
         };
         assert_eq!(
-            tx.accept_device_result(&fresh, &proof, result, &fixture)
+            tx.accept_device_result(&fresh, &proof, &result, &fixture)
                 .await
                 .unwrap(),
             ReceiptStatus::Duplicate
         );
         assert!(
-            tx.accept_device_result(&fresh, &proof, json!({"wrong":true}), &fixture)
+            tx.accept_device_result(&fresh, &proof, &wrong, &fixture)
                 .await
                 .is_err()
         );
@@ -1396,6 +1408,7 @@ async fn imported_unissued_or_cancelled_calls_only_record_late_receipts() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         db.seed(&store, &ctx, &f, CALL_PARENTS).await;
+        let empty = prepared(&store, &ctx, json!({})).await;
         for (status, machine) in [("queued", "1"), ("cancelled", "2")] {
             let (fixture, link) =
                 pending_call(&db, &store, &ctx, &f, &machine.repeat(64), status).await;
@@ -1424,7 +1437,7 @@ async fn imported_unissued_or_cancelled_calls_only_record_late_receipts() {
                         digest: "wrong",
                         ..proof
                     },
-                    json!({}),
+                    &empty,
                     &fixture
                 )
                 .await,
@@ -1432,7 +1445,7 @@ async fn imported_unissued_or_cancelled_calls_only_record_late_receipts() {
             ));
             for _ in 0..2 {
                 assert_eq!(
-                    tx.accept_device_result(&link, &proof, json!({}), &fixture)
+                    tx.accept_device_result(&link, &proof, &empty, &fixture)
                         .await
                         .unwrap(),
                     ReceiptStatus::Duplicate
@@ -1469,6 +1482,7 @@ async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        let empty = prepared(&store, &ctx, json!({})).await;
         db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "late").await;
         let (_, other) = pending_call(&db, &store, &ctx, &f, &"c".repeat(64), "close").await;
@@ -1536,7 +1550,7 @@ async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
         };
         for _ in 0..2 {
             assert_eq!(
-                tx.accept_device_result(&other, &proof, json!({}), &fixture)
+                tx.accept_device_result(&other, &proof, &empty, &fixture)
                     .await
                     .unwrap(),
                 ReceiptStatus::Duplicate
@@ -1566,7 +1580,7 @@ async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
             ..proof
         };
         assert!(matches!(
-            tx.accept_device_result(&other, &proof, json!({}), &fixture)
+            tx.accept_device_result(&other, &proof, &empty, &fixture)
                 .await,
             Err(CoreError::Forbidden)
         ));
@@ -1577,7 +1591,7 @@ async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
                     digest: "different",
                     ..proof
                 },
-                json!({}),
+                &empty,
                 &fixture
             )
             .await,
@@ -1585,7 +1599,7 @@ async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
         ));
         for status in [ReceiptStatus::Settled, ReceiptStatus::Duplicate] {
             assert_eq!(
-                tx.accept_device_result(&link, &proof, json!({}), &fixture)
+                tx.accept_device_result(&link, &proof, &empty, &fixture)
                     .await
                     .unwrap(),
                 status
@@ -2060,6 +2074,9 @@ async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
     node
 }
 
+#[path = "result_tests.rs"]
+mod result_tests;
+use result_tests::{add_mask, prepared, vault_key};
 #[path = "batch_tests.rs"]
 mod batch_tests;
 #[path = "reconnect_tests.rs"]

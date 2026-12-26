@@ -11,7 +11,7 @@ use core_wire::{
     internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
     public::RouteId,
 };
-struct Owner(Uuid);
+struct Owner(Uuid, Principal, bool);
 impl GrantVerifier for Owner {
     async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
         Ok(req.grant(
@@ -19,10 +19,10 @@ impl GrantVerifier for Owner {
                 wid: self.0,
                 target: Target::Workspace,
             },
-            Principal::User("local-owner".into()),
+            self.1.clone(),
             Default::default(),
             1,
-            Some(Session {
+            self.2.then_some(Session {
                 id: "owner".into(),
                 version: 1,
             }),
@@ -30,20 +30,25 @@ impl GrantVerifier for Owner {
     }
 }
 async fn context(wid: Uuid) -> WorkspaceContext {
+    principal(wid, Principal::User("local-owner".into()), true)
+        .await
+        .expect("owner")
+}
+async fn principal(wid: Uuid, actor: Principal, session: bool) -> Result<WorkspaceContext> {
     let raw = serde_json::to_vec(&RouteEnvelope {
         version: ROUTE_VERSION,
         wid,
         target: Target::Workspace,
         route: "POST /fixture".into(),
-        session_id: Some("owner".into()),
-        session_version: Some(1),
+        session_id: session.then(|| "owner".into()),
+        session_version: session.then_some(1),
         cut_epoch: 1,
         request_id: Uuid::new_v4(),
         deadline: i64::MAX,
         nonce: "test".into(),
     })
     .expect("request");
-    Owner(wid)
+    Owner(wid, actor, session)
         .check(
             SignedEnvelope {
                 raw: &raw,
@@ -54,7 +59,6 @@ async fn context(wid: Uuid) -> WorkspaceContext {
             &call(),
         )
         .await
-        .expect("authorized")
 }
 const SEED:&str="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');

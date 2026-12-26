@@ -167,7 +167,7 @@ impl Hub {
     }
     pub(super) async fn cleanup_abandoned(&self, devices: &[String]) -> Result<()> {
         let job = &self.0.job;
-        let mut tx = self.write(job, &self.call()).await?;
+        let mut tx = self.write_workflow(job, &self.call()).await?;
         let items = tx.cli_abandoned(devices).await?;
         tx.commit().await?;
         for (op, key) in items {

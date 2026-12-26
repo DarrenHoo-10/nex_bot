@@ -6,6 +6,7 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 mod history;
+pub use history::PreparedHistory;
 use uuid::Uuid;
 
 fn device_busy() -> CoreError {
@@ -163,8 +164,9 @@ impl PgWrite {
         }
         Ok(())
     }
+    /// Pin the device and link only. Queue and operation writers must
+    /// acquire the workflow lock before taking these shared row locks.
     pub async fn cli_connected(&mut self, device: &str, socket: Uuid) -> Result<()> {
-        self.lock_workflow().await?;
         if !self.cli_pin_device(device, socket).await? {
             return Err(CoreError::Busy);
         }
@@ -176,7 +178,10 @@ impl PgWrite {
         for (id, reason) in missing {
             // missing_local_record is a negative lookup, not proof that no
             // side effect occurred. Keep the anti-replay record for late replies.
-            let updated=sqlx::query("UPDATE app.cli_agent_ops SET error_code=$3 WHERE wid=app.current_wid() AND device_id=$1 AND id=$2 AND status='unknown'")
+            let updated=sqlx::query("UPDATE app.cli_agent_ops SET error_code=$3,
+                missing_socket=CASE WHEN $3='missing_local_record' THEN
+                    (SELECT socket FROM app.cli_links WHERE wid=app.current_wid() AND device_id=$1) END
+                WHERE wid=app.current_wid() AND device_id=$1 AND id=$2 AND status='unknown'")
                 .bind(device).bind(id).bind(reason).execute(self.connection()).await.map_err(db_error)?;
             if updated.rows_affected() == 1 {
                 self.cli_mark_uncertain(id, Some(reason)).await?;
@@ -260,6 +265,7 @@ mod environment;
 mod handoff;
 mod nex;
 pub use nex::{NexApproval, NexSession};
+mod change_recovery;
 mod lifecycle;
 mod ops;
 mod overview;

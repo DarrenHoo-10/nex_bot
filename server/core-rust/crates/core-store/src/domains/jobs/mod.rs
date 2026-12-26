@@ -28,7 +28,10 @@ fn selection(scope: &'static str, tail: &'static str) -> String {
     format!("{facts}\n{tail}")
 }
 fn page_query() -> String {
-    selection("AND j.bot_id=$2 AND ($3::text IS NULL OR EXISTS(SELECT FROM app.agent_topic_children ch
+    // activity is the greatest of these timestamps and the latest task/report.
+    // Narrow historical ranges before probing those two tables for each job.
+    selection("AND j.bot_id=$2 AND j.created_at<$7 AND (j.progress_at IS NULL OR j.progress_at<$7)
+        AND (j.stopped_at IS NULL OR j.stopped_at<$7) AND ($3::text IS NULL OR EXISTS(SELECT FROM app.agent_topic_children ch
         WHERE ch.wid=j.wid AND ch.root_conversation_id=$3 AND ch.conversation_id=j.conversation_id))",
         "SELECT to_jsonb(j)-'wid' FROM jobs j WHERE NOT hidden AND ($4='all' OR history=($4='history'))
         AND ($5='' OR CASE WHEN stage='queued' AND task_id=ANY($10::text[]) THEN 'running' ELSE stage END=$5) AND activity>=$6 AND activity<$7

@@ -32,23 +32,48 @@ use tokio::{
 };
 
 pub const ROUTES: &[Route] = &[Route::new(PATH, Timeout::Stream, || get(open)).write()];
-pub const JOBS: &[jobs::Job] = &[jobs::Job {
-    name: "dictation.warm",
-    owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Every(Duration::from_secs(60)),
-    stop: jobs::Stop::Cancel,
-    run: |run| {
-        Box::pin(async move {
-            let service = run.state.service::<Dictation>()?;
-            if let Some(p) = &service.provider {
-                timeout(HANDSHAKE, p.warmup())
-                    .await
-                    .map_err(|_| CoreError::Timeout)??;
-            }
-            Ok(None)
-        })
+pub const JOBS: &[jobs::Job] = &[
+    jobs::Job {
+        name: "dictation.warm",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Every(Duration::from_secs(60)),
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                let service = run.state.service::<Dictation>()?;
+                if let Some(p) = &service.provider {
+                    timeout(HANDSHAKE, p.warmup())
+                        .await
+                        .map_err(|_| CoreError::Timeout)??;
+                }
+                Ok(None)
+            })
+        },
     },
-}];
+    jobs::Job {
+        name: "dictation.recover",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Due,
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                let more = tx
+                    .recover_delivery_page(core_store::domains::sync_push::DeliveryQueue::Dictation)
+                    .await?;
+                tx.commit().await?;
+                Ok(Some(
+                    Instant::now()
+                        + if more {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(15)
+                        },
+                ))
+            })
+        },
+    },
+];
 
 pub struct Dictation {
     pub permits: Permits,

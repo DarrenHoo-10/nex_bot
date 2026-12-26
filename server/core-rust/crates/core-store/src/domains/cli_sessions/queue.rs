@@ -133,6 +133,10 @@ impl<M> PgTx<M> {
             .await
             .map_err(db_error)?;
         let mut view = json!({"workbenchId":wb,"sessionKey":k,"paused":p!=0,"entries":rows.into_iter().map(|r|entry(r,cipher)).collect::<Result<Vec<_>>>()?});
+        let changes = self.cli_unresolved_changes(&wb).await?;
+        if !changes.is_empty() {
+            view["unresolvedChanges"] = Value::Array(changes);
+        }
         if let Some(r) = reason.filter(|s| !s.starts_with("uncertain")) {
             view["pauseReason"] = json!(r)
         }
@@ -569,6 +573,9 @@ impl PgWrite {
     ) -> Result<Value> {
         self.lock_workflow().await?;
         if action == "queue/resume" {
+            if data.get("closeUnknownOpId").is_some() {
+                return self.cli_close_unknown_change(data, cipher).await;
+            }
             let key = field(data, "key")?;
             let session:String=sqlx::query_scalar("UPDATE app.cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND (session_key=$1 OR workbench_id=$1) AND pause_reason IS DISTINCT FROM 'switching' RETURNING session_key")
  .bind(key).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Conflict)?;

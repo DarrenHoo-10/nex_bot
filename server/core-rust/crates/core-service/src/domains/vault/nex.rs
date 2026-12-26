@@ -73,6 +73,9 @@ fn summary(item: &Value, detail: bool) -> Result<String> {
     })
 }
 fn response(op: Secret, item: Value) -> Result<Reply> {
+    if op == Secret::Delete && item["scene"].is_null() {
+        return Ok(reply(Some("已完成".into()), Some(json!({"item":item}))));
+    }
     let scene = string(&item, "scene")?;
     if matches!(op, Secret::Request | Secret::Reveal) {
         let id = string(&item, "requestId")?;
@@ -102,16 +105,10 @@ impl NexSecrets {
         ctx: &WorkspaceContext,
         req: &Request<'_>,
         rid: &str,
+        until: Instant,
         call: &Call,
     ) -> Result<Reply> {
-        let ms = req.args["timeoutMs"]
-            .as_f64()
-            .unwrap_or(540000.)
-            .round()
-            .clamp(1000., 540000.) as u64;
-        let end = call
-            .deadline
-            .min(Instant::now() + Duration::from_millis(ms));
+        let end = call.deadline.min(until);
         let mut notices = self.store.subscribe();
         loop {
             let card=async{
@@ -183,7 +180,7 @@ impl NexSecrets {
         match out {
             Outcome::Material(data) => Ok(reply(None, Some(data))),
             Outcome::Saved(v) => response(op, v),
-            Outcome::Waiting(id) => self.wait(ctx, req, &id, call).await,
+            Outcome::Waiting(id, until) => self.wait(ctx, req, &id, until, call).await,
             Outcome::Ack => Ok(reply(None, None)),
             Outcome::Replay(_) => Err(CoreError::Internal),
         }
@@ -422,6 +419,55 @@ mod tests {
                 cli.execute(&ctx, &live, &req, "delete", &call()).await,
                 Err(CoreError::Conflict)
             ));
+            let del = frame("delete", "confirmed", json!({"id":id,"version":2}));
+            let mut del_req = Request::parse("dev", &del).expect("request");
+            del_req
+                .confirm(&ctx, &live, "confirmed", &cli, &Confirm, &call())
+                .await
+                .expect("approve deletion");
+            cli.execute(&ctx, &live, &del_req, "confirmed", &call())
+                .await
+                .expect("delete");
+            let replayed = cli
+                .replay(&ctx, &live, &del_req, "confirmed", &call())
+                .await
+                .expect("lost response")
+                .data
+                .expect("metadata");
+            let item = &replayed["item"];
+            assert_eq!(item["id"], *id);
+            assert_eq!(item["version"], 3);
+            assert!(item["deletedAt"].is_i64());
+            assert_eq!(item.as_object().expect("metadata only").len(), 3);
+            db.seed(&cli.store,&ctx,&f,"UPDATE app.vault_items SET deleted_at=NULL,version=version+1 WHERE wid=app.current_wid()").await;
+            assert!(matches!(
+                cli.replay(&ctx, &live, &del_req, "confirmed", &call())
+                    .await,
+                Err(CoreError::Conflict)
+            ));
+
+            let timed = frame(
+                "request",
+                "timed",
+                json!({"scene":"Waiting","fields":fields,"wait":true,"timeoutMs":1000}),
+            );
+            let timed_req = Request::parse("dev", &timed).expect("request");
+            let mut tx = cli.store.write(&ctx, &f).await.expect("issue");
+            tx.nex_vault_write(&cli.key, &live, &timed_req, "timed")
+                .await
+                .expect("timed");
+            tx.commit().await.expect("issued");
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            let started = Instant::now();
+            let result = cli.replay(&ctx, &live, &timed_req, "timed", &call()).await;
+            assert_eq!(result.err(), Some(vault::error(408, "等待用户填写超时")));
+            assert!(started.elapsed() < Duration::from_millis(950));
+            assert_eq!(
+                cli.replay(&ctx, &live, &timed_req, "timed", &call())
+                    .await
+                    .err(),
+                Some(vault::error(408, "等待用户填写超时"))
+            );
             let mut tx = cli.store.write(&ctx, &f).await.expect("fill");
             let fill = frame(
                 "request",
@@ -429,13 +475,26 @@ mod tests {
                 json!({"scene":"Second","fields":fields,"wait":true}),
             );
             let request = Request::parse("dev", &fill).expect("request");
-            let Outcome::Waiting(rid) = tx
+            let Outcome::Waiting(rid, _) = tx
                 .nex_vault_write(&cli.key, &live, &request, "fill")
                 .await
                 .expect("issue")
             else {
                 panic!("wait")
             };
+            tx.commit().await.expect("pending");
+            let outcome = cli
+                .store
+                .read(&ctx)
+                .await
+                .expect("read")
+                .nex_vault_replay(&live, &request, "fill")
+                .await
+                .expect("same wait");
+            assert!(
+                matches!(outcome,Outcome::Waiting(ref id,until) if *id==rid && until>Instant::now())
+            );
+            let mut tx = cli.store.write(&ctx, &f).await.expect("fill");
             tx.vault_decide(
                 &cli.key,
                 &rid,

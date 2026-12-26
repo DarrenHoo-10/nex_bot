@@ -214,7 +214,7 @@ impl Hub {
         let change = format!("switch:{source}");
         let _producer;
         if matches!(mode.as_str(), "native" | "handoff") || plan["provisional"] == key {
-            let mut tx = self.write(ctx, call).await?;
+            let mut tx = self.write_workflow(ctx, call).await?;
             tx.cli_connected(d, socket).await?;
             _producer = self
                 .guard_boards(
@@ -241,7 +241,7 @@ impl Hub {
             }
             plan["stoppedKey"] = json!(key);
         }
-        let mut tx = self.write(ctx, call).await?;
+        let mut tx = self.write_workflow(ctx, call).await?;
         tx.cli_connected(d, socket).await?;
         tx.cli_release_boards(&change).await?;
         let v = tx.cli_switch(&plan, &self.0.cipher).await?;
@@ -257,7 +257,7 @@ impl Hub {
         mut args: Value,
         call: &Call,
     ) -> Result<Value> {
-        let mut tx = self.write(ctx, call).await?;
+        let mut tx = self.write_workflow(ctx, call).await?;
         let board = if let Some(board) = tx.cli_resolve_board(key).await? {
             board
         } else {
@@ -284,7 +284,7 @@ impl Hub {
         let result = self.op(ctx, source, d, "continue", args, call).await?;
         let new = string(&result, "key")?;
         if current != new {
-            let mut tx = self.write(ctx, call).await?;
+            let mut tx = self.write_workflow(ctx, call).await?;
             tx.cli_continue_board(
                 id,
                 board["version"].as_i64().ok_or(CoreError::Conflict)?,

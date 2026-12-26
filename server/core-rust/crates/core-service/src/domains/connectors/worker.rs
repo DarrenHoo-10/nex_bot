@@ -33,6 +33,9 @@ pub const JOBS: &[jobs::Job] = &[
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 tx.lock_workflow().await?;
                 tx.recover_effects().await?;
+                if run.stop.is_cancelled() {
+                    return Ok(None);
+                }
                 let tasks = tx.claim_due(WORK, 4).await?;
                 let full = tasks.len() == 4;
                 tx.commit().await?;
@@ -133,6 +136,9 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
     let key = run.state.service::<VaultKey>()?;
     let svc = port.services(&key);
     let mut tx = store.write(&run.context, &run.fence).await?;
+    if run.stop.is_cancelled() {
+        return Ok(());
+    }
     let task = tx.start_connector(&svc, &a).await?;
     tx.commit().await?;
     let Some(task) = task else { return Ok(()) };

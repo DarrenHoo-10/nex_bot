@@ -61,6 +61,7 @@ async fn isolated_reconnect_duplicate_and_cross_workspace() {
         )
         .await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
         assert_eq!(tx.cli_connected("d", a).await, Err(CoreError::Busy));
         assert_eq!(tx.cli_connected("d", b).await, Err(CoreError::Busy));
         assert_eq!(tx.cli_link("d", a).await, Err(CoreError::Busy));

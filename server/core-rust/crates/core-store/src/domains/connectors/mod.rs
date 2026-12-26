@@ -26,7 +26,43 @@ pub use monitors::HookAnswer;
 mod oauth;
 mod work;
 pub use work::ConnectorResult;
-type Port = dyn Runtime<PgWrite, PgRead>;
+/// The sender and API use both kinds of transaction. Only writes may
+/// lock the identity projection; read checks share the caller's snapshot.
+pub trait ConnectorPort: Runtime<PgWrite> + SessionCheck<PgRead> {}
+impl<T: Runtime<PgWrite> + SessionCheck<PgRead>> ConnectorPort for T {}
+type Port = dyn ConnectorPort;
+impl SessionCheck<PgRead> for Services<'_> {
+    fn check_session<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        id: &'a str,
+        version: i64,
+    ) -> core_domain::domains::todos::Pending<'a, bool> {
+        self.port.check_session(tx, id, version)
+    }
+}
+impl SessionCheck<PgWrite> for Services<'_> {
+    fn check_session<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        version: i64,
+    ) -> core_domain::domains::todos::Pending<'a, bool> {
+        self.port.session(tx, id, version)
+    }
+}
+impl<T: crate::domains::identity::ConnectorEvents> SessionCheck<PgRead>
+    for crate::domains::identity::ConnectorLinks<T>
+{
+    fn check_session<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        id: &'a str,
+        version: i64,
+    ) -> core_domain::domains::todos::Pending<'a, bool> {
+        Box::pin(tx.check_projection(id, version, false))
+    }
+}
 pub struct Services<'a> {
     pub port: &'a Port,
     pub key: &'a VaultKey,

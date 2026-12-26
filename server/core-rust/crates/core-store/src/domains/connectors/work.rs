@@ -220,7 +220,7 @@ impl<M: Send> PgTx<M> {
 }
 impl<M: Send> PgTx<M>
 where
-    Port: SessionCheck<PgTx<M>>,
+    for<'a> Services<'a>: SessionCheck<PgTx<M>>,
 {
     pub(super) async fn valid_work(
         &mut self,
@@ -239,8 +239,7 @@ where
         }
         if let Some(session) = r["session_id"].as_str()
             && !svc
-                .port
-                .session(self, session, num(r, "session_version")?)
+                .check_session(self, session, num(r, "session_version")?)
                 .await?
         {
             return Ok(false);
@@ -250,7 +249,7 @@ where
  AND (target IS NULL OR EXISTS(SELECT FROM app.personal_connectors c WHERE c.wid=o.wid AND c.id=o.target AND c.version=o.target_version AND c.provider=o.provider))")
  .bind(wid).bind(target).bind(get(r,"provider")?).bind(now).bind(if op=="device_begin"{"pending"}else{"exchanging"}).fetch_optional(self.connection()).await.map_err(db_error)?;
             return match state {
-                Some((session, ver)) => svc.port.session(self, &session, ver).await,
+                Some((session, ver)) => svc.check_session(self, &session, ver).await,
                 None => Ok(false),
             };
         }
@@ -431,10 +430,14 @@ impl PgWrite {
             Completion::Value(v) if op == "revoke" => v,
             Completion::Value(v) if op == "refresh" => {
                 let enc = svc.key.encrypt_json(&v["credential"])?;
-                let n=sqlx::query("UPDATE app.personal_connectors SET credential=$4,error=NULL WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$5")
- .bind(wid).bind(target).bind(version).bind(enc).bind(p).execute(self.connection()).await.map_err(db_error)?;
+                let refreshed = (p == "github").then(|| sha(&enc));
+                let n=sqlx::query("UPDATE app.personal_connectors SET credential=$4,error=NULL,scan_stamp=$6,scan_refreshed=$6::text IS NOT NULL,scan_retry_at=NULL WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$5")
+ .bind(wid).bind(target).bind(version).bind(enc).bind(p).bind(refreshed).execute(self.connection()).await.map_err(db_error)?;
                 if n.rows_affected() != 1 {
                     return Err(CoreError::Conflict);
+                }
+                if p == "github" {
+                    self.notify_on_commit(TICK);
                 }
                 json!({"ok":true})
             }
@@ -483,6 +486,27 @@ impl PgWrite {
                     Completion::Denied => GMAIL_AUTH,
                     _ => failure(p),
                 };
+                // A scan's first denial schedules one shared refresh in
+                // the next tick. Registration itself performs no external I/O.
+                if denied && op == "scan" && p == "github" {
+                    let args: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)
+                        .map_err(|_| CoreError::Internal)?;
+                    let cid = get(&args, "connector")?;
+                    let row = self.connector(cid).await?;
+                    if args["refreshed"] != true && refreshable(p, &secret(svc, &row, now)?) {
+                        sqlx::query("UPDATE app.personal_connectors SET scan_stamp=$3,scan_refreshed=false
+                            WHERE wid=$1 AND id=$2 AND (scan_stamp IS DISTINCT FROM $3 OR scan_refreshed)")
+                            .bind(wid).bind(cid).bind(get(&r,"stamp")?).execute(self.connection()).await.map_err(db_error)?;
+                        self.notify_on_commit(TICK);
+                        return self
+                            .end_work(a, &json!({"refreshRequired":true}), Outcome::Failed)
+                            .await;
+                    }
+                }
+                if op == "refresh" && p == "github" && !denied {
+                    sqlx::query("UPDATE app.personal_connectors SET scan_retry_at=$3 WHERE wid=$1 AND id=$2")
+                        .bind(wid).bind(target).bind(now+60000).execute(self.connection()).await.map_err(db_error)?;
+                }
                 if op == "revoke" {
                     warning(p)
                 } else if auth(op) {

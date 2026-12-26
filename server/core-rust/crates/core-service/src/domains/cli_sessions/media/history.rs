@@ -48,18 +48,19 @@ fn rewrite(item: &mut Value, mut resolve: impl FnMut(&str) -> String) {
 
 enum HistoryTx<'a> {
     Page(&'a PgStore, &'a WorkspaceContext, &'a Call),
-    Sync(&'a mut PgWrite),
+    Sync(&'a Hub, Uuid),
 }
 
 impl Hub {
-    /// Called after socket validation, before paste binding, caching and broadcast.
-    /// The same transaction owns both the locator and its transcript item.
-    pub async fn resolve_history_images(
-        tx: &mut PgWrite,
+    /// Each locator batch is idempotent and committed before the item can
+    /// reference it. Revalidate the generation on each short transaction.
+    pub(in super::super) async fn resolve_history_images(
+        &self,
         key: &str,
+        socket: Uuid,
         frame: &mut Value,
     ) -> Result<()> {
-        Self::map_images(HistoryTx::Sync(tx), key, frame).await
+        Self::map_images(HistoryTx::Sync(self, socket), key, frame).await
     }
     /// Older pages can contain locators absent from the latest device sync.
     /// Read first and take a short write transaction only on a miss.
@@ -117,7 +118,17 @@ impl Hub {
                         rows
                     }
                 }
-                HistoryTx::Sync(tx) => tx.cli_locators(key, batch).await?,
+                HistoryTx::Sync(hub, socket) => {
+                    let (device, _) = split(key)?;
+                    let mut tx = hub.write(&hub.0.job, &hub.call()).await?;
+                    tx.cli_connected(device, *socket).await?;
+                    let rows = tx.cli_locators(key, batch).await?;
+                    if !hub.current(device, *socket) {
+                        return Err(CoreError::Busy);
+                    }
+                    tx.commit().await?;
+                    rows
+                }
             };
             for (item, locator, id) in resolved {
                 paths

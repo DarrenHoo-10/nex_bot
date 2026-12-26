@@ -287,9 +287,12 @@ impl Hub {
     async fn write(&self, ctx: &WorkspaceContext, call: &Call) -> Result<PgWrite> {
         self.check(ctx)?;
         let fence = ctx.claim(&self.0.store, call).await?;
-        // Every CLI mutation enters the workflow queue before taking a
-        // device, workbench, operation or outbox row lock. GETs use PgRead.
-        let mut tx = self.0.store.write(ctx, &fence).await?;
+        self.0.store.write(ctx, &fence).await
+    }
+    // Queue, operation and workbench writers serialize before any row lock.
+    // Transcript batches pin their socket and session independently.
+    async fn write_workflow(&self, ctx: &WorkspaceContext, call: &Call) -> Result<PgWrite> {
+        let mut tx = self.write(ctx, call).await?;
         tx.lock_workflow().await?;
         Ok(tx)
     }
@@ -525,39 +528,47 @@ impl Hub {
         let until = call
             .deadline
             .min(Instant::now() + Duration::from_millis(timeout as u64));
+        let mut backoff = Duration::from_millis(20);
+        let mut retry = false;
         loop {
             tokio::select! {
-            _=call.cancel.cancelled()=>return Err(CoreError::UnknownEffect),
-            _=tokio::time::sleep_until(until)=>return Err(CoreError::UnknownEffect),
-            _=notify.changed()=>{}
+                _ = call.cancel.cancelled() => return Err(CoreError::UnknownEffect),
+                _ = tokio::time::sleep_until(until) => return Err(CoreError::UnknownEffect),
+                _ = tokio::time::sleep(backoff), if retry => {},
+                _ = notify.changed(), if !retry => {},
             }
             if !self.current(device, socket) {
                 return Err(CoreError::UnknownEffect);
             }
-            match self
-                .0
-                .store
-                .read(ctx)
-                .await?
-                .cli_receipt_by_op(id, &self.0.cipher)
-                .await
-            {
-                Ok(Some(v)) => return Ok(v),
-                Err(CoreError::UnknownEffect) => {
-                    if self
-                        .0
-                        .store
-                        .read(ctx)
-                        .await?
-                        .cli_op_status(id)
-                        .await?
-                        .as_deref()
-                        != Some("sent")
+            let lookup = async {
+                let mut read = self.0.store.read(ctx).await?;
+                match read.cli_receipt_by_op(id, &self.0.cipher).await {
+                    Err(CoreError::UnknownEffect)
+                        if read.cli_op_status(id).await?.as_deref() == Some("sent") =>
                     {
-                        return Err(CoreError::UnknownEffect);
+                        Ok(None)
                     }
+                    result => result,
                 }
-                Ok(None) => return Err(CoreError::NotFound),
+            };
+            // Admission already happened. A failed observation cannot turn it
+            // into a rejection, and retrying the read must not require a new
+            // device event. Keep the original deadline even on pool pressure.
+            let result = tokio::select! {
+                _ = call.cancel.cancelled() => return Err(CoreError::UnknownEffect),
+                _ = tokio::time::sleep_until(until) => return Err(CoreError::UnknownEffect),
+                result = lookup => result,
+            };
+            match result {
+                Ok(Some(v)) => return Ok(v),
+                Ok(None) => {
+                    retry = false;
+                    backoff = Duration::from_millis(20);
+                }
+                Err(CoreError::Busy | CoreError::Timeout | CoreError::Internal) => {
+                    retry = true;
+                    backoff = (backoff * 2).min(Duration::from_millis(500));
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -801,7 +812,7 @@ impl Hub {
                     .map(str::to_owned),
             )
         };
-        let mut tx = self.write(&self.0.job, &self.call()).await?;
+        let mut tx = self.write_workflow(&self.0.job, &self.call()).await?;
         if let Some(mut op) = tx
             .cli_claim(key, socket, via.as_deref(), &self.0.cipher)
             .await?

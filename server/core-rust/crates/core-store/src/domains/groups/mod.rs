@@ -111,23 +111,55 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgRead {
+    async fn group_file_room(
+        &mut self,
+        port: &dyn Reader<Self>,
+        group: &str,
+    ) -> Result<(Room, i64)> {
+        let bot = match self.context().principal() {
+            Principal::ExternalBot(bot) => Some(bot.clone()),
+            Principal::User(id) if id == "local-owner" => {
+                self.context().session().ok_or(CoreError::Unauthorized)?;
+                None
+            }
+            _ => return Err(error(403, "群聊不属于此账号")),
+        };
+        let group = text(&json!(group), 100)?.to_owned();
+        let room = match self.load_room(port, &group, false).await {
+            Err(e) if bot.is_some() && e == error(404, GROUP_MISSING) => {
+                return Err(CoreError::Forbidden);
+            }
+            result => result?,
+        };
+        let joined = match bot {
+            Some(bot) => {
+                room.member(&bot)
+                    .filter(|m| m.bot.external)
+                    .ok_or(CoreError::Forbidden)?
+                    .joined
+            }
+            None => 0,
+        };
+        Ok((room, joined))
+    }
+    pub(in crate::domains) async fn check_group_upload(
+        &mut self,
+        port: &dyn Reader<Self>,
+        group: &str,
+    ) -> Result<()> {
+        let (room, _) = self.group_file_room(port, group).await?;
+        if room.archived() {
+            return Err(error(409, "群已归档"));
+        }
+        Ok(())
+    }
     pub async fn group_file_snapshot(
         &mut self,
         port: &dyn Reader<Self>,
         group: &str,
         file: &str,
     ) -> Result<SealedFile> {
-        let room = self.load_room(port, group, false).await?;
-        let joined = match self.context().principal() {
-            Principal::ExternalBot(bot) => {
-                room.member(bot)
-                    .filter(|m| m.bot.external)
-                    .ok_or(CoreError::Forbidden)?
-                    .joined
-            }
-            Principal::User(id) if id == "local-owner" && self.context().session().is_some() => 0,
-            _ => return Err(CoreError::Forbidden),
-        };
+        let (room, joined) = self.group_file_room(port, group).await?;
         let file = text(&json!(file), 100)?.to_string();
         self.sealed_group_file(&room, &file, joined).await
     }

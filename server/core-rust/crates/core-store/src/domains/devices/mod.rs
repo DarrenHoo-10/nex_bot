@@ -1,4 +1,6 @@
 mod calls;
+mod masks;
+pub use masks::{DeviceMasks, PreparedDeviceResult};
 mod results;
 pub use results::{DeviceReceipt, DeviceUnknown, UpgradeProgress, UpgradeReconnect};
 const DEVICE_STALE_GRANTS: &str = "UPDATE app.device_grants SET status='stale' WHERE wid=$1 AND device_id=$2 AND status='active' AND local_policy_version<>$3";

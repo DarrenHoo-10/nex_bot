@@ -63,7 +63,7 @@ use core_domain::domains::connectors::provider;
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Mock(AtomicUsize);
 impl<M: Send> SessionCheck<crate::postgres::PgTx<M>> for Mock {
-    fn session<'a>(
+    fn check_session<'a>(
         &'a self,
         _: &'a mut crate::postgres::PgTx<M>,
         id: &'a str,
@@ -72,7 +72,10 @@ impl<M: Send> SessionCheck<crate::postgres::PgTx<M>> for Mock {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
 }
-impl Runtime<PgWrite, PgRead> for Mock {
+impl Runtime<PgWrite> for Mock {
+    fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
+        self.check_session(tx, id, version)
+    }
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
             match change {
@@ -987,6 +990,39 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
                 Err(invalid(GH_REFRESH_UNKNOWN))
             );
         }
+        let mut tx = store.write(&ctx, &f).await.expect("retry");
+        let Answer::Refresh(ticket) = tx
+            .connector_command(&svc, "test", &item)
+            .await
+            .expect("explicit retry")
+        else {
+            panic!("missing refresh")
+        };
+        let a = tx.claim_due(WORK, 1).await.expect("claim").remove(0);
+        tx.commit().await.expect("commit");
+        let mut tx = store.write(&worker, &f).await.expect("send");
+        tx.start_connector(&svc, &a)
+            .await
+            .expect("dispatch")
+            .expect("live");
+        tx.commit().await.expect("sent");
+        store
+            .register_result(
+                &worker,
+                &f,
+                &ConnectorResult {
+                    svc: &svc,
+                    attempt: &a,
+                    reply: &Completion::Denied,
+                },
+            )
+            .await
+            .expect("rejected");
+        let mut read = store.read(&ctx).await.expect("read");
+        assert_eq!(read.connector_result(&ticket).await, Err(invalid(GH_AUTH)));
+        let list = read.connectors().await.expect("list");
+        assert_eq!(list[0]["error"], GH_AUTH);
+        assert_eq!(list[0]["hasToken"], false);
     }
     isolated(scenario).await
 }
@@ -1034,6 +1070,306 @@ async fn locked_oauth_expiry_does_not_hold_other_sessions() {
                 .await
                 .expect("expired");
         assert_eq!(count, 0);
+    }
+    isolated(scenario).await;
+}
+
+impl crate::domains::identity::ConnectorEvents for Mock {
+    fn deliver<'a>(&'a self, tx: &'a mut PgWrite, d: Delivery<'a>) -> Pending<'a, Option<String>> {
+        Runtime::deliver(self, tx, d)
+    }
+    fn audit<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        event: &'static str,
+        id: &'a str,
+    ) -> Pending<'a, ()> {
+        Runtime::audit(self, tx, event, id)
+    }
+    fn finance_test<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        version: i64,
+    ) -> Pending<'a, Value> {
+        Runtime::finance_test(self, tx, id, version)
+    }
+}
+
+#[tokio::test]
+async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+            INSERT INTO app.user_sessions VALUES(app.current_wid(),'owner','personal','local-owner','native-v1',9007199254740991,NULL,1)").await;
+        let link = crate::domains::identity::ConnectorLinks(Mock(AtomicUsize::new(0)));
+        let port: &Port = &link;
+        let mut read = store.read(&ctx).await.expect("read");
+        assert!(
+            port.check_session(&mut read, "owner", 1)
+                .await
+                .expect("valid")
+        );
+        assert!(
+            !port
+                .check_session(&mut read, "owner", 2)
+                .await
+                .expect("wrong version")
+        );
+        let mut write = store.write(&ctx, &f).await.expect("write");
+        write.lock_workflow().await.expect("lock");
+        assert!(port.session(&mut write, "owner", 1).await.expect("valid"));
+        let mut revoke = store.write(&ctx, &f).await.expect("revoke");
+        let update = "UPDATE app.user_sessions SET revoked_at=1 WHERE wid=$1 AND id='owner'";
+        assert_eq!(
+            sqlx::query(update)
+                .bind(db.wid)
+                .execute(revoke.connection())
+                .await
+                .map_err(db_error)
+                .err(),
+            Some(CoreError::Busy)
+        );
+        drop(revoke);
+        write.commit().await.expect("unlock");
+        let mut revoke = store.write(&ctx, &f).await.expect("revoke");
+        sqlx::query(update)
+            .bind(db.wid)
+            .execute(revoke.connection())
+            .await
+            .expect("snapshot does not lock");
+        revoke.commit().await.expect("revoked");
+        drop(read);
+        let mut read = store.read(&ctx).await.expect("new snapshot");
+        assert!(
+            !port
+                .check_session(&mut read, "owner", 1)
+                .await
+                .expect("revoked")
+        );
+        let mut write = store.write(&ctx, &f).await.expect("new write");
+        write.lock_workflow().await.expect("lock");
+        assert!(!port.session(&mut write, "owner", 1).await.expect("revoked"));
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn two_github_scans_share_one_refresh_on_expiry_and_on_first_unauthorized() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::Job(WORK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mock = Mock(AtomicUsize::new(0));
+        let svc = Services {
+            port: &mock,
+            config: &config(),
+            key: &VaultKey::from_root(&[2; 32], None).expect("key"),
+        };
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.personal_connectors(wid,id,provider,name,url,transport,created_at)
+             VALUES(app.current_wid(),'g','github','GitHub','https://api.github.com','http',1);
+            INSERT INTO app.personal_connector_monitors(wid,id,connector_id,bot_id,name,created_at)
+             SELECT app.current_wid(),'m'||i,'g','b','Test',1 FROM generate_series(1,2)i",
+        )
+        .await;
+        let tick = async || {
+            let mut tx = store.write(&ctx, &f).await.expect("tick");
+            tx.connector_tick(&svc).await.expect("schedule");
+            let due = tx.claim_due(WORK, 8).await.expect("due");
+            tx.commit().await.expect("claim");
+            due
+        };
+        let start = async |a: &Attempt| {
+            let mut tx = store.write(&ctx, &f).await.expect("send");
+            let task = tx
+                .start_connector(&svc, a)
+                .await
+                .expect("dispatch")
+                .expect("live");
+            tx.commit().await.expect("sent");
+            task
+        };
+        for expired in [true, false] {
+            let mut tx = store.write(&ctx, &f).await.expect("setup");
+            let now = tx.connector_lock().await.expect("lock");
+            let credential=svc.key.encrypt_json(&json!({"accessToken":"old","refreshToken":"rotation","expiresAt":if expired{now-1}else{now+28800000}})).expect("key");
+            sqlx::query("UPDATE app.personal_connectors SET credential=$2 WHERE wid=$1")
+                .bind(db.wid)
+                .bind(credential)
+                .execute(tx.connection())
+                .await
+                .expect("credential");
+            sqlx::query("UPDATE app.personal_connector_monitors SET last_run_at=NULL WHERE wid=$1")
+                .bind(db.wid)
+                .execute(tx.connection())
+                .await
+                .expect("due");
+            tx.commit().await.expect("ready");
+            if !expired {
+                let attempts = tick().await;
+                assert_eq!(attempts.len(), 2);
+                for a in &attempts {
+                    assert_eq!(start(a).await.operation, "scan");
+                }
+                let deny = async |a: &Attempt| {
+                    store
+                        .register_result(
+                            &ctx,
+                            &f,
+                            &ConnectorResult {
+                                svc: &svc,
+                                attempt: a,
+                                reply: &Completion::Denied,
+                            },
+                        )
+                        .await
+                };
+                let (a, b) = tokio::join!(deny(&attempts[0]), deny(&attempts[1]));
+                a.expect("first 401");
+                b.expect("second 401");
+            }
+            let refresh = tick().await;
+            assert_eq!(refresh.len(), 1);
+            assert_eq!(start(&refresh[0]).await.operation, "refresh");
+            assert!(tick().await.is_empty());
+            let new = Completion::Value(
+                json!({"credential":{"accessToken":"rotated","refreshToken":"rotation2","expiresAt":now+28800000}}),
+            );
+            store
+                .register_result(
+                    &ctx,
+                    &f,
+                    &ConnectorResult {
+                        svc: &svc,
+                        attempt: &refresh[0],
+                        reply: &new,
+                    },
+                )
+                .await
+                .expect("refresh");
+            let scans = tick().await;
+            assert_eq!(scans.len(), 2);
+            for a in &scans {
+                let t = start(a).await;
+                assert_eq!(t.operation, "scan");
+                assert_eq!(t.args["credential"]["accessToken"], "rotated");
+                assert_eq!(t.args["refreshed"], true);
+            }
+            for a in &scans {
+                let answer = if expired {
+                    Completion::Scan(monitor::Scan {
+                        events: vec![],
+                        state: json!({}),
+                        clear: vec![],
+                        login: "fixture".into(),
+                    })
+                } else {
+                    Completion::Denied
+                };
+                store
+                    .register_result(
+                        &ctx,
+                        &f,
+                        &ConnectorResult {
+                            svc: &svc,
+                            attempt: a,
+                            reply: &answer,
+                        },
+                    )
+                    .await
+                    .expect("after refresh");
+            }
+            assert!(tick().await.is_empty());
+            let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.personal_connector_monitors WHERE wid=$1 AND last_run_at IS NOT NULL")
+              .bind(db.wid).fetch_one(&db.admin).await.expect("admission");
+            if expired {
+                assert_eq!(count, 2);
+            } else {
+                let cleared:bool=sqlx::query_scalar("SELECT credential IS NULL AND error=$2 FROM app.personal_connectors WHERE wid=$1 AND id='g'")
+                    .bind(db.wid).bind(GH_AUTH).fetch_one(&db.admin).await.expect("denied");
+                assert!(cleared);
+            }
+        }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn locked_unknown_work_does_not_starve_later_scans() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::Job(TICK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,redirect,expires_at,status)
+            SELECT app.current_wid(),n::text,'owner',1,'github','local',1,'cancelled' FROM generate_series(1,2)n;
+            INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at)
+              VALUES(app.current_wid(),'lost','test','github','g','fixture',1);
+            INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_epoch,attempt_id,attempts)
+              VALUES(app.current_wid(),'lost','connectors.work','lost','unknown',clock_timestamp(),1,gen_random_uuid(),1);
+            INSERT INTO app.personal_connectors(wid,id,provider,name,url,transport,created_at)
+              VALUES(app.current_wid(),'g','github','GitHub','https://api.github.com','http',1);
+            INSERT INTO app.personal_connector_monitors(wid,id,connector_id,bot_id,name,created_at)
+              VALUES(app.current_wid(),'m','g','b','fixture',1)").await;
+        let mock = Mock(AtomicUsize::new(0));
+        let svc = Services {
+            port: &mock,
+            config: &config(),
+            key: &VaultKey::from_root(&[2; 32], None).expect("key"),
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("fixture");
+        tx.lock_workflow().await.expect("lock");
+        sqlx::query("UPDATE app.personal_connectors SET credential=$2 WHERE wid=$1")
+            .bind(db.wid)
+            .bind(
+                svc.key
+                    .encrypt_json(&json!({"accessToken":"fixture"}))
+                    .expect("key"),
+            )
+            .execute(tx.connection())
+            .await
+            .expect("set");
+        tx.commit().await.expect("configured");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut block = db.admin.begin().await.expect("hold");
+        for sql in [
+            "SELECT FROM app.connector_oauth WHERE wid=$1 FOR UPDATE",
+            "SELECT FROM app.connector_work WHERE wid=$1 FOR UPDATE",
+        ] {
+            sqlx::query(sql)
+                .bind(db.wid)
+                .fetch_all(&mut *block)
+                .await
+                .expect("locked");
+        }
+        for _ in 0..2 {
+            let mut tx = store.write(&ctx, &f).await.expect("tick");
+            assert!(tx.connector_tick(&svc).await.expect("defer"));
+            assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+        }
+        let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND operation='scan' AND target='m')").bind(db.wid).fetch_one(&db.admin).await.expect("progress");
+        assert!(queued);
+        block.rollback().await.expect("release");
+        let mut tx = store.write(&ctx, &f).await.expect("retry");
+        tx.connector_tick(&svc).await.expect("settle");
+        tx.commit_workflow_batch(&stop)
+            .await
+            .expect("no more contention");
+        let state: Value =
+            sqlx::query_scalar("SELECT result FROM app.connector_work WHERE wid=$1 AND id='lost'")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("result");
+        assert_eq!(state, json!({"unknown":true}));
     }
     isolated(scenario).await;
 }

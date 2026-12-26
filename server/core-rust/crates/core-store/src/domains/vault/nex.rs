@@ -5,7 +5,7 @@ use core_domain::domains::cli_environment::calls::{Command, Live, Request, Secre
 
 pub enum Outcome {
     Saved(Value),
-    Waiting(String),
+    Waiting(String, tokio::time::Instant),
     Material(Value),
     Ack,
     Replay(String),
@@ -55,10 +55,12 @@ impl PgWrite {
         let Command::Secret(op) = req.command else {
             return Err(CoreError::Forbidden);
         };
-        let now = self.vault_lock().await?;
+        self.lock_workflow().await?;
         if let Some(previous) = self.cli_accept_command(req, receipt).await? {
             return Ok(Outcome::Replay(previous));
         }
+        let started = tokio::time::Instant::now();
+        let now = self.vault_lock().await?;
         let actor = req.actor();
         let audit = Audit::app(&actor, None);
         let requester = format!("cli:{}", req.key);
@@ -83,7 +85,10 @@ impl PgWrite {
                         .round()
                         .clamp(1000., 540000.) as i64;
                     wait_until = Some(now + delay);
-                    Outcome::Waiting(request)
+                    Outcome::Waiting(
+                        request,
+                        started + std::time::Duration::from_millis(delay as u64),
+                    )
                 } else {
                     Outcome::Saved(out["card"].clone())
                 }
@@ -193,8 +198,9 @@ impl PgRead {
         if self.cli_command_receipt(req).await? != CommandReceipt::Committed(receipt.to_owned()) {
             return Err(CoreError::Forbidden);
         }
-        let (id, prior, waiting): (Option<String>, Option<i64>, bool) = sqlx::query_as(
-            "SELECT target,version,wait_until IS NOT NULL FROM app.vault_cli_receipts
+        let started = tokio::time::Instant::now();
+        let (id, prior, remaining): (Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT target,version,wait_until-floor(extract(epoch FROM clock_timestamp())*1000)::bigint FROM app.vault_cli_receipts
             WHERE wid=$1 AND receipt=$2 AND session_key=$3 AND generation=$4 AND operation=$5",
         )
         .bind(self.context().wid())
@@ -216,6 +222,13 @@ impl PgRead {
             return Err(error(409, "密钥材料已签发，请重新发起请求"));
         }
         let id = id.ok_or(CoreError::Forbidden)?;
+        if op == Secret::Delete {
+            let deleted:Value=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'version',version,'deletedAt',deleted_at)
+                FROM app.vault_items WHERE wid=$1 AND id=$2 AND version=$3 AND deleted_at IS NOT NULL")
+                .bind(self.context().wid()).bind(id).bind(prior)
+                .fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Conflict)?;
+            return Ok(Outcome::Saved(deleted));
+        }
         if matches!(op, Secret::Request | Secret::Reveal) {
             let card = self
                 .vault_card(CardLookup::Id(&id))
@@ -224,10 +237,21 @@ impl PgRead {
             if let Some(item) = card["itemId"].as_str() {
                 self.vault_item(item, true).await?;
             }
-            if waiting && matches!(card["status"].as_str(), Some("provided" | "dismissed")) {
-                return Ok(Outcome::Waiting(id));
+            let status = card["status"].as_str();
+            if let Some(left) = remaining {
+                match status {
+                    Some("pending") if left <= 0 => return Err(error(408, "等待用户填写超时")),
+                    Some("pending" | "provided" | "dismissed") => {
+                        return Ok(Outcome::Waiting(
+                            id,
+                            started
+                                + std::time::Duration::from_millis(left.clamp(0, 540000) as u64),
+                        ));
+                    }
+                    _ => return Err(error(409, "该卡片已处理或已失效")),
+                }
             }
-            if card["status"] != "pending" || waiting {
+            if status != Some("pending") {
                 return Err(error(409, "该卡片已处理或已失效"));
             }
             return Ok(Outcome::Saved(card));

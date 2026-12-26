@@ -1,6 +1,6 @@
 use super::*;
 use core_domain::domains::{
-    groups::{Admission, Bot, Delivery, Runtime},
+    groups::{Admission, Bot, Delivery, PendingAnswer, Reader, Runtime},
     todos::Pending,
 };
 struct TestPorts {
@@ -53,7 +53,7 @@ impl BotInputs<PgWrite> for TestPorts {
         })
     }
 }
-impl core_domain::domains::groups::Reader<PgWrite> for TestPorts {
+impl Reader<PgWrite> for TestPorts {
     fn bot<'a>(&'a self, _: &'a mut PgWrite, b: &'a str) -> Pending<'a, Bot> {
         Box::pin(async move {
             Ok(Bot {
@@ -72,7 +72,7 @@ impl Runtime<PgWrite> for TestPorts {
         &'a self,
         tx: &'a mut PgWrite,
         group: &'a str,
-    ) -> Pending<'a, Vec<core_domain::domains::groups::PendingAnswer>> {
+    ) -> Pending<'a, Vec<PendingAnswer>> {
         Box::pin(tx.team_pending_answers(group))
     }
     fn membership<'a>(

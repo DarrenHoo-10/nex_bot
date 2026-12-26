@@ -133,7 +133,7 @@ async fn approved_nex_write_waiting_for_workflow_rolls_back_on_hub_generation_ch
     async fn run(db: Database) {
         let (h, adapter, device, socket) = prepare(&db).await;
         let app = state(&h, adapter);
-        let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+        let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
         let alias = tx
             .cli_save_alias("d", "/code/project", "/code/project/sub", "sample")
             .await
@@ -175,7 +175,7 @@ async fn approved_nex_write_waiting_for_workflow_rolls_back_on_hub_generation_ch
             // Keep receive suspended until the blocker owns the workflow lock.
             // Then wait for an actual PostgreSQL waiter before changing only
             // the session generation on this same device connection.
-            let blocker = h.write(&h.0.job, &call).await.unwrap();
+            let blocker = h.write_workflow(&h.0.job, &call).await.unwrap();
             let during = async {
                 timeout(Duration::from_secs(1),async {
                     while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks

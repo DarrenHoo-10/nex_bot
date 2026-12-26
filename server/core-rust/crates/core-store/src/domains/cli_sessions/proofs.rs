@@ -11,7 +11,7 @@ impl PgWrite {
  .bind(entry).bind(key).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
-    pub(super) async fn cli_confirm_items(
+    pub async fn cli_confirm_items(
         &mut self,
         key: &str,
         items: &[Value],
@@ -28,6 +28,7 @@ impl PgWrite {
         if users.is_empty() {
             return Ok(false);
         }
+        self.lock_workflow().await?;
         users.sort_by_key(|v| v["ts"].as_i64());
         let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('entry',q.id,'wb',q.workbench_id,'body',q.body,'client',q.client_message_id,'at',o.created_at,'previous',p.previous_ids)
  FROM app.cli_agent_outbox q JOIN app.cli_agent_ops o ON o.wid=q.wid AND o.id=q.op_id

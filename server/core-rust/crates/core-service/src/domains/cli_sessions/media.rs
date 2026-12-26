@@ -143,17 +143,22 @@ impl Hub {
         let (d, _) = split(key)?;
         let mime = media_type(bytes)?;
         let id = Uuid::new_v4().to_string();
+        let cipher = self.0.cipher.clone();
+        let raw = bytes.to_vec();
+        let ciphertext = tokio::task::spawn_blocking(move || cipher.encrypt(&STANDARD.encode(raw)))
+            .await
+            .map_err(|_| CoreError::Internal)??;
         let file = Image {
             id: id.clone(),
             device: d.into(),
             origin: self.files()?.resources.origin(d)?,
             mime: mime.into(),
             size: bytes.len() as i64,
-            ciphertext: self.0.cipher.encrypt(&STANDARD.encode(bytes))?,
+            ciphertext,
             object: None,
             digest: None,
         };
-        let mut tx = self.write(ctx, call).await?;
+        let mut tx = self.write_workflow(ctx, call).await?;
         if tx.cli_list(Some(key)).await?.is_empty() {
             return Err(CoreError::NotFound);
         }
@@ -204,22 +209,30 @@ impl Hub {
                             call,
                         )
                         .await?;
-                    let b = STANDARD
-                        .decode(string(&v, "data")?)
-                        .map_err(|_| CoreError::Invalid)?;
-                    let mime = media_type(&b)?;
+                    let cipher = self.0.cipher.clone();
+                    let (b, mime, ciphertext) =
+                        tokio::task::spawn_blocking(move || -> Result<_> {
+                            let b = STANDARD
+                                .decode(string(&v, "data")?)
+                                .map_err(|_| CoreError::Invalid)?;
+                            let mime = media_type(&b)?;
+                            let ciphertext = cipher.encrypt(&STANDARD.encode(&b))?;
+                            Ok((b, mime, ciphertext))
+                        })
+                        .await
+                        .map_err(|_| CoreError::Internal)??;
                     self.owner(ctx, call).await?;
-                    let mut tx = self.write(ctx, call).await?;
                     let image = Image {
                         id: Uuid::new_v4().to_string(),
                         device: d.into(),
                         origin: f.resources.origin(d)?,
                         mime: mime.into(),
                         size: b.len() as i64,
-                        ciphertext: self.0.cipher.encrypt(&STANDARD.encode(&b))?,
+                        ciphertext,
                         object: None,
                         digest: None,
                     };
+                    let mut tx = self.write_workflow(ctx, call).await?;
                     tx.cli_save_image(&image).await?;
                     tx.cli_bind_image(id, &image.id).await?;
                     tx.cli_publish_image(&image.id, d).await?;
@@ -299,7 +312,7 @@ impl Hub {
             };
             let file_key = STANDARD.encode(files::random()?);
             let grant = json!({"purpose":"cli-upload-v1","sessionId":session,"key":key,"kind":kind,"name":name,"size":n,"fileId":id,"expires":expires,"fileKey":file_key,"objectUrl":url});
-            let mut tx = self.write(ctx, call).await?;
+            let mut tx = self.write_workflow(ctx, call).await?;
             if kind == "images" {
                 tx.cli_media_quota(n as i64).await?
             }
@@ -383,19 +396,23 @@ impl Hub {
                 payload["data"] = json!(STANDARD.encode(open(&bytes, secret, size)?));
             }
         }
-        let mut tx = self.write(ctx, call).await?;
-        tx.cli_claim_upload(&object, expires, image).await?;
-        if image {
-            let file = Image {
+        let file = if image {
+            Some(Image {
                 id: id.into(),
                 device: d.into(),
                 origin: resources.origin(d)?,
                 mime: media_type_for_size(&header, size)?.into(),
                 size: size as i64,
                 ciphertext: format!("oss-gcm-v1:{}", self.0.cipher.encrypt(secret)?),
-                object: Some(object),
+                object: Some(object.clone()),
                 digest: Some(etag),
-            };
+            })
+        } else {
+            None
+        };
+        let mut tx = self.write_workflow(ctx, call).await?;
+        tx.cli_claim_upload(&object, expires, image).await?;
+        if let Some(file) = file {
             tx.cli_save_image(&file).await?;
             tx.commit().await?;
             Ok(json!({"path":format!("/api/cli-agents/images/{id}")}))

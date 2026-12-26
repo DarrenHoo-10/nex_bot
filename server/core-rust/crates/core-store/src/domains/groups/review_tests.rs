@@ -498,3 +498,62 @@ async fn locked_external_timeout_is_revisited_even_on_a_short_page() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn file_access_checks_identity_membership_and_archive_before_upload() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        assert!(matches!(
+            principal(db.wid, Principal::User("local-owner".into()), false).await,
+            Err(CoreError::Unauthorized)
+        ));
+        for (actor, session, expected) in [
+            (
+                Principal::User("member".into()),
+                true,
+                error(403, "群聊不属于此账号"),
+            ),
+            (
+                Principal::ExternalBot("absent".into()),
+                false,
+                CoreError::Forbidden,
+            ),
+        ] {
+            let other = principal(db.wid, actor, session)
+                .await
+                .expect("other principal");
+            let mut tx = store.read(&other).await.expect("read");
+            for group in ["one", "not-found"] {
+                let result = tx.group_file_snapshot(&p, group, "file").await;
+                assert_eq!(result.err().as_ref(), Some(&expected));
+            }
+        }
+        let bot = principal(db.wid, Principal::ExternalBot("d".into()), false)
+            .await
+            .expect("external bot");
+        let hash = "f".repeat(64);
+        let mut tx = store.read(&bot).await.expect("read");
+        assert!(
+            tx.check_external_group_upload(&p, "wrong", "one")
+                .await
+                .is_err()
+        );
+        tx.check_external_group_upload(&p, &hash, "one")
+            .await
+            .expect("allowed");
+        drop(tx);
+        db.seed(&store,&ctx,&f,"UPDATE app.native_groups SET archived=1 WHERE wid=app.current_wid() AND id='one';
+            DELETE FROM app.group_members WHERE wid=app.current_wid() AND bot_id='d' AND group_id='two'").await;
+        let mut tx = store.read(&bot).await.expect("read");
+        assert_eq!(
+            tx.check_external_group_upload(&p, &hash, "one").await,
+            Err(error(409, "群已归档"))
+        );
+        assert_eq!(
+            tx.check_external_group_upload(&p, &hash, "two").await,
+            Err(CoreError::Forbidden)
+        );
+    }
+    isolated(scenario).await;
+}

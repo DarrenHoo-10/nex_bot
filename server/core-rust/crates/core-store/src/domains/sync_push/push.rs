@@ -80,14 +80,6 @@ impl<M: Send> PgTx<M> {
 }
 impl PgWrite {
     pub async fn push_binding(&mut self, b: &Binding, take: bool) -> Result<bool> {
-        self.binding_check(b, take).await
-    }
-}
-impl<M: Send> PgTx<M> {
-    pub async fn current_push_binding(&mut self, b: &Binding) -> Result<bool> {
-        self.binding_check(b, false).await
-    }
-    async fn binding_check(&mut self, b: &Binding, take: bool) -> Result<bool> {
         let w = self.context().wid();
         if b.hashes.is_empty() || b.hashes.len() > 2 || b.target.is_nil() || b.version.is_nil() {
             return Err(CoreError::Invalid);
@@ -110,8 +102,6 @@ impl<M: Send> PgTx<M> {
         }
         Ok(true)
     }
-}
-impl PgWrite {
     pub async fn unregister_push(&mut self, session: &str) -> Result<()> {
         let w = self.context().wid();
         sqlx::query("DELETE FROM app.apns_devices WHERE wid=$1 AND session_id=$2")
