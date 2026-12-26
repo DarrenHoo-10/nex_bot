@@ -53,7 +53,10 @@ try {
   sample('bom.rs',[239,187,191,97,192,175,98]);
   for (const ext of ['.png','.zip','.pdf','.mp4','.svg']) sample(ext,'dotfile');
   sample('path.txt','shared\\path\n😀');
-  ['{"b":1,"a":2}', '{"a":1.0}', '{"a":9007199254740993}', '{"10":1,"2":2}'].forEach((s,i)=>sample(i+'.json',s));
+  ['{"b":1,"a":2}', '{"a":1.0}', '{"a":9007199254740993}', '{"10":1,"2":2}',
+    '{"b":[1e+21,0.000001,1e-7,{},[]],"a":{"3":3,"a":true}}',
+    '{"1":"[{}],: \\"hello\\"","a":"\\\\ \\t"}',
+    '{"x":1,"x":2}', '{"zero":-0,"other":1.25}'].forEach((s,i)=>sample(i+'.json',s));
   writeFileSync(new URL('revisions.json',import.meta.url),JSON.stringify(fixtures,null,2)+'\n');
   console.log(fixtures.length,'verified against filePreview');
 } finally {

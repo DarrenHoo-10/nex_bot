@@ -178,7 +178,7 @@ pub fn activity(state: Value, at: i64, end: bool, digest: &str) -> core_domain::
         let body = json!({"aps":aps}).to_string();
         if body.len() <= 4000 {
             return Ok(Payload {
-                collapse_id: crypto::hash(format!("activity:{digest}")),
+                collapse_id: hash(&format!("activity:{digest}")),
                 body,
             });
         }
@@ -189,7 +189,7 @@ pub fn activity(state: Value, at: i64, end: bool, digest: &str) -> core_domain::
         return Err(CoreError::TooLarge);
     }
     Ok(Payload {
-        collapse_id: crypto::hash(format!("activity:{digest}")),
+        collapse_id: hash(&format!("activity:{digest}")),
         body,
     })
 }
@@ -228,7 +228,7 @@ impl Sounds {
     ) -> core_domain::Result<Payload> {
         let (thread, mut out, completion, passive, collapse) = match alert.target {
             Target::Cli { session, completed } => (
-                crypto::hash(format!("cli:{session}")),
+                hash(&format!("cli:{session}")),
                 json!({"cliSessionKey":session,"look":"green"}),
                 completed,
                 false,
@@ -241,7 +241,7 @@ impl Sounds {
                 reminder,
                 report,
             } => (
-                crypto::hash(format!("bot:{id}")),
+                hash(&format!("bot:{id}")),
                 json!({"botID":id,"kind":if approval{"approval"}else{"reply"}}),
                 !approval && !urgent && !reminder,
                 reminder,
@@ -273,11 +273,7 @@ impl Sounds {
             out["look"] = json!(look)
         }
         Ok(Payload {
-            collapse_id: if collapse {
-                thread
-            } else {
-                crypto::hash(event)
-            },
+            collapse_id: if collapse { thread } else { hash(event) },
             body: out.to_string(),
         })
     }

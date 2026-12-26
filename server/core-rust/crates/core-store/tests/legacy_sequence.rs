@@ -81,7 +81,13 @@ async fn recut_and_reattach_never_rewind() {
             "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
         )
         .await;
-        for (water, expected) in [(100_i64, 100_i64), (10, 101), (500, 500)] {
+        for (water, expected) in [
+            (100_i64, 100_i64),
+            (10, 101),
+            (500, 500),
+            (1_000_000_000_000, 1_000_000_000_000),
+            (1, 1_000_000_000_001),
+        ] {
             let batch = begin_import(&db.import, db.wid, water).await;
             seal(&db.import, db.wid, batch).await.expect("seal");
             db.admin.execute(ATTACH).await.expect("repeat attachment");
@@ -209,6 +215,121 @@ async fn all_domain_sequence_columns_are_attached_and_fenced() {
               OR (b.allow_replace AND b.target IS DISTINCT FROM to_regclass('app.feishu_chat_history')))"
         ).fetch_one(&db.admin).await.expect("role privileges");
         assert!(!invalid);
+        let exposed:bool=sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM pg_proc p
+             CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+             WHERE p.pronamespace='control'::regnamespace
+               AND p.proname IN ('legacy_step','assign_legacy_seq','check_legacy_seq','attach_legacy_seq')
+               AND a.grantee=0 AND a.privilege_type='EXECUTE')
+             OR EXISTS(SELECT FROM pg_class c
+             CROSS JOIN LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+             WHERE c.oid='control.legacy_binding'::regclass AND a.grantee=0)"
+        ).fetch_one(&db.admin).await.expect("public privileges");
+        assert!(!exposed);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn sequence_step_releases_session_locks_on_failure() {
+    async fn scenario(db: Database) {
+        let mut conn = db.admin.acquire().await.expect("connection");
+        for arg in ["NULL", "50"] {
+            // An ordinary table fails after acquiring either mode of the lock.
+            conn.execute(format!("SELECT control.legacy_step('app.todo_events',{arg})").as_str())
+                .await
+                .expect_err("no sequence");
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_locks
+                WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted
+                 AND classid=1841712001 AND objid='app.todo_events'::regclass::oid AND objsubid=2)",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .expect("session locks");
+            assert!(!held);
+        }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn seal_checks_all_loaded_targets_before_advancing_any_sequence() {
+    async fn scenario(db: Database) {
+        install(&db).await;
+        db.admin.execute("CREATE TABLE app.more(wid uuid,id bigint,PRIMARY KEY(wid,id));
+          SELECT control.protect('app.more'),control.guard('app.more');
+          SELECT control.attach_legacy_seq('app.more','id');
+          SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='import';")
+          .await.expect("named sequence");
+        let batch = begin_import(&db.import, db.wid, 999).await;
+        let bind = format!(
+            "SELECT set_config('app.wid','{}',true); SELECT control.bind_batch('{batch}');",
+            db.wid
+        );
+        let mut tx = db.import.begin().await.expect("tx");
+        tx.execute(bind.as_str()).await.expect("bind");
+        tx.execute("INSERT INTO app.more VALUES(app.current_wid(),25)")
+            .await
+            .expect("import");
+        let record = format!(
+            "INSERT INTO control.import_chunk VALUES(app.current_wid(),'{batch}',$1,0,1,
+                decode(repeat('00',32),'hex'),decode(repeat('00',32),'hex'))"
+        );
+        sqlx::query(&record)
+            .bind("0:some_source:app.more")
+            .execute(&mut *tx)
+            .await
+            .expect("chunk");
+        tx.commit().await.expect("load");
+        let counter: String = sqlx::query_scalar(
+            "SELECT counter::text FROM control.legacy_binding WHERE target='app.feed'::regclass",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .expect("counter");
+        for (next, col) in [
+            (None, "id"),
+            (Some(26), "other"),
+            (Some(25), "id"),
+            (Some(24), "id"),
+        ] {
+            let mut tx = db.import.begin().await.expect("tx");
+            tx.execute(bind.as_str()).await.expect("bind");
+            if let Some(next) = next {
+                sqlx::query("INSERT INTO control.import_watermark VALUES(app.current_wid(),$1,'app.more',0,$2,$3)")
+                    .bind(batch).bind(i64::from(next)).bind(col).execute(&mut *tx).await.expect("watermark");
+            }
+            sqlx::query("SELECT control.finish_batch($1)")
+                .bind(batch)
+                .execute(&mut *tx)
+                .await
+                .expect_err("unsafe seal");
+            tx.rollback().await.expect("discard");
+            let value: i64 = sqlx::query_scalar(&format!("SELECT last_value FROM {counter}"))
+                .fetch_one(&db.admin)
+                .await
+                .expect("check sequence");
+            assert_eq!(value, 1);
+        }
+        for invalid in [
+            "INSERT INTO app.more VALUES(app.current_wid(),1000000000000)",
+            "INSERT INTO control.import_watermark SELECT app.current_wid(),current_setting('app.batch')::uuid,'app.more',-1,0,'id'",
+            "INSERT INTO control.import_watermark SELECT app.current_wid(),current_setting('app.batch')::uuid,'app.more',25,26,NULL",
+        ] {
+            let mut tx = db.import.begin().await.expect("tx");
+            tx.execute(bind.as_str()).await.expect("bind");
+            tx.execute(invalid).await.expect_err("invalid import");
+            tx.rollback().await.expect("discard");
+        }
+        let mut tx = db.import.begin().await.expect("tx");
+        tx.execute(bind.as_str()).await.expect("bind");
+        sqlx::query(r#"INSERT INTO control.import_watermark VALUES(app.current_wid(),$1,'app."more"',25,26,'id')"#)
+            .bind(batch).execute(&mut *tx).await.expect("correct");
+        tx.commit().await.expect("verify");
+        seal(&db.import, db.wid, batch)
+            .await
+            .expect("seal after correction");
     }
     isolated(scenario).await;
 }

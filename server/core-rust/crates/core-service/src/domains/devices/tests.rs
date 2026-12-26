@@ -120,6 +120,9 @@ impl Runtime<PgWrite> for Fixture {
     fn unknown<'a>(&'a self, _: &'a mut PgWrite, ids: &'a [String]) -> Pending<'a, ()> {
         Box::pin(async move {
             assert!(!ids.is_empty());
+            if ids.iter().any(|id| id == "defer") {
+                return Err(CoreError::Conflict);
+            }
             Ok(())
         })
     }
@@ -148,18 +151,10 @@ impl AuxiliaryPort for Fixture {
         &'a self,
         _: &'a WorkspaceContext,
         _: &'a str,
-        op: Auxiliary,
+        _: Auxiliary,
         _: &'a Call,
     ) -> Pending<'a, Value> {
-        Box::pin(async move {
-            match op {
-                Auxiliary::Wake { wait_ms: 60000, .. } => {
-                    self.count.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!(true))
-                }
-                _ => Err(CoreError::Forbidden),
-            }
-        })
+        Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
 impl Views<PgRead> for Fixture {
@@ -187,8 +182,49 @@ impl Views<PgRead> for Fixture {
     ) -> Pending<'a, Value> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
-    fn wakeable<'a>(&'a self, _: &'a mut PgRead, id: &'a str) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(id == "sleeping") })
+}
+use core_wire::domains::devices::{DeviceStatus, WakeInfo, WakeState};
+impl WakePort<PgRead> for Fixture {
+    fn info<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        ids: &'a [String],
+    ) -> Pending<'a, HashMap<String, WakeInfo>> {
+        Box::pin(async move {
+            Ok(ids
+                .iter()
+                .filter(|s| **s == self.device)
+                .map(|s| {
+                    (
+                        s.clone(),
+                        WakeInfo {
+                            wakeable: true,
+                            wake_state: WakeState::Idle,
+                            wake_error: None,
+                        },
+                    )
+                })
+                .collect())
+        })
+    }
+    fn request<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        key: &'a str,
+        id: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, WakeAck> {
+        Box::pin(async move {
+            assert_eq!(id, self.device);
+            self.count.fetch_add(1, Ordering::SeqCst);
+            if key.contains(":unknown") {
+                return Err(CoreError::UnknownEffect);
+            }
+            if key.contains(":cooldown") {
+                return Ok(WakeAck::Rejected("唤醒冷却中，请稍后重试".into()));
+            }
+            Ok(WakeAck::Accepted)
+        })
     }
 }
 impl Updates for Fixture {
@@ -448,6 +484,7 @@ async fn loopback_call_and_read_only_preview() {
             identity: s.clone(),
             runtime: s.clone(),
             views: s.clone(),
+            wake: s.clone(),
             auxiliary: s.clone(),
             updates: s.clone(),
             cli: None,
@@ -462,6 +499,7 @@ async fn loopback_call_and_read_only_preview() {
             store,
             s.clone(),
         )
+        .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
         .with_service(Gateway::new(owner(), ports));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -474,11 +512,33 @@ async fn loopback_call_and_read_only_preview() {
             deadline: Instant::now() + Duration::from_millis(800),
             cancel: Default::default(),
         };
-        let result = Gateway::execute(&app, &ctx, &f, "sleep", "sleeping", &wake).await;
+        let rows = Gateway::inventory(&app, &ctx, &call()).await.unwrap();
+        assert_eq!(rows[0]["status"], "sleeping");
+        assert_eq!(rows[0]["wakeable"], true);
+        assert_eq!(rows[0]["wakeState"], "idle");
+        assert!(rows[0].get("wakeError").is_none());
+        let (result, explicit, cli) = tokio::join!(
+            Gateway::execute(&app, &ctx, &f, "sleep", &pair.device_id, &wake),
+            Gateway::wake_device(&app, &ctx, &f, "wake", &pair.device_id, &wake),
+            Gateway::wake_for_cli(&app, &ctx, &f, "dispatch", &pair.device_id, &wake)
+        );
+        for answer in [explicit.unwrap(), cli.unwrap()] {
+            assert!(!answer.ok && !answer.online);
+            assert_eq!(answer.status, DeviceStatus::Sleeping);
+            assert_eq!(answer.detail, "设备尚未上线");
+        }
+        let waiting = Gateway::bound_devices(&app, &ctx).await.unwrap();
+        assert_eq!(waiting[0].wake_state, Some(WakeState::Waking));
         assert!(
             matches!(result,Err(CoreError::Legacy{message,..}) if message=="设备离线，请确认设备上的 NexBot 已登录并在线")
         );
         assert_eq!(s.count.swap(0, Ordering::SeqCst), 1);
+        let awaiting = {
+            let (app, ctx, f, id) = (app.clone(), ctx.clone(), f.clone(), pair.device_id.clone());
+            tokio::spawn(async move {
+                Gateway::wake_device(&app, &ctx, &f, "joined", &id, &call()).await
+            })
+        };
         let mut request = format!("ws://{addr}/dcp/v1/connect")
             .into_client_request()
             .unwrap();
@@ -492,6 +552,28 @@ async fn loopback_call_and_read_only_preview() {
             json!({"version":"1.0.0","canRemoteUpgrade":true,"updatePlatform":"linux-x64"});
         node.send(Wire::text(handshake.to_string())).await.unwrap();
         assert_eq!(json_frame(&mut node).await["type"], "bound");
+        let joined = awaiting.await.unwrap().unwrap();
+        assert!(joined.online && joined.ok);
+        assert_eq!(joined.status, DeviceStatus::Online);
+        assert!(matches!(joined.detail.as_str(), "已唤醒" | "设备已在线"));
+        let online = Gateway::wake_device(&app, &ctx, &f, "again", &pair.device_id, &call())
+            .await
+            .unwrap();
+        assert_eq!(online.detail, "设备已在线");
+        assert_eq!(
+            Gateway::bound_devices(&app, &ctx).await.unwrap()[0].status,
+            DeviceStatus::Online
+        );
+        let rows = Gateway::inventory(&app, &ctx, &call()).await.unwrap();
+        assert_eq!(rows[0]["status"], "online");
+        assert_eq!(rows[0]["role"], "node");
+        assert_eq!(rows[0]["granted"]["computer"], true);
+        let dispatch = Gateway::wake_for_cli(&app, &ctx, &f, "again", &pair.device_id, &call())
+            .await
+            .unwrap();
+        assert!(!dispatch.ok && !dispatch.online);
+        assert_eq!(dispatch.detail, "设备已上线，但未开启 NexAgent 能力");
+        assert_eq!(s.count.load(Ordering::SeqCst), 0);
         let g = app.service::<Gateway>().unwrap();
         let deadline = call();
         let r = Request {
@@ -520,12 +602,27 @@ async fn loopback_call_and_read_only_preview() {
         let cmd = json_frame(&mut node).await;
         assert_eq!(cmd["leaseMs"], 30000);
         assert_eq!(cmd["type"], "call");
-        let result = json!({"type":"result","callId":"op","argumentHash":cmd["argumentHash"],"resultHash":hash("{}"),"result":{}});
-        for _ in 0..2 {
-            node.send(Wire::text(result.to_string())).await.unwrap();
-            assert_eq!(json_frame(&mut node).await["type"], "ack")
+        let preimage = r#"{"2":1,"10":2,"z":"a","n":0}"#;
+        let mut result = json!({"type":"result","callId":"op","argumentHash":cmd["argumentHash"],"resultHash":hash(preimage),"result":null});
+        let first = result.to_string().replace(
+            r#""result":null"#,
+            r#""result": { "z":"\u0061", "10":2, "2":1.0, "n": -0 }"#,
+        );
+        result["result"] = serde_json::from_str(preimage).unwrap();
+        for text in [first, result.to_string()] {
+            node.send(Wire::text(text)).await.unwrap();
+            let ack = json_frame(&mut node).await;
+            assert_eq!(ack["type"], "ack");
+            assert_eq!(ack["resultHash"], hash(preimage));
         }
         work.await.unwrap().unwrap();
+        // A whole reconnect page may arrive before the client reads any ACK.
+        for _ in 0..100 {
+            node.send(Wire::text(result.to_string())).await.unwrap();
+        }
+        for _ in 0..100 {
+            assert_eq!(json_frame(&mut node).await["type"], "ack")
+        }
         assert_eq!(s.count.load(Ordering::SeqCst), 1);
         let run = {
             let app = cancel_app.clone();
@@ -571,6 +668,202 @@ async fn loopback_call_and_read_only_preview() {
         );
         stop.cancel();
         server.await.unwrap().unwrap();
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn wake_requires_owned_binding_and_never_replays_unknown() {
+    async fn run(db: Database) {
+        use core_store::{ReadTx, domains::devices::operation_key};
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let id = tx
+            .pair_device(&owner(), "cloud", None, "linux", None, &[])
+            .await
+            .unwrap()
+            .device_id;
+        let offline = tx
+            .pair_device(&owner(), "pc", None, "windows", None, &[])
+            .await
+            .unwrap()
+            .device_id;
+        let other = tx
+            .pair_device(
+                &Owner {
+                    user: "another".into(),
+                    ..owner()
+                },
+                "other",
+                None,
+                "linux",
+                None,
+                &[],
+            )
+            .await
+            .unwrap()
+            .device_id;
+        let phone = tx
+            .pair_device(&owner(), "mobile", Some("fixture"), "android", None, &[])
+            .await
+            .unwrap()
+            .device_id;
+        let expired = tx
+            .pair_device(&owner(), "expired", Some("expired"), "android", None, &[])
+            .await
+            .unwrap()
+            .device_id;
+        tx.commit().await.unwrap();
+        let s = Arc::new(Fixture {
+            ctx: ctx.clone(),
+            device: id.clone(),
+            count: AtomicUsize::new(0),
+        });
+        let app = AppState::new(
+            Default::default(),
+            http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            s.clone(),
+        )
+        .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
+        .with_service(Gateway::new(
+            owner(),
+            Ports {
+                identity: s.clone(),
+                runtime: s.clone(),
+                views: s.clone(),
+                wake: s.clone(),
+                auxiliary: s.clone(),
+                updates: s.clone(),
+                cli: None,
+            },
+        ));
+        let other_ctx = workspace(Uuid::new_v4(), 1).0;
+        assert!(
+            Gateway::wake_device(&app, &other_ctx, &f, "wrong", &id, &call())
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            Gateway::wake_device(&app, &ctx, &f, "other", &other, &call()).await,
+            Err(CoreError::Legacy { status: 404, .. })
+        ));
+        let rows = Gateway::inventory(&app, &ctx, &call()).await.unwrap();
+        assert!(!rows.iter().any(|r| r["id"] == other || r["id"] == expired));
+        let android = rows.iter().find(|r| r["id"] == phone).unwrap();
+        assert_eq!(android["granted"]["phone"], false);
+        assert!(android.get("wakeable").is_none());
+        for target in [&phone, &offline] {
+            let result = Gateway::wake_device(&app, &ctx, &f, "offline", target, &call())
+                .await
+                .unwrap();
+            assert_eq!(result.status, DeviceStatus::Offline);
+            assert!(!result.ok && !result.online);
+            assert_eq!(result.detail, "该设备未配置远程唤醒");
+        }
+        let unavailable = Gateway::wake_for_cli(&app, &ctx, &f, "cli", &offline, &call())
+            .await
+            .unwrap();
+        assert_eq!(unavailable.detail, "该设备不支持远程唤醒");
+        assert_eq!(s.count.load(Ordering::SeqCst), 0);
+        for _ in 0..2 {
+            let result = Gateway::wake_device(&app, &ctx, &f, "unknown", &id, &call())
+                .await
+                .unwrap();
+            assert_eq!(result.status, DeviceStatus::Sleeping);
+            assert!(!result.ok && !result.online);
+            assert_eq!(result.detail, "唤醒暂时失败，请稍后重试");
+        }
+        let key = operation_key("device.wake", "unknown", &id).unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+        assert_eq!(s.count.load(Ordering::SeqCst), 1);
+        let failed = Gateway::wake_device(&app, &ctx, &f, "cooldown", &id, &call())
+            .await
+            .unwrap();
+        assert_eq!(failed.detail, "唤醒冷却中，请稍后重试");
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.revoke_device(&owner(), &id, &Value::Null).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            Gateway::wake_device(&app, &ctx, &f, "revoked", &id, &call()).await,
+            Err(CoreError::Legacy { status: 404, .. })
+        ));
+        assert_eq!(s.count.load(Ordering::SeqCst), 2);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn recovery_does_not_roll_back_other_devices() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut devices = vec![];
+        for id in ["defer", "recover"] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let pair = tx
+                .pair_device(&owner(), id, None, "linux", None, &[])
+                .await
+                .unwrap();
+            let fixture = Fixture {
+                ctx: ctx.clone(),
+                device: pair.device_id,
+                count: AtomicUsize::new(0),
+            };
+            let link = tx.device_token(&pair.token).await.unwrap();
+            tx.attach_device(&link).await.unwrap();
+            tx.device_hello(&link, &Hello::parse(&hello(), false, false).unwrap())
+                .await
+                .unwrap();
+            let op = fixture.prepare(&mut tx, id).await.unwrap();
+            let key = tx
+                .device_intent("device.call", id, &link.device)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let attempt = tx.device_claim(&key).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.begin_device_call(&link, &attempt, &op, &HashSet::new())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            devices.push(fixture);
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.sweep_devices(true, &devices[0]).await.unwrap());
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.device_effect(&devices[0].device, "defer")
+                .await
+                .unwrap(),
+            Some(EffectState::Sending)
+        );
+        assert_eq!(
+            read.device_effect(&devices[1].device, "recover")
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
     }
     isolated(run).await
 }

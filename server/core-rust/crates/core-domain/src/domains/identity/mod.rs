@@ -110,6 +110,37 @@ pub struct LegacyGrant<'a> {
 /// Only the legacy session authority may consume a grant. The grant id must
 /// be committed with the SQLite receipt before returning.
 pub trait LegacyAccounts: Send + Sync {
+    /// Preparing twice with the same old token returns the same sealed reply.
+    /// Confirmation is idempotent, even if N has already changed the version.
+    fn prepare_refresh<'a>(
+        &'a self,
+        wid: Uuid,
+        session: &'a Session,
+        token: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, Login>;
+    fn confirm_refresh<'a>(
+        &'a self,
+        wid: Uuid,
+        session: &'a Session,
+        digest: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, ()>;
+    fn logout<'a>(&'a self, wid: Uuid, session: &'a Session, call: &'a Call) -> Pending<'a, ()>;
+    fn quarantine<'a>(
+        &'a self,
+        wid: Uuid,
+        deletion: Uuid,
+        hold: bool,
+        call: &'a Call,
+    ) -> Pending<'a, ()>;
+    fn enroll<'a>(
+        &'a self,
+        wid: Uuid,
+        subject: &'a str,
+        material: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, ()>;
     fn accept<'a>(&'a self, grant: LegacyGrant<'a>, call: &'a Call) -> Pending<'a, Login>;
     /// N revalidates the original credential and the exact session before
     /// granting G permission to block a different client or isolate an account.

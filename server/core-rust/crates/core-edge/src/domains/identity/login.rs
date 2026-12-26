@@ -74,6 +74,7 @@ impl Gateway {
     ) -> Result<Value> {
         let binding = token()?;
         let p = PendingLogin {
+            configuration_valid: true,
             id: Uuid::new_v4().to_string(),
             step: Uuid::new_v4().to_string(),
             kind: kind.into(),
@@ -85,7 +86,7 @@ impl Gateway {
             version: 1,
         };
         let mut tx = self.write(call).await?;
-        tx.open_login(&p, &self.vault, &hash(&format!("{ip:?}")))
+        tx.open_login(&p, &self.vault, &hash(&limits::ip_key(ip)))
             .await?;
         tx.commit().await?;
         Ok(
@@ -190,17 +191,27 @@ impl Gateway {
                     return Err(error(400, "请输入有效的手机号"));
                 }
                 secret.account = phone.into();
-                let sent = self
-                    .external(
-                        SMS,
-                        "sms",
-                        call,
-                        self.provider.action(SMS, &json!({"phone":phone}), None, ip),
-                    )
-                    .await?;
+                // Reserve a slot before spending SMS quota. No SQL
+                // transaction spans the provider request.
                 let mut info = self
                     .open("sms_otp", secret, None, 600_000, ip, call)
                     .await?;
+                let id = info["transactionId"].as_str().ok_or(CoreError::Internal)?;
+                let sent = match self
+                    .external(
+                        SMS,
+                        id,
+                        call,
+                        self.provider.action(SMS, &json!({"phone":phone}), None, ip),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.close(id, call).await?;
+                        return Err(e);
+                    }
+                };
                 info["resendAfterSeconds"] = sent["resendAfterSeconds"].clone();
                 info
             }
@@ -240,7 +251,46 @@ impl Gateway {
         info["provider"] = json!(c.provider);
         Ok(reply(200, info))
     }
+    async fn exchange_login(
+        &self,
+        route: &str,
+        id: &str,
+        payload: &Value,
+        ip: Option<IpAddr>,
+        call: &Call,
+    ) -> Result<Verified> {
+        let mut acquired = None;
+        let result = self
+            .external(route, id, call, async {
+                let v = self.provider.login(route, payload, ip).await?;
+                if let Verified::Session(s) = &v {
+                    acquired = Some(s.clone());
+                }
+                Ok(v)
+            })
+            .await;
+        if result.is_err()
+            && let Some(u) = acquired
+        {
+            let _ = self.provider.revoke(&u).await;
+        }
+        result
+    }
     async fn finish(
+        &self,
+        p: PendingLogin,
+        u: Upstream,
+        origin: &str,
+        bootstrap: Option<&str>,
+        call: &Call,
+    ) -> Result<Response> {
+        let result = self.issue(p, u.clone(), origin, bootstrap, call).await;
+        if result.is_err() {
+            let _ = self.provider.revoke(&u).await;
+        }
+        result
+    }
+    async fn issue(
         &self,
         p: PendingLogin,
         u: Upstream,
@@ -261,10 +311,20 @@ impl Gateway {
         let target = if linking {
             primary
         } else {
-            self.read()
+            let owner = self
+                .read()
                 .await?
                 .session_owner(&cfg.base, &u.subject, primary)
-                .await?
+                .await;
+            match owner {
+                Err(CoreError::NotFound) => {
+                    let mut tx = self.write(call).await?;
+                    let wid = tx.enroll_legacy(&cfg.base, &u.subject, primary).await?;
+                    tx.commit().await?;
+                    wid
+                }
+                other => other?,
+            }
         };
         self.bindings.protection.check(&target.to_string())?;
         let instance = p.secret.instance_hash.as_deref();
@@ -298,7 +358,8 @@ impl Gateway {
                 digest: &hash(&token),
             })
             .await?;
-            self.protected_commit(tx).await?;
+            self.commit_login(tx, &hash(&token)).await?;
+            self.remember(&id, 1).await;
             Login {
                 token,
                 session_id: id,
@@ -307,7 +368,19 @@ impl Gateway {
                 protocol: "native-v1".into(),
                 version: 1,
             }
-        } else if self.network.legacy.contains(&target) {
+        } else {
+            self.admit_legacy(target).await?;
+            if !self.network.legacy.contains(&target) {
+                self.bindings
+                    .legacy
+                    .enroll(
+                        target,
+                        &u.subject,
+                        &self.vault.enrollment_key(&cfg.base, &u.subject)?,
+                        call,
+                    )
+                    .await?;
+            }
             let grant = LegacyGrant {
                 id: &p.id,
                 target,
@@ -341,13 +414,12 @@ impl Gateway {
                 subject: u.subject,
             };
             let mut tx = self.write(call).await?;
+            tx.require_available(target).await?;
             tx.consume_login(&p.id).await?;
             tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
                 .await?;
             tx.commit().await?;
             login
-        } else {
-            return Err(CoreError::Forbidden);
         };
         self.logged_in(login, origin)
     }
@@ -378,10 +450,6 @@ impl Gateway {
         } else {
             Some(text(&data["stepId"], 100)?)
         };
-        if poll {
-            self.budget(format!("txn:{}", hash(id)), 60, "轮询请求过多，请稍后重试")
-                .await?
-        }
         let mut p = self
             .read()
             .await?
@@ -416,10 +484,19 @@ impl Gateway {
                     return self.offer_choice(p, c, ip, call).await;
                 }
                 let mut s = p.secret.upstream.take().ok_or_else(invalid_challenge)?;
-                let user = self.provider.status(&s).await?;
-                if user.subject != s.subject {
-                    return Err(error(410, "该账号已注销，请重新注册"));
+                if !p.configuration_valid {
+                    let _ = self.provider.revoke(&s).await;
+                    return Err(error(409, "用户中心配置已变化，请重新登录"));
                 }
+                let user = match self.provider.status(&s).await {
+                    Ok(user) if user.subject == s.subject => user,
+                    other => {
+                        let _ = self.provider.revoke(&s).await;
+                        return Err(other
+                            .err()
+                            .unwrap_or_else(|| error(410, "该账号已注销，请重新注册")));
+                    }
+                };
                 s.display_name = user.display;
                 s.email = user.email.or(s.email);
                 s.is_internal = user.is_internal;
@@ -449,22 +526,23 @@ impl Gateway {
         };
         // A choice can be retried after a definite refusal, but cannot be
         // submitted twice while the first credential exchange is in flight.
-        let lock = if route == CHOICE {
-            let mut pending = self.choices.lock().await;
-            pending.retain(|_, v| v.strong_count() > 0);
-            let lock = pending
-                .get(id)
-                .and_then(std::sync::Weak::upgrade)
-                .unwrap_or_else(|| Arc::new(Mutex::new(())));
-            pending.insert(id.to_owned(), Arc::downgrade(&lock));
-            Some(lock)
+        let lock = if matches!(route, CHOICE | SMS_LOGIN) {
+            Some(self.exchange_lock(id).await)
         } else {
             None
         };
         let _guard = lock
             .map(|m| {
-                m.try_lock_owned()
-                    .map_err(|_| error(429, "正在处理账号选择，请稍候"))
+                m.try_lock_owned().map_err(|_| {
+                    error(
+                        429,
+                        if route == CHOICE {
+                            "正在处理账号选择，请稍候"
+                        } else {
+                            "尝试次数过多，请稍后重试"
+                        },
+                    )
+                })
             })
             .transpose()?;
         let retryable = matches!(route, SMS_LOGIN | CHOICE);
@@ -480,9 +558,7 @@ impl Gateway {
         } else {
             self.close(id, call).await?
         }
-        let result = self
-            .external(route, id, call, self.provider.login(route, &payload, ip))
-            .await;
+        let result = self.exchange_login(route, id, &payload, ip, call).await;
         if retryable
             && (result.is_ok()
                 || matches!(
@@ -493,8 +569,12 @@ impl Gateway {
                     })
                 )
                 || (route == SMS_LOGIN && p.attempts >= 4))
+            && let Err(e) = self.close(id, call).await
         {
-            self.close(id, call).await?
+            if let Ok(Verified::Session(u)) = &result {
+                let _ = self.provider.revoke(u).await;
+            }
+            return Err(e);
         }
         match result? {
             Verified::Choice(c) => self.offer_choice(p, c, ip, call).await,
@@ -555,7 +635,7 @@ impl Gateway {
         if p.secret.choice.is_some() || p.secret.upstream.is_some() {
             return Ok(());
         }
-        if !word(code, 16, 256) {
+        if !p.configuration_valid || !word(code, 16, 256) {
             self.close(&p.id, call).await?;
             return Err(invalid_challenge());
         }
@@ -564,12 +644,7 @@ impl Gateway {
         tx.commit().await?;
         let payload = json!({"code":code,"codeVerifier":p.secret.verifier,"redirectUri":p.secret.redirect_uri});
         match self
-            .external(
-                EXCHANGE,
-                &p.id,
-                call,
-                self.provider.login(EXCHANGE, &payload, ip),
-            )
+            .exchange_login(EXCHANGE, &p.id, &payload, ip, call)
             .await
         {
             Ok(Verified::Choice(c)) => p.secret.choice = Some(c),
@@ -578,9 +653,29 @@ impl Gateway {
                 return Err(self.terminal(&p.id, e, true, call).await?);
             }
         }
-        let mut tx = self.write(call).await?;
-        tx.hold_login(&p, &self.vault).await?;
-        tx.commit().await?;
+        let result = async {
+            let mut tx = self.write(call).await?;
+            if let Some(u) = &p.secret.upstream {
+                match tx
+                    .session_owner(&self.provider.base, &u.subject, self.network.primary)
+                    .await
+                {
+                    Ok(wid) => tx.require_available(wid).await?,
+                    Err(CoreError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            tx.hold_login(&p, &self.vault).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            if let Some(u) = &p.secret.upstream {
+                let _ = self.provider.revoke(u).await;
+            }
+            return Err(self.terminal(&p.id, e, true, call).await?);
+        }
         Ok(())
     }
     pub(super) async fn callback(
@@ -595,18 +690,28 @@ impl Gateway {
         let mut app = binding && get("app").as_deref() == Some("1");
         let mut ok = false;
         if !binding && let Some(state) = get("state").filter(|s| word(s, 43, 43)) {
-            let pending = self
-                .read()
-                .await?
-                .pending_login(None, Some(&hash(&state)), &self.vault, None)
+            let key = hash(&state);
+            let active = flight(&self.callbacks, &key).await;
+            let result = active
+                .get_or_init(|| async {
+                    let Ok(mut read) = self.read().await else {
+                        return (false, false);
+                    };
+                    let Ok(p) = read
+                        .pending_login(None, Some(&key), &self.vault, None)
+                        .await
+                    else {
+                        return (false, false);
+                    };
+                    drop(read);
+                    let app = p.secret.app_return;
+                    let code = get("code")
+                        .filter(|_| get("error").is_none())
+                        .unwrap_or_default();
+                    (self.redeem(p, &code, ip, call).await.is_ok(), app)
+                })
                 .await;
-            if let Ok(p) = pending {
-                app = p.secret.app_return;
-                let code = get("code")
-                    .filter(|_| get("error").is_none())
-                    .unwrap_or_default();
-                ok = self.redeem(p, &code, ip, call).await.is_ok();
-            }
+            (ok, app) = *result;
         }
         let (title, note) = if binding {
             ("返回 NexBot", "请回到账号设置查看授权结果。")
