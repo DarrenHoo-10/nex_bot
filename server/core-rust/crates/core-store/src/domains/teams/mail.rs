@@ -56,7 +56,12 @@ impl PgWrite {
             }
             for m in self.team_unread(c).await? {
                 if wanted.iter().take(100).any(|v| *v == m["id"]) {
-                    self.team_consume(c, &m).await?;
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_mail SET status='delivered',delivered_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status IN ('pending','queued')",
+                        s(&m, "id"),
+                        c.now
+                    );
                     ids.push(m["id"].clone())
                 }
             }
@@ -79,6 +84,9 @@ impl PgWrite {
                 payload = json!({})
             }
             if cmd == "pull" {
+                if m["status"] == "delivered" {
+                    continue;
+                }
                 let summary = payload["brief"]
                     .as_str()
                     .or_else(|| body.lines().next())

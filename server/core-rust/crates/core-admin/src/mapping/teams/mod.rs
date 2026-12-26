@@ -372,6 +372,28 @@ pub const TABLES: &[Mapping] = &[
                 nullable: true,
                 ..Column::new("result_at", Kind::Integer)
             },
+            Column {
+                nullable: true,
+                ..Column::new("group_id", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("group_root_id", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("group_message_id", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("shots_dir", Kind::Text)
+            },
+            Column::new("shots_off", Kind::Integer),
+            Column::new("shots_tasks_json", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("shots_json", Kind::Text)
+            },
             Column::legacy_seq(),
         ],
     ),

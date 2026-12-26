@@ -191,3 +191,19 @@ pub trait Sessions: Send + Sync {
         operation: &'a Value,
     ) -> Reply<'a>;
 }
+/// Constructed by the D08 tool runner after verifying the caller's binding.
+#[derive(Clone, Copy)]
+pub struct BotScope<'a> {
+    pub bot: &'a str,
+    pub session: &'a str,
+    pub conversation: &'a str,
+    pub request: &'a str,
+    pub turn: i64,
+}
+/// D07/D08/D12/D13 validate the destination and append one input in the
+/// supplied transaction. No external calls while holding workflow locks.
+pub type InputRef<'a> = std::pin::Pin<Box<dyn Future<Output = crate::Result<String>> + Send + 'a>>;
+pub trait BotInputs<T>: Send + Sync {
+    fn answer<'a>(&'a self, tx: &'a mut T, request: &'a Value) -> InputRef<'a>;
+    fn result<'a>(&'a self, tx: &'a mut T, dispatch: &'a Value) -> InputRef<'a>;
+}

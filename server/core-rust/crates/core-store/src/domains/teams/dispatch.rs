@@ -1,5 +1,8 @@
 use super::*;
-fn select<'a>(facts: &'a Snapshot, arg: Option<&V>) -> std::result::Result<&'a V, &'static str> {
+pub(super) fn select<'a>(
+    facts: &'a Snapshot,
+    arg: Option<&V>,
+) -> std::result::Result<&'a V, &'static str> {
     let Some(arg) = arg else {
         return facts
             .devices
@@ -228,6 +231,10 @@ impl PgWrite {
             Err(e) => return Ok(fail(e)),
         };
         let device = s(d, "id");
+        let account = match views::account(d, &engine, s(a, "account")) {
+            Ok(v) => v,
+            Err(e) => return Ok(fail(e)),
+        };
         if by_worker && other["device_id"] != device {
             return Ok(fail(format!(
                 "--device 指定的设备与工人 {mode} 所在设备不一致"
@@ -345,10 +352,10 @@ impl PgWrite {
             c.run_id().to_owned()
         };
         let spec = compact(
-            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":a["model"],"effort":a["effort"],"role":a["role"],"account":a["account"],"goal":a["goal"],"brief":a["brief"]}),
+            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":a["model"],"effort":a["effort"],"role":a["role"],"accountId":account,"goal":a["goal"],"brief":a["brief"]}),
         );
         let (worker, name) = self.team_reserve_worker(&run, &spec, &title, c.now).await?;
-        let task = id();
+        let task = c.retry.clone().unwrap_or_else(id);
         exec!(
             self,
             "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,role,title,spec,launch_json,after_json,status,rounds,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$10)",

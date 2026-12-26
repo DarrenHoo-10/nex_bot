@@ -91,6 +91,7 @@ struct Command<'a> {
     key: String,
     device: String,
     request: String,
+    retry: Option<String>,
     worker: V,
     run: V,
     now: i64,
@@ -105,6 +106,9 @@ impl Command<'_> {
         s(&self.run, "id")
     }
     fn receipt(&self) -> V {
+        if self.retry.is_some() {
+            return V::Null;
+        }
         json!({"caller":self.key,"command":self.call.command,"request":self.request})
     }
 }
@@ -317,13 +321,20 @@ impl PgWrite {
             key,
             device,
             request: req,
+            retry: None,
             worker,
             run,
             now,
             cipher,
             facts,
         };
-        let result = if let Some(error) = deny(cmd, !c.worker.is_null(), call.native) {
+        let mut result = if !c.worker.is_null()
+            && matches!(cmd, "ask" | "escalate" | "note")
+            && !self.team_gate(s(&c.worker, "id")).await?.is_null()
+            && self.team_task(s(&c.worker, "id")).await?["assignment_status"] != "running"
+        {
+            fail("该指派已结束")
+        } else if let Some(error) = deny(cmd, !c.worker.is_null(), call.native) {
             fail(error)
         } else {
             match cmd {
@@ -346,10 +357,21 @@ impl PgWrite {
                 "send" | "reply" => self.team_lead_message(&c).await?,
                 "report" => self.team_report(&c).await?,
                 "start" => self.team_start(&c).await?,
+                "guide" | "models" | "agents" | "read" | "status" => self.team_query(&c).await?,
                 "devices" | "wake" => self.team_devices(&c).await?,
                 _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
             }
         };
+        if call.native && result["ok"] == true && !matches!(cmd, "inbox" | "pull" | "pull-ack") {
+            let pending=one!(self,"SELECT to_jsonb(count(*)) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND status='pending' AND read_at IS NULL",c.run_id()).as_i64().unwrap_or_default();
+            if pending > 0 {
+                let text = s(&result, "text");
+                result["text"] =
+                    format!("{text}\\n\\n另有 {pending} 条待拉取汇报，运行 `nex inbox` 查看。")
+                        .into();
+                result["data"]["unread"] = pending.into()
+            }
+        }
         if matches!(cmd, "task" | "inbox") && result["ok"] == true {
             self.team_changed(now).await?;
         }
@@ -370,12 +392,17 @@ impl PgWrite {
         Ok(result)
     }
 }
+mod bots;
 mod dispatch;
 mod effects;
+mod help;
 mod life;
 mod mail;
+mod panel;
 mod recover;
 mod report;
 mod review;
+mod settings;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
+mod views;

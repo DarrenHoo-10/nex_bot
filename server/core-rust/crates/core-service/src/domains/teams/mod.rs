@@ -10,7 +10,8 @@ use core_wire::domains::teams::TeamCall;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub const ROUTES: &[crate::http::Route] = &[];
+mod routes;
+pub use routes::{BotTeams, ROUTES};
 pub struct Teams(pub Box<dyn Sessions>);
 
 /// Called by D25 outside the socket reader. D25 must discard the reply if

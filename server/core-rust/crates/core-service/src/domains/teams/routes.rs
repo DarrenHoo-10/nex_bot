@@ -1,0 +1,160 @@
+use super::Teams;
+use crate::http::{
+    ApiError, AppState, LegacyJson, LegacyPath, LegacyQuery, Required, Route, Timeout, legacy,
+};
+use axum::{
+    extract::{MatchedPath, State},
+    response::Response,
+    routing::{get, post},
+};
+use core_domain::{
+    CoreError,
+    access::{WorkspaceContext, WriteFence},
+    domains::teams::BotInputs,
+    legacy_crypto::WorkspaceCipher,
+};
+use core_store::{Store, WriteTx, postgres::PgWrite};
+use core_wire::public::LegacyResponse;
+use serde_json::Value;
+use std::collections::HashMap;
+
+pub struct BotTeams(pub Box<dyn BotInputs<PgWrite>>);
+pub const ROUTES: &[Route] = &[
+    Route::new("/api/cli-agents/teams", Timeout::Normal, || get(panel)),
+    Route::new("/api/cli-agents/board", Timeout::Normal, || get(panel)),
+    Route::new("/api/cli-agents/team-settings", Timeout::Normal, || {
+        get(panel).put(configure)
+    }),
+    Route::new("/api/cli-agents/dispatch-defaults", Timeout::Normal, || {
+        get(panel).put(configure)
+    }),
+    Route::new("/api/cli-agents/teams/{run}/pause", Timeout::Normal, || {
+        post(control)
+    }),
+    Route::new(
+        "/api/cli-agents/teams/{run}/resume",
+        Timeout::Normal,
+        || post(control),
+    ),
+    Route::new(
+        "/api/cli-agents/teams/{run}/cancel",
+        Timeout::Normal,
+        || post(control),
+    ),
+    Route::new(
+        "/api/cli-agents/teams/{run}/workers/{name}/stop",
+        Timeout::Normal,
+        || post(control),
+    ),
+    Route::new(
+        "/api/cli-agents/teams/{run}/workers/{name}/retry",
+        Timeout::Normal,
+        || post(control),
+    ),
+    Route::new("/api/bots/collaborations", Timeout::Normal, || get(panel)),
+    Route::new("/api/bots/collaborations/decide", Timeout::Normal, || {
+        post(bot)
+    }),
+    Route::new("/api/bots/collaborations/stop", Timeout::Normal, || {
+        post(bot)
+    }),
+    Route::new("/api/bots/dispatches/accept", Timeout::Normal, || post(bot)),
+    Route::new("/api/bots/dispatches/cancel", Timeout::Normal, || post(bot)),
+];
+fn ok(body: Value) -> Response {
+    legacy(LegacyResponse { status: 200, body })
+}
+async fn panel(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    path: MatchedPath,
+    LegacyQuery(q): LegacyQuery<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let cipher = state.service::<WorkspaceCipher>()?;
+    let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
+    let mut tx = state.store()?.read(&ctx).await?;
+    Ok(ok(tx
+        .team_panel(&cipher, &facts, path.as_str(), &serde_json::json!(q))
+        .await?))
+}
+async fn configure(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    path: MatchedPath,
+    a: LegacyJson<Value>,
+) -> Result<Response, ApiError> {
+    let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    let result = tx
+        .team_configure(&facts, path.as_str().ends_with("/team-settings"), &a.value)
+        .await?;
+    tx.commit().await?;
+    Ok(ok(result))
+}
+async fn control(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    path: MatchedPath,
+    LegacyPath(params): LegacyPath<HashMap<String, String>>,
+    a: LegacyJson<Value, true>,
+) -> Result<Response, ApiError> {
+    let run = params.get("run").ok_or(CoreError::NotFound)?;
+    let name = params.get("name").map_or("", String::as_str);
+    if run.len() > 128
+        || name.len() > 64
+        || !run
+            .bytes()
+            .chain(name.bytes())
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || name.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return Err(CoreError::NotFound.into());
+    }
+    let action = path
+        .as_str()
+        .rsplit('/')
+        .next()
+        .ok_or(CoreError::NotFound)?;
+    let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
+    let cipher = state.service::<WorkspaceCipher>()?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    let body = tx
+        .team_control(&cipher, &facts, run, name, action, &a.value)
+        .await?;
+    tx.commit().await?;
+    Ok(ok(body))
+}
+async fn bot(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    path: MatchedPath,
+    a: LegacyJson<Value>,
+) -> Result<Response, ApiError> {
+    let op = path
+        .as_str()
+        .rsplit('/')
+        .next()
+        .ok_or(CoreError::NotFound)?;
+    let cipher = state.service::<WorkspaceCipher>()?;
+    let port = if op == "decide" {
+        Some(state.service::<BotTeams>()?)
+    } else {
+        None
+    };
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    let body = tx
+        .team_bot_command(&cipher, port.as_ref().map(|p| &*p.0), op, &a.value)
+        .await?;
+    tx.commit().await?;
+    Ok(ok(body))
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn route_inventory() {
+        assert_eq!(super::ROUTES.len(), 14)
+    }
+}
