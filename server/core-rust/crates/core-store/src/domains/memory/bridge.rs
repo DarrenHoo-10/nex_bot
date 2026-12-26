@@ -222,11 +222,57 @@ impl LibraryBridge {
     }
 }
 impl Sources<PgRead> for LibraryBridge {
+    fn catalog<'a>(&'a self, _: &'a mut PgRead) -> Reply<'a, Snapshot> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+    fn pages<'a>(&'a self, _: &'a mut PgRead, _: &'a [String]) -> Reply<'a, Vec<Document>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+    fn lexical_pages<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a str,
+        _: &'a [String],
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+    fn page_vectors<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a [String],
+        _: &'a lib::Vector,
+    ) -> Reply<'a, Vec<lib::search::PageVector>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+
     fn snapshot<'a>(&'a self, tx: &'a mut PgRead) -> Reply<'a, Snapshot> {
         Box::pin(async move { Ok(self.owned_snapshot(tx).await?.source) })
     }
 }
 impl Sources<PgWrite> for LibraryBridge {
+    fn catalog<'a>(&'a self, _: &'a mut PgWrite) -> Reply<'a, Snapshot> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+    fn pages<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Reply<'a, Vec<Document>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+    fn lexical_pages<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a [String],
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+    fn page_vectors<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a [String],
+        _: &'a lib::Vector,
+    ) -> Reply<'a, Vec<lib::search::PageVector>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+
     fn snapshot<'a>(&'a self, tx: &'a mut PgWrite) -> Reply<'a, Snapshot> {
         Box::pin(async move { Ok(self.locked_snapshot(tx).await?.source) })
     }
@@ -308,6 +354,26 @@ impl<M: Send> PgTx<M> {
 }
 
 impl MemoryWrite<PgWrite> for LibraryBridge {
+    fn document_ids_after<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: usize,
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+    fn lock_delete_target<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: bool) -> Reply<'a, ()> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+    fn automatic_body<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: i64,
+    ) -> Reply<'a, Option<String>> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
+
     fn change<'a>(
         &'a self,
         tx: &'a mut PgWrite,
