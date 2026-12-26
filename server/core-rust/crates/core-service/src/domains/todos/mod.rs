@@ -1,4 +1,5 @@
 //! D10 · Owner todo panel and daily preference.
+pub mod nex;
 use crate::http::{LegacyJson, Required};
 use axum::{extract::MatchedPath, routing::post};
 use core_domain::{
