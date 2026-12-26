@@ -61,7 +61,7 @@ impl<M: Send> PgTx<M> {
         let app = one!(
             self,
             &format!(
-                "{APP} AND a.connector_id=$2 AND a.receiver_generation=$3 AND a.bot_id=$4 AND a.owner_userid=$5 AND c.enabled AND b.status='active' AND a.connection='connected'"
+                "{APP} AND a.connector_id=$2 AND a.receiver_generation=$3 AND a.bot_id=$4 AND a.owner_userid=$5 AND c.enabled=1 AND b.status='active' AND a.connection='connected'"
             ),
             o["connector_id"].as_str(),
             o["receiver_generation"].as_i64(),

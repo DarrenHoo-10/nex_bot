@@ -652,3 +652,79 @@ async fn recovery_isolates_an_invalid_import_and_enters_the_workflow_before_clai
         tx.commit().await.unwrap();
     }).await;
 }
+
+#[tokio::test]
+async fn bulk_changes_keep_per_child_counts_and_reject_a_retired_destination() {
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let first = create(&app, "first").await;
+        let second = create(&app, "second").await;
+        let old = preview(&app, &first, "delete").await;
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES
+                (app.current_wid(),'a','{first}','local-owner','open'),
+                (app.current_wid(),'b','{first}','local-owner','open'),
+                (app.current_wid(),'c','{second}','local-owner','open');
+            UPDATE app.conversations SET bot_id='{second}' WHERE id='a';
+            UPDATE app.conversations SET title='changed' WHERE id='b';
+            DELETE FROM app.conversations;"
+            ),
+        )
+        .await;
+        let revisions: Vec<i64> = sqlx::query_scalar(
+            "SELECT revision FROM app.bot_lifecycle_revisions
+            WHERE wid=$1 ORDER BY bot_id=$2 DESC",
+        )
+        .bind(db.wid)
+        .bind(&first)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(revisions, [5, 4]);
+        // The net child count is zero, but an old ticket must still be invalid.
+        assert_eq!(execute(&app, &old, "old").await.0, 409);
+        let ticket = preview(&app, &first, "delete").await;
+        assert_eq!(execute(&app, &ticket, "retire").await.0, 202);
+        let mut tx = db.runtime.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.wid',$1,true)")
+            .bind(db.wid.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT control.bind_writer($1,1,$2,1)")
+            .bind(db.cut)
+            .bind(fence.owner_boot())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let result = sqlx::query(
+            "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES
+                (app.current_wid(),'d',$1,'local-owner','open'),
+                (app.current_wid(),'e',$2,'local-owner','open')",
+        )
+        .bind(&second)
+        .bind(&first)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            result.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+        tx.rollback().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.conversations WHERE wid=$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    })
+    .await;
+}

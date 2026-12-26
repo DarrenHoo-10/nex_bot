@@ -46,21 +46,13 @@ async fn global_registration() {
 #[tokio::test]
 async fn generation_dedupe_recovery() {
     async fn scenario(db: crate::postgres::fixture::Database) {
-        sqlx::raw_sql(r#"DO $$ BEGIN
-IF to_regclass('app.personal_connectors') IS NULL THEN
- CREATE TABLE app.personal_connectors(wid uuid,id text,workspace_id text DEFAULT 'personal',owner_user_id text DEFAULT 'local-owner',kind text,name text,enabled boolean DEFAULT true,version bigint DEFAULT 1,transport text,url text,tools_json jsonb DEFAULT '[]',checked_at bigint,created_at bigint,error text,PRIMARY KEY(wid,id));
- PERFORM control.protect('app.personal_connectors');
- PERFORM control.guard('app.personal_connectors');
- PERFORM control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';
-END IF;
-END $$;"#).execute(&db.admin).await.unwrap();
         let store = db.store().await;
         let ctx = chat::context(db.wid).await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
         let seed="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
         INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
         INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'a','personal','local-owner','active','first'),(app.current_wid(),'b','personal','local-owner','active','second');
-        INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,enabled,version,url,transport,created_at) VALUES(app.current_wid(),'c','personal','local-owner','wecom','test',true,1,'wss://example.test','http',1);
+        INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,enabled,version,url,transport,created_at) VALUES(app.current_wid(),'c','personal','local-owner','wecom','test',1,1,'wss://example.test','http',1);
         INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at,owner_userid) VALUES(app.current_wid(),'c','w','fixture','a','connected',1,'u');";
         db.seed(&store, &ctx, &fence, seed).await;
         let key = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
@@ -158,7 +150,32 @@ END $$;"#).execute(&db.admin).await.unwrap();
         assert_eq!(tx.wecom_authorization(&task).await.unwrap(), Some(false));
         assert!(tx.wecom_answers("c", (0, 0)).await.unwrap().is_empty());
         tx.commit().await.unwrap();
-        let current = Receiver::from_row(&latest).unwrap();
+        for (version, enabled) in [(2, false), (3, true)] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.wecom_change(
+                "toggle",
+                "c",
+                &json!({"enabled":enabled,"version":version}),
+                &key,
+                &chat::Chat,
+            )
+            .await
+            .unwrap();
+            let row = tx.wecom_app("c").await.unwrap();
+            assert_eq!(row["enabled"], enabled);
+            assert_eq!(row["version"], version + 1);
+            tx.commit().await.unwrap();
+        }
+        let current = Receiver::from_row(
+            &store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_app("c")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         db.seed(
             &store,
             &ctx,

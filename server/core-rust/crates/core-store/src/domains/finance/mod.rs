@@ -35,7 +35,7 @@ fn table(feed: Feed) -> &'static str {
         Feed::Private => "app.stock_report_cursors",
     }
 }
-const BINDING: &str = "SELECT (to_jsonb(b)-'wid')||jsonb_build_object('version',c.version) FROM app.stock_finance_bindings b JOIN app.personal_connectors c ON c.wid=b.wid AND c.id=b.connector_id AND c.enabled AND c.kind='stock-finance' AND c.owner_user_id='local-owner' AND c.workspace_id='personal' WHERE b.wid=$1 AND b.instance_id=$2";
+const BINDING: &str = "SELECT (to_jsonb(b)-'wid')||jsonb_build_object('version',c.version) FROM app.stock_finance_bindings b JOIN app.personal_connectors c ON c.wid=b.wid AND c.id=b.connector_id AND c.enabled=1 AND c.kind='stock-finance' AND c.owner_user_id='local-owner' AND c.workspace_id='personal' WHERE b.wid=$1 AND b.instance_id=$2";
 impl<M: Send> PgTx<M> {
     /// D04 can use this on its own transaction. Old delegations remain restricted after rotation.
     pub async fn is_finance_session(&mut self, session: &str) -> Result<bool> {
@@ -172,13 +172,13 @@ impl PgWrite {
         let cid = old["connector_id"].as_str().map_or_else(id, String::from);
         let connector = one!(
             self,
-            "SELECT to_jsonb(enabled) FROM app.personal_connectors WHERE wid=$1 AND id=$2 AND kind='stock-finance' AND workspace_id='personal' AND owner_user_id='local-owner' FOR UPDATE",
+            "SELECT to_jsonb(enabled=1) FROM app.personal_connectors WHERE wid=$1 AND id=$2 AND kind='stock-finance' AND workspace_id='personal' AND owner_user_id='local-owner' FOR UPDATE",
             &cid
         );
         if connector.is_none() && old["grant_id"] != grant["delegationId"] {
             run!(
                 self,
-                "INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,name,url,transport,kind,enabled,created_at) VALUES($1,$2,'personal','local-owner','nex_stock 金融服务',$3,'http','stock-finance',true,$4)",
+                "INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,name,url,transport,kind,enabled,created_at) VALUES($1,$2,'personal','local-owner','nex_stock 金融服务',$3,'http','stock-finance',1,$4)",
                 &cid,
                 input.origin,
                 now()
@@ -207,7 +207,7 @@ impl PgWrite {
             self,
             "UPDATE app.personal_connectors SET tools_json=$3,checked_at=$4,version=version+1 WHERE wid=$1 AND id=$2 AND tools_json IS DISTINCT FROM $3",
             &cid,
-            input.tools,
+            input.tools.to_string(),
             now()
         );
         for (feed, value) in input.starts {
@@ -348,10 +348,10 @@ impl PgWrite {
         self.finance_current(b).await?;
         if run!(
             self,
-            "UPDATE app.personal_connectors SET tools_json=$4,checked_at=$5,error=NULL,version=version+CASE WHEN tools_json IS DISTINCT FROM $4 THEN 1 ELSE 0 END WHERE wid=$1 AND id=$2 AND version=$3 AND enabled AND kind='stock-finance'",
+            "UPDATE app.personal_connectors SET tools_json=$4,checked_at=$5,error=NULL,version=version+CASE WHEN tools_json IS DISTINCT FROM $4 THEN 1 ELSE 0 END WHERE wid=$1 AND id=$2 AND version=$3 AND enabled=1 AND kind='stock-finance'",
             s(&b["connector_id"]),
             number(&b["version"]),
-            tools,
+            tools.to_string(),
             now()
         ) != 1
         {

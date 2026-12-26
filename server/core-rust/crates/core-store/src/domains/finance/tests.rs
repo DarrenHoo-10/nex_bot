@@ -215,14 +215,6 @@ async fn session_exchange_and_revocation() {
 #[tokio::test]
 async fn history_and_report_replay() {
     isolated(|db|async move{
-        sqlx::raw_sql(r#"DO $$ BEGIN
-IF to_regclass('app.personal_connectors') IS NULL THEN
- CREATE TABLE app.personal_connectors(wid uuid,id text,workspace_id text DEFAULT 'personal',owner_user_id text DEFAULT 'local-owner',kind text,name text,enabled boolean DEFAULT true,version bigint DEFAULT 1,transport text,url text,tools_json jsonb DEFAULT '[]',checked_at bigint,created_at bigint,error text,PRIMARY KEY(wid,id));
- PERFORM control.protect('app.personal_connectors');
- PERFORM control.guard('app.personal_connectors');
- PERFORM control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';
-END IF;
-END $$;"#).execute(&db.admin).await.unwrap();
         let store=db.store().await;let ctx=context(db.wid).await;let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
         INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');

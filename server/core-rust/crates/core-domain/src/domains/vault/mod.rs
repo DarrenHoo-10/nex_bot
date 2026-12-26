@@ -5,7 +5,7 @@ use crate::{
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::BTreeMap, sync::LazyLock};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 mod crypto;
 pub use crypto::VaultKey;
@@ -199,56 +199,9 @@ impl Values {
     }
 }
 
-#[derive(Default)]
-pub struct Masks(Vec<Zeroizing<String>>);
-impl Masks {
-    pub fn include(&mut self, values: &Values) {
-        use base64::{
-            Engine,
-            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-        };
-        use std::fmt::Write;
-        for s in values.0.values().filter(|s| !s.is_empty()) {
-            self.0.push(Zeroizing::new(s.clone()));
-            if s.encode_utf16().count() < 4 {
-                continue;
-            }
-            let mut uri = Zeroizing::new(String::with_capacity(s.len() * 3));
-            for b in s.bytes() {
-                if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
-                    uri.push(char::from(b))
-                } else {
-                    let _ = write!(&mut *uri, "%{b:02X}");
-                }
-            }
-            if *uri != *s {
-                self.0.push(uri)
-            }
-            self.0.push(Zeroizing::new(STANDARD.encode(s)));
-            self.0.push(Zeroizing::new(URL_SAFE_NO_PAD.encode(s)));
-            if let Ok(escaped) = serde_json::to_string(s) {
-                let escaped = Zeroizing::new(escaped);
-                if &escaped[1..escaped.len() - 1] != s {
-                    self.0
-                        .push(Zeroizing::new(escaped[1..escaped.len() - 1].to_owned()))
-                }
-            }
-        }
-    }
-    pub fn contains(&self, text: &str) -> bool {
-        self.0.iter().any(|s| text.contains(s.as_str()))
-    }
-    pub fn redact(mut self, text: &str) -> String {
-        self.0.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        let mut out = Zeroizing::new(text.to_owned());
-        for value in self.0 {
-            if out.contains(value.as_str()) {
-                out = Zeroizing::new(out.replace(value.as_str(), "[已隐藏]"))
-            }
-        }
-        std::mem::take(&mut *out)
-    }
-}
+mod masks;
+pub use masks::{MaskKeep, Masks, StreamMasker};
+
 pub fn merge(form: &Value, input: &Value, previous: Option<(&Value, &Values)>) -> Result<Values> {
     let fields = fields(form)?;
     let obj = input
@@ -350,3 +303,6 @@ pub trait Wake<T>: Send + Sync {
         row: &'a Value,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Delivery>> + Send + 'a>>;
 }
+
+#[cfg(test)]
+mod parity;
