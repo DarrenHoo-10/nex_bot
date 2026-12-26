@@ -1,6 +1,7 @@
 mod dcp;
 mod preview;
 mod upgrade;
+mod wake;
 use crate::http::{
     self, ApiError, AppState, LegacyJson, LegacyQuery, Required, Route, StreamContext, Timeout,
     jobs, legacy,
@@ -21,8 +22,9 @@ use core_domain::{
     domains::{
         attachments::text,
         devices::*,
-        sync_push::{crypto::hash, error, now_ms, session},
+        sync_push::{error, now_ms, session},
     },
+    legacy_digest::hash,
     ports::Call,
 };
 use core_store::{
@@ -81,19 +83,27 @@ pub const ROUTES: &[Route] = &[
 pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: "devices.recover",
     owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Every(Duration::from_secs(15)),
+    schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Cancel,
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Gateway>()?;
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-            tx.sweep_devices(
-                matches!(run.phase, jobs::Phase::Recover),
-                g.ports.runtime.as_ref(),
-            )
-            .await?;
+            let more = tx
+                .sweep_devices(
+                    matches!(run.phase, jobs::Phase::Recover),
+                    g.ports.runtime.as_ref(),
+                )
+                .await?;
             tx.commit().await?;
-            Ok(None)
+            Ok(Some(
+                Instant::now()
+                    + if more {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(15)
+                    },
+            ))
         })
     },
 }];
@@ -101,6 +111,7 @@ pub struct Ports {
     pub identity: Arc<dyn Identity>,
     pub runtime: Arc<dyn Runtime<PgWrite>>,
     pub views: Arc<dyn Views<PgRead>>,
+    pub wake: Arc<dyn WakePort<PgRead>>,
     pub auxiliary: Arc<dyn AuxiliaryPort>,
     pub updates: Arc<dyn Updates>,
     pub cli: Option<Arc<dyn Cli>>,
@@ -110,6 +121,7 @@ pub struct Gateway {
     pub ports: Ports,
     links: Mutex<HashMap<String, Arc<Connection>>>,
     online: watch::Sender<u64>,
+    waking: wake::Flights,
     preview: preview::Hub,
 }
 struct Connection {
@@ -128,6 +140,7 @@ struct Live {
     synced: bool,
     preview: bool,
     cli: bool,
+    phone_supported: bool,
     info: Option<Value>,
     telemetry: Option<Value>,
     history: Vec<f64>,
@@ -151,6 +164,7 @@ impl Gateway {
             ports,
             links: Mutex::default(),
             online: watch::channel(0).0,
+            waking: Default::default(),
             preview: Default::default(),
         }
     }
@@ -342,7 +356,6 @@ impl Request<'_> {
     }
     async fn revoke(&self, id: &str, input: &Value) -> Result<Value> {
         let mut tx = self.write().await?;
-        let old = self.g.connection(id);
         let reason = tx.revoke_device(&self.g.owner, id, input).await?;
         if reason.is_none() {
             tx.mark_interrupted(Some(id), None, true, self.g.ports.runtime.as_ref())
@@ -352,8 +365,16 @@ impl Request<'_> {
         if let Some(reason) = reason {
             return Ok(json!({"ok":true,"revoked":false,"reason":reason}));
         }
-        if let Some(old) = old {
-            old.stop.cancel()
+        // A socket may have finished installing while the revocation waited.
+        // Re-read after commit, without terminating a later, valid re-pair.
+        if let Some(current) = self.g.connection(id)
+            && !self
+                .devices(Some(id))
+                .await?
+                .iter()
+                .any(|row| row.status == "bound" && row.connection == Some(current.link.socket))
+        {
+            current.stop.cancel()
         }
         self.auxiliary(
             "device.revoked",
@@ -593,7 +614,7 @@ async fn manage(
         }
         "/api/devices/clean-offline" => {
             let mut removed = 0;
-            for d in r.devices(None).await? {
+            for (d, wake) in g.directory(&app, &ctx, None).await? {
                 if d.status != "bound"
                     || d.session.as_deref() == Some(sid)
                     || g.owner.host.as_ref() == Some(&d.id)
@@ -601,11 +622,7 @@ async fn manage(
                 {
                     continue;
                 }
-                if g.ports
-                    .views
-                    .wakeable(&mut app.store()?.read(&ctx).await?, &d.id)
-                    .await?
-                {
+                if wake.is_some_and(|w| w.wakeable) {
                     continue;
                 }
                 if r.revoke(&d.id, &Value::Null).await?["revoked"] == true {

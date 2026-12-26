@@ -70,3 +70,62 @@ impl Outstanding {
         json!({"type":"cancel","callId":self.id,"argumentHash":self.argument_hash})
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceStatus {
+    Online,
+    Sleeping,
+    Offline,
+}
+impl DeviceStatus {
+    pub fn from_presence(online: bool, wakeable: bool) -> Self {
+        if online {
+            Self::Online
+        } else if wakeable {
+            Self::Sleeping
+        } else {
+            Self::Offline
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WakeState {
+    Idle,
+    Waking,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeInfo {
+    pub wakeable: bool,
+    pub wake_state: WakeState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeResult {
+    pub device_id: String,
+    pub ok: bool,
+    pub online: bool,
+    pub status: DeviceStatus,
+    pub detail: String,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub online: bool,
+    pub status: DeviceStatus,
+    pub wakeable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_state: Option<WakeState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_error: Option<String>,
+}

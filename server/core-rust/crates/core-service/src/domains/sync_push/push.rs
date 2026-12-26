@@ -55,8 +55,8 @@ pub(super) async fn register(
         tx.commit().await?;
     } else {
         let r = Registration::parse(&data, topic)?;
-        let mut hashes = vec![crypto::hash(&r.token)];
-        hashes.extend(r.activity.as_ref().map(crypto::hash));
+        let mut hashes = vec![hash(&r.token)];
+        hashes.extend(r.activity.as_deref().map(hash));
         let binding = Binding {
             target: ctx.wid(),
             version: Uuid::new_v4(),
@@ -111,7 +111,7 @@ async fn preflight(
         return Ok(Preflight::Skip);
     };
     let (token, sandbox) = if let Some(a) = address {
-        (Some(push.cipher.open(&a.ciphertext)?), a.sandbox)
+        (Some(push.cipher.decrypt(&a.ciphertext)?), a.sandbox)
     } else {
         (None, false)
     };

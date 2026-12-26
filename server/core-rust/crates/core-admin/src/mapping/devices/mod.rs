@@ -116,54 +116,57 @@ pub const TABLES: &[Mapping] = &[
             Column::new("version", Integer),
         ],
     ),
-    Mapping::copy(
-        "device_calls",
-        "app.device_calls",
-        &["id"],
-        &[
-            Column::new("id", Text),
-            Column::new("workspace_id", Text),
-            Column::new("owner_user_id", Text),
-            Column::new("bot_id", Text),
-            Column::new("target_kind", Text),
-            Column::new("device_id", Text),
-            Column::new("grant_id", Text),
-            Column::new("local_grant_id", Text),
-            Column::new("grant_version", Integer),
-            Column::new("local_policy_version", Integer),
-            Column::new("status", Text),
-            Column::new("delivery_count", Integer),
-            Column::new("lease_seq", Integer),
-            Column {
-                nullable: true,
-                ..Column::new("lease_issued_at", Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("lease_expires_at", Integer)
-            },
-            Column::new("deadline_at", Integer),
-            Column {
-                nullable: true,
-                ..Column::new("result_hash", Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("result_json", Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("received_at", Integer)
-            },
-            Column::new("created_at", Integer),
-            Column::new("version", Integer),
-            Column::new("result_in_tool", Boolean),
-            Column {
-                nullable: true,
-                ..Column::new("wire_hash", Text)
-            },
-        ],
-    ),
+    Mapping {
+        defaults: &["recovery_after"],
+        ..Mapping::copy(
+            "device_calls",
+            "app.device_calls",
+            &["id"],
+            &[
+                Column::new("id", Text),
+                Column::new("workspace_id", Text),
+                Column::new("owner_user_id", Text),
+                Column::new("bot_id", Text),
+                Column::new("target_kind", Text),
+                Column::new("device_id", Text),
+                Column::new("grant_id", Text),
+                Column::new("local_grant_id", Text),
+                Column::new("grant_version", Integer),
+                Column::new("local_policy_version", Integer),
+                Column::new("status", Text),
+                Column::new("delivery_count", Integer),
+                Column::new("lease_seq", Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("lease_issued_at", Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("lease_expires_at", Integer)
+                },
+                Column::new("deadline_at", Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("result_hash", Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("result_json", Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("received_at", Integer)
+                },
+                Column::new("created_at", Integer),
+                Column::new("version", Integer),
+                Column::new("result_in_tool", Boolean),
+                Column {
+                    nullable: true,
+                    ..Column::new("wire_hash", Text)
+                },
+            ],
+        )
+    },
     Mapping::copy(
         "device_resource_leases",
         "app.device_resource_leases",
@@ -192,7 +195,7 @@ mod tests {
             db.phase("IMPORTING").await;
             let plan = Plan {
                 wid: db.wid,
-                version: "D04",
+                version: "D04-recovery-v2",
                 chunk_size: 1,
                 secrets: None,
                 seal: false,

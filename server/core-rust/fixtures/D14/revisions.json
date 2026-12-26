@@ -219,5 +219,55 @@
     "units": 14,
     "contentHash": "4489ac68dd5e0c9eb21f0e6c3294139a7d51b793c0e2e515bdf6c12948537df1",
     "revision": "0eefe0b9c38a245795b54bdab52ab73a17ba70d28b872ddb5f713935cc959c89"
+  },
+  {
+    "name": "4.json",
+    "origin": "C:\\samples\\4.json",
+    "head": "eyJiIjpbMWUrMjEsMC4wMDAwMDEsMWUtNyx7fSxbXV0sImEiOnsiMyI6MywiYSI6dHJ1ZX19",
+    "repeat": 0,
+    "tail": "",
+    "fileKind": "text",
+    "truncated": false,
+    "units": 54,
+    "contentHash": "4b9a9f7402ab2bace85dab55cf5362d97695268420bd9a53b615ec6c57cde2a2",
+    "formatted": "{\n  \"b\": [\n    1e+21,\n    0.000001,\n    1e-7,\n    {},\n    []\n  ],\n  \"a\": {\n    \"3\": 3,\n    \"a\": true\n  }\n}",
+    "revision": "f294ba21425711ad371e5a1c07d5230087ce560b3609af9d661720a9f2f44f5a"
+  },
+  {
+    "name": "5.json",
+    "origin": "C:\\samples\\5.json",
+    "head": "eyIxIjoiW3t9XSw6IFwiaGVsbG9cIiIsImEiOiJcXCBcdCJ9",
+    "repeat": 0,
+    "tail": "",
+    "fileKind": "text",
+    "truncated": false,
+    "units": 36,
+    "contentHash": "b4a66c419913e3508160cbc2bbc24f5836a606908bfd8aa469267c1189e6e291",
+    "formatted": "{\n  \"1\": \"[{}],: \\\"hello\\\"\",\n  \"a\": \"\\\\ \\t\"\n}",
+    "revision": "0a812e0346c48ead3dc46758e14c24e2fc5a36bc1ece8ebef49d7e2fc39fd743"
+  },
+  {
+    "name": "6.json",
+    "origin": "C:\\samples\\6.json",
+    "head": "eyJ4IjoxLCJ4IjoyfQ==",
+    "repeat": 0,
+    "tail": "",
+    "fileKind": "text",
+    "truncated": false,
+    "units": 13,
+    "contentHash": "d38245cfdb5d2239d67fe2a719312768b668a6928d8d97d04fbce83215e50b44",
+    "revision": "8ce69cd6b0ac507bdb75afeac4b76918b265c29b185efebcde862e1ec0bc2601"
+  },
+  {
+    "name": "7.json",
+    "origin": "C:\\samples\\7.json",
+    "head": "eyJ6ZXJvIjotMCwib3RoZXIiOjEuMjV9",
+    "repeat": 0,
+    "tail": "",
+    "fileKind": "text",
+    "truncated": false,
+    "units": 24,
+    "contentHash": "4e82ac20443f24b052daabfb4a698e46029a87d1939741743c3152fa401f4829",
+    "revision": "53b835a4c658751cecc3ff51a82b55389ee2ccb2114f212fb6249c53f35728ae"
   }
 ]

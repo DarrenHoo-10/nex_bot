@@ -7,8 +7,9 @@ use core_domain::{
     Result,
     domains::{
         attachments::*,
-        sync_push::{crypto::Cipher, error, now_ms},
+        sync_push::{error, now_ms},
     },
+    legacy_crypto::WorkspaceCipher,
 };
 use core_wire::domains::attachments::{Annotation, ArchiveResult, File};
 pub use objects::*;
@@ -65,6 +66,22 @@ impl<M: Send> PgTx<M> {
         .map(record)
         .transpose()
     }
+    /// D07 forwarding and D22 receive only metadata for visible messages.
+    /// Bound the input page upstream and preserve SQLite row order across it.
+    pub async fn message_attachments(
+        &mut self,
+        bot: &str,
+        messages: &[String],
+        linked_only: bool,
+    ) -> Result<Vec<Record>> {
+        let w = self.context().wid();
+        sqlx::query("SELECT a.* FROM app.chat_attachments a JOIN app.chat_visible m ON m.id=a.message_id AND m.bot_id=a.bot_id
+            WHERE a.wid=$1 AND a.bot_id=$2 AND a.message_id=ANY($3)
+            AND (NOT $4 OR strpos(m.content,'/api/attachments/'||a.id)>0)
+            AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=a.wid AND f.task_id=m.task_id)
+            ORDER BY a.legacy_seq")
+            .bind(w).bind(bot).bind(messages).bind(linked_only).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(record).collect()
+    }
     pub async fn attachment_blob(&mut self, id: &str) -> Result<Blob> {
         let w = self.context().wid();
         if let Some((key,digest))=sqlx::query_as::<_,(String,String)>("SELECT object_key,ciphertext_hash FROM app.attachment_objects WHERE wid=$1 AND attachment_id=$2")
@@ -83,12 +100,12 @@ impl<M: Send> PgTx<M> {
         bot: &str,
         revision: &str,
         prefix: Option<&str>,
-        key: &Cipher,
+        key: &WorkspaceCipher,
     ) -> Result<Vec<Annotation>> {
         let w = self.context().wid();
-        sqlx::query_as::<_,(String,i64,i64,String)>("SELECT id,\"start\",\"end\",ciphertext FROM app.file_annotations WHERE wid=$1 AND bot_id=$2 AND revision IN ($3,$4) ORDER BY added,id")
+        sqlx::query_as::<_,(String,i64,i64,String)>("SELECT id,\"start\",\"end\",ciphertext FROM app.file_annotations WHERE wid=$1 AND bot_id=$2 AND revision IN ($3,$4) ORDER BY legacy_seq")
  .bind(w).bind(bot).bind(revision).bind(prefix.unwrap_or(revision)).fetch_all(self.connection()).await.map_err(db_error)?
- .into_iter().map(|(id,start,end,c)|Ok(Annotation{id,start,end,body:key.open(&c)?.to_string()})).collect()
+ .into_iter().map(|(id,start,end,c)|Ok(Annotation{id,start,end,body:key.decrypt(&c)?.to_string()})).collect()
     }
     pub async fn attachment_revision(&mut self, bot: &str) -> Result<i64> {
         let wid = self.context().wid();
@@ -104,18 +121,8 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    /// D25 takes this same transaction lock before changing the shared byte quota.
-    pub async fn attachment_lock(&mut self) -> Result<()> {
-        let w = self.context().wid();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,400))")
-            .bind(w.to_string())
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(())
-    }
     pub async fn cancel_archive(&mut self, id: &str, bot: &str, session: &str) -> Result<()> {
-        self.attachment_lock().await?;
+        self.lock_workflow().await?;
         let w = self.context().wid();
         sqlx::query("DELETE FROM app.archive_upload WHERE wid=$1 AND id=$2 AND bot_id=$3 AND session_id=$4 AND NOT complete").bind(w).bind(id).bind(bot).bind(session).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
@@ -129,6 +136,7 @@ impl PgWrite {
         }
         Ok(())
     }
+    /// D25 also takes lock_workflow before changing the shared byte quota.
     pub async fn save_attachment(
         &mut self,
         upload: Upload,
@@ -136,7 +144,7 @@ impl PgWrite {
         cli: i64,
         object_key: Option<&str>,
     ) -> Result<ArchiveResult> {
-        self.attachment_lock().await?;
+        self.lock_workflow().await?;
         let Upload {
             file,
             ciphertext,
@@ -302,9 +310,9 @@ impl PgWrite {
         prefix: Option<&str>,
         note: Annotation,
         remove: bool,
-        key: &Cipher,
+        key: &WorkspaceCipher,
     ) -> Result<Vec<Annotation>> {
-        self.attachment_lock().await?;
+        self.lock_workflow().await?;
         if !self.attachment_bot(bot, false).await? {
             return Err(error(404, "助手不存在"));
         }
@@ -323,7 +331,7 @@ impl PgWrite {
             }
         } else {
             sqlx::query("INSERT INTO app.file_annotations(wid,bot_id,revision,id,\"start\",\"end\",ciphertext) VALUES($1,$2,$3,$4,$5,$6,$7)")
- .bind(w).bind(bot).bind(revision).bind(note.id).bind(note.start).bind(note.end).bind(key.seal(&note.body)?).execute(self.connection()).await.map_err(db_error)?;
+ .bind(w).bind(bot).bind(revision).bind(note.id).bind(note.start).bind(note.end).bind(key.encrypt(&note.body)?).execute(self.connection()).await.map_err(db_error)?;
         }
         self.annotations(bot, revision, prefix, key).await
     }
