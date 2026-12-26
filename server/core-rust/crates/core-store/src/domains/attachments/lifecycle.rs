@@ -94,7 +94,7 @@ impl AttachmentLifecycle {
                   SELECT $1,l.id,l.bot_id,$2,$4 FROM (
                     SELECT operation_id FROM app.bot_lifecycle_objects WHERE wid=$1 AND object_key=$2
                     UNION SELECT $3::text WHERE $3::text IS NOT NULL
-                  ) waiter LEFT JOIN app.bot_lifecycle_operations l ON l.wid=$1 AND l.id=waiter.operation_id
+                  ) waiter JOIN app.bot_lifecycle_operations l ON l.wid=$1 AND l.id=waiter.operation_id
                   ON CONFLICT(wid,operation_id,object_key) DO UPDATE SET settled_at=excluded.settled_at
                   WHERE a.settled_at IS DISTINCT FROM excluded.settled_at")
                   .bind(wid).bind(key).bind(operation).bind(settled.then(now_ms)).execute(tx.connection()).await.map_err(db_error)?;
@@ -328,11 +328,31 @@ impl PgWrite {
                 let keys=sqlx::query_scalar::<_,String>("SELECT object_key FROM app.attachment_objects WHERE wid=$1 AND attachment_id=$2
                   UNION SELECT object_key FROM app.pending_attachment_uploads WHERE wid=$1 AND attachment_id=$2 ORDER BY object_key")
                     .bind(wid).bind(&row.file.id).fetch_all(self.connection()).await.map_err(db_error)?;
-                for key in keys {
-                    self.guard_bot_object_reference(&key).await?;
-                    self.track_withdrawal(operation, bot, &key, false).await?;
+                // Removing an old reference is allowed even if a prior delete
+                // still owns the reservation. Only publishers need the guard.
+                for key in &keys {
+                    self.lock_attachment_object(key).await?;
                 }
                 self.withdraw_attachment(&row.file.id).await?;
+                for key in keys {
+                    let settled = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND payload_ref=$2
+                            AND kind='attachment.delete' AND state='sent')
+                         AND NOT EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND payload_ref=$2
+                            AND kind IN ('attachment.put','attachment.delete')
+                            AND state IN ('ready','claimed','sending','unknown'))",
+                    )
+                    .bind(wid)
+                    .bind(&key)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    self.track_withdrawal(operation, bot, &key, settled).await?;
+                    if settled {
+                        // The withdrawal trigger may have just requeued this key.
+                        self.deleted_object(&key).await?;
+                    }
+                }
             }
             last = Some(format!("file:{}", row.file.id));
         }
