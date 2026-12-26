@@ -22,8 +22,9 @@ use core_domain::{
     domains::{
         attachments::text,
         devices::*,
-        sync_push::{crypto::hash, error, now_ms, session},
+        sync_push::{error, now_ms, session},
     },
+    legacy_digest::hash,
     ports::Call,
 };
 use core_store::{
@@ -82,19 +83,27 @@ pub const ROUTES: &[Route] = &[
 pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: "devices.recover",
     owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Every(Duration::from_secs(15)),
+    schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Cancel,
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Gateway>()?;
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-            tx.sweep_devices(
-                matches!(run.phase, jobs::Phase::Recover),
-                g.ports.runtime.as_ref(),
-            )
-            .await?;
+            let more = tx
+                .sweep_devices(
+                    matches!(run.phase, jobs::Phase::Recover),
+                    g.ports.runtime.as_ref(),
+                )
+                .await?;
             tx.commit().await?;
-            Ok(None)
+            Ok(Some(
+                Instant::now()
+                    + if more {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(15)
+                    },
+            ))
         })
     },
 }];
@@ -347,7 +356,6 @@ impl Request<'_> {
     }
     async fn revoke(&self, id: &str, input: &Value) -> Result<Value> {
         let mut tx = self.write().await?;
-        let old = self.g.connection(id);
         let reason = tx.revoke_device(&self.g.owner, id, input).await?;
         if reason.is_none() {
             tx.mark_interrupted(Some(id), None, true, self.g.ports.runtime.as_ref())
@@ -357,8 +365,16 @@ impl Request<'_> {
         if let Some(reason) = reason {
             return Ok(json!({"ok":true,"revoked":false,"reason":reason}));
         }
-        if let Some(old) = old {
-            old.stop.cancel()
+        // A socket may have finished installing while the revocation waited.
+        // Re-read after commit, without terminating a later, valid re-pair.
+        if let Some(current) = self.g.connection(id)
+            && !self
+                .devices(Some(id))
+                .await?
+                .iter()
+                .any(|row| row.status == "bound" && row.connection == Some(current.link.socket))
+        {
+            current.stop.cancel()
         }
         self.auxiliary(
             "device.revoked",

@@ -120,6 +120,9 @@ impl Runtime<PgWrite> for Fixture {
     fn unknown<'a>(&'a self, _: &'a mut PgWrite, ids: &'a [String]) -> Pending<'a, ()> {
         Box::pin(async move {
             assert!(!ids.is_empty());
+            if ids.iter().any(|id| id == "defer") {
+                return Err(CoreError::Conflict);
+            }
             Ok(())
         })
     }
@@ -599,12 +602,27 @@ async fn loopback_call_and_read_only_preview() {
         let cmd = json_frame(&mut node).await;
         assert_eq!(cmd["leaseMs"], 30000);
         assert_eq!(cmd["type"], "call");
-        let result = json!({"type":"result","callId":"op","argumentHash":cmd["argumentHash"],"resultHash":hash("{}"),"result":{}});
-        for _ in 0..2 {
-            node.send(Wire::text(result.to_string())).await.unwrap();
-            assert_eq!(json_frame(&mut node).await["type"], "ack")
+        let preimage = r#"{"2":1,"10":2,"z":"a","n":0}"#;
+        let mut result = json!({"type":"result","callId":"op","argumentHash":cmd["argumentHash"],"resultHash":hash(preimage),"result":null});
+        let first = result.to_string().replace(
+            r#""result":null"#,
+            r#""result": { "z":"\u0061", "10":2, "2":1.0, "n": -0 }"#,
+        );
+        result["result"] = serde_json::from_str(preimage).unwrap();
+        for text in [first, result.to_string()] {
+            node.send(Wire::text(text)).await.unwrap();
+            let ack = json_frame(&mut node).await;
+            assert_eq!(ack["type"], "ack");
+            assert_eq!(ack["resultHash"], hash(preimage));
         }
         work.await.unwrap().unwrap();
+        // A whole reconnect page may arrive before the client reads any ACK.
+        for _ in 0..100 {
+            node.send(Wire::text(result.to_string())).await.unwrap();
+        }
+        for _ in 0..100 {
+            assert_eq!(json_frame(&mut node).await["type"], "ack")
+        }
         assert_eq!(s.count.load(Ordering::SeqCst), 1);
         let run = {
             let app = cancel_app.clone();
@@ -786,6 +804,66 @@ async fn wake_requires_owned_binding_and_never_replays_unknown() {
             Err(CoreError::Legacy { status: 404, .. })
         ));
         assert_eq!(s.count.load(Ordering::SeqCst), 2);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn recovery_does_not_roll_back_other_devices() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut devices = vec![];
+        for id in ["defer", "recover"] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let pair = tx
+                .pair_device(&owner(), id, None, "linux", None, &[])
+                .await
+                .unwrap();
+            let fixture = Fixture {
+                ctx: ctx.clone(),
+                device: pair.device_id,
+                count: AtomicUsize::new(0),
+            };
+            let link = tx.device_token(&pair.token).await.unwrap();
+            tx.attach_device(&link).await.unwrap();
+            tx.device_hello(&link, &Hello::parse(&hello(), false, false).unwrap())
+                .await
+                .unwrap();
+            let op = fixture.prepare(&mut tx, id).await.unwrap();
+            let key = tx
+                .device_intent("device.call", id, &link.device)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let attempt = tx.device_claim(&key).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.begin_device_call(&link, &attempt, &op, &HashSet::new())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            devices.push(fixture);
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.sweep_devices(true, &devices[0]).await.unwrap());
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.device_effect(&devices[0].device, "defer")
+                .await
+                .unwrap(),
+            Some(EffectState::Sending)
+        );
+        assert_eq!(
+            read.device_effect(&devices[1].device, "recover")
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
     }
     isolated(run).await
 }

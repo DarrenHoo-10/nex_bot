@@ -278,7 +278,7 @@ impl Gateway {
 }
 impl Request<'_> {
     async fn require_bound(&self, tx: &mut PgWrite, id: &str) -> Result<()> {
-        tx.lock_devices().await?;
+        tx.lock_workflow().await?;
         tx.devices(&self.g.owner, Some(id))
             .await?
             .pop()
