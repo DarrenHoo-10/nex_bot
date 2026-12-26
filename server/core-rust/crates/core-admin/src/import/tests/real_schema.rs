@@ -134,6 +134,8 @@ impl Mirror {
                 }
                 fields.push(Column {
                     nullable: required == 0,
+                    envelope_prefix: (table == "cli_agent_images" && column == "ciphertext")
+                        .then_some("oss-gcm-v1:"),
                     ..Column::new(column, kind)
                 });
                 write!(ddl, ",{} {sql}", quote(column)).expect("DDL");

@@ -141,6 +141,12 @@ impl Source {
             let mut fields = BTreeSet::new();
             for c in m.columns {
                 ident(c.target)?;
+                if let Some(prefix) = c.envelope_prefix
+                    && (!matches!(c.kind, Kind::OffloadableCiphertext { .. })
+                        || prefix != "oss-gcm-v1:")
+                {
+                    return Err(Error::Mapping);
+                }
                 if let Kind::OffloadableCiphertext {
                     object_key,
                     ciphertext_hash,
@@ -152,7 +158,7 @@ impl Source {
                     if object_key == ciphertext_hash {
                         return Err(Error::Mapping);
                     }
-                    let (owner, fields) = if let Some(link) = lookup {
+                    let owner = if let Some(link) = lookup {
                         ident(link.table)?;
                         ident(link.local_key)?;
                         ident(link.foreign_key)?;
@@ -161,21 +167,21 @@ impl Source {
                         {
                             return Err(Error::Mapping);
                         }
-                        (
-                            link.table,
-                            vec![link.foreign_key, object_key, ciphertext_hash],
-                        )
+                        tables
+                            .iter()
+                            .find(|candidate| {
+                                candidate.source == link.table
+                                    && !candidate.omitted()
+                                    && candidate.index(link.foreign_key).is_ok()
+                                    && candidate.index(object_key).is_ok()
+                                    && candidate.index(ciphertext_hash).is_ok()
+                            })
+                            .ok_or(Error::Mapping)?
                     } else {
-                        (m.source, vec![object_key, ciphertext_hash])
+                        m
                     };
-                    for field in fields {
-                        if !db
-                            .prepare("SELECT 1 FROM pragma_table_xinfo(?) WHERE name=?")?
-                            .exists([owner, field])?
-                        {
-                            return Err(Error::Mapping);
-                        }
-                    }
+                    owner.index(object_key)?;
+                    owner.index(ciphertext_hash)?;
                 }
                 if !fields.insert(c.target)
                     || matches!(c.target, "wid" | "__pos")
@@ -337,8 +343,16 @@ impl Source {
                     Value::Text(s) if s.is_empty() && c.kind == Kind::OptionalCiphertext => {
                         absent = true;
                     }
-                    Value::Text(s) if s.is_empty() => self.check_object(view, c.kind)?,
-                    Value::Text(s) if secrets.verify(s) => (),
+                    Value::Text(s) if s.is_empty() => self.check_object(view, c.kind, false)?,
+                    Value::Text(s) => {
+                        let wrapped = c.envelope_prefix.and_then(|prefix| s.strip_prefix(prefix));
+                        if !secrets.verify(wrapped.unwrap_or(s)) {
+                            return Err(Error::Invalid);
+                        }
+                        if wrapped.is_some() {
+                            self.check_object(view, c.kind, true)?;
+                        }
+                    }
                     _ => return Err(Error::Invalid),
                 }
             }
@@ -360,7 +374,13 @@ impl Source {
                     } else {
                         value
                     };
-                    normalize(value, c)
+                    normalize(value, c).map_err(|err| {
+                        if c.kind == Kind::Jsonb && err == Error::Invalid {
+                            m.invalid_source(c)
+                        } else {
+                            err
+                        }
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?;
             (m.validate)(RowView {
@@ -377,7 +397,7 @@ impl Source {
             absent_ciphertext_rows,
         })
     }
-    fn check_object(&self, row: RowView<'_>, kind: Kind) -> Result<()> {
+    fn check_object(&self, row: RowView<'_>, kind: Kind, envelope: bool) -> Result<()> {
         let Kind::OffloadableCiphertext {
             object_key,
             ciphertext_hash,
@@ -387,10 +407,15 @@ impl Source {
             return Err(Error::Invalid);
         };
         let valid = |key: &str, hash: &str| {
-            if key.trim().is_empty()
-                || key.contains('\0')
-                || hash.len() != 64
-                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            let valid_digest = if envelope {
+                !hash.trim().is_empty() && !hash.chars().any(char::is_control)
+            } else {
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            };
+            if key.is_empty()
+                || key.trim() != key
+                || key.chars().any(char::is_control)
+                || !valid_digest
             {
                 return Err(Error::Invalid);
             }
@@ -492,7 +517,10 @@ pub(super) fn timestamp(value: time::OffsetDateTime) -> Result<String> {
 fn safe_json(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Array(items) => items.iter().all(safe_json),
-        serde_json::Value::Object(map) => map.values().all(safe_json),
+        serde_json::Value::Object(map) => {
+            map.iter().all(|(k, v)| !k.contains('\0') && safe_json(v))
+        }
+        serde_json::Value::String(s) => !s.contains('\0'),
         serde_json::Value::Number(n) => n
             .as_f64()
             .is_some_and(|x| x.fract() != 0.0 || x.abs() <= 9_007_199_254_740_991.0),

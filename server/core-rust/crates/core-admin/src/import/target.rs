@@ -2,6 +2,37 @@ use super::*;
 use source::{Page, hash_row};
 use sqlx::{Connection, PgConnection, Postgres, Row, Transaction, postgres::PgRow};
 use std::fmt::Write;
+use std::sync::Mutex;
+
+// Reject local duplicates before pool acquisition, even for a single-
+// connection pool. The database lock also covers separate admin processes.
+static RUNNING: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
+pub(super) struct Running(Uuid);
+impl Running {
+    pub fn enter(wid: Uuid) -> Result<Self> {
+        if !RUNNING.lock().map_err(|_| Error::Database)?.insert(wid) {
+            return Err(Error::AlreadyRunning);
+        }
+        Ok(Self(wid))
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(mut running) = RUNNING.lock() {
+            running.remove(&self.0);
+        }
+    }
+}
+
+pub(super) async fn lock_workspace(conn: &mut PgConnection, wid: Uuid) -> Result<i64> {
+    let (key,locked):(i64,bool)=sqlx::query_as(
+        "SELECT k,pg_try_advisory_lock(k) FROM (SELECT hashtextextended('core-import:' || $1::uuid::text,0) k) scoped"
+    ).bind(wid).fetch_one(conn).await?;
+    if !locked {
+        return Err(Error::AlreadyRunning);
+    }
+    Ok(key)
+}
 
 pub(super) struct Destination {
     wid: Uuid,
@@ -423,45 +454,51 @@ fn canonical_jsonb(expression: &str) -> String {
 
 async fn expected_hash(tx: &mut PgConnection, m: &Mapping, page: &Page) -> Result<Vec<u8>> {
     let mut expected = Context::new(&SHA256);
-    let json: Vec<_> = m
+    // Normalize one column per batch so invalid PG numerics and Unicode
+    // escapes can be attributed without logging values or database details.
+    let mut json = Vec::new();
+    for (i, c) in m
         .columns
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| (c.kind == Kind::Jsonb).then_some(i))
-        .collect();
-    if json.is_empty() {
-        for row in &page.rows {
-            hash_row(&mut expected, row);
-        }
-    } else {
+        .filter(|(_, c)| c.kind == Kind::Jsonb)
+    {
         let values: Vec<_> = page
             .rows
             .iter()
-            .flat_map(|row| {
-                json.iter().map(|&i| match &row[i] {
-                    Value::Text(s) => Some(s.as_str()),
-                    _ => None,
-                })
+            .map(|row| match &row[i] {
+                Value::Text(s) => Some(s.as_str()),
+                _ => None,
             })
             .collect();
-        let mut canonical = sqlx::query_scalar::<_, Option<String>>(&format!(
+        let canonical = sqlx::query_scalar::<_, Option<String>>(&format!(
             "SELECT {} FROM unnest($1::text[]) WITH ORDINALITY AS j(v,i) ORDER BY i",
             canonical_jsonb("v"),
         ))
         .bind(values)
-        .fetch_all(tx)
-        .await?
-        .into_iter();
-        for row in &page.rows {
-            let mut cells = row.clone();
-            for &i in &json {
-                cells[i] = canonical
-                    .next()
-                    .ok_or(Error::Integrity)?
-                    .map_or(Value::Null, Value::Text);
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| {
+            match err.as_database_error().and_then(|e| e.code()).as_deref() {
+                Some("22P05" | "22P02" | "22003") => m.invalid_source(c),
+                _ => Error::Database,
             }
-            hash_row(&mut expected, &cells);
+        })?;
+        json.push((i, canonical.into_iter()));
+    }
+    for row in &page.rows {
+        if json.is_empty() {
+            hash_row(&mut expected, row);
+            continue;
         }
+        let mut cells = row.clone();
+        for (i, canonical) in &mut json {
+            cells[*i] = canonical
+                .next()
+                .ok_or(Error::Integrity)?
+                .map_or(Value::Null, Value::Text);
+        }
+        hash_row(&mut expected, &cells);
     }
     Ok(expected.finish().as_ref().to_vec())
 }
