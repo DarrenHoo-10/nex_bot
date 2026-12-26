@@ -223,6 +223,7 @@ impl Sealed for StoppedAbandoned<'_> {}
 impl Registration for StoppedAbandoned<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.lock_workflow().await?;
         tx.cli_stopped_abandoned(self.op, self.key).await
     }
 }

@@ -12,6 +12,18 @@ pub use translation::TranslationPart;
 mod usage;
 pub use usage::{Booking, day_start};
 
+pub(super) const ELIGIBLE:&str="SELECT EXISTS(SELECT FROM app.cli_agent_sessions s JOIN app.cli_session_attention a ON a.wid=s.wid AND a.session_key=s.key
+ WHERE s.wid=app.current_wid() AND s.key=$1 AND s.state='idle' AND a.turn_device_ended_at=$2
+ AND coalesce(s.live_in,'') NOT IN ('terminal','desktop')
+ AND NOT EXISTS(SELECT FROM app.cli_agent_requests WHERE wid=s.wid AND session_key=s.key AND status='pending')
+ AND NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=s.wid AND t.session_key=s.key)
+ AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_board_changes g ON g.wid=w.wid AND g.workbench_id=w.id
+    WHERE w.wid=s.wid AND w.session_key=s.key)
+ AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_agent_outbox q ON q.wid=w.wid AND q.workbench_id=w.id
+    WHERE w.wid=s.wid AND w.session_key=s.key AND q.status IN ('pending','claimed','uncertain'))
+ AND NOT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE wid=s.wid AND session_key=s.key AND paused=1)
+ AND NOT EXISTS(SELECT FROM app.cli_agent_workbench WHERE wid=s.wid AND session_key=s.key AND (archived=1 OR deleted_at IS NOT NULL OR pending_handoff_json IS NOT NULL)))";
+
 pub struct Task {
     pub attempt: i64,
     pub kind: String,
@@ -56,18 +68,12 @@ impl<M> PgTx<M> {
  .bind(now_ms()).fetch_all(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_eligible(&mut self, key: &str, ended: i64) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_sessions s JOIN app.cli_session_attention a ON a.wid=s.wid AND a.session_key=s.key
- WHERE s.wid=app.current_wid() AND s.key=$1 AND s.state='idle' AND a.turn_device_ended_at=$2
- AND coalesce(s.live_in,'') NOT IN ('terminal','desktop')
- AND NOT EXISTS(SELECT FROM app.cli_agent_requests WHERE wid=s.wid AND session_key=s.key AND status='pending')
- AND NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=s.wid AND t.session_key=s.key)
- AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_board_changes g ON g.wid=w.wid AND g.workbench_id=w.id
-    WHERE w.wid=s.wid AND w.session_key=s.key)
- AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_agent_outbox q ON q.wid=w.wid AND q.workbench_id=w.id
-    WHERE w.wid=s.wid AND w.session_key=s.key AND q.status IN ('pending','claimed','uncertain'))
- AND NOT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE wid=s.wid AND session_key=s.key AND paused=1)
- AND NOT EXISTS(SELECT FROM app.cli_agent_workbench WHERE wid=s.wid AND session_key=s.key AND (archived=1 OR deleted_at IS NOT NULL OR pending_handoff_json IS NOT NULL)))")
- .bind(key).bind(ended).fetch_one(self.connection()).await.map_err(db_error)
+        sqlx::query_scalar(ELIGIBLE)
+            .bind(key)
+            .bind(ended)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
     }
     pub async fn cli_attention(&mut self) -> Result<Value> {
         let mut rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('key',session_key,'phase',phase,'rank',CASE phase WHEN 'error' THEN 0 WHEN 'needs_you' THEN 10 WHEN 'decide' THEN 11 WHEN 'done' THEN 20 WHEN 'working' THEN 30 WHEN 'dispatched' THEN 31 WHEN 'reviewing' THEN 32 ELSE 40 END,'counted',phase IN ('error','needs_you','decide'),'since',coalesce(phase_since,0),'seenAt',seen_at,'turnEndedAt',turn_ended_at,'turnReason',turn_reason,'turnByBot',turn_by_bot=1)) FROM app.cli_session_attention WHERE wid=app.current_wid() AND phase IS NOT NULL ORDER BY phase_since DESC,session_key LIMIT 5000")

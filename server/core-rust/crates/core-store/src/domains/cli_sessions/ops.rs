@@ -151,9 +151,7 @@ impl PgWrite {
         req: &Operation<'_>,
         cipher: &WorkspaceCipher,
     ) -> Result<Reservation> {
-        if req.source.starts_with("supervision:") || req.source.starts_with("triage_answer:") {
-            self.lock_workflow().await?;
-        }
+        self.lock_workflow().await?;
         if req.source.starts_with("triage_answer:") {
             // Keep the original waiter's receipt by op_id. Only definitive
             // rejections allow a new decision on the same card.
@@ -296,6 +294,7 @@ impl PgWrite {
         v: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<bool> {
+        self.lock_workflow().await?;
         let id = field(v, "opId")?;
         let row:Option<(String,String,String,Option<String>)>=sqlx::query_as("SELECT op,status,args_json,session_key FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND id=$2 FOR UPDATE")
  .bind(device).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -410,8 +409,8 @@ impl PgWrite {
         }
         self.cli_settle_entry(id, state, code, result, status != "sent", cipher)
             .await?;
-        if state == "failed" && matches!(op.as_str(), "archive" | "delete" | "stop_session") {
-            self.cli_reap_unstarted().await?;
+        if !uncertain && matches!(op.as_str(), "archive" | "delete" | "stop_session") {
+            self.cli_reap_settled_changes().await?;
         }
         self.cli_unstop_empty(target.as_deref()).await?;
         Ok(valid)
@@ -445,6 +444,7 @@ impl PgWrite {
     /// Only the producer which observed rejection before D04 admission may
     /// release this reservation. Timeouts after admission never call this.
     pub async fn cli_unsent(&mut self, id: &str, socket: Uuid, c: &WorkspaceCipher) -> Result<()> {
+        self.lock_workflow().await?;
         let row: Option<(String, String, Option<String>)> = sqlx::query_as(
             "UPDATE app.cli_agent_ops o
             SET status='failed',error_code='not_sent',finished_at=$3
@@ -483,7 +483,7 @@ impl PgWrite {
                 .await?;
         }
         if matches!(op.as_str(), "archive" | "delete" | "stop_session") {
-            self.cli_reap_unstarted().await?;
+            self.cli_reap_settled_changes().await?;
         }
         if matches!(op.as_str(), "interrupt" | "stop_session") {
             sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2
@@ -507,9 +507,32 @@ impl PgWrite {
             let targeted = body["noQueueFallback"] == true
                 || recovery::strict(&row, &body)
                 || body["regenerate"] == true;
-            sqlx::query("UPDATE app.cli_agent_outbox SET status=$2,op_id=NULL,error_code=NULL,version=version+1,updated_at=$3
+            if targeted {
+                // Only the producer that proved pre-admission failure may
+                // release this request. Keep the withdrawn row for history.
+                let entry = field(&row, "id")?;
+                sqlx::query(
+                    "DELETE FROM app.cli_agent_send_requests WHERE wid=app.current_wid()
+                    AND request_id=$1 AND outbox_id=$2",
+                )
+                .bind(field(&row, "request_id")?)
+                .bind(entry)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+                sqlx::query(
+                    "DELETE FROM app.cli_team_deliveries WHERE wid=app.current_wid()
+                    AND op_id=$1 AND outbox_id=$2 AND NOT done",
+                )
+                .bind(id)
+                .bind(entry)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            }
+            sqlx::query("UPDATE app.cli_agent_outbox SET status=$2,op_id=NULL,error_code=$4,version=version+1,updated_at=$3
                 WHERE wid=app.current_wid() AND op_id=$1")
-                .bind(id).bind(if targeted {"withdrawn"} else {"pending"}).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+                .bind(id).bind(if targeted {"withdrawn"} else {"pending"}).bind(now_ms()).bind(targeted.then_some("not_sent")).execute(self.connection()).await.map_err(db_error)?;
             self.cli_withdraw_pending(field(&row, "id")?, wb, c).await?;
             self.cli_clear_pause(wb, false).await?;
         }

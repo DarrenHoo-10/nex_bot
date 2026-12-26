@@ -28,7 +28,7 @@ CREATE INDEX cli_board_recent ON app.cli_agent_workbench(wid,updated_at DESC,leg
 CREATE INDEX cli_pastes_recent ON app.cli_agent_pastes(wid,session_key,sent_at DESC,legacy_seq DESC);
 CREATE INDEX cli_overview_active ON app.cli_agent_sessions(wid,device_id,key) WHERE hidden=0 AND state IN ('running','waiting');
 CREATE INDEX cli_open_requests ON app.cli_agent_requests(wid,expires_at,session_key) WHERE status='pending';
-CREATE INDEX cli_session_queue ON app.cli_agent_queue_state(wid,session_key);
+CREATE INDEX cli_queue_state_session ON app.cli_agent_queue_state(wid,session_key);
 CREATE INDEX cli_op_inflight ON app.cli_agent_ops(wid,session_key,op) WHERE status='sent';
 
 -- Keep withdrawn rows for request replay without occupying a live client id.

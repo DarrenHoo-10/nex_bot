@@ -3,22 +3,35 @@ use core_domain::legacy_digest::hash;
 
 /// Covers cancellation between the guard commit and queue admission. Use a
 /// token per producer, since a later client can resume the same durable plan.
-pub(super) struct Producer(Hub, Uuid);
+pub(super) struct Producer(Hub, Option<Uuid>);
+impl Producer {
+    pub(super) async fn finish(mut self) -> Result<()> {
+        if let Some(token) = self.1 {
+            self.0.finish_producer(token).await?;
+            self.1 = None;
+        }
+        Ok(())
+    }
+}
 impl Drop for Producer {
     fn drop(&mut self) {
+        let Some(token) = self.1 else { return };
         let h = self.0.clone();
-        let producer = self.1;
         tokio::spawn(async move {
-            let _ = retry_busy!(async {
-                let mut tx = h.write(&h.0.job, &h.call()).await?;
-                tx.cli_end_producer(Some(producer), h.0.boot_ms).await?;
-                tx.commit().await
-            });
+            let _ = h.finish_producer(token).await;
         });
     }
 }
 
 impl Hub {
+    async fn finish_producer(&self, token: Uuid) -> Result<()> {
+        retry_busy!(async {
+            let mut tx = self.write(&self.0.job, &self.call()).await?;
+            tx.lock_workflow().await?;
+            tx.cli_end_producer(Some(token), self.0.boot_ms).await?;
+            tx.commit().await.map(|_| ())
+        })
+    }
     pub(super) async fn guard_boards(
         &self,
         tx: &mut PgWrite,
@@ -28,7 +41,7 @@ impl Hub {
     ) -> Result<Producer> {
         let token = Uuid::new_v4();
         tx.cli_own_boards(source, plan, token, ops).await?;
-        Ok(Producer(self.clone(), token))
+        Ok(Producer(self.clone(), Some(token)))
     }
     pub(super) async fn lifecycle(
         &self,
@@ -93,11 +106,12 @@ impl Hub {
         let operation =
             |key: &str| format!("lifecycle:{}", hash(&json!([guard, path, key]).to_string()));
         let sources = calls.iter().map(|(k, ..)| operation(k)).collect::<Vec<_>>();
-        let _producer = self.guard_boards(&mut tx, &guard, &plan, &sources).await?;
+        let producer = self.guard_boards(&mut tx, &guard, &plan, &sources).await?;
         tx.commit().await?;
         for (key, socket, worker, older, args) in calls {
             let (d, _) = split(&key)?;
             if !self.current(d, socket) {
+                producer.finish().await?;
                 return Err(err(CliErrorCode::Busy));
             }
             let op = if delete { "delete" } else { "archive" };
@@ -112,19 +126,7 @@ impl Hub {
                     ..
                 }) if older || delete || worker => {}
                 Err(e) => {
-                    if !matches!(
-                        e,
-                        CoreError::UnknownEffect
-                            | CoreError::Timeout
-                            | CoreError::Cli {
-                                code: CliErrorCode::Unknown,
-                                ..
-                            }
-                    ) {
-                        let mut tx = self.write(ctx, call).await?;
-                        tx.cli_release_boards(&guard).await?;
-                        tx.commit().await?;
-                    }
+                    producer.finish().await?;
                     return Err(e);
                 }
             }
@@ -133,6 +135,8 @@ impl Hub {
         tx.lock_workflow().await?;
         let check = self.0.ext.workers(&mut tx, &keys, delete).await?;
         if check != workers {
+            drop(tx);
+            producer.finish().await?;
             return Err(CoreError::Conflict);
         }
         tx.cli_release_boards(&guard).await?;

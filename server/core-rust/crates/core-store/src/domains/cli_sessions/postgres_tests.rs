@@ -8,6 +8,7 @@ use crate::{
 const SYNC_HEAD: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())";
 
 pub(super) async fn connect(tx: &mut PgWrite, socket: Uuid) {
+    tx.lock_workflow().await.unwrap();
     sqlx::query("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
         VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,$1)
         ON CONFLICT(wid,id) DO UPDATE SET connection=excluded.connection")
@@ -172,6 +173,21 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
                 store.renew_current().await.unwrap()
             }
             let mut tx = store.write(&ctx, &f).await.unwrap();
+            // Populate the join targets as well as the outbox. One thousand
+            // workbenches share the requested device, only one has a ready head.
+            let end = (start + 249).min(9999);
+            sqlx::query("INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+                SELECT app.current_wid(),CASE WHEN n<1000 THEN 'd' ELSE 'other' END||':pi:'||n,CASE WHEN n<1000 THEN 'd' ELSE 'other' END,
+                'pi',n::text,'','/demo','idle',1,1,1 FROM generate_series($1::bigint,$2::bigint)n")
+                .bind(start).bind(end).execute(tx.connection()).await.unwrap();
+            sqlx::query("INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,created_at,updated_at)
+                SELECT app.current_wid(),'w'||n,CASE WHEN n<1000 THEN 'd' ELSE 'other' END||':pi:'||n,
+                CASE WHEN n<1000 THEN 'd' ELSE 'other' END,1,1 FROM generate_series($1::bigint,$2::bigint)n")
+                .bind(start).bind(end).execute(tx.connection()).await.unwrap();
+            sqlx::query("INSERT INTO app.cli_agent_queue_state(wid,workbench_id,session_key,paused,updated_at)
+                SELECT app.current_wid(),'w'||n,CASE WHEN n<1000 THEN 'd' ELSE 'other' END||':pi:'||n,n%2,1
+                FROM generate_series($1::bigint,$2::bigint)n")
+                .bind(start).bind(end).execute(tx.connection()).await.unwrap();
             sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
  SELECT app.current_wid(),n::text,CASE WHEN n%100<10 THEN 'd' ELSE 'other-'||(n%100)::text END,
  'd:pi:n',CASE WHEN n=1 THEN 'start' ELSE 'send' END,'{}',CASE WHEN n%10=0 THEN 'unknown' ELSE 'succeeded' END,'test',n
@@ -191,7 +207,16 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
  .bind(start).bind(start+249).bind(&body).execute(tx.connection()).await.unwrap();
             tx.commit().await.unwrap();
         }
-        for name in ["cli_agent_items", "cli_agent_ops", "cli_agent_outbox"] {
+        db.seed(&store,&ctx,&f,"INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,turn_device_ended_at)
+            VALUES(app.current_wid(),'d:pi:2','ws','owner',9)").await;
+        for name in [
+            "cli_agent_items",
+            "cli_agent_ops",
+            "cli_agent_outbox",
+            "cli_agent_workbench",
+            "cli_agent_sessions",
+            "cli_agent_queue_state",
+        ] {
             sqlx::query(&format!("ANALYZE app.{name}"))
                 .execute(&db.admin)
                 .await
@@ -234,7 +259,31 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
             .fetch_all(read.connection())
             .await
             .unwrap();
+        for table in [
+            "cli_agent_workbench",
+            "cli_agent_sessions",
+            "cli_agent_queue_state",
+            "cli_agent_outbox",
+        ] {
+            assert!(
+                !plan
+                    .iter()
+                    .any(|s: &String| s.contains(&format!("Seq Scan on {table}"))),
+                "{plan:#?}"
+            );
+        }
         indexed(plan, "cli_agent_outbox", "cli_pending_heads");
+        let plan=sqlx::query_scalar(&explain("SELECT paused FROM app.cli_agent_queue_state WHERE wid=app.current_wid() AND session_key=$1"))
+            .bind("d:pi:2").fetch_all(read.connection()).await.unwrap();
+        indexed(plan, "cli_agent_queue_state", "cli_queue_state_session");
+        let plan = sqlx::query_scalar(&explain(tasks::ELIGIBLE))
+            .bind("d:pi:2")
+            .bind(9i64)
+            .fetch_all(read.connection())
+            .await
+            .unwrap();
+        indexed(plan, "cli_agent_queue_state", "cli_queue_state_session");
+        assert!(read.cli_eligible("d:pi:2", 9).await.unwrap());
         let page = read
             .cli_page("d:pi:n", Some("1000"), false, &c)
             .await
@@ -1765,6 +1814,211 @@ async fn assistant_registration_rejects_stale_attempt_and_conflicting_receipt() 
         assert_eq!(saved, json!({"id":"topic-1"}));
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.inbound_receipt WHERE wid=app.current_wid() AND source='cli.assistance'").fetch_one(read.connection()).await.unwrap();
         assert_eq!(n, 1);
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn restart_after_stop_success_releases_the_abandoned_owner_not_a_live_one() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        let board = tx.cli_board_id("d:pi:sample").await.unwrap();
+        let plan = [json!({"id":board,"version":1})];
+        let source = "switch:crash";
+        tx.cli_own_boards(source, &plan, Uuid::new_v4(), &[source.into()])
+            .await
+            .unwrap();
+        let req = Operation {
+            source,
+            device: "d",
+            actor: "user",
+            op: "stop_session",
+            args: &json!({"ref":"pi:sample","force":false}),
+            socket,
+            timeout: 30000,
+            via: None,
+        };
+        let Reservation::New(op) = tx.cli_reserve(&req, &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op,"ok":true,"result":{"stopped":true}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(tx.cli_changing(&board).await.unwrap());
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_end_producer(None, now_ms() + 1).await.unwrap();
+        tx.cli_recover(true, &c).await.unwrap();
+        assert!(!tx.cli_changing(&board).await.unwrap());
+        assert!(matches!(
+            tx.cli_reserve(&req, &c).await.unwrap(),
+            Reservation::Replay(_)
+        ));
+        tx.cli_own_boards("switch:new", &plan, Uuid::new_v4(), &["switch:new".into()])
+            .await
+            .unwrap();
+        tx.cli_recover(false, &c).await.unwrap();
+        assert!(tx.cli_changing(&board).await.unwrap());
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn rejected_targeted_send_reuses_request_only_after_proven_non_admission() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+        let key = "d:pi:sample";
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("running")).await.unwrap();
+        let actor = "team:r:worker";
+        for (req, mut body) in [
+            (
+                "team-steer:retry",
+                json!({"actor":actor,"delivery":"steer","noQueueFallback":true}),
+            ),
+            (
+                "retry-regenerate",
+                json!({"delivery":"send","regenerate":true,"revisesMessageId":"original"}),
+            ),
+        ] {
+            body["text"] = json!("retry me");
+            body["clientMessageId"] = json!(req);
+            body["requestId"] = json!(req);
+            let first = tx.cli_submit(key, &body, &c).await.unwrap();
+            let old = first["messageId"].as_str().unwrap();
+            let op = tx
+                .cli_claim_for(key, socket, Some("rpc"), &c, Some(old))
+                .await
+                .unwrap()
+                .unwrap();
+            let team = json!({"op":"send","id":req,"key":key,"actor":actor});
+            if body["actor"] == actor {
+                tx.cli_bind_team_effect(&team, Some(&op.id), Some(old), false)
+                    .await
+                    .unwrap();
+            }
+            tx.cli_unsent(&op.id, Uuid::new_v4(), &c).await.unwrap();
+            assert!(!tx.cli_submit_once(key, &body, &c).await.unwrap().1);
+            tx.cli_unsent(&op.id, socket, &c).await.unwrap();
+            assert_eq!(
+                tx.cli_send_receipt(key, req, req).await,
+                Err(CoreError::NotFound)
+            );
+            let (second, created) = tx.cli_submit_once(key, &body, &c).await.unwrap();
+            let fresh = second["messageId"].as_str().unwrap();
+            assert!(created && fresh != old);
+            if body["actor"] == actor {
+                assert!(!tx.cli_team_bound(&team).await.unwrap());
+                assert_eq!(
+                    tx.cli_team_receipt(key, req, actor, &c).await.unwrap()["outboxId"],
+                    fresh
+                );
+            }
+            let sent = tx
+                .cli_claim_for(key, socket, Some("rpc"), &c, Some(fresh))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(sent.id, op.id);
+            tx.cli_unsent(&op.id, socket, &c).await.unwrap();
+            let result = if body["actor"] == actor {
+                json!({"accepted":true})
+            } else {
+                json!({"started":false,"turn":1})
+            };
+            tx.cli_reply("d", &json!({"opId":sent.id,"ok":true,"result":result}), &c)
+                .await
+                .unwrap();
+            let (again, created) = tx.cli_submit_once(key, &body, &c).await.unwrap();
+            assert!(!created);
+            assert_eq!(again["messageId"], fresh);
+            assert_eq!(again["status"], "confirmed");
+        }
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn expired_stop_deadline_waits_for_all_matching_receipts_before_unlocking() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[9; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        let board = tx.cli_board_id("d:pi:sample").await.unwrap();
+        let owner = Uuid::new_v4();
+        let sources = ["switch:one".to_owned(), "switch:two".to_owned()];
+        tx.cli_own_boards(
+            "switch:plan",
+            &[json!({"id":board,"version":1})],
+            owner,
+            &sources,
+        )
+        .await
+        .unwrap();
+        let mut ids = Vec::new();
+        for source in &sources {
+            let req = Operation {
+                source,
+                device: "d",
+                actor: "user",
+                op: "stop_session",
+                args: &json!({"ref":"pi:sample","force":false}),
+                socket,
+                timeout: 0,
+                via: None,
+            };
+            let Reservation::New(op) = tx.cli_reserve(&req, &c).await.unwrap() else {
+                panic!()
+            };
+            ids.push(op);
+        }
+        tx.cli_end_producer(Some(owner), 0).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_recover(false, &c).await.unwrap();
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_agent_ops WHERE wid=app.current_wid() AND status='unknown' AND op='stop_session'")
+            .fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(n, 2);
+        for id in ids {
+            assert!(tx.cli_changing(&board).await.unwrap());
+            tx.cli_reply(
+                "d",
+                &json!({"opId":id,"ok":true,"result":{"stopped":true}}),
+                &c,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!tx.cli_changing(&board).await.unwrap());
+        tx.commit().await.unwrap();
     }
     isolated(run).await;
 }

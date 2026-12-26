@@ -226,24 +226,18 @@ impl Hub {
                 .await?;
             tx.commit().await?;
             let stopped = self
-                .op(
+                .op_pinned(
                     ctx,
                     &change,
-                    d,
+                    (d, Some(socket)),
                     "stop_session",
                     json!({"ref":r,"force":plan["force"]==true}),
                     call,
                 )
                 .await;
-            match stopped {
-                Ok(v) if v["stopped"] == true => {}
-                Err(e @ (CoreError::Timeout | CoreError::UnknownEffect)) => return Err(e),
-                other => {
-                    let mut tx = self.write(ctx, call).await?;
-                    tx.cli_release_boards(&change).await?;
-                    tx.commit().await?;
-                    return Err(other.err().unwrap_or(err(CliErrorCode::Busy)));
-                }
+            if !matches!(&stopped,Ok(v) if v["stopped"]==true) {
+                _producer.finish().await?;
+                return Err(stopped.err().unwrap_or(err(CliErrorCode::Busy)));
             }
             plan["stoppedKey"] = json!(key);
         }

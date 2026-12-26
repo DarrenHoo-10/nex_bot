@@ -215,9 +215,8 @@ impl PgWrite {
         }
         Ok(())
     }
-    /// Once the producer is gone, a guard without any in-flight or successful
-    /// device operation is safe to release. A partially applied cascade still
-    /// needs the same versioned plan to finish from its existing receipts.
+    /// A live owner still has work to commit after an acknowledgement.
+    /// When the owner is gone only an unresolved operation can keep a guard.
     pub async fn cli_end_producer(&mut self, producer: Option<Uuid>, boot: i64) -> Result<()> {
         sqlx::query(
             "UPDATE app.cli_board_changes SET producer=NULL
@@ -229,13 +228,13 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
-        self.cli_reap_unstarted().await
+        self.cli_reap_settled_changes().await
     }
-    pub(super) async fn cli_reap_unstarted(&mut self) -> Result<()> {
+    pub(super) async fn cli_reap_settled_changes(&mut self) -> Result<()> {
         sqlx::query("DELETE FROM app.cli_board_changes b WHERE b.wid=app.current_wid()
             AND b.producer IS NULL AND b.sources IS NOT NULL
             AND NOT EXISTS (SELECT FROM app.cli_op_receipts r JOIN app.cli_agent_ops o ON (o.wid,o.id)=(r.wid,r.op_id)
-              WHERE r.wid=b.wid AND r.source_key=ANY(b.sources) AND (r.reply IS NULL OR o.status<>'failed'))")
+              WHERE r.wid=b.wid AND r.source_key=ANY(b.sources) AND (r.reply IS NULL OR o.status IN ('sent','unknown')))")
             .execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }

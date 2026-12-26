@@ -147,6 +147,7 @@ impl PgWrite {
         .is_some())
     }
     pub async fn cli_link(&mut self, device: &str, socket: Uuid) -> Result<()> {
+        self.lock_workflow().await?;
         if !self.cli_pin_device(device, socket).await? {
             return Err(CoreError::Busy);
         }
@@ -163,6 +164,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cli_connected(&mut self, device: &str, socket: Uuid) -> Result<()> {
+        self.lock_workflow().await?;
         if !self.cli_pin_device(device, socket).await? {
             return Err(CoreError::Busy);
         }
@@ -183,6 +185,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cli_directory(&mut self, device: &str, v: &Value) -> Result<Vec<String>> {
+        self.lock_workflow().await?;
         let now = now_ms();
         let full = v["full"].as_bool().ok_or(CoreError::Invalid)?;
         let mut keys = vec![];
