@@ -31,6 +31,10 @@ use tokio::{
     time::{Instant, timeout},
 };
 mod compact;
+mod flights;
+pub use flights::Flights;
+mod recovery;
+use recovery::{not_applied, reconcile};
 mod sync;
 pub use sync::Renewal;
 
@@ -43,7 +47,8 @@ pub struct Finance {
     pub reports: Arc<dyn Reports<PgWrite>>,
     pub managed: Arc<dyn Managed>,
     pub renewal: Mutex<Renewal>,
-    pub history: Mutex<()>,
+    pub history: Flights<bool>,
+    pub verification: Flights<()>,
     pub report_status: RwLock<Value>,
 }
 pub const ROUTES: &[Route] = &[
@@ -177,11 +182,24 @@ impl Finance {
         uri: &Uri,
         body: &Value,
     ) -> Result<()> {
+        self.authorized_binding(db, ctx, method, uri, body)
+            .await
+            .map(|_| ())
+    }
+    async fn authorized_binding(
+        &self,
+        db: &PgStore,
+        ctx: &WorkspaceContext,
+        method: &str,
+        uri: &Uri,
+        body: &Value,
+    ) -> Result<Option<Value>> {
         let session = user(ctx)?;
         if !db.read(ctx).await?.is_finance_session(session).await? {
-            return Ok(());
+            return Ok(None);
         }
-        self.verify_session(db, ctx, session, method == "POST")
+        let verified = self
+            .verify_session(db, ctx, session, method == "POST")
             .await?;
         let bot = self.connected(db, ctx).await?.unwrap_or_default();
         allowed(
@@ -190,7 +208,8 @@ impl Finance {
             uri.query().unwrap_or_default(),
             body,
             &bot,
-        )
+        )?;
+        Ok(Some(verified))
     }
     async fn verify_session(
         &self,
@@ -308,6 +327,12 @@ async fn verify(
         .ok_or(error(403, "此账号尚未连接金融助手"))?;
     Ok(reply(200, json!({"botId":bot})))
 }
+fn discovered(result: Result<Option<String>>) -> Result<Option<String>> {
+    match result {
+        Err(CoreError::Forbidden | CoreError::Identity { status: 403, .. }) => Ok(None),
+        other => other,
+    }
+}
 async fn discover(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
@@ -317,11 +342,12 @@ async fn discover(
     let db = state.store()?;
     let api = state.service::<Finance>()?;
     api.guard(db, &ctx, "GET", &uri, &Value::Null).await?;
-    let bot = api.connected(db, &ctx).await?;
+    let bot = api.connected(db, &ctx).await;
     if uri.path() == "/api/agents/finance" {
+        let bot = discovered(bot)?;
         return Ok(reply(200, json!({"botId":bot})));
     }
-    let bot = bot.ok_or(error(404, "金融助手尚未连接"))?;
+    let bot = bot?.ok_or(error(404, "金融助手尚未连接"))?;
     let body = db.read(&ctx).await?.finance_models(&bot).await?;
     Ok(reply(200, body))
 }
@@ -329,16 +355,25 @@ fn cursor(v: Option<&String>) -> Result<Option<i64>> {
     v.map(|n| n.parse::<i64>().map_err(|_| error(400, "历史消息位置无效")))
         .transpose()
 }
+#[derive(serde::Deserialize)]
+struct HistoryQuery {
+    #[serde(rename = "sessionId")]
+    session: Option<String>,
+    before: Option<String>,
+    after: Option<String>,
+}
 async fn read(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     uri: Uri,
-    LegacyQuery(q): LegacyQuery<HashMap<String, String>>,
+    LegacyQuery(q): LegacyQuery<HistoryQuery>,
 ) -> ResponseResult {
     let session = user(&ctx)?;
     let db = state.store()?;
     let api = state.service::<Finance>()?;
-    api.guard(db, &ctx, "GET", &uri, &Value::Null).await?;
+    let verified = api
+        .authorized_binding(db, &ctx, "GET", &uri, &Value::Null)
+        .await?;
     // Both desktop and delegated sessions must prove ownership. Keep all
     // network checks outside the final read snapshot. The sync jobs own
     // refresh, cursor advancement and any history writes.
@@ -359,7 +394,11 @@ async fn read(
     if number(&row["expires_at"]).unwrap_or(0) <= now() {
         return Err(error(503, "金融授权正在刷新，请稍后重试").into());
     }
-    api.verify_binding(&row).await?;
+    if !verified.as_ref().is_some_and(|v| {
+        scope(v) == scope(&row) && v["grant_id"] == row["grant_id"] && v["lease"] == row["lease"]
+    }) {
+        api.verify_binding(&row).await?;
+    }
     let mut tx = db.read(&ctx).await?;
     if tx.finance_binding(&api.stock.instance).await?.as_ref() != Some(&row) {
         return Err(error(409, "金融授权已变化，请刷新").into());
@@ -383,7 +422,7 @@ async fn read(
     let body = if uri.path() == "/api/finance/aliases" {
         tx.finance_aliases(&h).await?
     } else {
-        let id = json!(q.get("sessionId"));
+        let id = json!(q.session);
         let legacy = text(&id, 200)?;
         if uri.path().ends_with("/context") {
             compact::context(&mut tx, &h, legacy).await?
@@ -391,8 +430,8 @@ async fn read(
             tx.finance_messages(
                 &h,
                 legacy,
-                cursor(q.get("before"))?,
-                cursor(q.get("after"))?,
+                cursor(q.before.as_ref())?,
+                cursor(q.after.as_ref())?,
             )
             .await?
         }
@@ -434,10 +473,7 @@ async fn change(
     let key = scope(&row);
     let h = w.history(&bot, &key);
     if uri.path().ends_with("/compact") {
-        return Ok(reply(
-            200,
-            w.compact(&h, &row, session, legacy, data).await?,
-        ));
+        return Ok(reply(200, w.compact(&h, &row, session, legacy).await?));
     }
     let mut tx = w.write().await?;
     tx.lock_workflow().await?;
@@ -546,12 +582,7 @@ async fn apply_transfer(
         && p.unknown
         && observed(&current, app, &p.operation)
     {
-        let mut tx = db.write(ctx, fence).await?;
-        tx.finance_observed_channel(&p.operation, p.attempt).await?;
-        tx.commit().await?;
-        if current["owner"] == "core" {
-            port.resume(app).await?
-        }
+        reconcile(db, ctx, fence, port, app, p, Some(&current)).await?;
         // Settle only the matching effect. A stale POST cannot start a
         // second transfer or silently succeed for a different target.
         if retry.or(close) == Some(p.attempt)
@@ -561,6 +592,17 @@ async fn apply_transfer(
             return Ok(reply(200, current));
         }
         return Err(error(409, "通道版本已变化，请刷新").into());
+    }
+    if let Some(p) = &pending
+        && p.unknown
+        && not_applied(&current, app, &p.operation)
+    {
+        reconcile(db, ctx, fence, port, app, p, Some(&current)).await?;
+        return if close == Some(p.attempt) {
+            Ok(reply(200, json!({"closed":true,"channel":current})))
+        } else {
+            Err(error(409, "移交未执行，已释放，请重新发起").into())
+        };
     }
     if d["expectedVersion"] != current["version"] {
         return Err(error(409, "应用或版本已变化").into());
@@ -624,6 +666,17 @@ async fn apply_transfer(
         tx.finance_complete(attempt, if confirmed { "sent" } else { "unknown" })
             .await?;
         tx.commit().await?;
+        if !confirmed
+            && let Some(ref current) = actual
+            && not_applied(current, app, &operation)
+        {
+            let pending = db.read(ctx).await?.finance_pending(&object).await?;
+            if let Some(p) = pending
+                && p.attempt == attempt
+            {
+                reconcile(db, ctx, fence, port, app, &p, Some(current)).await?;
+            }
+        }
     }
     if let Some(v) = actual {
         if (confirmed || unsent) && owned_by(&v, app, "core") {

@@ -6,6 +6,7 @@ pub struct PendingEffect {
     pub attempt: Uuid,
     pub operation: String,
     pub unknown: bool,
+    pub due: bool,
 }
 impl PendingEffect {
     pub fn view(&self) -> Value {
@@ -14,17 +15,19 @@ impl PendingEffect {
 }
 impl<M: Send> PgTx<M> {
     pub async fn finance_pending(&mut self, object: &str) -> Result<Option<PendingEffect>> {
-        let row = sqlx::query_as::<_, (Uuid, String, bool)>(
-            "SELECT attempt,operation,state='unknown' FROM app.finance_receipts
+        let row = sqlx::query_as::<_, (Uuid, String, bool,bool)>(
+            "SELECT attempt,operation,state='unknown',checks<6 AND check_after<=$3 FROM app.finance_receipts
              WHERE wid=$1 AND effect_object=$2 AND state IN ('sending','unknown')
              ORDER BY created_at,attempt LIMIT 1",
         )
         .bind(self.context().wid())
         .bind(object)
+        .bind(now())
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        Ok(row.map(|(attempt, operation, unknown)| PendingEffect {
+        Ok(row.map(|(attempt, operation, unknown, due)| PendingEffect {
+            due,
             attempt,
             operation,
             unknown,
@@ -60,7 +63,7 @@ impl PgWrite {
         attempt: Uuid,
         reason: &str,
     ) -> Result<()> {
-        if !matches!(reason, "cancelled" | "restarted" | "unsent") {
+        if !matches!(reason, "cancelled" | "restarted" | "unsent" | "not_applied") {
             return Err(CoreError::Invalid);
         }
         let epoch = self.fence().epoch() as i64;
@@ -104,12 +107,23 @@ impl PgWrite {
         }
         Ok(())
     }
-    // Older builds persisted renewal intents. Refresh is repeatable and
+    pub async fn finance_defer(&mut self, attempt: Uuid) -> Result<()> {
+        run!(
+            self,
+            "UPDATE app.finance_receipts SET checks=checks+1,
+                        check_after=$3::bigint + (30000::bigint << checks)
+                    WHERE wid=$1 AND attempt=$2 AND state='unknown' AND checks<6",
+            attempt,
+            now()
+        );
+        Ok(())
+    }
+    // Older builds persisted compaction and renewal intents. Refresh is repeatable and
     // guarded by a lease CAS. Retire those old locks in bounded batches.
     pub(super) async fn finance_clear_renewals(&mut self) -> Result<bool> {
         Ok(run!(self,"WITH retired AS (
             DELETE FROM app.finance_receipts WHERE wid=$1 AND ctid=ANY(ARRAY(
-                SELECT ctid FROM app.finance_receipts WHERE wid=$1 AND operation LIKE 'renew:%'
+                SELECT ctid FROM app.finance_receipts WHERE wid=$1 AND (operation LIKE 'renew:%' OR operation LIKE 'compact:%')
                 AND state IN ('sending','unknown') ORDER BY created_at LIMIT 128 FOR UPDATE SKIP LOCKED))
             RETURNING wid,attempt,operation,state)
             INSERT INTO app.finance_closed(wid,attempt,operation,prior_state,reason,closed_at)

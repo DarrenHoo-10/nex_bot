@@ -1,155 +1,11 @@
+use super::fixture::{Local, context};
 use super::*;
 use crate::{
     Store, WriteTx,
     postgres::fixture::{Database, call, isolated},
 };
 use core_domain::domains::{bots, devices::FinanceSessions as _};
-use core_domain::{
-    access::{
-        Grant, GrantVerifier, Principal, Session, SignedEnvelope, Verification, WorkspaceContext,
-    },
-    ports::{Authorize, Call},
-};
-use core_wire::{
-    internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
-    public::RouteId,
-};
-struct Owner(Uuid);
-impl GrantVerifier for Owner {
-    async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
-        Ok(req.grant(
-            RouteTarget {
-                wid: self.0,
-                target: Target::Workspace,
-            },
-            Principal::User("local-owner".into()),
-            Default::default(),
-            1,
-            Some(Session {
-                id: "owner".into(),
-                version: 1,
-            }),
-        ))
-    }
-}
-async fn context(wid: Uuid) -> WorkspaceContext {
-    let raw = serde_json::to_vec(&RouteEnvelope {
-        version: ROUTE_VERSION,
-        wid,
-        target: Target::Workspace,
-        route: "POST /fixture".into(),
-        session_id: Some("owner".into()),
-        session_version: Some(1),
-        cut_epoch: 1,
-        request_id: Uuid::new_v4(),
-        deadline: i64::MAX,
-        nonce: "test".into(),
-    })
-    .expect("request");
-    Owner(wid)
-        .check(
-            SignedEnvelope {
-                raw: &raw,
-                signature: b"fixture",
-            },
-            "POST",
-            RouteId("/fixture"),
-            &call(),
-        )
-        .await
-        .expect("authorized")
-}
-use core_domain::domains::conversations::{BotModel, Change, Hooks, Pending};
-use core_wire::domains::conversations::{Selection, Sent};
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct Local;
-#[allow(unused_variables)]
-impl Hooks<PgRead, PgWrite> for Local {
-    fn selection<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, Value> {
-        Box::pin(async move { Ok(json!({"model":"loopback","botDefault":true})) })
-    }
-    fn model<'a>(&'a self, tx: &'a mut PgRead, bot: &'a str) -> Pending<'a, Option<BotModel>> {
-        Box::pin(async move { Ok(None) })
-    }
-    fn sync<'a>(&'a self, tx: &'a mut PgRead) -> Pending<'a, Value> {
-        Box::pin(async move { Ok(json!({"cursor":tx.cursor().await?.0})) })
-    }
-    fn references<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        ids: &'a [String],
-    ) -> Pending<'a, String> {
-        Box::pin(async move { Ok(String::new()) })
-    }
-    fn change<'a>(&'a self, tx: &'a mut PgWrite, change: Change<'a>) -> Pending<'a, ()> {
-        Box::pin(async move { Ok(()) })
-    }
-    fn destinations<'a>(&'a self, tx: &'a mut PgRead) -> Pending<'a, Vec<Value>> {
-        Box::pin(async move { Ok(vec![]) })
-    }
-    fn episode<'a>(
-        &'a self,
-        tx: &'a mut PgRead,
-        bot: &'a str,
-        id: &'a str,
-    ) -> Pending<'a, Option<Value>> {
-        Box::pin(async move { Ok(None) })
-    }
-    fn mark_topic<'a>(&'a self, tx: &'a mut PgWrite, conversation: &'a str) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(true) })
-    }
-    fn remove_topic<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        conversation: &'a str,
-    ) -> Pending<'a, Value> {
-        Box::pin(async move { Ok(json!({"deleted":true})) })
-    }
-    fn remove_image<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        message: &'a str,
-        attachment: &'a str,
-    ) -> Pending<'a, Value> {
-        Box::pin(async move { Err(CoreError::MissingService) })
-    }
-    fn group_execution<'a>(&'a self, tx: &'a mut PgRead, conv: &'a str) -> Pending<'a, bool> {
-        Box::pin(async { Ok(false) })
-    }
-    fn external<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, bool> {
-        Box::pin(async { Ok(false) })
-    }
-    fn external_input<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        content: &'a str,
-        client: &'a str,
-    ) -> Pending<'a, Sent> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn groups<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        action: &'a str,
-        selection: &'a Selection,
-    ) -> Pending<'a, Value> {
-        Box::pin(async move { Err(CoreError::MissingService) })
-    }
-    fn copy_files<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        source: &'a str,
-        target: &'a str,
-        content: &'a str,
-    ) -> Pending<'a, String> {
-        Box::pin(async move { Ok(content.into()) })
-    }
-}
 impl Assistant<PgRead, PgWrite> for Local {
     fn projection<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, Value> {
         Box::pin(async { Err(CoreError::MissingService) })
@@ -281,9 +137,12 @@ async fn history_and_report_replay() {
         let view=store.read(&ctx).await.unwrap().finance_messages(&h,"topic",None,None).await.unwrap();
         assert_eq!(view["messages"].as_array().unwrap().len(),1);
         assert_eq!(view["messages"][0]["content"],"second");
-        let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.finance_catalog(&b,&catalog).await.unwrap();
-        tx.commit().await.unwrap();
+        let test_catalog=||async{
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.finance_catalog(&b,&catalog).await.unwrap();
+            tx.commit().await.unwrap();
+        };
+        tokio::join!(test_catalog(),test_catalog());
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         tx.lock_workflow().await.unwrap();
         assert!(!tx.finance_busy(s(&view["conversationId"])).await.unwrap());
@@ -318,7 +177,6 @@ async fn history_and_report_replay() {
         assert_eq!(sink.0.load(Ordering::SeqCst),1);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let rotated=cipher.encrypt("synthetic-renewal").unwrap();
-        tx.finance_current(&b).await.unwrap();
         tx.finance_renew(&b,&rotated,now()+50000).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
@@ -524,6 +382,9 @@ async fn expired_exchanges_recover_in_batches_without_redeeming_twice() {
             "INSERT INTO control.finance_exchange SELECT app.current_wid(),i::text,i::text,'sending',1 FROM generate_series(1,129) i;"
         ).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
+        sqlx::query("INSERT INTO control.finance_exchange(wid,digest,session_id,state,created_at,claim_epoch)
+                     VALUES(app.current_wid(),'recent','prior','sending',$1,0)")
+            .bind(now()).execute(tx.connection()).await.unwrap();
         tx.finance_begin("new", "current").await.unwrap();
         tx.commit().await.unwrap();
         for more in [true, false] {
@@ -541,6 +402,8 @@ async fn expired_exchanges_recover_in_batches_without_redeeming_twice() {
             Err(CoreError::Conflict)
         ));
         tx.finance_end("current", "sent").await.unwrap();
+        // Previous epoch is recovered immediately, even before timeout.
+        tx.finance_close_exchange("recent").await.unwrap();
         tx.finance_close_exchange("1").await.unwrap();
         assert!(tx.finance_begin("1", "closed").await.is_err());
         tx.finance_begin("other", "fresh").await.unwrap();
@@ -646,4 +509,88 @@ async fn uncertain_effects_are_isolated_and_restart_once_with_an_audit() {
         assert_eq!(reasons, ["cancelled", "renewable", "restarted", "unsent"]);
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn deleting_from_agents_cannot_resurrect_a_topic_or_stall_the_next_page() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let ctx = context(db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');").await;
+        let cipher = WorkspaceCipher::from_root(&[3; 32], None).unwrap();
+        let grant = grant();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finance_accept(
+            Accepted {
+                grant: &grant,
+                session: "s",
+                origin: "https://example.test",
+                tools: &json!([]),
+                starts: vec![],
+            },
+            &cipher,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let b = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .finance_binding("i")
+            .await
+            .unwrap()
+            .unwrap();
+        let key = scope(&b);
+        let h = History {
+            bot: "b",
+            key: &key,
+            assistant: &Local,
+            chat: &Local,
+        };
+        let message = |id: i64, session: &str| json!({"sessionId":session,"id":id,"role":"user","createdAt":id,"content":"sample"});
+        let page=HistoryPage::parse(&json!({"nextCursor":2,"hasMore":false,"messages":[message(1,"via-hook"),message(2,"legacy")]}),0,1).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finance_import(&h, &b, 0, &page).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let first = tx.finance_resolve(&h, "via-hook").await.unwrap();
+        let old = tx.finance_resolve(&h, "legacy").await.unwrap();
+        tx.delete_topic("b", &first, &Local).await.unwrap();
+        tx.finance_topic_deleted("b", &first).await.unwrap();
+        tx.finance_topic_deleted("b", &first).await.unwrap();
+        tx.delete_topic("b", &old, &Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let page=HistoryPage::parse(&json!({"nextCursor":5,"hasMore":false,"messages":[message(3,"via-hook"),message(4,"legacy"),message(5,"alive")]}),2,1).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finance_import(&h, &b, 2, &page).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(read.finance_progress(&key).await.unwrap()["cursor"], 5);
+        for id in [&first, &old] {
+            assert!(matches!(
+                read.finance_before_input(id).await,
+                Err(CoreError::Identity { status: 410, .. })
+            ))
+        }
+        assert_eq!(
+            read.finance_aliases(&h).await.unwrap()["aliases"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(read.finance_resolve(&h, "alive").await.is_ok());
+        drop(read);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finance_retire_history_session("s").await.unwrap();
+        assert!(tx.finance_sessions("i", "").await.unwrap().is_empty());
+        assert!(tx.is_finance_session("s").await.unwrap());
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
 }

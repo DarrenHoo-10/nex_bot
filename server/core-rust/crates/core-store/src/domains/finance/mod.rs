@@ -52,7 +52,7 @@ impl<M: Send> PgTx<M> {
     pub async fn finance_sessions(&mut self, instance: &str, after: &str) -> Result<Vec<Value>> {
         Ok(all!(
             self,
-            "SELECT to_jsonb(f.session_id) FROM app.stock_finance_sessions f JOIN app.stock_finance_bindings b USING(wid,instance_id,grant_id) WHERE f.wid=$1 AND f.instance_id=$2 AND f.session_id>$3 ORDER BY f.session_id LIMIT 32",
+            "SELECT to_jsonb(f.session_id) FROM app.stock_finance_sessions f JOIN app.stock_finance_bindings b USING(wid,instance_id,grant_id) WHERE f.wid=$1 AND f.instance_id=$2 AND f.history_active AND f.session_id>$3 ORDER BY f.session_id LIMIT 32",
             instance,
             after
         ))
@@ -110,15 +110,24 @@ pub struct Accepted<'a> {
     pub starts: Vec<(Feed, i64)>,
 }
 impl PgWrite {
+    pub async fn finance_retire_history_session(&mut self, id: &str) -> Result<()> {
+        run!(
+            self,
+            "UPDATE app.stock_finance_sessions SET history_active=false
+            WHERE wid=$1 AND session_id=$2 AND history_active",
+            id
+        );
+        Ok(())
+    }
     pub async fn finance_begin(&mut self, digest: &str, session: &str) -> Result<()> {
         if run!(
             self,
-            "INSERT INTO control.finance_exchange AS x(wid,digest,session_id,state,created_at) VALUES($1,$2,$3,'sending',$4)
+            "INSERT INTO control.finance_exchange AS x(wid,digest,session_id,state,created_at,claim_epoch) VALUES($1,$2,$3,'sending',$4,$5)
              ON CONFLICT(wid,digest) DO UPDATE SET session_id=excluded.session_id,state='sending',created_at=excluded.created_at
-             WHERE x.state='unsent'",
+             ,claim_epoch=excluded.claim_epoch WHERE x.state='unsent'",
             digest,
             session,
-            now()
+            now(),self.fence().epoch() as i64
         ) != 1
         {
             return Err(CoreError::Conflict);
@@ -128,9 +137,10 @@ impl PgWrite {
     pub async fn finance_end(&mut self, session: &str, state: &str) -> Result<()> {
         if run!(
             self,
-            "UPDATE control.finance_exchange SET state=$3 WHERE wid=$1 AND session_id=$2 AND state='sending'",
+            "UPDATE control.finance_exchange SET state=$3 WHERE wid=$1 AND session_id=$2 AND state='sending' AND claim_epoch=$4",
             session,
-            state
+            state,
+            self.fence().epoch() as i64
         ) != 1
         {
             return Err(CoreError::Conflict);
@@ -143,8 +153,9 @@ impl PgWrite {
         let n = if edge {
             run!(
                 self,
-                "UPDATE control.finance_exchange SET state='unknown' WHERE wid=$1 AND ctid = ANY(ARRAY(SELECT ctid FROM control.finance_exchange WHERE wid=$1 AND state='sending' AND created_at<$2 ORDER BY created_at LIMIT 128 FOR UPDATE SKIP LOCKED))",
-                now() - 120000
+                "UPDATE control.finance_exchange SET state='unknown' WHERE wid=$1 AND ctid = ANY(ARRAY(SELECT ctid FROM control.finance_exchange WHERE wid=$1 AND state='sending' AND (created_at<$2 OR claim_epoch IS DISTINCT FROM $3) ORDER BY created_at LIMIT 128 FOR UPDATE SKIP LOCKED))",
+                now() - 120000,
+                self.fence().epoch() as i64
             )
         } else {
             run!(
@@ -307,6 +318,8 @@ impl PgWrite {
         Ok(())
     }
     pub async fn finance_renew(&mut self, b: &Value, lease: &str, expires: i64) -> Result<()> {
+        self.lock_workflow().await?;
+        self.finance_current(b).await?;
         if run!(
             self,
             "UPDATE app.stock_finance_bindings SET lease=$5,expires_at=$6 WHERE wid=$1 AND instance_id=$2 AND grant_id=$3 AND lease=$4",
@@ -385,7 +398,10 @@ impl PgWrite {
 
 impl PgWrite {
     pub async fn finance_catalog(&mut self, b: &Value, tools: &Value) -> Result<()> {
-        self.finance_current(b).await?;
+        self.lock_workflow().await?;
+        one!(self,&format!("{BINDING} AND b.grant_id=$3 AND b.lease=$4 AND b.issuer=$5 AND b.subject=$6 AND c.version=$7 FOR UPDATE OF b,c"),
+             s(&b["instance_id"]),s(&b["grant_id"]),s(&b["lease"]),s(&b["issuer"]),s(&b["subject"]),number(&b["version"]))
+             .ok_or(error(409,"金融连接器已变化"))?;
         if run!(
             self,
             "UPDATE app.personal_connectors SET tools_json=$4,checked_at=$5,error=NULL,version=version+CASE WHEN tools_json IS DISTINCT FROM $4 THEN 1 ELSE 0 END WHERE wid=$1 AND id=$2 AND version=$3 AND enabled=1 AND kind='stock-finance'",
@@ -401,5 +417,7 @@ impl PgWrite {
     }
 }
 
+#[cfg(feature = "test-support")]
+pub mod fixture;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;

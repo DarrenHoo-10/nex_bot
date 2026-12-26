@@ -180,6 +180,28 @@ impl PgWrite {
         );
         h.assistant.invalidate(self, conv).await
     }
+    /// D07 calls this from remove_topic, in the same workflow transaction
+    /// as the conversation tombstone. No recursive call to delete_topic.
+    pub async fn finance_topic_deleted(&mut self, bot: &str, conv: &str) -> Result<()> {
+        self.lock_workflow().await?;
+        if run!(
+            self,
+            "UPDATE app.stock_history_aliases SET deleted_at=$4 WHERE wid=$1
+                   AND conversation_id=$2 AND bot_id=$3 AND deleted_at IS NULL",
+            conv,
+            bot,
+            now()
+        ) > 0
+        {
+            run!(
+                self,
+                "DELETE FROM app.stock_history_compactions WHERE wid=$1 AND conversation_id=$2",
+                conv
+            );
+            self.finance_remove_compactions(conv).await?;
+        }
+        Ok(())
+    }
     pub async fn finance_delete_alias(&mut self, h: &History<'_>, legacy: &str) -> Result<()> {
         self.lock_workflow().await?;
         self.history_lock(h.key).await?;
@@ -316,11 +338,22 @@ impl PgWrite {
         }
         let mut message = old["message_id"].as_str().map(String::from);
         let mut conv = alias["conversation_id"].as_str().map(String::from);
+        // Repair deletions from builds predating the D07 hook before any
+        // publish. A deleted conversation must not stall unrelated sessions.
+        let mut removed = !alias["deleted_at"].is_null();
+        if !removed && let Some(id)=&conv && one!(self,
+            "SELECT to_jsonb(id) FROM app.conversations WHERE wid=$1 AND id=$2 AND bot_id=$3 AND status='deleted'",
+            id,h.bot).is_some(){
+            self.finance_topic_deleted(h.bot,id).await?;
+            removed=true;
+        }
         let mut deleted = msg["sessionDeleted"] == true
             || msg["deleted"] == true
             || !old["deleted_at"].is_null()
-            || !alias["deleted_at"].is_null();
-        if msg["sessionDeleted"] == true {
+            || removed;
+        if removed {
+            conv = None;
+        } else if msg["sessionDeleted"] == true {
             self.finance_delete_alias(h, legacy).await?
         } else if msg["deleted"] == true {
             if let Some(id) = &message {

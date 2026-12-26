@@ -285,7 +285,8 @@ async fn proxy_checks(state: &AppState, gateway: &Gateway, token: &str) {
 async fn edge_redeems_once_and_routes_only_the_finance_bot() {
     isolated(|db|async move{
         let dir=std::env::temp_dir().join(format!("d21-{}",Uuid::new_v4()));
-        let mut builder=std::fs::DirBuilder::new();
+        let builder=std::fs::DirBuilder::new();
+        #[cfg(unix)] let mut builder=builder;
         #[cfg(unix)]{
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);

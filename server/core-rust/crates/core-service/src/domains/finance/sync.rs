@@ -28,16 +28,21 @@ impl Renewal {
 impl Finance {
     pub(super) async fn verify_binding(&self, b: &Value) -> Result<()> {
         let lease = self.key.decrypt(s(&b["lease"]))?;
-        let result = self
-            .stock
-            .request(
-                "delegations/verify",
-                Some(json!({})),
-                Auth::Delegation(&lease),
-                None,
-            )
-            .await?;
-        self.stock.check(&result, s(&b["issuer"]), Some(b))
+        let key = hash(&canonical(&json!([scope(b), b["grant_id"], hash(&lease)])));
+        self.verification
+            .join(key, async || {
+                let result = self
+                    .stock
+                    .request(
+                        "delegations/verify",
+                        Some(json!({})),
+                        Auth::Delegation(&lease),
+                        None,
+                    )
+                    .await?;
+                self.stock.check(&result, s(&b["issuer"]), Some(b))
+            })
+            .await
     }
 }
 impl Work<'_> {
@@ -95,7 +100,6 @@ impl Work<'_> {
         self.api.stock.check(&v, s(&row["issuer"]), Some(row))?;
         let lease = self.api.key.encrypt(field(&v["delegationToken"], 1024)?)?;
         let mut tx = self.write().await?;
-        tx.finance_current(row).await?;
         tx.finance_renew(
             row,
             &lease,
@@ -147,46 +151,66 @@ impl Work<'_> {
         Ok(more)
     }
     pub(super) async fn sync(&self, session: &str, pages: usize) -> Result<(Value, String, bool)> {
-        let _lock = self.api.history.lock().await;
         let row = self.live().await?;
         self.recheck(&row, Some(session)).await?;
-        self.api.verify_binding(&row).await?;
         let bot = self
-            .api
-            .connected(self.db, self.ctx)
+            .db
+            .read(self.ctx)
+            .await?
+            .finance_bot()
             .await?
             .ok_or(error(404, "金融助手尚未连接"))?;
         let key = scope(&row);
-        let h = self.history(&bot, &key);
-        let mut more = false;
-        for _ in 0..pages {
-            let saved = self.db.read(self.ctx).await?.finance_progress(&key).await?;
-            let after = number(&saved["cursor"]).unwrap_or(0);
-            let version = number(&saved["cursor_version"]).unwrap_or(1);
-            match self.page(session, &row, &h, after, version).await {
-                Ok(next) => {
-                    more = next;
-                    if !more {
-                        break;
+        let grant = &row["grant_id"];
+        let more = if pages == 0 {
+            self.api.verify_binding(&row).await?;
+            false
+        } else {
+            self.api
+                .history
+                .join(hash(&canonical(&json!([key, grant, bot]))), async || {
+                    let h = self.history(&bot, &key);
+                    for _ in 0..pages {
+                        let current = self.live().await?;
+                        if scope(&current) != key || current["grant_id"] != *grant {
+                            return Err(error(409, "金融授权已变化，请刷新"));
+                        }
+                        self.recheck(&current, Some(session)).await?;
+                        let saved = self.db.read(self.ctx).await?.finance_progress(&key).await?;
+                        let after = number(&saved["cursor"]).unwrap_or(0);
+                        let version = number(&saved["cursor_version"]).unwrap_or(1);
+                        match self.page(session, &current, &h, after, version).await {
+                            Ok(true) => (),
+                            Ok(false) => return Ok(false),
+                            Err(e) => {
+                                let reason = if matches!(e, CoreError::Identity { status: 502, .. })
+                                {
+                                    "invalid_source"
+                                } else {
+                                    "source_unavailable"
+                                };
+                                let mut tx = self.write().await?;
+                                tx.finance_failure(&key, after, reason).await?;
+                                tx.commit().await?;
+                                return Err(e);
+                            }
+                        }
                     }
-                }
-                Err(e) => {
-                    let reason = if matches!(e, CoreError::Identity { status: 502, .. }) {
-                        "invalid_source"
-                    } else {
-                        "source_unavailable"
-                    };
-                    let mut tx = self.write().await?;
-                    tx.finance_failure(&key, after, reason).await?;
-                    tx.commit().await?;
-                    return Err(e);
-                }
-            }
+                    Ok(true)
+                })
+                .await?
+        };
+        let current = self.binding().await?;
+        if scope(&current) != key
+            || current["grant_id"] != *grant
+            || self.db.read(self.ctx).await?.finance_bot().await?.as_ref() != Some(&bot)
+        {
+            return Err(error(409, "金融授权已变化，请刷新"));
         }
-        self.recheck(&row, Some(session)).await?;
-        Ok((row, bot, more))
+        self.recheck(&current, Some(session)).await?;
+        Ok((current, bot, more))
     }
-    async fn feed(&self, feed: Feed) -> Result<()> {
+    pub(super) async fn feed(&self, feed: Feed) -> Result<()> {
         let stock = &self.api.stock;
         let Some(after) = self
             .db
@@ -203,7 +227,12 @@ impl Work<'_> {
             (self.live().await?, "lease")
         };
         self.recheck(&row, None).await?;
-        let secret = self.api.key.decrypt(s(&row[auth]))?;
+        let secret = self.api.key.decrypt(
+            row[auth]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(error(401, "请在 Stock 重新连接金融助手"))?,
+        )?;
         let data = stock
             .request(
                 &format!("{}?after={after}", feed.path()),
@@ -234,6 +263,10 @@ pub(super) async fn reports(run: jobs::Run) -> Result<Option<Instant>> {
             break;
         }
     }
+    if !matches!(run.phase, jobs::Phase::Recover) {
+        // An unavailable managed channel must not pause the report feeds.
+        let _ = recovery::check(&w).await;
+    }
     if !matches!(run.phase, jobs::Phase::Recover)
         && w.db
             .read(w.ctx)
@@ -257,34 +290,43 @@ pub(super) async fn reports(run: jobs::Run) -> Result<Option<Instant>> {
 }
 pub(super) async fn history(run: jobs::Run) -> Result<Option<Instant>> {
     let w = Work::new(&run.state, &run.context, &run.fence)?;
-    let mut after = String::new();
-    if !matches!(run.phase, jobs::Phase::Recover) {
-        loop {
-            let ids =
-                w.db.read(w.ctx)
-                    .await?
-                    .finance_sessions(&w.api.stock.instance, &after)
-                    .await?;
-            for v in &ids {
-                after = s(v).into();
-                match w.sync(&after, 20).await {
-                    Ok((_, _, more)) => {
-                        return Ok(Some(
-                            Instant::now() + Duration::from_millis(if more { 500 } else { 30000 }),
-                        ));
-                    }
-                    Err(
-                        CoreError::Unauthorized
-                        | CoreError::Identity {
-                            status: 401 | 403, ..
-                        },
-                    ) => continue,
-                    Err(_) => return Ok(Some(Instant::now() + Duration::from_secs(30))),
+    if !matches!(run.phase, jobs::Phase::Recover)
+        && let Ok(row) = w.binding().await
+    {
+        let ids =
+            w.db.read(w.ctx)
+                .await?
+                .finance_sessions(&w.api.stock.instance, "")
+                .await?;
+        for id in &ids {
+            let id = s(id);
+            // Retire only definitive session rejection from G. Stock
+            // failures or a disconnected gateway are not session evidence.
+            match w
+                .api
+                .identity
+                .active(w.ctx.wid(), Some(id), s(&row["issuer"]), s(&row["subject"]))
+                .await
+            {
+                Err(CoreError::Unauthorized | CoreError::Identity { status: 401, .. }) => {
+                    let mut tx = w.write().await?;
+                    tx.finance_retire_history_session(id).await?;
+                    tx.commit().await?;
+                    continue;
+                }
+                Err(_) => return Ok(Some(Instant::now() + Duration::from_secs(30))),
+                Ok(()) => {
+                    let delay = if matches!(w.sync(id, 20).await, Ok((_, _, true))) {
+                        500
+                    } else {
+                        30000
+                    };
+                    return Ok(Some(Instant::now() + Duration::from_millis(delay)));
                 }
             }
-            if ids.len() < 32 {
-                break;
-            }
+        }
+        if ids.len() == 32 {
+            return Ok(Some(Instant::now() + Duration::from_secs(2)));
         }
     }
     Ok(Some(Instant::now() + Duration::from_secs(30)))
