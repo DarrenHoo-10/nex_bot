@@ -879,6 +879,10 @@ fn launch_contract_never_promotes_a_missing_mode_and_tolerates_full_logs() {
         assert!(script.contains(mode));
     }
     assert!(script.contains("permits/node-mode") && script.contains("0:644"));
+    assert!(script.contains("load_permit \"$base/permits/first-cut\""));
+    assert!(script.contains("load_permit \"$base/permits/node-mode\""));
+    assert!(script.contains("sysctl -n kern.bootsessionuuid"));
+    assert!(script.contains("valid_uuid") && script.contains("valid_epoch"));
     assert!(
         script
             .lines()

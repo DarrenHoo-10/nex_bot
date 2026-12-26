@@ -6,14 +6,49 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 base=/Users/Shared/nexbot-local
 ulimit -c 0
-role=$1
+
+valid_uuid() {
+    case "$1" in
+        [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_epoch() {
+    case "$1" in
+        ''|0|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+load_permit() {
+    permit=$1
+    [ -d "$base/permits" ] && [ ! -L "$base/permits" ] || exit 0
+    [ -f "$permit" ] && [ ! -L "$permit" ] && [ ! -w "$permit" ] || exit 0
+    [ "$(stat -f '%u:%Lp' "$permit")" = 0:644 ] || exit 0
+    [ "$(wc -l < "$permit" | tr -d ' ')" = 1 ] || exit 0
+    mode=''
+    cut=''
+    epoch=''
+    machine=''
+    boot=''
+    extra=''
+    read -r mode cut epoch machine boot extra < "$permit" || exit 0
+    [ -z "$extra" ] || exit 0
+    [ -n "$mode" ] && [ -n "$cut" ] && [ -n "$epoch" ] && [ -n "$machine" ] && [ -n "$boot" ] || exit 0
+    valid_uuid "$cut" || exit 0
+    valid_epoch "$epoch" || exit 0
+    valid_uuid "$machine" || exit 0
+    valid_uuid "$boot" || exit 0
+    host_boot=$(sysctl -n kern.bootsessionuuid) || exit 0
+    valid_uuid "$host_boot" || exit 0
+    [ "$machine" = "$host_boot" ] || exit 0
+}
+
+role=${1:-}
 case "$role" in
     edge|workspace)
-        permit="$base/permits/first-cut"
-        [ -f "$permit" ] && [ ! -L "$permit" ] && [ ! -w "$permit" ] || exit 0
-        [ "$(stat -f '%u:%Lp' "$permit")" = 0:644 ] || exit 0
-        read -r mode cut epoch machine boot < "$permit" || exit 0
-        [ "$machine" = "$(sysctl -n kern.bootsessionuuid)" ] || exit 0
+        load_permit "$base/permits/first-cut"
         case "$mode/$role" in gateway/edge|workspace/edge|workspace/workspace) ;; *) exit 0 ;; esac
         export CORE_PERMIT_FILE="$permit"
         export CORE_CONFIG_FILE="$base/config/$role.json"
@@ -32,10 +67,7 @@ case "$role" in
         exec "$base/current/bin/$program" >/dev/null 2>&1
         ;;
     legacy)
-        permit="$base/permits/node-mode"
-        [ -f "$permit" ] && [ ! -L "$permit" ] && [ ! -w "$permit" ] || exit 0
-        [ "$(stat -f '%u:%Lp' "$permit")" = 0:644 ] || exit 0
-        read -r mode cut epoch machine boot < "$permit" || exit 0
+        load_permit "$base/permits/node-mode"
         case "$mode" in legacy-only|node-safe|node-active) ;; *) exit 0 ;; esac
         config="$base/legacy/config.json"
         [ -f "$config" ] && [ ! -L "$config" ] || exit 0
