@@ -2263,12 +2263,19 @@ describe("Claude hooks and turn ends", () => {
     expect(turns(t)).toEqual([]);
 
     // Restored terminal with registeredAt=0 must fall back to observeErrorsSince rather than epoch 0.
-    const internals = t.bridge as unknown as { terminals: Map<string, { registeredAt: number }>; codexTails: Map<string, { reader: { close(): void } }> };
+    const internals = t.bridge as unknown as {
+      terminals: Map<string, { registeredAt: number }>;
+      codexTails: Map<string, { reader: { close(): void; poll(): Promise<void> } }>;
+    };
+    t.bridge.unlink();
     for (const info of internals.terminals.values()) info.registeredAt = 0;
     for (const tail of internals.codexTails.values()) tail.reader.close();
     internals.codexTails.clear();
-    await t.bridge.refreshSessions();
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Reconnecting with no existing tail creates the reader and polls immediately.
+    t.bridge.link(t.link);
+    const restored = `codex:${XID(2)}`;
+    await until(() => internals.codexTails.has(restored));
+    await internals.codexTails.get(restored)!.reader.poll();
     expect(turns(t)).toEqual([]);
 
     // Fast startup failure written during launch before syncCodexTails attaches (even after clock advances) is caught.
