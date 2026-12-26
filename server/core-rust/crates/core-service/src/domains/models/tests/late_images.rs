@@ -293,3 +293,68 @@ async fn final_reconciliation_only_discards_when_it_can_verify_the_task_stopped(
     })
     .await;
 }
+
+/// Calls of one turn run in parallel, so another one may wait for approval
+/// while the image is made. The run is still alive and keeps what it paid for.
+#[tokio::test]
+async fn image_is_kept_while_the_run_waits_for_approval_or_a_queued_message() {
+    isolated(|db| async move {
+        let (state, ctx, fence) = fixture(&db).await;
+        let store = state.store().unwrap();
+        let links = Arc::new(Adapters::default());
+        let models = Models::new(
+            Arc::new(WorkspaceCipher::from_root(&[42; 32], None).unwrap()),
+            links.clone(),
+            true,
+        );
+        let req = Request {
+            store,
+            ctx: &ctx,
+            authority: Authority::Granted(&fence),
+            models: &models,
+        };
+        db.seed(store, &ctx, &fence, IMAGE_TASK).await;
+        let become_status = async |status: &str| {
+            let sql = format!("UPDATE app.tasks SET status='{status}' WHERE id='image-task'");
+            db.seed(store, &ctx, &fence, &sql).await;
+        };
+        for (operation, started, finished, kept) in [
+            ("asked-later", "running", "awaiting_approval", true),
+            (
+                "asked-first",
+                "awaiting_approval",
+                "awaiting_approval",
+                true,
+            ),
+            ("steered", "awaiting_approval", "queued", true),
+            ("paused", "running", "paused", false),
+            ("uncertain", "running", "needs_reconciliation", false),
+        ] {
+            become_status(started).await;
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let target = tx.image_target("image-task".into()).await.unwrap();
+            let attempt = req.begin(tx, "models.image", operation, 200).await.unwrap();
+            become_status(finished).await;
+            let result = ImageResult {
+                attempt: &attempt,
+                links: links.as_ref(),
+                target: &target,
+                model_id: "a",
+                mime: "image/png",
+                bytes: operation.as_bytes(),
+            };
+            let receipt = store.register_result(&ctx, &fence, &result).await.unwrap();
+            assert_eq!(receipt != ImageResult::DISCARDED, kept, "{operation}");
+        }
+        assert_eq!(links.image_writes.load(Ordering::Relaxed), 3);
+        for status in ["paused", "needs_reconciliation", "cancelling"] {
+            become_status(status).await;
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            assert!(matches!(
+                tx.image_target("image-task".into()).await,
+                Err(CoreError::Forbidden)
+            ));
+        }
+    })
+    .await;
+}

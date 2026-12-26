@@ -259,13 +259,15 @@ pub struct ImageTarget {
     pub(super) run_generation: i64,
 }
 impl PgWrite {
+    /// The run is alive while another call of the same turn waits for approval,
+    /// and while a message the owner added meanwhile is queued for it.
     pub async fn image_target(&mut self, task: String) -> Result<ImageTarget> {
         self.lock_workflow().await?;
         let (bot, conversation, memory_epoch, run_generation) = sqlx::query_as::<_, (String, String, i64, i64)>(
             "SELECT b.id,c.id,b.memory_epoch,t.run_generation FROM app.tasks t
             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
             JOIN app.conversations c ON (c.wid,c.bot_id,c.id)=(t.wid,t.bot_id,t.conversation_id)
-            WHERE t.wid=app.current_wid() AND t.id=$1 AND t.status='running' AND t.ended_at IS NULL
+            WHERE t.wid=app.current_wid() AND t.id=$1 AND t.status IN ('running','awaiting_approval','queued') AND t.ended_at IS NULL
               AND b.status='active' AND c.status<>'deleted'
               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))
             FOR SHARE OF t,b,c",
@@ -308,7 +310,7 @@ impl PgWrite {
             "cancelling" | "cancelled" => Some("cancelled"),
             _ if ended => Some("ended"),
             _ if generation != target.run_generation => Some("superseded"),
-            "running" => None,
+            "running" | "awaiting_approval" | "queued" => None,
             _ => Some("inactive"),
         })
     }

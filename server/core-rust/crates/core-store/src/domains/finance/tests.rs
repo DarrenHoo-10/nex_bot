@@ -207,6 +207,16 @@ async fn history_and_report_replay() {
     }).await
 }
 
+impl bots::AttachmentStatus<PgWrite> for Local {
+    fn attachment_status<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+    ) -> Reply<'a, bots::AttachmentState> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
 impl bots::Links<PgWrite> for Local {
     fn authorize<'a>(
         &'a self,
@@ -231,9 +241,6 @@ impl bots::Links<PgWrite> for Local {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
     fn inspect<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Reply<'a, bots::Impact> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
-    fn clean<'a>(&'a self, _: &'a mut PgWrite, _: bots::Cleanup<'a>) -> Reply<'a, bots::Page> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
     fn reserve_object<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Reply<'a, bool> {
