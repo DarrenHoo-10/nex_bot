@@ -192,6 +192,9 @@ impl PgWrite {
         if self.mode.revoked.is_cancelled() {
             return Err(CoreError::StaleFence);
         }
+        for check in &self.mode.commit_checks {
+            check()?;
+        }
         self.sql.commit().await.map_err(commit_error)?;
         self.mode.topics.insert("state");
         for topic in self.mode.topics {
