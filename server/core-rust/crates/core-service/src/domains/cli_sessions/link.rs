@@ -121,10 +121,11 @@ impl Hub {
         let slots = Arc::new(Semaphore::new(4));
         let stop = self.0.store.revoked();
         loop {
-            let v = tokio::select! {_=stop.cancelled()=>break,f=rx.recv()=>match f{Some(v)=>v,None=>break}};
+            let mut v = tokio::select! {_=stop.cancelled()=>break,f=rx.recv()=>match f{Some(v)=>v,None=>break}};
             if !self.current(d, socket) {
                 break;
             }
+            pi_time::frame(&mut v);
             let kind = string(&v, "type")?;
             match kind {
                 "cli.sessions" => {

@@ -145,12 +145,17 @@ impl PgWrite {
                 }
             }
             let ts = counter(&s["lastActivityAt"])?;
+            let created = s
+                .get("createdAt")
+                .filter(|v| !v.is_null())
+                .map(counter)
+                .transpose()?;
             let row=sqlx::query("INSERT INTO app.cli_agent_sessions AS old
  (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at)
- SELECT app.current_wid(),$1,$2,$3,$4,($5::jsonb)->>'configDir',($5::jsonb)->>'cwd',($5::jsonb)->>'title',($5::jsonb)->>'gitBranch',($5::jsonb)->>'state',($5::jsonb)->>'waitingFor',($5::jsonb)->>'liveIn',($5::jsonb)->>'terminal',($5::jsonb)->>'model',($5::jsonb)->>'cliVersion',$6,$7,$7,($5::jsonb)->>'accountId',(($5::jsonb)->>'createdAt')::bigint
+ SELECT app.current_wid(),$1,$2,$3,$4,($5::jsonb)->>'configDir',($5::jsonb)->>'cwd',($5::jsonb)->>'title',($5::jsonb)->>'gitBranch',($5::jsonb)->>'state',($5::jsonb)->>'waitingFor',($5::jsonb)->>'liveIn',($5::jsonb)->>'terminal',($5::jsonb)->>'model',($5::jsonb)->>'cliVersion',$6,$7,$7,($5::jsonb)->>'accountId',$8::bigint
  WHERE NOT EXISTS(SELECT 1 FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND session_key=$1 AND deleted_at IS NOT NULL)
  ON CONFLICT(wid,key) DO UPDATE SET config_dir=excluded.config_dir,cwd=excluded.cwd,title=excluded.title,git_branch=excluded.git_branch,state=excluded.state,waiting_for=excluded.waiting_for,live_in=excluded.live_in,terminal=excluded.terminal,model=excluded.model,cli_version=excluded.cli_version,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at,created_at=coalesce(excluded.created_at,old.created_at),account_id=coalesce(excluded.account_id,old.account_id)")
- .bind(&key).bind(device).bind(engine).bind(id).bind(s).bind(ts).bind(now).execute(self.connection()).await.map_err(db_error)?;
+ .bind(&key).bind(device).bind(engine).bind(id).bind(s).bind(ts).bind(now).bind(created).execute(self.connection()).await.map_err(db_error)?;
             if row.rows_affected() > 0 {
                 keys.push(key)
             }

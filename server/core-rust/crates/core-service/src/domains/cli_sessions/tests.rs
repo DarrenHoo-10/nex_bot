@@ -86,3 +86,40 @@ fn route_count_and_timeouts() {
     assert_eq!(timeout_ms("send"), 70000);
     assert_eq!(timeout_ms("compact"), 300000);
 }
+
+#[tokio::test]
+async fn pi_fractional_directory_roundtrips_as_integer_millis() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let mut v = json!({"type":"cli.sessions","full":true,"seq":1,"upserts":[{
+            "engine":"pi","nativeId":"sample","configDir":"","cwd":"/sample","state":"stopped",
+            "title":"test","createdAt":1700000000000.75,"lastActivityAt":1700000000002.5
+        }],"removes":[]});
+        pi_time::frame(&mut v);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.cli_directory("device", &v).await.unwrap();
+        tx.commit().await.unwrap();
+        let rows = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .cli_list(Some("device:pi:sample"))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        for field in ["createdAt", "lastActivityAt"] {
+            assert!(rows[0][field].is_i64());
+            assert_eq!(rows[0][field], v["upserts"][0][field]);
+        }
+    }
+    isolated(scenario).await
+}

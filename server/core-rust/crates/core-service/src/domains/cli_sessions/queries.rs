@@ -71,6 +71,7 @@ impl Hub {
             pending.insert((socket, id.clone()), tx);
         }
         let _guard = Guard(self, socket, id.clone());
+        let pi = pi_time::is_pi(&args["ref"]);
         let timeout = timeout_ms(op);
         call.check()?;
         self.dispatch(
@@ -104,6 +105,9 @@ impl Hub {
                 || result["items"].as_array().is_none_or(|a| a.len() > 200))
         {
             return Err(CoreError::Invalid);
+        }
+        if pi {
+            pi_time::result(op, &mut result);
         }
         if let Some(v) = result.get("capability") {
             result["capability"] = json!(CliAgentsCapability::parse(v).ok_or(CoreError::Invalid)?)
