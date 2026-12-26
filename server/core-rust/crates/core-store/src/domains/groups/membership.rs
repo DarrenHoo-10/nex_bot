@@ -45,7 +45,7 @@ impl PgWrite {
                     .bind(wid).bind(id).bind(bot).bind(manager).execute(self.connection()).await.map_err(db_error)?;
             } else {
                 let external = port.bot(self, bot).await?.external;
-                let joined:i64=sqlx::query_scalar("INSERT INTO app.group_members(wid,group_id,bot_id,manager,external_join) VALUES($1,$2,$3,$4,$5) RETURNING external_join")
+                let joined:i64=sqlx::query_scalar("INSERT INTO app.group_members(wid,group_id,bot_id,position,manager,external_join) SELECT $1,$2,$3,coalesce(max(position),0)+1,$4,$5 FROM app.group_members WHERE wid=$1 AND group_id=$2 RETURNING external_join")
                     .bind(wid).bind(id).bind(bot).bind(manager).bind(if external{0i64}else{-1}).fetch_one(self.connection()).await.map_err(db_error)?;
                 if external {
                     port.membership(self, id, bot, Some(joined)).await?

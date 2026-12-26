@@ -1,0 +1,655 @@
+//! First-party user center. No redirects, browser-supplied origins, raw
+//! diagnostics, credentials or provider error bodies are exposed.
+use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use core_wire::domains::identity::Choice;
+use reqwest::{
+    Client,
+    header::{HeaderMap, SET_COOKIE},
+};
+use ring::hmac;
+use std::{
+    net::IpAddr,
+    time::{Duration, SystemTime},
+};
+use url::Url;
+pub const ISSUER: &str = "https://user.nexorai.com.cn";
+pub const CODE: &str = "/v1/nexbot/register/code";
+pub const REGISTER: &str = "/v1/nexbot/register";
+pub const SMS: &str = "/v1/nexbot/sms/code";
+pub const SMS_LOGIN: &str = "/v1/nexbot/login/sms";
+pub const APPLE: &str = "/v1/nexbot/login/apple";
+pub const CHOICE: &str = "/v1/nexbot/login/choice";
+pub const EXCHANGE: &str = "/v1/nexbot/token";
+pub const DELETE: &str = "/v1/nexbot/account/delete";
+pub const PASSWORD: &str = "/v1/nexbot/login";
+const OFFERS: &str = "/v1/nexbot/providers";
+const ACCOUNT: &str = "/v1/nexbot/account/";
+pub fn word(s: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn scoped(s: &str) -> bool {
+    s.strip_prefix("nexbot_").is_some_and(|x| {
+        x.len() == 64
+            && x.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
+}
+fn bad() -> CoreError {
+    error(502, "用户中心返回了无效的身份结果")
+}
+fn unreachable() -> CoreError {
+    error(503, "用户中心暂时无法连接，请稍后重试")
+}
+fn failure(path: &str, s: u16, code: &str) -> CoreError {
+    let unavailable = error(503, "用户中心暂时不可用，请稍后重试");
+    if matches!(path, CODE | REGISTER) {
+        if code == "invalid_invite" {
+            return CoreError::Identity {
+                status: 409,
+                message: "请输入有效的邀请码".into(),
+                code: Some("invite_required"),
+            };
+        }
+        if code == "registration_unavailable" {
+            return error(503, "邮箱注册暂未开放");
+        }
+        return match s {
+            409 => error(409, "该邮箱已注册，请直接登录"),
+            400 => error(
+                400,
+                if path == CODE {
+                    "请输入有效的邮箱地址"
+                } else {
+                    "请检查填写的注册信息，密码至少 8 个字符"
+                },
+            ),
+            401 if path == REGISTER => error(401, "邮箱验证码错误或已过期"),
+            429 => error(
+                429,
+                if path == CODE {
+                    "验证码发送太频繁，请稍后再试"
+                } else {
+                    "注册尝试过多，请稍后重试"
+                },
+            ),
+            503 if code == "email_unavailable" => error(503, "邮件暂时无法发送，请稍后重试"),
+            403 | 404 => error(503, "邮箱注册暂未开放"),
+            _ => unavailable,
+        };
+    }
+    if matches!(path, SMS | SMS_LOGIN) {
+        return match s {
+            400 => error(
+                400,
+                if code == "unsupported_phone_region" {
+                    "目前仅支持中国大陆手机号"
+                } else {
+                    "请输入有效的手机号"
+                },
+            ),
+            401 => error(401, "验证码错误或已过期"),
+            429 => error(
+                429,
+                if path == SMS {
+                    "验证码发送太频繁，请稍后再试"
+                } else {
+                    "尝试次数过多，请稍后重试"
+                },
+            ),
+            503 if code == "sms_unavailable" => error(503, "短信暂时无法发送，请稍后重试"),
+            _ if s == 403 || s == 404 || code == "phone_login_unavailable" => {
+                error(503, "手机号登录暂未开放")
+            }
+            _ => unavailable,
+        };
+    }
+    if matches!(path, EXCHANGE | APPLE) {
+        return match s {
+            400 | 401 if path == APPLE => error(401, "Apple 登录失败，请重试"),
+            400 | 401 => expired(),
+            409 if path == APPLE => error(409, "该邮箱已注册，请先用原来的方式登录"),
+            429 => error(429, "尝试次数过多，请稍后重试"),
+            403 | 404 if path == EXCHANGE => error(503, "该登录方式暂未开放"),
+            _ if path == APPLE && (s == 403 || s == 404 || code == "apple_login_unavailable") => {
+                error(503, "Apple 登录暂未开放")
+            }
+            _ => unavailable,
+        };
+    }
+    if path == DELETE {
+        return match s {
+            400 => error(400, "注销请求无效"),
+            403 if code == "admin_cannot_delete" => error(403, "管理员账号不能注销"),
+            401 => expired(),
+            429 => error(429, "请求过于频繁，请稍后重试"),
+            403 | 404 => error(503, "暂时无法注销账号，请稍后重试"),
+            _ => unavailable,
+        };
+    }
+    if path == CHOICE || path.starts_with(ACCOUNT) {
+        if s == 410 || code == "invalid_grant" {
+            return error(
+                410,
+                if code == "authorization_cancelled" {
+                    "已取消授权"
+                } else {
+                    "验证已过期，请重试"
+                },
+            );
+        }
+        match s {
+            409 => {
+                return error(
+                    409,
+                    if code == "email_in_use" {
+                        "该邮箱已关联其他账号"
+                    } else {
+                        "该登录方式已绑定，不能重复绑定或合并账号"
+                    },
+                );
+            }
+            401 if path == CHOICE => return error(400, "原邮箱或密码不正确"),
+            400 | 401 => {
+                return match code {
+                    "wrong_password" => error(400, "当前账号密码不正确"),
+                    "wrong_code" => error(400, "验证码错误或已过期"),
+                    _ if s == 401 => expired(),
+                    "unsupported_phone_region" => error(400, "目前仅支持中国大陆手机号"),
+                    _ => error(400, "请检查填写的信息"),
+                };
+            }
+            403 | 404 if path == CHOICE => {
+                return error(503, "当前暂不支持完成账号注册或绑定，请稍后重试");
+            }
+            403 if code == "client_attestation_required" => {
+                return error(503, "服务认证配置异常，请稍后重试");
+            }
+            403 | 404 => return error(503, "账号绑定暂未开放"),
+            _ => {}
+        }
+    }
+    match s {
+        404 if path == PASSWORD => error(404, "用户中心尚未支持 NexBot 独立登录"),
+        401 | 403 => error(401, "邮箱或密码不正确，或登录已失效"),
+        429 => error(429, "登录尝试过多，请稍后重试"),
+        _ => unavailable,
+    }
+}
+fn field(v: &Value, max: usize) -> Result<String> {
+    v.as_str()
+        .filter(|s| {
+            !s.trim().is_empty()
+                && s.encode_utf16().count() <= max
+                && !s.contains(['\r', '\n', '\0'])
+        })
+        .map(str::to_owned)
+        .ok_or_else(bad)
+}
+fn cookie(headers: &HeaderMap, new: bool) -> Result<(String, i64)> {
+    let prefix = if new {
+        "nexbot_session="
+    } else {
+        "user_session="
+    };
+    let mut found = None;
+    for s in headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .filter_map(|s| s.strip_prefix(prefix))
+    {
+        let mut parts = s.split(';');
+        let value = parts.next().unwrap_or_default();
+        if scoped(value) != new || !word(value, 20, 256) {
+            continue;
+        }
+        let mut http = false;
+        let mut age = None;
+        let mut date = None;
+        for part in parts.map(str::trim) {
+            if part.eq_ignore_ascii_case("httponly") {
+                http = true
+            }
+            if let Some((name, s)) = part.split_once('=') {
+                if name.eq_ignore_ascii_case("max-age") {
+                    age = s
+                        .parse::<i64>()
+                        .ok()
+                        .and_then(|x| x.checked_mul(1000))
+                        .and_then(|x| now().checked_add(x))
+                }
+                if name.eq_ignore_ascii_case("expires") {
+                    date = httpdate::parse_http_date(s)
+                        .ok()
+                        .and_then(|d| d.duration_since(SystemTime::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                }
+            }
+        }
+        if http
+            && let Some(exp) = age
+                .or(date)
+                .filter(|t| *t > now() && *t <= 9_007_199_254_740_991)
+        {
+            if found.is_some() {
+                return Err(bad());
+            }
+            found = Some((value.to_owned(), exp))
+        }
+    }
+    found.ok_or(error(502, "用户中心没有返回有效的登录会话"))
+}
+pub struct User {
+    pub subject: String,
+    pub display: String,
+    pub email: Option<String>,
+    pub is_internal: bool,
+}
+fn user(v: &Value) -> Result<User> {
+    let u = &v["user"];
+    Ok(User {
+        subject: field(&u["userId"], 200)?,
+        display: field(&u["displayName"], 160)?,
+        email: u["email"]
+            .as_str()
+            .filter(|s| email(s))
+            .map(|s| s.trim().into()),
+        is_internal: u["isInternal"] == true,
+    })
+}
+pub enum Verified {
+    Session(Upstream),
+    Choice(Choice),
+}
+pub struct ProviderClient {
+    pub(super) base: String,
+    client: Client,
+    secret: Option<hmac::Key>,
+    offers: tokio::sync::Mutex<(i64, Value)>,
+}
+impl ProviderClient {
+    pub fn new(secret: Option<&[u8]>) -> Result<Self> {
+        Ok(Self {
+            base: ISSUER.into(),
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|_| CoreError::Internal)?,
+            secret: secret
+                .filter(|s| !s.is_empty())
+                .map(|s| hmac::Key::new(hmac::HMAC_SHA256, s)),
+            offers: tokio::sync::Mutex::new((0, json!({}))),
+        })
+    }
+    pub fn attested(&self) -> bool {
+        self.secret.is_some()
+    }
+    async fn request(
+        &self,
+        path: &str,
+        data: Option<&Value>,
+        s: Option<&Upstream>,
+        ip: Option<IpAddr>,
+    ) -> Result<(u16, HeaderMap, Value)> {
+        let url = format!("{}{path}", self.base);
+        let mut r = if let Some(data) = data {
+            let mut r = self
+                .client
+                .post(url)
+                .header("origin", &self.base)
+                .json(data);
+            if let (Some(key), Some(ip)) = (&self.secret, ip) {
+                let timestamp = now() / 1000;
+                let msg = format!("nexbot-client-v1\nPOST\n{path}\n{ip}\n{timestamp}");
+                r = r
+                    .header("X-NexBot-Client-IP", ip.to_string())
+                    .header("X-NexBot-Client-Timestamp", timestamp.to_string())
+                    .header(
+                        "X-NexBot-Client-Signature",
+                        URL_SAFE_NO_PAD.encode(hmac::sign(key, msg.as_bytes())),
+                    );
+            }
+            r
+        } else {
+            self.client.get(url)
+        };
+        if let Some(s) = s {
+            let name = if scoped(&s.cookie) {
+                "nexbot_session"
+            } else {
+                "user_session"
+            };
+            if !word(&s.cookie, 20, 256) {
+                return Err(bad());
+            }
+            r = r
+                .header("cookie", format!("{name}={}", s.cookie))
+                .header("X-CSRF-Token", &s.csrf);
+        }
+        let mut res = r
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(|_| unreachable())?;
+        let status = res.status().as_u16();
+        let ok = res.status().is_success();
+        if ok && path.ends_with("/logout") {
+            return Ok((status, HeaderMap::new(), json!({})));
+        }
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        if res
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|s| s.contains("application/json"))
+        {
+            while let Some(chunk) = res.chunk().await.map_err(|_| bad())? {
+                if bytes.len() + chunk.len() > if ok { 64_000 } else { 4096 } {
+                    if ok {
+                        return Err(bad());
+                    }
+                    bytes.clear();
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if !ok {
+            return Err(failure(
+                path,
+                status,
+                v["error"].as_str().unwrap_or_default(),
+            ));
+        }
+        if !v.is_object() {
+            return Err(bad());
+        }
+        Ok((status, res.headers().clone(), v))
+    }
+    pub async fn status(&self, s: &Upstream) -> Result<User> {
+        if s.expires_at <= now() {
+            return Err(error(401, "登录已过期，请重新登录"));
+        }
+        user(
+            &self
+                .request(
+                    if scoped(&s.cookie) {
+                        "/v1/nexbot/session"
+                    } else {
+                        "/v1/session"
+                    },
+                    None,
+                    Some(s),
+                    None,
+                )
+                .await?
+                .2,
+        )
+    }
+    pub async fn revoke(&self, s: &Upstream) -> Result<()> {
+        if s.expires_at > now() {
+            self.request(
+                if scoped(&s.cookie) {
+                    "/v1/nexbot/logout"
+                } else {
+                    "/v1/logout"
+                },
+                Some(&json!({})),
+                Some(s),
+                None,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    pub async fn offers(&self) -> Value {
+        if !self.attested() {
+            return json!({});
+        }
+        let mut cache = self.offers.lock().await;
+        if cache.0 <= now() {
+            match self.request(OFFERS, None, None, None).await {
+                Ok((_, _, v)) => *cache = (now() + 300_000, v),
+                Err(_) => cache.0 = now() + 30_000,
+            }
+        }
+        cache.1.clone()
+    }
+    pub async fn login(&self, path: &str, payload: &Value, ip: Option<IpAddr>) -> Result<Verified> {
+        let mut new = true;
+        let (status, h, v) = match self.request(path, Some(payload), None, ip).await {
+            Err(CoreError::Identity { status: 404, .. }) if path == PASSWORD => {
+                new = false;
+                self.request("/v1/login", Some(payload), None, ip).await?
+            }
+            other => other?,
+        };
+        if status == 202 && matches!(path, EXCHANGE | SMS_LOGIN | APPLE) {
+            let c: Choice = serde_json::from_value(v.clone())
+                .map_err(|_| error(502, "用户中心返回了无效的验证结果"))?;
+            if v["status"] != "choose_account"
+                || !word(&c.ticket, 43, 43)
+                || !matches!(c.provider.as_str(), "google" | "apple" | "phone")
+            {
+                return Err(error(502, "用户中心返回了无效的验证结果"));
+            }
+            return Ok(Verified::Choice(c));
+        }
+        let (cookie, expires_at) = cookie(&h, new)?;
+        let u = user(&v)?;
+        let mut s = Upstream {
+            cookie,
+            expires_at,
+            csrf: field(&v["csrfToken"], 256)?,
+            subject: u.subject,
+            display_name: u.display,
+            email: u.email,
+            is_internal: u.is_internal,
+        };
+        let checked = self.status(&s).await?;
+        if checked.subject != s.subject {
+            return Err(error(502, "用户中心身份不一致"));
+        }
+        s.display_name = checked.display;
+        s.email = checked.email.or(s.email);
+        s.is_internal = checked.is_internal;
+        Ok(Verified::Session(s))
+    }
+    pub async fn action(
+        &self,
+        path: &str,
+        data: &Value,
+        session: Option<&Upstream>,
+        ip: Option<IpAddr>,
+    ) -> Result<Value> {
+        if path.starts_with(ACCOUNT) {
+            if !self.attested() {
+                return Err(error(404, "账号绑定暂未开放"));
+            }
+            if !session.is_some_and(|s| scoped(&s.cookie)) {
+                return Err(if path == DELETE {
+                    error(403, "请重新登录后再注销账号")
+                } else {
+                    error(404, "请重新登录后再绑定账号")
+                });
+            }
+        }
+        let (status, _, v) = self.request(path, Some(data), session, ip).await?;
+        let resend = v["resendAfterSeconds"]
+            .as_i64()
+            .filter(|n| (1..=600).contains(n))
+            .unwrap_or(60);
+        match path {
+            CODE if v["status"] == "accepted" => Ok(json!({"status":"accepted"})),
+            REGISTER if v["status"] == "registered" => Ok(json!({"status":"registered"})),
+            CODE | REGISTER => Err(error(502, "用户中心返回了无效的注册结果")),
+            SMS => Ok(json!({"resendAfterSeconds":resend})),
+            DELETE if status == 202 => Ok(json!({"status":"deleting"})),
+            DELETE => Err(error(502, "用户中心未确认注销结果")),
+            "/v1/nexbot/account/methods" => Ok(
+                json!({"email":v["email"].as_str().unwrap_or_default(),"phone":v["phone"].as_str().unwrap_or_default(),
+ "google":v["google"]==true,"apple":v["apple"]==true,"canBind":v["canBind"]==true,
+ "available":v["available"].as_array().into_iter().flatten().filter(|n|matches!(n.as_str(),Some("phone"|"google"|"apple"))).collect::<Vec<_>>()}),
+            ),
+            "/v1/nexbot/account/link/start" => {
+                let t = field(&v["ticket"], 200)?;
+                if !word(&t, 43, 43) || !v["expiresAt"].is_i64() {
+                    return Err(error(502, "无效的绑定事务"));
+                }
+                let mut out = json!({"ticket":t,"expiresAt":v["expiresAt"]});
+                if let Some(s) = v["authorizeUrl"].as_str() {
+                    let u = Url::parse(s).map_err(|_| error(502, "无效的授权地址"))?;
+                    if u.origin().ascii_serialization() != self.base
+                        || u.path() != "/nexbot/authorize"
+                        || !u.username().is_empty()
+                        || u.password().is_some()
+                        || u.query_pairs()
+                            .find(|(k, _)| k == "intent")
+                            .is_none_or(|(_, v)| v != "bind")
+                    {
+                        return Err(error(502, "无效的授权地址"));
+                    }
+                    out["authorizeUrl"] = json!(u.as_str())
+                } else {
+                    out["resendAfterSeconds"] = json!(resend)
+                }
+                Ok(out)
+            }
+            "/v1/nexbot/account/link/poll" if v["status"] == "ready" => {
+                Ok(json!({"status":"ready","label":field(&v["label"],320)?}))
+            }
+            "/v1/nexbot/account/link/poll" if v["status"] == "pending" => {
+                Ok(json!({"status":"pending"}))
+            }
+            "/v1/nexbot/account/link/confirm" if v["status"] == "linked" => {
+                Ok(json!({"status":"linked"}))
+            }
+            _ => Err(error(502, "无效的绑定结果")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_failure_codes_and_public_wording() {
+        for (path, status, code, expected, wording) in [
+            (CODE, 400, "", 400, "请输入有效的邮箱地址"),
+            (
+                REGISTER,
+                400,
+                "",
+                400,
+                "请检查填写的注册信息，密码至少 8 个字符",
+            ),
+            (REGISTER, 401, "", 401, "邮箱验证码错误或已过期"),
+            (REGISTER, 409, "", 409, "该邮箱已注册，请直接登录"),
+            (REGISTER, 403, "invalid_invite", 409, "请输入有效的邀请码"),
+            (
+                CODE,
+                400,
+                "registration_unavailable",
+                503,
+                "邮箱注册暂未开放",
+            ),
+            (
+                REGISTER,
+                409,
+                "registration_unavailable",
+                503,
+                "邮箱注册暂未开放",
+            ),
+            (CODE, 429, "", 429, "验证码发送太频繁，请稍后再试"),
+            (
+                CODE,
+                503,
+                "email_unavailable",
+                503,
+                "邮件暂时无法发送，请稍后重试",
+            ),
+            (
+                SMS,
+                400,
+                "unsupported_phone_region",
+                400,
+                "目前仅支持中国大陆手机号",
+            ),
+            (SMS_LOGIN, 401, "", 401, "验证码错误或已过期"),
+            (
+                SMS,
+                503,
+                "sms_unavailable",
+                503,
+                "短信暂时无法发送，请稍后重试",
+            ),
+            (EXCHANGE, 401, "", 401, "登录已失效，请重新登录"),
+            (EXCHANGE, 403, "", 503, "该登录方式暂未开放"),
+            (APPLE, 400, "", 401, "Apple 登录失败，请重试"),
+            (APPLE, 409, "", 409, "该邮箱已注册，请先用原来的方式登录"),
+            (
+                APPLE,
+                503,
+                "apple_login_unavailable",
+                503,
+                "Apple 登录暂未开放",
+            ),
+            (CHOICE, 401, "", 400, "原邮箱或密码不正确"),
+            (CHOICE, 410, "authorization_cancelled", 410, "已取消授权"),
+            (
+                "/v1/nexbot/account/link/start",
+                401,
+                "wrong_password",
+                400,
+                "当前账号密码不正确",
+            ),
+            (
+                "/v1/nexbot/account/link/poll",
+                410,
+                "",
+                410,
+                "验证已过期，请重试",
+            ),
+            (
+                "/v1/nexbot/account/link/confirm",
+                401,
+                "wrong_code",
+                400,
+                "验证码错误或已过期",
+            ),
+            (
+                "/v1/nexbot/account/methods",
+                403,
+                "client_attestation_required",
+                503,
+                "服务认证配置异常，请稍后重试",
+            ),
+            (
+                DELETE,
+                403,
+                "admin_cannot_delete",
+                403,
+                "管理员账号不能注销",
+            ),
+            (DELETE, 429, "", 429, "请求过于频繁，请稍后重试"),
+            (PASSWORD, 401, "", 401, "邮箱或密码不正确，或登录已失效"),
+            (PASSWORD, 429, "", 429, "登录尝试过多，请稍后重试"),
+        ] {
+            let response = failure(path, status, code).public();
+            assert_eq!(response.status, expected);
+            assert_eq!(response.message, wording);
+            if expected == 503 {
+                assert_eq!(response.code, Some("identity_unavailable"))
+            }
+            if code == "invalid_invite" {
+                assert_eq!(response.code, Some("invite_required"))
+            }
+        }
+    }
+}

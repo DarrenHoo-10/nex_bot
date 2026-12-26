@@ -13,7 +13,7 @@ import { CoreStore } from "./store.ts";
 import { importMatters } from "./matters.ts";
 import type { AppOptions, createPersonalApp } from "./index.ts";
 
-export interface ServiceOptions { matterImport?: { file: string; projectKey: string; coveredUntil: number }; command: "start" | "init"; dir: string; host: string; port: number; publicOrigin?: string; trustProxy?: boolean; accountWorkspaces?: boolean; headless: boolean; jsonInput: boolean; fixtureOrigin?: string }
+export interface ServiceOptions { legacyOnly?: string; matterImport?: { file: string; projectKey: string; coveredUntil: number }; command: "start" | "init"; dir: string; host: string; port: number; publicOrigin?: string; trustProxy?: boolean; accountWorkspaces?: boolean; headless: boolean; jsonInput: boolean; fixtureOrigin?: string }
 export function serviceOptions(args: string[], env: NodeJS.ProcessEnv = process.env): ServiceOptions {
   const command = args[0] && !args[0].startsWith("--") ? args[0] : "start";
   if (command !== "start" && command !== "init") throw new Error("用法：service.js start|init [--data-dir=目录] [--host=127.0.0.1] [--port=8799] [--headless]");
@@ -38,7 +38,12 @@ export function serviceOptions(args: string[], env: NodeJS.ProcessEnv = process.
   if (args.includes("--fixture")) {
     if (realpathSync(path.dirname(dir)) !== realpathSync(os.tmpdir()) || !path.basename(dir).startsWith("nex-service-fixture-") || !fixtureOrigin) throw new Error("测试身份只能用于明确创建的临时服务目录");
   } else if (env.NEX_IDENTITY_FIXTURE_URL) throw new Error("生产后端不能覆盖内置用户中心");
-  return { command, ...(matterImport ? { matterImport } : {}), dir, host, port, publicOrigin: value("public-origin") ?? env.NEX_CORE_PUBLIC_ORIGIN, trustProxy: args.includes("--trust-proxy") || env.NEX_CORE_TRUST_PROXY === "1", accountWorkspaces: args.includes("--account-workspaces") || env.NEX_CORE_ACCOUNT_WORKSPACES === "1", headless: args.includes("--headless") || env.NEX_CORE_HEADLESS === "1", jsonInput: args.includes("--input-json"), ...(fixtureOrigin ? { fixtureOrigin } : {}) };
+  const legacyOnly = value("legacy-only");
+  if (args.some(arg => arg === "--legacy-only" || arg.startsWith("--legacy-only=")) &&
+      (!legacyOnly || !path.isAbsolute(legacyOnly) || command !== "start" || matterImport || fixtureOrigin)) {
+    throw new Error("仅旧区模式须指定独立配置文件，不能初始化或导入");
+  }
+  return { command, ...(legacyOnly ? { legacyOnly } : {}), ...(matterImport ? { matterImport } : {}), dir, host, port, publicOrigin: value("public-origin") ?? env.NEX_CORE_PUBLIC_ORIGIN, trustProxy: args.includes("--trust-proxy") || env.NEX_CORE_TRUST_PROXY === "1", accountWorkspaces: args.includes("--account-workspaces") || env.NEX_CORE_ACCOUNT_WORKSPACES === "1", headless: args.includes("--headless") || env.NEX_CORE_HEADLESS === "1", jsonInput: args.includes("--input-json"), ...(fixtureOrigin ? { fixtureOrigin } : {}) };
 }
 /** Shared with the user center (USER_SERVICE_NEXBOT_CORE_SECRET there); signs client addresses and enables phone login. */
 export function userServiceSecretFromEnvironment(env = process.env) {
@@ -138,6 +143,17 @@ export function serviceAppOptions(
   };
 }
 export async function runService(options: ServiceOptions) {
+  if (options.legacyOnly) {
+    // Branch before even consulting the root vault, lock or service.json.
+    const extension = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
+    const { runLegacyService } = await import(new URL("./workspaces" + extension, import.meta.url).href) as typeof import("./workspaces.ts");
+    const resources = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const apns = apnsFromEnvironment();
+    try {
+      return await runLegacyService(options.legacyOnly, serviceLock, (dir, key) =>
+        serviceAppOptions({ ...options, dir, headless: true }, { resources, key, token: "", apns }));
+    } finally { apns?.close(); }
+  }
   const key = serviceVault(options.dir), release = serviceLock(options.dir);
   if (options.matterImport) {
     try {

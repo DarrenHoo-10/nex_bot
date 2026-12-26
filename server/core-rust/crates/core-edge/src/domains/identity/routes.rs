@@ -1,0 +1,610 @@
+use super::*;
+use crate::http::LegacyJson;
+use axum::{body::Body, extract::FromRequest, http::HeaderValue};
+use core_domain::access::Session;
+use provider::{CODE, DELETE, REGISTER, word};
+const CLEAR: &str = "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
+
+pub(super) fn register_invite(value: Option<&Value>) -> Result<Option<String>> {
+    let Some(value) = value else { return Ok(None) };
+    // The legacy API distinguishes a cleared input from whitespace or null.
+    if value == "" {
+        return Ok(None);
+    }
+    let invalid = || error(400, "请输入有效的邀请码");
+    let raw = value.as_str().ok_or_else(invalid)?;
+    if raw.encode_utf16().count() > 64 || raw.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    // ECMAScript trim additionally treats the byte order mark as whitespace.
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if !(20..=64).contains(&trimmed.len())
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || matches!(b, b'2'..=b'7' | b'-'))
+    {
+        return Err(invalid());
+    }
+    Ok(Some(trimmed.to_ascii_uppercase()))
+}
+
+fn set_cookie(mut r: Response, value: &str) -> Result<Response> {
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(value).map_err(|_| CoreError::Internal)?,
+    );
+    Ok(r)
+}
+impl Gateway {
+    fn cookie(
+        &self,
+        response: Response,
+        token: &str,
+        expires: i64,
+        origin: &str,
+    ) -> Result<Response> {
+        let age = ((expires - now()) / 1000).max(1);
+        let secure = if origin.starts_with("https:") {
+            "; Secure"
+        } else {
+            ""
+        };
+        set_cookie(
+            response,
+            &format!("nex={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}{secure}"),
+        )
+    }
+    pub(super) fn logged_in(&self, login: Login, origin: &str) -> Result<Response> {
+        self.cookie(reply(200, &login), &login.token, login.expires_at, origin)
+    }
+    async fn status(
+        &self,
+        identity: bool,
+        active: Option<Active>,
+        bootstrap: bool,
+    ) -> Result<Response> {
+        let p = self.configuration().await?;
+        let mut out = json!({"mode":"connected","loginRequired":true,"initialized":p.connected,"version":1,"coreId":self.core_id,"provider":{"type":"nex-user","name":p.name,"baseUrl":p.base}});
+        if identity {
+            let caps = self.provider.offers().await;
+            let mut methods = vec!["password"];
+            for (k, v) in [
+                ("phone", "sms"),
+                ("google", "browser:google"),
+                ("apple", "browser:apple"),
+                ("appleNative", "apple"),
+            ] {
+                if caps[k] == true {
+                    methods.push(v)
+                }
+            }
+            out["loginMethods"] = json!(methods);
+        } else {
+            out["authenticated"] = json!(active.is_some());
+            out["canInitialize"] = json!(!p.connected && bootstrap);
+            if let Some(s) = active {
+                let profile = self.read().await?.identity_profile().await?;
+                out["account"] = json!({"displayName":profile.nickname,"nickname":profile.nickname,"nicknameIsCustom":profile.is_custom,"nicknameVersion":profile.version,"nicknameQuota":profile.quota,"protocol":"native-v1","deviceName":s.name});
+                out["sessionId"] = json!(s.session.id);
+                out["expiresAt"] = json!(s.expires);
+            }
+        }
+        Ok(reply(200, out))
+    }
+    async fn refresh(
+        &self,
+        s: Active,
+        upstream: Upstream,
+        old: &str,
+        origin: &str,
+        call: &Call,
+    ) -> Result<Response> {
+        let at = now();
+        let mut expires = upstream.expires_at.min(at + MONTH);
+        if expires <= at {
+            return Err(expired());
+        }
+        let mut tx = self.write(call).await?;
+        let next = if expires <= s.expires && expires - at <= 1_800_000 {
+            tx.primary(None, Some(&s.session))
+                .await?
+                .ok_or_else(expired)?;
+            tx.seen(&s.session.id).await?;
+            expires = s.expires;
+            old.to_owned()
+        } else {
+            let next = token()?;
+            tx.rotate(&s, &hash(&next), expires).await?;
+            next
+        };
+        self.protected_commit(tx).await?;
+        self.logged_in(
+            Login {
+                token: next,
+                session_id: s.session.id,
+                expires_at: expires,
+                core_id: self.core_id.clone(),
+                protocol: "native-v1".into(),
+                version: 1,
+            },
+            origin,
+        )
+    }
+    async fn revoke(
+        &self,
+        caller: &Session,
+        id: &str,
+        client_only: bool,
+        call: &Call,
+    ) -> Result<Response> {
+        let mut tx = self.write(call).await?;
+        tx.lock_owner().await?;
+        tx.primary(None, Some(caller))
+            .await?
+            .ok_or(CoreError::Unauthorized)?;
+        tx.revoke_session(id, client_only, None, &self.vault)
+            .await?;
+        self.protected_commit(tx).await?;
+        let r = reply(200, json!({"ok":true}));
+        if client_only {
+            Ok(r)
+        } else {
+            set_cookie(r, CLEAR)
+        }
+    }
+    async fn delete(
+        &self,
+        l: Locator,
+        token: &str,
+        ip: Option<IpAddr>,
+        call: &Call,
+    ) -> Result<Response> {
+        if !self.provider.attested() {
+            return Err(error(503, "暂时无法注销账号，请稍后重试"));
+        }
+        let id = Uuid::new_v4();
+        let upstream = self
+            .external(
+                "prepare_delete",
+                &id.to_string(),
+                call,
+                self.bindings
+                    .legacy
+                    .prepare_delete(id, l.wid, &l.session, token, call),
+            )
+            .await?;
+        if upstream.subject != l.subject
+            || l.issuer != self.provider.base
+            || self.provider.status(&upstream).await?.subject != l.subject
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let mut tx = self.write(call).await?;
+        tx.block_subject(&l).await?;
+        tx.start_identity_effect(&id.to_string(), "delete", &l.wid.to_string())
+            .await?;
+        self.protected_commit(tx).await?;
+        // On any ambiguity keep the subject isolated. Never try deletion again.
+
+        let answer = self
+            .provider
+            .action(DELETE, &json!({}), Some(&upstream), ip)
+            .await?;
+        let mut tx = self.write(call).await?;
+        tx.tombstone(&l).await?;
+        tx.finish_identity_effect(&id.to_string(), "done").await?;
+        self.protected_commit(tx).await?;
+        set_cookie(reply(202, answer), CLEAR)
+    }
+    async fn account(
+        &self,
+        path: &str,
+        data: &Value,
+        s: &Active,
+        u: &Upstream,
+        client: ClientRequest<'_>,
+        call: &Call,
+    ) -> Result<Response> {
+        let payload = match path {
+            "/api/account/methods" => json!({}),
+            "/api/account/link/start" => {
+                let p = &data["provider"];
+                if !matches!(p.as_str(), Some("phone" | "apple" | "google")) {
+                    return Err(error(400, "请选择绑定方式"));
+                }
+                let pass = data["password"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 4096)
+                    .ok_or(error(400, "请输入当前账号密码"))?;
+                if p == "phone" {
+                    let phone =
+                        text(&data["phone"], 32).map_err(|_| error(400, "请输入有效的手机号"))?;
+                    json!({"provider":p,"password":pass,"phone":phone})
+                } else {
+                    json!({"provider":p,"password":pass,"redirectUri":format!("{}/api/auth/callback",client.origin),"appReturn":data["appReturn"]==true})
+                }
+            }
+            "/api/account/link/poll" | "/api/account/link/confirm" => {
+                let ticket = data["ticket"]
+                    .as_str()
+                    .filter(|s| word(s, 43, 43))
+                    .ok_or(error(410, "验证已失效，请重试"))?;
+                let mut payload = json!({"ticket":ticket});
+                if path.ends_with("/confirm")
+                    && data["code"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    payload["code"] = json!(text(&data["code"], 6)?)
+                }
+                payload
+            }
+            _ => return Err(CoreError::NotFound),
+        };
+        let route = path.replacen("/api/", "/v1/nexbot/", 1);
+        let out = self
+            .external(
+                &route,
+                &s.session.id,
+                call,
+                self.provider.action(&route, &payload, Some(u), client.ip),
+            )
+            .await?;
+        if let Some(mail) = out["email"].as_str().filter(|s| email(s)) {
+            let mut tx = self.write(call).await?;
+            tx.sync_name(None, Some(mail)).await?;
+            tx.commit().await?;
+        }
+        Ok(reply(200, out))
+    }
+    async fn register(
+        &self,
+        path: &str,
+        data: &Value,
+        ip: Option<IpAddr>,
+        call: &Call,
+    ) -> Result<Response> {
+        let code = path.ends_with("/code");
+        let mail = data["email"]
+            .as_str()
+            .filter(|s| {
+                s.encode_utf16().count() <= 254 && !s.chars().any(char::is_control) && email(s)
+            })
+            .ok_or(error(400, "请输入有效的邮箱地址"))?
+            .trim()
+            .to_lowercase();
+        let mut payload = json!({"email":mail});
+        if !code {
+            let name = data["displayName"]
+                .as_str()
+                .filter(|s| s.encode_utf16().count() <= 320)
+                .ok_or(error(400, "请输入有效昵称"))?;
+            if name.chars().any(char::is_control) {
+                return Err(error(400, "昵称不能包含换行或控制字符"));
+            }
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(error(400, "请输入昵称"));
+            }
+            if name.chars().count() > 80 {
+                return Err(error(400, "昵称不能超过 80 个字符"));
+            }
+            let pin = data["code"]
+                .as_str()
+                .filter(|s| s.encode_utf16().count() <= 32 && !s.chars().any(char::is_control))
+                .map(str::trim)
+                .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or(error(400, "请输入 6 位验证码"))?;
+            let password = data["password"].as_str().unwrap_or_default();
+            if password.len() > 128 {
+                return Err(error(400, "密码过长，请缩短后重试"));
+            }
+            if password.chars().count() < 8 {
+                return Err(error(400, "密码至少 8 个字符"));
+            }
+            payload = json!({"email":mail,"code":pin,"displayName":name,"password":password});
+        }
+        if let Some(invite) = register_invite(data.get("invite"))? {
+            payload["invite"] = Value::String(invite);
+        }
+        let route = if code { CODE } else { REGISTER };
+        let response = self
+            .external(
+                route,
+                "registration",
+                call,
+                self.provider.action(route, &payload, None, ip),
+            )
+            .await?;
+        Ok(reply(if code { 202 } else { 201 }, response))
+    }
+}
+
+pub(super) async fn proxy(
+    State(state): State<http::AppState>,
+    Required(RequestId(id)): Required<RequestId>,
+    req: Request,
+) -> ResultResponse {
+    let call = req
+        .extensions()
+        .get::<Call>()
+        .cloned()
+        .or_else(|| {
+            req.extensions()
+                .get::<http::StreamContext>()
+                .map(|s| s.operation())
+        })
+        .ok_or(CoreError::Internal)?;
+    let g = state.service::<Arc<Gateway>>()?;
+    g.route(state, req, id, &call).await
+}
+
+pub(super) async fn handle(
+    State(state): State<http::AppState>,
+    Required(call): Required<Call>,
+    Required(RequestId(id)): Required<RequestId>,
+    req: Request,
+) -> ResultResponse {
+    let g = state.service::<Arc<Gateway>>()?;
+    let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
+    let ip = peer.ip;
+    let path = req.uri().path().to_string();
+    let path = path.as_str();
+    let origin = req
+        .extensions()
+        .get::<crate::domains::public_assets::RequestOrigin>()
+        .map_or(&g.origin, |s| &s.0);
+    let origin = origin.clone();
+    let client = ClientRequest {
+        ip,
+        origin: &origin,
+    };
+    let remote = !peer.private && !peer.loopback && !origin.starts_with("https:");
+    let logout = matches!(path, "/api/auth/logout" | "/api/client/logout");
+    let mut bootstrap = None;
+    if peer.loopback
+        && matches!(
+            path,
+            "/api/auth/status" | "/api/auth/start" | "/api/auth/respond"
+        )
+        && let Some(value) = auth::cookie(req.headers(), "nex-bootstrap")
+    {
+        let digest = hash(value);
+        if g.read().await?.desktop_bootstrap(&digest).await? {
+            bootstrap = Some(digest)
+        }
+    }
+    if path == "/api/client/identity" {
+        return Ok(g.status(true, None, false).await?);
+    }
+    if path == "/api/client/login" {
+        return Err(error(410, "请使用 NexorAI 账号登录").into());
+    }
+    if path == "/api/auth/callback" {
+        return Ok(g.callback(req.uri(), ip, &call).await?);
+    }
+    if path == "/api/auth/poll" {
+        g.budget(format!("poll:{ip:?}"), 600, "轮询请求过多，请稍后重试")
+            .await?
+    }
+    if matches!(
+        path,
+        "/api/auth/start"
+            | "/api/auth/respond"
+            | "/api/auth/register"
+            | "/api/auth/register/code"
+            | "/api/auth/refresh"
+            | "/api/account/delete"
+            | "/api/account/link/start"
+            | "/api/account/link/confirm"
+    ) {
+        let message = match path {
+            "/api/auth/register/code" => "验证码发送太频繁，请稍后再试",
+            "/api/auth/register" => "注册尝试过多，请稍后重试",
+            _ => "登录尝试过多，请稍后重试",
+        };
+        g.budget(format!("login:{ip:?}"), 20, message).await?;
+    }
+    if matches!(
+        path,
+        "/api/auth/start"
+            | "/api/auth/respond"
+            | "/api/auth/register"
+            | "/api/auth/register/code"
+            | "/api/auth/poll"
+    ) {
+        let reg = path.starts_with("/api/auth/register");
+        if remote {
+            return Err(error(
+                426,
+                if reg {
+                    "远程账号注册须使用 HTTPS Core 地址"
+                } else {
+                    "远程账号登录须使用 HTTPS Core 地址"
+                },
+            )
+            .into());
+        }
+        let data = LegacyJson::<Value>::from_request(req, &state).await?.value;
+        let config = g.configuration().await?;
+        if !config.connected {
+            if reg
+                || path.ends_with("/poll")
+                || matches!(data["method"].as_str(), Some("browser" | "apple" | "sms"))
+            {
+                return Err(error(409, "请先在主设备关联账号").into());
+            }
+            if bootstrap.is_none() {
+                return Err(error(403, "账号关联必须由主设备 owner 发起").into());
+            }
+        }
+        return Ok(if reg {
+            g.register(path, &data, ip, &call).await?
+        } else {
+            g.login(path, data, config, client, bootstrap.as_deref(), &call)
+                .await?
+        });
+    }
+    if path == "/api/session" {
+        let (parts, body) = req.into_parts();
+        let data =
+            LegacyJson::<Value>::from_request(Request::from_parts(parts.clone(), body), &state)
+                .await?;
+        let token = data.value["token"]
+            .as_str()
+            .ok_or(CoreError::Unauthorized)?;
+        if peer.loopback && g.read().await?.desktop_bootstrap(&hash(token)).await? {
+            return Ok(set_cookie(
+                reply(200, json!({"authenticated":false,"coreId":g.core_id})),
+                &format!(
+                    "nex-bootstrap={token}; HttpOnly; SameSite=Strict; Path=/api/; Max-Age=28800"
+                ),
+            )?);
+        }
+        match g.resolve_token(token, false, &call).await? {
+            Resolved::Main(s, _) => {
+                let response = reply(
+                    200,
+                    json!({
+                        "authenticated":true,
+                        "protocol":"native-v1",
+                        "sessionId":s.session.id,
+                        "coreId":g.core_id,
+                        "expiresAt":s.expires
+                    }),
+                );
+                return Ok(g.cookie(response, token, s.expires, &origin)?);
+            }
+            r @ Resolved::Old(_) => {
+                let mut out = Request::from_parts(parts, Body::from(data.raw));
+                out.headers_mut().remove(header::COOKIE);
+                out.headers_mut().remove(header::AUTHORIZATION);
+                return Ok(g.network.forward(&r, out, id).await?);
+            }
+        }
+    }
+    let account = path.starts_with("/api/account/");
+    let delete = path == "/api/account/delete";
+    if account && remote {
+        return Err(error(
+            426,
+            if delete {
+                "远程账号注销须使用 HTTPS Core 地址"
+            } else {
+                "远程账号绑定须使用 HTTPS Core 地址"
+            },
+        )
+        .into());
+    }
+    if delete {
+        let (parts, body) = req.into_parts();
+        let data =
+            LegacyJson::<Value>::from_request(Request::from_parts(parts.clone(), body), &state)
+                .await?;
+        if data.value["confirm"] != "DELETE" {
+            return Err(error(400, "请确认注销").into());
+        }
+        let token = auth::credential(&parts.headers).map_err(|_| expired())?;
+        return match g.resolve_token(token, true, &call).await {
+            Ok(Resolved::Old(l)) => Ok(g.delete(l, token, ip, &call).await?),
+            Ok(Resolved::Main(..)) => {
+                Err(error(403, "这是这台 NexBot 的主账号，不能在这里注销").into())
+            }
+            Err(CoreError::Unauthorized) => Err(expired().into()),
+            Err(e) => Err(e.into()),
+        };
+    }
+    if account && !g.provider.attested() {
+        return Err(error(404, "账号绑定暂未开放").into());
+    }
+    let old = auth::credential(req.headers())
+        .unwrap_or_default()
+        .to_owned();
+    let fresh = delete || path.ends_with("/link/start") || path.ends_with("/link/confirm");
+    if logout && !old.is_empty() {
+        // Logout must also work when the upstream session service is unreachable.
+        let local = g.read().await?.primary(Some(&hash(&old)), None).await?;
+        if let Some(s) = local {
+            return Ok(g.revoke(&s.session, &s.session.id, false, &call).await?);
+        }
+    }
+    let found = g.resolve_token(&old, fresh, &call).await;
+    let (s, u) = match found {
+        Err(CoreError::Unauthorized) if path == "/api/auth/status" => {
+            return Ok(g.status(false, None, bootstrap.is_some()).await?);
+        }
+        Err(CoreError::Unauthorized) if logout => {
+            return Ok(set_cookie(reply(200, json!({"ok":true})), CLEAR)?);
+        }
+        Err(CoreError::Unauthorized) if account || path == "/api/auth/refresh" => {
+            return Err(expired().into());
+        }
+        Err(e) => return Err(e.into()),
+        Ok(Resolved::Old(l)) => {
+            if path == "/api/clients/revoke" {
+                let (parts, body) = req.into_parts();
+                let data = LegacyJson::<Value>::from_request(
+                    Request::from_parts(parts.clone(), body),
+                    &state,
+                )
+                .await?;
+                let client = text(&data.value["sessionId"], 100)?;
+                g.bindings
+                    .legacy
+                    .prepare_revoke(l.wid, &l.session, &old, client, &call)
+                    .await?;
+                let mut tx = g.write(&call).await?;
+                tx.revoke_legacy_client(&l, client).await?;
+                g.protected_commit(tx).await?;
+                return Ok(g
+                    .legacy_forward(
+                        l,
+                        Request::from_parts(parts, Body::from(data.raw)),
+                        id,
+                        &call,
+                    )
+                    .await?);
+            }
+            return Ok(g.legacy_forward(l, req, id, &call).await?);
+        }
+        Ok(Resolved::Main(s, u)) => (s, u),
+    };
+    if logout {
+        return Ok(g.revoke(&s.session, &s.session.id, false, &call).await?);
+    }
+    Ok(match path {
+        "/api/auth/status" => g.status(false, Some(s), false).await?,
+        "/api/auth/refresh" => g.refresh(s, *u, &old, &origin, &call).await?,
+        "/api/user/profile" => reply(200, g.read().await?.identity_profile().await?),
+        "/api/clients" => {
+            let clients = g.read().await?.identity_clients().await?;
+            let devices = g
+                .bindings
+                .devices
+                .list(&clients, &s.session.id, &call)
+                .await?;
+            reply(
+                200,
+                json!({"sessions":clients,"currentSessionId":s.session.id,"maxSessions":10,"devices":devices}),
+            )
+        }
+        "/api/user/avatar" => g.network.forward(&Resolved::Main(s, u), req, id).await?,
+        _ => {
+            let data = LegacyJson::<Value>::from_request(req, &state).await?.value;
+            match path {
+                "/api/clients/invite" => {
+                    return Err(error(410, "请在其他设备使用同一账号登录").into());
+                }
+                "/api/clients/revoke" => {
+                    g.revoke(&s.session, text(&data["sessionId"], 100)?, true, &call)
+                        .await?
+                }
+                "/api/user/nickname" => {
+                    let mut tx = g.write(&call).await?;
+                    let profile = tx.identity_rename(&s.session, &data["nickname"]).await?;
+                    tx.commit().await?;
+                    reply(200, profile)
+                }
+                _ => g.account(path, &data, &s, &u, client, &call).await?,
+            }
+        }
+    })
+}

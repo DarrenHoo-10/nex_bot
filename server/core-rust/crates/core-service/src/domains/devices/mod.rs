@@ -1,3 +1,663 @@
-//! D04 · devices (group 4).
-
-pub const ROUTES: &[crate::http::Route] = &[];
+mod dcp;
+mod preview;
+mod upgrade;
+use crate::http::{
+    self, ApiError, AppState, LegacyJson, LegacyQuery, Required, Route, StreamContext, Timeout,
+    jobs, legacy,
+};
+use axum::{
+    body::Bytes,
+    extract::{
+        State,
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, Uri},
+    response::Response,
+    routing::{get, post},
+};
+use core_domain::{
+    CoreError, Result,
+    access::{Principal, WorkspaceContext, WriteFence},
+    domains::{
+        attachments::text,
+        devices::*,
+        sync_push::{crypto::hash, error, now_ms, session},
+    },
+    ports::Call,
+};
+use core_store::{
+    Store, WriteTx,
+    domains::devices::Device,
+    events::EffectState,
+    postgres::{Outcome, PgRead, PgWrite},
+};
+use core_wire::public::RouteId;
+use core_wire::{
+    domains::devices::{Command, DeviceQuery, Receipt},
+    public::LegacyResponse,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+type Reply = std::result::Result<Response, ApiError>;
+pub const ROUTES: &[Route] = &[
+    Route::new("/api/devices/hold-status", Timeout::Normal, || get(hold)),
+    Route::new("/api/devices/claim", Timeout::Normal, || post(claim))
+        .csrf(http::Csrf::SameSite("Invalid request")),
+    Route::new("/api/devices", Timeout::Normal, || post(manage)),
+    Route::new("/api/devices/phone", Timeout::Normal, || post(manage)),
+    Route::new("/api/devices/binding", Timeout::Normal, || {
+        get(binding).post(manage)
+    })
+    .write(),
+    Route::new("/api/devices/revoke", Timeout::Normal, || post(manage)),
+    Route::new("/api/devices/rename", Timeout::Normal, || post(manage)),
+    Route::new("/api/devices/delete", Timeout::Normal, || post(manage)),
+    Route::new("/api/devices/clean-offline", Timeout::Normal, || {
+        post(manage)
+    }),
+    Route::new("/api/devices/nexbot/status", Timeout::Normal, || {
+        post(manage)
+    }),
+    Route::new("/api/devices/nexbot/upgrade", Timeout::Normal, || {
+        post(manage)
+    }),
+    Route::new("/api/node", Timeout::Normal, || post(manage)),
+    Route::new("/api/node/reconcile", Timeout::Normal, || post(manage)),
+    Route::new("/dcp/v1/connect", Timeout::Stream, || get(dcp::connect)).write(),
+    Route::new("/api/computer/stream", Timeout::Stream, || {
+        get(preview::connect)
+    }),
+];
+pub const JOBS: &[jobs::Job] = &[jobs::Job {
+    name: "devices.recover",
+    owner: jobs::Owner::Workspace,
+    schedule: jobs::Schedule::Every(Duration::from_secs(15)),
+    stop: jobs::Stop::Cancel,
+    run: |run| {
+        Box::pin(async move {
+            let g = run.state.service::<Gateway>()?;
+            let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+            tx.sweep_devices(
+                matches!(run.phase, jobs::Phase::Recover),
+                g.ports.runtime.as_ref(),
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(None)
+        })
+    },
+}];
+pub struct Ports {
+    pub identity: Arc<dyn Identity>,
+    pub runtime: Arc<dyn Runtime<PgWrite>>,
+    pub views: Arc<dyn Views<PgRead>>,
+    pub auxiliary: Arc<dyn AuxiliaryPort>,
+    pub updates: Arc<dyn Updates>,
+    pub cli: Option<Arc<dyn Cli>>,
+}
+pub struct Gateway {
+    pub owner: Owner,
+    pub ports: Ports,
+    links: Mutex<HashMap<String, Arc<Connection>>>,
+    online: watch::Sender<u64>,
+    preview: preview::Hub,
+}
+struct Connection {
+    link: Link,
+    stop: CancellationToken,
+    send: mpsc::Sender<Outbound>,
+    live: Mutex<Live>,
+    queue: tokio::sync::Mutex<()>,
+}
+enum Outbound {
+    Frame(Message),
+    CliDone(Uuid),
+}
+#[derive(Default)]
+struct Live {
+    synced: bool,
+    preview: bool,
+    cli: bool,
+    info: Option<Value>,
+    telemetry: Option<Value>,
+    history: Vec<f64>,
+    unknown: HashSet<String>,
+    pending: HashMap<String, oneshot::Sender<Result<Value>>>,
+}
+impl Connection {
+    fn frame(&self, v: Value) -> Result<()> {
+        self.send
+            .try_send(Outbound::Frame(message(v)))
+            .map_err(|_| CoreError::Busy)
+    }
+    fn ready(&self) -> bool {
+        !self.stop.is_cancelled() && self.live.lock().is_ok_and(|l| l.synced)
+    }
+}
+impl Gateway {
+    pub fn new(owner: Owner, ports: Ports) -> Self {
+        Self {
+            owner,
+            ports,
+            links: Mutex::default(),
+            online: watch::channel(0).0,
+            preview: Default::default(),
+        }
+    }
+    fn connection(&self, id: &str) -> Option<Arc<Connection>> {
+        self.links
+            .lock()
+            .ok()?
+            .get(id)
+            .filter(|v| !v.stop.is_cancelled())
+            .cloned()
+    }
+    pub fn telemetry(&self, device: &str) -> Option<Value> {
+        self.connection(device)?.live.lock().ok()?.telemetry.clone()
+    }
+    pub fn online(&self, id: &str) -> bool {
+        self.connection(id).is_some_and(|c| c.ready())
+    }
+    pub fn close(&self, id: &str) {
+        if let Some(c) = self.connection(id) {
+            c.stop.cancel()
+        }
+    }
+    pub async fn wait_for_online(&self, id: &str, limit: Duration) -> bool {
+        let mut rx = self.online.subscribe();
+        let _ = timeout(limit.max(Duration::from_millis(100)), async {
+            while !self.online(id) && rx.changed().await.is_ok() {}
+        })
+        .await;
+        self.online(id)
+    }
+    pub fn cli_synced(&self, id: &str, socket: Uuid, round: Uuid) -> Result<()> {
+        self.connection(id)
+            .filter(|c| c.link.socket == socket)
+            .ok_or(CoreError::Forbidden)?
+            .send
+            .try_send(Outbound::CliDone(round))
+            .map_err(|_| CoreError::Busy)
+    }
+    pub fn cli_send(&self, id: &str, socket: Uuid, frame: Message) -> Result<()> {
+        let c = self
+            .connection(id)
+            .filter(|c| c.link.socket == socket && c.live.lock().is_ok_and(|l| l.cli))
+            .ok_or(CoreError::Forbidden)?;
+        if !match &frame {
+            Message::Binary(_) => true,
+            Message::Text(s) => serde_json::from_str::<Value>(s)
+                .ok()
+                .is_some_and(|v| v["type"].as_str().is_some_and(|s| s.starts_with("cli."))),
+            _ => false,
+        } {
+            return Err(CoreError::Invalid);
+        }
+        c.send
+            .try_send(Outbound::Frame(frame))
+            .map_err(|_| CoreError::Busy)
+    }
+}
+fn message(v: Value) -> Message {
+    Message::Text(v.to_string().into())
+}
+fn close(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+fn ok(value: Value) -> Response {
+    legacy(LegacyResponse {
+        status: 200,
+        body: value,
+    })
+}
+fn bearer(headers: &HeaderMap) -> Result<&str> {
+    headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| !s.is_empty())
+        .ok_or(CoreError::Unauthorized)
+}
+async fn device_login(app: &AppState, ctx: &WorkspaceContext, headers: &HeaderMap) -> Result<Link> {
+    let Principal::Device(device) = ctx.principal() else {
+        return Err(CoreError::Unauthorized);
+    };
+    let link = app
+        .store()?
+        .read(ctx)
+        .await?
+        .device_token(bearer(headers)?)
+        .await?;
+    if *device != link.device {
+        return Err(CoreError::Unauthorized);
+    }
+    Ok(link)
+}
+async fn hold(
+    State(app): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    headers: HeaderMap,
+    LegacyQuery(q): LegacyQuery<DeviceQuery>,
+) -> Reply {
+    let g = app.service::<Gateway>()?;
+    let link = device_login(&app, &ctx, &headers).await?;
+    let mut tx = app.store()?.read(&ctx).await?;
+    let number = |s: &str| {
+        if s.trim().is_empty() {
+            0.
+        } else {
+            s.trim().parse().unwrap_or(f64::NAN)
+        }
+    };
+    Ok(ok(g
+        .ports
+        .views
+        .hold(
+            &mut tx,
+            &link.device,
+            q.lease.as_deref(),
+            number(&q.started_at),
+            number(&q.seq),
+        )
+        .await?))
+}
+struct Request<'a> {
+    app: &'a AppState,
+    ctx: &'a WorkspaceContext,
+    fence: &'a WriteFence,
+    call: &'a Call,
+    g: &'a Gateway,
+}
+impl Request<'_> {
+    async fn write(&self) -> Result<PgWrite> {
+        self.call.check()?;
+        self.app.store()?.write(self.ctx, self.fence).await
+    }
+    async fn auxiliary(&self, kind: &str, target: &str, op: Auxiliary) -> Result<Value> {
+        let mut tx = self.write().await?;
+        let key = tx
+            .device_intent(kind, &self.ctx.request_id().to_string(), target)
+            .await?;
+        tx.commit().await?;
+        let mut tx = self.write().await?;
+        let attempt = tx.device_claim(&key).await?;
+        tx.commit().await?;
+        let mut tx = self.write().await?;
+        tx.sending(&attempt).await?;
+        tx.commit().await?;
+        self.app.store()?.validate(self.ctx, self.fence).await?;
+        let result = timeout_at(
+            self.call.deadline,
+            self.g
+                .ports
+                .auxiliary
+                .perform(self.ctx, key.as_str(), op, self.call),
+        )
+        .await
+        .unwrap_or(Err(CoreError::UnknownEffect));
+        let mut tx = self.app.store()?.write(self.ctx, self.fence).await?;
+        tx.finish(
+            &attempt,
+            if result.is_ok() {
+                Outcome::Sent("accepted")
+            } else {
+                Outcome::Unknown
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        result
+    }
+    async fn paired(&self, pair: core_wire::domains::devices::Paired) -> Reply {
+        let device = &pair.device_id;
+        if let Some(credential) = &pair.credential_id
+            && let Some(old) = self.g.connection(device)
+            && &old.link.credential != credential
+        {
+            old.stop.cancel()
+        }
+        self.auxiliary(
+            "device.register",
+            device,
+            Auxiliary::Paired {
+                device: device.clone(),
+                digest: hash(&pair.token),
+            },
+        )
+        .await?;
+        Ok(ok(json!(pair)))
+    }
+    async fn revoke(&self, id: &str, input: &Value) -> Result<Value> {
+        let mut tx = self.write().await?;
+        let old = self.g.connection(id);
+        let reason = tx.revoke_device(&self.g.owner, id, input).await?;
+        if reason.is_none() {
+            tx.mark_interrupted(Some(id), None, true, self.g.ports.runtime.as_ref())
+                .await?;
+        }
+        tx.commit().await?;
+        if let Some(reason) = reason {
+            return Ok(json!({"ok":true,"revoked":false,"reason":reason}));
+        }
+        if let Some(old) = old {
+            old.stop.cancel()
+        }
+        self.auxiliary(
+            "device.revoked",
+            id,
+            Auxiliary::Revoked { device: id.into() },
+        )
+        .await?;
+        Ok(json!({"ok":true,"revoked":true}))
+    }
+    async fn binding(&self, id: &str, token: Option<&str>, login: &Login) -> Reply {
+        let mut tx = self.write().await?;
+        let binding = tx
+            .device_binding(&self.g.owner, id, token, session(self.ctx)?, login)
+            .await?;
+        tx.commit().await?;
+        Ok(ok(binding))
+    }
+    async fn devices(&self, id: Option<&str>) -> Result<Vec<Device>> {
+        self.app
+            .store()?
+            .read(self.ctx)
+            .await?
+            .devices(&self.g.owner, id)
+            .await
+    }
+}
+async fn claim(
+    State(app): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    Required(call): Required<Call>,
+    input: LegacyJson<Value>,
+) -> Reply {
+    if !matches!(ctx.principal(), Principal::Callback(_)) {
+        return Err(CoreError::Forbidden.into());
+    }
+    let g = app.service::<Gateway>()?;
+    let r = Request {
+        app: &app,
+        ctx: &ctx,
+        fence: &fence,
+        call: &call,
+        g: &g,
+    };
+    let mut tx = r.write().await?;
+    let pair = tx.claim_linux(&g.owner, &input.value).await?;
+    tx.commit().await?;
+    r.paired(pair).await
+}
+async fn binding(
+    State(app): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    Required(call): Required<Call>,
+    LegacyQuery(q): LegacyQuery<DeviceQuery>,
+) -> Reply {
+    let g = app.service::<Gateway>()?;
+    let login = g.ports.identity.owner(&ctx, &call).await?;
+    Request {
+        app: &app,
+        ctx: &ctx,
+        fence: &fence,
+        call: &call,
+        g: &g,
+    }
+    .binding(&text(Some(&q.id), 100)?, None, &login)
+    .await
+}
+async fn manage(
+    State(app): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    Required(call): Required<Call>,
+    Required(route): Required<RouteId>,
+    headers: HeaderMap,
+    body: LegacyJson<Value>,
+) -> Reply {
+    let g = app.service::<Gateway>()?;
+    let r = Request {
+        app: &app,
+        ctx: &ctx,
+        fence: &fence,
+        call: &call,
+        g: &g,
+    };
+    let sid = session(&ctx)?;
+    let login = g.ports.identity.owner(&ctx, &call).await?;
+    let v = body.value;
+    let required = |k: &str| text(v[k].as_str(), 100);
+    let optional = |k: &str| -> Result<String> {
+        if v[k].is_null() {
+            return Ok(String::new());
+        }
+        core_domain::domains::sync_push::optional(v[k].as_str().ok_or(CoreError::Invalid)?, 100)
+    };
+    match route.0 {
+        "/api/devices" | "/api/devices/phone" => {
+            let phone = route.0.ends_with("/phone");
+            let name = if phone {
+                login
+                    .client
+                    .clone()
+                    .filter(|_| bearer(&headers).is_ok())
+                    .ok_or(error(403, "请在 Android 客户端登录后授权"))?
+            } else {
+                text(v["name"].as_str(), 80)?
+            };
+            let machine = if phone {
+                None
+            } else {
+                machine_id(v["machineId"].as_str()).or(login.machine.clone())
+            };
+            let previous = login
+                .sessions
+                .iter()
+                .filter(|(_, h)| machine.is_some() && *h == machine)
+                .map(|(s, _)| s.clone())
+                .collect::<Vec<_>>();
+            let mut tx = r.write().await?;
+            let pair = tx
+                .pair_device(
+                    &g.owner,
+                    &name,
+                    Some(sid),
+                    if phone {
+                        "android"
+                    } else {
+                        platform(&v["platform"])
+                    },
+                    machine.as_deref(),
+                    &previous,
+                )
+                .await?;
+            if !phone {
+                tx.mark_interrupted(Some(&pair.device_id), None, true, g.ports.runtime.as_ref())
+                    .await?;
+            }
+            tx.commit().await?;
+            r.paired(pair).await
+        }
+        "/api/devices/binding" => {
+            r.binding(&required("id")?, v["deviceToken"].as_str(), &login)
+                .await
+        }
+        "/api/devices/revoke" => Ok(ok(r.revoke(&required("id")?, &v).await?)),
+        "/api/devices/rename" => {
+            let device = optional("deviceId")?;
+            let mut linked = optional("sessionId")?;
+            if device.is_empty() && linked.is_empty() {
+                return Err(bad("请指定要重命名的设备").into());
+            }
+            let raw = v["name"]
+                .as_str()
+                .unwrap_or_default()
+                .replace(char::is_control, " ");
+            let mut name = limited(raw.trim(), 80);
+            let mut machine = None;
+            if !device.is_empty() {
+                let d = r
+                    .devices(Some(&device))
+                    .await?
+                    .pop()
+                    .filter(|d| d.status != "revoked")
+                    .ok_or(bad("设备不存在"))?;
+                if name.is_empty() {
+                    name = limited(
+                        d.scope["identity"]["hostname"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim(),
+                        80,
+                    )
+                }
+                if name.is_empty() {
+                    return Err(bad("请输入设备名称").into());
+                }
+                linked = d.session.unwrap_or_default();
+                machine = d.machine;
+                let mut tx = r.write().await?;
+                tx.rename_device(&device, &name).await?;
+                tx.commit().await?;
+            }
+            if !linked.is_empty() || machine.is_some() {
+                let response = r
+                    .auxiliary(
+                        "device.rename",
+                        if device.is_empty() { &linked } else { &device },
+                        Auxiliary::Rename {
+                            session: (!linked.is_empty()).then(|| linked.clone()),
+                            machine,
+                            name: name.clone(),
+                        },
+                    )
+                    .await?;
+                if let Some(s) = response["name"].as_str() {
+                    name = s.into()
+                }
+            }
+            Ok(ok(json!({"ok":true,"name":name})))
+        }
+        "/api/devices/delete" => {
+            let device = optional("deviceId")?;
+            let mut linked = optional("sessionId")?;
+            if device.is_empty() && linked.is_empty() {
+                return Err(bad("请指定要删除的设备").into());
+            }
+            let row = if device.is_empty() {
+                None
+            } else {
+                r.devices(Some(&device)).await?.pop()
+            };
+            if linked == sid
+                || row
+                    .as_ref()
+                    .is_some_and(|d| d.session.as_deref() == Some(sid))
+            {
+                return Err(bad("不能删除当前正在使用的设备").into());
+            }
+            if let Some(d) = row {
+                if linked.is_empty() {
+                    linked = d.session.unwrap_or_default()
+                }
+                r.revoke(&device, &Value::Null).await?;
+            }
+            if !linked.is_empty() {
+                let _ = r
+                    .auxiliary(
+                        "device.logout",
+                        &linked,
+                        Auxiliary::Revoke {
+                            session: linked.clone(),
+                        },
+                    )
+                    .await;
+            }
+            Ok(ok(json!({"ok":true})))
+        }
+        "/api/devices/clean-offline" => {
+            let mut removed = 0;
+            for d in r.devices(None).await? {
+                if d.status != "bound"
+                    || d.session.as_deref() == Some(sid)
+                    || g.owner.host.as_ref() == Some(&d.id)
+                    || g.connection(&d.id).is_some()
+                {
+                    continue;
+                }
+                if g.ports
+                    .views
+                    .wakeable(&mut app.store()?.read(&ctx).await?, &d.id)
+                    .await?
+                {
+                    continue;
+                }
+                if r.revoke(&d.id, &Value::Null).await?["revoked"] == true {
+                    if let Some(s) = d.session {
+                        let _ = r
+                            .auxiliary(
+                                "device.logout",
+                                &s,
+                                Auxiliary::Revoke { session: s.clone() },
+                            )
+                            .await;
+                    }
+                    removed += 1;
+                }
+            }
+            Ok(ok(json!({"ok":true,"removed":removed})))
+        }
+        "/api/node" | "/api/node/reconcile" => {
+            if !login.local_node {
+                return Err(error(403, "此账号没有配置后端设备能力的权限").into());
+            }
+            let reconcile = route.0.ends_with("/reconcile");
+            if reconcile {
+                required("callId")?;
+            }
+            let response = r
+                .auxiliary(
+                    "device.node",
+                    "local",
+                    Auxiliary::Node {
+                        reconcile,
+                        input: v,
+                    },
+                )
+                .await?;
+            Ok(ok(if reconcile {
+                json!({"ok":true})
+            } else {
+                response
+            }))
+        }
+        "/api/devices/nexbot/status" | "/api/devices/nexbot/upgrade" => {
+            upgrade::manage(
+                &r,
+                &optional("deviceId")?,
+                &v,
+                route.0.ends_with("/upgrade"),
+            )
+            .await
+        }
+        _ => Err(CoreError::NotFound.into()),
+    }
+}
+#[cfg(test)]
+mod tests;
