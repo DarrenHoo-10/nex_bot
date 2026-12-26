@@ -42,10 +42,16 @@ pub struct Endpoint {
 }
 impl Endpoint {
     pub fn configured() -> Result<Option<Self>> {
-        match (
+        Self::from_config(
             std::env::var_os("CORE_DEVICE_REVIEW_ADDR"),
             std::env::var_os("CORE_DEVICE_REVIEW_KEY"),
-        ) {
+        )
+    }
+    fn from_config(
+        addr: Option<std::ffi::OsString>,
+        path: Option<std::ffi::OsString>,
+    ) -> Result<Option<Self>> {
+        match (addr, path) {
             (None, None) => Ok(None),
             (Some(addr), Some(path)) => {
                 let addr: SocketAddr = addr
@@ -157,5 +163,154 @@ impl Channel {
     }
     pub async fn reply(&self, s: &mut TcpStream, id: Uuid, reply: Reply) -> Result<()> {
         self.send(s, RESPONSE, id, &reply).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn configured(addr: &str, path: &Path) -> Result<Option<Endpoint>> {
+        Endpoint::from_config(Some(addr.into()), Some(path.into()))
+    }
+
+    #[test]
+    fn review_requires_both_options_and_an_absolute_key_on_loopback() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let key = file.path();
+        std::fs::write(key, [1; 32]).unwrap();
+        assert!(matches!(Endpoint::from_config(None, None), Ok(None)));
+        let addr = "127.0.0.1:8912";
+        assert!(matches!(
+            Endpoint::from_config(Some(addr.into()), None),
+            Err(CoreError::Invalid)
+        ));
+        assert!(matches!(
+            Endpoint::from_config(None, Some(key.into())),
+            Err(CoreError::Invalid)
+        ));
+        assert!(matches!(
+            configured(addr, Path::new("review.key")),
+            Err(CoreError::Invalid)
+        ));
+        for invalid in [
+            "0.0.0.0:8912",
+            "[::]:8912",
+            "192.0.2.1:8912",
+            "localhost:8912",
+            "127.0.0.1:0",
+            "[::1]:0",
+        ] {
+            assert!(matches!(configured(invalid, key), Err(CoreError::Invalid)));
+        }
+        for valid in [addr, "[::1]:8912"] {
+            assert_eq!(
+                configured(valid, key).unwrap().unwrap().addr,
+                valid.parse::<SocketAddr>().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn review_rejects_wrong_size_zero_and_symlink_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("secret");
+        let addr = "127.0.0.1:8912";
+        for bytes in [vec![1; 31], vec![1; 33], vec![0; 32], vec![1; 32]] {
+            std::fs::write(&key, &bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            if bytes == vec![1; 32] {
+                assert!(configured(addr, &key).unwrap().is_some());
+            } else {
+                assert!(matches!(configured(addr, &key), Err(CoreError::Invalid)));
+            }
+        }
+        let link = dir.path().join("symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&key, &link).unwrap();
+        assert!(matches!(configured(addr, &link), Err(CoreError::Invalid)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_requires_private_unix_key_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        std::fs::write(path, [1; 32]).unwrap();
+        for mode in [0o640, 0o644, 0o601] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(Key::load(path), Err(CoreError::Invalid)));
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Key::load(path).is_ok());
+    }
+
+    #[tokio::test]
+    async fn review_rejects_a_byte_for_byte_replay_on_a_second_connection() {
+        use tokio::net::TcpListener;
+        let channel = Channel {
+            key: Key::new(&[1; 32]).unwrap(),
+            wid: Uuid::new_v4(),
+            epoch: 1,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = async {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (id, request) = channel.accept(&mut first).await.unwrap();
+            assert!(matches!(request, Request::List { after: None }));
+            channel
+                .reply(&mut first, id, Reply::Pending { reviews: vec![] })
+                .await
+                .unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                channel.accept(&mut second).await,
+                Err(CoreError::Unauthorized)
+            ));
+        };
+        let tap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = async {
+            let mut socket = TcpStream::connect(tap.local_addr().unwrap()).await.unwrap();
+            assert!(matches!(
+                channel
+                    .request(&mut socket, &Request::List { after: None })
+                    .await,
+                Ok(Reply::Pending { .. })
+            ));
+        };
+        let relay = async {
+            let (mut peer, _) = tap.accept().await.unwrap();
+            let mut first = TcpStream::connect(addr).await.unwrap();
+            let challenge = first.read_u128().await.unwrap();
+            peer.write_u128(challenge).await.unwrap();
+            let n = peer.read_u32().await.unwrap();
+            assert!(n as usize <= LIMIT);
+            let mut packet = n.to_be_bytes().to_vec();
+            packet.resize(4 + n as usize, 0);
+            peer.read_exact(&mut packet[4..]).await.unwrap();
+            first.write_all(&packet).await.unwrap();
+            let n = first.read_u32().await.unwrap();
+            peer.write_u32(n).await.unwrap();
+            let mut reply = vec![0; n as usize];
+            first.read_exact(&mut reply).await.unwrap();
+            peer.write_all(&reply).await.unwrap();
+            let mut second = TcpStream::connect(addr).await.unwrap();
+            assert_ne!(second.read_u128().await.unwrap(), challenge);
+            second.write_all(&packet).await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(server, client, relay)
+        })
+        .await
+        .unwrap();
     }
 }

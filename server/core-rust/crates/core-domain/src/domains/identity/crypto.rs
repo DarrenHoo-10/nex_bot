@@ -111,7 +111,21 @@ impl Key {
     }
     pub fn load(path: &std::path::Path) -> Result<Self> {
         use std::io::Read;
-        let meta = path.symlink_metadata().map_err(|_| CoreError::Invalid)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Refuse a replaced symlink and avoid blocking on a FIFO before
+            // the descriptor's type and permissions can be checked.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(not(unix))]
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(CoreError::Invalid);
+        }
+        let mut file = options.open(path).map_err(|_| CoreError::Invalid)?;
+        let meta = file.metadata().map_err(|_| CoreError::Invalid)?;
         if !meta.is_file() || meta.len() != 32 {
             return Err(CoreError::Invalid);
         }
@@ -123,9 +137,7 @@ impl Key {
             }
         }
         let mut key = Zeroizing::new([0u8; 32]);
-        std::fs::File::open(path)
-            .and_then(|mut f| f.read_exact(&mut *key))
-            .map_err(|_| CoreError::Invalid)?;
+        file.read_exact(&mut *key).map_err(|_| CoreError::Invalid)?;
         Self::new(&*key)
     }
     pub fn routing_digest(&self, kind: &str, secret: &str) -> String {
