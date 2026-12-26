@@ -152,7 +152,7 @@ impl ForgetHooks<PgWrite> for Cleanup {
     }
 }
 
-async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFence) {
+async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext) {
     let reader = Reader {
         owner: OWNER,
         bot: "b",
@@ -212,8 +212,6 @@ async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFenc
             .unwrap(),
         json!([])
     );
-    drop(read);
-    let mut tx = store.write(ctx, fence).await.unwrap();
     let selection = Selection {
         bot_id: Some("b".into()),
         mode: "merged".into(),
@@ -221,7 +219,7 @@ async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFenc
         ..Default::default()
     };
     assert!(matches!(
-        tx.message_action("export", selection, &Local).await,
+        read.export_messages(selection, &Local).await,
         Err(CoreError::Legacy { message, .. }) if message == "选中的消息已变化"
     ));
 }
@@ -291,7 +289,7 @@ async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
         durations.push(start.elapsed());
         drop(guard);
         eprintln!("D27 erasure barrier {:?}",started.elapsed());
-        check_hidden(&store,&ctx,&fence).await;
+        check_hidden(&store,&ctx).await;
         let cleanup=Cleanup::default();
         let mut interrupted=0;
         let mut late=false;
@@ -322,7 +320,7 @@ async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
                 let current:i64=sqlx::query_scalar("SELECT pages FROM app.memory_erasure_progress WHERE rule_id=$1")
                     .bind(&entry.id).fetch_one(&db.admin).await.unwrap();
                 assert_eq!(current,committed);
-                check_hidden(&store,&ctx,&fence).await;
+                check_hidden(&store,&ctx).await;
                 reads+=1;
                 continue
             }
@@ -348,7 +346,7 @@ async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
                 let write=db.seed(&store,&ctx,&fence,"INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms,task_id)
                     VALUES(app.current_wid(),'0-late','b','local-owner',10001,'chat','user','message','late','清除样本',10001,'t1'),
                           (app.current_wid(),'new','b','local-owner',10002,'chat','user','message','new','新内容',10002,NULL)");
-                tokio::join!(write,check_hidden(&store,&ctx,&fence));
+                tokio::join!(write,check_hidden(&store,&ctx));
                 reads+=1;
                 let mut read=store.read(&ctx).await.unwrap();
                 let r=Reader{owner:OWNER,bot:"b",search_allowed:true,public:false};
