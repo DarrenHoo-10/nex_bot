@@ -310,7 +310,6 @@ async fn model_rechecks_input_watermark_and_consumes_once() {
             if changed {
                 p.0.fetch_add(1, Ordering::Relaxed);
             }
-            let mut tx = store.write(&ctx, &f).await.expect("write");
             let result = Completion {
                 output: r#"{"decision":"allow","reason":"ok"}"#.into(),
                 input: 2,
@@ -318,9 +317,42 @@ async fn model_rechecks_input_watermark_and_consumes_once() {
                 cache_read: 0,
                 cache_write: 0,
             };
-            tx.complete_review(&auto, &a, &job, Some(&result))
+            let registration = ReviewResult {
+                auto: &auto,
+                attempt: &a,
+                job: &job,
+                response: Some(&result),
+                prepared: None,
+            };
+            store
+                .register_result(&ctx, &f, &registration)
                 .await
                 .expect("complete");
+            store
+                .register_result(&ctx, &f, &registration)
+                .await
+                .expect("same answer after lost commit");
+            let different = Completion {
+                input: 3,
+                output: result.output.clone(),
+                output_tokens: 1,
+                cache_read: 0,
+                cache_write: 0,
+            };
+            assert_eq!(
+                store
+                    .register_result(
+                        &ctx,
+                        &f,
+                        &ReviewResult {
+                            response: Some(&different),
+                            ..registration
+                        }
+                    )
+                    .await,
+                Err(CoreError::Conflict)
+            );
+            let mut tx = store.write(&ctx, &f).await.expect("read result");
             let history = tx.approval_history(&key).await.expect("history");
             assert_eq!(
                 history[0]["decision"],
@@ -636,7 +668,7 @@ async fn failed_preparation_releases_only_its_claim_and_a_new_secret_invalidates
             cache_read: 0,
             cache_write: 0,
         };
-        tx.complete_prepared_review(&auto, &attempts[2], &job, Some(&result), Some(masks))
+        tx.complete_prepared_review(&auto, &attempts[2], &job, Some(&result), Some(&masks))
             .await
             .expect("complete");
         let history = tx.approval_history(&key).await.expect("log");

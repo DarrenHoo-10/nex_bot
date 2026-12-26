@@ -2,7 +2,10 @@ use super::*;
 use crate::domains::vault::PreparedMasks;
 use crate::{
     events::RequestHash,
-    postgres::{Attempt, Outcome},
+    postgres::{
+        Attempt, Outcome,
+        registration::{Registration, sealed},
+    },
 };
 use core_domain::domains::vault::Masks;
 use std::time::Duration;
@@ -20,6 +23,29 @@ pub struct ReviewJob {
     version: i64,
     started: i64,
     deadline: i64,
+}
+/// Database-only decision ports. The completion client stays in the service.
+/// Recheck the card, deadline and vault under the same lock on every attempt.
+pub struct ReviewResult<'a> {
+    pub auto: &'a Auto<'a>,
+    pub attempt: &'a Attempt,
+    pub job: &'a ReviewJob,
+    pub response: Option<&'a Completion>,
+    pub prepared: Option<&'a PreparedMasks>,
+}
+impl sealed::Sealed for ReviewResult<'_> {}
+impl Registration for ReviewResult<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.complete_prepared_review(
+            self.auto,
+            self.attempt,
+            self.job,
+            self.response,
+            self.prepared,
+        )
+        .await
+    }
 }
 impl<M: Send> PgTx<M> {
     pub async fn approval_config(&mut self, key: &VaultKey) -> Result<Value> {
@@ -389,34 +415,6 @@ impl PgWrite {
         self.notify_on_commit("approvals.decided");
         Ok(())
     }
-    /// Only after rolling back a local application failure. The model request itself
-    /// has already left the process and may never be retried to obtain another verdict.
-    pub async fn release_unconfirmed_review(
-        &mut self,
-        auto: &Auto<'_>,
-        attempt: &Attempt,
-        job: &ReviewJob,
-    ) -> Result<()> {
-        if job.attempt != attempt.attempt_id || attempt.kind != REVIEW {
-            return Err(CoreError::Conflict);
-        }
-        self.lock_workflow().await?;
-        self.finish(attempt, Outcome::Unknown).await?;
-        let now = self.approval_now().await?;
-        sqlx::query("UPDATE app.auto_approval_usage SET status='unknown',finished_at=$3 WHERE wid=$1 AND id=$2 AND status='running'")
-            .bind(self.context().wid()).bind(&attempt.payload_ref).bind(now).execute(self.connection()).await.map_err(db_error)?;
-        let masks = self.vault_masks(auto.key).await?;
-        self.record_review(
-            (auto.key, &masks),
-            &job.review,
-            &job.prompt.model.model,
-            job.version,
-            job.started,
-            &Verdict::ask("未能确认审批结果"),
-        )
-        .await?;
-        self.release_review(&attempt.payload_ref).await
-    }
     /// Release a failed preparation only while we still own this unsent claim.
     pub async fn abandon_review_claim(&mut self, attempt: &Attempt, retry: bool) -> Result<()> {
         if attempt.kind != REVIEW {
@@ -450,12 +448,29 @@ impl PgWrite {
         attempt: &Attempt,
         job: &ReviewJob,
         response: Option<&Completion>,
-        prepared: Option<PreparedMasks>,
+        prepared: Option<&PreparedMasks>,
     ) -> Result<()> {
         if job.attempt != attempt.attempt_id || attempt.kind != REVIEW {
             return Err(CoreError::Conflict);
         }
-        self.lock_workflow().await?;
+        let observed = response.map(|r| {
+            (
+                &r.output,
+                r.input,
+                r.output_tokens,
+                r.cache_read,
+                r.cache_write,
+            )
+        });
+        let encoded = zeroize::Zeroizing::new(
+            serde_json::to_vec(&observed).map_err(|_| CoreError::Internal)?,
+        );
+        if !self
+            .new_workflow_result(attempt, REVIEW, RequestHash::of(&encoded))
+            .await?
+        {
+            return Ok(());
+        }
         let now = self.approval_now().await?;
         let id = &attempt.payload_ref;
         self.finish(
@@ -475,9 +490,17 @@ impl PgWrite {
         let mut verdict = response
             .and_then(|r| Verdict::parse(&r.output))
             .unwrap_or_else(|| Verdict::ask("审批模型未返回有效结果"));
-        let masks = match prepared {
-            Some(prepared) => prepared.current(self, auto.key).await?,
-            None => self.vault_masks(auto.key).await?,
+        let current = match prepared {
+            Some(snapshot) => snapshot.current(self).await?,
+            None => None,
+        };
+        let rebuilt;
+        let masks = match current {
+            Some(masks) => masks,
+            None => {
+                rebuilt = self.vault_masks(auto.key).await?;
+                &rebuilt
+            }
         };
         if now >= job.deadline || response.is_none() {
             verdict = Verdict::ask("审批已取消或超时")
@@ -516,7 +539,7 @@ impl PgWrite {
             }
         }
         self.record_review(
-            (auto.key, &masks),
+            (auto.key, masks),
             &job.review,
             &job.prompt.model.model,
             job.version,

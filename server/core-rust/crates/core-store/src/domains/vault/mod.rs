@@ -157,15 +157,10 @@ pub struct PreparedMasks {
 }
 impl PreparedMasks {
     pub(in crate::domains) async fn current(
-        self,
+        &self,
         tx: &mut PgWrite,
-        key: &VaultKey,
-    ) -> Result<vault::Masks> {
-        if tx.mask_rows().await? == self.rows {
-            Ok(self.masks)
-        } else {
-            tx.vault_masks(key).await
-        }
+    ) -> Result<Option<&vault::Masks>> {
+        Ok((tx.mask_rows().await? == self.rows).then_some(&self.masks))
     }
 }
 pub struct Audit<'a> {
