@@ -47,15 +47,39 @@ pub enum Kind {
     Ciphertext,
     Bytes,
     Integer,
+    InternalI64,
+    Int4,
     Real,
     Boolean,
+    Jsonb,
+    Timestamptz,
+    Uuid,
+    TextArray,
 }
+
+#[derive(Clone, Copy)]
+pub struct RowView<'a> {
+    names: &'a [&'static str],
+    values: &'a [Value],
+}
+impl RowView<'_> {
+    pub fn get(&self, name: &str) -> Result<&Value> {
+        self.names
+            .iter()
+            .position(|n| *n == name)
+            .and_then(|i| self.values.get(i))
+            .ok_or(Error::Mapping)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Column {
     pub source: &'static str,
     pub target: &'static str,
     pub kind: Kind,
     pub nullable: bool,
     pub convert: Option<fn(Value) -> Result<Value>>,
+    pub derive: Option<fn(RowView<'_>) -> Result<Value>>,
 }
 impl Column {
     pub const fn new(name: &'static str, kind: Kind) -> Self {
@@ -65,19 +89,84 @@ impl Column {
             kind,
             nullable: false,
             convert: None,
+            derive: None,
+        }
+    }
+    pub const fn derived(
+        name: &'static str,
+        kind: Kind,
+        f: fn(RowView<'_>) -> Result<Value>,
+    ) -> Self {
+        Self {
+            source: "",
+            derive: Some(f),
+            ..Self::new(name, kind)
         }
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, Debug)]
+pub enum Disposition {
+    Copy,
+    Rebuild,
+    Skip,
+    Archive,
+    Split,
+    Merge,
+}
+
+#[derive(Clone, Copy)]
 pub struct Mapping {
     pub source: &'static str,
+    /// Bare table names default to app. Only app and control are valid.
     pub target: &'static str,
+    pub disposition: Disposition,
     pub columns: &'static [Column],
-    /// All source PK columns, in declared order.
+    pub ignored: &'static [&'static str],
+    pub defaults: &'static [&'static str],
+    /// Ordered SQLite primary key, or ["rowid"] for a keyless table.
     pub keys: &'static [&'static str],
     pub sequence: Option<&'static str>,
-    pub validate: fn(&[Value]) -> Result<()>,
+    pub filter: fn(RowView<'_>) -> Result<bool>,
+    pub validate: fn(RowView<'_>) -> Result<()>,
 }
 impl Mapping {
+    pub const fn copy(
+        source: &'static str,
+        target: &'static str,
+        keys: &'static [&'static str],
+        columns: &'static [Column],
+    ) -> Self {
+        Self {
+            source,
+            target,
+            keys,
+            columns,
+            disposition: Disposition::Copy,
+            ignored: &[],
+            defaults: &[],
+            sequence: None,
+            filter: |_| Ok(true),
+            validate: |_| Ok(()),
+        }
+    }
+    pub const fn omit(source: &'static str, disposition: Disposition) -> Self {
+        Self {
+            disposition,
+            ..Self::copy(source, "", &[], &[])
+        }
+    }
+    fn omitted(&self) -> bool {
+        matches!(self.disposition, Disposition::Skip | Disposition::Rebuild)
+    }
+    fn table(&self) -> Result<String> {
+        let (schema, name) = self.target.split_once('.').unwrap_or(("app", self.target));
+        if !matches!(schema, "app" | "control") {
+            return Err(Error::Mapping);
+        }
+        ident(name)?;
+        Ok(format!("{schema}.{}", quote(name)))
+    }
     fn index(&self, name: &str) -> Result<usize> {
         self.columns
             .iter()
@@ -85,6 +174,7 @@ impl Mapping {
             .ok_or(Error::Mapping)
     }
 }
+
 fn ident(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 63
@@ -118,11 +208,26 @@ pub struct Report {
     pub checked: u64,
     pub inserted: u64,
     pub sealed: bool,
+    pub filtered: u64,
+    pub ignored_columns: u64,
+    pub mappings: Vec<Audit>,
 }
 
+#[derive(serde::Serialize, Debug)]
+pub struct Audit {
+    pub snapshot: usize,
+    pub source: &'static str,
+    pub target: &'static str,
+    pub disposition: Disposition,
+    pub ignored: &'static [&'static str],
+    pub defaults: &'static [&'static str],
+    pub scanned: u64,
+    pub filtered: u64,
+}
 impl Plan<'_> {
-    /// The progress callback runs only after a durable checkpoint. Returning
-    /// false stops at that boundary. Re-enter with the identical plan to resume.
+    /// Returning false at a durable page boundary pauses the import. For
+    /// deferred foreign keys the final notification follows the group commit.
+    /// Re-enter with the identical plan to resume.
     pub async fn run(
         &self,
         pool: &PgPool,
@@ -133,15 +238,32 @@ impl Plan<'_> {
             return Err(Error::Mapping);
         }
         let mut sources = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut targets = BTreeSet::new();
+        let mut targets = std::collections::BTreeMap::new();
         let mut combined = Context::new(&SHA256);
         for file in files {
             let hash = source::fingerprint(file.path)?;
             let db = source::Source::open(file.path, file.tables)?;
-            for table in file.tables {
-                if !seen.insert(table.source) || !targets.insert(table.target) {
-                    return Err(Error::Mapping);
+            for &m in file.tables {
+                if m.omitted() {
+                    continue;
+                }
+                if self.secrets.is_none() && m.columns.iter().any(|c| c.kind == Kind::Ciphertext) {
+                    return Err(Error::Key);
+                }
+                use std::collections::btree_map::Entry;
+                match targets.entry(m.table()?) {
+                    Entry::Vacant(slot) => {
+                        slot.insert((m, 0i64, None::<i64>, 0i64));
+                    }
+                    Entry::Occupied(slot) => {
+                        let previous = slot.get().0;
+                        if m.disposition != Disposition::Merge
+                            || previous.disposition != Disposition::Merge
+                            || previous.sequence != m.sequence
+                        {
+                            return Err(Error::Mapping);
+                        }
+                    }
                 }
             }
             combined.update(&hash);
@@ -149,46 +271,92 @@ impl Plan<'_> {
         }
         let version = format!("{}:{}", self.version, self.chunk_size);
         let snapshot = combined.finish();
-        let dst = target::Destination::begin(pool, self.wid, snapshot.as_ref(), &version).await?;
+        let mut dst =
+            target::Destination::begin(pool, self.wid, snapshot.as_ref(), &version).await?;
         let mut report = Report {
             batch: dst.batch,
             ..Report::default()
         };
-        for ((db, hash), file) in sources.into_iter().zip(files) {
+        let mut seen = BTreeSet::new();
+        for (file_id, ((db, hash), file)) in sources.into_iter().zip(files).enumerate() {
             for m in file.tables {
+                let source = format!("{file_id}:{}:{}", m.source, m.target);
+                if !seen.insert(source.clone()) {
+                    return Err(Error::Mapping);
+                }
+                let (count, _, high) = db.stats(m)?;
+                let mut audit = Audit {
+                    snapshot: file_id,
+                    source: m.source,
+                    target: m.target,
+                    disposition: m.disposition,
+                    ignored: m.ignored,
+                    defaults: m.defaults,
+                    scanned: 0,
+                    filtered: 0,
+                };
+                report.tables += 1;
+                if m.omitted() {
+                    audit.scanned = count as u64;
+                    report.mappings.push(audit);
+                    continue;
+                }
+                report.ignored_columns += m.ignored.len() as u64;
+                let pk = dst.prepare(m).await?;
+                let (_, total, max, water) = targets.get_mut(&m.table()?).ok_or(Error::Mapping)?;
+                *water = (*water).max(high);
                 let mut last = Vec::new();
                 let mut number = 0;
-                let mut count = 0;
                 loop {
                     let page = db.page(m, &last, self.chunk_size.into(), self.secrets)?;
-                    if page.rows.is_empty() {
+                    if page.scanned == 0 {
                         break;
                     }
-                    let inserted = dst.chunk(m, number, &page).await?;
-                    count += page.rows.len() as i64;
-                    report.inserted += inserted;
-                    report.checked += page.rows.len() as u64;
-                    report.chunks += 1;
-                    if !progress(&report) {
-                        return Err(Error::Interrupted);
+                    audit.scanned += page.scanned;
+                    let filtered = page.scanned - page.rows.len() as u64;
+                    audit.filtered += filtered;
+                    report.filtered += filtered;
+                    if !page.rows.is_empty() {
+                        if let Some(seq) = m.sequence {
+                            let index = m.index(seq)?;
+                            for row in &page.rows {
+                                let Value::Integer(n) = row[index] else {
+                                    return Err(Error::Invalid);
+                                };
+                                *max = Some(max.map_or(n, |old| old.max(n)));
+                            }
+                        }
+                        let inserted = dst.chunk(m, &source, &pk, number, &page).await?;
+                        *total += page.rows.len() as i64;
+                        report.inserted += inserted;
+                        report.checked += page.rows.len() as u64;
+                        report.chunks += 1;
+                        if !dst.grouped && !progress(&report) {
+                            return Err(Error::Interrupted);
+                        }
                     }
                     number += 1;
                     last = page.last;
                 }
-                let stats = db.stats(m)?;
-                if stats.0 != count {
+                if audit.scanned != count as u64 {
                     return Err(Error::Integrity);
                 }
-                dst.verify(m, stats).await?;
-                report.tables += 1;
+                report.mappings.push(audit);
             }
             if source::fingerprint(file.path)? != hash {
                 return Err(Error::Integrity);
             }
         }
-        if self.seal {
-            dst.seal().await?;
-            report.sealed = true;
+        // Audit each destination once, after all contributing snapshots.
+        let grouped = dst.grouped;
+        dst.grouped = true;
+        for (m, total, max, high) in targets.into_values() {
+            dst.verify(&m, (total, max.unwrap_or(0), high)).await?;
+        }
+        dst.finish(self.seal).await?;
+        report.sealed = self.seal;
+        if grouped {
+            progress(&report);
         }
         Ok(report)
     }

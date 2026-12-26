@@ -9,3 +9,6 @@ pub const OWNER: http::jobs::Owner = http::jobs::Owner::Workspace;
 pub fn router(state: WorkspaceState) -> axum::Router {
     http::router(domains::REGISTRY, state)
 }
+
+#[cfg(test)]
+mod registration_example;

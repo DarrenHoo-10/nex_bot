@@ -1,7 +1,7 @@
 //! Only repositories inside this crate can see the SQLx transaction.
 mod events;
 mod outbox;
-pub use outbox::{Attempt, Outcome};
+pub use outbox::{Attempt, Decision, Outcome};
 #[cfg(feature = "test-support")]
 pub mod fixture;
 
@@ -9,16 +9,16 @@ use crate::Store;
 use crate::events::{Cursor, EffectKey, InputKey, RequestHash};
 use core_domain::{
     CoreError, Result,
-    access::{Lease, LeaseAuthority, WorkspaceContext, WriteFence},
+    access::{Lease, LeaseAuthority, LeaseClaim, WorkspaceContext, WriteFence},
     ports::Call,
 };
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::Duration,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -45,15 +45,20 @@ pub struct PgStore {
     permit: Permit,
     edge: bool,
     boot: Uuid,
-    generation: Arc<OnceLock<i64>>,
+    generation: Arc<OnceCell<i64>>,
     notices: broadcast::Sender<Notice>,
 }
 
 pub struct PgTx<Mode> {
-    pub(crate) sql: Transaction<'static, Postgres>,
+    sql: Transaction<'static, Postgres>,
     context: WorkspaceContext,
     edge: bool,
     mode: Mode,
+}
+impl<M> PgTx<M> {
+    pub(crate) fn connection(&mut self) -> &mut sqlx::PgConnection {
+        &mut self.sql
+    }
 }
 pub struct Reader;
 pub struct Writer {
@@ -131,10 +136,20 @@ impl PgStore {
         ctx: &WorkspaceContext,
         read: bool,
     ) -> Result<Transaction<'static, Postgres>> {
+        self.check_scope(ctx)?;
+        self.scoped(read).await
+    }
+    fn check_scope(&self, ctx: &WorkspaceContext) -> Result<()> {
         if self.permit.wid != ctx.wid() {
             return Err(CoreError::Forbidden);
         }
         if self.permit.revoked.is_cancelled() || self.permit.cut_epoch != ctx.cut_epoch() {
+            return Err(CoreError::StaleFence);
+        }
+        Ok(())
+    }
+    async fn scoped(&self, read: bool) -> Result<Transaction<'static, Postgres>> {
+        if self.permit.revoked.is_cancelled() {
             return Err(CoreError::StaleFence);
         }
         let mut tx = self.pool.begin().await.map_err(db_error)?;
@@ -144,9 +159,9 @@ impl PgStore {
                 .await
                 .map_err(db_error)?;
         }
-        let wid = ctx.wid().to_string();
-        let bound:String=sqlx::query_scalar("SELECT set_config('app.wid',$1,true),set_config('lock_timeout','200ms',true),set_config('statement_timeout','2s',true),set_config('idle_in_transaction_session_timeout','2s',true)")
-            .bind(&wid).fetch_one(&mut *tx).await.map_err(db_error)?;
+        let wid = self.permit.wid.to_string();
+        let bound:String=sqlx::query_scalar("SELECT set_config('app.wid',$1,true),set_config('lock_timeout','200ms',true),set_config('statement_timeout','2s',true),set_config('idle_in_transaction_session_timeout','2s',true),set_config('transaction_timeout',$2,true)")
+            .bind(&wid).bind(if read {"0"} else {"2s"}).fetch_one(&mut *tx).await.map_err(db_error)?;
         if bound != wid {
             return Err(CoreError::Forbidden);
         }
@@ -155,31 +170,97 @@ impl PgStore {
 
     /// Check ownership without extending it or acquiring a new generation.
     pub async fn validate(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<()> {
-        let tx = self.write(ctx, fence).await?;
-        tx.sql.rollback().await.map_err(db_error)
-    }
-
-    /// The controller calls this every five seconds. A failed renewal cannot
-    /// resurrect an expired boot or silently acquire a different generation.
-    pub async fn renew(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<()> {
         self.matches(ctx, fence)?;
-        let mut tx = self.begin(ctx, false).await?;
-        sqlx::query("SELECT control.renew($1,$2,$3,$4)")
+        let mut tx = self.begin(ctx, true).await?;
+        let result = sqlx::query("SELECT control.validate($1,$2,$3,$4)")
             .bind(fence.cut_id())
             .bind(number(fence.cut_epoch())?)
             .bind(self.boot)
             .bind(number(fence.epoch())?)
             .execute(&mut *tx)
             .await
-            .map_err(db_error)?;
+            .map_err(db_error);
+        self.checked(result)?;
+        tx.rollback().await.map_err(db_error)
+    }
+    fn checked<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(result, Err(CoreError::StaleFence)) {
+            self.revoke();
+        }
+        result
+    }
+    pub fn revoke(&self) {
+        self.permit.revoked.cancel();
+    }
+    pub async fn renew(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<()> {
+        self.check_scope(ctx)?;
+        self.matches(ctx, fence)?;
+        self.renew_current().await
+    }
+    pub async fn renew_current(&self) -> Result<()> {
+        let epoch = self.generation.get().ok_or(CoreError::StaleFence)?;
+        let mut tx = self.scoped(false).await?;
+        let result = sqlx::query("SELECT control.renew($1,$2,$3,$4)")
+            .bind(self.permit.cut_id)
+            .bind(number(self.permit.cut_epoch)?)
+            .bind(self.boot)
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error);
+        self.checked(result)?;
         tx.commit().await.map_err(db_error)
+    }
+
+    /// Single-flight ownership and crash recovery, once per process boot.
+    pub async fn activate(&self) -> Result<()> {
+        if self.permit.revoked.is_cancelled() {
+            return Err(CoreError::StaleFence);
+        }
+        let result = self
+            .generation
+            .get_or_try_init(|| async {
+                let mut tx = self.scoped(false).await?;
+                let epoch: i64 = sqlx::query_scalar("SELECT control.claim($1,$2,$3)")
+                    .bind(self.permit.cut_id)
+                    .bind(number(self.permit.cut_epoch)?)
+                    .bind(self.boot)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                if !self.edge {
+                    sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
+                        .bind(self.permit.cut_id)
+                        .bind(number(self.permit.cut_epoch)?)
+                        .bind(self.boot)
+                        .bind(epoch)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                    outbox::recover(&mut tx, self.permit.wid, epoch).await?;
+                    sqlx::query("UPDATE app.sync_head SET boot_id=$2 WHERE wid=$1 AND boot_id<>$2")
+                        .bind(self.permit.wid)
+                        .bind(self.boot)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                }
+                if self.permit.revoked.is_cancelled() {
+                    return Err(CoreError::StaleFence);
+                }
+                tx.commit().await.map_err(db_error)?;
+                Ok(epoch)
+            })
+            .await;
+        self.checked(result).map(|_| ())
     }
 
     fn matches(&self, ctx: &WorkspaceContext, f: &WriteFence) -> Result<()> {
         if f.wid() != ctx.wid() {
             return Err(CoreError::Forbidden);
         }
-        if f.cut_id() != self.permit.cut_id
+        if self.generation.get().copied() != Some(number(f.epoch())?)
+            || f.cut_id() != self.permit.cut_id
             || f.cut_epoch() != ctx.cut_epoch()
             || f.owner_boot() != self.boot
         {
@@ -190,53 +271,18 @@ impl PgStore {
 }
 
 impl LeaseAuthority for PgStore {
-    async fn claim(&self, ctx: &WorkspaceContext, call: &Call) -> Result<Lease> {
+    async fn claim(&self, claim: LeaseClaim<'_>, call: &Call) -> Result<Lease> {
+        let ctx = claim.context();
         call.check()?;
-        let mut tx = self.begin(ctx, false).await?;
-        let known = self.generation.get().copied();
-        let epoch = if let Some(epoch) = known {
-            epoch
-        } else {
-            sqlx::query_scalar("SELECT control.claim($1,$2,$3)")
-                .bind(self.permit.cut_id)
-                .bind(number(ctx.cut_epoch())?)
-                .bind(self.boot)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_error)?
-        };
-        sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
-            .bind(self.permit.cut_id)
-            .bind(number(ctx.cut_epoch())?)
-            .bind(self.boot)
-            .bind(epoch)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        if known.is_none() && !self.edge {
-            outbox::recover(&mut tx, ctx.wid(), epoch).await?;
-            sqlx::query("UPDATE app.sync_head SET boot_id=$2 WHERE wid=$1 AND boot_id<>$2")
-                .bind(ctx.wid())
-                .bind(self.boot)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_error)?;
-        }
-        call.check()?;
-        tx.commit().await.map_err(db_error)?;
-        if *self.generation.get_or_init(|| epoch) != epoch {
-            return Err(CoreError::StaleFence);
-        }
-        if self.permit.revoked.is_cancelled() {
-            return Err(CoreError::StaleFence);
-        }
-        Ok(Lease {
-            wid: ctx.wid(),
-            cut_epoch: ctx.cut_epoch(),
-            cut_id: self.permit.cut_id,
-            owner_boot: self.boot,
-            epoch: epoch.try_into().map_err(|_| CoreError::StaleFence)?,
-        })
+        self.check_scope(ctx)?;
+        self.activate().await?;
+        let epoch = *self.generation.get().ok_or(CoreError::StaleFence)?;
+        self.check_scope(ctx)?;
+        Ok(claim.issue(
+            self.permit.cut_id,
+            self.boot,
+            epoch.try_into().map_err(|_| CoreError::StaleFence)?,
+        ))
     }
 }
 
@@ -245,12 +291,14 @@ impl Store for PgStore {
     type Write = PgWrite;
     async fn read(&self, ctx: &WorkspaceContext) -> Result<PgRead> {
         let mut sql = self.begin(ctx, true).await?;
-        sqlx::query("SELECT control.check_read($1,$2)")
+        let result = sqlx::query("SELECT control.check_read($1,$2,$3)")
             .bind(self.permit.cut_id)
             .bind(number(ctx.cut_epoch())?)
+            .bind(self.boot)
             .execute(&mut *sql)
             .await
-            .map_err(db_error)?;
+            .map_err(db_error);
+        self.checked(result)?;
         Ok(PgTx {
             sql,
             context: ctx.clone(),
@@ -261,14 +309,15 @@ impl Store for PgStore {
     async fn write(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<PgWrite> {
         self.matches(ctx, fence)?;
         let mut sql = self.begin(ctx, false).await?;
-        sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
+        let result = sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
             .bind(fence.cut_id())
             .bind(number(fence.cut_epoch())?)
             .bind(self.boot)
             .bind(number(fence.epoch())?)
             .execute(&mut *sql)
             .await
-            .map_err(db_error)?;
+            .map_err(db_error);
+        self.checked(result)?;
         let mode = Writer {
             fence: fence.clone(),
             revoked: self.permit.revoked.clone(),

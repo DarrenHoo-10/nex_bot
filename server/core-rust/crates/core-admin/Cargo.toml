@@ -20,5 +20,11 @@ ring.workspace = true
 base64.workspace = true
 uuid.workspace = true
 
+zeroize.workspace = true
+time = { workspace = true, features = ["formatting","parsing"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 core-store = { path = "../core-store", features = ["test-support"] }

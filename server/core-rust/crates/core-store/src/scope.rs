@@ -46,8 +46,8 @@ pub trait WriteTx: ReadTx {
         key: &InputKey,
         receipt: InputReceipt,
     ) -> impl Future<Output = Result<()>> + Send;
-    /// For trigger-generated events use cursor() instead.
-    fn append_event(&mut self, change: Change) -> impl Future<Output = Result<Cursor>> + Send;
+    /// Stage only. The final sequence belongs to Committed::cursor.
+    fn append_event(&mut self, change: Change) -> impl Future<Output = Result<()>> + Send;
     fn enqueue(&mut self, effect: Effect) -> impl Future<Output = Result<EffectKey>> + Send;
     fn commit(self) -> impl Future<Output = Result<Committed>> + Send;
 }

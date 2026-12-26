@@ -1,6 +1,7 @@
 use crate::error::{CoreError, Result};
 use crate::ports::Call;
 use core_wire::internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget};
+use core_wire::public::RouteId;
 use ring::digest::{SHA256, digest};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -12,6 +13,7 @@ pub enum Principal {
     User(String),
     Device(String),
     ExternalBot(String),
+    Callback(String),
     Job(String),
 }
 
@@ -21,49 +23,108 @@ pub struct WorkspaceContext {
     principal: Principal,
     capabilities: BTreeSet<String>,
     cut_epoch: u64,
+    session: Option<Session>,
+    request_id: Uuid,
 }
 
-/// Implemented by the local verifier, which checks signature, route, nonce,
-/// revocation, session version and expiry against its own trusted state.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Session {
+    pub id: String,
+    pub version: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct SignedEnvelope<'a> {
+    pub raw: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+/// The envelope is untrusted until the adapter verifies the signature on
+/// signed.raw. Check destination, nonce and revocation before granting access.
+#[non_exhaustive]
+pub struct Verification<'a> {
+    pub signed: SignedEnvelope<'a>,
+    pub envelope: &'a RouteEnvelope,
+}
+
 pub trait GrantVerifier: Send + Sync {
     fn verify(
         &self,
-        envelope: &RouteEnvelope,
+        request: Verification<'_>,
         call: &Call,
     ) -> impl Future<Output = Result<Grant>> + Send;
 }
 
-/// Facts read from the verifier's directory. Never populated by serde.
+/// Directory facts, issued only through the verification callback.
 pub struct Grant {
-    pub destination: RouteTarget,
-    pub principal: Principal,
-    pub capabilities: BTreeSet<String>,
-    pub cut_epoch: u64,
-    pub session_id: String,
-    pub session_version: u64,
+    destination: RouteTarget,
+    principal: Principal,
+    capabilities: BTreeSet<String>,
+    cut_epoch: u64,
+    session: Option<Session>,
+}
+
+impl Verification<'_> {
+    pub fn grant(
+        self,
+        destination: RouteTarget,
+        principal: Principal,
+        capabilities: BTreeSet<String>,
+        cut_epoch: u64,
+        session: Option<Session>,
+    ) -> Grant {
+        Grant {
+            destination,
+            principal,
+            capabilities,
+            cut_epoch,
+            session,
+        }
+    }
 }
 
 impl<T: GrantVerifier> crate::ports::Authorize for T {
-    async fn check(&self, envelope: &RouteEnvelope, call: &Call) -> Result<WorkspaceContext> {
+    async fn check(
+        &self,
+        signed: SignedEnvelope<'_>,
+        method: &str,
+        route: RouteId,
+        call: &Call,
+    ) -> Result<WorkspaceContext> {
         call.check()?;
-        if envelope.version != ROUTE_VERSION
-            || envelope.nonce.is_empty()
-            || envelope.route.is_empty()
-            || envelope.request_id.is_empty()
+        let envelope: RouteEnvelope =
+            serde_json::from_slice(signed.raw).map_err(|_| CoreError::Unauthorized)?;
+        if signed.signature.is_empty()
+            || envelope.version != ROUTE_VERSION
+            || envelope.nonce.trim().is_empty()
+            || method.is_empty()
+            || !route.0.starts_with('/')
+            || envelope.route.split_once(' ') != Some((method, route.0))
+            || envelope.request_id.is_nil()
             || envelope.wid.is_nil()
-            || expired(envelope)
+            || envelope.session_id.is_some() != envelope.session_version.is_some()
+            || envelope
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id.trim().is_empty())
+            || expired(&envelope)
         {
             return Err(CoreError::Unauthorized);
         }
-        let grant = call.wait_for(self.verify(envelope, call)).await?;
+        let request = Verification {
+            signed,
+            envelope: &envelope,
+        };
+        let grant = call.wait_for(self.verify(request, call)).await?;
         call.check()?;
         if grant.destination.wid != envelope.wid || grant.destination.target != envelope.target {
             return Err(CoreError::Forbidden);
         }
         if grant.cut_epoch != envelope.cut_epoch
-            || grant.session_id != envelope.session_id
-            || grant.session_version != envelope.session_version
-            || expired(envelope)
+            || matches!(grant.principal, Principal::User(_)) != grant.session.is_some()
+            || grant.session.as_ref().map(|s| &s.id) != envelope.session_id.as_ref()
+            || grant.session.as_ref().map(|s| s.version) != envelope.session_version
+            || expired(&envelope)
         {
             return Err(CoreError::Unauthorized);
         }
@@ -72,6 +133,8 @@ impl<T: GrantVerifier> crate::ports::Authorize for T {
             principal: grant.principal,
             capabilities: grant.capabilities,
             cut_epoch: grant.cut_epoch,
+            session: grant.session,
+            request_id: envelope.request_id,
         })
     }
 }
@@ -88,6 +151,12 @@ impl WorkspaceContext {
     pub fn principal(&self) -> &Principal {
         &self.principal
     }
+    pub fn session(&self) -> Option<&Session> {
+        self.session.as_ref()
+    }
+    pub fn request_id(&self) -> Uuid {
+        self.request_id
+    }
     pub fn capabilities(&self) -> &BTreeSet<String> {
         &self.capabilities
     }
@@ -99,7 +168,9 @@ impl WorkspaceContext {
     /// lock and recheck the authority row on every subsequent write.
     pub async fn claim(&self, authority: &impl LeaseAuthority, call: &Call) -> Result<WriteFence> {
         call.check()?;
-        let lease = call.wait_for(authority.claim(self, call)).await?;
+        let lease = call
+            .wait_for(authority.claim(LeaseClaim(self), call))
+            .await?;
         call.check()?;
         if lease.wid != self.wid
             || lease.cut_epoch != self.cut_epoch
@@ -115,18 +186,35 @@ impl WorkspaceContext {
 pub trait LeaseAuthority: Send + Sync {
     fn claim(
         &self,
-        context: &WorkspaceContext,
+        claim: LeaseClaim<'_>,
         call: &Call,
     ) -> impl Future<Output = Result<Lease>> + Send;
 }
 
+pub struct LeaseClaim<'a>(&'a WorkspaceContext);
+
+impl<'a> LeaseClaim<'a> {
+    pub fn context(&self) -> &'a WorkspaceContext {
+        self.0
+    }
+    pub fn issue(self, cut_id: Uuid, owner_boot: Uuid, epoch: u64) -> Lease {
+        Lease {
+            wid: self.0.wid,
+            cut_epoch: self.0.cut_epoch,
+            cut_id,
+            owner_boot,
+            epoch,
+        }
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct Lease {
-    pub wid: WorkspaceId,
-    pub cut_id: Uuid,
-    pub cut_epoch: u64,
-    pub owner_boot: Uuid,
-    pub epoch: u64,
+    wid: WorkspaceId,
+    cut_id: Uuid,
+    cut_epoch: u64,
+    owner_boot: Uuid,
+    epoch: u64,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -219,6 +307,11 @@ pub mod test_support {
         let context = WorkspaceContext {
             wid,
             principal: Principal::User("fixture".into()),
+            session: Some(Session {
+                id: "fixture".into(),
+                version: 1,
+            }),
+            request_id: Uuid::from_u128(1),
             capabilities: BTreeSet::new(),
             cut_epoch: 1,
         };

@@ -55,81 +55,324 @@ pub fn start(
     context: &WorkspaceContext,
     jobs: &'static [Job],
 ) -> Result<JoinSet<Result<()>>> {
-    let mut set = JoinSet::new();
-    for job in jobs {
+    start_jobs(state, context, jobs.iter())
+}
+
+fn start_jobs(
+    state: &AppState,
+    context: &WorkspaceContext,
+    jobs: impl Iterator<Item = &'static Job>,
+) -> Result<JoinSet<Result<()>>> {
+    // Reject the complete registry before any recovery callback can run.
+    let jobs: Vec<_> = jobs.collect();
+    let mut names = std::collections::BTreeSet::new();
+    for job in &jobs {
         if job.owner != crate::OWNER
             || job.name.is_empty()
+            || !names.insert(job.name)
             || matches!(job.schedule,Schedule::Every(d) if d.is_zero())
         {
             return Err(CoreError::Invalid);
         }
+    }
+    let mut set = JoinSet::new();
+    for job in jobs {
         set.spawn(supervise(state.clone(), context.clone(), job));
     }
     Ok(set)
 }
+/// Only the composition root supplies this verified local job identity.
+/// It must never be taken from a current HTTP request.
+pub struct Authorization(pub WorkspaceContext);
+
+pub(crate) async fn run_registered(
+    state: &AppState,
+    registry: &'static [&'static [Job]],
+    server: impl Future<Output = std::io::Result<()>>,
+) -> std::io::Result<()> {
+    use std::io;
+    if registry.iter().all(|jobs| jobs.is_empty()) {
+        return server.await;
+    }
+    let auth = state
+        .service::<Authorization>()
+        .map_err(|_| io::Error::other("missing job authorization"))?;
+    if !matches!(auth.0.principal(), core_domain::access::Principal::Job(_)) {
+        return Err(io::Error::other("invalid job principal"));
+    }
+    let store = state
+        .store()
+        .map_err(|_| io::Error::other("missing job store"))?;
+    let set = start_jobs(
+        state,
+        &auth.0,
+        registry.iter().flat_map(|group| group.iter()),
+    )
+    .map_err(|_| io::Error::other("invalid job registration"))?;
+    serve_with_jobs(&state.shutdown, store.revoked(), set, server).await
+}
+
+async fn serve_with_jobs(
+    shutdown: &CancellationToken,
+    revoked: CancellationToken,
+    mut set: JoinSet<Result<()>>,
+    server: impl Future<Output = std::io::Result<()>>,
+) -> std::io::Result<()> {
+    use std::io;
+    tokio::pin!(server);
+    let completed = tokio::select! {
+        done=&mut server=>Some(done),
+        ()=shutdown.cancelled()=>None,
+        ()=revoked.cancelled()=>None,
+    };
+    shutdown.cancel();
+    // HTTP and all workers drain concurrently. Keep joining after individual
+    // errors so that other workers can persist their last receipts.
+    let http = async {
+        match completed {
+            Some(result) => result,
+            None => server.await,
+        }
+    };
+    let drain = async {
+        let mut failures = 0;
+        let joins = async {
+            while let Some(job) = set.join_next().await {
+                if !matches!(job, Ok(Ok(()))) {
+                    failures += 1;
+                }
+            }
+        };
+        if timeout(super::DRAIN_TIMEOUT, joins).await.is_err() {
+            eprintln!("WARN: job drain timed out, {} remaining", set.len());
+            set.abort_all();
+        }
+        failures
+    };
+    let (result, failures) = tokio::join!(http, drain);
+    result?;
+    if revoked.is_cancelled() {
+        return Err(io::Error::other("workspace lease lost"));
+    }
+    if failures != 0 {
+        return Err(io::Error::other(format!(
+            "{failures} background jobs failed during drain"
+        )));
+    }
+    Ok(())
+}
+
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+const LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+struct Retry {
+    delay: Duration,
+    next_log: Instant,
+    next_panic: Instant,
+}
+impl Retry {
+    fn new() -> Self {
+        Self {
+            delay: FIRST_RETRY,
+            next_log: Instant::now(),
+            next_panic: Instant::now(),
+        }
+    }
+    fn failed(&mut self, job: &Job, reason: &str) -> Duration {
+        let now = Instant::now();
+        let delay = self.delay;
+        self.delay = (delay * 2).min(MAX_RETRY);
+        // A busy database must not suppress the first panic diagnostic.
+        let next = if reason == "panic" {
+            &mut self.next_panic
+        } else {
+            &mut self.next_log
+        };
+        if now >= *next {
+            eprintln!(
+                "WARN: job {} failed ({reason}), retry in {delay:?}",
+                job.name
+            );
+            *next = now + LOG_INTERVAL;
+        }
+        delay
+    }
+}
+
+// Never log a dynamic business message or the original panic payload.
+fn category(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::Busy => "busy",
+        CoreError::Timeout => "timeout",
+        CoreError::StaleFence => "stale fence",
+        CoreError::Invalid => "invalid",
+        CoreError::Unauthorized | CoreError::Forbidden => "access denied",
+        CoreError::MissingService => "missing service",
+        CoreError::Conflict => "conflict",
+        CoreError::UnknownEffect => "unknown effect",
+        CoreError::Internal => "internal",
+        _ => "operation failed",
+    }
+}
+
+// The default panic hook runs before catch_unwind and may print the payload.
+// Only suppress it inside a guarded job poll. Preserve the host hook elsewhere.
+tokio::task_local! {static IN_JOB: ();}
+fn install_job_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if IN_JOB.try_with(|_| ()).is_err() {
+                previous(info);
+            }
+        }));
+    });
+}
+
 async fn supervise(state: AppState, context: WorkspaceContext, job: &'static Job) -> Result<()> {
     let store = state.store()?;
     let revoked = store.revoked();
-    let call = Call {
-        deadline: Instant::now() + Duration::from_secs(2),
-        cancel: state.shutdown.child_token(),
+    let mut retry = Retry::new();
+    let fence = loop {
+        let call = Call {
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancel: state.shutdown.child_token(),
+        };
+        let result = tokio::select! {
+            biased;
+            ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
+            ()=state.shutdown.cancelled()=>return Ok(()),
+            result=context.claim(store,&call)=>result,
+        };
+        match result {
+            Ok(fence) => break fence,
+            Err(error) => {
+                let delay = retry.failed(job, category(&error));
+                tokio::select! {
+                    ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
+                    ()=state.shutdown.cancelled()=>return Ok(()),
+                    ()=sleep(delay)=>{},
+                }
+            }
+        }
     };
-    let fence = context.claim(store, &call).await?;
-    let stop = state.shutdown.child_token();
-    let _cancel = stop.clone().drop_guard();
+    let notices = matches!(job.schedule, Schedule::Due).then(|| store.subscribe());
+    run_loop(state, context, fence, job, revoked, notices).await
+}
+
+type Notices = tokio::sync::broadcast::Receiver<core_store::postgres::Notice>;
+
+async fn run_loop(
+    state: AppState,
+    context: WorkspaceContext,
+    fence: WriteFence,
+    job: &'static Job,
+    revoked: CancellationToken,
+    notices: Option<Notices>,
+) -> Result<()> {
+    use futures_util::FutureExt;
+    use std::panic::AssertUnwindSafe;
+    install_job_hook();
+    let mut retry = Retry::new();
     let mut recover = true;
     loop {
-        store.validate(&context, &fence).await?;
-        if revoked.is_cancelled() || state.shutdown.is_cancelled() {
+        if revoked.is_cancelled() {
+            return Err(CoreError::StaleFence);
+        }
+        if state.shutdown.is_cancelled() {
             return Ok(());
         }
-        let phase = if recover { Phase::Recover } else { Phase::Tick };
-        let mut work = (job.run)(Run {
+        // Subscribe before reading due work. Coalesce all notifications
+        // already covered by this tick, including a burst during backoff.
+        let wake = notices.as_ref().map(Notices::resubscribe);
+        let run = Run {
             state: state.clone(),
             context: context.clone(),
             fence: fence.clone(),
-            stop: stop.clone(),
-            phase,
-        });
-        let ownership = async {
-            loop {
-                sleep(Duration::from_secs(1)).await;
-                timeout(Duration::from_secs(2), store.validate(&context, &fence))
-                    .await
-                    .map_err(|_| CoreError::StaleFence)??;
-            }
+            stop: state.shutdown.child_token(),
+            phase: if recover { Phase::Recover } else { Phase::Tick },
         };
-        tokio::pin!(ownership);
-        let next = tokio::select! {
-            biased;
-            ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
-            result=&mut ownership=>return result,
-            ()=state.shutdown.cancelled()=>{
-                stop.cancel();
-                if let Stop::Drain(limit)=job.stop {
-                    tokio::select!{
-                        ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
-                        result=&mut ownership=>return result,
-                        r=timeout(limit,work)=>{r.map_err(|_|CoreError::Timeout)??;}
-                    }
-                }
-                return Ok(());
-            }
-            result=&mut work=>result?,
+        let attempt = IN_JOB.scope((), run_once(job, run, &revoked));
+        let outcome = AssertUnwindSafe(attempt).catch_unwind().await;
+        let (result, panic) = match outcome {
+            Ok(result) => (result, false),
+            Err(_) => (Err(CoreError::Internal), true),
         };
-        if recover {
-            recover = false;
-            continue;
+        if revoked.is_cancelled() {
+            return Err(CoreError::StaleFence);
         }
-        let due = match job.schedule {
-            Schedule::Every(period) => Instant::now() + period,
-            Schedule::Due => next.ok_or(CoreError::Invalid)?,
+        let reason = |e: &CoreError| if panic { "panic" } else { category(e) };
+        if state.shutdown.is_cancelled() {
+            if let Err(error) = &result {
+                eprintln!("WARN: job {} drain failed ({})", job.name, reason(error));
+            }
+            return result.map(|_| ());
+        }
+        let (due, wait_for_notice) = match result {
+            Ok(_) if recover => {
+                retry.delay = FIRST_RETRY;
+                recover = false;
+                continue;
+            }
+            Ok(Some(next)) => {
+                retry.delay = FIRST_RETRY;
+                (next, wake)
+            }
+            Ok(None) => (Instant::now() + retry.failed(job, "missing due time"), None),
+            Err(error) => {
+                if panic {
+                    recover = true;
+                }
+                (Instant::now() + retry.failed(job, reason(&error)), None)
+            }
         };
         tokio::select! {
+            biased;
             ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
-            result=&mut ownership=>return result,
             ()=state.shutdown.cancelled()=>return Ok(()),
-            ()=tokio::time::sleep_until(due)=>{}
+            ()=tokio::time::sleep_until(due)=>{},
+            ()=notified(wait_for_notice,context.wid(),job.name)=>{},
         }
     }
 }
+
+async fn run_once(job: &Job, run: Run, revoked: &CancellationToken) -> Result<Option<Instant>> {
+    let stop = run.state.shutdown.clone();
+    let _cancel = run.stop.clone().drop_guard();
+    let mut work = (job.run)(run);
+    tokio::select! {
+        biased;
+        ()=revoked.cancelled()=>Err(CoreError::StaleFence),
+        ()=stop.cancelled()=>match job.stop {
+            Stop::Cancel=>Ok(None),
+            Stop::Drain(limit)=>tokio::select!{
+                biased;
+                ()=revoked.cancelled()=>Err(CoreError::StaleFence),
+                result=timeout(limit,work)=>result.map_err(|_|CoreError::Timeout)?,
+            }
+        },
+        result=&mut work=>result.map(|next|match job.schedule {
+            Schedule::Every(period)=>Instant::now().checked_add(period),
+            Schedule::Due=>next,
+        }),
+    }
+}
+
+async fn notified(notices: Option<Notices>, wid: uuid::Uuid, topic: &'static str) {
+    use tokio::sync::broadcast::error::RecvError;
+    if let Some(mut rx) = notices {
+        loop {
+            match rx.recv().await {
+                Ok(n) if n.wid == wid && n.topic == topic => return,
+                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }
+    std::future::pending().await
+}
+
+#[cfg(test)]
+mod tests;

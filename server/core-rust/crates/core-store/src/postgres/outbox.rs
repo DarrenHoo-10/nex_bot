@@ -13,6 +13,12 @@ pub enum Outcome<'a> {
     Sent(&'a str),
     Failed,
     Unknown,
+    /// The peer explicitly confirmed that nothing ran. Never infer from timeout.
+    RetryNotExecuted,
+}
+pub enum Decision<'a> {
+    ConfirmedSent(&'a str),
+    ConfirmedNotExecuted { retry: bool },
 }
 
 impl PgWrite {
@@ -53,7 +59,7 @@ impl PgWrite {
         .fetch_optional(&mut *self.sql)
         .await
         .map_err(db_error)?;
-        original.map(Some).ok_or(CoreError::Conflict)
+        original.map(Some).ok_or(CoreError::InputMismatch)
     }
 
     pub async fn recover_effects(&mut self) -> Result<u64> {
@@ -95,33 +101,105 @@ impl PgWrite {
 
     /// Commit this transition before opening the external connection.
     pub async fn sending(&mut self, attempt: &Attempt) -> Result<()> {
-        self.transition(attempt, "claimed", "sending", None).await
+        self.sending_for(attempt, std::time::Duration::from_secs(120))
+            .await
     }
-    pub async fn finish(&mut self, attempt: &Attempt, outcome: Outcome<'_>) -> Result<()> {
-        let (next, reference) = match outcome {
-            Outcome::Sent(id) => ("sent", Some(id)),
-            Outcome::Unknown => ("unknown", None),
-            Outcome::Failed => ("failed", None),
-        };
-        self.transition(attempt, "sending", next, reference).await
-    }
-    async fn transition(
+
+    pub async fn sending_for(
         &mut self,
         attempt: &Attempt,
-        from: &str,
-        to: &str,
-        reference: Option<&str>,
+        lease: std::time::Duration,
     ) -> Result<()> {
-        let epoch = number(self.fence().epoch())?;
-        let count=sqlx::query("UPDATE app.outbox SET state=$6,receipt_ref=$7,
-            claim_until=CASE WHEN $6='sending' THEN clock_timestamp()+interval '15 seconds' END
-            WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND claim_epoch=$4 AND state=$5 AND claim_until>clock_timestamp()")
-            .bind(self.context.wid()).bind(attempt.key.as_str()).bind(attempt.attempt_id).bind(epoch)
-            .bind(from).bind(to).bind(reference).execute(&mut *self.sql).await.map_err(db_error)?.rows_affected();
+        let ms = i64::try_from(lease.as_millis()).map_err(|_| CoreError::Invalid)?;
+        if !(1..=86_400_000).contains(&ms) {
+            return Err(CoreError::Invalid);
+        }
+        let count = sqlx::query(
+            "UPDATE app.outbox SET state='sending', attempts=attempts+1,
+            claim_until=clock_timestamp()+$5::bigint*interval '1 millisecond'
+            WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND claim_epoch=$4
+              AND state='claimed' AND claim_until>clock_timestamp()",
+        )
+        .bind(self.context.wid())
+        .bind(attempt.key.as_str())
+        .bind(attempt.attempt_id)
+        .bind(number(self.fence().epoch())?)
+        .bind(ms)
+        .execute(&mut *self.sql)
+        .await
+        .map_err(db_error)?
+        .rows_affected();
         if count == 1 {
             Ok(())
         } else {
             Err(CoreError::StaleFence)
         }
+    }
+
+    /// A late reply is valid until recovery actually fences this attempt.
+    pub async fn finish(&mut self, attempt: &Attempt, outcome: Outcome<'_>) -> Result<()> {
+        let (next, reference) = match outcome {
+            Outcome::Sent(id) => ("sent", Some(id)),
+            Outcome::Unknown => ("unknown", None),
+            Outcome::Failed => ("failed", None),
+            Outcome::RetryNotExecuted => ("ready", None),
+        };
+        let count=sqlx::query("UPDATE app.outbox SET
+            state=CASE WHEN $5='ready' AND attempts>=5 THEN 'failed' ELSE $5 END,receipt_ref=$6,
+            due_at=CASE WHEN $5='ready' AND attempts<5 THEN clock_timestamp()+(1<<(attempts-1))*interval '1 second' ELSE due_at END,
+            claim_epoch=CASE WHEN $5<>'ready' OR attempts>=5 THEN claim_epoch END,
+            attempt_id=CASE WHEN $5<>'ready' OR attempts>=5 THEN attempt_id END,claim_until=NULL
+            WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND claim_epoch=$4 AND state='sending'")
+            .bind(self.context.wid()).bind(attempt.key.as_str()).bind(attempt.attempt_id).bind(number(self.fence().epoch())?)
+            .bind(next).bind(reference).execute(&mut *self.sql).await.map_err(db_error)?.rows_affected();
+        if count == 1 {
+            Ok(())
+        } else {
+            Err(CoreError::StaleFence)
+        }
+    }
+
+    pub async fn unknown_attempt(&mut self, key: &EffectKey) -> Result<Option<Uuid>> {
+        sqlx::query_scalar(
+            "SELECT attempt_id FROM app.outbox WHERE wid=$1 AND effect_key=$2 AND state='unknown'",
+        )
+        .bind(self.context.wid())
+        .bind(key.as_str())
+        .fetch_optional(&mut *self.sql)
+        .await
+        .map_err(db_error)
+    }
+
+    /// No decision is possible without evidence. Callers with inconclusive
+    /// checks leave the original unknown row untouched.
+    pub async fn reconcile(
+        &mut self,
+        key: &EffectKey,
+        attempt: Uuid,
+        actor: &str,
+        evidence_ref: &str,
+        decision: Decision<'_>,
+    ) -> Result<()> {
+        if actor.trim().is_empty() || evidence_ref.trim().is_empty() {
+            return Err(CoreError::Invalid);
+        }
+        let (state, receipt) = match decision {
+            Decision::ConfirmedSent(id) if id.trim().is_empty() => return Err(CoreError::Invalid),
+            Decision::ConfirmedSent(id) => ("sent", Some(id)),
+            Decision::ConfirmedNotExecuted { retry } => {
+                (if retry { "ready" } else { "failed" }, None)
+            }
+        };
+        sqlx::query("SELECT control.reconcile_effect($1,$2,$3,$4,$5,$6)")
+            .bind(key.as_str())
+            .bind(attempt)
+            .bind(actor)
+            .bind(evidence_ref)
+            .bind(state)
+            .bind(receipt)
+            .execute(&mut *self.sql)
+            .await
+            .map_err(db_error)?;
+        Ok(())
     }
 }

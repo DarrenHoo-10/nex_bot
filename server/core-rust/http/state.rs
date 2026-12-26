@@ -7,13 +7,13 @@ use std::{sync::Arc, time::SystemTime};
 
 /// Trusted composition-root adapter. G resolves a credential. W verifies the
 /// signed method/template, target, nonce, revocation and session via Authorize.
-/// The exact payload is available for webhook and envelope verification.
+/// No body is available at this stage. Public credential exchanges and webhooks
+/// that depend on the body use BoundedBody in their handler.
 pub trait RequestAuth: Send + Sync {
     fn authorize<'a>(
         &'a self,
         route: RouteId,
         parts: &'a Parts,
-        body: &'a [u8],
         call: &'a Call,
     ) -> BoxFuture<'a, Result<WorkspaceContext>>;
 }
@@ -30,6 +30,7 @@ pub struct Config {
 pub struct AppState {
     pub shutdown: CancellationToken,
     configured: Option<Arc<Services>>,
+    services: Arc<axum::http::Extensions>,
 }
 struct Services {
     config: Config,
@@ -42,6 +43,7 @@ impl AppState {
     pub fn locked(shutdown: CancellationToken) -> Self {
         Self {
             shutdown,
+            services: Arc::default(),
             configured: None,
         }
     }
@@ -53,6 +55,7 @@ impl AppState {
     ) -> Self {
         Self {
             shutdown,
+            services: Arc::default(),
             configured: Some(Arc::new(Services {
                 config,
                 store,
@@ -60,6 +63,22 @@ impl AppState {
             })),
         }
     }
+    /// Register in the composition root before cloning the state into routers.
+    pub fn with_service<T: Send + Sync + 'static>(mut self, service: T) -> Self {
+        Arc::make_mut(&mut self.services).insert(Arc::new(service));
+        self
+    }
+
+    pub fn service<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {
+        self.services.get::<Arc<T>>().cloned().ok_or_else(|| {
+            eprintln!(
+                "ERROR: missing application service {}",
+                std::any::type_name::<T>()
+            );
+            CoreError::MissingService
+        })
+    }
+
     pub fn store(&self) -> Result<&PgStore> {
         self.configured
             .as_ref()
@@ -72,14 +91,13 @@ impl AppState {
             .map(|s| &s.config)
             .ok_or(CoreError::Busy)
     }
-    pub(super) async fn authorize(
+    pub(crate) async fn authorize(
         &self,
         route: RouteId,
         parts: &Parts,
-        bytes: &[u8],
         call: &Call,
     ) -> Result<WorkspaceContext> {
         let services = self.configured.as_ref().ok_or(CoreError::Unauthorized)?;
-        services.auth.authorize(route, parts, bytes, call).await
+        services.auth.authorize(route, parts, call).await
     }
 }

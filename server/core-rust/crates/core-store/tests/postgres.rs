@@ -14,7 +14,7 @@ const HEAD: &str =
 #[tokio::test]
 async fn rls_and_pool_cleanup() {
     async fn scenario(db: core_store::postgres::fixture::Database) {
-        let store = db.store().await;
+        let store = db.single_store().await;
         let ctx = workspace(db.wid, 1).0;
         let fence = ctx.claim(&store, &call()).await.expect("claim");
         db.seed(&store, &ctx, &fence, HEAD).await;
@@ -81,6 +81,10 @@ async fn rls_and_pool_cleanup() {
             .rollback()
             .await
             .expect("no cross-workspace reference");
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&db.single)
+            .await
+            .expect("pid");
         drop(store.read(&ctx).await.expect("cancel read"));
         drop(store.write(&ctx, &fence).await.expect("cancel write"));
         store
@@ -90,9 +94,16 @@ async fn rls_and_pool_cleanup() {
             .commit()
             .await
             .expect("commit");
-        let mut tx = db.runtime.begin().await.expect("connection");
+        let mut tx = db.single.begin().await.expect("connection");
+        let reuse: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("pid");
+        assert_eq!(reuse, pid);
         let empty: bool = sqlx::query_scalar(
-            "SELECT app.current_wid() IS NULL AND NOT EXISTS (SELECT FROM app.sync_head)",
+            "SELECT app.current_wid() IS NULL AND NOT EXISTS (SELECT FROM app.sync_head)
+            AND NOT EXISTS(SELECT FROM unnest(ARRAY['app.cut_id','app.cut_epoch','app.boot','app.epoch']) k WHERE nullif(current_setting(k,true),'') IS NOT NULL)
+            AND NOT EXISTS(SELECT FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout','transaction_timeout','idle_in_transaction_session_timeout') AND setting<>reset_val)",
         )
         .fetch_one(&mut *tx)
         .await
@@ -206,7 +217,12 @@ async fn input_replay_and_crash_recovery() {
         );
         assert!(matches!(
             tx.reserve_input(key, RequestHash::of(b"other")).await,
-            Err(CoreError::Conflict)
+            Err(CoreError::InputMismatch)
+        ));
+        assert!(matches!(
+            tx.accept_delivery("hook", "id", RequestHash::of(b"other"), "b")
+                .await,
+            Err(CoreError::InputMismatch)
         ));
         let attempt = tx
             .claim_due("post", 1)
@@ -218,12 +234,13 @@ async fn input_replay_and_crash_recovery() {
         let mut tx = store.write(&ctx, &f).await.expect("begin");
         tx.sending(&attempt).await.expect("sending");
         tx.commit().await.expect("crash");
-        db.admin.execute("UPDATE control.authority SET lease_until=clock_timestamp()-interval '1 second' WHERE owner_boot IS NOT NULL").await.expect("expire");
+        db.admin.execute("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE boot IS NOT NULL").await.expect("expire");
         assert!(matches!(
             store.renew(&ctx, &f).await,
             Err(CoreError::StaleFence)
         ));
-        let next = db.store().await;
+        assert!(db.permit.revoked.is_cancelled());
+        let next = db.fresh_store().await;
         let new = ctx.claim(&next, &call()).await.expect("takeover");
         assert!(new.epoch() > f.epoch());
         assert!(matches!(
@@ -241,6 +258,19 @@ async fn input_replay_and_crash_recovery() {
             Err(CoreError::UnknownEffect)
         ));
         assert!(tx.claim_due("post", 1).await.expect("no retry").is_empty());
+        let mut fill = bound(&db.runtime, &new).await;
+        fill.execute("UPDATE app.input_receipt SET task_id='t' WHERE task_id IS NULL")
+            .await
+            .expect("topic filled");
+        fill.commit().await.expect("commit");
+        let mut refill = bound(&db.runtime, &new).await;
+        assert!(
+            refill
+                .execute("UPDATE app.input_receipt SET task_id='t' WHERE scope='bot'")
+                .await
+                .is_err()
+        );
+        refill.rollback().await.expect("denied");
         assert!(
             tx.finish(&attempt, core_store::postgres::Outcome::Sent("ack"))
                 .await
@@ -272,42 +302,35 @@ async fn ordered_events_notify_only_after_commit() {
         let mut a = store.write(&ctx, &f).await.expect("a");
         let mut b = store.write(&ctx, &f).await.expect("b");
         a.notify_on_commit("todos");
-        assert_eq!(
-            a.append_event(Change {
-                kind: "a".into(),
-                created_ms: 2
-            })
-            .await,
-            Ok(Cursor(1))
-        );
+        a.append_event(Change {
+            kind: "a".into(),
+            created_ms: 2,
+        })
+        .await
+        .expect("stage");
+        b.append_event(Change {
+            kind: "b".into(),
+            created_ms: 1,
+        })
+        .await
+        .expect("stage");
         assert!(notices.try_recv().is_err());
-        let later = tokio::spawn(async move {
-            b.append_event(Change {
-                kind: "b".into(),
-                created_ms: 1,
-            })
-            .await
-            .expect("b");
-            b.commit().await.expect("b commit").cursor
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(!later.is_finished());
         assert_eq!(
             store.read(&ctx).await.expect("read").cursor().await,
             Ok(Cursor(0))
         );
-        assert_eq!(a.commit().await.expect("a commit").cursor, Cursor(1));
-        assert_eq!(later.await.expect("later"), Cursor(2));
+        assert_eq!(b.commit().await.expect("b").cursor, Cursor(1));
+        assert_eq!(a.commit().await.expect("a").cursor, Cursor(2));
         assert!(
             (0..3)
                 .map(|_| notices.try_recv().expect("notice"))
-                .any(|n| n.topic == "todos" && n.cursor == Cursor(1))
+                .any(|n| n.topic == "todos" && n.cursor == Cursor(2))
         );
         let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM app.sync_event ORDER BY seq")
             .fetch_all(&db.admin)
             .await
             .expect("order");
-        assert_eq!(kinds, ["a", "b"]);
+        assert_eq!(kinds, ["b", "a"]);
         store.renew(&ctx, &f).await.expect("renew");
         let mut tx = store.write(&ctx, &f).await.expect("before revoke");
         tx.append_event(Change {
@@ -375,9 +398,20 @@ async fn common_triggers_rollback_and_record_only_ids() {
           INSERT INTO app.user_preferences VALUES(app.current_wid(),'k','{}',1,1)",
         )
         .await;
-        let data:(i64,i64,String)=sqlx::query_as("SELECT h.cursor_value,h.privacy_epoch,r.removed_id FROM app.sync_head h JOIN app.removal r USING(wid)")
+        let data:(i64,i64,String)=sqlx::query_as("SELECT h.cursor_value,r.privacy_epoch,r.removed_id FROM app.sync_head h JOIN app.removal r USING(wid)")
             .fetch_one(&db.admin).await.expect("event data");
-        assert_eq!(data, (2, 1, "m".to_owned()));
+        assert_eq!(data, (1, 1, "m".to_owned()));
+        db.admin
+            .execute("ALTER TRIGGER privacy ON app.message RENAME TO a_privacy")
+            .await
+            .expect("reverse order");
+        db.seed(&store,&ctx,&f,"UPDATE app.message SET deleted_ms=NULL; UPDATE app.message SET deleted_ms=2,content='again'").await;
+        let epochs: Vec<i64> =
+            sqlx::query_scalar("SELECT privacy_epoch FROM app.removal ORDER BY seq")
+                .fetch_all(&db.admin)
+                .await
+                .expect("epochs");
+        assert_eq!(epochs, [1, 2]);
         let mut tx = db.runtime.begin().await.expect("fixture");
         sqlx::query("SELECT set_config('app.wid',$1,true)")
             .bind(db.wid.to_string())
@@ -398,4 +432,325 @@ async fn common_triggers_rollback_and_record_only_ids() {
         );
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn sqlx_binds_and_decodes_timestamptz_and_jsonb() {
+    use sqlx::types::{Json, time::OffsetDateTime};
+    isolated(|db| async move {
+        let expected = (OffsetDateTime::UNIX_EPOCH, Json(serde_json::json!({"v":1})));
+        let actual: (OffsetDateTime, Json<serde_json::Value>) =
+            sqlx::query_as("SELECT $1::timestamptz, $2::jsonb")
+                .bind(expected.0)
+                .bind(&expected.1)
+                .fetch_one(&db.runtime)
+                .await
+                .expect("typed round trip");
+        assert_eq!(actual, expected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn import_guard_5000_rows() {
+    isolated(|db| async move {
+        db.phase("IMPORTING").await;
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let mut tx = db.import.begin().await.expect("import");
+            sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string()).execute(&mut *tx).await.expect("scope");
+            tx.execute("SELECT control.bind_batch(control.start_batch(decode(repeat('00',32),'hex'),'timing'))").await.expect("batch");
+            let start = std::time::Instant::now();
+            let rows = tx.execute("INSERT INTO app.user_preferences(wid,key,value_json,updated_at) SELECT app.current_wid(),n::text,'{}',0 FROM generate_series(1,5000) n").await.expect("insert");
+            samples.push(start.elapsed().as_micros());
+            assert_eq!(rows.rows_affected(),5000);
+            tx.rollback().await.expect("rollback");
+        }
+        samples.sort();
+        eprintln!("5000 preferences, microseconds {samples:?}, median {}",samples[2]);
+    }).await;
+}
+
+use core_domain::access::WriteFence;
+use core_store::postgres::{Decision, Outcome, fixture::Database};
+use std::time::Duration;
+
+async fn bound(pool: &sqlx::PgPool, f: &WriteFence) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('app.wid',$1,true),set_config('lock_timeout','2s',true)")
+        .bind(f.wid().to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("scope");
+    sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
+        .bind(f.cut_id())
+        .bind(f.cut_epoch() as i64)
+        .bind(f.owner_boot())
+        .bind(f.epoch() as i64)
+        .execute(&mut *tx)
+        .await
+        .expect("bind");
+    tx
+}
+
+async fn expire(db: &Database) {
+    db.admin
+        .execute("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second'")
+        .await
+        .expect("expire");
+}
+
+#[tokio::test]
+async fn first_write_renewal_duplicate_boot_and_freeze_serialize_correctly() {
+    isolated(|db|async move{
+        let ctx=workspace(db.wid,1).0;
+        let store=db.store().await;
+        let f=ctx.claim(&store,&call()).await.expect("first boot");
+        assert!(matches!(ctx.claim(&db.fresh_store().await,&call()).await,Err(CoreError::StaleFence)));
+        let mut first=bound(&db.runtime,&f).await;
+        assert!(sqlx::query_scalar::<_,bool>("SELECT first_write_at IS NULL FROM control.authority WHERE owner_boot IS NOT NULL").fetch_one(&db.admin).await.expect("not marked"));
+        let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *first).await.expect("pid");
+        store.validate(&ctx,&f).await.expect("nonlocking validate");
+        store.renew(&ctx,&f).await.expect("renew despite first write");
+        // Observe a real second bind waiting on the first. Do not spend a
+        // production request's 200 ms lock budget on test orchestration.
+        let second=bound(&db.runtime,&f);
+        tokio::pin!(second);
+        let blocked=async {
+            loop {
+                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity
+                    WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))")
+                    .bind(pid).fetch_one(&db.admin).await.expect("wait graph");
+                if waiting {break;}
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _=&mut second=>panic!("second bind acquired unmarked authority"),
+            result=tokio::time::timeout(Duration::from_secs(1),blocked)=>result.expect("second blocked on authority"),
+        }
+        first.execute(HEAD).await.expect("seed");
+        store.renew(&ctx,&f).await.expect("renew after first write");
+        first.commit().await.expect("first");
+        let mut next=second.await;
+        next.execute("INSERT INTO app.users VALUES(app.current_wid(),'second','active')").await.expect("second write");
+        next.commit().await.expect("second commit");
+        let writer=store.write(&ctx,&f).await.expect("steady writer");
+        let mark:i64=sqlx::query_scalar("SELECT (extract(epoch from first_write_at)*1000000)::bigint FROM control.authority WHERE owner_boot IS NOT NULL").fetch_one(&db.admin).await.expect("first timestamp");
+        store.renew(&ctx,&f).await.expect("renew while writing");
+        let freeze=sqlx::query("SELECT control.freeze($1,$2,1)").bind(db.wid).bind(db.cut).execute(&db.admin);
+        tokio::pin!(freeze);
+        assert!(tokio::time::timeout(Duration::from_millis(50),&mut freeze).await.is_err());
+        writer.commit().await.expect("ordered before freeze");
+        freeze.await.expect("frozen");
+        assert!(matches!(store.write(&ctx,&f).await,Err(CoreError::StaleFence)));
+        assert_eq!(mark,sqlx::query_scalar::<_,i64>("SELECT (extract(epoch from first_write_at)*1000000)::bigint FROM control.authority WHERE phase='FROZEN'").fetch_one(&db.admin).await.expect("unchanged"));
+    }).await;
+}
+
+#[tokio::test]
+async fn expired_long_writer_rolls_back_before_takeover_and_shadow_cannot_claim() {
+    isolated(|db| async move {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, HEAD).await;
+        let shadow = db.shadow_store().await;
+        assert_eq!(
+            shadow.read(&ctx).await.expect("read-only").cursor().await,
+            Ok(Cursor(0))
+        );
+        assert!(matches!(
+            ctx.claim(&shadow, &call()).await,
+            Err(CoreError::Forbidden)
+        ));
+        assert!(
+            db.shadow
+                .execute("INSERT INTO app.users VALUES(gen_random_uuid(),'bad','active')")
+                .await
+                .is_err()
+        );
+        let mut writer = store.write(&ctx, &f).await.expect("long");
+        writer
+            .append_event(Change {
+                kind: "stale".into(),
+                created_ms: 1,
+            })
+            .await
+            .expect("stage");
+        expire(&db).await;
+        let next = db.fresh_store().await;
+        let takeover = next.activate();
+        tokio::pin!(takeover);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut takeover)
+                .await
+                .is_err()
+        );
+        assert!(matches!(writer.commit().await, Err(CoreError::StaleFence)));
+        takeover.await.expect("takeover");
+        assert_eq!(
+            next.read(&ctx).await.expect("new").cursor().await,
+            Ok(Cursor(0))
+        );
+        assert!(matches!(
+            store.write(&ctx, &f).await,
+            Err(CoreError::StaleFence)
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn direct_dml_defers_state_until_after_last_business_lock() {
+    isolated(|db|async move{
+        let ctx=workspace(db.wid,1).0;
+        let store=db.store().await;
+        let f=ctx.claim(&store,&call()).await.expect("claim");
+        db.seed(&store,&ctx,&f,HEAD).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.user_preferences VALUES(app.current_wid(),'a','{}',1,0),(app.current_wid(),'b','{}',1,0)").await;
+        let mut a=bound(&db.runtime,&f).await;
+        let mut b=bound(&db.runtime,&f).await;
+        let update="UPDATE app.user_preferences SET version=version+1 WHERE key='b'";
+        a.execute("UPDATE app.user_preferences SET version=version+1 WHERE key='a';SELECT app.emit(app.current_wid(),'explicit',1)").await.expect("a");
+        b.execute(update).await.expect("b takes b, no cursor lock");
+        let mut waiting=a.execute(update);
+        assert!(tokio::time::timeout(Duration::from_millis(30),&mut waiting).await.is_err());
+        b.commit().await.expect("b commit");
+        waiting.await.expect("a takes b");
+        a.commit().await.expect("a commit");
+        let events:Vec<String>=sqlx::query_scalar("SELECT kind FROM app.sync_event ORDER BY seq").fetch_all(&db.admin).await.expect("events");
+        assert_eq!(events,["state","state","explicit","state"]);
+    }).await;
+}
+
+#[tokio::test]
+async fn outbox_reclaim_late_receipt_retry_and_audited_decision() {
+    isolated(|db|async move{
+        let ctx=workspace(db.wid,1).0;
+        let store=db.store().await;
+        let f=ctx.claim(&store,&call()).await.expect("claim");
+        db.seed(&store,&ctx,&f,HEAD).await;
+        let mut tx=store.write(&ctx,&f).await.expect("write");
+        let key=EffectKey::new("post","x","y",1).expect("key");
+        tx.enqueue(Effect{wid:db.wid,key:key.clone(),kind:"post".into(),payload_ref:"ref".into(),due_ms:0}).await.expect("enqueue");
+        tx.claim_due("post",1).await.expect("claim");
+        tx.commit().await.expect("commit");
+        let mut raw=bound(&db.runtime,&f).await;
+        assert!(raw.execute("UPDATE app.outbox SET state='unknown',claim_until=NULL").await.is_err());
+        raw.rollback().await.expect("rollback");
+        let mut raw=bound(&db.runtime,&f).await;
+        // Set a short claim deadline using a new, valid claim below.
+        raw.execute("UPDATE app.outbox SET state='ready',claim_epoch=NULL,attempt_id=NULL,claim_until=NULL;
+        UPDATE app.outbox SET state='claimed',claim_epoch=1,attempt_id=gen_random_uuid(),claim_until=clock_timestamp()-interval '1 second'").await.expect("expired claim");
+        raw.commit().await.expect("commit");
+        let mut tx=store.write(&ctx,&f).await.expect("write");
+        assert_eq!(tx.recover_effects().await,Ok(1));
+        let attempt=tx.claim_due("post",1).await.expect("claim").pop().expect("due");
+        tx.sending_for(&attempt,Duration::from_millis(1)).await.expect("sending");
+        tx.commit().await.expect("commit");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut tx=store.write(&ctx,&f).await.expect("write");
+        tx.finish(&attempt,Outcome::RetryNotExecuted).await.expect("confirmed not executed");
+        assert!(tx.claim_due("post",1).await.expect("backoff").is_empty());
+        tx.commit().await.expect("commit");
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        let mut tx=store.write(&ctx,&f).await.expect("retry");
+        let retry=tx.claim_due("post",1).await.expect("claim").pop().expect("due");
+        assert!(retry.key==key && retry.attempt_id!=attempt.attempt_id);
+        tx.sending(&retry).await.expect("send");
+        tx.finish(&retry,Outcome::Unknown).await.expect("unknown");
+        tx.commit().await.expect("commit");
+        let mut raw=bound(&db.runtime,&f).await;
+        assert!(raw.execute("UPDATE app.outbox SET state='sent',receipt_ref='unverified'").await.is_err());
+        raw.rollback().await.expect("rollback");
+        let mut tx=store.write(&ctx,&f).await.expect("write");
+        let a=tx.unknown_attempt(&key).await.expect("lookup").expect("unknown");
+        assert_eq!(tx.recover_effects().await,Ok(0));
+        assert_eq!(tx.reconcile(&key,a,"","proof",Decision::ConfirmedSent("ack")).await,Err(CoreError::Invalid));
+        tx.reconcile(&key,a,"operator","proof",Decision::ConfirmedSent("ack")).await.expect("verified");
+        tx.commit().await.expect("commit");
+        let audit:(i32,String,String,String)=sqlx::query_as("SELECT attempts,state,actor,evidence FROM app.outbox JOIN control.effect_decision USING(wid,effect_key,attempt_id)").fetch_one(&db.admin).await.expect("audit");
+        assert_eq!(audit,(2,"sent".into(),"operator".into(),"proof".into()));
+    }).await;
+}
+
+#[tokio::test]
+async fn edge_guards_and_role_preflight() {
+    isolated(|db|async move{
+        let store=db.edge_store().await;
+        let ctx=workspace(db.wid,1).0;
+        let f=ctx.claim(&store,&call()).await.expect("claim");
+        db.seed(&store,&ctx,&f,"INSERT INTO control.revocation VALUES(app.current_wid(),'session',decode(repeat('00',32),'hex'),1,now());
+        INSERT INTO control.shared_receipt VALUES(app.current_wid(),'channel','event',app.current_wid(),decode(repeat('00',32),'hex'),'receipt','accepted');
+        UPDATE control.shared_receipt SET state='unknown'").await;
+        for sql in ["DELETE FROM control.revocation","UPDATE control.revocation SET version=2","DELETE FROM control.shared_receipt","UPDATE control.shared_receipt SET state='accepted'","UPDATE control.shared_receipt SET receipt_id='other'"] {
+            let mut tx=bound(&db.edge,&f).await;
+            assert!(tx.execute(sql).await.is_err());
+        }
+        let role:String=sqlx::query_scalar("select session_user::text").fetch_one(&db.shadow).await.expect("role");
+        let mut tx=db.admin.begin().await.expect("preflight");
+        tx.execute(format!("ALTER ROLE {role} SET search_path=app").as_str()).await.expect("preset");
+        assert!(sqlx::query("SELECT control.provision($1,$2::text::name,'shadow')").bind(db.wid).bind(&role).execute(&mut *tx).await.is_err());
+        tx.rollback().await.expect("undo role setting");
+        let mut tx=db.admin.begin().await.expect("preflight");
+        tx.execute(format!("CREATE TABLE app.part(id integer) PARTITION BY HASH(id);GRANT TRUNCATE ON app.part TO {role}").as_str()).await.expect("grant");
+        assert!(sqlx::query("SELECT control.provision($1,$2::text::name,'shadow')").bind(db.wid).bind(&role).execute(&mut *tx).await.is_err());
+    }).await;
+}
+
+#[tokio::test]
+async fn late_success_and_proven_non_delivery_decisions() {
+    isolated(|db| async move {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, HEAD).await;
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        for part in 0..3 {
+            tx.enqueue(Effect {
+                wid: db.wid,
+                key: EffectKey::new("post", "id", "b", part).expect("key"),
+                kind: "post".into(),
+                payload_ref: "ref".into(),
+                due_ms: 1,
+            })
+            .await
+            .expect("enqueue");
+        }
+        let items = tx.claim_due("post", 3).await.expect("claim");
+        for a in &items {
+            tx.sending_for(a, Duration::from_millis(2))
+                .await
+                .expect("send");
+        }
+        tx.commit().await.expect("commit");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut tx = store.write(&ctx, &f).await.expect("finish");
+        tx.finish(&items[0], Outcome::Sent("late"))
+            .await
+            .expect("late success");
+        assert_eq!(tx.recover_effects().await, Ok(2));
+        for (a, retry) in [(&items[1], false), (&items[2], true)] {
+            tx.reconcile(
+                &a.key,
+                a.attempt_id,
+                "operator",
+                "rejected",
+                Decision::ConfirmedNotExecuted { retry },
+            )
+            .await
+            .expect("evidence");
+            assert_eq!(
+                tx.effect_state(&a.key).await,
+                Ok(Some(if retry {
+                    EffectState::Ready
+                } else {
+                    EffectState::Failed
+                }))
+            );
+        }
+        tx.commit().await.expect("audit");
+    })
+    .await;
 }

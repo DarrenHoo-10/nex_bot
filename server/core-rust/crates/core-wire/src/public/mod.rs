@@ -9,35 +9,6 @@ pub use stream::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct RouteId(pub &'static str);
 
-impl RouteId {
-    pub const UNKNOWN: Self = Self("");
-    pub const CLI_ATTACH: Self = Self("/api/cli-agents/attach");
-    pub const CLI_IMAGES: Self = Self("/api/cli-agents/images");
-
-    pub fn is_cli(self) -> bool {
-        self.0 == "/api/cli-agents" || self.0.starts_with("/api/cli-agents/")
-    }
-
-    pub fn is_vault(self) -> bool {
-        self.0.starts_with("/api/secrets") || self.0.starts_with("/api/secret-requests/")
-    }
-
-    // http-body.ts and the separate raw readers in personal-os/index.ts.
-    pub fn body_limit(self) -> usize {
-        match self {
-            Self::CLI_ATTACH => 8 * 1024 * 1024,
-            Self::CLI_IMAGES => 25 * 1024 * 1024,
-            _ if self.is_vault() => 64_000,
-            Self("/api/attachments/archive") => 8 * 1024 * 1024 + 2048,
-            Self("/api/groups/upload" | "/api/attachments" | "/api/feishu/stickers/import") => {
-                36_000_000
-            }
-            Self("/api/bots/avatars" | "/api/feishu/stickers/create") => 15_000_000,
-            _ => 256_000,
-        }
-    }
-}
-
 pub struct LegacyResponse<T> {
     pub status: u16,
     pub body: T,

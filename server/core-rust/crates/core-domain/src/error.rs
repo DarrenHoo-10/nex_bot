@@ -1,4 +1,5 @@
-use core_wire::public::{CliErrorCode, NicknameQuota, PublicError, RouteId};
+use core_wire::public::{CliErrorCode, NicknameQuota, PublicError};
+use std::borrow::Cow;
 use time::{OffsetDateTime, UtcOffset};
 
 mod wording;
@@ -11,32 +12,39 @@ pub enum CoreError {
     Unauthorized,
     Forbidden,
     NotFound,
+    /// Reusing a receipt key with a different digest is a bad request.
+    InputMismatch,
     Conflict,
     Invalid,
+    MalformedBody,
     RateLimited,
     StaleFence,
     Busy,
     UnknownEffect,
     Internal,
+    MissingService,
     Timeout,
     TooLarge,
     Identity {
         status: u16,
-        message: &'static str,
+        message: Cow<'static, str>,
         code: Option<&'static str>,
     },
     Vault {
         status: u16,
-        message: &'static str,
+        message: Cow<'static, str>,
         code: Option<&'static str>,
     },
-    TodoConflict(&'static str),
+    TodoConflict(Cow<'static, str>),
     NicknameRateLimited(NicknameQuota),
-    Cli(CliErrorCode),
+    Cli {
+        code: CliErrorCode,
+        message: Cow<'static, str>,
+    },
     /// Explicit, reviewed product copy for route-specific status codes.
     Legacy {
         status: u16,
-        message: &'static str,
+        message: Cow<'static, str>,
         code: Option<&'static str>,
     },
 }
@@ -45,61 +53,40 @@ impl CoreError {
     // Explicit CLI responses outside the CliOpError table.
     pub const CLI_TRANSLATION_FAILED: Self = Self::Legacy {
         status: 422,
-        message: "翻译失败",
+        message: Cow::Borrowed("翻译失败"),
         code: None,
     };
     pub const CLI_INVALID_RANGE: Self = Self::Legacy {
         status: 400,
-        message: "时间范围无效",
+        message: Cow::Borrowed("时间范围无效"),
         code: None,
     };
     pub const CLI_TOPIC_FAILED: Self = Self::Legacy {
         status: 400,
-        message: "无法创建话题",
+        message: Cow::Borrowed("无法创建话题"),
         code: Some("invalid"),
     };
     pub const CLI_OPEN_LOCAL_REMOVED: Self = Self::Legacy {
         status: 410,
-        message: "「在电脑上打开」已下线，请使用远程终端并更新客户端",
+        message: Cow::Borrowed("「在电脑上打开」已下线，请使用远程终端并更新客户端"),
         code: Some("unsupported"),
     };
 
-    pub fn public(&self, route: RouteId) -> PublicError {
-        use CliErrorCode as Cli;
+    pub fn public(&self) -> PublicError {
         match self {
             Self::Unauthorized => failure(401, "Unauthorized", None),
-            Self::Forbidden if route.is_cli() => {
-                failure(403, "此账号没有使用 Agent 会话的权限", None)
-            }
             Self::Forbidden => failure(403, "", None),
-            Self::NotFound if route.is_cli() => cli_error(Cli::NotFound, ""),
             Self::NotFound => failure(404, "Not found", None),
-            Self::Conflict if route.is_cli() => cli_error(Cli::Conflict, ""),
-            Self::Conflict if route.0 == "/api/agents/input" => {
-                failure(400, "同一消息 ID 的内容不同", None)
-            }
+            Self::InputMismatch => failure(400, "同一消息 ID 的内容不同", None),
             Self::Conflict => failure(409, "", None),
-            Self::Invalid if route.is_cli() => cli_error(Cli::Invalid, ""),
-            Self::Invalid if route.is_vault() => failure(400, "请求格式无效", None),
-            Self::Invalid => failure(400, "Invalid request", None),
+            Self::Invalid | Self::MalformedBody => failure(400, "Invalid request", None),
             Self::RateLimited => failure(429, "", None),
             Self::StaleFence => failure(503, "服务正在重启，请稍后重试", None),
-            Self::Busy if route.is_cli() => cli_error(Cli::Busy, ""),
             Self::Busy => failure(503, "", None),
-            Self::UnknownEffect if route.is_cli() => cli_error(Cli::Unknown, ""),
-            Self::UnknownEffect => failure(400, "请求失败", None),
-            Self::Internal if route.is_vault() => failure(400, "密钥操作失败", None),
-            Self::Internal => failure(400, "请求失败", None),
+            Self::UnknownEffect | Self::Internal => failure(400, "请求失败", None),
+            Self::MissingService => failure(500, "", None),
             Self::Timeout => failure(408, "", None),
-            Self::TooLarge => match route {
-                RouteId::CLI_ATTACH => failure(413, "附件不能超过 8 MB", Some("too_large")),
-                RouteId::CLI_IMAGES => failure(413, "视频不能超过 25 MB", Some("too_large")),
-                _ if route.is_vault() => failure(413, "请求体过大", None),
-                RouteId("/api/bots/avatars" | "/api/feishu/stickers/create") => {
-                    failure(400, "图片不能超过 10 MB", None)
-                }
-                _ => failure(400, "请求过大", None),
-            },
+            Self::TooLarge => failure(400, "请求过大", None),
             Self::Identity {
                 status,
                 message,
@@ -142,7 +129,7 @@ impl CoreError {
                     quota: Some(quota.clone()),
                 }
             }
-            Self::Cli(code) => cli_error(*code, ""),
+            Self::Cli { code, message } => cli_error(*code, message),
         }
     }
 }

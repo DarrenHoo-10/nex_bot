@@ -1,10 +1,18 @@
 # Rust Core
 
-Cargo 2024 工作区。公共入口 G 为 `core-edge`，工作区服务 W 为 `core-service`。两者共用 `http/` 的 Axum 适配器，各自加载域路由。未挂载的 API 返回旧版 404。G 默认监听回环 8800，W 在 Unix 使用私有目录中的 `CORE_SERVICE_SOCKET`，Windows 开发使用回环 8801。
+Cargo 2024 工作区。公共入口 G 为 `core-edge`，工作区服务 W 为 `core-service`。两个进程共用 `http/` 的 Axum 适配器，分别加载状态、授权、存储与路由。
+
+| 入口 | Unix | Windows 开发 |
+|---|---|---|
+| G 公网 | `CORE_EDGE_ADDR`，默认 `127.0.0.1:8800` | 同左 |
+| G 内部 | `CORE_EDGE_INTERNAL_SOCKET` | `CORE_EDGE_INTERNAL_ADDR`，默认 `127.0.0.1:8802` |
+| W | `CORE_SERVICE_SOCKET` | `CORE_SERVICE_ADDR`，默认 `127.0.0.1:8801` |
+
+地址使用 IP 和端口，Windows 两个私有入口只允许回环。Unix 私有入口必须指定不同的绝对路径，父目录须为私有目录（如 0700）。每个 socket 使用独立的同名 .lock 文件，持锁直到解绑。锁竞争最多重试约 250 毫秒。保留锁文件，只有连接明确被拒且设备号和 inode 未变时才清理旧 socket。设置权限失败会清理本次绑定。已有监听器、符号链接或其他文件均阻止启动。
 
 ## 写入边界
 
-组 0 维护清单、锁文件、各 crate 根、公共合同、HTTP 适配器和总注册表。下表域负责人可写 `crates/core-{wire,domain,store}/src/domains/<模块>/`、`crates/core-admin/src/mapping/<模块>/`、所列 G/W 的 `src/domains/<模块>/` 和 `fixtures/Dxx/`，包括各自的 `mod.rs`。
+组 0 维护清单、锁文件、各 crate 根、公共合同、HTTP 适配器和总注册表。下表域负责人可写 `crates/core-{wire,domain,store}/src/domains/<模块>/`、`crates/core-admin/src/mapping/<模块>/`、所列 G/W 的 `src/domains/<模块>/` 和 `fixtures/Dxx/`，包括各自的 `mod.rs` 和对应进程的 `src/domains/job_registry/<模块>.rs`。
 
 | 组 | 目录与进程 |
 |---|---|
@@ -20,24 +28,174 @@ Cargo 2024 工作区。公共入口 G 为 `core-edge`，工作区服务 W 为 `c
 
 ## 接入一个域
 
-G 与 W 分别持有 `EdgeState` 和 `WorkspaceState`。组合根用 `AppState::new(shutdown, config, store, auth)` 注入配置、时钟、每区独立的 `PgStore` 与受信的 `RequestAuth`。G 解析凭据，W 通过组 2 的 `GrantVerifier` 复验原始签名、目标 W、方法、路由模板、有效期、nonce、会话版本和撤销。没有配置这两个适配器时，两个入口都用 `AppState::locked` 拒绝受保护请求。禁止从客户端头直接构造 `WorkspaceContext`。
+G 的公网请求依次匹配各域 `ROUTES`、D02 `identity::PROXY_ROUTES`、未命中的 `/api`、`/api/` 和 `/api/*` 鉴权与 404、D01 `public_assets::STATIC_ROUTES`。代理和静态层可分别注册通配路由。匹配后即归该处理器，即使返回 404 也不会换后端。G 的本机入口只装载 `INTERNAL_REGISTRY` 中各域的 `INTERNAL_ROUTES`。W 使用自身 `ROUTES`。组 2 负责实现代理、静态资源和实际签名授权，未接线时 `AppState::locked` 拒绝受保护请求。
+
+错误方法和未知 API 在 G 公网使用相同的凭据检查，未登录返回 401，已登录返回 404，不进入静态层。W 和 G 内部监听的未命中路径及方法直接返回 404。组 2 在 G 的 `identity::PUBLIC_SECURITY` 设置 `Some(fn(Router, &EdgeState) -> Router)`，统一挂载 Host、Origin 和响应头策略，覆盖代理、静态和错误响应。实际策略仍由组 2 提供。
+
+G 组合根分别创建 `public_state` 和 `internal_state`，**必须注入不同的 RequestAuth**。公网处理浏览器和客户端凭据，内部只验证 W/N 的签名服务凭据，禁止接受用户 Cookie。两者共享同一 PgStore、Permit 和停机信号，公共进程只启动一套租约和任务监督器。
+
+### 授权与请求号
+
+组合根用 `AppState::new(shutdown, config, store, auth)` 注入 `EdgeState` 或 `WorkspaceState`。`RequestAuth::authorize(route, parts, call)` 只能访问请求头、方法、URI 和扩展。G 丢弃外来 `x-request-id`，签发时从 `parts.extensions.get::<RequestId>()` 取新 UUID。W 的授权适配器取出原始信封和签名，调用 `verifier.check(SignedEnvelope { raw, signature }, parts.method.as_str(), route, call).await`。`route` 是本次匹配的 `RouteId`，信封内 `route` 为 `GET /api/things/{id}` 这样的“方法 空格 模板”。
+
+`GrantVerifier::verify(request, call)` 必须对 `request.signed.raw` 和 `request.signed.signature` 验签，再核对本地目标、nonce、撤销与实时权限。用目录事实调用 `request.grant(destination, principal, capabilities, cut_epoch, session)`。用户传 `Some(Session { id, version })`，设备、外部 Bot、无会话回调分别用 `Principal::Device`、`ExternalBot`、`Callback` 和 `None`。公共校验拒绝会话字段缺半、空 ID、版本不符或主体类型不符。成功后 `ctx.session()` 保留会话，W 的 `Required<RequestId>` 与响应头沿用已验证的 `ctx.request_id()`。不得从客户端头直接构造上下文或写权。
+
+### 服务、提取器和后台任务
+
+在克隆状态、组装路由前，用 `state.with_service(Source("example"))` 注册具体类型。路由和后台任务通过 `state.service::<Source>()?` 取得同一个 `Arc<Source>`。相同类型后注册覆盖前者，需要多个同类客户端时用不同包装类型。缺失的服务返回 `CoreError::MissingService`，服务端记录类型，客户端收到脱敏的 500。
+
+请求上下文、写权、调用期限、流上下文、请求号统一用 `Required<T>`，缺失时只在服务端记录类型和路由模板。Axum 自带的 `Extension<T>` 会把缺失类型名输出到响应，请在域处理器中使用本文的提取器。WS 升级任务跟踪由 `StreamContext` 内部管理。未经过 `serve()` 的 `router().oneshot()` 也能提取该上下文。缺少真实升级传输时，合法 WS 请求头会得到 426，实际收发用回环连接验证。
+
+各域的任务入口在 `src/domains/job_registry/<模块>.rs`，可直接写 `pub use crate::domains::todos::JOBS;` 引用本域定义。G 和 W 的 `domains::JOB_REGISTRY` 已汇总全部入口。组合根调用 `http::supervise` 时先领取租约，再启动本进程任务。非空注册表须先用 `state.with_service(jobs::Authorization(job_context))` 注入本机可信的 `Principal::Job` 上下文，禁止复用用户会话。任务名在单个进程内唯一，指定所属进程、Every 或 Due、Cancel 或 Drain。任务不得派生无人监管的工作。
+
+- 同一任务串行执行。只有 `Recover` 成功后才运行 `Tick`。普通错误（含单条发件箱回执的 `StaleFence`）只重试失败阶段。回调 panic 后该任务重新从 `Recover` 开始，其他任务照常运行。退避从 250 毫秒起翻倍，最长 30 秒，成功后重置。每个任务的普通错误和 panic 分别每 30 秒至多记一次，只记录任务名和错误类别，不打印业务文案或 panic 正文。重试仍须查幂等键、回执和 unknown 状态。
+- `Schedule::Due` 每次 Tick 返回 `Some(下一唤醒时间)`。需要提前唤醒时在生产事务中调用 `tx.notify_on_commit("example.due")`，主题须与任务名完全相同。只处理本工作区提交后的通知，通知可合并或丢失，原定时间仍会触发数据库重查。避免使用每次提交都会发送的通用主题 `state` 作为任务名。
+- 写权由进程的租约监督器统一管理。撤销 Permit 会中止正在执行的任务。正常停机时 `Cancel` 直接取消，`Drain(limit)` 在自身期限内收尾，所有任务共享 15 秒排空上限。单项失败不会中断其余任务的收尾。HTTP 服务报错也要等所有任务收尾。G 的任一监听退出会通知另一侧并等待其退出。
+
+### 读、写、WebSocket 和任务示例
+
+下面的示例与 `crates/core-service/src/registration_example.rs` 相同，只在测试中注册。用 `http::router(&[ROUTES], state)` 装载路由。测试 `readme_example_oneshot_and_registered_jobs` 注入示例服务和任务授权，验证读写、握手和恢复顺序，也通过回环 WS 读取实际数据库游标。生产域另需完成资源权限和会话复验，按旧协议生成摘要；同种后台工作仅由一个域登记。
 
 ```rust
-use crate::http::Route;
-use axum::routing::{get, post};
+use crate::http::{
+    self, ApiError, AppState, LegacyJson, Required, Route, StreamContext, Timeout, jobs, legacy,
+};
+use axum::{
+    extract::{
+        State,
+        ws::{Message, WebSocketUpgrade},
+    },
+    response::Response,
+    routing::{get, post},
+};
+use core_domain::access::{RequestHash, WorkspaceContext, WriteFence};
+use core_store::{ReadTx, Store, WriteTx};
+use core_wire::public::LegacyResponse;
+use std::time::Duration;
+
+pub struct Source(pub &'static str);
 
 pub const ROUTES: &[Route] = &[
-    Route::new("/api/todos", || get(list)),
-    Route::new("/api/todos/save", || post(save)),
+    Route::new("/api/example/cursor", Timeout::Normal, || get(cursor)),
+    Route::new("/api/example/receipt", Timeout::Normal, || post(receive)).body_limit(4096),
+    Route::new("/api/example/stream", Timeout::Stream, || get(stream)),
 ];
+
+async fn cursor(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+) -> Result<Response, ApiError> {
+    let cursor = state.store()?.read(&ctx).await?.cursor().await?;
+    Ok(legacy(LegacyResponse {
+        status: 200,
+        body: serde_json::json!({"cursor":cursor.0}),
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct Delivery {
+    event: String,
+    receipt: String,
+}
+
+async fn receive(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    input: LegacyJson<Delivery>,
+) -> Result<Response, ApiError> {
+    let source = state.service::<Source>()?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    let delivery = input.value;
+    let old = tx
+        .accept_delivery(
+            source.0,
+            &delivery.event,
+            RequestHash::of(&input.raw),
+            &delivery.receipt,
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(legacy(LegacyResponse {
+        status: 200,
+        body: serde_json::json!({"receipt":old.unwrap_or(delivery.receipt)}),
+    }))
+}
+
+async fn stream(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(connection): Required<StreamContext>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    http::websocket(upgrade, connection.clone(), move |socket| {
+        Box::pin(async move {
+            while let Some(Ok(message)) = socket.recv().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+                if !matches!(message, Message::Text(_)) {
+                    continue;
+                }
+                let call = connection.operation();
+                let read = async { state.store()?.read(&ctx).await?.cursor().await };
+                let Ok(Ok(cursor)) = tokio::time::timeout_at(call.deadline, read).await else {
+                    break;
+                };
+                let reply = Message::Text(cursor.0.to_string().into());
+                if !matches!(
+                    tokio::time::timeout_at(call.deadline, socket.send(reply)).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        })
+    })
+}
+
+pub const JOBS: &[jobs::Job] = &[jobs::Job {
+    name: "example.recover_effects",
+    owner: jobs::Owner::Workspace,
+    schedule: jobs::Schedule::Every(Duration::from_secs(30)),
+    stop: jobs::Stop::Cancel,
+    run: |run| {
+        Box::pin(async move {
+            let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+            tx.recover_effects().await?;
+            tx.notify_on_commit(match run.phase {
+                jobs::Phase::Recover => "recovered",
+                jobs::Phase::Tick => "scanned",
+            });
+            tx.commit().await?;
+            Ok(None)
+        })
+    },
+}];
 ```
 
-- 未标注的路由先鉴权，非 GET/HEAD/OPTIONS 还要先得到有效写权。用 `.write()` 标记也需要写权的读方法。公开路由必须单独调用 `.public()`，不能和私有方法放在同一个声明。Webhook 仍需验签。
-- 参考 `core-service/src/domains/todos/mod.rs`。通过 `State(state): State<WorkspaceState>`、`Extension(ctx): Extension<WorkspaceContext>`、`Extension(fence): Extension<WriteFence>`、`Extension(call): Extension<Call>` 按需提取。处理器调用 `state.store()?.read(&ctx).await?` 或 `write(&ctx, &fence)`。D10 按旧版校验 local-owner，单次查询投影附件、日志、任务与遗忘，按上海日期补空日期。返回 `legacy(...)` 或 `ApiError`。
-- 仓库只在 core-store 内对 `PgTx<M: Send>` 添加读方法，对 `PgWrite` 添加写方法。查询用 `&mut *self.sql`，显式绑定 `self.context().wid()`。SQLx 错误经 `postgres::db_error` 脱敏。跨域传同一个 `&mut PgWrite`，由最外层依次 reserve_input、调用各域、complete_input、append_event（触发器已写则只读 cursor）、enqueue、commit、ACK。事务内不等网络。
+### 每条路由的策略
+
+- `Route::new(path, timeout, methods)` 默认鉴权，非 GET/HEAD/OPTIONS 还需写权。`.write()` 让读方法也领取写权，`.authenticate_only()` 适用于已鉴权且不在本地写入的代理。`.public()` 明确跳过鉴权，独立声明，禁止混入私有方法。以正文为凭据的公开入口仍须在域内完成校验。
+- `Timeout::Normal` 首响应 90 秒，`Long` 330 秒（给 300 秒上游操作留余量），`Upload` 600 秒。这三类从 `Required<Call>` 取期限。`Stream` 限握手或首响应 90 秒，只注入 `Required<StreamContext>`。SSE 和 WS 循环内每次复验都重新调用 `connection.operation()` 得到 5 秒的 `Call`。停机或流关闭取消挂起操作，SSE 自动结束，WS 发送 Close，15 秒未排空则警告后正常退出。
+- 鉴权和跨站检查先于读体。旧版检查 JSON 类型的写接口显式加 `.csrf(http::Csrf::Json("无效的账号请求"))`，只拒绝跨站的接口用 `.csrf(http::Csrf::SameSite("无效的跨站请求"))`。按原接口填写 403 文案，英文通用错误可传空串。`LegacyJson<T>` 忽略 Content-Type，只接受 JSON 对象，保留 `value` 和 `raw`。Vault 的可选正文用 `VaultJson<T>`，空白按 `{}` 处理。路径和查询使用 `LegacyPath<T>`、`LegacyQuery<T>`。JSON 类型和 SSE 类型按媒体类型做 ASCII 大小写无关的比较，允许带参数。原始正文用 `BoundedBody`，先核对监视器或凭据，再 `body.read().await?`。GitHub 用原始字节验签。
+- 流式上传可用 `let mut chunks = body.into_stream()?;`，引入 `futures_util::StreamExt`，循环读取 `chunks.next().await`，每块通过 `chunk?` 取得字节并写入暂存目标。创建流时先检查 Content-Length，读每块时仍检查累计大小，超限走该路由的 TooLarge 错误。出错须丢弃暂存内容，完整读完、验证后才确认。
+- `.body_limit(字节数)` 默认 256000，分块和原始流同样受限。`.errors(fn(CoreError) -> Response)` 默认 `http::errors::api`，可传本域函数。处理器用 `Result<Response, ApiError>` 和 `?`，显式响应（含纯文本）原样保留。`CoreError::InputMismatch` 返回 400，`Conflict` 返回 409。`CoreError::Cli { code, message }` 允许设备文案或空串，动态文案用 `.into()`，禁止传入诊断或凭据。JSON 语法错误和非对象走 MalformedBody，合法对象的字段类型或缺失错误走 Invalid，CLI 响应保留 invalid 码。下载、Range、代理流即使带 Content-Length 或精确长度提示也受取消管理，保留原长度头、size_hint 和 trailer。客户端断开取消上游调用。停机和撤权时 SSE 正常结束以便重连，其他流返回连接中断错误，防止客户端把截断内容视为完整下载。
+
+| 旧接口 | 上限（字节） | `http::errors` 中的函数 |
+|---|---:|---|
+| 普通 / Bot 输入、会话输入、话题输入 | 256000 | `api`、`conversation_input`、`topic_input` |
+| 附件归档、群上传 / 附件 / 飞书贴纸导入 | 8390656、36000000 | `api` |
+| Bot 头像、飞书贴纸创建 | 15000000 | `image_upload` |
+| Vault | 64000 | `vault` |
+| CLI 操作、图片读取 | 256000 | `cli`、`cli_image` |
+| CLI 附件、媒体上传 | 8388608、26214400 | `cli_attachment`、`cli_media_upload` |
+| GitHub Webhook | 256000 | `github`，失败统一返回 `accepted: false` 和 `reason` |
+
+### 事务和任务
+
+- 仓库只在 core-store 内对 `PgTx<M: Send>` 添加读方法，对 `PgWrite` 添加写方法。查询用 `self.connection()`，显式绑定 `self.context().wid()`。SQLx 错误经 `postgres::db_error` 脱敏。跨域传同一个 `&mut PgWrite`，由最外层依次 reserve_input、调用各域、complete_input、append_event（已有触发器时省略）、enqueue、commit、ACK。事务内不等网络。
 - `tx.notify_on_commit("todos")` 在提交成功后唤醒 `state.store()?.subscribe()` 的本进程订阅者。按 wid 过滤，通知丢失或滞后时重读数据库。跨进程副作用靠带稳定键的 outbox 和回执恢复。
-- 每域可声明 `&[http::jobs::Job]`，控制器用受信任务授权调用 `jobs::start(&state, &ctx, jobs)` 并持有返回的 JoinSet。写明 Owner、Every 或 Due、取消或限时排空。回调先执行 Recover 核对未决意图，再执行 Tick。Due 每次返回下一唤醒时间。控制器每 5 秒调用 `PgStore::renew`，失去本机授权或续约失败须取消 Permit 与流。每个任务在启动、唤醒和运行期间校验写权，不能派生无人监管的工作。
-- 90 秒只限制首响应。SSE 自动在停机时结束，WebSocket 用 `http::websocket(upgrade, call, drain, |socket| Box::pin(...))`，从 `Extension<http::Drain>` 取 drain，在关闭时发送 Close 并等待升级任务退出。长流内按会话重新授权，使用独立的操作期限。
 
 ## PostgreSQL 17
 
@@ -54,9 +212,13 @@ pub const ROUTES: &[Route] = &[
 
 运维预建互不继承、无所有权或额外授权的登录名，登记 workspace 与 authority。迁移所有者调用 `SELECT control.provision($1,$2,$3)`，三个参数依次为 wid、登录名、用途。每个登录名只能绑定一个 wid 和用途。runtime 读写业务表，shadow 只读，import 只在 IMPORTING 阶段装载，edge 仅访问公共控制面。G 使用独立公共资源 wid，路由中的 target_wid 不授予业务访问权。新表执行 `control.protect` 和 `control.guard`，再重跑 provision。切换记录、进程存活通道与角色创建由运维控制器维护。不得把高权连接传给应用。激活 W 前必须装入 app.sync_head，恢复源游标、隐私代次和修订号。
 
-锁顺序为公共资源 → 当前区 authority → 收据键 → 业务行和发件箱 → sync_head。相同层多个键按稳定顺序。读取用 REPEATABLE READ READ ONLY，写入先用事务局部 set_config 绑定 wid、切换号、双代次和实例，持有 authority 的 FOR SHARE 到提交。首笔业务写独占该行以登记 first_write_at，接管、续约、冻结也锁同一行。所有 DML 触发器复查数据库租期，提交前再查一次。取消时 SQLx Transaction 回滚，事务设置随之失效。触发器可能提前取得 sync_head，跨表变更须先锁完参与行。不要根据外部时间或序列号推断提交顺序。
+锁顺序为公共资源 → authority → 收据键 → 业务行和发件箱 → sync_head。读取用 REPEATABLE READ READ ONLY，写事务设置 2 秒 transaction_timeout。接管、冻结（control.freeze）和改变切换代次先在 authority 取 FOR UPDATE，等旧写事务结束后复核。写者首次登记前直接取 FOR NO KEY UPDATE，稳态持 FOR SHARE，首笔实际变更才登记 first_write_at。租约期限在 control.lease，续约只在 authority 取 KEY SHARE 并更新独立租约行。控制器禁止绕过此顺序直接换代。写权按语句核对，RLS 和 wid 不可变规则保护每行。PgTx 的领域仓库调用 self.connection()，只有最外层 WriteTx::commit 消费事务。
 
-用 `accept_delivery` 去重外部请求。发件箱在原事务内 enqueue，消费者按 kind 执行 claim_due 并提交，随后 sending 并提交，最后才在事务外调用网络，回写 finish 需原 attempt、代次、状态和有效期限。接管时自动恢复旧代次，定时调用 recover_effects 清理过期领取。claimed 可回 ready，sending 只能进入 unknown 等待核对，禁止按失败自动重发。
+G、W 用 http::supervise 包住服务，配置存储后启动领取一次，5 秒续约，200 毫秒检查墙钟和单调时钟。单次续约最多等待 2 秒，超时或连接池繁忙在剩余租期内继续重试，每次返回后复查墙钟和单调时钟。续约明确返回 StaleFence 或 Forbidden、撤权、墙钟倒退或超过 15 秒不能续约时取消 Permit 并停止任务、SSE、WS，排空后错误退出，由 launchd 换新 boot。validate 是只读检查。已领取的进程在中间件发放本地 fence，实际业务事务仍要验证 PG 写权。
+
+`append_event` 返回 `Result<()>`，只登记意图，最终游标从 commit().await?.cursor 获取。直接 DML 同样由延迟约束触发器处理。显式事件保持登记顺序，state 每事务最多一条，排在末尾。一次提交的隐私变化共享一个新的 privacy_epoch，撤回自动带上生效后的代次与 state 游标。业务代码不能提前执行 SET CONSTRAINTS 或手动写 sync_head。
+
+发件箱 enqueue 与业务写同事务。claim_due 和 sending 分别提交后才发出请求。sending_for 用 Duration 按调用类型覆盖默认 120 秒。finish 接受同代同 attempt 仍为 sending 的迟到回执，只有明确未执行才传 Outcome::RetryNotExecuted，按 1、2、4、8 秒退避，第 5 次失败终止。接管与 recover_effects 将未发出的 claimed 退回 ready，sending 变 unknown。unknown_attempt 查询待核对的尝试号，用 reconcile 传入原键、尝试号、操作者、证据引用和 Decision::ConfirmedSent 或 ConfirmedNotExecuted { retry }。无结论时保持 unknown。控制表 effect_decision 记下裁决。
 
 ### 领域触发器
 
@@ -74,21 +236,69 @@ CREATE TRIGGER example_removed AFTER DELETE ON app.message
   FOR EACH ROW EXECUTE FUNCTION app.removed_event('agent');
 ```
 
-state_event 在事务内锁定 sync_head、递增 revision 和游标并写无正文事件。removed_event 参数为 agent 或 group，写一条状态事件及对应 OLD.id。软删除、遗忘和替换用 WHEN 按旧条件拆分，与普通状态事件互斥。privacy_event 只增隐私代次，追加表可用 immutable。UPDATE OF 与值变更的语义不同。导入时仅经 `app.importing(wid)` 验证的批次可跳过派生行为。197 个永久规则和 10 个临时规则由各域按技术方案 §3 分别登记，预览修订、草稿失效、派活复查、任务终结等依赖域语义的规则由对应域实现，不能用通用状态事件替代。
+state_event、privacy_event 和 removed_event 在事务末合并，removed_event 参数为 agent 或 group。行触发器按旧语义设置 WHEN，整条语句只需一个变化标记时可参考 preferences_insert 传递 changed 过渡表。UPDATE OF 与值变更的语义不同。导入时仅经 `app.importing(wid)` 验证的批次可跳过派生行为。197 个永久规则和 10 个临时规则由各域按技术方案 §3 分别登记，预览修订、草稿失效、派活复查、任务终结等依赖域语义的规则由对应域实现，不能用通用状态事件替代。
+
+### 提交事件与对账
+
+下例使用同一笔 PgWrite 登记显式事件并提交。已有状态触发器的操作直接提交即可。对账需要传入核对过的证据引用，不要将原始回包写入审计。
+
+```rust
+use core_store::{WriteTx, events::{Change, Cursor, EffectKey}, postgres::{Decision, PgWrite}};
+
+pub async fn commit_change(mut tx: PgWrite, change: Change) -> core_domain::Result<Cursor> {
+    tx.append_event(change).await?;
+    Ok(tx.commit().await?.cursor)
+}
+
+pub async fn confirm_sent(
+    mut tx: PgWrite, key: &EffectKey, actor: &str, evidence: &str, receipt: &str,
+) -> core_domain::Result<()> {
+    let attempt = tx.unknown_attempt(key).await?.ok_or(core_domain::CoreError::Conflict)?;
+    tx.reconcile(key, attempt, actor, evidence, Decision::ConfirmedSent(receipt)).await?;
+    tx.commit().await?;
+    Ok(())
+}
+```
 
 ## 导入与核对
 
-完整样例见 `core-admin/src/import/preferences.rs`。在本域 mapping 下声明 `&[Mapping]`，提供来源和目标表名、按 SQLite 主键顺序列出的 keys、包含每个源列的 columns、可选 sequence 和逐行 validate。列用 `Column::new` 指定类型，可覆盖 target、nullable、convert。整数对应 bigint，布尔只收 0/1。密文用 Ciphertext，必须提供 Secrets 且禁止转换。目标表由框架注入 wid，冲突键为 wid 加映射后的主键。
+域内声明 `&[Mapping]`，按源库将各域切片拼在一起。以下示例适用于仅含偏好表和 schema_migrations 的独立副本。其余类型、拆分和合并见 `crates/core-admin/src/import/tests.rs` 的 TYPES 与 OTHERS。
 
 ```rust
-let plan = Plan { wid, version: "v1", chunk_size: 512, secrets: None, seal: false };
-let copies = [Snapshot { path, tables: preferences::TABLES }];
-let report = plan.run(&import_pool, &copies, |_| true).await?;
+use core_admin::import::{Column, Disposition, Error, Kind, Mapping, Plan, Report, Snapshot, Value};
+
+pub const PREFS: &[Mapping] = &[Mapping {
+    validate: |row| match (row.get("key")?, row.get("version")?, row.get("value_json")?) {
+        (Value::Text(k), Value::Integer(1..), Value::Text(s))
+            if !k.is_empty() && serde_json::from_str::<serde_json::Value>(s).is_ok() => Ok(()),
+        _ => Err(Error::Invalid),
+    },
+    ..Mapping::copy("user_preferences", "app.user_preferences", &["key"], &[
+        Column::new("key", Kind::Text),
+        Column::new("value_json", Kind::Text),
+        Column::new("version", Kind::Integer),
+        Column::new("updated_at", Kind::Integer),
+    ])
+}];
+
+pub async fn load(
+    pool: &sqlx::PgPool, wid: uuid::Uuid, path: &std::path::Path,
+) -> core_admin::import::Result<Report> {
+    let metadata: &[Mapping] = &[Mapping::omit("schema_migrations", Disposition::Skip)];
+    let tables = [PREFS, metadata].concat();
+    let files = [Snapshot { path, tables: &tables }];
+    let plan = Plan { wid, version: "v1", chunk_size: 512, secrets: None, seal: false };
+    plan.run(pool, &files, |_| true).await
+}
 ```
 
-- 只用冻结的 SQLite Backup API 独立副本。core.db 与 runtime.db 可按依赖顺序放进同一批。每个名字只能出现一次，当前内核按单表映射，未声明的表、虚表影子表、漏列、没有稳定主键或未合并 WAL 都阻断。域特有拆分、重建及非数据库文件清点须另行完成。
-- 先核验 integrity_check、foreign_key_check 及模式，再按复合主键流式分页。COPY 到事务私有临时表后按区 INSERT SELECT。检查点与正式行原子提交。源值与目标反读值按类型、长度、NULL 标记各算 SHA-256，目标与转换结果逐块比对。逐表核对行数、外键孤儿、最大序号与 sqlite_sequence 高水位，next_seq 保存在 control.import_watermark。
-- 进度回调返回 false 可在块边界中断。相同 wid、快照摘要、版本和块大小重跑时复查旧块，无需重写业务行。变更转换或校验时升级版本。导入只能在尚未激活的工作区进行，脏批由运维重建。完成全部域核对后用相同计划设 seal=true，封存后禁止重跑。Report 仅有批号、表数、块数、核对数、增加数与封存标志。
+- 只读冻结的 SQLite Backup API 副本。规范化父目录后拒绝末段链接、非常规文件和带 `-wal` 或 `-journal` 的快照。先检查完整性、源外键和列清单。SQLite 内部表由内核处理，sqlite_sequence 参与序号水位核验。其他表缺任何一张都会失败。
+- Copy 是默认处置。FTS 虚表及每张影子表逐个用 `Mapping::omit(name, Disposition::Rebuild)` 登记，实际重建由对应域完成。Skip 明确排除。Archive 必须提供真实归档目标和列映射。Split 为同一源表声明多项映射，Merge 为多个来源声明同一目标，均用 `Mapping { disposition: …, ..Mapping::copy(…) }` 设置。合并必须通过源键或派生列避免目标主键碰撞。
+- keys 按 SQLite 主键顺序，确实无主键时使用 `&["rowid"]` 并映射或显式忽略 rowid。逐列声明 source、target、nullable 和 convert，`ignored` 列出省略的源列，`defaults` 声明由 PG 默认值补齐的目标列。filter 和 `Column::derived` 用原始源列名取值，validate 按转换后的目标列名取值。空键、重复键、无效 UTF-8、文本 NUL、非有限数均阻断。
+- Integer 默认限制 JS 安全范围，InternalI64 仅供内部计数，Int4 校验 32 位范围。Boolean 只收 0/1，Jsonb 接收 JSON 文本，Uuid 接收 UUID 字符串，Timestamptz 接收 Unix 毫秒或 RFC3339，TextArray 接收 JSON 字符串数组。Ciphertext 禁止转换，空表或全 NULL 仍须配置 Secrets。根钥、派生密钥及解密缓冲区使用 zeroize 清理。
+- 目标默认 app，也可指定 control 公共业务表。只向当前 IMPORTING 区开放公共导入，写入还要匹配未封存批次。框架注入 wid，按 PG 实际主键反读，支持仅含 wid 的头表。首次块不忽略冲突，按类型、长度和 NULL 计算摘要校验。报告的 mappings 逐项列出快照编号、来源、去向、处置、忽略列、默认列、扫描行数和过滤行数，不含数据内容。
+- 普通表按依赖顺序导入，每页与检查点原子提交。遇到第一个带可延迟外键的目标后，将该表和余下表放进同一事务，允许跨块和跨表前向引用。全部装入后按目标合计行数、核对孤儿、最大序号和水位，最终检查延迟约束并提交。导入事务上限 300 秒。已提交的普通块支持断点重跑，延迟组失败则整组重做。
+- 批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换或校验规则时升级版本。相同计划重跑复查已提交块，核验完成才用 `seal=true` 封存。脏批由运维清理重建。
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
 

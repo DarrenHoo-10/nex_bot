@@ -14,12 +14,16 @@ core-store = { path = "../core-store" }
 core-runner = { path = "../core-runner" }
 axum.workspace = true
 futures-util.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

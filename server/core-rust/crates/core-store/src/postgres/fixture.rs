@@ -11,6 +11,8 @@ pub struct Database {
     pub cut: Uuid,
     pub runtime: PgPool,
     pub edge: PgPool,
+    pub shadow: PgPool,
+    pub single: PgPool,
     pub other: PgStore,
     pub import: PgPool,
     pub permit: Permit,
@@ -28,20 +30,39 @@ impl Database {
             .await
             .expect("store")
     }
+    pub async fn shadow_store(&self) -> PgStore {
+        PgStore::from_pool(self.shadow.clone(), self.permit.clone())
+            .await
+            .expect("shadow")
+    }
+    pub async fn single_store(&self) -> PgStore {
+        PgStore::from_pool(self.single.clone(), self.permit.clone())
+            .await
+            .expect("single")
+    }
+    pub async fn fresh_store(&self) -> PgStore {
+        PgStore::from_pool(
+            self.runtime.clone(),
+            Permit {
+                revoked: CancellationToken::new(),
+                ..self.permit.clone()
+            },
+        )
+        .await
+        .expect("fresh")
+    }
     pub async fn edge_store(&self) -> PgStore {
         PgStore::from_pool(self.edge.clone(), self.permit.clone())
             .await
             .expect("edge")
     }
     pub async fn phase(&self, value: &str) {
-        sqlx::query(
-            "UPDATE control.authority SET phase=$1,owner_boot=NULL,lease_until=NULL WHERE wid=$2",
-        )
-        .bind(value)
-        .bind(self.wid)
-        .execute(&self.admin)
-        .await
-        .expect("phase");
+        sqlx::query("UPDATE control.authority SET phase=$1,owner_boot=NULL WHERE wid=$2")
+            .bind(value)
+            .bind(self.wid)
+            .execute(&self.admin)
+            .await
+            .expect("phase");
     }
     pub async fn seed(
         &self,
@@ -52,7 +73,7 @@ impl Database {
     ) {
         let mut tx = store.write(ctx, fence).await.expect("seed write");
         tx.sql.execute(sql).await.expect("seed SQL");
-        tx.sql.commit().await.expect("seed commit");
+        crate::WriteTx::commit(tx).await.expect("seed commit");
     }
 }
 
@@ -89,7 +110,7 @@ async fn as_role(
         .expect("provision");
     let sql = format!("SET SESSION AUTHORIZATION {name}");
     PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(if name.ends_with("_single") { 1 } else { 5 })
         .after_connect(move |conn, _| {
             let sql = sql.clone();
             Box::pin(async move {
@@ -97,9 +118,9 @@ async fn as_role(
                 Ok(())
             })
         })
-        .connect_with(options)
-        .await
-        .expect("test login")
+        // A case only needs a subset of roles. Avoid holding unused server
+        // connections for every isolated database during parallel tests.
+        .connect_lazy_with(options)
 }
 
 pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
@@ -132,7 +153,11 @@ pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
     let opts = base.database(&name);
     let second = format!("{name}_second");
     let edge = format!("{name}_edge");
+    let shadow = format!("{name}_shadow");
+    let single = format!("{name}_single");
     let roles = [
+        shadow.clone(),
+        single.clone(),
         runtime.clone(),
         import.clone(),
         second.clone(),
@@ -168,6 +193,8 @@ pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
         let runtime = as_role(&admin, opts.clone(), wid, &runtime, "runtime").await;
         let second = as_role(&admin, opts.clone(), other_wid, &second, "runtime").await;
         let edge = as_role(&admin, opts.clone(), wid, &edge, "edge").await;
+        let shadow = as_role(&admin, opts.clone(), wid, &shadow, "shadow").await;
+        let single = as_role(&admin, opts.clone(), wid, &single, "runtime").await;
         let import = as_role(&admin, opts, wid, &import, "import").await;
         let permit = Permit {
             wid,
@@ -189,6 +216,8 @@ pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
             wid,
             cut,
             runtime,
+            shadow,
+            single,
             import,
             permit,
             edge,
