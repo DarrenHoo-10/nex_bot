@@ -189,3 +189,11 @@ impl<M> PgTx<M> {
  .fetch_all(self.connection()).await.map_err(db_error)
     }
 }
+impl<M> PgTx<M> {
+    pub async fn cli_paused(&mut self) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_,bool>("SELECT coalesce((settings_json::jsonb->>'paused')::boolean,false) FROM app.cli_agent_supervision WHERE wid=app.current_wid() AND scope='__pause__'").fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(false))
+    }
+    pub async fn cli_live_queues(&mut self) -> Result<Vec<String>> {
+        sqlx::query_scalar("SELECT w.id FROM app.cli_agent_workbench w LEFT JOIN app.cli_agent_queue_state q ON w.wid=q.wid AND w.id=q.workbench_id WHERE w.wid=app.current_wid() AND w.deleted_at IS NULL AND (q.paused=1 OR EXISTS (SELECT 1 FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND o.status NOT IN ('confirmed','withdrawn'))) ORDER BY w.id LIMIT 500").fetch_all(self.connection()).await.map_err(db_error)
+    }
+}
