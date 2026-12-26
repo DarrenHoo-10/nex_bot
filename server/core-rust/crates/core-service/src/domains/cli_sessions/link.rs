@@ -273,6 +273,7 @@ impl Hub {
                 let removes = tx.cli_directory(d, v).await?;
                 let accepted = tx.cli_visible_upserts(d, v).await?;
                 let orphans = if v["full"] == true {
+                    tx.cli_reconcile_changes(d, socket, &self.0.cipher).await?;
                     tx.cli_close_orphans(d).await?
                 } else {
                     vec![]
@@ -349,6 +350,9 @@ impl Hub {
                     let mut tx = self.write(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     tx.cli_missing(d, &p.missing).await?;
+                    if next.directory && !p.missing.is_empty() {
+                        tx.cli_reconcile_changes(d, socket, &self.0.cipher).await?;
+                    }
                     if !self.current(d, socket) {
                         return Ok(());
                     }

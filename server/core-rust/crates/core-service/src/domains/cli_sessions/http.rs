@@ -711,7 +711,9 @@ impl Hub {
                 tx.commit().await?;
                 if let Some(k) = changed {
                     let _ = self.publish_queue(&k).await;
-                    if matches!(path, "queue/resume" | "queue/withdraw") {
+                    if matches!(path, "queue/resume" | "queue/withdraw")
+                        && b.get("closeUnknownOpId").is_none()
+                    {
                         let _ = self.pump(&k).await;
                     }
                 }

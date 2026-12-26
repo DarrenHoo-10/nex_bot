@@ -242,6 +242,7 @@ impl PgWrite {
         }
         for k in [
             "ref",
+            "archived",
             "forkFrom",
             "id",
             "engine",

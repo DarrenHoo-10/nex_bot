@@ -1191,3 +1191,6 @@ async fn full_outbound_channel_unwinds_supervision_before_admission() {
         assert!(tx.cli_eligible("d:pi:test",1).await.unwrap());
     }).await;
 }
+
+#[path = "link_review.rs"]
+mod review;

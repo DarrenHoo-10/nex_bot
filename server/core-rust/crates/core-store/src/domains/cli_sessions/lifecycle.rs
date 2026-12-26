@@ -231,6 +231,18 @@ impl PgWrite {
         self.cli_reap_settled_changes().await
     }
     pub(super) async fn cli_reap_settled_changes(&mut self) -> Result<()> {
+        // Before 0740 switches used the guard's own source. Lifecycle
+        // operations used one derived source per native session.
+        sqlx::query("UPDATE app.cli_board_changes b SET sources=ARRAY(
+            SELECT r.source_key FROM app.cli_op_receipts r
+            JOIN app.cli_agent_ops o ON (o.wid,o.id)=(r.wid,r.op_id)
+            JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(b.wid,b.workbench_id)
+            WHERE r.wid=b.wid AND (r.reply IS NULL OR o.status IN ('sent','unknown'))
+            AND (r.source_key=b.source OR (r.source_key LIKE 'lifecycle:%' AND
+                (o.session_key=w.session_key OR EXISTS(SELECT FROM app.cli_agent_workbench_segments g
+                WHERE g.wid=w.wid AND g.workbench_id=w.id AND g.session_key=o.session_key)))))
+            WHERE b.wid=app.current_wid() AND b.producer IS NULL AND b.sources IS NULL")
+            .execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("DELETE FROM app.cli_board_changes b WHERE b.wid=app.current_wid()
             AND b.producer IS NULL AND b.sources IS NOT NULL
             AND NOT EXISTS (SELECT FROM app.cli_op_receipts r JOIN app.cli_agent_ops o ON (o.wid,o.id)=(r.wid,r.op_id)
