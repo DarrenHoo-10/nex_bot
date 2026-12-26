@@ -192,10 +192,16 @@ async fn single_deletion_with_large_copy_graph_and_concurrent_repeat() {
 }
 
 fn assert_indexed_events(plan: &Value) {
-    if plan["Relation Name"] == "session_event"
-        && plan["Actual Loops"].as_f64().unwrap_or_default() > 0.0
+    if matches!(
+        plan["Relation Name"].as_str(),
+        Some("session_event" | "chat_provenance")
+    ) && plan["Actual Loops"].as_f64().unwrap_or_default() > 0.0
     {
-        assert_ne!(plan["Node Type"], "Seq Scan", "session_event was scanned");
+        assert_ne!(
+            plan["Node Type"], "Seq Scan",
+            "{} was scanned",
+            plan["Relation Name"]
+        );
         let read = plan["Actual Rows"].as_f64().unwrap_or_default()
             + plan["Rows Removed by Filter"].as_f64().unwrap_or_default();
         assert!(read < 50.0, "unbounded session lookup {read}");
@@ -214,6 +220,11 @@ async fn ten_thousand_events_withdraw_one_using_indexes() {
         let first=send(&store,&c,&f,submission("origin","SECRET",None)).await.unwrap();
         let conv=&first.conversation_id;
         let mid=&first.message_id;
+        let task=first.task_id.as_ref().unwrap();
+        // Include a full provenance table so the plan checks the task lookup,
+        // not just the source reference. Only the first event belongs to task.
+        db.seed(&store,&c,&f,&format!("INSERT INTO app.tasks(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,status,created_at,deadline_at,ended_at)
+            VALUES(app.current_wid(),'retained','personal','fixture','b','{conv}','succeeded',100,102,101)")).await;
         for n in 0..100{
             if n%5==0 {store.renew(&c,&f).await.unwrap();}
             if n==10 || n==50 {
@@ -231,6 +242,9 @@ async fn ten_thousand_events_withdraw_one_using_indexes() {
               FROM generate_series({start},{end}) i;
               INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids)
                 SELECT app.current_wid(),'{conv}',i,'e'||i,'mock','{{}}' FROM generate_series({start},{end}) i;
+              INSERT INTO app.chat_provenance(wid,conversation_id,event_id,task_id)
+                SELECT app.current_wid(),'{conv}','e'||i,CASE WHEN i=1 THEN '{task}' ELSE 'retained' END
+                FROM generate_series({start},{end}) i;
             "#,end=start+99)).await;
         }
         db.seed(&store,&c,&f,"UPDATE app.session_branch SET head_id='e10000'").await;
@@ -259,6 +273,7 @@ async fn ten_thousand_events_withdraw_one_using_indexes() {
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(state,(9999,2,2));
         assert!(indexes.iter().any(|i|matches!(*i,"chat_source_ref"|"session_origin")));
+        assert!(indexes.contains(&"chat_evidence"));
         assert_indexed_events(root);
     }).await;
 }
