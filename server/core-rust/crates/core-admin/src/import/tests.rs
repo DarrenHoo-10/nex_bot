@@ -36,6 +36,37 @@ pub(super) const PREFS:&str="CREATE TABLE user_preferences(key TEXT PRIMARY KEY,
  INSERT INTO user_preferences VALUES('a','{ \"test\":true }',1,100),('b','[]',2,200),('c','null',3,300);";
 
 #[test]
+fn workspace_preferences_and_identity_prompt_share_one_source() {
+    let copy = CopyDb::new(&format!(
+        "{PREFS} INSERT INTO user_preferences VALUES('user.nickname.onboarding','true',1,400);"
+    ));
+    let mapping = |domain| {
+        catalog::DOMAINS
+            .iter()
+            .filter(|(d, _)| *d == domain)
+            .flat_map(|(_, tables)| tables.iter())
+            .find(|m| m.source == "user_preferences")
+            .copied()
+            .unwrap()
+    };
+    let maps = [mapping("D02"), mapping("D10")];
+    let db = source::Source::open(&copy.0, &maps).expect("both projections must declare a split");
+    let identity = db.page(&maps[0], &[], 10, None).unwrap();
+    let workspace = db.page(&maps[1], &[], 10, None).unwrap();
+    assert_eq!(identity.rows.len(), 1);
+    assert_eq!(
+        identity.rows[0][0],
+        Value::Text("user.nickname.onboarding".into())
+    );
+    assert_eq!(workspace.rows.len(), 4);
+    assert!(workspace.rows.contains(&identity.rows[0]));
+    assert_eq!(
+        workspace.rows[0][1],
+        Value::Text(r#"{ "test":true }"#.into())
+    );
+}
+
+#[test]
 fn undeclared_table_or_damaged_values_are_rejected() {
     let unknown = CopyDb::new(&format!("{PREFS} CREATE TABLE search_extra(id TEXT);"));
     assert!(matches!(

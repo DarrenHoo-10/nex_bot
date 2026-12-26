@@ -2,6 +2,9 @@
 //! whitespace and duplicate keys, while checking that it parses.
 use super::*;
 pub const TABLES: &[Mapping] = &[Mapping {
+    // D02 also projects the nickname prompt to control.user_preferences.
+    // The workspace still receives every row, with the original JSON text.
+    disposition: Disposition::Split,
     validate: |row| match (row.get("key")?, row.get("value_json")?, row.get("version")?) {
         (Value::Text(key), Value::Text(json), Value::Integer(version))
             if !key.is_empty()
