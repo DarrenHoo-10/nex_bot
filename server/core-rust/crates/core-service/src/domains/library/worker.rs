@@ -792,6 +792,7 @@ async fn organize(
                     });
                 }
             }
+            flight.confirm(at);
             flight.result_hash = digest;
             if flight.offset < changes.len() {
                 tx.library_save_flight(Some(&c.key), &flight).await?;

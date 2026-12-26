@@ -242,6 +242,7 @@ pub(super) async fn regroup(
         tx.library_defer_sort(&mut flight, at).await?;
         return Ok(false);
     }
+    flight.confirm(at);
     flight.result_hash = digest;
     // Preserve the numbered items across edits, reordering and prior batches.
     // Ignore moved, deleted and manually changed pages rather than renumbering.

@@ -216,6 +216,9 @@ pub struct Flight {
     pub last: bool,
     pub unknown: bool,
     pub polls: u32,
+    /// First confirmed reply, independent of the D22 delivery clock.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmed_at: Option<i64>,
     pub next_at: i64,
     /// Stable original key for a detached range, including model fallback.
     pub range_key: String,
@@ -244,10 +247,19 @@ impl Flight {
         }
         Ok(())
     }
+    pub fn confirm(&mut self, at: i64) {
+        if self.confirmed_at.is_none() {
+            self.confirmed_at = Some(at);
+            self.polls = 0;
+        }
+        self.unknown = false;
+        self.next_at = 0;
+    }
     /// Allow other projects to run while a confirmed result waits for
     /// local locks. A local conflict cannot turn a receipt into a failure.
     pub fn retry_later(&mut self, at: i64) {
-        let deadline = self.started.saturating_add(1_800_000);
+        self.confirm(at);
+        let deadline = self.confirmed_at.unwrap_or(at).saturating_add(1_800_000);
         if at >= deadline {
             self.park();
         } else {
@@ -257,11 +269,20 @@ impl Flight {
         }
     }
 
-    /// Core wall clock only. Wait at most five minutes between lookups and
-    /// stop after 30 minutes. A matching receipt or owner close can resume.
+    /// D22 owns gathering, pickup and answer deadlines. Its terminal
+    /// transition wakes this key even after periodic lookups have stopped.
+    /// A confirmed result with a temporarily missing receipt uses its own clock.
     pub fn defer(&mut self, at: i64) {
-        let deadline = self.started.saturating_add(1_800_000);
+        let deadline = match self.confirmed_at {
+            Some(time) => time.saturating_add(1_800_000),
+            None if self.external => i64::MAX,
+            None => self.started.saturating_add(1_800_000),
+        };
         self.unknown = at >= deadline;
+        if self.external && self.confirmed_at.is_none() && self.polls >= 16 {
+            self.next_at = i64::MAX;
+            return;
+        }
         self.next_at = if self.unknown {
             i64::MAX
         } else {

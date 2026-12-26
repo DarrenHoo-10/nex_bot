@@ -35,7 +35,7 @@ async fn unreachable_receipt_does_not_block_another_serial_folder() {
         assert_eq!(covered,123);
         model.unavailable.store(false,Ordering::SeqCst);
         model.error.store(true,Ordering::SeqCst);
-        db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET next_at=0,inflight=jsonb_set(inflight,'{started}','1') WHERE project_key='repo'").await;
+        db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET next_at=0,inflight=jsonb_set(inflight,'{polls}','16') WHERE project_key='repo'").await;
         scheduler(run()).await.unwrap();
         assert_eq!(read().await.unwrap().0,i64::MAX);
         scheduler(run()).await.unwrap();
@@ -211,7 +211,8 @@ async fn compose_and_review_recover_without_resubmission() {
                     assert_eq!(svc.cipher.decrypt_json::<Value>(&cipher).unwrap(), draft);
                 }
                 if pass == 2 {
-                    assert!(flight.unknown);
+                    assert!(!flight.unknown);
+                    assert!(flight.next_at > at && flight.next_at < i64::MAX);
                     assert_eq!(flight.key, saved);
                 }
                 saved = flight.key;
@@ -230,6 +231,27 @@ async fn compose_and_review_recover_without_resubmission() {
         assert_eq!(model.model.load(Ordering::SeqCst), 0);
     })
     .await
+}
+
+#[test]
+fn external_wait_and_confirmed_write_have_independent_clocks() {
+    let mut flight = Flight {
+        external: true,
+        started: 10,
+        ..Default::default()
+    };
+    let late = 42 * 60_000;
+    flight.defer(late);
+    assert!(!flight.unknown);
+    assert_eq!(flight.next_at, late + 30_000);
+    flight.retry_later(late);
+    assert_eq!(flight.next_at, late + 2_000);
+    let mut restored: Flight = serde_json::from_value(json!(flight)).unwrap();
+    restored.retry_later(late + 1_799_999);
+    assert_eq!(restored.next_at, late + 1_800_000);
+    restored.retry_later(late + 1_800_000);
+    assert!(restored.unknown);
+    assert_eq!(restored.next_at, i64::MAX);
 }
 
 #[test]

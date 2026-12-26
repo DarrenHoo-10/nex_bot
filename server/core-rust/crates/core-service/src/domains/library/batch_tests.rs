@@ -51,7 +51,8 @@ async fn twelve_locked_pages_commit_siblings_and_resume_from_the_same_receipt() 
             &store,
             &ctx,
             &fence,
-            "UPDATE app.matter_state SET next_at=0",
+            "UPDATE app.matter_state SET next_at=0,inflight=jsonb_set(inflight,'{started}',
+                to_jsonb((inflight->>'started')::bigint-42*60000))",
         )
         .await;
         let mut first = db.admin.begin().await.unwrap();
@@ -80,6 +81,11 @@ async fn twelve_locked_pages_commit_siblings_and_resume_from_the_same_receipt() 
             assert_eq!((covered, written), (0, count));
             assert_eq!(flight["key"], key);
             assert_eq!(flight["offset"], offset);
+            assert_eq!(flight["unknown"], false);
+            assert!(
+                flight["confirmed_at"].as_i64().unwrap() - flight["started"].as_i64().unwrap()
+                    >= 42 * 60_000
+            );
             assert_eq!(
                 flight["retry_pages"],
                 json!((1..offset.min(13)).collect::<Vec<_>>())
