@@ -317,8 +317,17 @@ impl PgWrite {
             .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO control.identity_effect(wid,id,kind,ref,state,updated_at)
                 SELECT wid,'legacy_hold:'||id,'legacy_hold',json_build_array(ref,id)::text,'ready',$2
-                FROM control.identity_effect WHERE wid=$1 AND kind='delete' AND state IN ('unknown','done')
+                FROM control.identity_effect WHERE wid=$1 AND kind='delete' AND state='unknown'
                 ON CONFLICT DO NOTHING").bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        // A permanently removed destination cannot acknowledge old work.
+        // Retire even paused heads so they cannot hide later entries.
+        sqlx::query("UPDATE control.identity_effect f
+            SET state='done',resolution='target_deleted',paused=false,updated_at=$2
+            WHERE f.wid=$1 AND f.legacy_target IS NOT NULL AND f.state='ready' AND (
+               EXISTS(SELECT FROM control.identity i WHERE i.wid=f.wid AND i.target_wid=f.legacy_target AND i.revoked_at IS NOT NULL)
+               OR EXISTS(SELECT FROM control.identity_effect d WHERE d.wid=f.wid AND d.kind='delete'
+                  AND d.ref=f.legacy_target::text AND d.state='done'))")
+            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("DELETE FROM control.identity_nonce WHERE wid=$1 AND deadline<$2")
             .bind(w)
             .bind(at)

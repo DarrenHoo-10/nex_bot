@@ -254,7 +254,10 @@ impl Gateway {
             "legacy_logout" => {
                 let (wid, id, version): (Uuid, String, u64) =
                     serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;
-                self.allow_legacy(wid).await?;
+                if self.read().await?.legacy_deleted(wid).await? {
+                    return Ok(());
+                }
+                self.admit_legacy(wid).await?;
                 self.bindings
                     .legacy
                     .logout(wid, &Session { id, version }, call)
@@ -263,10 +266,9 @@ impl Gateway {
             "legacy_hold" => {
                 let (wid, id): (Uuid, Uuid) =
                     serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;
-                if !matches!(
-                    self.read().await?.deletion_status(id, wid).await?.as_str(),
-                    "unknown" | "done"
-                ) {
+                if self.read().await?.legacy_deleted(wid).await?
+                    || self.read().await?.deletion_status(id, wid).await? != "unknown"
+                {
                     return Ok(());
                 }
                 self.allow_legacy(wid).await?;
