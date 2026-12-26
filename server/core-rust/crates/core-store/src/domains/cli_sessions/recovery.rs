@@ -74,7 +74,8 @@ impl<M> PgTx<M> {
         JOIN app.cli_agent_sessions s ON q.wid=s.wid AND q.session_key=s.key
         LEFT JOIN app.cli_agent_ops o ON o.wid=q.wid AND o.id=q.op_id AND o.session_key=q.session_key
         LEFT JOIN app.cli_session_attention a ON a.wid=q.wid AND a.session_key=q.session_key
-        WHERE q.wid=app.current_wid() AND q.session_key=$1 AND q.request_id=$2")
+        WHERE q.wid=app.current_wid() AND q.session_key=$1 AND q.request_id=$2
+        AND (q.status<>'withdrawn' OR q.error_code IS DISTINCT FROM 'not_sent')")
         .bind(key).bind(request).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         let b: Value = c.decrypt_json(field(&row, "body")?)?;
         if !actor.starts_with("team:")

@@ -218,6 +218,7 @@ impl<M> PgTx<M> {
         };
         let rows:Vec<(String,String)>=sqlx::query_as("SELECT q.request_id,q.body FROM app.cli_agent_outbox q JOIN app.cli_agent_workbench w ON w.wid=q.wid AND w.id=q.workbench_id
           WHERE q.wid=app.current_wid() AND q.session_key=$1 AND w.deleted_at IS NULL
+            AND (q.status<>'withdrawn' OR q.error_code IS DISTINCT FROM 'not_sent')
             AND ($2::text IS NULL OR q.id=$2)
             AND (q.request_id=$3 OR $4::text IS NOT NULL AND ($2 IS NOT NULL OR q.request_id=$4 OR starts_with(q.request_id,$4||'+')))
           ORDER BY (q.request_id=$3) DESC LIMIT 2")

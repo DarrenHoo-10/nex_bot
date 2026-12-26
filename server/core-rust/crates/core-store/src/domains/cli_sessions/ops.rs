@@ -468,9 +468,32 @@ impl PgWrite {
             let targeted = body["noQueueFallback"] == true
                 || recovery::strict(&row, &body)
                 || body["regenerate"] == true;
-            sqlx::query("UPDATE app.cli_agent_outbox SET status=$2,op_id=NULL,error_code=NULL,version=version+1,updated_at=$3
+            if targeted {
+                // Only the producer that proved pre-admission failure may
+                // release this request. Keep the withdrawn row for history.
+                let entry = field(&row, "id")?;
+                sqlx::query(
+                    "DELETE FROM app.cli_agent_send_requests WHERE wid=app.current_wid()
+                    AND request_id=$1 AND outbox_id=$2",
+                )
+                .bind(field(&row, "request_id")?)
+                .bind(entry)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+                sqlx::query(
+                    "DELETE FROM app.cli_team_deliveries WHERE wid=app.current_wid()
+                    AND op_id=$1 AND outbox_id=$2 AND NOT done",
+                )
+                .bind(id)
+                .bind(entry)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            }
+            sqlx::query("UPDATE app.cli_agent_outbox SET status=$2,op_id=NULL,error_code=$4,version=version+1,updated_at=$3
                 WHERE wid=app.current_wid() AND op_id=$1")
-                .bind(id).bind(if targeted {"withdrawn"} else {"pending"}).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+                .bind(id).bind(if targeted {"withdrawn"} else {"pending"}).bind(now_ms()).bind(targeted.then_some("not_sent")).execute(self.connection()).await.map_err(db_error)?;
             self.cli_withdraw_pending(field(&row, "id")?, wb, c).await?;
             self.cli_clear_pause(wb, false).await?;
         }

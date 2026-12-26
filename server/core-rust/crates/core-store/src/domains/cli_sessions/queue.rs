@@ -117,7 +117,8 @@ impl<M> PgTx<M> {
         Ok(view)
     }
     pub async fn cli_send_receipt(&mut self, key: &str, req: &str, client: &str) -> Result<Value> {
-        let (id,status,version,op):(String,String,i64,Option<String>)=sqlx::query_as("SELECT id,status,version,op_id FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND client_message_id=$3")
+        let (id,status,version,op):(String,String,i64,Option<String>)=sqlx::query_as("SELECT id,status,version,op_id FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND client_message_id=$3
+            AND (status<>'withdrawn' OR error_code IS DISTINCT FROM 'not_sent')")
  .bind(key).bind(req).bind(client).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         let mut v = json!({"messageId":id,"operationId":op,"status":public_status(&status),"version":version,"queued":!matches!(status.as_str(),"sent"|"confirmed")});
         if status == "failed" {

@@ -1828,3 +1828,85 @@ async fn restart_after_stop_success_releases_the_abandoned_owner_not_a_live_one(
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn rejected_targeted_send_reuses_request_only_after_proven_non_admission() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+        let key = "d:pi:sample";
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("running")).await.unwrap();
+        let actor = "team:r:worker";
+        for (req, mut body) in [
+            (
+                "team-steer:retry",
+                json!({"actor":actor,"delivery":"steer","noQueueFallback":true}),
+            ),
+            (
+                "retry-regenerate",
+                json!({"delivery":"send","regenerate":true,"revisesMessageId":"original"}),
+            ),
+        ] {
+            body["text"] = json!("retry me");
+            body["clientMessageId"] = json!(req);
+            body["requestId"] = json!(req);
+            let first = tx.cli_submit(key, &body, &c).await.unwrap();
+            let old = first["messageId"].as_str().unwrap();
+            let op = tx
+                .cli_claim_for(key, socket, Some("rpc"), &c, Some(old))
+                .await
+                .unwrap()
+                .unwrap();
+            let team = json!({"op":"send","id":req,"key":key,"actor":actor});
+            if body["actor"] == actor {
+                tx.cli_bind_team_effect(&team, Some(&op.id), Some(old), false)
+                    .await
+                    .unwrap();
+            }
+            tx.cli_unsent(&op.id, Uuid::new_v4(), &c).await.unwrap();
+            assert!(!tx.cli_submit_once(key, &body, &c).await.unwrap().1);
+            tx.cli_unsent(&op.id, socket, &c).await.unwrap();
+            assert_eq!(
+                tx.cli_send_receipt(key, req, req).await,
+                Err(CoreError::NotFound)
+            );
+            let (second, created) = tx.cli_submit_once(key, &body, &c).await.unwrap();
+            let fresh = second["messageId"].as_str().unwrap();
+            assert!(created && fresh != old);
+            if body["actor"] == actor {
+                assert!(!tx.cli_team_bound(&team).await.unwrap());
+                assert_eq!(
+                    tx.cli_team_receipt(key, req, actor, &c).await.unwrap()["outboxId"],
+                    fresh
+                );
+            }
+            let sent = tx
+                .cli_claim_for(key, socket, Some("rpc"), &c, Some(fresh))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(sent.id, op.id);
+            tx.cli_unsent(&op.id, socket, &c).await.unwrap();
+            let result = if body["actor"] == actor {
+                json!({"accepted":true})
+            } else {
+                json!({"started":false,"turn":1})
+            };
+            tx.cli_reply("d", &json!({"opId":sent.id,"ok":true,"result":result}), &c)
+                .await
+                .unwrap();
+            let (again, created) = tx.cli_submit_once(key, &body, &c).await.unwrap();
+            assert!(!created);
+            assert_eq!(again["messageId"], fresh);
+            assert_eq!(again["status"], "confirmed");
+        }
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
