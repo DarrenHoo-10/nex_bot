@@ -105,7 +105,7 @@ impl PgWrite {
         );
         Ok(())
     }
-    async fn team_retry(
+    pub(super) async fn team_retry(
         &mut self,
         cipher: &WorkspaceCipher,
         facts: &Snapshot,
@@ -164,7 +164,14 @@ impl PgWrite {
         args["device"] = worker["device_id"].clone();
         args["title"] = t["title"].clone();
         args["in"] = args["inTarget"].clone();
-        args["cwd"] = worker["cwd"].clone();
+        if matches!(s(&args, "inTarget"), "" | "here" | "worktree") {
+            args["cwd"] = worker["cwd"].clone();
+        } else if let Some(map) = args.as_object_mut() {
+            map.remove("cwd");
+        }
+        if !args["accountId"].is_null() {
+            args["account"] = args["accountId"].clone();
+        }
         args["body"] = cipher.decrypt(s(&t, "spec"))?.to_string().into();
         if let Some(enc) = t["followup_spec"].as_str() {
             let f: V = cipher.decrypt_json(enc)?;

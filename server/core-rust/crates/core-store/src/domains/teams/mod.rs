@@ -272,20 +272,6 @@ impl PgWrite {
             Ok(v) => v,
             Err(v) => return Ok(v),
         };
-        if worker.is_null()
-            && !facts
-                .sessions
-                .get(&key)
-                .is_some_and(|d| d["pushable"] == true)
-            && matches!(s(&run, "status"), "active" | "paused")
-            && cmd == "pull-ack"
-        {
-            exec!(
-                self,
-                "UPDATE app.cli_team_mail SET hold_reason='pull' WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND status='pending' AND hold_reason IS NULL AND outbox_id IS NULL AND delivered_at IS NULL AND read_at IS NULL",
-                s(&run, "id")
-            );
-        }
         let now = self.team_time().await?;
         if track {
             exec!(

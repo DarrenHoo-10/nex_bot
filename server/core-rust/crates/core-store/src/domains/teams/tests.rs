@@ -384,6 +384,27 @@ async fn queries_bypass_workflow_and_native_pull_waits_for_ack() {
                 .is_err()
         );
         drop(read);
+        sqlx::query("UPDATE app.cli_team_mail SET hold_reason=NULL WHERE id=$1")
+            .bind(&mid)
+            .execute(writer.connection())
+            .await
+            .unwrap();
+        let mut denied = frame.clone();
+        denied.native = false;
+        denied.request_id = Some("managed".into());
+        facts.managed = true;
+        assert_eq!(
+            writer.team_call(&denied, &facts, &cipher).await.unwrap()["ok"],
+            false
+        );
+        let reason: Option<String> =
+            sqlx::query_scalar("SELECT hold_reason FROM app.cli_team_mail WHERE id=$1")
+                .bind(&mid)
+                .fetch_one(writer.connection())
+                .await
+                .unwrap();
+        assert!(reason.is_none());
+        facts.managed = false;
         assert_eq!(
             writer.team_call(&frame, &facts, &cipher).await.unwrap()["data"]["acked"],
             1

@@ -65,9 +65,10 @@ pub fn acceptance(worker: &str, task: &str, gate: Option<&str>) -> String {
     .into()
 }
 pub fn valid_effort(engine: &str, effort: &str) -> bool {
-    matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
-        || effort == "minimal" && matches!(engine, "codex" | "pi")
-        || effort == "ultra" && engine == "codex"
+    matches!(engine, "claude" | "codex" | "agy" | "pi" | "zcode")
+        && matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
+        || effort == "minimal" && matches!(engine, "codex" | "pi" | "zcode")
+        || effort == "ultra" && matches!(engine, "codex" | "zcode")
 }
 pub fn valid_model(model: &str) -> bool {
     model.len() <= 200
@@ -163,6 +164,10 @@ mod tests {
         assert!(deny("pull", false, false).is_some());
         assert!(deny("pull", false, true).is_none());
         assert!(valid_effort("pi", "minimal"));
+        assert!(valid_effort("zcode", "minimal"));
+        assert!(valid_effort("zcode", "ultra"));
+        assert!(!valid_effort("pi", "ultra"));
+        assert!(!valid_effort("claude", "minimal"));
     }
 }
 

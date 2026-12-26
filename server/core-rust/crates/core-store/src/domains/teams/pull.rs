@@ -154,7 +154,7 @@ impl PgRead {
                 .facts
                 .sessions
                 .get(&c.key)
-                .is_some_and(|x| x["pushable"] == true)
+                .is_some_and(approvals::can_push)
         {
             for m in rows!(self,"SELECT to_jsonb(m)||jsonb_build_object('label',CASE m.sender WHEN 'lead' THEN '主会话' WHEN 'nex' THEN 'NexAgent' ELSE coalesce(w.name,m.sender) END)
  FROM app.cli_team_mail m LEFT JOIN app.cli_team_workers w ON (w.wid,w.run_id)=(m.wid,m.run_id) AND w.id=substring(m.sender FROM 8) AND m.sender LIKE 'worker:%'

@@ -87,6 +87,9 @@ impl PgWrite {
         let mut items = vec![];
         let mut text = String::new();
         if cmd == "pull-ack" {
+            if !c.call.native || !c.worker.is_null() {
+                return Ok(fail("内部命令仅限原生主会话使用"));
+            }
             if s(a, "runId").is_empty() {
                 return Ok(fail("缺少 runId"));
             }
@@ -102,13 +105,23 @@ impl PgWrite {
             if a["runId"] != run || !matches!(s(&c.run, "status"), "active" | "paused") {
                 return Ok(fail("找不到属于当前主会话的活跃协作"));
             }
+            let pull_only = !c
+                .facts
+                .sessions
+                .get(&c.key)
+                .is_some_and(approvals::can_push);
             for id in wanted.iter().take(100).filter_map(V::as_str).map(str::trim) {
                 if exec!(
                     self,
-                    "UPDATE app.cli_team_mail SET status='delivered',delivered_at=$3 WHERE wid=app.current_wid() AND run_id=$1 AND id=$2 AND recipient='lead' AND status='pending' AND hold_reason='pull' AND outbox_id IS NULL AND delivered_at IS NULL AND read_at IS NULL",
+                    "UPDATE app.cli_team_mail m SET status='delivered',delivered_at=$3,hold_reason='pull'
+                     WHERE wid=app.current_wid() AND run_id=$1 AND id=$2 AND recipient='lead' AND status='pending'
+                     AND (hold_reason='pull' OR ($4 AND hold_reason IS NULL AND NOT EXISTS (
+                       SELECT FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+                       WHERE e.wid=m.wid AND e.mail_id=m.id AND o.state IN ('sending','unknown'))))
+                     AND outbox_id IS NULL AND delivered_at IS NULL AND read_at IS NULL",
                     run,
                     id,
-                    c.now
+                    c.now,pull_only
                 ) == 1
                 {
                     ids.push(V::from(id))

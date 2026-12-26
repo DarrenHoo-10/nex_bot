@@ -214,6 +214,7 @@ impl PgWrite {
             let key = s(&w, "session_key");
             if pending["kind"] != "permission"
                 || pending["sensitive"] == true
+                || pending["trust"] == true
                 || s(pending, "tool").starts_with("nexbot:")
             {
                 return Ok(fail(

@@ -1,4 +1,14 @@
 use super::*;
+fn exact_device<'a>(facts: &'a Snapshot, id: &str) -> std::result::Result<&'a V, &'static str> {
+    facts
+        .devices
+        .iter()
+        .find(|d| {
+            d["id"] == id
+                && (d["online"] == true || d["status"] == "sleeping" && d["wakeable"] == true)
+        })
+        .ok_or("设备不在线")
+}
 pub(super) fn select<'a>(
     facts: &'a Snapshot,
     arg: Option<&V>,
@@ -255,7 +265,12 @@ impl PgWrite {
         let selector = a
             .get("device")
             .or_else(|| by_worker.then_some(&other["device_id"]));
-        let d = match select(c.facts, selector) {
+        let target = if c.retry.is_some() || by_worker && a.get("device").is_none() {
+            exact_device(c.facts, selector.and_then(V::as_str).unwrap_or_default())
+        } else {
+            select(c.facts, selector)
+        };
+        let d = match target {
             Ok(d) => d,
             Err(e) => return Ok(fail(e)),
         };
@@ -264,6 +279,12 @@ impl PgWrite {
             Ok(v) => v,
             Err(e) => return Ok(fail(e)),
         };
+        if c.retry.is_some()
+            && a.get("accountId").is_some()
+            && (account.is_none() || account.as_deref() != a["accountId"].as_str())
+        {
+            return Ok(fail("所选账号已移除或不再允许协作使用"));
+        }
         if by_worker && other["device_id"] != device {
             return Ok(fail(format!(
                 "--device 指定的设备与工人 {mode} 所在设备不一致"
@@ -602,6 +623,8 @@ mod tests {
         assert!(select(&facts, Some(&json!("air"))).is_err());
         assert!(select(&facts, Some(&json!("a"))).is_ok());
         assert!(select(&facts, Some(&json!("b"))).is_err());
+        assert_eq!(exact_device(&facts, "air").unwrap_err(), "设备不在线");
+        assert!(exact_device(&facts, "a").is_ok());
         assert!(!remote("win32", "C:\\x\\..\\bad"));
         assert!(remote("win32", "C:\\dev"));
     }

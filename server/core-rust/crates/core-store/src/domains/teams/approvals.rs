@@ -8,12 +8,13 @@ pub(super) fn deadline(req: &V, now: i64) -> Option<i64> {
         || req["kind"] != "permission"
         || s(req, "tool").starts_with("nexbot:")
         || req["sensitive"] == true
+        || req["trust"] == true
     {
         return None;
     }
     now.checked_add((left - 15_000).clamp(15_000, 120_000))
 }
-fn can_push(session: &V) -> bool {
+pub(super) fn can_push(session: &V) -> bool {
     session["online"] == true
         && session["state"] != "stopped"
         && session["archived"] != true
@@ -273,6 +274,17 @@ mod tests {
     #[test]
     fn ordinary_permissions_only_and_owner_buffer() {
         let now = 1234;
+        assert_eq!(
+            deadline(
+                &json!({"kind":"permission","tool":"ls","trust":true,"expiresAt":now+60000}),
+                now
+            ),
+            None
+        );
+        assert!(can_push(&json!({"online":true,"sendVia":"rpc"})));
+        assert!(!can_push(
+            &json!({"online":true,"sendVia":"rpc","pushable":false})
+        ));
         for (left, expected) in [
             (20000, None),
             (20001, Some(15000)),

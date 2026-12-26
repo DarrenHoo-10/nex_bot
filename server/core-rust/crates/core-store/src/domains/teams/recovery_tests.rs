@@ -274,6 +274,73 @@ async fn baseline_refreshes_pending_card_and_weak_accept_requires_a_second_check
 }
 
 #[tokio::test]
+async fn retry_preserves_shared_directory_and_never_falls_back_to_names() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = facts();
+        facts.devices[0]["accountApi"] = true.into();
+        facts.devices[0]["accounts"] =
+            json!([{"id":"paid","name":"work","engine":"pi","team":true}]);
+        let first = tx.team_call(&start("root"), &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        let launch = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.team_settle(
+            &cipher,
+            launch,
+            &json!({"ok":true,"sessionKey":"dev:pi:one","cwd":"/shared"}),
+        )
+        .await
+        .unwrap();
+        let mut second = start("second");
+        second.args["in"] = "pi-1".into();
+        second.args["account"] = "paid".into();
+        let original = tx.team_call(&second, &facts, &cipher).await.unwrap();
+        assert_eq!(original["data"]["worker"], "pi-2");
+        let launch = tx
+            .team_claim_call(&cipher, &second, false)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.team_settle(&cipher, launch, &json!({"ok":false,"notExecuted":true}))
+            .await
+            .unwrap();
+        let r = tx.team_run(&facts.key).await.unwrap();
+        let input = json!({"requestId":"retry"});
+        let now = tx.team_time().await.unwrap();
+        let mut stale = facts.clone();
+        stale.devices[0]["id"] = "different".into();
+        stale.devices[0]["name"] = "dev".into();
+        assert!(
+            tx.team_retry(&cipher, &stale, &r, "pi-2", &input, now)
+                .await
+                .is_err()
+        );
+        stale = facts.clone();
+        stale.devices[0]["accounts"][0]["id"] = "different".into();
+        stale.devices[0]["accounts"][0]["name"] = "paid".into();
+        assert!(
+            tx.team_retry(&cipher, &stale, &r, "pi-2", &input, now)
+                .await
+                .is_err()
+        );
+        tx.team_retry(&cipher, &facts, &r, "pi-2", &input, now)
+            .await
+            .unwrap();
+        let w = tx.team_worker(run, "pi-3").await.unwrap();
+        let args = parse(&tx.team_task(s(&w, "id")).await.unwrap(), "launch_json");
+        assert_eq!(args["inTarget"], "pi-1");
+        assert_eq!(args["cwd"], "/shared");
+        assert_eq!(args["accountId"], "paid");
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn review_timeout_releases_both_worker_slots() {
     async fn scenario(db: Database) {
         let ctx = context(db.wid).await;
