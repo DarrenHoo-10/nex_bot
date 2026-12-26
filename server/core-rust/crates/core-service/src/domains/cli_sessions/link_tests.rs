@@ -367,6 +367,55 @@ async fn environment_receipts_require_an_active_generation_and_definitive_result
 }
 
 #[tokio::test]
+async fn stale_disconnect_preserves_replacement_and_sync_failure_retires_only_current_lane() {
+    async fn run(db: Database) {
+        let (h, old) = linked(&db).await;
+        let mut events = h.0.events.subscribe();
+        let socket = Uuid::new_v4();
+        let round = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(json!({"type":"queued"})).unwrap();
+        {
+            let mut links = h.links().unwrap();
+            let link = links.get_mut("d").unwrap();
+            link.socket = socket;
+            link.round = Some(round);
+            link.tx = tx;
+        }
+        let (query, mut answer) = tokio::sync::oneshot::channel();
+        h.0.queries
+            .lock()
+            .unwrap()
+            .insert((socket, "q".into()), query);
+        h.disconnect("d", old);
+        h.synced("d", Uuid::new_v4());
+        assert!(h.current("d", socket));
+        assert!(events.try_recv().is_err());
+        assert!(matches!(
+            answer.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        // There is no room for the sync sentinel. The failed lane must be
+        // removed immediately, including pending reads, even without DCP.
+        h.synced("d", round);
+        assert!(!h.current("d", socket));
+        assert!(matches!(
+            answer.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert_eq!(rx.try_recv().unwrap()["type"], "queued");
+        assert!(rx.is_closed());
+        let event = events.try_recv().unwrap();
+        assert_eq!(event["type"], "offline");
+        assert_eq!(event["socket"], json!(socket));
+        h.disconnect("d", socket);
+        assert!(events.try_recv().is_err());
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
 async fn replaced_device_cannot_write_from_the_old_lane_before_new_cli_hello() {
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;

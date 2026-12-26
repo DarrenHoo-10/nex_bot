@@ -57,7 +57,7 @@ impl Cli for Hub {
         let device = d.to_owned();
         tokio::spawn(async move {
             let _ = h.consume(&device, socket, round, rx).await;
-            h.disconnect(&device, socket).await;
+            h.disconnect(&device, socket);
         });
     }
     fn offline(&self, d: &str, socket: Uuid) {
@@ -78,9 +78,7 @@ impl Cli for Hub {
             link.tx.try_send(Value::Null).err().map(|_| link.socket)
         });
         if let Some(socket) = failed {
-            let h = self.clone();
-            let device = d.to_owned();
-            tokio::spawn(async move { h.disconnect(&device, socket).await });
+            self.disconnect(d, socket);
         }
     }
     fn message(
@@ -130,26 +128,15 @@ impl Hub {
         }
     }
 
-    async fn disconnect(&self, d: &str, socket: Uuid) {
+    fn disconnect(&self, d: &str, socket: Uuid) {
         if !self.current(d, socket) {
             return;
         }
-        // D04's close is addressed by device. Pin its persisted generation
-        // across close so a late lane cannot close a replacement connection.
-        let pinned = retry_busy!(async {
-            let mut tx = self.write(&self.0.job, &self.call()).await?;
-            let current = tx.cli_pin_device(d, socket).await?;
-            Ok((tx, current))
-        });
-        // If the database itself is unavailable, close the current socket
-        // rather than leaving a live DCP stream with no consumer.
-        if !matches!(pinned, Ok((_, false)))
-            && self.current(d, socket)
-            && let Ok(g) = self.gateway()
-        {
-            g.close(d);
+        // DCP can replace its socket before the next CLI hello. Gateway
+        // compares and closes under one lock, even if the store is offline.
+        if let Ok(gateway) = self.gateway() {
+            gateway.close_socket(d, socket);
         }
-        drop(pinned);
         self.offline(d, socket);
     }
 
@@ -488,7 +475,7 @@ impl Hub {
                     let slots = slots.clone();
                     tokio::spawn(async move {
                         if hub.history(&k, socket, rx, slots).await.is_err() {
-                            hub.disconnect(&device, socket).await;
+                            hub.disconnect(&device, socket);
                         }
                     });
                 }
