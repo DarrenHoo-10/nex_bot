@@ -184,7 +184,7 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
                     core_domain::domains::vault::VaultKey::from_root(&[77; 32], None).expect("key");
                 conn.execute(
                     "INSERT INTO auto_approval_log VALUES(37,'NexBot','older',1,?1),(8042,'NexBot','recent',1,?1)",
-                    [key.encrypt(b"{}").expect("cipher")],
+                    [key.encrypt("{}").expect("cipher")],
                 )
                 .expect("history");
             }

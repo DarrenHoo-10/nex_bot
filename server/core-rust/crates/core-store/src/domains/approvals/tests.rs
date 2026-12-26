@@ -234,6 +234,7 @@ async fn click_race_revocation_expiry_and_interrupted_device() {
         let fresh = db.fresh_store().await;
         let f = ctx.claim(&fresh, &call()).await.expect("takeover");
         let mut tx = fresh.write(&ctx, &f).await.expect("write");
+        tx.lock_workflow().await.expect("recover and expire");
         assert_eq!(
             tx.interrupted_device("call", &a.key)
                 .await
@@ -431,7 +432,7 @@ async fn sparse_approval_history_retains_the_last_hundred_requests() {
         )
         .await
         .expect("config");
-        let body = key.encrypt(b"{}").expect("history");
+        let body = key.encrypt("{}").expect("history");
         // Interleaved gaps simulate deleted history or numbers consumed by other workspaces.
         sqlx::query(
             "INSERT INTO app.auto_approval_log(wid,source,request_id,created_at,body)

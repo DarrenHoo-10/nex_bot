@@ -207,7 +207,7 @@ mod tests {
             let token = sha("nbext_synthetic");
             let signal = sha("nbsig_synthetic");
             let key = VaultKey::from_root(&[71; 32], None).expect("fixture");
-            let cipher = key.encrypt(b"test").expect("encrypt");
+            let cipher = key.encrypt("test").expect("encrypt");
             {
                 let conn = rusqlite::Connection::open(&path).expect("fixture");
                 conn.execute_batch(r#"CREATE TABLE IF NOT EXISTS external_bots (

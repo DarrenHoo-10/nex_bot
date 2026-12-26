@@ -124,36 +124,45 @@ pub(crate) async fn post_json(app: &axum::Router, user: &str, url: &str, v: Valu
         .unwrap();
     let code = resp.status().as_u16();
     let bytes = to_bytes(resp.into_body(), 500_000).await.unwrap();
-    assert!(!String::from_utf8_lossy(&bytes).contains("SYNTHETIC_KEY"));
+    assert!(!String::from_utf8_lossy(&bytes).contains("SYNTHETIC_KEY_16"));
     (code, serde_json::from_slice(&bytes).unwrap())
 }
 
 use core_store::domains::models::{Receipt, Reservation};
-use std::sync::atomic::{AtomicBool, Ordering};
-struct Adapters(AtomicBool);
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[derive(Default)]
+struct Adapters {
+    running: AtomicBool,
+    denied: AtomicBool,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+}
+impl Adapters {
+    fn account(&self, ctx: &WorkspaceContext) -> Result<Account> {
+        if self.denied.load(Ordering::SeqCst) {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(Account {
+            owner: matches!(ctx.principal(),Principal::User(id) if id=="owner"),
+            network: Network::Local,
+        })
+    }
+}
 impl Links<PgWrite, PgRead> for Adapters {
     fn authorize_read<'a>(
         &'a self,
         tx: &'a mut PgRead,
         _: Option<&'a str>,
     ) -> Pending<'a, Account> {
-        Box::pin(async move {
-            Ok(Account {
-                owner: matches!(tx.context().principal(),Principal::User(id) if id=="owner"),
-                network: Network::Local,
-            })
-        })
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move { self.account(tx.context()) })
     }
     fn authorize<'a>(&'a self, tx: &'a mut PgWrite, _: Option<&'a str>) -> Pending<'a, Account> {
-        Box::pin(async move {
-            Ok(Account {
-                owner: matches!(tx.context().principal(),Principal::User(id) if id=="owner"),
-                network: Network::Local,
-            })
-        })
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move { self.account(tx.context()) })
     }
     fn running<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(self.0.load(Ordering::Relaxed)) })
+        Box::pin(async move { Ok(self.running.load(Ordering::Relaxed)) })
     }
     fn reassign<'a>(
         &'a self,
@@ -166,7 +175,7 @@ impl Links<PgWrite, PgRead> for Adapters {
     fn changed<'a>(&'a self, _: &'a mut PgWrite, c: Change<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
             if let Some((_, _, data)) = c.audit {
-                assert!(!data.to_string().contains("SYNTHETIC_KEY"))
+                assert!(!data.to_string().contains("SYNTHETIC_KEY_16"))
             }
             Ok(())
         })
@@ -174,13 +183,23 @@ impl Links<PgWrite, PgRead> for Adapters {
 }
 async fn fake() -> (String, tokio::task::JoinHandle<()>) {
     let app=axum::Router::new().route("/v1/models",axum::routing::get(|h:axum::http::HeaderMap,uri:axum::http::Uri|async move{
-        assert!(h.get("authorization").is_some_and(|s|s=="Bearer SYNTHETIC_KEY"));
+        assert!(h.get("authorization").is_some_and(|s|s=="Bearer SYNTHETIC_KEY_16"));
         if uri.query().is_none(){axum::Json(json!({"data":[{"id":"b","display_name":"Beta"}],"has_more":true,"next_cursor":"next"}))}
         else{assert_eq!(uri.query(),Some("cursor=next"));axum::Json(json!({"data":[{"id":"a"},{"id":"b"}]}))}
     })).route("/catalog",axum::routing::get(||async{axum::Json(json!({"openai":{"models":{"a":{"tool_call":true,"modalities":{"input":["text","image"]},"limit":{"context":102400,"output":8192}}}}}))}))
-      .route("/bad/models",axum::routing::get(||async{(axum::http::StatusCode::UNAUTHORIZED,"SYNTHETIC_KEY")}))
-      .route("/echo/models",axum::routing::get(||async{axum::Json(json!({"data":[{"id":"SYNTHETIC_KEY"}]}))}))
+      .route("/bad/models",axum::routing::get(||async{(axum::http::StatusCode::UNAUTHORIZED,"SYNTHETIC_KEY_16")}))
+      .route("/echo/models",axum::routing::get(||async{axum::Json(json!({"data":[{"id":"SYNTHETIC_KEY_16"}]}))}))
+      .route("/echo-name/models",axum::routing::get(||async{axum::Json(json!({"data":[{"id":"test","display_name":"prefix-SYNTHETIC_KEY_16"}]}))}))
+      .route("/echo-cursor/models",axum::routing::get(||async{axum::Json(json!({"data":[],"has_more":true,"next_cursor":"SYNTHETIC_KEY_16-tail"}))}))
+      .route("/local/models",axum::routing::get(|uri:axum::http::Uri|async move{
+        if uri.query().is_none(){axum::Json(json!({"data":[{"id":"llama3.1","display_name":"ollama test"}],"has_more":true,"next_cursor":"ollama-test-1-123456789012345"}))}
+        else{axum::Json(json!({"data":[{"id":"gpt-4.1"}]}))}
+      }))
       .route("/images/generations",post(||async{axum::Json(json!({"data":[{"b64_json":"iVBORw0KGgo="}]}))}));
+    serve_fake(app).await
+}
+
+async fn serve_fake(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", socket.local_addr().unwrap());
     (
@@ -189,11 +208,49 @@ async fn fake() -> (String, tokio::task::JoinHandle<()>) {
     )
 }
 #[tokio::test]
+async fn local_directory_accepts_short_placeholder_keys_across_pages() {
+    let (endpoint, server) = fake().await;
+    for placeholder in ["1", "test", "ollama", "123456789012345"] {
+        let listing = Listing {
+            provider: "openai".into(),
+            endpoint: format!("{endpoint}/local"),
+            key: zeroize::Zeroizing::new(placeholder.to_owned()),
+        };
+        let result = provider::list(&listing, &Network::Local).await.unwrap();
+        assert_eq!(result.models, ["gpt-4.1", "llama3.1"]);
+        assert_eq!(result.names["llama3.1"], "ollama test");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn config_cannot_be_overwritten_by_a_member() {
+    isolated(|db| async move {
+        let (state, ctx, _) = fixture(&db).await;
+        let models = Models::new(Arc::new(WorkspaceCipher::from_root(&[42;32],None).unwrap()),
+            Arc::new(Adapters::default()), true);
+        let state = state.with_service(models);
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let config = json!({"provider":"openai","endpoint":"http://127.0.0.1:5001","model":"original","apiKey":"SYNTHETIC_KEY_16"});
+        assert_eq!(post_json(&app, "owner", "/api/config", config.clone()).await.0, 200);
+        let changed = json!({"provider":"openai","endpoint":"http://127.0.0.1:5002","model":"changed","apiKey":"member-placeholder"});
+        let response = post_json(&app, "member", "/api/config", changed).await;
+        assert_eq!(response.0,403);
+        assert_eq!(response.1["error"],"此账号没有修改模型配置的权限");
+        let book = state.store().unwrap().read(&ctx).await.unwrap().model_book(None).await.unwrap();
+        let saved = book.require("default").unwrap();
+        assert_eq!(saved.endpoint, config["endpoint"]);
+        assert_eq!(saved.default_model, "original");
+        assert!(saved.key(&state.service::<Models>().unwrap().cipher).unwrap().as_str()=="SYNTHETIC_KEY_16");
+    }).await;
+}
+
+#[tokio::test]
 async fn models_routes_and_recovery() {
     isolated(|db|async move{
     let (endpoint,server)=fake().await;
     let (state,ctx,fence)=fixture(&db).await;
-    let links=Arc::new(Adapters(AtomicBool::new(false)));
+    let links=Arc::new(Adapters::default());
     let key=Arc::new(WorkspaceCipher::from_root(&[42;32],None).unwrap());
     let mut models=Models::new(key.clone(),links.clone(),false);
     models.disabled=false;
@@ -202,18 +259,18 @@ async fn models_routes_and_recovery() {
     let app=crate::http::router(&[ROUTES],state.clone());
     let store=state.store().unwrap();
     assert_eq!(ROUTES.len(),12);
-    for path in ["/api/models/visibility","/api/models/images","/api/models/list","/api/models/limits","/api/connections/save"]{
+    for path in ["/api/config","/api/models/visibility","/api/models/images","/api/models/list","/api/models/limits","/api/connections/save"]{
         assert_eq!(post_json(&app,"member",path,json!({})).await.0,403);
         assert_eq!(post_json(&app,"",path,json!({})).await.0,401);
     }
     let send=|path,data|post_json(&app,"owner",path,data);
     for path in ["/api/image-models/save","/api/image-models/delete"]{assert_eq!(send(path,json!({})).await.0,410)}
-    let config=json!({"provider":"openai","endpoint":endpoint,"model":"a","apiKey":"SYNTHETIC_KEY","contextBudget":12000});
+    let config=json!({"provider":"openai","endpoint":endpoint,"model":"a","apiKey":"SYNTHETIC_KEY_16","contextBudget":12000});
     assert_eq!(send("/api/config",config.clone()).await,(200,json!({"ok":true})));
     let list=send("/api/models/list",json!({"connectionId":"default"})).await;
     assert_eq!(list,(200,json!({"models":["a","b"],"names":{"b":"Beta"},"hasMore":false})));
-    for path in ["bad","echo"]{
-        let (status,err)=send("/api/models/list",json!({"provider":"openai","endpoint":format!("{endpoint}/{path}"),"apiKey":"SYNTHETIC_KEY"})).await;
+    for path in ["bad","echo","echo-name","echo-cursor"]{
+        let (status,err)=send("/api/models/list",json!({"provider":"openai","endpoint":format!("{endpoint}/{path}"),"apiKey":"SYNTHETIC_KEY_16"})).await;
         assert_eq!(status,400);assert!(err.get("error").is_some());
     }
     let limits =send("/api/models/limits/refresh",config.clone()).await;
@@ -235,7 +292,7 @@ async fn models_routes_and_recovery() {
     let img=models.generate(store,&ctx,&fence,"img1",&json!({"prompt":"p"})).await.unwrap();
     assert_eq!(img.mime,"image/png");
     assert!(models.generate(store,&ctx,&fence,"img1",&json!({"prompt":"p"})).await.is_err());
-    let other=json!({"provider":"anthropic","name":"Second","endpoint":endpoint,"defaultModel":"other","apiKey":"SYNTHETIC_KEY"});
+    let other=json!({"provider":"anthropic","name":"Second","endpoint":endpoint,"defaultModel":"other","apiKey":"SYNTHETIC_KEY_16"});
     let second=send("/api/connections/save",other.clone()).await;
     assert_eq!(second.0,200);
     assert_eq!(send("/api/connections/save",other).await.0,400);
@@ -246,9 +303,9 @@ async fn models_routes_and_recovery() {
     assert_eq!(send("/api/connections/default",json!({"id":id,"version":1})).await.0,200);
     assert_eq!(send("/api/connections/default",json!({"id":"default","model":"b"})).await.0,400);
     assert_eq!(send("/api/connections/default",json!({"id":"default"})).await.0,200);
-    links.0.store(true,Ordering::Relaxed);
+    links.running.store(true,Ordering::Relaxed);
     assert_eq!(send("/api/connections/remove",json!({"id":id,"version":3})).await.0,400);
-    links.0.store(false,Ordering::Relaxed);
+    links.running.store(false,Ordering::Relaxed);
     assert_eq!(send("/api/connections/remove",json!({"id":id,"version":3})).await.0,200);
     // No D08 fixture is required to verify the zero-usage shape.
     assert!(models.usage(&mut store.read(&ctx).await.unwrap(),true).await.unwrap().is_empty());
@@ -256,7 +313,7 @@ async fn models_routes_and_recovery() {
     assert_eq!(book.0.len(),1);
     assert_eq!(book.state()["config"]["configured"],1);
     let view=book.0[0].public_view();
-    assert!(!view.to_string().contains("SYNTHETIC_KEY")&&view.get("ciphertext").is_none());
+    assert!(!view.to_string().contains("SYNTHETIC_KEY_16")&&view.get("ciphertext").is_none());
     assert_eq!(view["names"]["b"],"Beta");
     let foreign=core_store::test_support::workspace(Uuid::new_v4(),1).0;
     assert!(store.read(&foreign).await.is_err());
@@ -320,4 +377,153 @@ async fn recovery_pages_old_usage_and_never_replays_an_uncertain_send() {
             .fetch_all(&db.admin).await.unwrap();
         assert_eq!(states, ["cancelled","unknown"]);
     }).await;
+}
+
+#[tokio::test]
+async fn only_write_methods_dispatch_and_limits_authorize_once_on_read() {
+    isolated(|db| async move {
+        let (state, _, _) = fixture(&db).await;
+        let links = Arc::new(Adapters::default());
+        let state = state.with_service(Models::new(
+            Arc::new(WorkspaceCipher::from_root(&[42; 32], None).unwrap()),
+            links.clone(),
+            true,
+        ));
+        let app = crate::http::router(&[ROUTES], state);
+        let paths = [
+            "/api/config",
+            "/api/connections/save",
+            "/api/connections/default",
+            "/api/connections/remove",
+            "/api/connections/model",
+            "/api/models/list",
+            "/api/models/limits",
+            "/api/models/limits/refresh",
+            "/api/models/visibility",
+            "/api/models/images",
+            "/api/image-models/save",
+            "/api/image-models/delete",
+        ];
+        assert_eq!(paths.len(), ROUTES.len());
+        for path in paths {
+            for method in ["OPTIONS", "TRACE", "CONNECT"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Http::builder()
+                            .method(method)
+                            .uri(path)
+                            .header("authorization", "owner")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 404, "{method} {path}");
+            }
+        }
+        let limits = post_json(
+            &app,
+            "owner",
+            "/api/models/limits",
+            json!({
+                "provider":"openai","endpoint":"https://api.example.com","model":"m"
+            }),
+        )
+        .await;
+        assert_eq!(limits.0, 200);
+        assert_eq!(links.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(links.writes.load(Ordering::Relaxed), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoked_during_listing_commits_only_the_receipt() {
+    isolated(|db| async move {
+        let (state, _, _) = fixture(&db).await;
+        let links=Arc::new(Adapters::default());
+        let during_list=links.clone();
+        let provider=axum::Router::new().route("/v1/models",axum::routing::get(move || async move {
+            during_list.denied.store(true,Ordering::SeqCst);
+            axum::Json(json!({"data":[{"id":"a","display_name":"Changed"}]}))
+        }));
+        let (endpoint,server)=serve_fake(provider).await;
+        let models=Models::new(Arc::new(WorkspaceCipher::from_root(&[42;32],None).unwrap()),links,true);
+        let app=crate::http::router(&[ROUTES],state.with_service(models));
+        let config=json!({"provider":"openai","endpoint":endpoint,"model":"a","apiKey":"SYNTHETIC_KEY_16"});
+        assert_eq!(post_json(&app,"owner","/api/config",config).await.0,200);
+        let reply=post_json(&app,"owner","/api/models/list",json!({"connectionId":"default"})).await;
+        assert_eq!(reply.0,403);
+        let names:i64=sqlx::query_scalar("SELECT count(*) FROM app.model_display_names WHERE wid=$1")
+            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(names,0);
+        let state:String=sqlx::query_scalar("SELECT state FROM app.outbox WHERE wid=$1 AND kind LIKE 'models.list:%'")
+            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(state,"sent");
+        server.abort();
+    }).await;
+}
+
+#[tokio::test]
+async fn refresh_and_usage_do_not_share_a_workspace_slot() {
+    isolated(|db| async move {
+        let (state, ctx, fence) = fixture(&db).await;
+        let other: Uuid = sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        let other_context = core_store::test_support::workspace(other, 1).0;
+        other_context.claim(&db.other, &call()).await.unwrap();
+        let models = Models::new(
+            Arc::new(WorkspaceCipher::from_root(&[42; 32], None).unwrap()),
+            Arc::new(Adapters::default()),
+            false,
+        );
+        let first = models.cache(db.wid).await;
+        let second = models.cache(other).await;
+        let mut hold = first.refresh.lock().await;
+        *hold = Some((Instant::now(), "updated"));
+        assert!(second.refresh.try_lock().unwrap().is_none());
+        assert!(models.cache(db.wid).await.refresh.try_lock().is_err());
+        drop(hold);
+        *first.usage.lock().await = Some((Instant::now(), vec![json!({"calls":42})]));
+        let store = state.store().unwrap();
+        assert!(
+            models
+                .usage(&mut db.other.read(&other_context).await.unwrap(), true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            models
+                .usage(&mut store.read(&ctx).await.unwrap(), true)
+                .await
+                .unwrap(),
+            [json!({"calls":42})]
+        );
+        assert!(
+            models
+                .usage(&mut store.read(&ctx).await.unwrap(), false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let req = Request {
+            store,
+            ctx: &ctx,
+            fence: &fence,
+            models: &models,
+        };
+        store.revoke();
+        // A pre-cancelled lease wins even over a ready numeric lookup.
+        let policy = Network::Public { exceptions: vec![] };
+        assert_eq!(
+            req.preflight(&policy, &json!("https://8.8.8.8")).await,
+            Err(CoreError::StaleFence)
+        );
+    })
+    .await;
 }

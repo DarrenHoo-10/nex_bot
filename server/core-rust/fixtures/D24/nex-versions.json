@@ -1,0 +1,126 @@
+[
+  {
+    "memory": null,
+    "secret": null
+  },
+  {
+    "value": null,
+    "memory": null,
+    "secret": "invalid"
+  },
+  {
+    "value": "",
+    "memory": null,
+    "secret": "invalid"
+  },
+  {
+    "value": " ",
+    "memory": 0,
+    "secret": "invalid"
+  },
+  {
+    "value": "3",
+    "memory": 3,
+    "secret": "invalid"
+  },
+  {
+    "value": " 3 ",
+    "memory": 3,
+    "secret": "invalid"
+  },
+  {
+    "value": "3e0",
+    "memory": 3,
+    "secret": "invalid"
+  },
+  {
+    "value": "3.0",
+    "memory": 3,
+    "secret": "invalid"
+  },
+  {
+    "value": "-1",
+    "memory": -1,
+    "secret": "invalid"
+  },
+  {
+    "value": 0,
+    "memory": 0,
+    "secret": "invalid"
+  },
+  {
+    "value": 1,
+    "memory": 1,
+    "secret": 1
+  },
+  {
+    "value": 3,
+    "memory": 3,
+    "secret": 3
+  },
+  {
+    "value": 3.25,
+    "memory": "invalid",
+    "secret": "invalid"
+  },
+  {
+    "value": -1,
+    "memory": -1,
+    "secret": "invalid"
+  },
+  {
+    "value": "0x10",
+    "memory": 16,
+    "secret": "invalid"
+  },
+  {
+    "value": "0b11",
+    "memory": 3,
+    "secret": "invalid"
+  },
+  {
+    "value": "0o10",
+    "memory": 8,
+    "secret": "invalid"
+  },
+  {
+    "value": "1.25",
+    "memory": "invalid",
+    "secret": "invalid"
+  },
+  {
+    "value": "NaN",
+    "memory": "invalid",
+    "secret": "invalid"
+  },
+  {
+    "value": "abc",
+    "memory": "invalid",
+    "secret": "invalid"
+  },
+  {
+    "value": true,
+    "memory": "invalid",
+    "secret": "invalid"
+  },
+  {
+    "value": [],
+    "memory": "invalid",
+    "secret": "invalid"
+  },
+  {
+    "value": {},
+    "memory": "invalid",
+    "secret": "invalid"
+  },
+  {
+    "value": 9007199254740991,
+    "memory": 9007199254740991,
+    "secret": 9007199254740991
+  },
+  {
+    "value": 9007199254740992,
+    "memory": "invalid",
+    "secret": "invalid"
+  }
+]

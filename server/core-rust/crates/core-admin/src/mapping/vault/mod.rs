@@ -247,7 +247,7 @@ mod tests {
             let key =
                 core_domain::domains::vault::VaultKey::from_root(&[77; 32], None).expect("key");
             let sample = key
-                .encrypt(br#"{"v":1,"item":"sec_aaaaaaaaaaaa","values":{"pwd":"sample"}}"#)
+                .encrypt(r#"{"v":1,"item":"sec_aaaaaaaaaaaa","values":{"pwd":"sample"}}"#)
                 .expect("envelope");
             let path =
                 std::env::temp_dir().join(format!("test_vault_{}.sqlite", uuid::Uuid::new_v4()));
@@ -261,7 +261,7 @@ INSERT INTO vault_events(rowid,id,item_id,actor,action,tool_call_id,sink,channel
 CREATE TABLE vault_wakeups(request_id TEXT PRIMARY KEY,target_kind,target_id,conversation_id,content,session_id,source_key,status,attempts,next_at,created_at,delivered_at);
 INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','example','{"fields":[]}','vault:sec_aaaaaaaaaaaa','user',1,0,1,NULL,NULL);"#).expect("schema");
 
-                let identity = key.encrypt(b"fixture").expect("identity");
+                let identity = key.encrypt("fixture").expect("identity");
                 for id in [
                     "identity-session:test",
                     "vault:sec_aaaaaaaaaaaa",

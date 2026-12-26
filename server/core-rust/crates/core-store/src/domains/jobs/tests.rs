@@ -266,6 +266,7 @@ async fn split_once_settle_partial_failure_recover_archive_restore() {
         assert_eq!(view, b.expect("replay"));
         assert_eq!(p.launches.load(Ordering::Relaxed), 2);
         let mut tx = store.write(&ctx, &fence).await.expect("write");
+        tx.lock_workflow().await.expect("settle tasks and jobs");
         let first = get(&view["parts"][0], "taskId").expect("task");
         let second = get(&view["parts"][1], "taskId").expect("task");
         sqlx::query("UPDATE app.tasks SET status='succeeded',ended_at=10,result_summary='done' WHERE wid=$1 AND id=$2")
@@ -322,6 +323,40 @@ async fn split_once_settle_partial_failure_recover_archive_restore() {
         tx.recover_jobs(&p, &key).await.expect("restart after stop");
         assert_eq!(p.merges.load(Ordering::Relaxed), 1);
         tx.commit().await.expect("commit");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn recovery_waits_for_workflow_owner_and_can_enter_other_domains() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut owner = store.write(&ctx, &fence).await.expect("owner");
+        // A task transition already holds the shared lock. The recovery query
+        // has no matching rows, so only the workflow lock can stop it.
+        owner.lock_workflow().await.expect("task");
+        let mut other = store.write(&ctx, &fence).await.expect("recovery");
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[6; 32], None).expect("key");
+        {
+            let mut recover = std::pin::pin!(other.recover_jobs(&p, &key));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut recover)
+                    .await
+                    .is_err()
+            );
+            owner.commit().await.expect("release task");
+            recover.await.expect("resumed");
+        }
+        other
+            .daily_panel(&json!("shown"), "2026-01-01")
+            .await
+            .expect("todo");
+        other.lock_workflow().await.expect("idempotent");
+        other.commit().await.expect("commit");
     }
     isolated(scenario).await;
 }

@@ -1,0 +1,411 @@
+//! Invoke on D25's supervised event worker, never on D04's socket reader.
+//! The gateway pins the response to the inbound socket (including after waits).
+use super::dispatch::Key;
+use super::*;
+
+use core_domain::{
+    access::{Principal, RequestHash},
+    domains::cli_environment::calls::{self, Commands, Family, LiveSessions},
+};
+use core_store::domains::cli_environment::CommandReceipt;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, Weak},
+    time::Duration,
+};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::{sleep, timeout},
+};
+
+type Waiting = HashMap<(Uuid, String, Uuid, Family), Weak<Semaphore>>;
+type FlightKey = (Uuid, String);
+struct Flight {
+    digest: RequestHash,
+    socket: Uuid,
+    generation: Uuid,
+    group: calls::GroupScope,
+    project: Option<String>,
+    result: watch::Sender<Option<Result<Value>>>,
+}
+struct Leader<'a> {
+    active: &'a Mutex<HashMap<FlightKey, Flight>>,
+    key: FlightKey,
+}
+impl Drop for Leader<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&self.key);
+        }
+    }
+}
+impl Leader<'_> {
+    fn complete(&self, reply: &Result<Value>) {
+        if let Ok(active) = self.active.lock()
+            && let Some(f) = active.get(&self.key)
+        {
+            f.result.send_replace(Some(reply.clone()));
+        }
+    }
+}
+enum Role<'a> {
+    First(Leader<'a>),
+    Wait(watch::Receiver<Option<Result<Value>>>),
+    Mismatch,
+    Stale,
+}
+pub struct Router {
+    pub sessions: Arc<dyn LiveSessions>,
+    pub providers: HashMap<Family, Arc<dyn Commands>>,
+    waiting: Mutex<Waiting>,
+    active: Mutex<HashMap<FlightKey, Flight>>,
+}
+impl Router {
+    pub fn new(
+        sessions: Arc<dyn LiveSessions>,
+        providers: HashMap<Family, Arc<dyn Commands>>,
+    ) -> Self {
+        Self {
+            sessions,
+            providers,
+            waiting: Mutex::new(HashMap::new()),
+            active: Mutex::default(),
+        }
+    }
+    fn join(&self, wid: Uuid, req: &calls::Request<'_>, live: &calls::Live) -> Result<Role<'_>> {
+        let (key, digest) = req.receipt();
+        let key = (wid, key);
+        let mut active = self.active.lock().map_err(|_| CoreError::Internal)?;
+        if let Some(f) = active.get(&key) {
+            if digest != f.digest {
+                return Ok(Role::Mismatch);
+            }
+            if f.generation != live.generation
+                || f.socket != live.socket
+                || matches!(req.command.family(), Family::Memory | Family::Kb)
+                    && (f.group != live.group || f.project != live.project)
+            {
+                return Ok(Role::Stale);
+            }
+            return Ok(Role::Wait(f.result.subscribe()));
+        }
+        active.insert(
+            key.clone(),
+            Flight {
+                digest,
+                socket: live.socket,
+                generation: live.generation,
+                group: live.group,
+                project: live.project.clone(),
+                result: watch::channel(None).0,
+            },
+        );
+        Ok(Role::First(Leader {
+            active: &self.active,
+            key,
+        }))
+    }
+    fn queue(&self, w: Uuid, d: &str, socket: Uuid, family: Family) -> Result<Arc<Semaphore>> {
+        let mut waiting = self.waiting.lock().map_err(|_| CoreError::Internal)?;
+        waiting.retain(|_, s| s.strong_count() > 0);
+        let key = (w, d.to_owned(), socket, family);
+        if let Some(q) = waiting.get(&key).and_then(Weak::upgrade) {
+            return Ok(q);
+        }
+        let q = Arc::new(Semaphore::new(32));
+        waiting.insert(key, Arc::downgrade(&q));
+        Ok(q)
+    }
+}
+pub struct Incoming<'a> {
+    pub state: &'a AppState,
+    pub ctx: &'a WorkspaceContext,
+    /// Only account/auth pushes require an existing fence.
+    pub fence: Option<&'a WriteFence>,
+    pub call: &'a Call,
+    pub device: &'a str,
+    pub socket: Uuid,
+}
+impl Incoming<'_> {
+    fn ensure_current(&self, svc: &Services) -> Result<sessions::Link> {
+        self.call.check()?;
+        svc.executor
+            .link(self.ctx.wid(), self.device)
+            .filter(|l| l.socket == self.socket)
+            .ok_or(CoreError::Forbidden)
+    }
+    async fn ready(&self, svc: &Services, router: &Router, f: Family) -> Result<bool> {
+        if !self.ensure_current(svc)?.syncing {
+            return Ok(true);
+        }
+        let Ok(_permit) = router
+            .queue(self.ctx.wid(), self.device, self.socket, f)?
+            .try_acquire_owned()
+        else {
+            return Ok(false);
+        };
+        timeout(Duration::from_secs(15), async {
+            while self.ensure_current(svc)?.syncing {
+                sleep(Duration::from_millis(100)).await
+            }
+            Ok(true)
+        })
+        .await
+        .unwrap_or(Ok(false))
+    }
+    async fn run(&self, svc: &Services, req: calls::Request<'_>) -> Result<Value> {
+        let router = self.state.service::<Router>()?;
+        let family = req.command.family();
+        let name = family.name();
+        let Some(handler) = router.providers.get(&family) else {
+            return Ok(req.fail(format!("{name}服务未就绪")));
+        };
+        if !self.ready(svc, &router, family).await? {
+            return Ok(req.unavailable());
+        }
+        let deny = || Ok(req.fail(format!("只能在 NexBot 启动的活跃会话里使用{name}命令")));
+        let session_key = req.key.clone();
+        let lookup = || router.sessions.lookup(self.ctx, &session_key, self.socket);
+        let Some(live) = lookup()
+            .await?
+            .filter(|live| live.allows(&req.key, self.socket))
+        else {
+            return deny();
+        };
+        if !req.allowed() {
+            return Ok(req.fail(format!("{name}命令或范围无效")));
+        }
+        if let Some(message) = req.scope_error(&live) {
+            return Ok(req.fail(message));
+        }
+        match router.join(self.ctx.wid(), &req, &live)? {
+            Role::Mismatch => Ok(req.fail("请求编号已用于不同内容")),
+            Role::Stale => Ok(req.fail("会话或设备连接已中断，已取消操作")),
+            Role::First(leader) => {
+                let result = self
+                    .dispatch_command(svc, &router, handler.as_ref(), &live, req)
+                    .await;
+                leader.complete(&result);
+                result
+            }
+            Role::Wait(mut rx) => {
+                // A cancelled leader closes the channel. Never promote a waiter
+                // into a second executor or send a result to a new generation.
+                let mut response = tokio::select! {
+                    _=self.call.cancel.cancelled()=>return Ok(req.fail("命令已取消")),
+                    _=tokio::time::sleep_until(self.call.deadline)=>return Ok(req.fail("等待命令结果超时")),
+                    reply=rx.wait_for(Option::is_some)=>match reply{
+                        Ok(v)=>v.clone().ok_or(CoreError::Internal)??,
+                        Err(_)=>return Ok(req.fail("命令已取消，请重试")),
+                    }
+                };
+                self.ensure_current(svc)?;
+                if lookup()
+                    .await?
+                    .is_none_or(|again| !again.still_authorized(&live, &req))
+                {
+                    return Ok(req.fail("会话或设备连接已中断，已取消操作"));
+                }
+                self.state
+                    .store()?
+                    .read(self.ctx)
+                    .await?
+                    .cli_environment_link(self.device, self.socket)
+                    .await?;
+                self.ensure_current(svc)?;
+                response["callId"] = json!(req.id);
+                Ok(response)
+            }
+        }
+    }
+    async fn dispatch_command(
+        &self,
+        svc: &Services,
+        router: &Router,
+        handler: &dyn Commands,
+        live: &calls::Live,
+        mut req: calls::Request<'_>,
+    ) -> Result<Value> {
+        let name = req.command.family().name();
+        let session_key = req.key.clone();
+        let lookup = || router.sessions.lookup(self.ctx, &session_key, self.socket);
+        let store = self.state.store()?;
+        let old = {
+            let mut tx = store.read(self.ctx).await?;
+            tx.cli_environment_link(self.device, self.socket).await?;
+            match tx.cli_command_receipt(&req).await {
+                Err(CoreError::InputMismatch) => return Ok(req.fail("请求编号已用于不同内容")),
+                other => other?,
+            }
+        };
+        self.ensure_current(svc)?;
+        let result = match old {
+            CommandReceipt::Denied => return Ok(req.fail(calls::ApprovalError::Denied.message())),
+            CommandReceipt::Committed(id) => {
+                handler.replay(self.ctx, live, &req, &id, self.call).await
+            }
+            CommandReceipt::Missing => {
+                let id = Uuid::new_v4().to_string();
+                if req.confirmation_tool().is_some() {
+                    let (key, _) = req.receipt();
+                    if let Err(err) = req
+                        .confirm(
+                            self.ctx,
+                            live,
+                            &key,
+                            handler,
+                            router.sessions.as_ref(),
+                            self.call,
+                        )
+                        .await
+                    {
+                        if err == calls::ApprovalError::Denied {
+                            // The user already decided. Losing the caller must
+                            // not turn an explicit refusal into another prompt.
+                            let save = Call {
+                                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                                cancel: Default::default(),
+                            };
+                            let fence = self.ctx.claim(store, &save).await?;
+                            let mut tx = store.write(self.ctx, &fence).await?;
+                            tx.cli_deny_command(&req).await?;
+                            tx.commit().await?;
+                        }
+                        if self.call.cancel.is_cancelled() {
+                            return Err(CoreError::Busy);
+                        }
+                        return Ok(req.fail(err.message()));
+                    }
+                }
+                self.ensure_current(svc)?;
+                store
+                    .read(self.ctx)
+                    .await?
+                    .cli_environment_link(self.device, self.socket)
+                    .await?;
+                if lookup()
+                    .await?
+                    .is_none_or(|again| !again.still_authorized(live, &req))
+                {
+                    return Ok(req.fail("会话或设备连接已中断，已取消操作"));
+                }
+                self.ensure_current(svc)?;
+                handler.execute(self.ctx, live, &req, &id, self.call).await
+            }
+        };
+        let mut result = match result {
+            Ok(v) => v,
+            Err(CoreError::InputMismatch) => return Ok(req.fail("请求编号已用于不同内容")),
+            Err(CoreError::Conflict) => return Ok(req.fail("目标版本已变化，请刷新后重试")),
+            Err(e) => {
+                let msg = e.public().message;
+                return Ok(req.fail(if msg.is_empty() {
+                    format!("{name}命令处理失败")
+                } else {
+                    msg
+                }));
+            }
+        };
+        let sent = async {
+            self.ensure_current(svc)?;
+            store
+                .read(self.ctx)
+                .await?
+                .cli_environment_link(self.device, self.socket)
+                .await?;
+            if lookup()
+                .await?
+                .is_none_or(|again| !again.still_authorized(live, &req))
+            {
+                return Ok((false, req.fail(format!("会话已结束，拒绝返回{name}结果"))));
+            }
+            let Ok(response) = req.response(&result) else {
+                return Ok((
+                    false,
+                    req.fail(format!(
+                        "{name}返回数据超出协议限制，请缩小查询范围或分页查看"
+                    )),
+                ));
+            };
+            self.ensure_current(svc)?;
+            Ok((true, response))
+        }
+        .await;
+        if !matches!(sent, Ok((true, _)))
+            && let Some(undo) = result.undelivered.take()
+        {
+            undo()
+        }
+        sent.map(|(_, v)| v)
+    }
+}
+/// D25 Extensions::handle must route only the messages below here. D25 owns
+/// the final socket check and writes the returned frame exactly once.
+pub async fn receive(input: Incoming<'_>, v: &Value) -> Result<Value> {
+    let Some(t) = v["type"].as_str() else {
+        return Err(CoreError::Invalid);
+    };
+    if !matches!(t, "cli.accounts" | "cli.auth") && Family::parse(t).is_none() {
+        return Err(CoreError::Invalid);
+    }
+    let Incoming {
+        state,
+        ctx,
+        fence,
+        device: dev,
+        socket,
+        ..
+    } = input;
+    if !matches!(ctx.principal(),Principal::Device(id) if id==dev)
+        && !matches!(ctx.principal(), Principal::Job(_))
+    {
+        return Err(CoreError::Forbidden);
+    }
+    let svc = state.service::<Services>()?;
+    input.ensure_current(&svc)?;
+    match t {
+        "cli.accounts" => {
+            let mut tx = state
+                .store()?
+                .write(ctx, fence.ok_or(CoreError::StaleFence)?)
+                .await?;
+            let rows = tx.cli_replace_accounts(dev, socket, &v["accounts"]).await?;
+            tx.commit().await?;
+            svc.executor.publish(
+                ctx.wid(),
+                dev,
+                json!({"type":t,"deviceId":dev,"accounts":rows}),
+            );
+        }
+        "cli.auth" => {
+            let flow = accounts::flow(dev, &v["flow"])?;
+            let id = text(&flow["flowId"], 128)?;
+            let mut tx = state
+                .store()?
+                .write(ctx, fence.ok_or(CoreError::StaleFence)?)
+                .await?;
+            tx.cli_environment_link(dev, socket).await?;
+            let changed = tx.cli_update_flow(dev, socket, &flow).await?;
+            tx.commit().await?;
+            if changed {
+                input.ensure_current(&svc)?;
+                svc.flows.set(Key::new(ctx.wid(), dev, socket, id), &flow)?;
+                svc.executor
+                    .publish(ctx.wid(), dev, json!({"type":t,"flow":flow}));
+            }
+        }
+        _ => {
+            let req = match calls::Request::parse(dev, v) {
+                Ok(req) => req,
+                Err(_) => {
+                    let id = text(&v["callId"], 64)?;
+                    return Ok(
+                        json!({"type":t.replace(".call",".result"),"callId":id,"ok":false,"error":"命令或参数无效"}),
+                    );
+                }
+            };
+            return input.run(&svc, req).await;
+        }
+    }
+    Ok(Value::Null)
+}

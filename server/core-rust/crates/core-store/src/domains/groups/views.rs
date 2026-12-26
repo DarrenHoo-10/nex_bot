@@ -130,7 +130,7 @@ impl PgWrite {
         }
         let id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO app.group_files(wid,id,group_id,session_id,name,size,mime,ciphertext,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-            .bind(wid).bind(&id).bind(group).bind(session).bind(&file.name).bind(file.size).bind(file.mime).bind(svc.key.encrypt(file.encoded.as_bytes())?).bind(now).execute(self.connection()).await.map_err(db_error)?;
+            .bind(wid).bind(&id).bind(group).bind(session).bind(&file.name).bind(file.size).bind(file.mime).bind(svc.key.encrypt(file.encoded)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         Ok(json!({"id":id,"name":file.name,"size":file.size}))
     }
     pub(super) async fn group_file(
@@ -146,7 +146,7 @@ impl PgWrite {
             ON f.wid=m.wid AND f.group_id=m.group_id AND f.message_id=m.id WHERE f.wid=$1 AND f.group_id=$2 AND f.id=$3 AND m.deleted_at IS NULL AND m.seq>$4 FOR SHARE OF f,m")
             .bind(self.context().wid()).bind(&r.group).bind(id).bind(joined).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid("群文件不可用"))?;
         let clear = svc.key.decrypt(&cipher)?;
-        let data = std::str::from_utf8(&clear).map_err(|_| CoreError::Internal)?;
+        let data = clear.as_str();
         if a.bot.is_none() || (a.task.is_none() && input["download"] == true) {
             return Ok(json!({"name":name,"mime":mime,"data":data}));
         }
