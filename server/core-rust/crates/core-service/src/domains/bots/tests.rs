@@ -1600,3 +1600,47 @@ async fn reproduce_unsorted_avatar_deadlock_then_swap_bot_and_account_safely() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn preview_rejects_a_scope_change_between_count_and_ticket() {
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bot = create(&app, "preview").await;
+        let store = state.store().unwrap();
+        let counts = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .bot_preview_history(&bot)
+            .await
+            .unwrap();
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.conversations(wid,id,bot_id,workspace_id,owner_user_id,status)
+            VALUES(app.current_wid(),'later','{bot}','personal','local-owner','open')"
+            ),
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let result = tx
+            .preview_bot(
+                partners.as_ref(),
+                &partners.access(&ctx),
+                "delete",
+                &bot,
+                counts,
+            )
+            .await;
+        assert!(matches!(result, Err(CoreError::Legacy { status: 409, .. })));
+        drop(tx);
+        assert_eq!(
+            preview(&app, &bot, "delete").await["counts"]["conversations"],
+            1
+        );
+    })
+    .await;
+}

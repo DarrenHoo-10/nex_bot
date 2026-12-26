@@ -39,9 +39,37 @@ pub struct Work {
     cursor: String,
     step: i16,
 }
+/// Read all three exact counts and their revision on one MVCC snapshot.
+/// A different bot or a concurrent scope mutation invalidates this result.
+pub struct PreviewHistory {
+    bot: String,
+    revision: Option<i64>,
+    conversations: i64,
+    messages: i64,
+    todos: i64,
+}
+impl crate::postgres::PgRead {
+    pub async fn bot_preview_history(&mut self, id: &str) -> Result<PreviewHistory> {
+        let (revision,conversations,messages,todos)=sqlx::query_as::<_,(Option<i64>,i64,i64,i64)>(
+            "SELECT (SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=app.current_wid() AND bot_id=$1),
+                    (SELECT count(*) FROM app.conversations WHERE wid=app.current_wid() AND bot_id=$1 AND status<>'deleted'),
+                    (SELECT count(*) FROM app.message WHERE wid=app.current_wid() AND bot_id=$1),
+                    (SELECT count(*) FROM app.todos WHERE wid=app.current_wid() AND bot_id=$1)")
+            .bind(id).fetch_one(self.connection()).await.map_err(db_error)?;
+        Ok(PreviewHistory {
+            bot: id.into(),
+            revision,
+            conversations,
+            messages,
+            todos,
+        })
+    }
+}
 struct Snapshot {
+    scope_revision: Option<i64>,
     revision: String,
-    counts: Counts,
+    memories: i64,
+    routines: i64,
     blockers: Vec<String>,
     stoppable: bool,
 }
@@ -51,13 +79,10 @@ impl PgWrite {
             return Err(missing());
         }
         let impact = links.inspect(self, &b.id).await?;
-        let (revision,conversations,messages,todos,open)=sqlx::query_as::<_,(Option<i64>,i64,i64,i64,i64)>(
-       "SELECT (SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=app.current_wid() AND bot_id=$1),
-       (SELECT count(*) FROM app.conversations WHERE wid=app.current_wid() AND bot_id=$1 AND status<>'deleted'),
-       (SELECT count(*) FROM app.message WHERE wid=app.current_wid() AND bot_id=$1),
-       (SELECT count(*) FROM app.todos WHERE wid=app.current_wid() AND bot_id=$1),
-       (SELECT count(*) FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND ended_at IS NULL)")
-       .bind(&b.id).fetch_one(self.connection()).await.map_err(db_error)?;
+        let (revision,open)=sqlx::query_as::<_,(Option<i64>,i64)>(
+            "SELECT (SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=app.current_wid() AND bot_id=$1),
+                    (SELECT count(*) FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND ended_at IS NULL)")
+            .bind(&b.id).fetch_one(self.connection()).await.map_err(db_error)?;
         let mut scope = json!({"bot":b.id,"action":action,"target":{"name":b.name,"version":b.version,"revision":revision}});
         if !impact.revision.is_empty() {
             scope["related"] = json!(impact.revision)
@@ -70,13 +95,9 @@ impl PgWrite {
         };
         Ok(Snapshot {
             revision: hash(&canonical(&scope)),
-            counts: Counts {
-                conversations,
-                messages,
-                todos,
-                memories: impact.memories,
-                routines: impact.routines,
-            },
+            scope_revision: revision,
+            memories: impact.memories,
+            routines: impact.routines,
             blockers: impact.blockers(open, &status, &objective),
             stoppable: (open > 0 || impact.pending > 0) && impact.attachments == 0,
         })
@@ -87,6 +108,7 @@ impl PgWrite {
         access: &Access,
         action: &str,
         id: &str,
+        history: PreviewHistory,
     ) -> Result<Preview> {
         self.lock_workflow().await?;
         if !matches!(action, "delete" | "reset_memory" | "archive") {
@@ -97,6 +119,9 @@ impl PgWrite {
         }
         let bot = self.lock_bot(id).await?;
         let s = self.bot_scope(links, &bot, action).await?;
+        if history.bot != id || s.scope_revision != history.revision {
+            return Err(changed());
+        }
         let ticket = Uuid::new_v4().to_string();
         let boot = self.fence().owner_boot();
         sqlx::query("INSERT INTO app.bot_previews(wid,id,bot_id,action,revision,owner_boot,expires_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6)")
@@ -104,7 +129,13 @@ impl PgWrite {
         Ok(Preview {
             preview_id: ticket,
             name: bot.name,
-            counts: s.counts,
+            counts: Counts {
+                conversations: history.conversations,
+                messages: history.messages,
+                todos: history.todos,
+                memories: s.memories,
+                routines: s.routines,
+            },
             blocked: !s.blockers.is_empty(),
             blockers: s.blockers,
             stoppable: s.stoppable,

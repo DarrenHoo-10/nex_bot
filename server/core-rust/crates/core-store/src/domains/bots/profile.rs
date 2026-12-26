@@ -190,12 +190,13 @@ impl PgWrite {
                     connection: Some(&connection),
                     external: false,
                 };
-                self.task_model(key, &selected, None, None).await?;
-                response["selection"] = self
-                    .model_book(Some(id))
-                    .await?
-                    .require(&connection)?
-                    .selected();
+                // Validate selection and key without resolving runtime budgets
+                // or decoding the catalog while the workflow lock is held.
+                let book = self.selection_book(Some(id)).await?;
+                book.resolve(&selected, core_domain::domains::models::Use::Bot)?
+                    .connection
+                    .key(key)?;
+                response["selection"] = book.require(&connection)?.selected();
                 let mut detail = saved;
                 detail["connectionId"] = json!(connection);
                 ("agent.model.update", detail)

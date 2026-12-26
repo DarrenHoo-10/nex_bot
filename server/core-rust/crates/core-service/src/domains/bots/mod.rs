@@ -252,6 +252,12 @@ async fn command(
         Action::Preview => data["botId"].as_str(),
         _ => data["id"].as_str(),
     };
+    let history = if action == Action::Preview {
+        let mut read = authorized_read(&state, &ctx, &method, action, target).await?;
+        Some(read.bot_preview_history(text(&data["botId"], 100)?).await?)
+    } else {
+        None
+    };
     let mut tx = store.write(&ctx, &fence).await?;
     // Authorizers may take row locks too. Always enter the shared queue first.
     tx.lock_workflow().await?;
@@ -269,7 +275,16 @@ async fn command(
         Action::Preview => {
             let id = text(&data["botId"], 100)?;
             let kind = data["action"].as_str().unwrap_or_default();
-            ok(json!(tx.preview_bot(hooks, &access, kind, id).await?))
+            ok(json!(
+                tx.preview_bot(
+                    hooks,
+                    &access,
+                    kind,
+                    id,
+                    history.ok_or(CoreError::Internal)?
+                )
+                .await?
+            ))
         }
         Action::Execute => {
             let request = text(&data["requestId"], 100)?;
