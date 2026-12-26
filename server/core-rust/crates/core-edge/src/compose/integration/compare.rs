@@ -10,6 +10,7 @@ use tokio::{
 
 pub(super) struct Peer {
     pub(super) origin: String,
+    pub(super) external: String,
     version: i64,
     updated_at: i64,
 }
@@ -37,11 +38,21 @@ impl Peer {
     }
 }
 
-const FIXTURE_TOKEN: &str = "synthetic-desktop-token";
+pub(super) const FIXTURE_TOKEN: &str = "synthetic-desktop-token";
 
 #[tokio::test]
 #[ignore = "explicit comparison requires Node 24, Git and local Node dependencies"]
 async fn legacy_round_trip() {
+    run_legacy(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires both local-compose binaries, Node 24, Git and local Node dependencies"]
+async fn standalone_route_statuses() {
+    run_legacy(true).await;
+}
+
+async fn run_legacy(standalone: bool) {
     let temp = Folder::new();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../..")
@@ -89,6 +100,7 @@ async fn legacy_round_trip() {
         .arg(&repo)
         .arg(deps)
         .arg(revision)
+        .arg(if standalone { "routes" } else { "compare" })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -111,6 +123,11 @@ async fn legacy_round_trip() {
                 assert_eq!(value, json!({"enabled":true,"shownOn":""}));
                 return Peer {
                     origin: format!("http://127.0.0.1:{port}"),
+                    external: if standalone {
+                        std::fs::read_to_string(temp.0.join("external.fixture")).unwrap()
+                    } else {
+                        String::new()
+                    },
                     version: pref["version"].as_i64().unwrap(),
                     updated_at: pref["updated_at"].as_i64().unwrap(),
                 };
@@ -120,7 +137,12 @@ async fn legacy_round_trip() {
     })
     .await
     .unwrap();
-    isolated(|db| scenario(db, End::Compare(legacy))).await;
+    let end = if standalone {
+        End::Processes(legacy)
+    } else {
+        End::Compare(legacy)
+    };
+    isolated(|db| scenario(db, end)).await;
     drop(child.stdin.take());
     assert!(
         timeout(Duration::from_secs(10), child.wait())

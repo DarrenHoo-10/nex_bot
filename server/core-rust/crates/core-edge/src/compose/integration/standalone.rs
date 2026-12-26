@@ -1,6 +1,7 @@
 //! Run the two independently built local-compose binaries against the same
 //! isolated database as the in-process fixture. Only throwaway roles may log in.
 use super::*;
+mod routes;
 use sqlx::Executor;
 use std::process::Stdio;
 use tokio::{process::Command, time::timeout};

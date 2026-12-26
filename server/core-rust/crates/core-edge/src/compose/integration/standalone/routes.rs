@@ -1,0 +1,220 @@
+//! Compare raw HTTP status on isolated child processes. Only emit a method,
+//! synthetic route and status codes. No URLs, bodies or credentials.
+use super::*;
+use reqwest::{Client, Method};
+use tokio::{net::TcpStream, process::Child, time::sleep};
+
+async fn listening(child: &mut Child, addr: SocketAddr) {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "fixture exited before serving"
+            );
+            if TcpStream::connect(addr).await.is_ok() {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("fixture failed to start");
+}
+
+async fn login(client: &Client, origin: &str) -> String {
+    let mut challenge = client
+        .post(format!("{origin}/api/auth/start"))
+        .json(&json!({"account":"owner@example.org"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    challenge["password"] = json!("temporary");
+    let login = client
+        .post(format!("{origin}/api/auth/respond"))
+        .json(&challenge)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    login["token"].as_str().unwrap().to_owned()
+}
+
+async fn status(
+    client: &Client,
+    origin: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+) -> (u16, bool) {
+    let mut request = client.request(
+        Method::from_bytes(method.as_bytes()).unwrap(),
+        format!("{origin}{path}"),
+    );
+    if let Some(t) = token {
+        request = request.bearer_auth(t);
+    }
+    if method != "GET" {
+        request = request.json(&json!({}));
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let named = status == 503
+        && response
+            .json::<Value>()
+            .await
+            .is_ok_and(|v| v["code"] == "domain_unavailable");
+    (status, named)
+}
+
+struct Pair<'a> {
+    client: Client,
+    legacy: &'a str,
+    rust: &'a str,
+    failures: Vec<String>,
+}
+impl Pair<'_> {
+    async fn compare(&mut self, method: &str, path: &str, tokens: (&str, &str), expected: u16) {
+        let (old_public, new_public, old, new) = tokio::join!(
+            status(&self.client, self.legacy, method, path, None),
+            status(&self.client, self.rust, method, path, None),
+            status(&self.client, self.legacy, method, path, Some(tokens.0)),
+            status(&self.client, self.rust, method, path, Some(tokens.1)),
+        );
+        eprintln!(
+            "ROUTE {method} {path} {} {} {} {}",
+            old_public.0, new_public.0, old.0, new.0
+        );
+        if old_public.0 != 401
+            || new_public.0 != 401
+            || new.0 != expected
+            || (expected == 503 && !new.1)
+            || (expected == 200 && old.0 != new.0)
+        {
+            self.failures.push(format!("{method} {path}"));
+        }
+    }
+}
+impl Programs {
+    pub(in crate::compose::integration) async fn compare(
+        mut self,
+        peer: &compare::Peer,
+        public: SocketAddr,
+        internal: SocketAddr,
+        workspace: SocketAddr,
+    ) {
+        let mut worker = self.worker.spawn().unwrap();
+        listening(&mut worker, workspace).await;
+        let mut edge = self.edge.spawn().unwrap();
+        listening(&mut edge, internal).await;
+        listening(&mut edge, public).await;
+        let origin = format!("http://{public}");
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let token = login(&client, &origin).await;
+        let mut pair = Pair {
+            client,
+            legacy: &peer.origin,
+            rust: &origin,
+            failures: vec![],
+        };
+        let owner = (compare::FIXTURE_TOKEN, token.as_str());
+        for path in [
+            "/api/todos",
+            "/api/agents/skills",
+            "/api/cli-agents/auto-approval/history",
+        ] {
+            pair.compare("GET", path, owner, 200).await;
+        }
+        for (method, path) in [
+            ("GET", "/api/cli-agents"),
+            ("POST", "/api/cli-agents/hide"),
+            ("POST", "/api/cli-agents/teams/run1/pause"),
+            ("POST", "/api/cli-agents/teams/run1/resume"),
+            ("POST", "/api/cli-agents/teams/run1/cancel"),
+            ("POST", "/api/cli-agents/teams/run1/workers/worker1/stop"),
+            ("POST", "/api/cli-agents/teams/run1/workers/worker1/retry"),
+            ("GET", "/api/cli-agents/supervision"),
+            ("PUT", "/api/cli-agents/supervision"),
+            ("GET", "/api/cli-agents/accounts"),
+            ("GET", "/api/memory/items"),
+            ("GET", "/api/memory/library/book"),
+            ("GET", "/api/feishu/accounts"),
+            ("GET", "/api/wecom"),
+            ("GET", "/api/finance/models"),
+            ("GET", "/api/jobs/detail"),
+            ("GET", "/api/routines/occurrence"),
+            ("POST", "/api/attachments/archive"),
+        ] {
+            pair.compare(method, path, owner, 503).await;
+        }
+        // Use a paired, local-only Bot on the old server. The G fixture has
+        // a matching resource grant. D22 itself is not installed on W yet.
+        let ext = (peer.external.as_str(), "fixture-ext");
+        let mut count = 0;
+        for line in workspace::LEGACY
+            .lines()
+            .filter(|line| line.starts_with("/api/ext/v1/"))
+        {
+            let (path, methods) = line.split_once(' ').unwrap();
+            if !methods.split(',').any(|m| m == "GET") || path == "/api/ext/v1/signal" {
+                continue;
+            }
+            let mut concrete = path.to_owned();
+            for field in ["{id}", "{book}", "{page}", "{file}"] {
+                concrete = concrete.replace(field, "fixture");
+            }
+            pair.compare("GET", &concrete, ext, 503).await;
+            count += 1;
+        }
+        assert!(count >= 20);
+        for path in [
+            "/api/ext/v1/cli/sessions/start",
+            "/api/ext/v1/secrets/request",
+        ] {
+            pair.compare("POST", path, ext, 503).await;
+        }
+        // The separate G proxy still signs the static path on this branch.
+        // Record its behavior explicitly. W's method selection is asserted
+        // independently with the expected template and a mismatched template.
+        for (method, path, tokens) in [
+            ("GET", "/api/ext/v1/cli/sessions/start", ext),
+            ("PATCH", "/api/ext/v1/memory/recall", ext),
+            ("PATCH", "/api/ext/v1/secrets/request", ext),
+            ("DELETE", "/api/ext/v1/secrets/request", ext),
+            ("GET", "/api/attachments/archive", owner),
+        ] {
+            let (old_public, new_public, old, new) = tokio::join!(
+                status(&pair.client, pair.legacy, method, path, None),
+                status(&pair.client, pair.rust, method, path, None),
+                status(&pair.client, pair.legacy, method, path, Some(tokens.0)),
+                status(&pair.client, pair.rust, method, path, Some(tokens.1)),
+            );
+            eprintln!(
+                "COLLISION {method} {path} {} {} {} {}",
+                old_public.0, new_public.0, old.0, new.0
+            );
+            assert_eq!(new_public.0, 401);
+            assert_ne!(new.0, 405);
+        }
+        edge.kill().await.unwrap();
+        worker.kill().await.unwrap();
+        assert!(
+            pair.failures.is_empty(),
+            "status discrepancies: {:?}",
+            pair.failures
+        );
+    }
+}

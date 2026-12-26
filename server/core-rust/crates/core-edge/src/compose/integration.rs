@@ -171,6 +171,7 @@ mod compare;
 mod standalone;
 enum End {
     Occupied,
+    Processes(compare::Peer),
     Compare(compare::Peer),
     Logout,
     Drain,
@@ -304,7 +305,7 @@ async fn scenario(db: Database, end: End) {
         "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
     )
     .await;
-    if let End::Compare(peer) = &end {
+    if let End::Compare(peer) | End::Processes(peer) = &end {
         peer.seed(&db, &wctx, &wf).await;
     }
     if matches!(end, End::Occupied) {
@@ -377,6 +378,14 @@ async fn scenario(db: Database, end: End) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    if let End::Processes(peer) = &end {
+        let programs = standalone::Programs::new(&db, &dir, &cfg, addr, callback).await;
+        drop((public, internal, workspace));
+        programs.compare(peer, addr, callback, w).await;
+        old_server.abort();
+        upstream.abort();
+        return;
+    }
     let root = core_domain::domains::identity::random::<32>().unwrap();
     let wcfg = workspace::Settings {
         auth: WorkspaceAuth {
@@ -551,6 +560,8 @@ async fn scenario(db: Database, end: End) {
     for (path, domain) in [
         ("/api/client/update", "D01"),
         ("/api/cli-agents/stream", "D25"),
+        ("/api/cli-agents", "D25"),
+        ("/api/cli-agents/supervision", "D25"),
         ("/api/cli-agents/accounts", "D24"),
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),
@@ -565,6 +576,35 @@ async fn scenario(db: Database, end: End) {
         let missing = get(path).bearer_auth(token).send().await.unwrap();
         assert_eq!(missing.status(), 503, "{path}");
         assert!(missing.text().await.unwrap().contains(domain), "{path}");
+    }
+    for (method, path) in [
+        ("PUT", "/api/cli-agents/supervision"),
+        ("POST", "/api/cli-agents/hide"),
+        ("POST", "/api/cli-agents/teams/run1/pause"),
+        ("POST", "/api/cli-agents/teams/run1/resume"),
+        ("POST", "/api/cli-agents/teams/run1/cancel"),
+        ("POST", "/api/cli-agents/teams/run1/workers/worker1/stop"),
+        ("POST", "/api/cli-agents/teams/run1/workers/worker1/retry"),
+    ] {
+        let req = || {
+            client
+                .request(method.parse().unwrap(), format!("{origin}{path}"))
+                .json(&json!({}))
+        };
+        assert_eq!(req().send().await.unwrap().status(), 401);
+        assert_eq!(
+            req()
+                .bearer_auth(token)
+                .header("sec-fetch-site", "cross-site")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let response = req().bearer_auth(token).send().await.unwrap();
+        assert_eq!(response.status(), 503, "{method} {path}");
+        assert!(response.text().await.unwrap().contains("D25"));
     }
     for (path, domain) in [
         ("/api/devices/phone", "D04"),
@@ -690,7 +730,7 @@ async fn scenario(db: Database, end: End) {
         0
     );
     match end {
-        End::Occupied => unreachable!(),
+        End::Occupied | End::Processes(_) => unreachable!(),
         End::Rotate => {
             // Simulate losing the wake after the receipt was committed. Only
             // the repeated control message should prompt an immediate recheck.

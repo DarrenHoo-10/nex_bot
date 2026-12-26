@@ -1,4 +1,4 @@
-# d9f34a2b2a01c1474879d6c3351eccb030931dbb
+# 07652835c15ac09e11d71a28e20c0e3b7bb128ba
 /api/account/delete POST
 /api/account/link/confirm POST
 /api/account/link/poll POST
@@ -57,6 +57,7 @@
 /api/bots/policy POST
 /api/bots/update POST
 /api/cancel POST
+/api/cli-agents GET
 /api/cli-agents/accounts GET
 /api/cli-agents/accounts/default POST
 /api/cli-agents/accounts/probe POST
@@ -87,6 +88,7 @@
 /api/cli-agents/harnesses/install POST
 /api/cli-agents/harnesses/status POST
 /api/cli-agents/harnesses/upgrade POST
+/api/cli-agents/hide POST
 /api/cli-agents/images POST
 /api/cli-agents/images/{id} GET
 /api/cli-agents/interrupt POST
@@ -131,9 +133,14 @@
 /api/cli-agents/steer-waiting POST
 /api/cli-agents/stream GET
 /api/cli-agents/summary-settings GET,PUT
-/api/cli-agents/supervision GET
+/api/cli-agents/supervision GET,PUT
 /api/cli-agents/team-settings GET,PUT
 /api/cli-agents/teams GET
+/api/cli-agents/teams/{runId}/cancel POST
+/api/cli-agents/teams/{runId}/pause POST
+/api/cli-agents/teams/{runId}/resume POST
+/api/cli-agents/teams/{runId}/workers/{workerName}/retry POST
+/api/cli-agents/teams/{runId}/workers/{workerName}/stop POST
 /api/cli-agents/timeline GET
 /api/cli-agents/translate POST
 /api/cli-agents/translation-settings GET,POST

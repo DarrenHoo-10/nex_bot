@@ -61,11 +61,36 @@ for name, expr in re.findall(r"const (\w+Match) = /\^(.+?)\$/\.exec\(url\.pathna
              "todoMatch": "GET PATCH", "secretItemMatch": "DELETE PATCH"}[name], path)
 
 cli = source("cli-agents/routes")
-read, writes = cli.split("if (get) {", 1)[1].split("if (put) {", 1)
-put, post = writes.split("switch (pathname)", 1)
-for method, section in [("GET", read), ("PUT", put), ("POST", post)]:
-    for path in re.findall(r'(?:case |pathname === )"(/api/cli-agents/[^"]+)"', section):
-        add(method, path)
+# The sets are the admission gate. Some allowed paths use a default branch
+# rather than a case label (notably hide and PUT supervision).
+sets = re.findall(r"const (\w+)_ROUTES\s*=\s*new Set\(\[(.*?)\]\);", cli, re.S)
+if {method for method, _ in sets} != {"GET", "PUT", "POST"}:
+    raise ValueError("review the CLI method sets")
+for method, entries in sets:
+    for entry in entries.split(","):
+        if entry.strip():
+            path = re.fullmatch(r"""['"](/api/cli-agents(?:/[-\w/]+)?)['"]""", entry.strip())
+            if not path:
+                raise ValueError(f"unsupported entry in {method}_ROUTES: {entry}")
+            add(method, path[1])
+
+# Convert only the known capture syntax. Fail on a new matcher instead of
+# silently emitting an incomplete or malformed route.
+patterns = dict(re.findall(r"const (TEAM_\w+_RE)\s*=\s*/\^(.+?)\$/;", cli))
+used = set(re.findall(r"(\w+_RE)\.exec\(pathname\)", cli))
+if used != patterns.keys() or len(used) != 2:
+    raise ValueError("review CLI team matchers")
+for name, expr in patterns.items():
+    prefix, _, actions = expr.replace(r"\/", "/").rpartition("/")
+    fields = iter(["runId", "workerName"])
+    prefix = re.sub(r"\(\[[^]]+\]\{\d+,\d+\}\)", lambda _: "{" + next(fields) + "}", prefix)
+    if not re.fullmatch(r"/api/cli-agents/teams/\{runId\}(?:/workers/\{workerName\})?", prefix):
+        raise ValueError(f"unsupported {name} prefix: {prefix}")
+    choices = re.fullmatch(r"\(([-\w]+(?:\|[-\w]+)*)\)", actions)
+    if not choices:
+        raise ValueError(f"unsupported {name} actions: {actions}")
+    for action in choices[1].split("|"):
+        add("POST", f"{prefix}/{action}")
 
 for method, suffix in re.findall(r'request.method === "(\w+)" && sub === "([^"]*)"', index):
     add(method, ("/api/memory/items/" + suffix).rstrip("/"))
@@ -98,6 +123,14 @@ for group, actions in [("secrets/{id}", "restore reveal-ticket"),
     for action in actions.split():
         add("POST", f"/api/{group}/{action}")
 add("POST", "/api/auth/register/code")
+
+# Reverse audit independent of the handler syntax. Prefixes ending in "/"
+# are dispatch groups, not standalone API paths.
+for filename, text in [("index", index), ("cli-agents/routes", cli)]:
+    literals = set(re.findall(r"""["'`](/api/[-.\w/]+)["'`]""", text))
+    missing = sorted(path for path in literals if not path.endswith("/") and path not in routes)
+    if missing:
+        raise ValueError(f"unclassified paths in {filename}: {missing}")
 
 out = Path(__file__).with_name("legacy-routes.txt")
 out.write_text(f"# {sha}\n" + "".join(

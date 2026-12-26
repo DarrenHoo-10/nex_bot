@@ -21,7 +21,7 @@ fn owner(path: &str) -> Option<&'static str> {
         {
             "D23 teams"
         }
-        p if p.starts_with("/api/cli-agents/") => "D25 cli_sessions",
+        p if p == "/api/cli-agents" || p.starts_with("/api/cli-agents/") => "D25 cli_sessions",
         p if p.starts_with("/api/memory/library") => "D26 library",
         p if p == "/api/memory" || p.starts_with("/api/memory/") => "D27 memory",
         _ => return None,

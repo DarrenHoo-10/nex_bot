@@ -61,6 +61,11 @@ const app = await createPersonalApp({
   host: '127.0.0.1', port: 0, identity: false, memoryRuntime: false,
   hostDevice: false, hostComputer: false, dictationProvider: null,
 });
+if (process.argv[5] === 'routes') {
+  const { code } = app.externalBots.startPairing({ platform: 'dot' }, app.origin);
+  const { token } = app.externalBots.pair({ code }, app.origin);
+  writeFileSync('external.fixture', token, { mode: 0o600, flag: 'wx' });
+}
 app.todos.setDailyPanel('enable');
 const pref = app.store.get("SELECT value_json,version,updated_at FROM user_preferences WHERE key='todo.dailyPanel'");
 if (!pref || app.todos.list().length !== 0) throw Error('unexpected SQLite fixture');
