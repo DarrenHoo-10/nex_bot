@@ -966,6 +966,9 @@ impl Gateway {
         let mut after = None;
         let mut error = None;
         loop {
+            if app.shutdown.is_cancelled() {
+                return Err(CoreError::Busy);
+            }
             let mut tx = store.write(ctx, fence).await?;
             let page = tx
                 .cancel_device_task(task, gateway.ports.runtime.as_ref(), after)

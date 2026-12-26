@@ -664,8 +664,10 @@ impl PgWrite {
         let mut more = rows.len() == 32;
         let mut error = None;
         let mut targets = vec![];
-        for (device, id, digest) in rows {
-            if self.batch_full() {
+        for (index, (device, id, digest)) in rows.into_iter().enumerate() {
+            // Waiting for the workflow lock can already spend the page budget.
+            // Always attempt one stop so the next transaction advances.
+            if index > 0 && self.batch_full() {
                 more = true;
                 break;
             }
