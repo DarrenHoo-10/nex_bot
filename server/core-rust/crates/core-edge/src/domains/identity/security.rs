@@ -262,7 +262,10 @@ fn attachment(headers: &HeaderMap) -> bool {
             }
             rest = chars.as_str().trim_start();
         } else {
-            rest = val.trim_start_matches(token);
+            // W and Node both use encodeURIComponent for the extended
+            // filename. Parentheses are left literal only in this value.
+            let extended = key.eq_ignore_ascii_case("filename*");
+            rest = val.trim_start_matches(|c| token(c) || extended && matches!(c, '(' | ')'));
             if val.len() == rest.len() {
                 return false;
             }

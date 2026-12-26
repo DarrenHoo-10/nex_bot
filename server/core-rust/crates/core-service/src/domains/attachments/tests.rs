@@ -135,7 +135,7 @@ impl References<PgRead, PgWrite> for Proof {
 }
 const SEED: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
  INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
- INSERT INTO app.bots VALUES(app.current_wid(),'b','fixture','active')";
+ INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','fixture','active')";
 #[tokio::test]
 async fn durable_multipart_and_concurrent_annotations() {
     async fn run(db: core_store::postgres::fixture::Database) {

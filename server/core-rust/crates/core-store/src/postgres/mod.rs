@@ -24,6 +24,29 @@ use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Only the schema owner applies files. Import principals recheck the
+/// same postcondition and have no DDL rights to repair a missing trigger.
+pub enum Migration<'a> {
+    Apply(&'a std::path::Path),
+    VerifyImport,
+}
+pub async fn migrate(
+    pool: &PgPool,
+    mode: Migration<'_>,
+) -> std::result::Result<(), sqlx::migrate::MigrateError> {
+    if let Migration::Apply(path) = mode {
+        sqlx::migrate::Migrator::new(path.to_path_buf())
+            .await?
+            .run(pool)
+            .await?;
+    }
+    // Re-run even when SQLx skipped every file, including version 999.
+    sqlx::query("SELECT control.attach_bot_scope()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Issued by the local cutover controller, never derived from request headers.
 /// The controller cancels `revoked` on loss of its channel or a new cut.
 #[derive(Clone)]
@@ -71,6 +94,7 @@ pub struct Writer {
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
     workflow: bool,
+    commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     started: Instant,
     items: Vec<savepoint::Item>,
     busy: u32,
@@ -345,6 +369,7 @@ impl Store for PgStore {
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
             workflow: false,
+            commit_checks: Vec::new(),
             started,
             items: Vec::new(),
             busy: 0,
@@ -361,6 +386,11 @@ impl Store for PgStore {
 impl PgWrite {
     pub fn fence(&self) -> &WriteFence {
         &self.mode.fence
+    }
+    /// Revalidate local authority after all database waits, immediately before
+    /// COMMIT. Checks apply to the whole transaction and must never perform I/O.
+    pub fn check_before_commit(&mut self, check: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
+        self.mode.commit_checks.push(check);
     }
     /// Lossy hints only. Durable work must also be discoverable in the DB.
     pub fn notify_on_commit(&mut self, topic: &'static str) {

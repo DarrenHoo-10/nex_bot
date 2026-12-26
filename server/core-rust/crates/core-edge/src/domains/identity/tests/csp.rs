@@ -26,6 +26,15 @@ pub(super) async fn content(uri: Uri) -> Response {
         let mut response = Response::builder().header("content-type", mime);
         for value in match disposition {
             "download" => vec!["attachment; filename*=UTF-8''report.pdf"],
+            "copy" => vec!["attachment; filename*=UTF-8''report%20(1).pdf"],
+            "contract" => {
+                vec!["attachment; filename*=UTF-8''%E5%90%88%E5%90%8C(%E7%BB%88%E7%89%88).pdf"]
+            }
+            "regular" => vec!["attachment; filename=report(1).pdf"],
+            "comma" => vec!["attachment; filename*=UTF-8''a,inline"],
+            "semicolon" => vec!["attachment; filename*=UTF-8''a;inline"],
+            "space" => vec!["attachment; filename*=UTF-8''a b.pdf"],
+            "repeat" => vec!["attachment; filename*=UTF-8''a(1); FILENAME*=UTF-8''b"],
             "quoted" => vec!["ATTACHMENT; filename=\"a,b;c\""],
             "inline" => vec!["inline"],
             "joined" => vec!["attachment; filename=x, inline"],
@@ -200,6 +209,13 @@ async fn only_unambiguous_downloads_bypass_the_inline_content_check() {
             ] {
                 for mode in [
                     "download",
+                    "copy",
+                    "contract",
+                    "regular",
+                    "comma",
+                    "semicolon",
+                    "space",
+                    "repeat",
                     "quoted",
                     "none",
                     "inline",
@@ -214,7 +230,9 @@ async fn only_unambiguous_downloads_bypass_the_inline_content_check() {
                             .insert("authorization", "Bearer bot-token".parse().unwrap());
                     }
                     let response = f.public.clone().oneshot(request).await.unwrap();
-                    if path.starts_with("/api/ext/") && matches!(mode, "download" | "quoted") {
+                    if path.starts_with("/api/ext/")
+                        && matches!(mode, "download" | "quoted" | "copy" | "contract")
+                    {
                         assert_eq!(response.status(), 200);
                         assert_eq!(response.headers()[CSP], "sandbox; default-src 'none'");
                         assert_eq!(to_bytes(response.into_body(), 64).await.unwrap(), "bytes");

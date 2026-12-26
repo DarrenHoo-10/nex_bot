@@ -5,6 +5,21 @@ use crate::postgres::PgRead;
 use core_domain::domains::{connectors as c, models as m};
 
 pub trait ModelEvents: Send + Sync {
+    // D08 supplies both operations together. An unconnected runtime
+    // must fail task resolution before a paid request can be dispatched.
+    fn image_task<'a>(&'a self, _tx: &'a mut PgWrite, _operation: &'a str) -> Pending<'a, String> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn save_image<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _operation: &'a str,
+        _model_id: &'a str,
+        _mime: &'a str,
+        _bytes: &'a [u8],
+    ) -> Pending<'a, String> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
     fn running<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, bool>;
     fn changed<'a>(&'a self, tx: &'a mut PgWrite, event: m::Change<'a>) -> Pending<'a, ()>;
 }
@@ -13,6 +28,19 @@ pub struct ModelLinks<T> {
     pub network: m::network::Network,
 }
 impl<T: ModelEvents> m::Links<PgWrite, PgRead> for ModelLinks<T> {
+    fn image_task<'a>(&'a self, tx: &'a mut PgWrite, operation: &'a str) -> Pending<'a, String> {
+        self.events.image_task(tx, operation)
+    }
+    fn save_image<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        operation: &'a str,
+        model_id: &'a str,
+        mime: &'a str,
+        bytes: &'a [u8],
+    ) -> Pending<'a, String> {
+        self.events.save_image(tx, operation, model_id, mime, bytes)
+    }
     fn authorize_read<'a>(
         &'a self,
         tx: &'a mut PgRead,
