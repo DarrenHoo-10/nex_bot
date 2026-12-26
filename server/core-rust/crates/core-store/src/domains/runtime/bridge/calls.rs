@@ -78,7 +78,7 @@ impl<A: ToolPolicy> approvals::Runtime<PgWrite> for Bridge<A> {
     }
 }
 
-async fn device_attempt(tx: &mut PgWrite, id: &str) -> Result<Attempt> {
+pub(super) async fn device_attempt(tx: &mut PgWrite, id: &str) -> Result<Attempt> {
     let row:Option<(String,Uuid)>=get!(tx,"SELECT o.effect_key,o.attempt_id FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key
         WHERE c.id=$1 AND c.status='executing' AND c.target_kind='device' AND o.state='sending' AND o.kind=$2 AND o.payload_ref=c.id
         AND o.claim_epoch=$3 FOR UPDATE OF o,c",id,TOOLS,number(tx.fence().epoch())?);

@@ -399,17 +399,30 @@ impl PgWrite {
                 );
             }
         }
-        self.audit_run(
-            "tool.receipt",
-            "tool_call",
-            id,
-            json!({"attempt":attempt.attempt_id}),
-        )
-        .await
+        Ok(())
     }
     pub(super) async fn write_result(&mut self, result: &ToolResult) -> Result<()> {
         let content = result.result.to_string();
-        let status = match result.outcome {
+        self.store_result(
+            &result.call_id,
+            result.outcome,
+            &content,
+            &hash(&content),
+            json!(result.media),
+        )
+        .await
+    }
+
+    /// The caller has already masked, encoded and hashed the body.
+    pub(super) async fn store_result(
+        &mut self,
+        call: &str,
+        outcome: ToolOutcome,
+        content: &str,
+        digest: &str,
+        media: Value,
+    ) -> Result<()> {
+        let status = match outcome {
             ToolOutcome::Succeeded => "succeeded",
             ToolOutcome::Rejected => "rejected",
             ToolOutcome::Cancelled => "cancelled",
@@ -418,18 +431,18 @@ impl PgWrite {
         exec!(
             self,
             "UPDATE app.tool_calls SET status=$2,result_json=$3,result_hash=$4,media=$5,version=version+1,interrupted=$6 WHERE id=$1",
-            &result.call_id,
+            call,
             status,
-            &content,
-            hash(&content),
-            json!(result.media),
-            result.outcome == ToolOutcome::Interrupted
+            content,
+            digest,
+            media,
+            outcome == ToolOutcome::Interrupted
         );
         exec!(self,"INSERT INTO app.runtime_deliveries(wid,runtime_session_id,tool_call_id,workspace_id,owner_user_id,conversation_id,result_hash,status,created_at)
            SELECT wid,runtime_session_id,id,workspace_id,owner_user_id,conversation_id,result_hash,'pending',$2
            FROM app.tool_calls c WHERE id=$1 AND c.retention_stage=0 AND EXISTS(
              SELECT FROM app.tasks t WHERE t.id=c.task_id AND t.ended_at IS NULL AND t.status<>'cancelling')
-           ON CONFLICT DO NOTHING",&result.call_id,now());
+           ON CONFLICT DO NOTHING",call,now());
         Ok(())
     }
 
@@ -451,6 +464,24 @@ impl PgWrite {
         {
             return Err(CoreError::Invalid);
         }
+        let decision = self.start_reconciliation(op, proof).await?;
+        let mut masked = result.clone();
+        ports.mask_result(self, &op.call_id, &mut masked).await?;
+        self.write_result(&masked).await?;
+        self.complete_reconciliation(
+            op,
+            proof,
+            &decision,
+            masked.outcome == ToolOutcome::Succeeded,
+        )
+        .await
+    }
+
+    pub(super) async fn start_reconciliation(
+        &mut self,
+        op: &Operation,
+        proof: &str,
+    ) -> Result<String> {
         let stored: Option<(Option<String>,)> = get!(
             self,
             "SELECT effect_key FROM app.tool_calls WHERE id=$1 AND version=$2 AND argument_hash=$3 AND status='unknown' AND retention_stage=0 FOR UPDATE",
@@ -482,12 +513,19 @@ impl PgWrite {
             // receipt as evidence and do not manufacture an outbox delivery.
             hash(&json!(["import", op.call_id, op.hash, proof]).to_string())
         };
-        let mut masked = result.clone();
-        ports.mask_result(self, &op.call_id, &mut masked).await?;
-        self.write_result(&masked).await?;
+        Ok(decision)
+    }
+
+    pub(super) async fn complete_reconciliation(
+        &mut self,
+        op: &Operation,
+        proof: &str,
+        decision: &str,
+        succeeded: bool,
+    ) -> Result<()> {
         exec!(self,"INSERT INTO app.call_reconciliations(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,decision_key,expected_call_version,source,outcome,evidence_json,created_at)
              SELECT wid,$1,id,workspace_id,owner_user_id,argument_hash,$2,$3,'tool_receipt',$4,$5,$6 FROM app.tool_calls WHERE id=$7",
-             id(),decision,op.version,if masked.outcome==ToolOutcome::Succeeded{"confirmed_succeeded"}else{"confirmed_failed"},json!({"ref":proof}).to_string(),now(),&op.call_id);
+             id(),decision,op.version,if succeeded{"confirmed_succeeded"}else{"confirmed_failed"},json!({"ref":proof}).to_string(),now(),&op.call_id);
         self.wake_reviewed_task(&op.task).await
     }
 
