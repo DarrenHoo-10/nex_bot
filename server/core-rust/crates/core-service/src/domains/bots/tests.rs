@@ -831,3 +831,61 @@ async fn unsent_and_definitely_unexecuted_deletes_leave_no_reservation() {
         assert_eq!(rows,[("ready".into(),0),("ready".into(),1)]);
     }).await;
 }
+
+#[tokio::test]
+async fn scope_writers_share_the_bot_but_retirement_fences_children() {
+    isolated(|db| async move {
+        let (state,ctx,fence,partners)=state(&db).await;
+        let app=crate::http::router(&[ROUTES],state.clone());
+        let bot=create(&app,"concurrent").await;
+        let writer=||async {
+            let mut tx=db.runtime.begin().await.unwrap();
+            sqlx::query("SELECT set_config('app.wid',$1,true),set_config('lock_timeout','3s',true)")
+                .bind(db.wid.to_string()).execute(&mut *tx).await.unwrap();
+            sqlx::query("SELECT control.bind_writer($1,1,$2,1)")
+                .bind(db.cut).bind(fence.owner_boot()).execute(&mut *tx).await.unwrap();
+            tx
+        };
+        let mut chat=writer().await;
+        let mut todo=writer().await;
+        // Reproduce the D07/D10 lock order: both SHARE locks precede either
+        // child write. Upgrading either of them to NO KEY UPDATE deadlocks.
+        for tx in [&mut chat,&mut todo] {
+            sqlx::query("SELECT id FROM app.bots WHERE wid=$1 AND id=$2 FOR SHARE")
+                .bind(db.wid).bind(&bot).fetch_one(&mut **tx).await.unwrap();
+        }
+        let add_chat=async {
+            sqlx::query("INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at)
+              VALUES($1,'c','personal','local-owner',$2,'t','open',1)")
+              .bind(db.wid).bind(&bot).execute(&mut *chat).await.unwrap();
+            chat.commit().await.unwrap();
+        };
+        let add_todo=async {
+            sqlx::query("INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,bot_id,priority,status,created_at,updated_at)
+              VALUES($1,'t','personal','local-owner','t',$2,'普通','todo',1,1)")
+              .bind(db.wid).bind(&bot).execute(&mut *todo).await.unwrap();
+            todo.commit().await.unwrap();
+        };
+        tokio::join!(add_chat,add_todo);
+        let revision:i64=sqlx::query_scalar("SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=$1 AND bot_id=$2")
+            .bind(db.wid).bind(&bot).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(revision,2);
+        let ticket=preview(&app,&bot,"delete").await;
+        let mut retire=state.store().unwrap().write(&ctx,&fence).await.unwrap();
+        retire.execute_bot(partners.as_ref(),"retire",ticket["previewId"].as_str().unwrap(),None).await.unwrap();
+        let mut late=writer().await;
+        sqlx::query("SET LOCAL lock_timeout='150ms'").execute(&mut *late).await.unwrap();
+        // No FK change, so only the scope trigger can enforce this barrier.
+        let blocked=sqlx::query("UPDATE app.conversations SET title='late' WHERE wid=$1 AND id='c'")
+            .bind(db.wid).execute(&mut *late).await.unwrap_err();
+        assert_eq!(blocked.as_database_error().unwrap().code().as_deref(),Some("55P03"));
+        late.rollback().await.unwrap();
+        retire.commit().await.unwrap();
+        let mut late=writer().await;
+        let rejected=sqlx::query("INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,status)
+            VALUES($1,'late','personal','local-owner',$2,'open')")
+            .bind(db.wid).bind(&bot).execute(&mut *late).await.unwrap_err();
+        assert_eq!(rejected.as_database_error().unwrap().code().as_deref(),Some("23514"));
+        late.rollback().await.unwrap();
+    }).await;
+}

@@ -199,7 +199,8 @@ CREATE INDEX bot_cleanup_operation ON app.bot_object_cleanup(wid,operation_id);
 CREATE INDEX bot_reservation_token ON app.bot_object_reservations(wid,token);
 CREATE INDEX bot_avatar_key ON app.bot_avatar_objects(wid,object_key);
 
--- Serialize child writes with the preview/execute lock on the bot. A message
+-- KEY SHARE coexists with the child's FOR SHARE. The revision upsert
+-- serializes increments. Preview and retirement take FOR UPDATE first. A message
 -- queued behind a deletion cannot become part of an already confirmed purge.
 CREATE FUNCTION app.bump_bot_scope() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -227,7 +228,7 @@ BEGIN
       FROM app.bots bot JOIN (
         SELECT id,count(*) AS delta FROM unnest(ids) AS touched(id) GROUP BY id
       ) changes ON changes.id=bot.id
-      WHERE bot.wid=w ORDER BY bot.id FOR NO KEY UPDATE OF bot LOOP
+      WHERE bot.wid=w ORDER BY bot.id FOR KEY SHARE OF bot LOOP
     IF b.status='active' THEN
       INSERT INTO app.bot_lifecycle_revisions AS r(wid,bot_id,revision) VALUES(w,b.id,b.delta)
         ON CONFLICT(wid,bot_id) DO UPDATE SET revision=r.revision+excluded.revision;
