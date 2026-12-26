@@ -7,6 +7,12 @@ use crate::{
 use core_wire::domains::devices::Outstanding;
 use std::{collections::HashSet, time::Duration};
 
+const DEVICE_WRITE_CONFLICTS:&str = "SELECT d.read_only,t.tool_name,t.arguments_json::jsonb->>'operation'
+ FROM app.device_calls c LEFT JOIN app.device_dispatch d USING(wid,id)
+ LEFT JOIN app.tool_calls t ON d.id IS NULL AND t.wid=c.wid AND t.id=c.id AND t.target_kind='device' AND t.target_id=c.device_id
+ WHERE c.wid=$1 AND c.device_id<>$2 AND c.status='unknown'
+ AND coalesce(d.conversation_id,t.conversation_id)=$3 AND d.read_only IS NOT TRUE";
+
 pub fn operation_key(kind: &str, op: &str, device: &str) -> Result<EffectKey> {
     EffectKey::new(kind, op, device, 0)
 }
@@ -62,9 +68,9 @@ impl PgWrite {
             return Ok(None);
         };
         let reason = match (pending.as_deref(), status.as_deref()) {
-            (Some("unknown"), _) => "，需先在设备上核对它的执行结果",
+            (Some("unknown"), _) => "。请重连原设备，或在设备页移除它。",
             (None, None | Some("paused" | "awaiting_approval")) => return Ok(None),
-            (None, Some("needs_reconciliation")) => "，需先核对它的执行结果",
+            (None, Some("needs_reconciliation")) => "。请重连原设备，或在设备页移除它。",
             _ => "",
         };
         let label = runtime.task_label(self, &task).await?;
@@ -128,24 +134,37 @@ impl PgWrite {
  .bind(w).bind(&op.device).fetch_all(self.connection()).await.map_err(db_error)?;
         for (id, status) in busy {
             if id == op.id {
-                return Err(bad("设备执行结果未知，禁止重放"));
+                return Err(bad(
+                    "设备执行结果未知，不会自动重试。请重连原设备，或在设备页移除它。",
+                ));
             }
             if status != "unknown" {
                 return Err(bad("设备仍在执行上一项调用，请稍后重试"));
             }
             if !op.read_only() || !reconciled.contains(&id) {
-                return Err(bad(
-                    "设备上有一次结果未知的调用，需在设备上核实后才能继续执行",
-                ));
+                return Err(bad("有一次操作结果未知。请重连原设备，或在设备页移除它。"));
             }
         }
         if !op.read_only() {
             // The workspace workflow lock also serializes changes of target.
-            let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.device_calls c LEFT JOIN app.device_dispatch d USING(wid,id) WHERE c.wid=$1 AND c.device_id<>$2 AND c.status='unknown' AND (d.id IS NULL OR (d.conversation_id=$3 AND NOT d.read_only)))")
- .bind(w).bind(&op.device).bind(&op.conversation).fetch_one(self.connection()).await.map_err(db_error)?;
-            if conflict {
+            // Imported calls lack a Rust dispatch row. Match their original
+            // conversation and read classification instead of fencing all users.
+            let conflicts = sqlx::query_as::<_, (Option<bool>, Option<String>, Option<String>)>(
+                DEVICE_WRITE_CONFLICTS,
+            )
+            .bind(w)
+            .bind(&op.device)
+            .bind(&op.conversation)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            if conflicts.into_iter().any(|(read, tool, operation)| {
+                !read.unwrap_or_else(|| {
+                    device_read(tool.as_deref().unwrap_or_default(), operation.as_deref())
+                })
+            }) {
                 return Err(bad(
-                    "原设备上的操作可能已经生效。请先核实其结果，再在另一台设备上执行更改。",
+                    "原设备上的操作可能已经生效。请重连原设备，或在设备页移除它，再更换设备操作。",
                 ));
             }
         }
@@ -241,9 +260,31 @@ impl PgWrite {
         }
         if !ids.is_empty() {
             self.notify_on_commit("device.steps");
-            runtime.unknown(self, &ids).await?
+            runtime.unknown(self, &ids).await?;
+            self.register_device_reviews(device, call, 32).await?;
         }
         Ok(ids)
+    }
+    /// Backfill even for disconnected or already revoked devices. A zero cut
+    /// identifies an imported call whose evidence came from the original tool.
+    async fn register_device_reviews(
+        &mut self,
+        device: Option<&str>,
+        call: Option<&str>,
+        limit: i64,
+    ) -> Result<u64> {
+        let w = self.context().wid();
+        let count=sqlx::query("INSERT INTO app.device_receipt_reviews(wid,call_id,device_id,argument_hash,source_cut,source_epoch,recorded_at)
+         SELECT c.wid,c.id,c.device_id,coalesce(p.argument_hash,t.argument_hash),coalesce(p.cut_id,$5),coalesce(p.cut_epoch,0),$4
+         FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id)
+         LEFT JOIN app.tool_calls t ON p.id IS NULL AND t.wid=c.wid AND t.id=c.id AND t.target_kind='device' AND t.target_id=c.device_id
+         WHERE c.wid=$1 AND c.status='unknown' AND c.received_at IS NULL AND ($2::text IS NULL OR c.device_id=$2)
+         AND ($3::text IS NULL OR c.id=$3) AND (p.device_id=c.device_id OR t.id IS NOT NULL)
+         AND NOT EXISTS(SELECT FROM app.device_receipt_reviews r WHERE r.wid=c.wid AND r.call_id=c.id)
+         ORDER BY c.device_id,c.created_at,c.id LIMIT $6 ON CONFLICT DO NOTHING")
+          .bind(w).bind(device).bind(call).bind(now_ms()).bind(Uuid::nil()).bind(limit)
+          .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        Ok(count)
     }
     pub async fn device_reconcile(
         &mut self,
@@ -262,15 +303,12 @@ impl PgWrite {
             }
             self.save_proof(link, &op).await?
         }
-        let f = self.fence().clone();
-        sqlx::query("INSERT INTO app.device_receipt_reviews(wid,call_id,device_id,argument_hash,source_cut,source_epoch,recorded_at)
-          SELECT p.wid,p.id,p.device_id,p.argument_hash,p.cut_id,p.cut_epoch,$5 FROM app.device_dispatch p
-          JOIN app.device_calls c USING(wid,id) WHERE p.wid=$1 AND p.device_id=$2 AND c.status='unknown'
-          AND (p.cut_id<>$3 OR p.cut_epoch<>$4) ON CONFLICT DO NOTHING")
-          .bind(w).bind(&link.device).bind(f.cut_id()).bind(f.cut_epoch() as i64).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        self.register_device_reviews(Some(&link.device), None, 32)
+            .await?;
+        // Reconcile is a read of the original device journal, never a call.
         let rows=sqlx::query_as::<_,(String,String,String,Option<String>)>("SELECT c.id,p.argument_hash,coalesce(t.status,'unknown'),p.operation FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
- LEFT JOIN app.tasks t ON t.wid=c.wid AND t.id=p.task_id WHERE c.wid=$1 AND c.device_id=$2 AND c.status='unknown' AND p.cut_id=$3 AND p.cut_epoch=$4 ORDER BY c.created_at,c.id")
- .bind(w).bind(&link.device).bind(f.cut_id()).bind(f.cut_epoch() as i64).fetch_all(self.connection()).await.map_err(db_error)?;
+ LEFT JOIN app.tasks t ON t.wid=c.wid AND t.id=p.task_id WHERE c.wid=$1 AND c.device_id=$2 AND p.device_id=c.device_id AND c.status='unknown' ORDER BY c.created_at,c.id")
+ .bind(w).bind(&link.device).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(rows
             .into_iter()
             .map(|(id, argument_hash, task_status, operation)| Outstanding {
@@ -304,6 +342,35 @@ impl PgWrite {
                 Err(CoreError::Forbidden)
             };
         };
+        if row.try_get::<String, _>("status").map_err(db_error)? == "cancelled" {
+            let digest = sqlx::query_scalar::<_, String>(
+                "SELECT argument_hash FROM app.device_receipt_reviews
+             WHERE wid=$1 AND call_id=$2 AND device_id=$3 AND resolved_at IS NOT NULL",
+            )
+            .bind(f.wid())
+            .bind(proof.id)
+            .bind(proof.device)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+            if let Some(digest) = digest {
+                if digest != proof.digest {
+                    return Err(CoreError::Forbidden);
+                }
+                sqlx::query(
+                    "INSERT INTO app.device_late_receipts(wid,call_id,wire_hash,received_at)
+                 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                )
+                .bind(f.wid())
+                .bind(proof.id)
+                .bind(proof.wire_hash)
+                .bind(now_ms())
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+                return Ok(ReceiptStatus::Duplicate);
+            }
+        }
         let origin: Option<Uuid> = row.try_get("cut_id").map_err(db_error)?;
         if origin.is_some() {
             if row
@@ -352,39 +419,45 @@ impl PgWrite {
             }
             return Ok(ReceiptStatus::Duplicate);
         }
-        if let Some(cut) = origin {
-            let source_epoch: i64 = row.try_get("cut_epoch").map_err(db_error)?;
-            if cut != f.cut_id() || source_epoch != f.cut_epoch() as i64 {
-                let status: String = row.try_get("status").map_err(db_error)?;
-                if status == "cancelled" {
-                    let reviewed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.device_receipt_reviews WHERE wid=$1 AND call_id=$2 AND resolved_at IS NOT NULL AND wire_hash=$3)")
-                        .bind(f.wid()).bind(proof.id).bind(proof.wire_hash).fetch_one(self.connection()).await.map_err(db_error)?;
-                    return Ok(if reviewed {
-                        ReceiptStatus::Duplicate
-                    } else {
-                        ReceiptStatus::NeedsReview
-                    });
-                }
-                sqlx::query("INSERT INTO app.device_receipt_reviews AS r(wid,call_id,device_id,argument_hash,source_cut,source_epoch,wire_hash,recorded_at)
-                    VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(wid,call_id) DO UPDATE SET wire_hash=excluded.wire_hash WHERE r.wire_hash IS NULL AND r.resolved_at IS NULL")
-                    .bind(f.wid()).bind(proof.id).bind(proof.device).bind(proof.digest).bind(cut).bind(source_epoch)
-                    .bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-                return Ok(ReceiptStatus::NeedsReview);
-            }
+        if origin.is_some() {
             let generation: i64 = row.try_get("owner_epoch").map_err(db_error)?;
             let connection: Uuid = row.try_get("connection").map_err(db_error)?;
             let status: String = row.try_get("status").map_err(db_error)?;
-            if generation > f.epoch() as i64
-                || ((connection != link.socket || generation != f.epoch() as i64)
-                    && status != "unknown")
+            // Only an interrupted operation may cross credentials, boots or
+            // cuts. The current device, argument and wire hashes were checked.
+            if status != "unknown"
+                && (!matches!(status.as_str(), "running" | "delivered")
+                    || connection != link.socket
+                    || generation != f.epoch() as i64
+                    || origin != Some(f.cut_id())
+                    || row.try_get::<i64, _>("cut_epoch").map_err(db_error)?
+                        != f.cut_epoch() as i64)
             {
                 return Err(CoreError::Forbidden);
             }
+        }
+        let pending = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT wire_hash FROM app.device_receipt_reviews
+          WHERE wid=$1 AND call_id=$2 AND resolved_at IS NULL FOR UPDATE",
+        )
+        .bind(f.wid())
+        .bind(proof.id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if pending
+            .flatten()
+            .is_some_and(|wire| wire != proof.wire_hash)
+        {
+            return Err(CoreError::Conflict);
         }
         let masked = runtime.masked(self, proof.id, result).await?;
         let encoded = device_result_json(&masked.to_string())?;
         let stored = hash(&encoded);
         let shared = runtime.settle(self, proof, &masked).await?;
+        sqlx::query("UPDATE app.device_receipt_reviews SET decision='matched_receipt',resolved_at=$4,wire_hash=$3,evidence_hash=$3
+          WHERE wid=$1 AND call_id=$2 AND resolved_at IS NULL")
+          .bind(f.wid()).bind(proof.id).bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         self.notify_on_commit("device.steps");
         sqlx::query("UPDATE app.device_calls SET status=$3,result_json=$4,result_in_tool=$5,result_hash=$6,wire_hash=$7,received_at=$8,version=version+1 WHERE wid=$1 AND id=$2")
  .bind(f.wid()).bind(proof.id).bind(if proof.failed{"failed"}else{"succeeded"}).bind(if shared{"null"}else{&encoded}).bind(shared).bind(stored).bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
@@ -400,6 +473,7 @@ impl PgWrite {
         Ok(ReceiptStatus::Settled)
     }
     pub async fn upgrade_ack(&mut self, device: &str, id: &str) -> Result<()> {
+        self.lock_workflow().await?;
         self.device_outcome("device.upgrade", device, id, Some("device-status"))
             .await
     }
@@ -501,6 +575,7 @@ impl PgWrite {
                 .await
                 .map_err(db_error)?;
         }
+        let inserted = self.register_device_reviews(None, None, 32).await?;
         let expired=sqlx::query("DELETE FROM app.device_pair_codes WHERE wid=$1 AND digest IN
             (SELECT digest FROM app.device_pair_codes WHERE wid=$1 AND expires_at<=$2 ORDER BY expires_at,digest LIMIT 128 FOR UPDATE SKIP LOCKED)")
             .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?.rows_affected();
@@ -511,7 +586,7 @@ impl PgWrite {
             WHERE p.wid=l.wid AND p.device_id=l.device_id AND p.task_id=l.task_id AND c.status IN ('delivered','running','unknown'))
           ORDER BY l.device_id,l.resource LIMIT 128 FOR UPDATE SKIP LOCKED)")
           .bind(w).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        Ok(more || expired == 128 || leases == 128)
+        Ok(more || inserted == 32 || expired == 128 || leases == 128)
     }
 }
 impl<M: Send> PgTx<M> {
@@ -523,11 +598,20 @@ impl<M: Send> PgTx<M> {
 
 impl<M: Send> PgTx<M> {
     pub async fn pending_device_reviews(&mut self, owner: &Owner) -> Result<Vec<ReceiptReview>> {
+        self.device_reviews_page(owner, None, None).await
+    }
+    pub async fn device_reviews_page(
+        &mut self,
+        owner: &Owner,
+        device: Option<&str>,
+        after: Option<(i64, &str)>,
+    ) -> Result<Vec<ReceiptReview>> {
         let w = self.context().wid();
         let rows=sqlx::query("SELECT r.* FROM app.device_receipt_reviews r JOIN app.device_calls c ON c.wid=r.wid AND c.id=r.call_id AND c.device_id=r.device_id
-            WHERE r.wid=$1 AND c.workspace_id=$2 AND c.owner_user_id=$3 AND c.status='unknown' AND r.resolved_at IS NULL
+            WHERE r.wid=$1 AND c.workspace_id=$2 AND c.owner_user_id=$3 AND c.status='unknown' AND r.decision IS NULL
+            AND ($4::text IS NULL OR r.device_id=$4) AND ($5::bigint IS NULL OR (r.recorded_at,r.call_id)>($5,$6))
             ORDER BY r.recorded_at,r.call_id LIMIT 100")
-            .bind(w).bind(&owner.workspace).bind(&owner.user).fetch_all(self.connection()).await.map_err(db_error)?;
+            .bind(w).bind(&owner.workspace).bind(&owner.user).bind(device).bind(after.map(|a|a.0)).bind(after.map(|a|a.1)).fetch_all(self.connection()).await.map_err(db_error)?;
         rows.into_iter()
             .map(|row| {
                 Ok(ReceiptReview {
@@ -537,12 +621,56 @@ impl<M: Send> PgTx<M> {
                     wire_hash: row.try_get("wire_hash").map_err(db_error)?,
                     source_cut: row.try_get("source_cut").map_err(db_error)?,
                     source_epoch: row.try_get("source_epoch").map_err(db_error)?,
+                    recorded_at: row.try_get("recorded_at").map_err(db_error)?,
                 })
             })
             .collect()
     }
 }
 impl PgWrite {
+    /// Called after owner-initiated revoke, under the same workflow lock.
+    /// Unsolicited disconnects and device-initiated revocation never count as evidence.
+    pub async fn close_removed_device(
+        &mut self,
+        owner: &Owner,
+        device: &str,
+        runtime: &dyn Runtime<PgWrite>,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        core_domain::domains::sync_push::session(self.context())?;
+        let w = self.context().wid();
+        if !self
+            .devices(owner, Some(device))
+            .await?
+            .iter()
+            .any(|d| d.status == "revoked")
+        {
+            return Err(CoreError::Forbidden);
+        }
+        self.mark_interrupted(Some(device), None, true, runtime)
+            .await?;
+        loop {
+            self.register_device_reviews(Some(device), None, 100)
+                .await?;
+            let batch = self.device_reviews_page(owner, Some(device), None).await?;
+            if batch.is_empty() {
+                break;
+            }
+            for review in batch {
+                self.resolve_device_review(
+                    owner,
+                    &review,
+                    Resolution::ClosedUnknown,
+                    "owner removed device",
+                    runtime,
+                )
+                .await?;
+            }
+        }
+        sqlx::query("DELETE FROM app.device_resource_leases WHERE wid=$1 AND device_id=$2 AND resource='screen'")
+            .bind(w).bind(device).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
     /// CAS the exact evidence presented to the owner. A later offline result
     /// invalidates a previously reviewed empty receipt. Closing never requeues.
     pub async fn resolve_device_review(
@@ -554,49 +682,124 @@ impl PgWrite {
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<()> {
         self.lock_workflow().await?;
-        let fence = self.fence().clone();
-        let reviewer = core_domain::domains::sync_push::session(self.context())?;
-        let reviewer = hash(reviewer);
-        if evidence.trim().is_empty() {
+        if evidence.trim().is_empty() || evidence.len() > 4096 {
             return Err(CoreError::Invalid);
         }
-        let evidence = hash(evidence);
+        self.resolve_device_review_hash(owner, review, resolution, &hash(evidence), runtime)
+            .await
+    }
+    pub async fn resolve_device_review_hash(
+        &mut self,
+        owner: &Owner,
+        review: &ReceiptReview,
+        resolution: Resolution,
+        evidence: &str,
+        runtime: &dyn Runtime<PgWrite>,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        let fence = self.fence().clone();
+        let reviewer = match self.context().principal() {
+            core_domain::access::Principal::Job(name) => hash(&format!("device-admin:{name}")),
+            _ => hash(core_domain::domains::sync_push::session(self.context())?),
+        };
+        if evidence.len() != 64
+            || !evidence.bytes().all(|b| b.is_ascii_hexdigit())
+            || evidence == hash("")
+        {
+            return Err(CoreError::Invalid);
+        }
         let label = match resolution {
             Resolution::NotExecuted => "confirmed_not_executed",
             Resolution::Stopped => "confirmed_stopped",
+            Resolution::ClosedUnknown => "closed_unknown",
         };
         let n=sqlx::query("UPDATE app.device_receipt_reviews r SET decision=$10,reviewer_hash=$11,evidence_hash=$12,resolved_at=$13
-            FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
+            FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id)
+            LEFT JOIN app.tool_calls t ON t.wid=c.wid AND t.id=c.id AND t.target_kind='device' AND t.target_id=c.device_id
             WHERE r.wid=$1 AND r.call_id=$2 AND r.device_id=$3 AND r.source_cut=$4 AND r.source_epoch=$5 AND r.argument_hash=$6
               AND r.wire_hash IS NOT DISTINCT FROM $7 AND r.resolved_at IS NULL AND c.wid=r.wid AND c.id=r.call_id
               AND c.device_id=r.device_id AND c.status='unknown' AND c.received_at IS NULL AND c.workspace_id=$8 AND c.owner_user_id=$9
-              AND p.argument_hash=r.argument_hash AND p.cut_id=r.source_cut AND p.cut_epoch=r.source_epoch")
+              AND r.recorded_at=$14 AND ((p.device_id=c.device_id AND p.argument_hash=r.argument_hash AND p.cut_id=r.source_cut AND p.cut_epoch=r.source_epoch)
+                 OR (r.source_epoch=0 AND t.argument_hash=r.argument_hash AND (p.id IS NULL OR p.argument_hash=r.argument_hash)))")
            .bind(fence.wid()).bind(&review.call).bind(&review.device).bind(review.source_cut).bind(review.source_epoch)
            .bind(&review.argument_hash).bind(&review.wire_hash).bind(&owner.workspace).bind(&owner.user)
-           .bind(label).bind(reviewer).bind(&evidence).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+           .bind(label).bind(reviewer).bind(evidence).bind(now_ms()).bind(review.recorded_at).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if n != 1 {
             return Err(CoreError::Conflict);
         }
         runtime.reviewed(self, review, resolution).await?;
-        self.device_outcome("device.call", &review.device, &review.call, None)
-            .await?;
-        let key = operation_key("device.call", &review.call, &review.device)?;
-        if let Some(attempt) = self.unknown_attempt(&key).await? {
-            self.reconcile(
-                &key,
-                attempt,
-                "device-owner-review",
-                &evidence,
-                match resolution {
-                    Resolution::NotExecuted => Decision::ConfirmedNotExecuted { retry: false },
-                    Resolution::Stopped => Decision::ConfirmedSent("confirmed-stopped"),
-                },
-            )
-            .await?;
+        for kind in ["device.call", "device.cancel"] {
+            self.device_outcome(kind, &review.device, &review.call, None)
+                .await?;
+            let key = operation_key(kind, &review.call, &review.device)?;
+            if let Some(attempt) = self.unknown_attempt(&key).await? {
+                match (kind, resolution) {
+                    ("device.call", Resolution::NotExecuted) => {
+                        self.reconcile(
+                            &key,
+                            attempt,
+                            "device-owner-review",
+                            evidence,
+                            Decision::ConfirmedNotExecuted { retry: false },
+                        )
+                        .await?
+                    }
+                    ("device.call", Resolution::Stopped) => {
+                        self.reconcile(
+                            &key,
+                            attempt,
+                            "device-owner-review",
+                            evidence,
+                            Decision::ConfirmedSent("confirmed-stopped"),
+                        )
+                        .await?
+                    }
+                    _ => {
+                        sqlx::query("SELECT control.reconcile_effect($1,$2,'device-closed-unknown',$3,'cancelled',NULL)")
+                            .bind(key.as_str()).bind(attempt).bind(evidence).execute(self.connection()).await.map_err(db_error)?;
+                    }
+                }
+            } else {
+                sqlx::query("UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=$1 AND effect_key=$2 AND state IN ('ready','claimed')")
+                    .bind(fence.wid()).bind(key.as_str()).execute(self.connection()).await.map_err(db_error)?;
+            }
         }
         sqlx::query("UPDATE app.device_calls SET status='cancelled',version=version+1 WHERE wid=$1 AND id=$2 AND status='unknown'")
            .bind(fence.wid()).bind(&review.call).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("DELETE FROM app.device_resource_leases l WHERE wid=$1 AND device_id=$2 AND resource='screen'
+            AND (EXISTS(SELECT FROM app.device_dispatch p WHERE p.wid=l.wid AND p.id=$3 AND p.task_id=l.task_id)
+              OR EXISTS(SELECT FROM app.tool_calls t WHERE t.wid=l.wid AND t.id=$3 AND t.task_id=l.task_id))
+            AND NOT EXISTS(SELECT FROM app.device_calls c WHERE c.wid=l.wid AND c.device_id=l.device_id AND c.status IN ('delivered','running','unknown'))")
+            .bind(fence.wid()).bind(&review.device).bind(&review.call).execute(self.connection()).await.map_err(db_error)?;
         self.notify_on_commit("device.steps");
         Ok(())
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl PgWrite {
+    /// Execute both production plans under the same RLS and writer guards.
+    /// The fixture must roll back this transaction.
+    pub async fn explain_device_guards(&mut self, device: &str) -> Result<(String, String)> {
+        self.lock_workflow().await?;
+        let wid = self.context().wid();
+        let explain = |sql: &str| format!("EXPLAIN (ANALYZE,COSTS OFF) {sql}");
+        let grant = sqlx::query_scalar::<_, String>(&explain(DEVICE_STALE_GRANTS))
+            .bind(wid)
+            .bind(device)
+            .bind(2_i64)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+            .join("\n");
+        let calls = sqlx::query_scalar::<_, String>(&explain(DEVICE_WRITE_CONFLICTS))
+            .bind(wid)
+            .bind("another")
+            .bind("c")
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+            .join("\n");
+        Ok((grant, calls))
     }
 }

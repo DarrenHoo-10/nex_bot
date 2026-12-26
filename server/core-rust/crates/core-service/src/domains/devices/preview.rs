@@ -77,6 +77,14 @@ struct SessionViewers {
 impl Gateway {
     /// D02 calls this after committing logout/session deletion.
     pub fn close_session(&self, id: &str) {
+        if let Ok(links) = self.links.lock() {
+            for connection in links
+                .values()
+                .filter(|c| c.link.phone && c.link.session.as_deref() == Some(id))
+            {
+                connection.stop.cancel();
+            }
+        }
         if let Ok(mut sessions) = self.preview.sessions.lock()
             && let Some(session) = sessions.remove(id)
         {
@@ -414,7 +422,7 @@ pub(super) async fn connect(
                     }
                     Err(CoreError::NotFound) => end(ws, &task, "not_found", 1000).await,
                     _ => {
-                        let _ = ws.send(close(1013, "try again later")).await;
+                        let _ = send(ws, close(1013, "try again later")).await;
                     }
                 }
             })
@@ -422,12 +430,15 @@ pub(super) async fn connect(
     ))
 }
 async fn end(ws: &mut WebSocket, task: &str, reason: &'static str, code: u16) {
-    let _ = ws
-        .send(message(
-            json!({"type":"state","taskId":task,"status":"ended","reason":reason}),
-        ))
-        .await;
-    let _ = ws.send(close(code, reason)).await;
+    if send(
+        ws,
+        message(json!({"type":"state","taskId":task,"status":"ended","reason":reason})),
+    )
+    .await
+    .is_ok()
+    {
+        let _ = send(ws, close(code, reason)).await;
+    }
 }
 async fn send(ws: &mut WebSocket, msg: Message) -> Result<()> {
     timeout(Duration::from_secs(5), ws.send(msg))

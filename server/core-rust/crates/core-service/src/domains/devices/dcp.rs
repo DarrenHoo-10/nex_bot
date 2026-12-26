@@ -2,8 +2,8 @@ use super::*;
 use core_wire::domains::devices::Outstanding;
 use std::collections::VecDeque;
 const OFFLINE: &str = "设备离线，请确认设备上的 NexBot 已登录并在线";
-const INTERRUPTED: &str = "设备连接中断，正在等待重新连接后核对执行结果";
-const UNCERTAIN: &str = "设备未返回确认，结果未知；不会自动再次执行";
+const INTERRUPTED: &str = "设备连接中断，结果未知。请重连原设备，或在设备页移除它。";
+const UNCERTAIN: &str = "设备未返回确认，结果未知，不会自动重试。请重连原设备，或在设备页移除它。";
 
 pub(super) async fn connect(
     State(app): State<AppState>,
@@ -50,9 +50,13 @@ pub(super) async fn connect(
         .max_message_size(36 * 1024 * 1024)
         .on_upgrade(move |mut ws| async move {
             let (send, mut rx) = mpsc::channel(256);
+            let (cli_data, mut data) = mpsc::channel(256);
             let c = Arc::new(Connection {
                 link,
                 send,
+                cli_data,
+                cli_done: watch::channel(None).0,
+                ping: Default::default(),
                 live: Mutex::default(),
                 stop: CancellationToken::new(),
                 queue: Default::default(),
@@ -67,7 +71,7 @@ pub(super) async fn connect(
                 bootstrap: Arc::new(tokio::sync::Semaphore::new(1)),
             };
             if session.install().await.is_ok() {
-                let _ = session.run(&mut ws, &mut rx).await;
+                let _ = session.run(&mut ws, &mut rx, &mut data).await;
                 session.cleanup().await;
             }
             let _ = timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await;
@@ -177,7 +181,12 @@ impl Socket {
         }
         Ok(())
     }
-    async fn run(&self, ws: &mut WebSocket, rx: &mut mpsc::Receiver<Outbound>) -> Result<()> {
+    async fn run(
+        &self,
+        ws: &mut WebSocket,
+        rx: &mut mpsc::Receiver<Message>,
+        data: &mut mpsc::Receiver<Message>,
+    ) -> Result<()> {
         use futures_util::{SinkExt, StreamExt};
         let (mut sink, mut source) = ws.split();
         let (send, mut queue) = mpsc::channel(256);
@@ -211,6 +220,7 @@ impl Socket {
             std::future::pending::<Result<()>>().await
         };
         let work = async {
+            let mut done = self.c.cli_done.subscribe();
             let mut round = None;
             let mut bound = false;
             let mut control = VecDeque::new();
@@ -223,11 +233,18 @@ impl Socket {
                     tokio::select! {
                         biased;
                         ()=self.c.stop.cancelled()=>break,
-                        data=rx.recv()=>match data{
-                            Some(Outbound::Frame(frame))=>Some(frame),
-                            Some(Outbound::CliDone(id))=>{self.advance(&mut control,&mut round,&json!({"type":"cli.synced","syncRoundId":id}))?;None},
-                            None=>break
+                        Some(frame)=rx.recv()=>Some(frame),
+                        Ok(())=done.changed()=>{
+                            // Release the watch read guard before advance takes
+                            // live or calls back into the CLI provider.
+                            let completed = *done.borrow_and_update();
+                            if let Some(id)=completed {
+                                self.advance(&mut control,&mut round,&json!({"type":"cli.synced","syncRoundId":id}))?;
+                            }
+                            None
                         },
+                        ()=self.c.ping.notified()=>Some(Message::Ping(Bytes::new())),
+                        Some(frame)=data.recv()=>Some(frame),
                         next=queue.recv()=>{
                             let Some((frame,_permit))=next else{break};
                             let call=self.stream.operation();
@@ -270,10 +287,7 @@ impl Socket {
                     .await?
                     .check_device_connection(&self.c.link)
                     .await?;
-                self.c
-                    .send
-                    .try_send(Outbound::Frame(Message::Ping(Bytes::new())))
-                    .map_err(|_| CoreError::Busy)?;
+                self.c.ping.notify_one();
             }
             Ok(())
         };
@@ -352,6 +366,11 @@ impl Socket {
         if !hello.sync {
             self.g.online.send_modify(|n| *n = n.wrapping_add(1));
         }
+        self.c
+            .live
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .cli_round = round.as_ref().map(|r| r.id);
         if let Some(port) = &self.g.ports.cli {
             port.online(&link.device, link.socket, cli, round.as_ref().map(|r| r.id))
         }
@@ -453,9 +472,6 @@ impl Socket {
                     )
                     .await?;
                 tx.commit().await?;
-                if disposition == ReceiptStatus::NeedsReview {
-                    return Ok(());
-                }
                 control.push_back(message(
                     json!({"type":"ack","callId":receipt.call_id,"resultHash":wire}),
                 ));
@@ -486,7 +502,7 @@ impl Socket {
                 let mut live = self.c.live.lock().map_err(|_| CoreError::Internal)?;
                 live.unknown.insert(id.into());
                 if let Some(p) = live.pending.remove(id) {
-                    let _ = p.send(Err(bad("设备运行中断，执行结果未知；请在设备上核实")));
+                    let _ = p.send(Err(bad(INTERRUPTED)));
                 }
             }
             "dcp.sync.done" | "reconcile.page.done" => {}
@@ -619,7 +635,7 @@ fn bootstrap_response(response: Result<Value>) -> Value {
 fn previous_dispatch(id: &str, state: Option<EffectState>) -> Result<Option<Value>> {
     match state {
         Some(EffectState::Sent) => Ok(Some(json!({"callId":id,"status":"received"}))),
-        Some(EffectState::Unknown | EffectState::Sending) => Err(bad("设备执行结果未知，禁止重放")),
+        Some(EffectState::Unknown | EffectState::Sending) => Err(bad(UNCERTAIN)),
         Some(EffectState::Failed | EffectState::Cancelled) => Err(CoreError::Conflict),
         _ => Ok(None),
     }
@@ -795,6 +811,7 @@ impl Gateway {
             };
             let delivery: Result<()> = async {
                 let mut tx = store.write(ctx, fence).await?;
+                tx.lock_workflow().await?;
                 tx.guard_connection(&c.link).await?;
                 let attempt = tx.device_claim(&key).await?;
                 tx.sending(&attempt).await?;

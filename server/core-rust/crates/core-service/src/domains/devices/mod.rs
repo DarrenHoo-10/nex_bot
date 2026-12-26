@@ -1,6 +1,7 @@
 mod dcp;
 mod directory;
 mod preview;
+mod review;
 mod upgrade;
 mod wake;
 use crate::http::{
@@ -83,6 +84,7 @@ pub const ROUTES: &[Route] = &[
 ];
 pub const JOBS: &[jobs::Job] = &[
     directory::JOB,
+    review::JOB,
     jobs::Job {
         name: "devices.recover",
         owner: jobs::Owner::Workspace,
@@ -133,19 +135,20 @@ pub struct Gateway {
 struct Connection {
     link: Link,
     stop: CancellationToken,
-    send: mpsc::Sender<Outbound>,
+    // Control frames share FIFO ordering with calls, never with CLI data.
+    send: mpsc::Sender<Message>,
+    cli_data: mpsc::Sender<Message>,
+    cli_done: watch::Sender<Option<Uuid>>,
+    ping: tokio::sync::Notify,
     live: Mutex<Live>,
     queue: tokio::sync::Mutex<()>,
-}
-enum Outbound {
-    Frame(Message),
-    CliDone(Uuid),
 }
 #[derive(Default)]
 struct Live {
     synced: bool,
     preview: bool,
     cli: bool,
+    cli_round: Option<Uuid>,
     phone_supported: bool,
     info: Option<Value>,
     telemetry: Option<Value>,
@@ -155,9 +158,7 @@ struct Live {
 }
 impl Connection {
     fn frame(&self, v: Value) -> Result<()> {
-        self.send
-            .try_send(Outbound::Frame(message(v)))
-            .map_err(|_| CoreError::Busy)
+        self.send.try_send(message(v)).map_err(|_| CoreError::Busy)
     }
     fn ready(&self) -> bool {
         !self.stop.is_cancelled() && self.live.lock().is_ok_and(|l| l.synced)
@@ -203,12 +204,15 @@ impl Gateway {
         self.online(id)
     }
     pub fn cli_synced(&self, id: &str, socket: Uuid, round: Uuid) -> Result<()> {
-        self.connection(id)
+        let c = self
+            .connection(id)
             .filter(|c| c.link.socket == socket)
-            .ok_or(CoreError::Forbidden)?
-            .send
-            .try_send(Outbound::CliDone(round))
-            .map_err(|_| CoreError::Busy)
+            .ok_or(CoreError::Forbidden)?;
+        let live = c.live.lock().map_err(|_| CoreError::Internal)?;
+        if live.cli_round == Some(round) {
+            c.cli_done.send_replace(Some(round));
+        }
+        Ok(())
     }
     pub fn cli_send(&self, id: &str, socket: Uuid, frame: Message) -> Result<()> {
         let c = self
@@ -224,9 +228,7 @@ impl Gateway {
         } {
             return Err(CoreError::Invalid);
         }
-        c.send
-            .try_send(Outbound::Frame(frame))
-            .map_err(|_| CoreError::Busy)
+        c.cli_data.try_send(frame).map_err(|_| CoreError::Busy)
     }
 }
 fn message(v: Value) -> Message {
@@ -362,7 +364,7 @@ impl Request<'_> {
         let mut tx = self.write().await?;
         let reason = tx.revoke_device(&self.g.owner, id, input).await?;
         if reason.is_none() {
-            tx.mark_interrupted(Some(id), None, true, self.g.ports.runtime.as_ref())
+            tx.close_removed_device(&self.g.owner, id, self.g.ports.runtime.as_ref())
                 .await?;
         }
         tx.commit().await?;
@@ -552,6 +554,7 @@ async fn manage(
                     return Err(bad("请输入设备名称").into());
                 }
                 let mut tx = r.write().await?;
+                tx.lock_workflow().await?;
                 tx.rename_device(&device, &name).await?;
                 tx.commit().await?;
                 r.sync_now(&device).await;

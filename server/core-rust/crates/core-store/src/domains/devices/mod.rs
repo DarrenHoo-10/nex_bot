@@ -1,4 +1,5 @@
 mod calls;
+const DEVICE_STALE_GRANTS: &str = "UPDATE app.device_grants SET status='stale' WHERE wid=$1 AND device_id=$2 AND status='active' AND local_policy_version<>$3";
 mod directory;
 use crate::{
     ReadTx,
@@ -292,7 +293,7 @@ impl PgWrite {
         sqlx::query("UPDATE app.devices SET status='revoked',revoked_at=$3,connection=NULL,version=version+1 WHERE wid=$1 AND id=$2").bind(w).bind(device).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         for table in ["device_credentials", "device_grants", "device_local_grants"] {
             sqlx::query(&format!(
-                "UPDATE app.{table} SET status='revoked' WHERE wid=$1 AND device_id=$2"
+                "UPDATE app.{table} SET status='revoked' WHERE wid=$1 AND device_id=$2 AND status<>'revoked'"
             ))
             .bind(w)
             .bind(device)
@@ -304,6 +305,7 @@ impl PgWrite {
         Ok(None)
     }
     pub async fn rename_device(&mut self, device: &str, name: &str) -> Result<()> {
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let changed = sqlx::query("UPDATE app.devices SET name=$3,version=version+1 WHERE wid=$1 AND id=$2 AND status<>'revoked'").bind(w).bind(device).bind(name).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if changed == 0 {
@@ -325,6 +327,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn guard_connection(&mut self, link: &Link) -> Result<()> {
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let current=sqlx::query("SELECT d.id FROM app.devices d JOIN app.device_credentials c ON c.wid=d.wid AND c.device_id=d.id
  WHERE d.wid=$1 AND d.id=$2 AND d.connection=$3 AND d.status='bound' AND c.id=$4 AND c.generation=$5 AND c.status=$6 AND ($7 OR c.access_expires_at>$8) FOR UPDATE OF d")
@@ -341,10 +344,17 @@ impl PgWrite {
         sqlx::query("INSERT INTO app.device_local_grants SELECT wid,id,'shared',workspace_id,owner_user_id,$3,$4,'active',$5 FROM app.devices WHERE wid=$1 AND id=$2
  ON CONFLICT(wid,device_id,local_grant_id) DO UPDATE SET policy_version=$3,scope_json=$4,status='active',reported_at=$5")
  .bind(w).bind(&link.device).bind(h.policy).bind(h.scope.to_string()).bind(at).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("UPDATE app.device_grants SET status='stale' WHERE wid=$1 AND device_id=$2 AND local_policy_version<>$3").bind(w).bind(&link.device).bind(h.policy).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query(DEVICE_STALE_GRANTS)
+            .bind(w)
+            .bind(&link.device)
+            .bind(h.policy)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(())
     }
     pub async fn device_upgrade(&mut self, device: &str, state: Option<&Value>) -> Result<()> {
+        self.lock_workflow().await?;
         let w = self.context().wid();
         sqlx::query("UPDATE app.devices SET upgrade=$3 WHERE wid=$1 AND id=$2 AND status='bound'")
             .bind(w)
