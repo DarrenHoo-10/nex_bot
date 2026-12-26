@@ -275,7 +275,17 @@ impl Hub {
                 tx.cli_connected(d, socket).await?;
                 let removes = tx.cli_directory(d, v).await?;
                 let accepted = tx.cli_visible_upserts(d, v).await?;
+                let orphans = if v["full"] == true {
+                    tx.cli_close_orphans(d).await?
+                } else {
+                    vec![]
+                };
                 tx.commit().await?;
+                if self.current(d, socket) {
+                    for (key, id) in orphans {
+                        self.emit(json!({"type":"request.resolved","id":id,"key":key,"by":"gone"}));
+                    }
+                }
                 round.seq = Some(seq);
                 round.directory |= v["full"] == true;
                 let mut upserts = vec![];

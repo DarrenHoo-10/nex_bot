@@ -71,7 +71,10 @@ impl Hub {
             }
             let op = if delete { "delete" } else { "archive" };
             let id = format!("lifecycle:{}", hash(&json!([guard, path, key]).to_string()));
-            match self.op(ctx, &id, d, op, args, call).await {
+            match self
+                .op_pinned(ctx, &id, (d, Some(socket)), op, args, call)
+                .await
+            {
                 Ok(_) => {}
                 Err(CoreError::Cli {
                     code: CliErrorCode::NotFound,

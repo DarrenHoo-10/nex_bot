@@ -246,6 +246,7 @@ impl PgWrite {
  .bind(device).bind(full).bind(keys).bind(removes).fetch_all(self.connection()).await.map_err(db_error)
     }
 }
+mod environment;
 mod handoff;
 mod nex;
 pub use nex::{NexApproval, NexSession};

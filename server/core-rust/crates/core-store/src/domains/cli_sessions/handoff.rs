@@ -31,7 +31,7 @@ impl PgWrite {
         }
         Ok(())
     }
-    async fn cli_point_board(
+    pub(super) async fn cli_point_board(
         &mut self,
         id: &str,
         key: &str,
@@ -135,7 +135,12 @@ impl PgWrite {
         self.cli_point_board(id, key, Some(target), payload).await?;
         self.cli_view(id).await
     }
-    async fn cli_save_pending(&mut self, id: &str, p: &Value, c: &WorkspaceCipher) -> Result<()> {
+    pub(super) async fn cli_save_pending(
+        &mut self,
+        id: &str,
+        p: &Value,
+        c: &WorkspaceCipher,
+    ) -> Result<()> {
         sqlx::query("UPDATE app.cli_agent_workbench SET pending_handoff_json=$2,updated_at=$3,version=version+1 WHERE wid=app.current_wid() AND id=$1 AND deleted_at IS NULL")
         .bind(id).bind(c.encrypt_json(p)?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())

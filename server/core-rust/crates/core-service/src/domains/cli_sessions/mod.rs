@@ -1,5 +1,7 @@
 //! Workspace-scoped hub. D04 owns sockets, D25 owns CLI generations and receipts.
 mod answer;
+mod environment;
+pub use environment::Environment;
 mod files;
 mod http;
 mod media;
@@ -386,16 +388,32 @@ impl Hub {
         args: Value,
         call: &Call,
     ) -> Result<Value> {
+        self.op_pinned(ctx, source, (device, None), op, args, call)
+            .await
+    }
+    async fn op_pinned(
+        &self,
+        ctx: &WorkspaceContext,
+        source: &str,
+        target: (&str, Option<Uuid>),
+        op: &str,
+        args: Value,
+        call: &Call,
+    ) -> Result<Value> {
+        let (device, pinned) = target;
         self.check(ctx)?;
         if source.is_empty() || !device_id(device) || !args.is_object() {
             return Err(CoreError::Invalid);
         }
-        if !queries::read_only(op, &args) || matches!(op, "dirs" | "attach") {
+        if pinned.is_none() && (!queries::read_only(op, &args) || matches!(op, "dirs" | "attach")) {
             self.awake(ctx, device, source, call).await?
         }
         let (socket, via) = {
             let links = self.links()?;
             let link = links.get(device).ok_or(err(CliErrorCode::DeviceOffline))?;
+            if pinned.is_some_and(|socket| socket != link.socket) {
+                return Err(CoreError::Busy);
+            }
             if !link.installed
                 || !link.ready && !matches!(op, "stop_session" | "watch" | "unwatch" | "interrupt")
             {
@@ -443,10 +461,15 @@ impl Hub {
             Reservation::New(id) => id,
         };
         let mut args = args;
+        if op == "start"
+            && let Some(fields) = args.as_object_mut()
+        {
+            fields.remove("parentId");
+        }
         if matches!(op, "send" | "steer") {
             self.deliver_media(&mut tx, device, &mut args).await?
         }
-        let mut notify = self.0.receipts.subscribe();
+        let notify = self.0.receipts.subscribe();
         self.commit_dispatch(
             tx,
             Dispatch {
@@ -460,6 +483,19 @@ impl Hub {
             call,
         )
         .await?;
+        self.wait_op(ctx, (device, socket), &id, timeout, call, notify)
+            .await
+    }
+    async fn wait_op(
+        &self,
+        ctx: &WorkspaceContext,
+        target: (&str, Uuid),
+        id: &str,
+        timeout: i64,
+        call: &Call,
+        mut notify: watch::Receiver<u64>,
+    ) -> Result<Value> {
+        let (device, socket) = target;
         let until = call
             .deadline
             .min(Instant::now() + Duration::from_millis(timeout as u64));
@@ -477,7 +513,7 @@ impl Hub {
                 .store
                 .read(ctx)
                 .await?
-                .cli_receipt_by_op(&id, &self.0.cipher)
+                .cli_receipt_by_op(id, &self.0.cipher)
                 .await
             {
                 Ok(Some(v)) => return Ok(v),
@@ -487,7 +523,7 @@ impl Hub {
                         .store
                         .read(ctx)
                         .await?
-                        .cli_op_status(&id)
+                        .cli_op_status(id)
                         .await?
                         .as_deref()
                         != Some("sent")

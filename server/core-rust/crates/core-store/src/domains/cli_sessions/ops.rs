@@ -128,6 +128,24 @@ impl PgWrite {
             key = Some(session);
         }
         let mut meta = json!({});
+        if req.op == "start"
+            && let Some(parent) = req.args["parentId"].as_str()
+        {
+            let board = self.cli_lock_board(parent).await?;
+            if board["device_id"] != req.device
+                || board["engine"] != req.args["engine"]
+                || board["session_key"].is_string()
+                || self.cli_changing(parent).await?
+            {
+                return Err(CoreError::Conflict);
+            }
+            let launching:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND op='start' AND status IN ('sent','unknown') AND args_json::jsonb->>'parentId'=$2)")
+                .bind(req.device).bind(parent).fetch_one(self.connection()).await.map_err(db_error)?;
+            if launching {
+                return Err(CoreError::Busy);
+            }
+            meta["parentId"] = json!(parent);
+        }
         for k in [
             "ref",
             "id",
@@ -253,6 +271,9 @@ impl PgWrite {
         let mut target = key;
         if matches!(op.as_str(), "start" | "continue") && ok && valid {
             let key = format!("{device}:{}", field(result, "ref")?);
+            if let Some(parent) = args["parentId"].as_str() {
+                self.cli_bind_child(parent, &key).await?;
+            }
             reply["result"]["key"] = json!(key);
             target = Some(key);
         }

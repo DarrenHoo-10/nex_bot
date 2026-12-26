@@ -115,7 +115,7 @@ impl Hub {
         }
         Ok((items, false))
     }
-    async fn transfer_context(
+    pub(super) async fn transfer_context(
         &self,
         ctx: &WorkspaceContext,
         board: &Value,

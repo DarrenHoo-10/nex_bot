@@ -258,3 +258,12 @@ impl<M> PgTx<M> {
             .bind(op).bind(device).fetch_optional(self.connection()).await.map_err(db_error)
     }
 }
+
+impl PgWrite {
+    pub async fn cli_close_orphans(&mut self, device: &str) -> Result<Vec<(String, String)>> {
+        sqlx::query_as("UPDATE app.cli_agent_requests r SET status='resolved',decided_by='gone'
+            WHERE r.wid=app.current_wid() AND r.status='pending' AND split_part(r.session_key,':',1)=$1
+            AND NOT EXISTS(SELECT FROM app.cli_agent_sessions s WHERE s.wid=r.wid AND s.key=r.session_key)
+            RETURNING session_key,id").bind(device).fetch_all(self.connection()).await.map_err(db_error)
+    }
+}

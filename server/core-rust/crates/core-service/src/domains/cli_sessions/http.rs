@@ -557,6 +557,34 @@ impl Hub {
                             args[k] = x.clone()
                         }
                     }
+                    if let Some(fork) = b.get("forkFrom") {
+                        let k = fork.as_str().ok_or(CoreError::Invalid)?;
+                        let (source, r) = split(k)?;
+                        if source != d || session_ref(r).is_none_or(|(e, _)| e != engine) {
+                            return Err(CoreError::Invalid);
+                        }
+                        if self.sessions(ctx, Some(k)).await?.is_empty() {
+                            return Err(CoreError::NotFound);
+                        }
+                        args["forkFrom"] = json!(r);
+                    }
+                    if let Some(parent) = ["id", "workbenchId", "parentId"]
+                        .into_iter()
+                        .find_map(|k| b.get(k))
+                    {
+                        args["parentId"] = json!(
+                            parent
+                                .as_str()
+                                .filter(|v| !v.is_empty())
+                                .ok_or(CoreError::Invalid)?
+                        );
+                    }
+                    if b.get("worktreeBranch").is_none()
+                        && (b.get("worktreeBaseBranch").is_some()
+                            || b.get("worktreeName").is_some())
+                    {
+                        return Err(CoreError::Invalid);
+                    }
                     if let Some(branch) = b.get("worktreeBranch") {
                         args["worktree"] =
                             json!({"branch":branch,"requestId":string(&b,"requestId")?});

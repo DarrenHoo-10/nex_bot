@@ -1269,3 +1269,68 @@ async fn overview_tracks_only_public_fields_and_withdrawn_ids_are_reusable() {
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn d24_branch_receipts_bind_only_original_device_and_avoid_unbound_deletes() {
+    use core_domain::domains::cli_environment::sessions::branch;
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let c = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        let mut child = None;
+        for _ in 0..2 {
+            let input = json!({"requestId":"fork","parentKey":"d:pi:sample","title":"Branch"});
+            let r = branch(&input).unwrap();
+            let parent = tx.cli_parent(r.parent).await.unwrap();
+            let fp = r.fingerprint(&parent).unwrap();
+            let b = tx.cli_branch(parent, r, fp).await.unwrap();
+            assert!(b["sessionKey"].is_null());
+            if let Some(old) = child {
+                assert_eq!(old, b);
+            }
+            child = Some(b);
+        }
+        let child = child.unwrap();
+        let id = field(&child, "id").unwrap();
+        let plan = tx.cli_lifecycle_plan(id, Some(1), &[], true).await.unwrap();
+        assert_eq!(plan[0]["keys"], json!([]));
+        assert!(tx.cli_bind_child(id, "other:pi:new").await.is_err());
+        let args = json!({"engine":"pi","cwd":"/demo","parentId":id});
+        let req = Operation {
+            source: "start:child",
+            device: "d",
+            actor: "test",
+            op: "start",
+            args: &args,
+            socket,
+            via: None,
+            timeout: 30000,
+        };
+        let Reservation::New(op) = tx.cli_reserve(&req, &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op,"ok":true,"result":{"ref":"pi:new"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tx.cli_view(id).await.unwrap()["sessionKey"], "d:pi:new");
+        let (_, snapshot) = tx.cli_switch_snapshot("d:pi:new", &c, false).await.unwrap();
+        assert_eq!(snapshot.version, 2);
+        assert!(
+            tx.cli_finish_lifecycle(&plan, "sessions/delete")
+                .await
+                .is_err()
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
