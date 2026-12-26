@@ -201,18 +201,34 @@ CREATE INDEX bot_avatar_key ON app.bot_avatar_objects(wid,object_key);
 CREATE FUNCTION app.bump_bot_scope() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   w uuid:=app.current_wid();
-  before_id text; after_id text;
+  ids text[];
+  assigned text;
   b record;
 BEGIN
   IF app.importing(w) THEN RETURN NULL; END IF;
-  IF TG_OP <> 'INSERT' THEN before_id:=OLD.bot_id; END IF;
-  IF TG_OP <> 'DELETE' THEN after_id:=NEW.bot_id; END IF;
-  FOR b IN SELECT id,status FROM app.bots WHERE wid=w AND id IN (before_id,after_id)
-      ORDER BY id FOR NO KEY UPDATE LOOP
+  IF TG_OP='UPDATE' THEN
+    -- Keep the OLD/NEW pair for a reassignment. Updating an existing link
+    -- during retirement is legal, adding a new one to a retired bot is not.
+    ids:=ARRAY[OLD.bot_id];
+    IF OLD.bot_id IS DISTINCT FROM NEW.bot_id THEN
+      assigned:=NEW.bot_id;
+      ids:=array_append(ids,assigned);
+    END IF;
+  ELSE
+    -- Bulk inserts and deletes count every child, with one lock and one
+    -- revision write per affected bot instead of one per history row.
+    SELECT array_agg(bot_id) INTO ids FROM scope_rows WHERE bot_id IS NOT NULL;
+  END IF;
+  IF ids IS NULL THEN RETURN NULL; END IF;
+  FOR b IN SELECT bot.id,bot.status,changes.delta
+      FROM app.bots bot JOIN (
+        SELECT id,count(*) AS delta FROM unnest(ids) AS touched(id) GROUP BY id
+      ) changes ON changes.id=bot.id
+      WHERE bot.wid=w ORDER BY bot.id FOR NO KEY UPDATE OF bot LOOP
     IF b.status='active' THEN
-      INSERT INTO app.bot_lifecycle_revisions AS r(wid,bot_id,revision) VALUES(w,b.id,1)
-        ON CONFLICT(wid,bot_id) DO UPDATE SET revision=r.revision+1;
-    ELSIF b.status='deleted' AND after_id=b.id AND before_id IS DISTINCT FROM after_id THEN
+      INSERT INTO app.bot_lifecycle_revisions AS r(wid,bot_id,revision) VALUES(w,b.id,b.delta)
+        ON CONFLICT(wid,bot_id) DO UPDATE SET revision=r.revision+excluded.revision;
+    ELSIF b.status='deleted' AND (TG_OP='INSERT' OR assigned=b.id) THEN
       RAISE EXCEPTION 'retired bot' USING ERRCODE='23514';
     END IF;
   END LOOP;
@@ -226,11 +242,15 @@ CREATE FUNCTION control.attach_bot_scope() RETURNS void LANGUAGE plpgsql AS $$
 DECLARE t text; rel regclass;
 BEGIN
   FOREACH t IN ARRAY ARRAY['message','conversations','memory_documents','assistant_memories',
-      'agent_routines','todos','tasks','chat_attachments','assistant_topics'] LOOP
+      'agent_routines','todos','tasks','chat_attachments','memory_bank_bindings','assistant_topics'] LOOP
     rel:=to_regclass('app.'||t);
     IF rel IS NOT NULL AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=rel AND attname='bot_id' AND NOT attisdropped)
        AND NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid=rel AND tgname='bot_scope_changed') THEN
-        EXECUTE format('CREATE TRIGGER bot_scope_changed AFTER INSERT OR UPDATE OR DELETE ON %s
+        EXECUTE format('CREATE TRIGGER bot_scope_insert AFTER INSERT ON %s REFERENCING NEW TABLE AS scope_rows
+              FOR EACH STATEMENT EXECUTE FUNCTION app.bump_bot_scope()',rel);
+        EXECUTE format('CREATE TRIGGER bot_scope_delete AFTER DELETE ON %s REFERENCING OLD TABLE AS scope_rows
+              FOR EACH STATEMENT EXECUTE FUNCTION app.bump_bot_scope()',rel);
+        EXECUTE format('CREATE TRIGGER bot_scope_changed AFTER UPDATE ON %s
               FOR EACH ROW EXECUTE FUNCTION app.bump_bot_scope()',rel);
     END IF;
   END LOOP;

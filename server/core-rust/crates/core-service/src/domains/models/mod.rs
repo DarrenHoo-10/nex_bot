@@ -27,18 +27,25 @@ use core_wire::public::LegacyResponse;
 pub use image::*;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 
+#[derive(Default)]
+struct WorkspaceCache {
+    usage: Mutex<Option<(Instant, Vec<Value>)>>,
+    refresh: Mutex<Option<(Instant, &'static str)>>,
+}
+
 pub struct Models {
+    // The composition root still supplies the cipher of the authorized workspace.
     pub cipher: Arc<WorkspaceCipher>,
     pub links: Arc<dyn Links<PgWrite, PgRead>>,
     catalog_url: Url,
     disabled: bool,
-    usage: Mutex<Option<(uuid::Uuid, Instant, Vec<Value>)>>,
-    refresh: Mutex<Option<(Instant, &'static str)>>,
+    caches: Mutex<HashMap<uuid::Uuid, Arc<WorkspaceCache>>>,
 }
 impl Models {
     pub fn new(
@@ -52,9 +59,11 @@ impl Models {
             disabled: disabled
                 || std::env::var("OMB_DISABLE_MODEL_CATALOG_FETCH").is_ok_and(|v| v == "1"),
             catalog_url: Url::parse("https://models.dev/api.json").expect("catalog constant"),
-            refresh: Mutex::new(None),
-            usage: Mutex::new(None),
+            caches: Mutex::new(HashMap::new()),
         }
+    }
+    async fn cache(&self, wid: uuid::Uuid) -> Arc<WorkspaceCache> {
+        self.caches.lock().await.entry(wid).or_default().clone()
     }
     async fn authorize(
         &self,
@@ -71,14 +80,11 @@ impl Models {
         Ok(account)
     }
 }
-// index.ts dispatches these commands for every non-read request.
+// Only methods that carry an authenticated mutation and its write fence.
 const MUTATION: MethodFilter = MethodFilter::POST
     .or(MethodFilter::PUT)
     .or(MethodFilter::PATCH)
-    .or(MethodFilter::DELETE)
-    .or(MethodFilter::OPTIONS)
-    .or(MethodFilter::TRACE)
-    .or(MethodFilter::CONNECT);
+    .or(MethodFilter::DELETE);
 pub const ROUTES: &[Route] = &[
     Route::new("/api/config", Timeout::Normal, || {
         on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::Config))
@@ -167,6 +173,13 @@ impl Request<'_> {
         action.check(account.owner)?;
         Ok(tx)
     }
+    async fn preflight(&self, policy: &Network, endpoint: &Value) -> Result<()> {
+        let address = network::endpoint(endpoint, policy, network::Purpose::Save)?;
+        let url = Url::parse(&address).map_err(|_| CoreError::Invalid)?;
+        self.active(provider::client(policy, &url, network::Purpose::Save))
+            .await??;
+        Ok(())
+    }
     async fn run(&self, action: Action, v: &Value) -> Result<Value> {
         let m = self.models;
         let bot = v["botId"].as_str();
@@ -213,12 +226,16 @@ impl Request<'_> {
                 )
                 .await?;
                 if let Ok(items) = &res {
+                    // The remote request completed even if the session or bot
+                    // disappeared. Commit its receipt without changing names.
+                    if let Err(error) = m.authorize(&mut tx, bot, action).await {
+                        tx.commit().await?;
+                        return Err(error);
+                    }
                     tx.save_model_names(&listing, items).await?;
                 }
                 tx.commit().await?;
-                let items = res?;
-                self.authorized_read(bot, action).await?;
-                Ok(json!(items))
+                Ok(json!(res?))
             }
             _ => {
                 let mut tx = self.write().await?;
@@ -228,16 +245,7 @@ impl Request<'_> {
                     && matches!(account.network, Network::Public { .. })
                 {
                     drop(tx);
-                    let address = network::endpoint(
-                        &v["endpoint"],
-                        &account.network,
-                        network::Purpose::Save,
-                    )?;
-                    provider::client(
-                        &account.network,
-                        &Url::parse(&address).map_err(|_| CoreError::Invalid)?,
-                    )
-                    .await?;
+                    self.preflight(&account.network, &v["endpoint"]).await?;
                     tx = self.write().await?;
                     tx.lock_workflow().await?;
                     if m.authorize(&mut tx, bot, action).await? != account {
@@ -299,7 +307,8 @@ impl Request<'_> {
             return Ok("disabled");
         }
         let start = Instant::now();
-        let mut recent = m.refresh.lock().await;
+        let cache = m.cache(self.ctx.wid()).await;
+        let mut recent = cache.refresh.lock().await;
         if let Some((at, status)) = *recent
             && at >= start
         {
@@ -372,17 +381,16 @@ impl Models {
         tx: &mut core_store::postgres::PgRead,
         scoped: bool,
     ) -> Result<Vec<Value>> {
-        let mut cache = self.usage.lock().await;
-        let wid = tx.context().wid();
+        let workspace = self.cache(tx.context().wid()).await;
+        let mut cache = workspace.usage.lock().await;
         if scoped
-            && let Some((cached, at, rows)) = cache.as_ref()
-            && *cached == wid
+            && let Some((at, rows)) = cache.as_ref()
             && at.elapsed() < Duration::from_secs(10)
         {
             return Ok(rows.clone());
         }
         let rows = tx.model_totals().await?;
-        *cache = Some((wid, Instant::now(), rows.clone()));
+        *cache = Some((Instant::now(), rows.clone()));
         Ok(rows)
     }
 }

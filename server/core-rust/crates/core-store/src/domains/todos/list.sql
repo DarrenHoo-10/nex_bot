@@ -14,7 +14,7 @@ SELECT json_build_object(
       'url','/api/attachments/'||a.id,
       'previewUrl','/api/attachments/'||a.id||'?preview=1'||
         CASE WHEN a.mime LIKE 'image/%' THEN '&compact=1' ELSE '' END
-    ) ORDER BY ta.sort_order,ta.created_at)
+    ) ORDER BY ta.sort_order,ta.created_at,ta.attachment_id)
     FROM app.todo_attachments ta JOIN app.chat_attachments a
       ON a.wid=ta.wid AND a.id=ta.attachment_id
     WHERE ta.wid=t.wid AND ta.todo_id=t.id
@@ -24,4 +24,4 @@ FROM app.todos t
 LEFT JOIN app.tasks k ON k.wid=t.wid AND k.id=t.task_id
 LEFT JOIN app.memory_forgotten_tasks f ON f.wid=t.wid AND f.task_id=t.task_id
 WHERE t.wid=$1 AND t.workspace_id='personal' AND t.owner_user_id=$2 AND t.deleted_at IS NULL AND ($4::text IS NULL OR t.id=$4)
-ORDER BY t.created_at DESC
+ORDER BY t.created_at DESC,t.id

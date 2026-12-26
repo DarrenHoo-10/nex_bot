@@ -27,7 +27,11 @@ async fn import_and_resume_conversation_without_reordering_or_duplicate_events()
            CREATE TABLE projection_entries(runtime_id TEXT,seq INTEGER,entry_id TEXT,json TEXT,PRIMARY KEY(runtime_id,seq));");
         const ROOTS:&[Mapping]=&[
             Mapping::copy("users","app.users",&["id"],&[Column::new("id",Kind::Text),Column::new("status",Kind::Text)]),
-            Mapping::copy("bots","app.bots",&["id"],&[Column::new("id",Kind::Text),Column::new("owner_user_id",Kind::Text),Column::new("status",Kind::Text)]),
+            // Match D06's rowid mapping so sealing can restore the bots sequence.
+            Mapping::copy("bots","app.bots",&["id"],&[
+                Column::new("id",Kind::Text),Column::new("owner_user_id",Kind::Text),
+                Column::new("status",Kind::Text),Column::legacy_seq(),
+            ]),
             Mapping::copy("runtime_sessions", "app.runtime_sessions", &["id"], &[
     Column::new("id", Kind::Text),
     Column::new("workspace_id", Kind::Text),
