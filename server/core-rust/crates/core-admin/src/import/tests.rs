@@ -1,4 +1,4 @@
-mod cross_domain;
+pub(crate) mod cross_domain;
 mod envelopes;
 mod legacy_seq;
 mod optional_ciphertext;

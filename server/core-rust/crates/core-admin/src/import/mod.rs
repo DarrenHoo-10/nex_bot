@@ -747,4 +747,4 @@ fn import_preferences(args: &[OsString]) -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
