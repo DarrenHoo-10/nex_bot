@@ -23,22 +23,6 @@ pub struct CancelPage {
 pub fn operation_key(kind: &str, op: &str, device: &str) -> Result<EffectKey> {
     EffectKey::new(kind, op, device, 0)
 }
-fn encoded_result(masked: Value) -> Result<(Value, String, String)> {
-    let encode = move || {
-        let encoded = device_result_json(&masked.to_string())?;
-        let digest = hash(&encoded);
-        Ok((masked, encoded, digest))
-    };
-    // Keep canonicalization on this invocation, without spawning a child
-    // from a registration. Let Tokio move other tasks off a busy worker.
-    if tokio::runtime::Handle::current().runtime_flavor()
-        == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        tokio::task::block_in_place(encode)
-    } else {
-        encode()
-    }
-}
 
 impl PgWrite {
     pub async fn device_intent(&mut self, kind: &str, op: &str, device: &str) -> Result<EffectKey> {
@@ -425,10 +409,10 @@ impl PgWrite {
         &mut self,
         link: &Link,
         proof: &ReceiptProof<'_>,
-        result: Value,
+        result: &PreparedDeviceResult,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<ReceiptStatus> {
-        self.lock_workflow().await?;
+        result.verify(self).await?;
         self.guard_connection(link).await?;
         let f = self.fence().clone();
         if link.device != proof.device {
@@ -547,11 +531,8 @@ impl PgWrite {
                 };
             }
             let stored: String = row.try_get("result_hash").map_err(db_error)?;
-            if stored != proof.wire_hash {
-                let masked = runtime.masked(self, proof.id, result).await?;
-                if encoded_result(masked)?.2 != stored {
-                    return Err(CoreError::Conflict);
-                }
+            if stored != proof.wire_hash && stored != result.digest {
+                return Err(CoreError::Conflict);
             }
             return Ok(ReceiptStatus::Duplicate);
         }
@@ -588,15 +569,28 @@ impl PgWrite {
         {
             return Err(CoreError::Conflict);
         }
-        let masked = runtime.masked(self, proof.id, result).await?;
-        let (masked, encoded, stored) = encoded_result(masked)?;
-        let shared = runtime.settle(self, proof, &masked).await?;
+        let shared = runtime.settle(self, proof, &result.masked).await?;
         sqlx::query("UPDATE app.device_receipt_reviews SET decision='matched_receipt',resolved_at=$4,wire_hash=$3,evidence_hash=$3
           WHERE wid=$1 AND call_id=$2 AND resolved_at IS NULL")
           .bind(f.wid()).bind(proof.id).bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         self.notify_on_commit("device.steps");
-        sqlx::query("UPDATE app.device_calls SET status=$3,result_json=$4,result_in_tool=$5,result_hash=$6,wire_hash=$7,received_at=$8,version=version+1 WHERE wid=$1 AND id=$2")
- .bind(f.wid()).bind(proof.id).bind(if proof.failed{"failed"}else{"succeeded"}).bind(if shared{"null"}else{&encoded}).bind(shared).bind(stored).bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        // Bind the large field last so appending metadata cannot cause a
+        // second full-size allocation and copy inside the workflow lock.
+        sqlx::query(
+            "UPDATE app.device_calls SET status=$3,result_json=$8,result_in_tool=$4,
+            result_hash=$5,wire_hash=$6,received_at=$7,version=version+1 WHERE wid=$1 AND id=$2",
+        )
+        .bind(f.wid())
+        .bind(proof.id)
+        .bind(if proof.failed { "failed" } else { "succeeded" })
+        .bind(shared)
+        .bind(&result.digest)
+        .bind(proof.wire_hash)
+        .bind(now_ms())
+        .bind(if shared { "null" } else { &result.encoded })
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         self.device_outcome("device.call", proof.device, proof.id, Some(proof.wire_hash))
             .await?;
         self.device_outcome(
