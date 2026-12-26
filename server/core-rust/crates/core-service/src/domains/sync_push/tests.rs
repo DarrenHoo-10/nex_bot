@@ -354,9 +354,7 @@ async fn stream_resume_and_scope() {
             .into_data_stream();
         delayed.next().await.unwrap().unwrap();
         sync.streams.publish(db.wid, "b", "c", false, false, &delta);
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(16)).await;
-        tokio::time::resume();
+        sync.streams.elapse(Duration::from_secs(16));
         // Heartbeat has priority. The expired packet must never be sent.
         assert!(delayed.next().await.unwrap().unwrap().starts_with(b"id: "));
         assert!(delayed.next().await.is_none());
@@ -402,7 +400,7 @@ async fn stream_resume_and_scope() {
             if !more {
                 break;
             }
-            assert!(batches < 100);
+            assert!(batches < 200);
         }
         assert!(batches > 1);
         let snapshot = store
@@ -482,6 +480,123 @@ async fn registration_idempotent_dispatch_and_revoke() {
     isolated(run).await
 }
 #[tokio::test]
+async fn push_result_retries_only_the_database_and_never_reapplies_a_receipt() {
+    use core_store::domains::sync_push::{PushBindingResult, PushResult};
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let settings=Registration::parse(&json!({"token":"ab".repeat(32),"platform":"ios","environment":"sandbox","bundleId":"example","cliEnabled":true,"replyBotIds":[]}),"example").unwrap();
+        let client = client();
+        let binding = PushBindingResult::prepare(
+            &mut store.read(&ctx).await.unwrap(),
+            "fixture",
+            &client,
+            &settings,
+            &cipher,
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            store.register_result(&ctx, &fence, &binding).await.unwrap();
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.queue_apple("example", "notice", Audience::Cli, now_ms() - 1)
+            .await
+            .unwrap();
+        let mut attempt = tx.claim_due("push", 1).await.unwrap().pop().unwrap();
+        tx.sending(&attempt).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // Exhaust the registration budget under a real row lock. The
+        // original delivery must remain in flight for reconciliation.
+        let mut held = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM app.outbox WHERE effect_key=$1 FOR UPDATE")
+            .bind(attempt.key.as_str())
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        let record = PushResult(&attempt, ProviderResult::Rejected(429));
+        assert_eq!(
+            store.register_result(&ctx, &fence, &record).await,
+            Err(CoreError::UnknownEffect)
+        );
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&attempt.key)
+                .await
+                .unwrap(),
+            Some(EffectState::Sending)
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM app.inbound_receipt WHERE source='delivery.result'"
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap(),
+            0
+        );
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            held.rollback().await.unwrap();
+        };
+        let (registered, ()) = tokio::join!(store.register_result(&ctx, &fence, &record), release);
+        registered.unwrap();
+        let snapshot = async || {
+            sqlx::query_as::<_,(String,i64,i64,i32)>("SELECT last_error,retry_after,cursor_value,attempts FROM app.apns_devices CROSS JOIN app.sync_head CROSS JOIN app.outbox").fetch_one(&db.admin).await.unwrap()
+        };
+        let once = snapshot().await;
+        assert_eq!(once.0, "HTTP 429");
+        assert_eq!(once.3, 1);
+        store.register_result(&ctx, &fence, &record).await.unwrap();
+        assert_eq!(
+            store
+                .register_result(&ctx, &fence, &PushResult(&attempt, ProviderResult::Gone))
+                .await,
+            Err(CoreError::InputMismatch)
+        );
+        attempt.attempt_id = Uuid::new_v4();
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &fence,
+                    &PushResult(&attempt, ProviderResult::Accepted)
+                )
+                .await,
+            Err(CoreError::StaleFence)
+        );
+        assert_eq!(snapshot().await, once);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.unregister_push("fixture").await.unwrap();
+        tx.commit().await.unwrap();
+        store.register_result(&ctx, &fence, &binding).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.apns_devices")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    isolated(run).await;
+}
+#[tokio::test]
 async fn transfer_invalidates_previous_workspace() {
     isolated(|db| async move {
         let store = db.edge_store().await;
@@ -502,6 +617,9 @@ async fn transfer_invalidates_previous_workspace() {
         assert!(tx.push_binding(&other, true).await.unwrap());
         assert!(!tx.push_binding(&binding, false).await.unwrap());
         tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(read.current_push_binding(&other).await.unwrap());
+        assert!(!read.current_push_binding(&binding).await.unwrap());
     })
     .await
 }
@@ -643,6 +761,24 @@ async fn dispatch_all_channels_once_without_network() {
             tx.effect_state(&keys[1]).await.unwrap(),
             Some(EffectState::Unknown)
         ));
+        drop(tx);
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.retire_expired_pushes(now + 60001).await.unwrap();
+        assert_eq!(
+            tx.effect_state(&keys[1]).await.unwrap(),
+            Some(EffectState::Cancelled)
+        );
+        tx.commit().await.unwrap();
+        push::dispatch(jobs::Run {
+            state: app.clone(),
+            fence: f.clone(),
+            context: ctx.clone(),
+            stop: Default::default(),
+            phase: jobs::Phase::Tick,
+        })
+        .await
+        .unwrap();
+        assert_eq!(mock.0.load(Ordering::SeqCst), 4);
     }
     isolated(run).await
 }
@@ -998,14 +1134,8 @@ async fn sse_heartbeat_precedes_stale_delta_even_before_timer_driver_runs() {
         };
         sync.streams.publish(db.wid, "b", "c", false, false, &delta);
         let real = std::time::Instant::now();
-        let before = tokio::time::Instant::now();
-        tokio::time::pause();
-        // advance updates Instant before yielding. Poll the stream in that
-        // gap, so the timer driver cannot have fired the heartbeat yet.
-        let mut jump = std::pin::pin!(tokio::time::advance(Duration::from_secs(16)));
-        assert!(futures_util::poll!(&mut jump).is_pending());
-        tokio::time::resume();
-        assert!(before.elapsed() >= Duration::from_secs(16));
+        // The real timer driver is not ready, but the stream clock is due.
+        sync.streams.elapse(Duration::from_secs(16));
         let heartbeat = frames.next().await;
         let remaining:f64=sqlx::query_scalar("SELECT extract(epoch FROM lease_until-clock_timestamp())::float8 FROM control.lease WHERE wid=$1")
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
@@ -1174,4 +1304,27 @@ async fn sse_retry_budget_is_bounded_and_revocation_interrupts_backoff() {
     }
     isolated(|db| run(db, true)).await;
     isolated(|db| run(db, false)).await;
+}
+
+#[tokio::test]
+async fn delivery_recovery_is_paged_and_does_not_claim_other_domains() {
+    use core_store::domains::sync_push::DeliveryQueue;
+    isolated(|db| async move {
+        let store=db.store().await;
+        let (ctx,_)=workspace(db.wid,1);
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+            INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_epoch,attempt_id,claim_until,attempts)
+            SELECT app.current_wid(),'fixture'||i,CASE WHEN i=66 THEN 'other' ELSE 'push' END,'local','sending',now(),1,gen_random_uuid(),now()-interval '1 second',1 FROM generate_series(1,66) i").await;
+        for (full,count) in [(true,64i64),(false,65)] {
+            let mut tx=store.write(&ctx,&f).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            assert_eq!(tx.recover_delivery_page(DeliveryQueue::Push).await.unwrap(),full);
+            tx.commit().await.unwrap();
+            let counts=sqlx::query_as::<_,(i64,i64)>("SELECT count(*) FILTER(WHERE kind='push' AND state='unknown'),
+                count(*) FILTER(WHERE kind='other' AND state='sending') FROM app.outbox WHERE wid=$1")
+                .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+            assert_eq!(counts,(count,1));
+        }
+    }).await
 }

@@ -70,7 +70,7 @@ async fn rls_and_pool_cleanup() {
             .await
             .expect("fenced");
         let fk = cross
-            .execute("INSERT INTO app.bots VALUES(app.current_wid(),'id','other','active')")
+            .execute("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'id','personal','other','active')")
             .await
             .expect_err("foreign user");
         assert_eq!(
@@ -145,7 +145,7 @@ async fn rls_and_pool_cleanup() {
 
 const DATA:&str="
 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');
+INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','local-owner','active');
 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'c','b','local-owner','open');
 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
 VALUES(app.current_wid(),'t','b','local-owner','c','queued',1,100);
@@ -400,7 +400,8 @@ async fn common_triggers_rollback_and_record_only_ids() {
         .await;
         let data:(i64,i64,String)=sqlx::query_as("SELECT h.cursor_value,r.privacy_epoch,r.removed_id FROM app.sync_head h JOIN app.removal r USING(wid)")
             .fetch_one(&db.admin).await.expect("event data");
-        assert_eq!(data, (1, 1, "m".to_owned()));
+        // DATA also creates a visible personal Bot, advancing the first cursor.
+        assert_eq!(data, (2, 1, "m".to_owned()));
         db.admin
             .execute("ALTER TRIGGER privacy ON app.message RENAME TO a_privacy")
             .await
@@ -428,7 +429,7 @@ async fn common_triggers_rollback_and_record_only_ids() {
         tx.rollback().await.expect("undo");
         assert_eq!(
             store.read(&ctx).await.expect("snapshot").cursor().await,
-            Ok(Cursor(2))
+            Ok(Cursor(3))
         );
     }
     isolated(scenario).await;

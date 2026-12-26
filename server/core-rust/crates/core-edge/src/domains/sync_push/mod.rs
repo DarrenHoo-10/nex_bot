@@ -1,5 +1,5 @@
 use crate::http::{ApiError, AppState, LegacyJson, Required, Route, Timeout, legacy};
-use axum::{extract::State, http::Uri, response::Response, routing::post};
+use axum::{extract::State, response::Response, routing::post};
 use core_domain::{
     CoreError,
     access::{WorkspaceContext, WriteFence},
@@ -12,41 +12,41 @@ pub const INTERNAL_ROUTES: &[Route] = &[
     Route::new("/internal/push/bind", Timeout::Normal, || post(binding)),
     Route::new("/internal/push/check", Timeout::Normal, || post(check)).authenticate_only(),
 ];
+async fn binding(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    input: LegacyJson<Binding>,
+) -> Result<Response, ApiError> {
+    let b = input.value;
+    authorize(&ctx, &b)?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    let current = tx.push_binding(&b, true).await?;
+    tx.commit().await?;
+    answer(current)
+}
 async fn check(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     input: LegacyJson<Binding>,
 ) -> Result<Response, ApiError> {
-    let b = input.value;
-    if !ctx.capabilities().contains(&format!("push:{}", b.target)) {
-        return Err(CoreError::Forbidden.into());
-    }
+    authorize(&ctx, &input.value)?;
     let current = state
         .store()?
         .read(&ctx)
         .await?
-        .current_push_binding(&b)
+        .current_push_binding(&input.value)
         .await?;
-    Ok(legacy(LegacyResponse {
-        status: 200,
-        body: serde_json::json!({"current":current}),
-    }))
+    answer(current)
 }
-async fn binding(
-    State(state): State<AppState>,
-    Required(ctx): Required<WorkspaceContext>,
-    Required(fence): Required<WriteFence>,
-    uri: Uri,
-    input: LegacyJson<Binding>,
-) -> Result<Response, ApiError> {
-    let b = input.value;
+fn authorize(ctx: &WorkspaceContext, b: &Binding) -> Result<(), ApiError> {
     // D02 derives this capability from the signed sending workspace, never the body.
     if !ctx.capabilities().contains(&format!("push:{}", b.target)) {
         return Err(CoreError::Forbidden.into());
     }
-    let mut tx = state.store()?.write(&ctx, &fence).await?;
-    let current = tx.push_binding(&b, uri.path().ends_with("/bind")).await?;
-    tx.commit().await?;
+    Ok(())
+}
+fn answer(current: bool) -> Result<Response, ApiError> {
     Ok(legacy(LegacyResponse {
         status: 200,
         body: serde_json::json!({"current":current}),

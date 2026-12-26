@@ -7,6 +7,57 @@ use std::sync::{
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
+#[tokio::test]
+async fn invalid_registry_or_grant_never_activates_the_store() {
+    use crate::http::{Config, RequestAuth, supervise_with};
+    struct NoRequests;
+    impl RequestAuth for NoRequests {
+        fn authorize<'a>(
+            &'a self,
+            _: core_wire::public::RouteId,
+            _: &'a axum::http::request::Parts,
+            _: &'a Call,
+        ) -> BoxFuture<'a, Result<WorkspaceContext>> {
+            panic!("no request should be served during failed startup")
+        }
+    }
+    const JOBS: &[Job] = &[Job {
+        name: "test-start",
+        owner: crate::OWNER,
+        schedule: Schedule::Due,
+        stop: Stop::Cancel,
+        run: |_| panic!("no job should run during failed startup"),
+    }];
+    core_store::postgres::fixture::isolated(|db| async move {
+        let state = AppState::new(
+            CancellationToken::new(),
+            Config {
+                core_id: "fixture".into(),
+                now: std::time::SystemTime::now,
+            },
+            db.store().await,
+            Arc::new(NoRequests),
+        );
+        let lease = || {
+            sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT jsonb_build_array((SELECT jsonb_agg(a ORDER BY wid) FROM control.authority a),
+                                       (SELECT jsonb_agg(l ORDER BY wid) FROM control.lease l))"
+        ).fetch_one(&db.admin)
+        };
+        let initial = lease().await.unwrap();
+        let never = || async { panic!("server polled before successful startup") };
+        assert!(supervise_with(&state, &[JOBS], never()).await.is_err());
+        let state = state.with_service(Authorization(workspace(db.wid, 1).0));
+        assert!(supervise_with(&state, &[JOBS], never()).await.is_err());
+        let err = supervise_with(&state, &[JOBS, JOBS], never())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid job registration");
+        assert_eq!(lease().await.unwrap(), initial);
+    })
+    .await;
+}
+
 const WID: Uuid = Uuid::from_u128(9);
 struct Probe {
     count: AtomicUsize,

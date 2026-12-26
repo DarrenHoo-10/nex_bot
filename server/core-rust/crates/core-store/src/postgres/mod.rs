@@ -24,6 +24,29 @@ use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Only the schema owner applies files. Import principals recheck the
+/// same postcondition and have no DDL rights to repair a missing trigger.
+pub enum Migration<'a> {
+    Apply(&'a std::path::Path),
+    VerifyImport,
+}
+pub async fn migrate(
+    pool: &PgPool,
+    mode: Migration<'_>,
+) -> std::result::Result<(), sqlx::migrate::MigrateError> {
+    if let Migration::Apply(path) = mode {
+        sqlx::migrate::Migrator::new(path.to_path_buf())
+            .await?
+            .run(pool)
+            .await?;
+    }
+    // Re-run even when SQLx skipped every file, including version 999.
+    sqlx::query("SELECT control.attach_bot_scope()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Issued by the local cutover controller, never derived from request headers.
 /// The controller cancels `revoked` on loss of its channel or a new cut.
 #[derive(Clone)]
@@ -62,7 +85,9 @@ impl<M> PgTx<M> {
         &mut self.sql
     }
 }
-pub struct Reader;
+pub struct Reader {
+    cut_id: Uuid,
+}
 pub struct Writer {
     fence: WriteFence,
     revoked: CancellationToken,
@@ -80,6 +105,13 @@ pub struct Writer {
 }
 pub type PgRead = PgTx<Reader>;
 pub type PgWrite = PgTx<Writer>;
+
+impl PgRead {
+    /// The same trusted cut that control.check_read verified for this transaction.
+    pub(crate) fn cut_id(&self) -> Uuid {
+        self.mode.cut_id
+    }
+}
 
 pub(crate) fn db_error(error: sqlx::Error) -> CoreError {
     if matches!(error, sqlx::Error::PoolTimedOut) {
@@ -320,7 +352,9 @@ impl Store for PgStore {
             sql,
             context: ctx.clone(),
             edge: self.edge,
-            mode: Reader,
+            mode: Reader {
+                cut_id: self.permit.cut_id,
+            },
         })
     }
     async fn write(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<PgWrite> {
