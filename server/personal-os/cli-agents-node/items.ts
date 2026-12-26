@@ -819,13 +819,75 @@ export function codexRecordToItems(record: unknown, ctx: ItemContext): MappedRec
   }
 }
 
-/** A failed Codex turn can have no final message. Never forward raw provider
- * errors, local paths or credentials to the transcript or the lead's inbox. */
+/** Fallback label when a Codex turn explicitly fails without a classified reason. */
+export const CODEX_TURN_FAILURE = "Codex 执行失败";
+
+// Native errors can be an enum string or an externally tagged object. Use
+// only categories and short diagnostic fields, never display the raw message.
+function codexErrorInfo(value: unknown): { kind: string; detail?: Rec } {
+  if (typeof value === "string") return { kind: norm(value.trim()) };
+  if (!isRec(value)) return { kind: "" };
+  const direct = nonEmpty(value.type) ?? nonEmpty(value.kind) ?? nonEmpty(value.code);
+  if (direct || value.message || value.httpStatusCode || value.http_status_code || value.status) {
+    return { kind: norm(direct?.trim()), detail: value };
+  }
+  for (const [name, entry] of Object.entries(value)) {
+    if (isRec(entry)) return { kind: norm(name), detail: entry };
+    if (typeof entry === "string" && entry.trim()) return { kind: norm(name), detail: { message: entry } };
+  }
+  return { kind: "" };
+}
+
+function codexHttpStatus(...sources: (Rec | undefined)[]): number | undefined {
+  for (const source of sources) {
+    const status = source?.httpStatusCode ?? source?.http_status_code ?? source?.status;
+    if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599) return status;
+  }
+  return undefined;
+}
+
 export function codexTurnFailure(error: unknown): string | undefined {
-  if (!isRec(error) && !nonEmpty(error)?.trim()) return;
-  const message = (isRec(error) ? systemErrorText({ error }) : String(error)).slice(0, 4096);
-  if (/failed to load workspace requirements/i.test(message)) return "Codex 无法加载工作区要求";
-  return modelFailureReason("API error: " + message) ?? "Codex 执行失败";
+  const outer = isRec(error) ? error : {};
+  const inner = isRec(outer.error) ? outer.error : undefined;
+  const deep = isRec(inner?.error) ? inner.error : undefined;
+  const cause = isRec(outer.cause) ? outer.cause : undefined;
+  const { kind, detail } = codexErrorInfo(outer.codex_error_info ?? outer.codexErrorInfo ?? inner?.codex_error_info ?? inner?.codexErrorInfo);
+  const status = codexHttpStatus(detail, deep, inner, outer);
+  const text = [error, outer.error, deep?.message, inner?.message, outer.message, cause?.message, outer.content,
+    detail?.message, outer.additional_details, outer.additionalDetails, deep?.code, inner?.code, outer.code,
+    cause?.code, deep?.type, inner?.type, outer.type]
+    .flatMap(value => typeof value === "string" ? [value.slice(0, 4096)] : []).join(" ").trim().slice(0, 4096);
+  if (!kind && !status && !text) return;
+  if (/failed to load workspace requirements/i.test(text)) return "Codex 无法加载工作区要求";
+
+  // A local process can time out or exit with code 500. Only provider
+  // errors should trigger Core's model retry policy.
+  switch (kind) {
+    case "sandboxerror": return "Codex 沙箱执行失败";
+    case "other": case "threadrollbackfailed": return CODEX_TURN_FAILURE;
+    case "contextwindowexceeded": case "contextlengthexceeded": return "对话内容超出了模型的上下文长度";
+    case "usagelimitexceeded": case "insufficientquota": return "模型服务的额度已用完";
+    case "unauthorized": case "authenticationerror": case "permissiondenied": case "forbidden":
+      return (status === 403 || /\b403\b/.test(text)) && /request not allowed/i.test(text)
+        ? "模型服务拒绝了当前网络，请检查代理" : "模型服务的密钥无效或没有权限";
+    case "modelnotfound": return "找不到这个模型，请换一个模型";
+    case "ratelimitexceeded": case "ratelimited": case "toomanyrequests": return "模型服务请求太频繁，被限流了";
+    case "timeout": case "requesttimeout": case "gatewaytimeout": return "模型服务响应超时";
+    case "serveroverloaded": case "internalservererror": case "serviceunavailable": return "模型服务暂时不可用";
+  }
+  if (/usage[_ -]?limit|insufficient[_ -]?quota|quota[_ -]?exceeded|exceeded your current quota|billing[_ -]?error|credit balance is too low/i.test(text)) {
+    return "模型服务的额度已用完";
+  }
+  if (/context[_ -]?(?:window|length)[_ -]?exceeded|maximum context length|prompt is too long/i.test(text)) return "对话内容超出了模型的上下文长度";
+  if (/authentication_error|invalid[_ -]?api[_ -]?key|incorrect api key|permission_error/i.test(text)) return "模型服务的密钥无效或没有权限";
+  if (/model_not_found|model\b[^.\n]{0,60}\bdoes not exist/i.test(text)) return "找不到这个模型，请换一个模型";
+  const classified = modelFailureReason(status ? `HTTP ${status} ${text}` : text);
+  if (classified) return classified;
+  if (kind === "responsetoomanyfailedattempts") return "模型服务暂时不可用";
+  if (["httpconnectionfailed", "responsestreamconnectionfailed", "responsestreamdisconnected"].includes(kind)) {
+    return "连接不上模型服务";
+  }
+  return CODEX_TURN_FAILURE;
 }
 
 // Keep the native turn ID first so the history reader can seek to this item.
@@ -837,6 +899,22 @@ export function codexFailureNotice(id: string, ts: number, reason: string): CliI
 
 export function isCodexFailureNotice(item: CliItem): item is Extract<CliItem, { kind: "notice" }> & { level: "error" } {
   return item.kind === "notice" && item.level === "error" && item.id.endsWith(CODEX_FAILURE_SUFFIX);
+}
+
+/** Extracts the native Codex turn ID from a mapped turn marker or failure notice, excluding synthetic `<segment>:<offset>` IDs. */
+export function codexTurnIdFromItem(item: CliItem, segment?: string): string | undefined {
+  if (isCodexFailureNotice(item)) {
+    const raw = item.id.slice(0, -CODEX_FAILURE_SUFFIX.length);
+    if (!raw) return undefined;
+    if (segment && raw.startsWith(segment + ":") && /^\d+$/.test(raw.slice(segment.length + 1))) return undefined;
+    return raw;
+  }
+  if (item.kind === "turn") {
+    const suffix = `:${item.phase}`;
+    if (!item.id.endsWith(suffix)) return undefined;
+    return item.id.slice(0, -suffix.length) || undefined;
+  }
+  return undefined;
 }
 
 function codexEvent(payload: Rec, ctx: ItemContext, ts: number): MappedRecord {
@@ -852,7 +930,9 @@ function codexEvent(payload: Rec, ctx: ItemContext, ts: number): MappedRecord {
         : kind === "task_complete" || kind === "turn_complete" ? "ended" : "aborted";
       const turnId = nonEmpty(payload.turn_id);
       const turn: CliItem = { kind: "turn", id: clipId(turnId ? `${turnId}:${phase}` : fallbackId(ctx)), ts, phase };
-      const failure = phase === "ended" && codexTurnFailure(payload.error);
+      const failure = phase === "ended"
+        ? (codexTurnFailure(payload.error) ?? (asStr(payload.status) === "failed" ? CODEX_TURN_FAILURE : undefined))
+        : undefined;
       return { items: failure ? [codexFailureNotice(turnId ?? fallbackId(ctx), ts, failure), turn] : [turn] };
     }
     case "item_completed":

@@ -381,7 +381,7 @@ export class TranscriptReader {
       const line = this.lineAtOffset(known);
       if (line >= 0) return line;
     }
-    const own = new RegExp(`^${this.segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(\\d+)(?::\\d+)?$`).exec(id);
+    const own = new RegExp(`^${this.segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(\\d+)(?::(?:\\d+|codex-turn-error))?$`).exec(id);
     if (own) {
       const line = this.lineAtOffset(Number(own[1]));
       if (line >= 0) return line;

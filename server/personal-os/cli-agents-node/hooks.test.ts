@@ -490,6 +490,38 @@ describe("TurnTracker", () => {
     expect(tracker.report(REF, "end", "stop")).toBe(true);
     expect(sent[0]).toMatchObject({ turn: 1 });
   });
+
+  it("deduplicates cross-source Codex turns by ref + native turnId without swallowing consecutive turns", () => {
+    const { sent, tracker } = rigTurns();
+    const codexA = "codex:019a0000-0000-7000-8000-000000000001" as const;
+    const codexB = "codex:019a0000-0000-7000-8000-000000000002" as const;
+    // Rollout reports first with item.ts, daemon reports second with later now(): deduped by turnId.
+    expect(tracker.report(codexA, "error", "codex", { endedAt: 5000, error: "Codex 无法加载工作区要求", turnId: "t1" })).toBe(true);
+    expect(tracker.report(codexA, "error", "codex", { endedAt: 5050, error: "Codex 执行失败", turnId: "t1" })).toBe(false);
+    // Distinct consecutive turn even at the same or slightly earlier timestamp is NOT swallowed.
+    expect(tracker.report(codexA, "end", "codex", { endedAt: 5000, turnId: "t2" })).toBe(true);
+    // Daemon first, rollout second with earlier item.ts: deduped by turnId.
+    expect(tracker.report(codexA, "end", "codex", { endedAt: 5100, turnId: "t3" })).toBe(true);
+    expect(tracker.report(codexA, "end", "codex", { endedAt: 5080, turnId: "t3" })).toBe(false);
+    // Same native turnId on another session is independent.
+    expect(tracker.report(codexB, "end", "codex", { endedAt: 5000, turnId: "t1" })).toBe(true);
+    expect(sent).toMatchObject([
+      { ref: codexA, turn: 1, endedAt: 5000, reason: "error", error: "Codex 无法加载工作区要求" },
+      { ref: codexA, turn: 2, endedAt: 5000, reason: "end" },
+      { ref: codexA, turn: 3, endedAt: 5100, reason: "end" },
+      { ref: codexB, turn: 1, endedAt: 5000, reason: "end" },
+    ]);
+    // Clearing tracker isolates scope/account switches.
+    tracker.clear();
+    expect(tracker.hasReportedTurn(codexA, "t1")).toBe(false);
+    expect(tracker.report(codexA, "end", "codex", { endedAt: 5000, turnId: "t1" })).toBe(true);
+    // Per-ref turnId tracking stays bounded (oldest evicted once cap is exceeded).
+    for (let i = 0; i < 70; i += 1) {
+      expect(tracker.report(codexA, "end", "codex", { endedAt: 6000 + i, turnId: `cap-${i}` })).toBe(true);
+    }
+    expect(tracker.hasReportedTurn(codexA, "cap-0")).toBe(false);
+    expect(tracker.hasReportedTurn(codexA, "cap-69")).toBe(true);
+  });
 });
 
 describe("locateHookPlugin", () => {

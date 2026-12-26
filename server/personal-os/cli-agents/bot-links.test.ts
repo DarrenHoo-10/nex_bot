@@ -2749,4 +2749,63 @@ describe("native group collaboration", () => {
     expect(stopMissing.data).toMatchObject({ ok: true, stopped: true });
     expect(f.dispatch(missingId)?.status).toBe("cancelled");
   }, 30_000);
+
+  it("fails Codex dispatches on pre-prompt or unreadable-transcript errors while preserving mismatch and old-failure guards", async () => {
+    const f = await fixture();
+    const device = await f.connect("主机", []);
+    const codexWire = (nativeId: string, cwd: string, state: "idle" | "running" = "idle") => ({
+      engine: "codex", nativeId, configDir: "/cfg", cwd, title: "codex " + nativeId, state, lastActivityAt: 1000 + (++seq),
+    });
+    const k1 = `${device.id}:codex:c1`;
+    const k2 = `${device.id}:codex:c2`;
+    const k3 = `${device.id}:codex:c3`;
+    const k4 = `${device.id}:codex:c4`;
+    device.send({
+      type: "cli.sessions", full: true, removes: [], seq: ++seq,
+      upserts: [codexWire("c1", "/w/c1"), codexWire("c2", "/w/c2"), codexWire("c3", "/w/c3"), codexWire("c4", "/w/c4", "running")],
+    });
+    await until(() => f.app.cliHub.session(k1) && f.app.cliHub.session(k4), "codex sessions");
+
+    const botId = f.bot("开发助手");
+    const caller = { bot_id: botId, task_id: null, conversation_id: null };
+    const deliver = async () => undefined;
+
+    // 1. Codex fails before writing the prompt to rollout (unverified transcript -> still fails dispatch).
+    const r1 = await f.links.send(caller, k1, { title: "修工作区", text: "检查配置" }, deliver);
+    const id1 = String(r1.dispatchId);
+    device.readItems["codex:c1"] = [
+      { kind: "notice", id: "t1:codex-turn-error", ts: Date.now(), level: "error", text: "Codex 无法加载工作区要求" },
+      { kind: "turn", id: "t1:ended", ts: Date.now(), phase: "ended" },
+    ];
+    f.fake.scripts.push(f.say("已收到工作区加载失败"));
+    device.send({ type: "cli.turn", ref: "codex:c1", turn: 1, endedAt: Date.now(), reason: "error", error: "Codex 无法加载工作区要求" });
+    await until(() => f.dispatch(id1)?.delivered_at, "c1 delivered");
+    expect(f.dispatch(id1)).toMatchObject({ status: "reviewing", result_reason: "error", result_error: "Codex 无法加载工作区要求", result_text: "Codex 无法加载工作区要求" });
+
+    // 2. Codex fails while transcript read is unavailable -> fails dispatch without sticking in running.
+    const r2 = await f.links.send(caller, k2, { title: "转录异常", text: "执行检查" }, deliver);
+    const id2 = String(r2.dispatchId);
+    device.readError["codex:c2"] = { code: "unknown", message: "rollout unreadable" };
+    f.fake.scripts.push(f.say("已收到转录不可用失败"));
+    device.send({ type: "cli.turn", ref: "codex:c2", turn: 1, endedAt: Date.now(), reason: "error", error: "Codex 执行失败" });
+    await until(() => f.dispatch(id2)?.delivered_at, "c2 delivered");
+    expect(f.dispatch(id2)).toMatchObject({ status: "reviewing", result_reason: "error", result_text: "Codex 执行失败" });
+
+    // 3. Prior failure before a new dispatch + prompt mismatch must not fail the new dispatch.
+    device.send({ type: "cli.turn", ref: "codex:c3", turn: 1, endedAt: 10_000, reason: "error", error: "Codex 执行失败" });
+    await until(() => f.app.cliHub.lastTurn(k3)?.turn === 1, "c3 old turn");
+    const r3 = await f.links.send(caller, k3, { title: "新派活", text: "新任务内容" }, deliver);
+    const id3 = String(r3.dispatchId);
+    device.readItems["codex:c3"] = [{ kind: "user", id: "u-old", ts: 9_000, text: "别的任务提示词" }];
+    device.send({ type: "cli.turn", ref: "codex:c3", turn: 2, endedAt: 20_000, reason: "error", error: "Codex 执行失败" });
+
+    // 4. Prior in-flight turn failing (turn === after_turn when sent while running) must not fail the new dispatch.
+    const r4 = await f.links.send(caller, k4, { title: "运行中派活", text: "排队新任务" }, deliver);
+    const id4 = String(r4.dispatchId);
+    device.readItems["codex:c4"] = [];
+    device.send({ type: "cli.turn", ref: "codex:c4", turn: 1, endedAt: Date.now(), reason: "error", error: "Codex 执行失败" });
+    await wait(2400);
+    expect(f.dispatch(id3)?.status).toBe("running");
+    expect(f.dispatch(id4)?.status).toBe("running");
+  }, 45_000);
 });

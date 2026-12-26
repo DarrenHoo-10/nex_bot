@@ -132,6 +132,31 @@ it("records a Codex failure even when task_complete has no last_agent_message", 
   expect(state.open).toBeNull();
 });
 
+it("records a Codex startup failure without task_started once and never overwrites another open turn", () => {
+  const state = emptyLedger();
+  const record = (payload: unknown, n: number) =>
+    consumeRecord(state, "codex", { type: "event_msg", payload, timestamp: `2026-11-20T12:00:0${n}Z` }, n);
+  const error = { message: "failed to load workspace requirements: invalid data", codex_error_info: "other" };
+  // Startup failure with no preceding task_started is recorded once.
+  expect(record({ type: "task_complete", turn_id: "boot-1", last_agent_message: null, error }, 0))
+    .toMatchObject([{ turnId: "boot-1", outcome: "error", reply: "Codex 无法加载工作区要求" }]);
+  expect(state.open).toBeNull();
+  // Repeating the same turn_id must not create a duplicate digest.
+  expect(record({ type: "task_complete", turn_id: "boot-1", last_agent_message: null, error }, 1)).toEqual([]);
+
+  // A failure belonging to a different turn must not overwrite an earlier open turn's reply/outcome.
+  record({ type: "task_started", turn_id: "t-open" }, 2);
+  record({ type: "user_message", message: "fix nav" }, 3);
+  record({ type: "agent_message", message: "working on nav" }, 4);
+  expect(record({ type: "task_complete", turn_id: "boot-1", error }, 4)).toEqual([]);
+  expect(state.open?.turnId).toBe("t-open");
+  expect(record({ type: "task_complete", turn_id: "t-other", last_agent_message: null, error }, 5)).toMatchObject([
+    { turnId: "t-open", prompt: "fix nav", outcome: "end", reply: "working on nav" },
+    { turnId: "t-other", outcome: "error", reply: "Codex 无法加载工作区要求" },
+  ]);
+  expect(state.open).toBeNull();
+});
+
 it("resumes a Codex turn from serialised state and bounds the actual encoded payload", () => {
   let state = emptyLedger();
   const record = (type: string, payload: unknown, offset: number) =>

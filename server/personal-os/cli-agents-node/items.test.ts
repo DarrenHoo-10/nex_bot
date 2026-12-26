@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ITEM_TEXT_MAX, SUMMARY_MAX, TOOL_OUTPUT_MAX, parseCliItem, utf8ByteLength, type CliItem } from "../../../shared/cli-agents.ts";
-import { REMOTE_STOP_TEXT, buildUserItem, claudeRecordToItems, codexRecordToItems, summarizeInput, type ItemContext } from "./items.ts";
+import { REMOTE_STOP_TEXT, buildUserItem, claudeRecordToItems, codexRecordToItems, codexTurnFailure, isCodexFailureNotice, summarizeInput, type ItemContext } from "./items.ts";
 import { replacementGuidance, revisedUserText } from "./regeneration.ts";
 import { INBOX_STOP, inboxEnvelope, inboxMessageText } from "./inbox.ts";
 import { projectConversation } from "../cli-conversation.ts";
@@ -539,8 +539,68 @@ describe("codex: turns, compaction, rows, unknown", () => {
     expect(codex(line("event_msg", { type, error: "HTTP 401 Bearer private" })).items[0])
       .toMatchObject({ kind: "notice", text: "模型服务的密钥无效或没有权限" });
     expect(codex(line("event_msg", { type, error: null })).items).toHaveLength(1);
+    expect(codex(line("event_msg", { type, error: {} })).items).toHaveLength(1);
+    expect(codex(line("event_msg", { type, turn_id: "t-empty", status: "failed" })).items).toMatchObject([
+      { kind: "notice", id: "t-empty:codex-turn-error", level: "error", text: "Codex 执行失败" },
+      { kind: "turn", id: "t-empty:ended", phase: "ended" },
+    ]);
+    expect(codex(line("event_msg", { type, turn_id: "t-empty-obj", status: "failed", error: {} })).items).toMatchObject([
+      { kind: "notice", id: "t-empty-obj:codex-turn-error", level: "error", text: "Codex 执行失败" },
+      { kind: "turn", id: "t-empty-obj:ended", phase: "ended" },
+    ]);
     expect(codex(line("event_msg", { type: "turn_aborted", error })).items).toMatchObject([{ kind: "turn", phase: "aborted" }]);
     expect(codex(line("event_msg", { type: "stream_error", error })).items).toEqual([]);
+  });
+
+  it("classifies structured codex_error_info without misclassifying local errors or empty objects", () => {
+    expect(codexTurnFailure(undefined)).toBeUndefined();
+    expect(codexTurnFailure(null)).toBeUndefined();
+    expect(codexTurnFailure("")).toBeUndefined();
+    expect(codexTurnFailure("   ")).toBeUndefined();
+    expect(codexTurnFailure({})).toBeUndefined();
+    expect(codexTurnFailure({ message: "   ", codex_error_info: "" })).toBeUndefined();
+    expect(codexTurnFailure({ message: "", codexErrorInfo: null })).toBeUndefined();
+    expect(codexTurnFailure({ error: {} })).toBeUndefined();
+
+    // Local sandbox_error / other containing transient keywords must fail directly without leaking raw data.
+    expect(codexTurnFailure({
+      message: "sandbox command timed out: connection refused on 127.0.0.1:5000 /Users/secret/key",
+      codex_error_info: "sandbox_error",
+    })).toBe("Codex 沙箱执行失败");
+    expect(codexTurnFailure({
+      message: "local MCP timed out after 500ms: connection reset",
+      codexErrorInfo: "other",
+    })).toBe("Codex 执行失败");
+    expect(codexTurnFailure({
+      message: "failed to load workspace requirements: /Users/secret/req.toml invalid data",
+      codex_error_info: "other",
+    })).toBe("Codex 无法加载工作区要求");
+
+    // Structured known model/API categories (both snake_case and camelCase, string and tagged object).
+    expect(codexTurnFailure({ codexErrorInfo: "usageLimitExceeded" })).toBe("模型服务的额度已用完");
+    expect(codexTurnFailure({ codex_error_info: "context_window_exceeded" })).toBe("对话内容超出了模型的上下文长度");
+    expect(codexTurnFailure({ codexErrorInfo: "unauthorized" })).toBe("模型服务的密钥无效或没有权限");
+    expect(codexTurnFailure({ codex_error_info: "server_overloaded" })).toBe("模型服务暂时不可用");
+    expect(codexTurnFailure({ codex_error_info: "response_stream_disconnected" })).toBe("连接不上模型服务");
+    expect(codexTurnFailure({ codex_error_info: { http_connection_failed: { http_status_code: 403 } }, message: "Request not allowed" }))
+      .toBe("模型服务拒绝了当前网络，请检查代理");
+    expect(codexTurnFailure({ codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 504 } } }))
+      .toBe("模型服务响应超时");
+    expect(codexTurnFailure({ codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } }))
+      .toBe("模型服务请求太频繁，被限流了");
+
+    // Explicit unstructured HTTP/API, quota and timeout messages still classify cleanly.
+    expect(codexTurnFailure({ message: "Usage limit reached. Try again later." })).toBe("模型服务的额度已用完");
+    expect(codexTurnFailure({ message: "Request timed out" })).toBe("模型服务响应超时");
+    expect(codexTurnFailure({ message: "HTTP 502 Bad Gateway" })).toBe("模型服务暂时不可用");
+    expect(codexTurnFailure({ message: "unexpected failure at /private/path" })).toBe("Codex 执行失败");
+
+    // Tool errors never emit a turn failure notice.
+    const toolErr = codex(line("event_msg", {
+      type: "item_completed",
+      item: { type: "CommandExecution", id: "cmd-1", command: "false", status: "failed", exitCode: 1, aggregatedOutput: "boom" },
+    }), ctx({ codexV2: true })).items;
+    expect(toolErr.some(isCodexFailureNotice)).toBe(false);
   });
 
   it("maps task_started, turn_started, task_complete, turn_complete and turn_aborted to turn items", () => {

@@ -12,7 +12,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { codexPrompt, emptyCodexTitle, isNexAgentCodexTitle, type CodexPrompt } from "./codex-title.ts";
 import { CLI_LIMITS, MAX_SESSIONS, PAGE_SIZE, isCliNativeId, type CliItem } from "../../../shared/cli-agents.ts";
-import { clipUnits, codexFailureNotice, codexThreadItemToItems, codexTurnFailure, imageLocator, itemHasImage, type LedgerToolInputs, type TranscriptImage, type LocalSession } from "./items.ts";
+import { CODEX_TURN_FAILURE, clipUnits, codexFailureNotice, codexThreadItemToItems, codexTurnFailure, imageLocator, itemHasImage, type LedgerToolInputs, type TranscriptImage, type LocalSession } from "./items.ts";
 
 const DAY_MS = 86_400_000;
 const TITLE_CHARS = 60;
@@ -88,6 +88,16 @@ function epochMs(value: unknown): number | undefined {
 function sourceOf(value: unknown): unknown {
   const raw = text(value);
   if (!raw || !raw.trim().startsWith("{")) return raw;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return raw;
+  }
+}
+
+function jsonOf(value: unknown): unknown {
+  const raw = text(value);
+  if (!raw) return undefined;
   try {
     return JSON.parse(raw) as unknown;
   } catch {
@@ -383,9 +393,11 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
       const phase = turn.status === "interrupted" ? "aborted" : turn.status === "completed" || turn.status === "failed" ? "ended" : null;
       const end = epochMs(turn.completed_at) ?? start;
       if (phase) yield { kind: "turn", id: `${turnId}:${phase}`, ts: end, phase, seq: turnBase + 999_999 };
-      if (turn.status === "failed") {
-        const reason = codexTurnFailure(sourceOf(turn.error_json)) ?? "Codex 执行失败";
-        yield { ...codexFailureNotice(turnId, end, reason), seq: turnBase + 999_998 };
+      const failure = turn.status === "completed" || turn.status === "failed"
+        ? (codexTurnFailure(jsonOf(turn.error_json)) ?? (turn.status === "failed" ? CODEX_TURN_FAILURE : undefined))
+        : undefined;
+      if (failure) {
+        yield { ...codexFailureNotice(turnId, end, failure), seq: turnBase + 999_998 };
       }
       if (itemCols.has("turn_id") && before !== `${turnId}:started`) yield* mapped(turnId, start, turnBase);
       yield { kind: "turn", id: `${turnId}:started`, ts: start, phase: "started", seq: turnBase };

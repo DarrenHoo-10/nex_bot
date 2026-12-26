@@ -6,7 +6,7 @@ import { DAY_MS, TURN_BYTES, type TurnDigest } from "../../../shared/cli-timelin
 import { requestText } from "../../../shared/cli-turn-text.ts";
 import { redactSecretsInText } from "../../../shared/redact.ts";
 import { harnessFor } from "./harness.ts";
-import { claudeApiFailure, isCodexFailureNotice, type LedgerToolInputs } from "./items.ts";
+import { claudeApiFailure, codexTurnIdFromItem, isCodexFailureNotice, type LedgerToolInputs } from "./items.ts";
 import type { CodexAppDb } from "./codex-app-db.ts";
 
 type RecordValue = Record<string, unknown>;
@@ -26,6 +26,9 @@ export interface LedgerState {
   steps: PlanStep[];
   initialSteps?: PlanStep[];
   openPosition?: number;
+  openTurnId?: string;
+  closedTurnIds?: string[];
+  lastClosedCodexFailure?: string;
   calls: PendingCall[];
   counts: [string, number][];
 }
@@ -47,8 +50,11 @@ export function boundedDigest(input: TurnDigest): TurnDigest {
   }
   return d;
 }
-function start(state: LedgerState, id: string, ts: number, position: number) {
+const CLOSED_TURN_ID_LIMIT = 32;
+
+function start(state: LedgerState, id: string, ts: number, position: number, nativeTurnId?: string) {
   state.openPosition = position;
+  state.openTurnId = nativeTurnId;
   state.open = { turnId: truncateUtf8(id, 250), startedAt: ts, endedAt: null, outcome: "open", prompt: "", reply: "",
     plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [] };
   state.initialSteps = state.steps;
@@ -56,22 +62,48 @@ function start(state: LedgerState, id: string, ts: number, position: number) {
   state.calls = [];
   state.counts = [];
 }
-function finish(state: LedgerState, completed: TurnDigest[], ts: number, outcome: TurnDigest["outcome"]) {
+function finish(state: LedgerState, completed: TurnDigest[], ts: number, outcome: TurnDigest["outcome"], closedTurnId?: string) {
   if (!state.open) return;
+  const closedId = closedTurnId ?? state.openTurnId ?? state.open.turnId;
+  if (closedId) {
+    const history = state.closedTurnIds ?? (state.closedTurnIds = []);
+    if (!history.includes(closedId)) {
+      history.push(closedId);
+      if (history.length > CLOSED_TURN_ID_LIMIT) history.splice(0, history.length - CLOSED_TURN_ID_LIMIT);
+    }
+  }
   completed.push(boundedDigest({ ...state.open, outcome, endedAt: Math.max(state.open.startedAt, ts) }));
   state.open = null;
+  state.openTurnId = undefined;
 }
 
 function consumeItems(state: LedgerState, items: CliItem[], engine: CliEngine, completed: TurnDigest[], offset?: number) {
   for (const item of items) {
     if (engine === "codex" && isCodexFailureNotice(item)) {
-      if (state.open) state.open.reply = item.text;
-      finish(state, completed, item.ts, "error");
+      const nativeTurnId = codexTurnIdFromItem(item, "ledger");
+      const fallbackTurnId = item.id.replace(/:codex-turn-error$/, "");
+      const turnId = nativeTurnId ?? fallbackTurnId;
+      const failureKey = `${item.ts}:${item.text}`;
+      // Replayed errors must not close a newer turn, even as a normal end.
+      if (state.closedTurnIds?.includes(turnId) || (!nativeTurnId && state.lastClosedCodexFailure === failureKey)
+          || (state.open && item.ts < state.open.startedAt)) continue;
+      if (state.openTurnId && nativeTurnId && state.openTurnId !== nativeTurnId) {
+        finish(state, completed, state.lastTs, "end");
+      }
+      if (!state.open) start(state, turnId, item.ts, offset ?? item.ts, nativeTurnId);
+      state.open!.reply = item.text;
+      finish(state, completed, item.ts, "error", nativeTurnId);
+      if (!nativeTurnId) state.lastClosedCodexFailure = failureKey;
     } else if (item.kind === "turn") {
       if (item.phase === "started") {
         finish(state, completed, state.lastTs, "end");
-        start(state, item.id.replace(/:started$/, ""), item.ts, offset ?? item.ts);
-      } else finish(state, completed, item.ts, item.phase === "aborted" ? "interrupted" : "end");
+        const nativeTurnId = codexTurnIdFromItem(item, "ledger");
+        start(state, nativeTurnId ?? item.id.replace(/:started$/, ""), item.ts, offset ?? item.ts, nativeTurnId);
+      } else {
+        const nativeTurnId = codexTurnIdFromItem(item, "ledger");
+        if (engine === "codex" && state.openTurnId && nativeTurnId && state.openTurnId !== nativeTurnId) continue;
+        finish(state, completed, item.ts, item.phase === "aborted" ? "interrupted" : "end", nativeTurnId);
+      }
     } else if (item.kind === "user" && !item.queued) {
       if (isInterruptRecord(item.text)) { finish(state, completed, item.ts, "interrupted"); continue; }
       if (engine !== "codex" || !state.open) {
@@ -165,7 +197,9 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
   const payload = object(row.payload);
   if (engine === "codex" && state.open && row.type === "event_msg") {
     if (payload.type === "user_message" && !state.open.prompt) state.open.prompt = clip(redactSecretsInText(requestText(string(payload.message))), 200);
-    const final = payload.type === "task_complete" ? payload.last_agent_message : payload.type === "agent_message" ? payload.message : undefined;
+    const sameTurn = !state.openTurnId || !string(payload.turn_id) || string(payload.turn_id) === state.openTurnId;
+    const final = payload.type === "task_complete" ? (sameTurn ? payload.last_agent_message : undefined)
+      : payload.type === "agent_message" ? payload.message : undefined;
     if (typeof final === "string" && final && payload.phase !== "commentary") state.open.reply = Array.from(redactSecretsInText(final).slice(-800)).slice(-400).join("");
   }
   consumeItems(state, items, engine, completed, offset);
@@ -343,7 +377,8 @@ export class TurnLedger {
             const line = pendingBytes ? Buffer.concat([...fragments, tail],lineBytes) : tail;
             const record = parse(line.toString("utf8"));
             if (timestamp(object(record)) >= cutoff) {
-              const { openPosition, initialSteps } = cursor.state;
+              const openPosition = cursor.state.open ? cursor.state.openPosition : undefined;
+              const initialSteps = cursor.state.open ? cursor.state.initialSteps : cursor.state.steps;
               const closed = consumeRecord(cursor.state,src.engine,record,cursor.offset);
               rememberEnds(cursor.recent,closed,openPosition ?? cursor.state.openPosition,initialSteps,since);
               batch.push(...closed.filter(t => cursor.offset >= resumeAt || (t.endedAt ?? 0) >= since));
@@ -398,10 +433,11 @@ export class TurnLedger {
       const batch: TurnDigest[] = [];
       for (const item of page.items) {
         if (item.ts < Math.max(cutoff,anchor)) continue;
-        const { openPosition, initialSteps } = state;
+        const openPosition = state.open ? state.openPosition : undefined;
+        const initialSteps = state.open ? state.initialSteps : state.steps;
         const closed: TurnDigest[] = [];
         consumeItems(state,[item],engine,closed);
-        rememberEnds(recent,closed,openPosition,initialSteps,since);
+        rememberEnds(recent,closed,openPosition ?? state.openPosition,initialSteps,since);
         batch.push(...closed.filter(t => !first || !saved || item.ts > saved.offset || (t.endedAt ?? 0) >= since));
         if (item.kind === "tool") {
           const raw = rawTools.get(item.id);

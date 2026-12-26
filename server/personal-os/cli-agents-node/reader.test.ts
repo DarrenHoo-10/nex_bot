@@ -538,4 +538,34 @@ describe("TranscriptReader Codex", () => {
     expect(items).toHaveLength(0);
     expect(resets[0].items.some((item) => item.kind === "user" && item.text === "again")).toBe(true);
   });
+
+  it("seeks <segment>:<offset>:codex-turn-error directly during cold paging when turn_id is absent", async () => {
+    const file = path.join(dir, "cold-codex.jsonl");
+    const firstLine = JSON.stringify({
+      timestamp: "2026-11-15T10:00:00.000Z",
+      type: "response_item",
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text: "before failure" }] },
+    }) + "\n";
+    const secondLine = JSON.stringify({
+      timestamp: "2026-11-15T10:00:01.000Z",
+      type: "event_msg",
+      payload: {
+        type: "task_complete",
+        last_agent_message: null,
+        error: { message: "failed to load workspace requirements: invalid data", codex_error_info: "other" },
+      },
+    }) + "\n";
+    writeFileSync(file, firstLine + secondLine);
+    const warm = make(file, "codex").reader;
+    const newest = await warm.page({ limit: 2 });
+    expect(newest.items).toMatchObject([
+      { kind: "notice", id: `cold-codex:${Buffer.byteLength(firstLine)}:codex-turn-error`, level: "error", text: "Codex 无法加载工作区要求" },
+      { kind: "turn", id: `cold-codex:${Buffer.byteLength(firstLine)}`, phase: "ended" },
+    ]);
+    // A brand-new cold reader has an empty id cache and must still seek directly by offset.
+    const cold = make(file, "codex").reader;
+    const older = await cold.page({ before: newest.items[0].id, limit: 10 });
+    expect(older.more).toBe(false);
+    expect(older.items).toMatchObject([{ kind: "user", text: "before failure" }]);
+  });
 });

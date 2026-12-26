@@ -399,24 +399,31 @@ describe("sending through the daemon", () => {
   });
 
   it("reports turn completion notifications with normalized reasons", async () => {
-    const completed: Array<{ ref: string; reason: string; endedAt: number; error?: string }> = [];
+    const completed: Array<{ ref: string; reason: string; endedAt: number; error?: string; turnId?: string; hasErrorDetail?: boolean }> = [];
     const { daemons, server } = track(setup(undefined, {
       now: () => 12_345,
-      onTurnCompleted: (ref, reason, endedAt, error) => completed.push({ ref, reason, endedAt, ...(error && { error }) }),
+      onTurnCompleted: (ref, reason, endedAt, error, turnId, hasErrorDetail) =>
+        completed.push({ ref, reason, endedAt, ...(error && { error }), ...(turnId && { turnId }), ...(hasErrorDetail !== undefined && { hasErrorDetail }) }),
     }));
     await daemons.refresh(HOME);
     server.push({ method: "turn/completed", params: { threadId: THREAD, turn: { id: "turn-1", status: "completed" } } });
+    server.push({ method: "turn/completed", params: { threadId: THREAD, turn: { id: "turn-1b", status: "completed", error: {} } } });
     server.push({ method: "turn/completed", params: { threadId: THREAD, turn: { id: "turn-2", status: "interrupted" } } });
     server.push({ method: "turn/completed", params: { threadId: THREAD, turn: { id: "turn-3", status: "failed" } } });
     server.push({ method: "turn/completed", params: { threadId: THREAD, turn: {
       id: "turn-4", status: "failed", error: { message: "failed to load workspace requirements: invalid data" },
     } } });
+    server.push({ method: "turn/completed", params: { threadId: THREAD, turn: {
+      id: "turn-5", status: "completed", error: { message: "sandbox timed out 500", codexErrorInfo: "sandboxError" },
+    } } });
     await tick();
     expect(completed).toEqual([
-      { ref: `codex:${THREAD}`, reason: "end", endedAt: 12_345 },
-      { ref: `codex:${THREAD}`, reason: "interrupted", endedAt: 12_345 },
-      { ref: `codex:${THREAD}`, reason: "error", endedAt: 12_345 },
-      { ref: `codex:${THREAD}`, reason: "error", endedAt: 12_345, error: "Codex 无法加载工作区要求" },
+      { ref: `codex:${THREAD}`, reason: "end", endedAt: 12_345, turnId: "turn-1", hasErrorDetail: false },
+      { ref: `codex:${THREAD}`, reason: "end", endedAt: 12_345, turnId: "turn-1b", hasErrorDetail: false },
+      { ref: `codex:${THREAD}`, reason: "interrupted", endedAt: 12_345, turnId: "turn-2", hasErrorDetail: false },
+      { ref: `codex:${THREAD}`, reason: "error", endedAt: 12_345, error: "Codex 执行失败", turnId: "turn-3", hasErrorDetail: false },
+      { ref: `codex:${THREAD}`, reason: "error", endedAt: 12_345, error: "Codex 无法加载工作区要求", turnId: "turn-4", hasErrorDetail: true },
+      { ref: `codex:${THREAD}`, reason: "error", endedAt: 12_345, error: "Codex 沙箱执行失败", turnId: "turn-5", hasErrorDetail: true },
     ]);
   });
 });
