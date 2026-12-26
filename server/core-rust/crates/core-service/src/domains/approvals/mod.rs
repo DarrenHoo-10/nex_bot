@@ -149,6 +149,9 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
     let mut tx = store.write(&run.context, &run.fence).await?;
     let restart = matches!(run.phase, jobs::Phase::Recover);
     tx.recover_reviews(restart).await?;
+    if run.stop.is_cancelled() {
+        return Ok(None);
+    }
     let attempts = tx.claim_due(REVIEW, 12).await?;
     let full = attempts.len() == 12;
     tx.commit().await?;
@@ -164,6 +167,10 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
         let process = |attempt| async {
             let attempt = attempt;
             let mut tx = store.write(&run.context, &run.fence).await?;
+            tx.lock_workflow().await?;
+            if run.stop.is_cancelled() {
+                return Ok(());
+            }
             let job = match tx.start_review(auto, &attempt).await {
                 Ok(job) => job,
                 Err(e @ core_domain::CoreError::StaleFence) => return Err(e),
@@ -177,8 +184,16 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
                     return Err(e);
                 }
             };
+            if job.is_some() && run.stop.is_cancelled() {
+                return Ok(());
+            }
             tx.commit().await?;
             if let Some(job) = job {
+                if run.stop.is_cancelled() {
+                    let mut release = store.write(&run.context, &run.fence).await?;
+                    release.cancel_unsent_review(&attempt).await?;
+                    return release.commit().await.map(|_| ());
+                }
                 let response =
                     tokio::time::timeout(job.timeout, reviews.model.complete(&job.prompt))
                         .await

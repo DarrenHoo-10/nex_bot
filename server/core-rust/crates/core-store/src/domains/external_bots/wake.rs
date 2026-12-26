@@ -309,6 +309,23 @@ impl PgWrite {
         .await?;
         Ok(None)
     }
+    /// The sending commit completed during shutdown, before opening the transport.
+    pub async fn defer_unsent_external(&mut self, a: &Attempt) -> Result<()> {
+        trusted(self.context())?;
+        if a.kind != WAKE {
+            return Err(CoreError::Forbidden);
+        }
+        self.lock_workflow().await?;
+        self.finish(a, Outcome::RetryNotExecuted).await?;
+        if matches!(
+            self.effect_state(&a.key).await?,
+            Some(crate::events::EffectState::Failed)
+        ) {
+            self.clear_unsent_hold(&a.payload_ref).await?;
+            self.store_wake_result(&a.payload_ref,&json!({"ok":false,"detail":FAILED,"error":{"status":503,"message":"服务繁忙，请稍后重试"}})).await?;
+        }
+        Ok(())
+    }
     async fn clear_unsent_hold(&mut self, id: &str) -> Result<bool> {
         let cancelled:Option<bool>=sqlx::query_scalar("UPDATE app.external_holds SET state=state||jsonb_build_object('pending',NULL,'issued',NULL,'unknown',false,'renewing',false)
             WHERE wid=$1 AND state->>'receipt'=$2 RETURNING coalesce(state->>'release'='true',false)")
