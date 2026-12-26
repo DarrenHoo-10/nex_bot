@@ -14,7 +14,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
+import { emptyCodexTitle, type CodexRename } from "./codex-title.ts";
 import path from "node:path";
 import { CLI_LIMITS, SKILL_LIMIT, normalizeCliSuggestion, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type CliTurnReason, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { clipUnits } from "./items.ts";
@@ -394,19 +394,19 @@ export async function codexSkills(options: ProxyConnectorOptions, home: string, 
   } finally { rpc.close(); }
 }
 
-/** Rename only our own placeholder using the native API, without loading a turn. */
-export async function updateCodexThreadNames(options: ProxyConnectorOptions, home: string, names: ReadonlyMap<string, string>, active: () => boolean): Promise<void> {
+/** Recheck the exact automatic name in case the user renamed the thread since discovery. */
+export async function updateCodexThreadNames(options: ProxyConnectorOptions, home: string, names: ReadonlyMap<string, CodexRename>, active: () => boolean): Promise<void> {
   if (!active()) return;
   const peer = await connectCodexProcess(options, home, "stdio");
   const rpc = new Rpc(peer, { notification() {}, request() {}, closed() {} });
   try {
     await rpc.request("initialize", { clientInfo: { name: "nexbot", version: "1" }, capabilities: null }, 4000);
     rpc.notify("initialized");
-    await Promise.allSettled([...names].map(async ([threadId, name]) => {
+    await Promise.allSettled([...names].map(async ([threadId, { expected, title }]) => {
       const reply = await rpc.request("thread/read", { threadId, includeTurns: false }, 4000);
       const thread = rec(reply.thread);
-      if (active() && thread?.id === threadId && thread.originator === "nexbot" && isNexAgentCodexTitle(threadId, thread.name) && thread.name !== name) {
-        await rpc.request("thread/name/set", { threadId, name }, 4000);
+      if (active() && thread?.id === threadId && thread.originator === "nexbot" && thread.name === expected && expected !== title) {
+        await rpc.request("thread/name/set", { threadId, name: title }, 4000);
       }
     }));
   } finally {
