@@ -5,11 +5,9 @@ use crate::{
 };
 use core_domain::{
     CoreError, Result,
-    domains::sync_push::{
-        Client, Registration,
-        crypto::{Cipher, hash},
-        now_ms,
-    },
+    domains::sync_push::{Client, Registration, now_ms},
+    legacy_crypto::WorkspaceCipher,
+    legacy_digest::{JsValue, hash, json_stringify},
 };
 use core_wire::domains::sync_push::{Binding, Channel, PushRef};
 use sqlx::Row;
@@ -119,12 +117,12 @@ impl PgWrite {
         session: &str,
         c: &Client,
         r: &Registration,
-        cipher: &Cipher,
+        cipher: &WorkspaceCipher,
         version: Uuid,
     ) -> Result<()> {
         let w = self.context().wid();
         let digest = hash(&r.token);
-        let activity = r.activity.as_ref().map(hash);
+        let activity = r.activity.as_deref().map(hash);
         let device = c
             .device_id
             .as_deref()
@@ -143,8 +141,8 @@ impl PgWrite {
  activity_bot_enabled=$15,activity_cli_enabled=$16,alerts_enabled=$17,reply_all_bots=$18,muted_bot_ids=$19,appearance=$20,binding=$21,activity_seq=0,activity_fingerprint='',
  last_error=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.last_error END,
  retry_after=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.retry_after ELSE 0 END")
- .bind(w).bind(digest).bind(cipher.seal(&r.token)?).bind(&c.workspace_id).bind(&c.user_id).bind(session).bind(device)
- .bind(&r.environment).bind(&r.topic).bind(r.cli).bind(&r.reply).bind(now_ms()).bind(r.activity.as_deref().map(|a|cipher.seal(a)).transpose()?)
+ .bind(w).bind(digest).bind(cipher.encrypt(&r.token)?).bind(&c.workspace_id).bind(&c.user_id).bind(session).bind(device)
+ .bind(&r.environment).bind(&r.topic).bind(r.cli).bind(&r.reply).bind(now_ms()).bind(r.activity.as_deref().map(|a|cipher.encrypt(a)).transpose()?)
  .bind(activity).bind(r.live_bot).bind(r.live_cli).bind(r.alerts).bind(r.all).bind(&r.muted).bind(&r.appearance).bind(version)
  .execute(self.connection()).await.map_err(db_error)?;
         Ok(())
@@ -209,32 +207,39 @@ impl PgWrite {
             Audience::Approval => ("approval", ""),
         };
         let live = kind == "activity";
-        let rows=sqlx::query("SELECT binding,CASE WHEN $3='activity' THEN activity_hash ELSE token_hash END AS digest
+        let mut after = String::new();
+        loop {
+            let rows=sqlx::query("SELECT token_hash,binding,CASE WHEN $3='activity' THEN activity_hash ELSE token_hash END AS digest
  FROM app.apns_devices WHERE wid=$1 AND bundle_id=$2 AND CASE WHEN $3='activity' THEN activity_token IS NOT NULL AND activity_hash IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
  ELSE retry_after<=$4 AND alerts_enabled AND CASE $3 WHEN 'cli' THEN cli_enabled WHEN 'reply' THEN
- CASE WHEN reply_all_bots THEN NOT ($5=ANY(muted_bot_ids)) ELSE $5=ANY(reply_bot_ids) END ELSE true END END")
- .bind(wid).bind(topic).bind(kind).bind(at).bind(bot).fetch_all(self.connection()).await.map_err(db_error)?;
-        for row in rows {
-            self.queue_notification(
-                PushRef {
-                    channel: if live {
-                        Channel::Activity
-                    } else {
-                        Channel::Apns
+ CASE WHEN reply_all_bots THEN NOT ($5=ANY(muted_bot_ids)) ELSE $5=ANY(reply_bot_ids) END ELSE true END END AND token_hash>$6 ORDER BY token_hash LIMIT 128")
+ .bind(wid).bind(topic).bind(kind).bind(at).bind(bot).bind(&after).fetch_all(self.connection()).await.map_err(db_error)?;
+            let more = rows.len() == 128;
+            for row in rows {
+                after = row.try_get("token_hash").map_err(db_error)?;
+                self.queue_notification(
+                    PushRef {
+                        channel: if live {
+                            Channel::Activity
+                        } else {
+                            Channel::Apns
+                        },
+                        version: row.try_get("binding").map_err(db_error)?,
+                        digest: row.try_get("digest").map_err(db_error)?,
+                        event: event.into(),
+                        expires_ms: at + if live { 120000 } else { 3600000 },
                     },
-                    version: row.try_get("binding").map_err(db_error)?,
-                    digest: row.try_get("digest").map_err(db_error)?,
-                    event: event.into(),
-                    expires_ms: at + if live { 120000 } else { 3600000 },
-                },
-                at,
-            )
-            .await?;
+                    at,
+                )
+                .await?;
+            }
+            if !more {
+                break;
+            }
         }
         Ok(())
     }
-    /// Android/Web adapters use the same durable, versioned dispatch path. Store
-    /// only the event reference, never the rendered body or a raw address.
+    /// Store only the versioned event reference, never a rendered body or raw address.
     pub async fn queue_notification(&mut self, p: PushRef, at: i64) -> Result<EffectKey> {
         let dest = format!("{}:{}:{}", p.channel as u8, p.version, p.digest);
         let key = EffectKey::new("push", &hash(&p.event), &dest, 0)?;
@@ -269,22 +274,30 @@ pub struct ActivityDevice {
 impl<M: Send> PgTx<M> {
     pub async fn activity_devices(&mut self, topic: &str) -> Result<Vec<ActivityDevice>> {
         let w = self.context().wid();
-        let rows=sqlx::query_as::<_,(Uuid,String,String,bool,bool,String)>("SELECT binding,activity_hash,session_id,activity_bot_enabled,activity_cli_enabled,appearance FROM app.apns_devices
- WHERE wid=$1 AND bundle_id=$2 AND activity_hash IS NOT NULL AND activity_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)")
- .bind(w).bind(topic).fetch_all(self.connection()).await.map_err(db_error)?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(version, digest, session, bots, cli, theme)| ActivityDevice {
+        let mut after = String::new();
+        let mut devices = Vec::new();
+        loop {
+            let rows=sqlx::query_as::<_,(String,Uuid,String,String,bool,bool,String)>("SELECT token_hash,binding,activity_hash,session_id,activity_bot_enabled,activity_cli_enabled,appearance FROM app.apns_devices
+              WHERE wid=$1 AND bundle_id=$2 AND activity_hash IS NOT NULL AND activity_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
+              AND token_hash>$3 ORDER BY token_hash LIMIT 128")
+              .bind(w).bind(topic).bind(&after).fetch_all(self.connection()).await.map_err(db_error)?;
+            let more = rows.len() == 128;
+            for (cursor, version, digest, session, bots, cli, theme) in rows {
+                after = cursor;
+                devices.push(ActivityDevice {
                     version,
                     digest,
                     session,
                     bots,
                     cli,
                     theme,
-                },
-            )
-            .collect())
+                });
+            }
+            if !more {
+                break;
+            }
+        }
+        Ok(devices)
     }
 }
 impl PgWrite {
@@ -297,7 +310,9 @@ impl PgWrite {
         at: i64,
     ) -> Result<()> {
         let w = self.context().wid();
-        let fingerprint = hash(state.to_string());
+        let ordered =
+            serde_json::from_str::<JsValue>(&state.to_string()).map_err(|_| CoreError::Invalid)?;
+        let fingerprint = hash(&json_stringify(&ordered).ok_or(CoreError::Invalid)?);
         let seq:Option<i64>=sqlx::query_scalar("UPDATE app.apns_devices SET activity_fingerprint=$4,activity_seq=activity_seq+1
  WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND activity_fingerprint<>$4 RETURNING activity_seq")
  .bind(w).bind(device.version).bind(&device.digest).bind(&fingerprint).fetch_optional(self.connection()).await.map_err(db_error)?;

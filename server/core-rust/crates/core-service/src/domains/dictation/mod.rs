@@ -187,7 +187,18 @@ impl Utterance {
         login: &Login,
         permit: &Permit,
     ) -> bool {
+        use futures_util::StreamExt;
         let mut stream = Stream::default();
+        let mut utterance = Some(self);
+        let (mut sink, mut incoming) = ws.split();
+        let (out, mut output) = mpsc::channel::<Event>(16);
+        // Keep receiving cancel/revocation while the peer drains a transcript.
+        let mut writer = Box::pin(async {
+            while let Some(event) = output.recv().await {
+                send(&mut sink, &event).await?;
+            }
+            Ok::<(), CoreError>(())
+        });
         let mut upstream: Option<Pending<'_, ()>> = None;
         let mut queue = None;
         let capacity = Arc::new(tokio::sync::Semaphore::new(MAX_QUEUE));
@@ -210,13 +221,17 @@ impl Utterance {
             ()=login.revoked.cancelled()=>Stream::error(Failure::Unauthorized),
             ()=sleep_until(expires)=>Stream::error(Failure::Unauthorized),
             ()=sleep_until(stream.next_timeout())=>stream.timeout(),
-            item=replies.recv()=>item.map_or_else(||Stream::error(Failure::Failed),|v|stream.provider(v)),
+            _=&mut writer=>return false,
+            // select! captures guards once. Re-arm the reply branch when
+            // the writer frees capacity without another input frame.
+            _=out.reserve(),if out.capacity()==0=>continue,
+            item=replies.recv(),if out.capacity()>0=>item.map_or_else(||Stream::error(Failure::Failed),|v|stream.provider(v)),
             _=async{if let Some(run)=&mut upstream{run.await.ok()}else{std::future::pending().await}},if upstream.is_some()=>{
                 upstream=None;
                 provider_failed=true;
                 continue
             },
-            incoming=ws.recv()=>match incoming{
+            input=incoming.next()=>match input{
                 Some(Ok(Message::Text(s)))=>stream.command(&s),
                 Some(Ok(Message::Binary(data)))=>stream.audio(&data),
                 Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
@@ -232,18 +247,17 @@ impl Utterance {
                             code: Failure::Unavailable,
                         });
                     };
-                    if !matches!(
-                        timeout_at(stream.next_timeout(), self.begin()).await,
-                        Ok(Ok(()))
-                    ) {
-                        break Some(Event::Error {
-                            code: Failure::Failed,
-                        });
-                    }
-                    let (send, rx) = mpsc::channel(128);
+                    let Some(start) = utterance.take() else {
+                        return false;
+                    };
+                    let (send, rx) = audio_queue();
                     upstream_cutoff = p.half_close_after().map(|delay| Instant::now() + delay);
                     queue = Some(send);
-                    upstream = Some(p.recognize(rx, events.clone()));
+                    let events = events.clone();
+                    upstream = Some(Box::pin(async move {
+                        start.begin().await?;
+                        p.recognize(rx, events).await
+                    }));
                 }
                 Action::Audio(pcm, last) => {
                     // The Google RPC deliberately half-closes five seconds before
@@ -274,22 +288,54 @@ impl Utterance {
                     }
                 }
                 Action::Send(e) => {
-                    if send(ws, &e).await.is_err() {
+                    if out.try_send(e).is_err() {
                         break None;
                     }
                 }
             }
         };
         drop(upstream);
-        if let Some(e) = last {
-            let _ = send(ws, &e).await;
-            matches!(e, Event::Transcript { last: true, .. })
-        } else {
-            false
+        drop(out);
+        let Some(mut terminal) = last else {
+            return false;
+        };
+        if !matches!(
+            terminal,
+            Event::Error {
+                code: Failure::Unauthorized
+            }
+        ) {
+            let revoked = tokio::select! {
+                biased;
+                ()=login.revoked.cancelled()=>true,
+                ()=permit.cancelled.cancelled()=>true,
+                ()=sleep_until(expires)=>true,
+                done=timeout(Duration::from_secs(5),&mut writer)=>{
+                    if !matches!(done,Ok(Ok(()))){return false}
+                    false
+                }
+            };
+            if revoked {
+                terminal = Event::Error {
+                    code: Failure::Unauthorized,
+                }
+            }
         }
+        drop(writer);
+        let _ = send(&mut sink, &terminal).await;
+        matches!(terminal, Event::Transcript { last: true, .. })
     }
 }
-async fn send(ws: &mut WebSocket, event: &Event) -> Result<()> {
+fn audio_queue() -> (mpsc::Sender<Input>, mpsc::Receiver<Input>) {
+    // PCM16 permits two-byte packets. The byte semaphore is authoritative,
+    // with a separate slot for Finish even at the full four-second limit.
+    mpsc::channel(MAX_QUEUE / 2 + 1)
+}
+async fn send(
+    ws: &mut futures_util::stream::SplitSink<&mut WebSocket, Message>,
+    event: &Event,
+) -> Result<()> {
+    use futures_util::SinkExt;
     let text = serde_json::to_string(event).map_err(|_| CoreError::Internal)?;
     timeout(Duration::from_secs(5), ws.send(Message::Text(text.into())))
         .await
@@ -297,7 +343,10 @@ async fn send(ws: &mut WebSocket, event: &Event) -> Result<()> {
         .map_err(|_| CoreError::Busy)
 }
 async fn emit(tx: &mpsc::Sender<Event>, event: Event) -> Result<()> {
-    tx.send(event).await.map_err(|_| CoreError::Busy)
+    timeout(Duration::from_secs(5), tx.send(event))
+        .await
+        .map_err(|_| CoreError::Timeout)?
+        .map_err(|_| CoreError::Busy)
 }
 #[cfg(test)]
 mod tests;

@@ -317,45 +317,104 @@ pub(super) async fn raw(
 fn utf16_prefix(value: &str, n: usize) -> String {
     String::from_utf16_lossy(&value.encode_utf16().take(n).collect::<Vec<_>>())
 }
-// Preserve the last UTF-16 code unit for JS slice(0, 24000), even when a
-// Rust string cannot contain it. Delegate the ordinary tuple to serde until
-// the shared JS serializer accepts a UTF-16 slice.
+use core_domain::legacy_digest::{JsValue, json_stringify};
+fn revision(origin: &str, content: &str, formatted: Option<&str>, high: Option<u16>) -> String {
+    let fields = JsValue::Array(vec![
+        JsValue::String(origin.into()),
+        JsValue::String(content.into()),
+        formatted.map_or(JsValue::Undefined, |s| JsValue::String(s.into())),
+    ]);
+    // The root is always an array. JS slice can leave one unpaired high
+    // surrogate at the end of the old prefix, which Rust strings cannot hold.
+    let mut tuple = json_stringify(&fields).expect("an array always has a JSON encoding");
+    if let Some(high) = high {
+        tuple.insert_str(tuple.len() - r#"",null]"#.len(), &format!(r"\u{high:04x}"));
+    }
+    hash(&tuple)
+}
 fn prefix_revision(origin: &str, content: &str) -> String {
     let mut units: Vec<u16> = content.encode_utf16().take(24000).collect();
-    let dangling = if units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
+    let high = if units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
         units.pop()
     } else {
         None
     };
-    let mut tuple = json!([origin, String::from_utf16_lossy(&units), null]).to_string();
-    if let Some(high) = dangling {
-        tuple.insert_str(tuple.len() - r#"",null]"#.len(), &format!(r"\u{high:04x}"));
-    }
-    hash(tuple)
+    revision(origin, &String::from_utf16_lossy(&units), None, high)
 }
-// Shared canonical JSON integration point: replace serde formatting and equality checks together.
-fn pretty(content: &str) -> Option<String> {
-    let parsed: Value = serde_json::from_str(content).ok()?;
-    let pretty = serde_json::to_string_pretty(&parsed).ok()?;
-    if pretty == content || pretty.encode_utf16().count() > 24000 {
-        return None;
-    }
+
+// Re-indent the shared serializer's output without parsing numbers a second
+// time. Only punctuation outside quoted strings changes spacing.
+fn indent(compact: &str) -> String {
+    let mut output = String::with_capacity(compact.len());
+    let mut depth = 0;
     let mut quoted = false;
     let mut escape = false;
-    let stripped = content
-        .chars()
-        .filter(|&c| {
+    let mut chars = compact.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quoted {
             if escape {
                 escape = false
-            } else if quoted && c == '\\' {
+            } else if ch == '\\' {
                 escape = true
-            } else if c == '"' {
-                quoted = !quoted
+            } else if ch == '"' {
+                quoted = false
             }
-            quoted || !c.is_whitespace()
-        })
-        .collect::<String>();
-    (stripped == serde_json::to_string(&parsed).ok()?).then_some(pretty)
+            output.push(ch);
+            continue;
+        }
+        match ch {
+            '"' => {
+                quoted = true;
+                output.push(ch)
+            }
+            '[' | '{' => {
+                output.push(ch);
+                if matches!(chars.peek(), Some(']' | '}')) {
+                    output.push(chars.next().expect("peeked closing delimiter"));
+                } else {
+                    depth += 1;
+                    output.push('\n');
+                    output.push_str(&"  ".repeat(depth));
+                }
+            }
+            ']' | '}' => {
+                depth -= 1;
+                output.push('\n');
+                output.push_str(&"  ".repeat(depth));
+                output.push(ch);
+            }
+            ',' => {
+                output.push_str(",\n");
+                output.push_str(&"  ".repeat(depth));
+            }
+            ':' => output.push_str(": "),
+            _ => output.push(ch),
+        }
+    }
+    output
+}
+fn compact_json(raw: &str) -> Option<String> {
+    json_stringify(&serde_json::from_str::<JsValue>(raw).ok()?)
+}
+fn pretty(content: &str) -> Option<String> {
+    let compact = compact_json(content)?;
+    let mut quoted = false;
+    let mut escape = false;
+    let stripped = content.chars().filter(|&c| {
+        if escape {
+            escape = false
+        } else if quoted && c == '\\' {
+            escape = true
+        } else if c == '"' {
+            quoted = !quoted
+        }
+        quoted || !c.is_whitespace()
+    });
+    if !stripped.eq(compact.chars()) {
+        return None;
+    }
+    let pretty = indent(&compact);
+    (pretty != content && pretty.encode_utf16().count() <= 24000).then_some(pretty)
 }
 fn describe(input: Input, bot: bool) -> Value {
     let Input {
@@ -397,8 +456,7 @@ fn describe(input: Input, bot: bool) -> Value {
     } else {
         None
     };
-    // Use the shared JSON.stringify equivalent for both the full and prefix hash inputs.
-    out["revision"] = json!(hash(json!([origin, content, formatted]).to_string()));
+    out["revision"] = json!(revision(&origin, &content, formatted.as_deref(), None));
     if !attached && len > 24000 {
         out["prefixRevision"] = json!(prefix_revision(&origin, &content))
     }
@@ -457,7 +515,7 @@ pub(super) async fn inspect(
             {
                 out["images"] = json!([{"mimeType":img["mimeType"],"data":img["data"]}])
             }
-            content = serde_json::to_string_pretty(&val).map_err(|_| CoreError::Internal)?;
+            content = indent(&compact_json(&val.to_string()).ok_or(CoreError::Internal)?);
         }
         out["content"] = json!(utf16_prefix(&content, 24000));
         return Ok(ok(out));
@@ -624,14 +682,13 @@ mod tests {
             }
             count += 1;
         }
-        assert_eq!(count, if json { 4 } else { 14 });
+        assert_eq!(count, if json { 8 } else { 14 });
     }
     #[test]
     fn node_annotation_revisions() {
         compare_node_samples(false)
     }
     #[test]
-    #[ignore = "waiting for shared JSON.stringify from feat/core-rust-canonical"]
     fn node_json_revisions() {
         compare_node_samples(true)
     }

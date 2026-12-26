@@ -100,7 +100,7 @@ impl Security {
                     .filter(|ip| !ip.is_loopback())
             });
             return Peer {
-                ip,
+                ip: if local { ip } else { socket },
                 private: false,
                 loopback: false,
             };
@@ -239,12 +239,8 @@ mod tests {
         headers.insert("x-forwarded-for", "127.0.0.1, 192.0.2.1".parse().unwrap());
         let peer = security.peer(&headers, local, "example.org");
         assert!(!peer.loopback && peer.ip == Some("192.0.2.1".parse().unwrap()));
-        assert!(
-            security
-                .peer(&headers, Some("192.0.2.2".parse().unwrap()), "example.org")
-                .ip
-                .is_none()
-        );
+        let client = Some("192.0.2.2".parse().unwrap());
+        assert_eq!(security.peer(&headers, client, "example.org").ip, client);
         let state = http::AppState::locked(CancellationToken::new()).with_service(security);
         let app = layer(
             Router::new().fallback(|| async { reply(200, json!({"example":"x".repeat(2000)})) }),

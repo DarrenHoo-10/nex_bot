@@ -160,10 +160,7 @@ impl Lifetime {
                             if live.session != *session || live.wid != self.destination.wid {
                                 return Err(CoreError::Unauthorized);
                             }
-                            self.gateway
-                                .bindings
-                                .protection
-                                .check(&live.wid.to_string())?;
+                            self.gateway.admit_legacy(live.wid).await?;
                         }
                     }
                 }
@@ -209,9 +206,9 @@ impl Gateway {
     pub(super) async fn lookup_resource(&self, kind: &str, digest: &str) -> Result<Resource> {
         let r = self.read().await?.resource_route(kind, digest).await?;
         let d = r.destination;
-        if d != self.network.main()
-            && !(d.target == Target::Legacy && self.network.legacy.contains(&d.wid))
-        {
+        if d.target == Target::Legacy {
+            self.admit_legacy(d.wid).await?;
+        } else if d != self.network.main() {
             return Err(CoreError::Forbidden);
         }
         self.bindings.protection.check(&d.wid.to_string())?;
@@ -251,12 +248,10 @@ impl Gateway {
             && matches!(path.as_str(), "/api/devices/claim" | "/api/ext/v1/pair")
         {
             let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
-            self.budget(
-                format!("pair:{:?}", peer.ip),
-                20,
-                "连接尝试过多，请稍后重试",
-            )
-            .await?;
+            self.budgets
+                .pair
+                .take(limits::ip_key(peer.ip), "连接尝试过多，请稍后重试")
+                .await?;
             let (parts, body) = req.into_parts();
             let data =
                 LegacyJson::<Value>::from_request(Request::from_parts(parts.clone(), body), &state)

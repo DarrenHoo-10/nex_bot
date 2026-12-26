@@ -1,5 +1,5 @@
 use super::*;
-use crate::domains::sync_push::crypto::{Cipher, hash};
+use crate::{legacy_crypto::WorkspaceCipher, legacy_digest::hash};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use uuid::Uuid;
 
@@ -135,7 +135,7 @@ pub struct Part {
     pub count: i32,
     pub digest: String,
 }
-pub fn upload(data: &Value, cipher: &Cipher) -> Result<Upload> {
+pub fn upload(data: &Value, cipher: &WorkspaceCipher) -> Result<Upload> {
     let encoded = data["data"].as_str().unwrap_or_default().trim();
     if encoded.len() > (25 * MB).div_ceil(3) * 4 {
         return Err(bad("视频不能超过 25 MB"));
@@ -160,7 +160,7 @@ pub fn upload(data: &Value, cipher: &Cipher) -> Result<Upload> {
             mime: mime.into(),
             size: bytes.len() as i64,
         },
-        ciphertext: cipher.seal(encoded)?,
+        ciphertext: cipher.encrypt(encoded)?,
         part: None,
     })
 }
@@ -186,7 +186,7 @@ fn archive_type(name: &str) -> Option<(&'static str, &'static [&'static [u8]])> 
         _ => return None,
     })
 }
-pub fn archive(data: &Value, cipher: &Cipher) -> Result<Archive> {
+pub fn archive(data: &Value, cipher: &WorkspaceCipher) -> Result<Archive> {
     let bot_id = required(data, "botId", 100)?;
     let invalid = || bad("压缩包上传参数无效");
     let id = data["uploadId"]
@@ -245,6 +245,6 @@ pub fn archive(data: &Value, cipher: &Cipher) -> Result<Archive> {
             count: count as i32,
             digest: hash(encoded),
         }),
-        ciphertext: cipher.seal(encoded)?,
+        ciphertext: cipher.encrypt(encoded)?,
     }))
 }
