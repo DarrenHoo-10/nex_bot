@@ -186,8 +186,9 @@ async fn ten_thousand_history_rows_use_bounded_work_and_database_pages() {
     async fn scenario(db: Database) {
         let (store, ctx, f) = setup(&db).await;
         let p = Adapter::default();
-        for n in (1..=10000).step_by(200) {
-            if n % 1000 == 1 {
+        // Stay below the normal transaction deadline even with concurrent fixtures.
+        for n in (1..=10000).step_by(50) {
+            if n % 250 == 1 {
                 store.renew(&ctx, &f).await.expect("renew seed writer");
             }
             db.seed(&store,&ctx,&f,&format!("
@@ -197,7 +198,7 @@ async fn ten_thousand_history_rows_use_bounded_work_and_database_pages() {
             INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
             SELECT app.current_wid(),'j'||i,'b','c'||i,'title','{{}}','x'||i,i FROM generate_series({n},{end})i;
             INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
-            SELECT app.current_wid(),'r'||i,'j'||i,'t:'||i,'ready','ok',1,'m'||i,i+1 FROM generate_series({n},{end})i;",end=n+199)).await;
+            SELECT app.current_wid(),'r'||i,'j'||i,'t:'||i,'ready','ok',1,'m'||i,i+1 FROM generate_series({n},{end})i;",end=n+49)).await;
         }
         store.renew(&ctx, &f).await.expect("renew after seed");
         for table in ["tasks", "agent_jobs", "agent_job_reports", "bots"] {

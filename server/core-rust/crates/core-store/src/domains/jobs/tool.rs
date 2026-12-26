@@ -7,6 +7,9 @@ impl PgWrite {
         call: &Value,
         args: &Value,
     ) -> Result<Value> {
+        if call["tool_name"] == "job.list" {
+            return self.job_list_tool(port, call, args).await;
+        }
         let now = self.job_lock().await?;
         let id = get(call, "id")?;
         let action = get(call, "tool_name")?;
@@ -17,9 +20,7 @@ impl PgWrite {
             if prior != hash {
                 return Err(invalid("后台任务调用身份冲突"));
             }
-            if action != "job.list" {
-                return Ok(result);
-            }
+            return Ok(result);
         }
         let bot = get(call, "bot_id")?;
         let task = get(call, "task_id")?;
@@ -49,43 +50,6 @@ impl PgWrite {
                 let row = self.start_job(port, &draft).await?;
                 let job = self.job(port, get(&row, "jobId")?).await?;
                 json!({"jobId":row["jobId"],"stage":job.view["stage"]})
-            }
-            "job.list" => {
-                if !ctx.private && !args["scope"].is_null() && args["scope"] != "active" {
-                    return Err(invalid("请在助手私聊中查看后台任务历史"));
-                }
-                if !ctx.private && ctx.external && ctx.topic.is_none() {
-                    return Ok(json!({"jobs":[],"nextOffset":null}));
-                }
-                let mut page = self
-                    .job_page(
-                        port,
-                        bot,
-                        args,
-                        if ctx.private {
-                            None
-                        } else {
-                            ctx.topic.as_deref()
-                        },
-                    )
-                    .await?;
-                if ctx.private {
-                    let batch:Option<String>=sqlx::query_scalar("SELECT id FROM app.job_archive_batches WHERE wid=$1 AND bot_id=$2 AND source='agent' AND action='archive' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1")
-                        .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
-                    page["latestAgentBatchId"] = json!(batch)
-                } else {
-                    for item in page["jobs"].as_array_mut().ok_or(CoreError::Internal)? {
-                        item.as_object_mut()
-                            .ok_or(CoreError::Internal)?
-                            .retain(|k, _| {
-                                matches!(
-                                    k.as_str(),
-                                    "id" | "title" | "stage" | "progress" | "taskId" | "version"
-                                )
-                            })
-                    }
-                }
-                page
             }
             "job.archive" | "job.restore" => {
                 if !ctx.private {
@@ -193,12 +157,10 @@ impl PgWrite {
                             "state 须为 ready、question、blocked、failed 或 dropped",
                         ));
                     }
-                    let summary = self.vault_redact(key, text(&args["summary"], 600)?).await?;
+                    let masks = self.vault_masks(key).await?;
+                    let summary = masks.redact(text(&args["summary"], 600)?);
                     let question = if state == "question" {
-                        Some(
-                            self.vault_redact(key, text(&args["question"], 300)?)
-                                .await?,
-                        )
+                        Some(masks.redact(text(&args["question"], 300)?))
                     } else {
                         if args.get("question").is_some() {
                             return Err(invalid("只有 state=question 时才能附问题"));
@@ -243,7 +205,7 @@ impl PgWrite {
                     let detail = if detail.is_empty() {
                         None
                     } else {
-                        Some(self.vault_redact(key, detail).await?)
+                        Some(masks.redact(detail))
                     };
                     self.record_job_report(&jid,task,&json!({"state":state,"summary":summary,"question":question,"waitingFor":waiting,"detail":detail}),false,now).await?;
                     json!({"recorded":true})
@@ -284,5 +246,67 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         Ok(())
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn job_list_tool(
+        &mut self,
+        port: &dyn Reader<Self>,
+        call: &Value,
+        args: &Value,
+    ) -> Result<Value> {
+        trusted(self.context())?;
+        if call["tool_name"] != "job.list" {
+            return Err(CoreError::Forbidden);
+        }
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT argument_hash FROM app.job_tool_receipts WHERE wid=$1 AND call_id=$2",
+        )
+        .bind(self.context().wid())
+        .bind(get(call, "id")?)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if previous.is_some_and(|old| call["argument_hash"] != old) {
+            return Err(invalid("后台任务调用身份冲突"));
+        }
+        let bot = get(call, "bot_id")?;
+        let ctx = port.context(self, get(call, "task_id")?).await?;
+        if !ctx.private && !args["scope"].is_null() && args["scope"] != "active" {
+            return Err(invalid("请在助手私聊中查看后台任务历史"));
+        }
+        if !ctx.private && ctx.external && ctx.topic.is_none() {
+            return Ok(json!({"jobs":[],"nextOffset":null}));
+        }
+        let mut page = self
+            .job_page(
+                port,
+                bot,
+                args,
+                if ctx.private {
+                    None
+                } else {
+                    ctx.topic.as_deref()
+                },
+            )
+            .await?;
+        if ctx.private {
+            let batch:Option<String>=sqlx::query_scalar("SELECT id FROM app.job_archive_batches WHERE wid=$1 AND bot_id=$2 AND source='agent' AND action='archive' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1")
+                        .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
+            page["latestAgentBatchId"] = json!(batch)
+        } else {
+            for item in page["jobs"].as_array_mut().ok_or(CoreError::Internal)? {
+                item.as_object_mut()
+                    .ok_or(CoreError::Internal)?
+                    .retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "id" | "title" | "stage" | "progress" | "taskId" | "version"
+                        )
+                    })
+            }
+        }
+        Ok(page)
     }
 }
