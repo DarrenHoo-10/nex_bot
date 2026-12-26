@@ -1,0 +1,18 @@
+[package]
+name = "core-store"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+test-support = ["core-domain/test-support"]
+
+[dependencies]
+core-domain = { path = "../core-domain" }
+core-wire = { path = "../core-wire" }
+tokio.workspace = true
+uuid.workspace = true
+sqlx.workspace = true
