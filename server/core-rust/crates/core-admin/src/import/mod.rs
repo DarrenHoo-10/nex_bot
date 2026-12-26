@@ -1,7 +1,9 @@
 //! Offline import of closed SQLite backup copies. No SQL, row values,
 //! credential material or paths are retained in errors or progress reports.
+mod catalog;
 mod order;
 pub mod preferences;
+mod preflight;
 mod secrets;
 mod source;
 mod target;
@@ -172,6 +174,11 @@ pub enum Disposition {
 #[derive(Clone, Copy)]
 pub struct Mapping {
     pub source: &'static str,
+    /// Optional audit metadata for plans outside the built-in domain catalog.
+    pub domain: Option<&'static str>,
+    pub filter_reason: Option<&'static str>,
+    /// The domain explicitly replaced source numbers in a staged projection.
+    pub renumbered: bool,
     /// Bare table names default to app. Only app and control are valid.
     pub target: &'static str,
     pub disposition: Disposition,
@@ -205,6 +212,9 @@ impl Mapping {
     ) -> Self {
         Self {
             source,
+            domain: None,
+            filter_reason: None,
+            renumbered: false,
             target,
             keys,
             columns,
@@ -293,10 +303,27 @@ pub struct Report {
     pub absent_ciphertext_rows: u64,
     pub ignored_columns: u64,
     pub mappings: Vec<Audit>,
+    pub domains: BTreeMap<&'static str, DomainAudit>,
+}
+
+#[derive(Default, serde::Serialize, Debug)]
+pub struct DomainAudit {
+    /// Count each physical input once per domain, including split mappings.
+    pub source_rows: u64,
+    pub written_rows: u64,
+    pub inserted_this_run: u64,
+    pub filtered_rows: u64,
+    pub filter_reasons: BTreeMap<&'static str, u64>,
+    pub absent_ciphertext_rows: u64,
+    pub renumbered_tables: BTreeSet<&'static str>,
+    pub sequence_tables: BTreeSet<&'static str>,
 }
 
 #[derive(serde::Serialize, Debug)]
 pub struct Audit {
+    pub domain: &'static str,
+    pub filter_reason: &'static str,
+    pub inserted_this_run: u64,
     pub snapshot: usize,
     pub source: &'static str,
     pub target: &'static str,
@@ -357,6 +384,7 @@ impl Plan<'_> {
             import.report.batch = dst.batch;
             import.load(&mut conn, &dst, seconds, &mut progress).await?;
             import.verify(&mut conn, &dst, &mut progress).await?;
+            import.summarize()?;
             for ((_, hash), file) in import.sources.iter().zip(files) {
                 if source::fingerprint(file.path)? != *hash {
                     return Err(Error::Integrity);
@@ -440,6 +468,9 @@ impl<'a> Import<'a> {
                 // Keep the audit in declaration order even when the graph
                 // interleaves contributions from several snapshots.
                 report.mappings.push(Audit {
+                    domain: catalog::domain(m),
+                    filter_reason: catalog::reason(m),
+                    inserted_this_run: 0,
                     snapshot,
                     source: m.source,
                     target: m.target,
@@ -462,6 +493,39 @@ impl<'a> Import<'a> {
             targets,
             report,
         })
+    }
+
+    fn summarize(&mut self) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for (input, audit) in self.inputs.iter().zip(&self.report.mappings) {
+            let summary = self.report.domains.entry(audit.domain).or_default();
+            if seen.insert((audit.domain, audit.snapshot, audit.source)) {
+                summary.source_rows += audit.scanned;
+            }
+            let m = input.mapping;
+            let filtered = if m.omitted() {
+                audit.scanned
+            } else {
+                audit.filtered
+            };
+            if filtered > 0 {
+                summary.filtered_rows += filtered;
+                *summary
+                    .filter_reasons
+                    .entry(audit.filter_reason)
+                    .or_default() += filtered;
+            }
+            summary.written_rows += audit.scanned - filtered;
+            summary.inserted_this_run += audit.inserted_this_run;
+            summary.absent_ciphertext_rows += audit.absent_ciphertext_rows;
+            if m.renumbered && !m.omitted() {
+                summary.renumbered_tables.insert(m.target);
+            }
+            if m.sequence_target()?.is_some() {
+                summary.sequence_tables.insert(m.target);
+            }
+        }
+        Ok(())
     }
 
     async fn load(
@@ -500,9 +564,11 @@ impl<'a> Import<'a> {
                         audit.filtered += filtered;
                         self.report.filtered += filtered;
                         if !page.rows.is_empty() {
-                            self.report.inserted += table
+                            let inserted = table
                                 .load(&mut tx, dst, input, number as i64, &page)
                                 .await?;
+                            self.report.inserted += inserted;
+                            audit.inserted_this_run += inserted;
                             self.report.chunks += 1;
                         }
                         if !group.cyclic {
@@ -582,6 +648,10 @@ impl<'a> Import<'a> {
 }
 
 pub const COMMANDS: &[Command] = &[
+    Command {
+        name: "preflight",
+        run: preflight::command,
+    },
     Command {
         name: "verify-secrets",
         run: verify_secrets,

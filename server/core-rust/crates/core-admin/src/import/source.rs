@@ -78,7 +78,7 @@ pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
     Ok(hash.finish().as_ref().to_vec())
 }
 
-pub(super) struct Source(Connection);
+pub(super) struct Source(pub(super) Connection);
 pub(super) struct Page {
     pub rows: Vec<Vec<Value>>,
     pub last: Vec<Value>,
@@ -88,7 +88,7 @@ pub(super) struct Page {
 }
 
 impl Mapping {
-    fn inputs(&self) -> Vec<&'static str> {
+    pub(super) fn inputs(&self) -> Vec<&'static str> {
         self.columns
             .iter()
             .filter(|c| c.derive.is_none())
@@ -99,7 +99,7 @@ impl Mapping {
 }
 
 impl Source {
-    pub fn open(path: &Path, tables: &[Mapping]) -> Result<Self> {
+    pub(super) fn reader(path: &Path) -> Result<Self> {
         let path = normalized(path)?;
         let _file = regular_file(&path)?;
         let db = Connection::open_with_flags(
@@ -109,9 +109,15 @@ impl Source {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")?;
-        if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
-            || db.prepare("PRAGMA foreign_key_check")?.exists([])?
-        {
+        if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok" {
+            return Err(Error::Integrity);
+        }
+        Ok(Self(db))
+    }
+
+    pub fn open(path: &Path, tables: &[Mapping]) -> Result<Self> {
+        let Self(db) = Self::reader(path)?;
+        if db.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(Error::Integrity);
         }
         let names=db.prepare("SELECT name,type FROM pragma_table_list WHERE schema='main' AND type<>'view' AND name NOT GLOB 'sqlite_*'")?
@@ -337,24 +343,7 @@ impl Source {
             // Filters must not hide a bad key or a damaged nonempty ciphertext.
             let mut absent = false;
             for c in m.columns.iter().filter(|c| c.kind.encrypted()) {
-                let secrets = secrets.ok_or(Error::Key)?;
-                match view.get(c.source)? {
-                    Value::Null if c.nullable => (),
-                    Value::Text(s) if s.is_empty() && c.kind == Kind::OptionalCiphertext => {
-                        absent = true;
-                    }
-                    Value::Text(s) if s.is_empty() => self.check_object(view, c.kind, false)?,
-                    Value::Text(s) => {
-                        let wrapped = c.envelope_prefix.and_then(|prefix| s.strip_prefix(prefix));
-                        if !secrets.verify(wrapped.unwrap_or(s)) {
-                            return Err(Error::Invalid);
-                        }
-                        if wrapped.is_some() {
-                            self.check_object(view, c.kind, true)?;
-                        }
-                    }
-                    _ => return Err(Error::Invalid),
-                }
+                absent |= self.check_cipher(view, c, secrets)?;
             }
             absent_ciphertext_rows += u64::from(absent);
             if !(m.filter)(view)? {
@@ -397,6 +386,32 @@ impl Source {
             absent_ciphertext_rows,
         })
     }
+    pub(super) fn check_cipher(
+        &self,
+        view: RowView<'_>,
+        c: &Column,
+        secrets: Option<&Secrets>,
+    ) -> Result<bool> {
+        match view.get(c.source)? {
+            Value::Null if c.nullable => (),
+            Value::Text(s) if s.is_empty() && c.kind == Kind::OptionalCiphertext => {
+                return Ok(true);
+            }
+            Value::Text(s) if s.is_empty() => self.check_object(view, c.kind, false)?,
+            Value::Text(s) => {
+                let wrapped = c.envelope_prefix.and_then(|prefix| s.strip_prefix(prefix));
+                if !secrets.ok_or(Error::Key)?.verify(wrapped.unwrap_or(s)) {
+                    return Err(Error::Invalid);
+                }
+                if wrapped.is_some() {
+                    self.check_object(view, c.kind, true)?;
+                }
+            }
+            _ => return Err(Error::Invalid),
+        }
+        Ok(false)
+    }
+
     fn check_object(&self, row: RowView<'_>, kind: Kind, envelope: bool) -> Result<()> {
         let Kind::OffloadableCiphertext {
             object_key,

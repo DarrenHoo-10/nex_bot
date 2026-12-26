@@ -282,6 +282,33 @@ pub async fn confirm_sent(
 
 ## 导入与核对
 
+### 切换前只读检查
+
+先停写并取同一时点的 SQLite Backup API 副本，将对应工作区的 `forget-journal.json` 原样放在副本旁边。密钥在另一个受保护目录保管。对每个工作区分别运行以下命令。
+
+```text
+core-admin preflight <core.db> <vault-dir> [--workspace <directory-name>] [--runtime <runtime.db>] [--journal <forget-journal.json>]
+```
+
+主区省略 `--workspace`。子区传旧端的 64 位小写十六进制目录名。密钥加载顺序与 `verify-secrets` 相同。默认查找同目录的 runtime.db 和遗忘日志，显式传入的文件必须存在。只有旧端确实没有对应文件时才可省略副本。命令无法从数据库判断操作员是否漏拷文件。
+
+命令不连 PostgreSQL 或外部服务，不修改快照。输出一份 JSON，`blockers` 各项只有库别、表、列、检查标识和数量，不写记录主键、原始 JSON 键、密文、密钥、文件路径或正文。有阻塞或检查失败时返回非零退出码。结构项数的是表或列，数据项数的是命中行，同一行可能需要处理多个问题。
+
+- 先核销未完成的消息删除、pending 或 cleaning 遗忘规则、遗忘日志中缺规则或未完成的记录及群投影清理。日志是加密的长期记录，已完成的条目无需清除。
+- 对账发送中、结果未知或待核销的外部调用和投递，再核对任务、CLI 会话及团队工人状态。单纯排队、等待审批或暂停不会自行触发执行。数据库状态不能证明离线设备进程已经退出，切换前还须核对设备回执。
+- 检查对象及数组中非 ASCII 的 JSON 键、密文和转存元数据，按已注册的 secrets 拆分谓词检查编号归属。未知种类仅计数。同一个未知前缀的多个编号属于一类。
+- 在 `crates/core-admin/src/import/catalog.rs` 登记各域的正式映射。缺映射、缺列、额外未声明列、源端外键孤行和不完整快照均阻塞。即使已有预检密文识别规则，也仍需注册正式投影。预检只核对提供的库中实际存在的表，完整性验收另查域清单、对象内容和目标反读报告。
+
+### 分域汇总
+
+成功反读后 `Report.domains` 按域汇总。`source_rows` 在同域按快照和源表去重。`written_rows` 是含续跑前已写入、已反读核对的目标行数，`inserted_this_run` 仅计本次插入。`filtered_rows`、`filter_reasons` 和 `absent_ciphertext_rows` 按映射统计，跳过和重建分别列为 skip 和 rebuild。拆分会将一行投影多次，不能按来源行数减去过滤行数推算写入行数。
+
+自定义映射可通过 `domain: Some("D07")` 和 `filter_reason: Some("version_zero")` 指定静态标识，未登记的归入 unassigned。领域在预处理时确实重新编号的目标需声明 `renumbered: true`，报告列入 `renumbered_tables`。原号保留及水位恢复列入 `sequence_tables`，这一步本身不重新编号。
+
+### 映射与跨域约束
+
+0990 按 wid 建立跨域外键，旧 agent_messages 和 agent_inboxes 分别对应 app.message 和 app.inbox。新增循环边使用 `DEFERRABLE INITIALLY DEFERRED`。各域独立测试需要在同一测试区准备真实父行。公共身份区的 control 表与业务区不能直接按 wid 关联，待补投影和缺失目标键列在迁移末尾。
+
 域内声明 `&[Mapping]`，按源库将各域切片拼在一起。以下示例适用于仅含偏好表和 schema_migrations 的独立副本。其余类型、拆分和合并见 `crates/core-admin/src/import/tests.rs` 的 TYPES 与 OTHERS。
 
 ```rust

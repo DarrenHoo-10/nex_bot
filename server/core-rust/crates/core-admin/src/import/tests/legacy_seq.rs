@@ -121,6 +121,17 @@ async fn rowid_resume_seal_and_runtime_continue_above_both_watermarks() {
                 .expect("not sealed");
         assert_eq!(count, 0);
         let report = plan.run(&db.import, &files, |_| true).await.expect("seal");
+        let summary = &report.domains["unassigned"];
+        assert_eq!(summary.sequence_tables.len(), 3);
+        assert!(summary.renumbered_tables.is_empty());
+        assert_eq!(
+            (
+                summary.source_rows,
+                summary.written_rows,
+                summary.filtered_rows
+            ),
+            (5, 4, 1)
+        );
         assert_eq!(
             (report.inserted, report.checked, report.filtered),
             (0, 4, 1)

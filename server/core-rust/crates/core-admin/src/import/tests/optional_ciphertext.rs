@@ -163,6 +163,17 @@ async fn absent_ciphertext_is_counted_once_per_row_on_recheck() {
                 (0, 3, 1)
             );
             assert_eq!(report.absent_ciphertext_rows, 3);
+            let domain = &report.domains["unassigned"];
+            assert_eq!(
+                (
+                    domain.source_rows,
+                    domain.written_rows,
+                    domain.inserted_this_run
+                ),
+                (4, 3, 0)
+            );
+            assert_eq!(domain.filter_reasons["mapping_filter"], 1);
+            assert_eq!(domain.absent_ciphertext_rows, 3);
             assert_eq!(report.mappings[0].absent_ciphertext_rows, 1);
             assert_eq!(report.mappings[1].absent_ciphertext_rows, 2);
         }

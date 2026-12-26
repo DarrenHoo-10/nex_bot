@@ -1,3 +1,4 @@
+mod cross_domain;
 mod envelopes;
 mod legacy_seq;
 mod optional_ciphertext;
@@ -9,9 +10,9 @@ use rusqlite::Connection;
 use sqlx::Executor;
 use std::path::PathBuf;
 
-struct CopyDb(PathBuf);
+pub(super) struct CopyDb(pub(super) PathBuf);
 impl CopyDb {
-    fn new(schema: &str) -> Self {
+    pub(super) fn new(schema: &str) -> Self {
         let path = std::env::temp_dir().join(format!("core_test_{}.db", Uuid::new_v4().simple()));
         let conn = Connection::open(&path).expect("temporary database");
         conn.execute_batch(schema).expect("fixture");
@@ -29,7 +30,7 @@ impl Drop for CopyDb {
         let _ = std::fs::remove_file(&self.0);
     }
 }
-const PREFS:&str="CREATE TABLE user_preferences(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,version INTEGER,updated_at INTEGER);
+pub(super) const PREFS:&str="CREATE TABLE user_preferences(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,version INTEGER,updated_at INTEGER);
  INSERT INTO user_preferences VALUES('a','{ \"test\":true }',1,100),('b','[]',2,200),('c','null',3,300);";
 
 #[test]
@@ -241,6 +242,8 @@ async fn run(
 
 const TYPES: &[Mapping] = &[
     Mapping {
+        domain: Some("D07"),
+        filter_reason: Some("version_zero"),
         disposition: Disposition::Split,
         ignored: &["discard"],
         defaults: &["status"],
@@ -265,6 +268,7 @@ const TYPES: &[Mapping] = &[
     },
     Mapping {
         disposition: Disposition::Split,
+        domain: Some("D07"),
         ignored: &["discard", "version", "created", "payload", "tags"],
         ..Mapping::copy("legacy", "ids", &["id"], &[Column::new("id", Kind::Uuid)])
     },
@@ -370,6 +374,9 @@ async fn composition_types_projection_and_control_scope() {
         assert_eq!((report.inserted,report.filtered,report.ignored_columns),(10,1,7));
         assert_eq!(report.mappings[0].scanned,2);
         assert_eq!(report.mappings[7].scanned,1);
+        let summary=&report.domains["D07"];
+        assert_eq!((summary.source_rows,summary.written_rows,summary.inserted_this_run),(2,3,3));
+        assert_eq!(summary.filter_reasons["version_zero"],1);
         assert_eq!(run(&db,&copy,&maps,&plan(db.wid)).await.expect("recheck").inserted,0);
         let projected:(String,String,i32)=sqlx::query_as("SELECT status,title,version FROM app.projected").fetch_one(&db.admin).await.expect("projection");
         assert_eq!(projected,("live".into(),"included".into(),1));

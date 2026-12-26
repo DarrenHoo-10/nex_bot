@@ -250,6 +250,84 @@ fn populate(core: &Path, runtime: &Path, rows: i64) {
         [rows]).expect("large synthetic table");
 }
 
+// Compare every new cross-domain FK with a fresh SQLite schema, including
+// the order of composite columns, physical types and ON DELETE actions.
+async fn check_links(pool: &PgPool, path: &Path) {
+    type Link = (String, String, Vec<String>, Vec<String>, String, bool);
+    let links: Vec<Link>=sqlx::query_as(
+        "WITH RECURSIVE reach(src,dst) AS (
+            SELECT conrelid,confrelid FROM pg_constraint WHERE contype='f'
+            UNION SELECT r.src,k.confrelid FROM reach r JOIN pg_constraint k ON k.conrelid=r.dst AND k.contype='f'
+        )
+        SELECT s.relname::text,t.relname::text,
+         array_agg(a.attname::text ORDER BY k.i),array_agg(b.attname::text ORDER BY k.i),
+         fk.confdeltype::text,
+         bool_and(a.atttypid=b.atttypid AND a.atttypid=CASE WHEN k.i=1 THEN 'uuid'::regtype ELSE 'text'::regtype END)
+         AND (fk.condeferrable AND fk.condeferred OR NOT EXISTS(
+            SELECT FROM reach WHERE src=fk.confrelid AND dst=fk.conrelid))
+         FROM pg_constraint fk JOIN pg_class s ON s.oid=fk.conrelid JOIN pg_class t ON t.oid=fk.confrelid
+         CROSS JOIN LATERAL unnest(fk.conkey,fk.confkey) WITH ORDINALITY k(x,y,i)
+         JOIN pg_attribute a ON a.attrelid=s.oid AND a.attnum=k.x
+         JOIN pg_attribute b ON b.attrelid=t.oid AND b.attnum=k.y
+         WHERE fk.contype='f' AND fk.conname LIKE 'cross_%' AND s.relnamespace='app'::regnamespace
+         GROUP BY fk.oid,s.relname,t.relname,fk.confdeltype,fk.condeferrable,fk.condeferred,fk.confrelid,fk.conrelid"
+    ).fetch_all(pool).await.expect("cross-domain catalog");
+    assert_eq!(links.len(), 36);
+    let sqlite = Connection::open(path).expect("source");
+    for (child, parent, from, to, action, valid) in links {
+        assert!(valid, "cycle or type mismatch for {child}");
+        assert_eq!((from[0].as_str(), to[0].as_str()), ("wid", "wid"));
+        if child == "todo_lifecycle_revisions" {
+            continue;
+        }
+        let legacy = match parent.as_str() {
+            "message" => "agent_messages",
+            "inbox" => "agent_inboxes",
+            name => name,
+        };
+        let mut pairs=sqlite.prepare(r#"SELECT "from","to",on_delete FROM pragma_foreign_key_list(?) WHERE "table"=? ORDER BY id,seq"#).expect("old FK");
+        let old = pairs
+            .query_map([&child, legacy], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .expect("references")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("foreign keys");
+        // The D06 projection still lacks workspace_id. Only this one
+        // component is pending; don't accept any other shortened key.
+        let expected: Vec<_> = old
+            .iter()
+            .filter(|(src, _, _)| !(child == "device_grants" && src == "workspace_id"))
+            .collect();
+        assert_eq!(expected.len(), from.len() - 1, "{child} -> {legacy}");
+        for ((src, dst), (a, b, d)) in from.iter().zip(&to).skip(1).zip(expected) {
+            assert!(
+                a == src
+                    && b == dst
+                    && matches!(
+                        (action.as_str(), d.as_str()),
+                        ("c", "CASCADE") | ("a", "NO ACTION")
+                    ),
+                "{child}.{src} -> {legacy}.{dst}"
+            );
+            for (table, key) in [(child.as_str(), src), (legacy, dst)] {
+                let ty: String = sqlite
+                    .query_row(
+                        "SELECT type FROM pragma_table_xinfo(?) WHERE name=?",
+                        [table, key],
+                        |r| r.get(0),
+                    )
+                    .expect("column");
+                assert_eq!(ty, "TEXT", "{table}.{key}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Node 24, repository dependencies and local test PostgreSQL"]
 async fn real_schema_inventory() {
@@ -261,6 +339,7 @@ async fn real_schema_inventory() {
         let mut mirror = Mirror::default();
         let main = mirror.inspect(&core);
         let projections = mirror.inspect(&runtime);
+        check_links(&db.admin, &core).await;
         assert_eq!((main.len(), projections.len()), (298, 2));
         if let Some(path) = std::env::var_os("CORE_RUST_COVERAGE_FILE") {
             let notes = fs::read_to_string(path).expect("coverage notes");
