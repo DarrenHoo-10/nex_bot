@@ -23,7 +23,7 @@ impl PgRead {
     ) -> Result<Vec<V>> {
         let list = rows!(
             self,
-            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id) WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status<>'deleted' AND ($1::text IS NULL OR d.bot_id=$1) AND ($2::text IS NULL OR d.group_id=$2) AND (d.status IN ('running','reviewing','needs_user') OR d.updated_at>=$3) ORDER BY (d.status IN ('running','reviewing','needs_user')) DESC,d.updated_at DESC,d.legacy_seq DESC LIMIT $4",
+            "SELECT to_jsonb(d)||jsonb_build_object('bot_name',b.name) FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id) WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status<>'deleted' AND ($1::text IS NULL OR d.bot_id=$1) AND ($2::text IS NULL OR d.group_id=$2) AND (d.status IN ('running','reviewing','needs_user') OR d.updated_at>=$3) ORDER BY (d.status IN ('running','reviewing','needs_user')) DESC,d.updated_at DESC,d.legacy_seq DESC LIMIT $4",
             params["botId"].as_str(),
             params["groupId"].as_str(),
             if board { now - 86400000 } else { 0 },
@@ -66,6 +66,7 @@ impl PgRead {
                 v["teamRunIds"] = json!(ids)
             }
             if board {
+                v["botName"] = d["bot_name"].clone();
                 v["doneWhen"] = parse(&d, "done_when_json");
                 v["checks"] = parse(&d, "checks_json");
                 if d["team_runs_json"].is_null() {

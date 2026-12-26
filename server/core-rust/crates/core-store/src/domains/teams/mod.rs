@@ -439,8 +439,10 @@ impl PgWrite {
 mod approvals;
 mod batch;
 mod bots;
+mod cards;
 mod dispatch;
 mod models;
+mod notifications;
 mod probes;
 mod pull;
 mod scripts;

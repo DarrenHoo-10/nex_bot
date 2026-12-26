@@ -64,8 +64,33 @@ impl PgWrite {
                 worker
             )
         } else {
-            V::String(lead)
+            V::String(lead.clone())
         };
+        let mut payload = m["payload"].clone();
+        if m["type"] == "task" {
+            if !payload.is_object() {
+                payload = json!({})
+            }
+            let (goal, brief) = summary::task(
+                s(&m, "subject"),
+                s(&m, "body"),
+                s(&payload, "goal"),
+                s(&payload, "brief"),
+            );
+            if !goal.is_empty() {
+                payload["goal"] = goal.into()
+            }
+            if !brief.is_empty() {
+                payload["brief"] = brief.into()
+            }
+        }
+        let card = cards::meta(
+            &m,
+            &payload,
+            target.as_str().unwrap_or_default(),
+            lead.split(':').nth(1).unwrap_or_default(),
+            &mid,
+        );
         let req = if m["mode"] == "steer" {
             format!("team-steer:{mid}")
         } else {
@@ -73,7 +98,7 @@ impl PgWrite {
         };
         exec!(self,"INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,payload_json,status,reply_to,created_at,delivery_request_id)
  SELECT app.current_wid(),$1,$2,coalesce(max(seq),0)+1,$3,$4,$5,$6,$7,$8,'pending',$9,$10,$11 FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$2",
- &mid,run,s(&m,"sender"),recipient,s(&m,"type"),s(&m,"subject"),cipher.encrypt(s(&m,"body"))?,m.get("payload").map(V::to_string),m["replyTo"].as_str(),now,&req);
+ &mid,run,s(&m,"sender"),recipient,s(&m,"type"),s(&m,"subject"),cipher.encrypt(s(&m,"body"))?,(!payload.is_null()).then(||payload.to_string()),m["replyTo"].as_str(),now,&req);
         exec!(
             self,
             "UPDATE app.cli_team_runs SET updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
@@ -92,7 +117,7 @@ impl PgWrite {
             } else {
                 s(&m, "body")
             };
-            self.team_stage(cipher,json!({"op":"send","runId":run,"createdAt":now,"boundRequest":true,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"receipt":m["receipt"],"mode":m["mode"],"taskId":m["taskId"],"follow":m["follow"],"previous":m["previous"],"idle":m["idle"],"payload":m["payload"]}),now).await?
+            self.team_stage(cipher,json!({"op":"send","runId":run,"createdAt":now,"boundRequest":true,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"receipt":m["receipt"],"mode":m["mode"],"taskId":m["taskId"],"follow":m["follow"],"previous":m["previous"],"idle":m["idle"],"payload":payload,"card":card,"body":m["body"],"type":m["type"]}),now).await?
         }
         Ok(mid)
     }
@@ -565,7 +590,7 @@ impl PgWrite {
                 now
             );
             let spec = cipher.decrypt(s(&row, "spec"))?;
-            self.team_mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":spec.as_str(),"payload":{"cardKind":"task","taskTitle":op["title"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
+            self.team_mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":spec.as_str(),"payload":{"cardKind":"task","goal":op["goal"],"brief":op["brief"],"taskTitle":op["title"],"role":op["args"]["team"]["role"],"baseRef":reply["baseRef"],"baseBranch":op["args"]["worktree"]["baseBranch"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
             let mut data = op["data"].clone();
             data["sessionKey"] = key.into();
             data["cwd"] = cwd.into();

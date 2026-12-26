@@ -136,19 +136,27 @@ impl PgWrite {
         if let Some(error) = self.team_mail_budget(c, gate.is_null() || !ok).await? {
             return Ok(error);
         }
-        let mut brief = field(a, &["brief", "summary"], 2000);
-        if brief.is_empty() {
-            brief = text
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(220)
-                .collect()
-        }
+        let review = reviewer
+            || !found.is_empty()
+            || ["role", "title"].iter().any(|key| {
+                let v = s(&c.worker, key);
+                v.contains('审') || v.to_lowercase().contains("review")
+            });
+        let (brief, counts) = summary::report(
+            &text,
+            &field(a, &["brief", "summary"], 2000),
+            &found,
+            review,
+            !ok,
+        );
+        let (blocker, needs) = summary::blockers(
+            &text,
+            &field(a, &["blocker", "reason"], 600),
+            &field(a, &["needsHelp", "needs"], 600),
+        );
         let files = strings(&a["files"], 100);
         let mut result = compact(
-            json!({"outcome":outcome,"brief":brief,"summary":brief,"body":text,"files":files,"findings":found,"verdict":reviewer.then_some(&a["verdict"]),"callRequestId":c.request}),
+            json!({"outcome":outcome,"brief":brief,"summary":brief,"findingCounts":counts,"body":text,"files":files,"findings":found,"verdict":reviewer.then_some(&a["verdict"]),"callRequestId":c.request}),
         );
         exec!(
             self,
@@ -246,7 +254,7 @@ impl PgWrite {
             data["mailId"] = mid.into()
         }
         if notify {
-            let mid=self.team_mail(c.cipher,run,json!({"sender":format!("worker:{worker}"),"recipient":"lead","type":"report","subject":task["title"],"body":text,"payload":compact(json!({"assignmentId":assign,"outcome":outcome,"workerId":worker,"workerName":c.worker["name"],"sourceSessionKey":c.key,"actorEngine":c.worker["engine"],"taskTitle":task["title"],"cardKind":if reviewer||!found.is_empty(){"review"}else{"report"},"brief":brief,"blocker":a["blocker"],"needsHelp":a["needsHelp"],"findings":found,"files":files,"callRequestId":c.request}))}),c.now).await?;
+            let mid=self.team_mail(c.cipher,run,json!({"sender":format!("worker:{worker}"),"recipient":"lead","type":"report","subject":task["title"],"body":text,"payload":compact(json!({"assignmentId":assign,"outcome":outcome,"workerId":worker,"workerName":c.worker["name"],"sourceSessionKey":c.key,"actorEngine":c.worker["engine"],"taskTitle":task["title"],"cardKind":if review{"review"}else{"report"},"role":c.worker["role"],"actorLabel":c.worker["name"],"brief":brief,"findingCounts":counts,"blocker":(!blocker.is_empty()).then_some(blocker),"needsHelp":(!needs.is_empty()).then_some(needs),"findings":found,"files":files,"callRequestId":c.request}))}),c.now).await?;
             data["mailId"] = mid.into()
         }
         Ok(success(

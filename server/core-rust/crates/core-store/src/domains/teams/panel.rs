@@ -50,14 +50,7 @@ impl PgRead {
             return Ok(json!({"runs":runs}));
         }
         let dispatches = self.team_dispatch_views(&V::Null, now, true).await?;
-        let mut waiting: Vec<V> = facts
-            .sessions
-            .values()
-            .filter(|v| v["online"] == true && v["hidden"] != true && v["archived"] != true)
-            .flat_map(|v| v["waitingCards"].as_array().into_iter().flatten().cloned())
-            .collect();
-        waiting.sort_by_key(|v| std::cmp::Reverse(v["since"].as_i64().unwrap_or_default()));
-        waiting.truncate(30);
+        let waiting = cards::waiting(facts, &dispatches);
         Ok(json!({"at":now,"dispatches":dispatches,"runs":runs,"waiting":waiting}))
     }
 }

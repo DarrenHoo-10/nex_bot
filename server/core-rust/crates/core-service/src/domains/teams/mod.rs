@@ -121,6 +121,21 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             tx.recover_effects().await?;
             let more = tx.team_sweep(&cipher, &facts).await?;
             tx.commit().await?;
+            let store = run.state.store()?;
+            if let Some(mut frames) = store
+                .read(&run.context)
+                .await?
+                .team_updates(&cipher, &facts)
+                .await?
+            {
+                let versions = frames["versions"].take();
+                store.validate(&run.context, &run.fence).await?;
+                if sessions.0.publish(&run.context, &frames).is_ok() {
+                    let mut tx = store.write(&run.context, &run.fence).await?;
+                    tx.team_ack_updates(&versions).await?;
+                    tx.commit().await?;
+                }
+            }
             let lookup = drain(&run.state, &run.context, &run.fence, true).await?;
             let sent = drain(&run.state, &run.context, &run.fence, false).await?;
             Ok(Some(

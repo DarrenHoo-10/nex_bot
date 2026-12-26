@@ -3,6 +3,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 pub const ENGINES: [&str; 4] = ["claude", "codex", "agy", "pi"];
+pub mod summary;
 pub const TOPIC: &str = "cli.team";
 pub const DEFAULT_MAIL_PER_HOUR: i64 = 1_000;
 pub fn settings() -> Value {
@@ -182,6 +183,9 @@ pub type Reply<'a> = std::pin::Pin<Box<dyn Future<Output = crate::Result<Value>>
 /// D25 owns session operations, the workbench queue, and request lookup.
 /// Reconcile is read-only. An unknown result must never issue another command.
 pub trait Sessions: Send + Sync {
+    /// Enqueue local replacement snapshots without blocking or calling a network
+    /// resource. Device recipients receive only the matching cli.team.config.
+    fn publish(&self, ctx: &crate::access::WorkspaceContext, frames: &Value) -> crate::Result<()>;
     /// Read a fresh Git snapshot on the linked session. Never writes a branch.
     fn git<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext, request: &'a Value)
     -> Reply<'a>;

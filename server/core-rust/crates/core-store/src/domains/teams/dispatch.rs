@@ -558,6 +558,8 @@ impl PgWrite {
         op["runId"] = record["run_id"].clone();
         op["taskId"] = task.into();
         op["deviceId"] = record["device"].clone();
+        op["goal"] = spec["goal"].clone();
+        op["brief"] = spec["brief"].clone();
         op["workerName"] = record["name"].clone();
         op["title"] = record["title"].clone();
         if op["wake"] == true {

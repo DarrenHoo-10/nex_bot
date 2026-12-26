@@ -322,7 +322,7 @@ impl PgWrite {
             content.push_str(&format!("\n\n可选项：{}", options.join(" / ")))
         }
         let t = self.team_task(worker).await?;
-        let mid=self.team_mail(c.cipher,run,json!({"sender":recipient(c),"recipient":"lead","type":ty,"subject":format!("{subject} · {}",s(&c.worker,"title")),"body":content,"payload":compact(json!({"workerName":c.worker["name"],"sourceSessionKey":c.key,"actorEngine":c.worker["engine"],"assignmentId":t["assignment_id"],"options":strings(&a["options"],10),"callRequestId":c.request,"blocker":a["blocker"],"needsHelp":a["needsHelp"]}))}),c.now).await?;
+        let mid=self.team_mail(c.cipher,run,json!({"sender":recipient(c),"recipient":"lead","type":ty,"subject":format!("{subject} · {}",s(&c.worker,"title")),"body":content,"payload":compact(json!({"workerName":c.worker["name"],"role":c.worker["role"],"brief":a["brief"],"sourceSessionKey":c.key,"actorEngine":c.worker["engine"],"assignmentId":t["assignment_id"],"options":strings(&a["options"],10),"callRequestId":c.request,"blocker":a["blocker"],"needsHelp":a["needsHelp"]}))}),c.now).await?;
         Ok(success(answer, json!({"mailId":mid})))
     }
     pub(super) async fn team_lead_message(&mut self, c: &Command<'_>) -> Result<V> {
@@ -456,7 +456,7 @@ impl PgWrite {
             self.team_follow_up(c.cipher, &task, worker, &text, c.now)
                 .await?;
         }
-        let mid=self.team_mail(c.cipher,run,json!({"sender":"lead","recipient":to,"type":if reply{"answer"}else{"message"},"replyTo":question["id"],"subject":format!("{} · {}",if reply{"答复"}else if follow{"跟进要求"}else{"补充说明"},s(&task,"title")),"body":text,"mode":mode,"receipt":steer.then(||c.receipt()),"follow":follow,"previous":task["assignment_id"],"taskId":task["id"],"idle":c.facts.sessions.get(s(&w,"session_key")).is_some_and(|v|v["state"]=="idle"),"payload":compact(json!({"deliveryMode":mode,"callRequestId":c.request,"workerName":name,"steerActivityAt":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["lastActivityAt"])),"previousEnd":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["turnDeviceEndedAt"]))}))}),c.now).await?;
+        let mid=self.team_mail(c.cipher,run,json!({"sender":"lead","recipient":to,"type":if reply{"answer"}else{"message"},"replyTo":question["id"],"subject":format!("{} · {}",if reply{"答复"}else if follow{"跟进要求"}else{"补充说明"},s(&task,"title")),"body":text,"mode":mode,"receipt":steer.then(||c.receipt()),"follow":follow,"previous":task["assignment_id"],"taskId":task["id"],"idle":c.facts.sessions.get(s(&w,"session_key")).is_some_and(|v|v["state"]=="idle"),"payload":compact(json!({"deliveryMode":mode,"callRequestId":c.request,"workerName":name,"role":w["role"],"taskTitle":task["title"],"steerActivityAt":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["lastActivityAt"])),"previousEnd":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["turnDeviceEndedAt"]))}))}),c.now).await?;
         if reply {
             return Ok(success(
                 format!("已向 {name} 发送答复。请结束本轮等待对方继续工作并汇报。"),

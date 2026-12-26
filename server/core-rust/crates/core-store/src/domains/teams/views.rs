@@ -172,9 +172,9 @@ impl<M> PgTx<M> {
         board: bool,
     ) -> Result<V> {
         let run = s(r, "id");
-        let raw=rows!(self,"SELECT to_jsonb(w)||jsonb_build_object('task',t.id,'task_status',t.status,'result',t.result,'dispatch',d.status,'phase',g.phase,'round',g.round,'max',g.max_rounds,'unread',(SELECT count(*) FROM app.cli_team_mail m WHERE (m.wid,m.run_id)=(w.wid,w.run_id) AND recipient='worker:'||w.id AND read_at IS NULL AND status<>'held')) FROM app.cli_team_workers w
+        let raw=rows!(self,"SELECT to_jsonb(w)||jsonb_build_object('task',t.id,'task_status',t.status,'result',t.result,'dispatch',d.status,'started',d.created_at,'settled',d.settled_at,'last',d.updated_at,'reviewer',g.reviewer,'phase',g.phase,'round',g.round,'max',g.max_rounds,'unread',(SELECT count(*) FROM app.cli_team_mail m WHERE (m.wid,m.run_id)=(w.wid,w.run_id) AND recipient='worker:'||w.id AND read_at IS NULL AND status<>'held')) FROM app.cli_team_workers w
  LEFT JOIN LATERAL(SELECT * FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id)=(w.wid,w.id) ORDER BY legacy_seq DESC LIMIT 1)t ON true
- LEFT JOIN LATERAL(SELECT status FROM app.cli_team_dispatches d WHERE (d.wid,d.worker_id,d.task_id)=(w.wid,w.id,t.id) ORDER BY legacy_seq DESC LIMIT 1)d ON true
+ LEFT JOIN LATERAL(SELECT status,created_at,settled_at,updated_at FROM app.cli_team_dispatches d WHERE (d.wid,d.worker_id,d.task_id)=(w.wid,w.id,t.id) ORDER BY legacy_seq DESC LIMIT 1)d ON true
  LEFT JOIN app.cli_team_reviews g ON (g.wid,g.run_id)=(w.wid,w.run_id) AND w.id IN (g.implementer,g.reviewer)
  WHERE w.wid=app.current_wid() AND w.run_id=$1 ORDER BY w.created_at,w.legacy_seq LIMIT 500",run);
         let held = one!(
@@ -205,20 +205,63 @@ impl<M> PgTx<M> {
                 run
             );
             let mut items = vec![];
-            for t in tasks {
+            let by_name: std::collections::HashMap<_, _> =
+                tasks.iter().map(|t| (s(t, "name"), t)).collect();
+            for t in &tasks {
                 let result: V = if let Some(enc) = t["result"].as_str() {
                     cipher.decrypt_json(enc)?
                 } else {
                     V::Null
                 };
                 let mut item = compact(
-                    json!({"id":t["id"],"runId":run,"dispatchId":dispatch,"title":t["title"],"role":t["role"],"status":t["status"],"workerName":t["name"],"after":parse(&t,"after_json"),"rounds":t["rounds"],"note":result["summary"],"updatedAt":t["updated_at"]}),
+                    json!({"id":t["id"],"runId":run,"dispatchId":dispatch,"title":t["title"],"role":t["role"],"status":t["status"],"workerName":t["name"],"after":strings(&parse(t,"after_json"),20).iter().filter_map(|name|by_name.get(name.as_str()).map(|t|&t["id"])).collect::<Vec<_>>(),"rounds":t["rounds"],"updatedAt":t["updated_at"]}),
                 );
                 item["sessionKey"] = t["session"].clone();
+                let note = match s(t, "status") {
+                    "blocked" => {
+                        let dependencies = strings(&parse(t, "after_json"), 20);
+                        let upstream = dependencies
+                            .iter()
+                            .filter_map(|n| by_name.get(n.as_str()))
+                            .find(|v| matches!(s(v, "status"), "failed" | "cancelled" | "blocked"));
+                        upstream.map_or_else(
+                            || "前置任务未完成".into(),
+                            |v| {
+                                format!(
+                                    "前置任务「{}」{}",
+                                    s(v, "title"),
+                                    match s(v, "status") {
+                                        "failed" => "失败",
+                                        "cancelled" => "已取消",
+                                        _ => "已阻塞",
+                                    }
+                                )
+                            },
+                        )
+                    }
+                    "failed" | "succeeded" => [
+                        s(&result, "brief"),
+                        s(&result, "summary"),
+                        s(&result, "body"),
+                    ]
+                    .into_iter()
+                    .find(|v| !v.is_empty())
+                    .unwrap_or(if t["status"] == "failed" {
+                        "任务执行失败"
+                    } else {
+                        ""
+                    })
+                    .to_string(),
+                    _ => String::new(),
+                };
+                if !note.is_empty() {
+                    item["note"] = summary::clip(&note, 200).into()
+                }
                 items.push(item)
             }
             v["tasks"] = json!(items);
         } else {
+            let at = self.team_time().await?;
             let mut workers = vec![];
             for w in &raw {
                 let session = facts.sessions.get(s(w, "session_key")).unwrap_or(&V::Null);
@@ -231,8 +274,23 @@ impl<M> PgTx<M> {
                     json!({"id":w["id"],"runId":run,"dispatchId":dispatch,"taskId":w["task"],"name":w["name"],"engine":w["engine"],"deviceId":w["device_id"],"cwd":w["cwd"],"role":w["role"],"title":w["title"],"permissions":w["permissions"],"model":w["model"],"status":projected(w,session),"phase":w["phase"],"reviewRound":w["round"],"reviewRounds":w["max"],"summary":result["summary"],"unreadCount":(w["unread"]!=0).then_some(&w["unread"]),"findingsCount":result["findings"].as_array().map(Vec::len).filter(|n|*n>0),"context":session["context"],"createdAt":w["created_at"],"updatedAt":w["updated_at"]}),
                 );
                 item["sessionKey"] = w["session_key"].clone();
+                let stats = cards::stats(w, session, at);
+                if stats.as_object().is_some_and(|v| !v.is_empty()) {
+                    item["stats"] = stats
+                }
+                if !w["review_replaced_by"].is_null() {
+                    item["replaced"] = true.into()
+                }
+                if let Some(reviewer) = raw.iter().find(|other| other["id"] == w["reviewer"]) {
+                    let review: V = if let Some(enc) = reviewer["result"].as_str() {
+                        cipher.decrypt_json(enc)?
+                    } else {
+                        V::Null
+                    };
+                    item["reviewIssues"]=review["findings"].as_array().into_iter().flatten().take(5).map(|f|json!({"severity":f["severity"],"issue":summary::clip(&s(f,"issue").split_whitespace().filter(|word|!word.contains(['/','\\','`'])).collect::<Vec<_>>().join(" "),200)})).collect();
+                }
                 let p = &session["pendingRequest"];
-                if !p.is_null() {
+                if !p.is_null() && p["heldByLead"] != true {
                     item["pendingRequest"] = json!({"id":p["id"],"kind":p["kind"],"tool":p["tool"],"summary":p["summary"]})
                 }
                 if let Some(enc) = w["progress_note"].as_str() {
