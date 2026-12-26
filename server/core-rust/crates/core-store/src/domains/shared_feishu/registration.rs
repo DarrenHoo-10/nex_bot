@@ -16,7 +16,7 @@ impl Registration for GatewaySendResult<'_> {
             .bind(tx.context().wid()).bind(self.attempt).bind(tx.fence().epoch() as i64)
             .fetch_optional(tx.connection()).await.map_err(db_error)?.ok_or(CoreError::StaleFence)?;
         let outcome = self.outcome;
-        if state == "sending" {
+        if state == "sending" || (state == "unknown" && outcome.state == "sent") {
             return tx.confirm_feishu(self.attempt, outcome).await;
         }
         if state == outcome.state && mid == outcome.message_id && evidence == outcome.evidence {

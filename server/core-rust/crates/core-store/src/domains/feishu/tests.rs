@@ -198,8 +198,8 @@ impl Hooks<PgWrite, PgRead> for Fixture {
     fn check_connector<'a>(&'a self, _: &'a mut PgRead, _: &'a str, _: i64) -> Pending<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn connector<'a>(&'a self, _: &'a mut PgWrite, _: Connector<'a>) -> Pending<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn connector<'a>(&'a self, tx: &'a mut PgWrite, _: Connector<'a>) -> Pending<'a, ()> {
+        Box::pin(async move { tx.lock_workflow().await })
     }
     fn session<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, String> {
         Box::pin(async { Ok("fixture".into()) })
@@ -1227,6 +1227,8 @@ async fn stale_profiles_and_flows_require_explicit_restart() {
             tx.feishu_app("connector").await.unwrap()["profile_status"],
             "unknown"
         );
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.feishu_manage(
             "receiver",
             &json!({"id":"connector","version":1,"botId":"bot"}),
@@ -1462,6 +1464,8 @@ async fn progress_edits_are_coalesced_and_final_wins() {
             evidence: None,
         };
         tx.settle_feishu(&p, &sent).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(tx.feishu_progress("task", "first", &vault).await.unwrap());
         assert!(!tx.feishu_progress("task", "first", &vault).await.unwrap());
         assert!(tx.feishu_progress("task", "second", &vault).await.unwrap());
@@ -2212,6 +2216,13 @@ async fn send_registration_exhaustion_preserves_intent_then_replays_exactly_once
             .await
             .unwrap();
         assert_eq!(rows, 0);
+        sqlx::query("UPDATE app.feishu_delivery_parts SET started_at=1 WHERE id=$1")
+            .bind(&a.part.id)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        tx.recover_feishu_parts().await.unwrap();
+        assert_eq!(tx.feishu_part(&a.part.id).await.unwrap().state, "unknown");
         tx.commit().await.unwrap();
         store.register_result(&ctx, &f, &busy.0).await.unwrap();
         let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
@@ -2379,6 +2390,13 @@ async fn connector_registration_fences_each_poll_and_applies_one_grant() {
             store.register_result(&ctx, &f, &wait).await,
             Err(CoreError::StaleFence)
         );
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        sqlx::query("UPDATE app.feishu_flows SET next_at=0 WHERE kind='register'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        assert!(tx.claim_feishu_flow(&cipher).await.unwrap().is_none());
+        tx.commit().await.unwrap();
         let create = FlowResult {
             flow: &second,
             step: Ok(Step::Registered {
@@ -2444,6 +2462,13 @@ async fn connector_registration_fences_each_poll_and_applies_one_grant() {
             panic!()
         };
         tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        sqlx::query("UPDATE app.personal_feishu_apps SET refresh_at=1 WHERE app_id='a'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        tx.feishu_maintenance().await.unwrap();
+        tx.commit().await.unwrap();
         let fresh = json!({"accessToken":"new","refreshToken":"changed","expiresAt":now()+700000,"scope":[]});
         let result = RefreshResult {
             app: "a",
@@ -2493,6 +2518,17 @@ async fn private_socket_and_profile_results_are_generation_bound() {
         tx.claim_private_socket("a", attempt).await.unwrap();
         tx.feishu_queue_profile("bot").await.unwrap();
         let (connector, _, _, revision) = tx.feishu_claim_profile().await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        sqlx::query("UPDATE app.personal_feishu_apps SET profile_started_at=1 WHERE app_id='a'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        tx.feishu_recover_profile().await.unwrap();
+        assert_eq!(
+            tx.feishu_app("connector").await.unwrap()["profile_status"],
+            "unknown"
+        );
         tx.commit().await.unwrap();
         let profile = ProfileResult {
             connector: &connector,

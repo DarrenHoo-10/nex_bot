@@ -365,3 +365,7 @@ CREATE INDEX feishu_profiles ON app.personal_feishu_apps(wid,created_at,connecto
 CREATE INDEX feishu_card_receipt ON app.feishu_delivery_parts(wid,app_id,chat_id,message_id) WHERE state='sent';
 CREATE INDEX feishu_lookup ON app.feishu_delivery_parts(wid,next_at,id) WHERE state='unknown' AND binding IS NOT NULL;
 CREATE INDEX feishu_group_recent ON app.feishu_group_settings(wid,app_id,refreshed_at DESC) WHERE in_group=1;
+
+SELECT control.register_bot_table('app.personal_feishu_apps','清理','D19 停止收发，断开专属绑定');
+SELECT control.register_bot_table('app.feishu_shared_apps','清理','D19 撤销目标和订阅，删除或改绑本地映射');
+SELECT control.register_bot_table('app.feishu_reply_cursors','清理','D19 删除该 Bot 的回复游标');

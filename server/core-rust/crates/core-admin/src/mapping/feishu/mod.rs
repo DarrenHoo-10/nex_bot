@@ -466,10 +466,19 @@ fn sticker_image(r: crate::import::RowView<'_>) -> crate::import::Result<crate::
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let handle = opts.open(path)?;
+    let opened = handle.metadata()?;
+    if !opened.is_file() || reparse_point(&opened) {
+        return Err(Error::Source);
+    }
     let mut bytes = Vec::new();
-    opts.open(path)?
-        .take(10 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
+    handle.take(10 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.is_empty()
         || bytes.len() > 10 * 1024 * 1024
         || core_domain::domains::feishu::image_digest(&bytes) != *digest

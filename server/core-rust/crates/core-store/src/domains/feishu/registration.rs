@@ -182,10 +182,8 @@ impl sealed::Sealed for FlowResult<'_> {}
 impl Registration for FlowResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.lock_workflow().await?;
         let f = self.flow;
-        if matches!(&self.step, Ok(Step::Registered { .. })) {
-            tx.lock_workflow().await?;
-        }
         let w = tx.context().wid();
         let (stage,stored):(String,Option<String>)=row!(tx,
             "SELECT stage,step_receipt FROM app.feishu_flows WHERE wid=$1 AND kind=$2 AND generation=$3 AND owner_id=$4 AND step_attempt=$5 AND step_epoch=$6 FOR UPDATE",
@@ -211,7 +209,13 @@ impl Registration for FlowResult<'_> {
         if replay(stored.as_deref(), &key)? {
             return Ok(());
         }
-        if stage != "sending" {
+        if stage != "sending"
+            && !(stage == "unknown"
+                && matches!(
+                    &self.step,
+                    Ok(Step::Registered { .. } | Step::Authorized { .. })
+                ))
+        {
             return Err(CoreError::StaleFence);
         }
         tx.settle_feishu_flow(
@@ -251,7 +255,7 @@ impl Registration for ProfileResult<'_> {
         if replay(stored.as_deref(), &key)? {
             return Ok(());
         }
-        if stage != "sending" {
+        if stage != "sending" && !(stage == "unknown" && self.response == Ok(0)) {
             return Err(CoreError::StaleFence);
         }
         let status = match self.response {

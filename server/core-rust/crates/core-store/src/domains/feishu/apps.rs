@@ -126,9 +126,7 @@ impl PgWrite {
         shared: Option<&str>,
         hooks: &Services,
     ) -> Result<Value> {
-        if action == "delete" {
-            self.lock_workflow().await?;
-        }
+        self.lock_workflow().await?;
         let w = self.context().wid();
         if action == "save" {
             let app = text(&v["appId"], 100)?;
@@ -417,15 +415,17 @@ impl PgWrite {
         shared: Option<&str>,
         hooks: &Services,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         let w = self.context().wid();
         let row: Option<Uuid> = opt!(
             self,
-            "SELECT generation FROM app.feishu_flows WHERE wid=$1 AND kind=$2 AND generation=$3 AND stage='sending' AND step_attempt=$4 AND step_epoch=$5 FOR UPDATE",
+            "SELECT generation FROM app.feishu_flows WHERE wid=$1 AND kind=$2 AND generation=$3 AND (stage='sending' OR (stage='unknown' AND $6 AND step_receipt IS NULL)) AND step_attempt=$4 AND step_epoch=$5 FOR UPDATE",
             w,
             &flow.kind,
             flow.generation,
             flow.attempt,
-            self.fence().epoch() as i64
+            self.fence().epoch() as i64,
+            matches!(&step, Ok(Step::Registered { .. } | Step::Authorized { .. }))
         );
         if row.is_none() {
             return Ok(());
@@ -533,11 +533,12 @@ impl PgWrite {
         let w = self.context().wid();
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET profile_status=$4 WHERE wid=$1 AND connector_id=$2 AND profile_revision=$3 AND profile_status='sending'",
+            "UPDATE app.personal_feishu_apps SET profile_status=$4 WHERE wid=$1 AND connector_id=$2 AND profile_revision=$3 AND (profile_status='sending' OR (profile_status='unknown' AND profile_receipt IS NULL AND profile_epoch=$5 AND $4='publication'))",
             w,
             id,
             revision,
-            status
+            status,
+            self.fence().epoch() as i64
         );
         Ok(())
     }
@@ -649,7 +650,7 @@ impl PgWrite {
  user_token=CASE WHEN $5 IN ('unknown','not_started') THEN user_token ELSE $6 END,
  user_token_expires_at=CASE WHEN $5 IN ('unknown','not_started') THEN user_token_expires_at ELSE $7 END,
  user_scopes_json=CASE WHEN $5 IN ('unknown','not_started') THEN user_scopes_json ELSE $8 END
- WHERE wid=$1 AND app_id=$2 AND refresh_state='sending' AND refresh_attempt=$3 AND refresh_epoch=$4",w,app,attempt,self.fence().epoch() as i64,state,v.map(|x|cipher.encrypt_json(x)).transpose()?,v.and_then(|x|number(&x["expiresAt"])),v.map_or("[]".into(),|x|x["scope"].to_string()),now());
+ WHERE wid=$1 AND app_id=$2 AND (refresh_state='sending' OR (refresh_state='unknown' AND refresh_receipt IS NULL AND $5='done')) AND refresh_attempt=$3 AND refresh_epoch=$4",w,app,attempt,self.fence().epoch() as i64,state,v.map(|x|cipher.encrypt_json(x)).transpose()?,v.and_then(|x|number(&x["expiresAt"])),v.map_or("[]".into(),|x|x["scope"].to_string()),now());
         if n != 1 {
             return Err(CoreError::StaleFence);
         }
@@ -666,16 +667,17 @@ impl PgWrite {
         ) else {
             return Ok(false);
         };
-        for (table, column) in [
-            ("feishu_reply_waiting", "waiting_for"),
-            ("feishu_delivery_reconciliations", "part_id"),
-        ] {
-            let sql=format!("DELETE FROM app.{table} WHERE wid=$1 AND ctid IN
-                (SELECT h.ctid FROM app.{table} h JOIN app.feishu_delivery_parts p ON p.wid=h.wid AND p.id=h.{column}
-                 WHERE h.wid=$1 AND p.app_id=$2 LIMIT 64 FOR UPDATE OF h)");
-            if exec!(self, &sql, w, &app) > 0 {
-                return Ok(true);
-            }
+        let ids = sqlx::query_scalar::<_, String>(REMOVED_PARTS)
+            .bind(w)
+            .bind(&app)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+        if !ids.is_empty() {
+            exec!(self, REMOVE_WAITING, w, &ids);
+            exec!(self, REMOVE_RECONCILIATIONS, w, &ids);
+            exec!(self, REMOVE_PARTS, w, &ids, &app);
+            return Ok(true);
         }
         for table in [
             "personal_feishu_messages",
@@ -689,7 +691,6 @@ impl PgWrite {
             "feishu_topic_aliases",
             "feishu_destinations",
             "feishu_subscriptions",
-            "feishu_delivery_parts",
         ] {
             let sql = format!(
                 "DELETE FROM app.{table} WHERE wid=$1 AND ctid IN
@@ -788,3 +789,13 @@ impl<M: Send> PgTx<M> {
         core_domain::domains::bots::avatar(&cipher.decrypt(&encoded)?).map(Some)
     }
 }
+
+// Find the bounded parent batch before touching either child table.
+// These keys match feishu_removed_parts, feishu_waiting_part and feishu_evidence.
+pub(super) const REMOVED_PARTS: &str = "SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2 ORDER BY id LIMIT 64 FOR UPDATE";
+pub(super) const REMOVE_WAITING: &str =
+    "DELETE FROM app.feishu_reply_waiting WHERE wid=$1 AND waiting_for=ANY($2::text[])";
+pub(super) const REMOVE_RECONCILIATIONS: &str =
+    "DELETE FROM app.feishu_delivery_reconciliations WHERE wid=$1 AND part_id=ANY($2::text[])";
+pub(super) const REMOVE_PARTS: &str =
+    "DELETE FROM app.feishu_delivery_parts WHERE wid=$1 AND id=ANY($2::text[]) AND app_id=$3";

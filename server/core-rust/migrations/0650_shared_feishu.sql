@@ -141,3 +141,5 @@ END $$;
 REVOKE EXECUTE ON FUNCTION control.feishu_grants FROM PUBLIC;
 CREATE TRIGGER provision_feishu AFTER INSERT OR UPDATE ON control.principal FOR EACH ROW EXECUTE FUNCTION control.feishu_grants();
 
+
+SELECT control.register_bot_table('control.shared_feishu_apps','不适用','D18 多账号共用入口，不归单个工作区的 Bot');
