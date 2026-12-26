@@ -470,10 +470,14 @@ async fn bot_scope_triggers_are_unique_and_count_each_inserted_and_deleted_row()
         let ctx = workspace(db.wid, 1).0;
         let fence = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        let mut tx = store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
-        let revision = "SELECT revision FROM app.bot_lifecycle_revisions WHERE bot_id='a'";
-        let mut expected: i64 = sqlx::query_scalar(revision).fetch_one(tx.connection()).await.unwrap();
+        // D06 drains pending deltas in bot order at commit. Inspect each
+        // committed batch from a new snapshot, including the final deletion.
+        let revision = || async {
+            let mut read = store.read(&ctx).await.unwrap();
+            sqlx::query_scalar::<_, i64>("SELECT revision FROM app.bot_lifecycle_revisions WHERE bot_id='a'")
+                .fetch_one(read.connection()).await.unwrap()
+        };
+        let mut expected = revision().await;
         for statement in [
             "INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,bot_id,title,storage_key,content_hash,source_json,status,created_at,updated_at)
                 SELECT app.current_wid(),k,'personal','fixture','bot','a',k,k,repeat('a',64),'{}','active',1,1 FROM unnest(ARRAY['scope1','scope2']) k",
@@ -485,13 +489,14 @@ async fn bot_scope_triggers_are_unique_and_count_each_inserted_and_deleted_row()
             "DELETE FROM app.assistant_memories WHERE id IN ('scope1','scope2')",
             "DELETE FROM app.memory_documents WHERE id IN ('scope1','scope2')",
         ] {
+            let mut tx = store.write(&ctx,&fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
             let result = sqlx::query(statement).execute(tx.connection()).await.unwrap();
             assert_eq!(result.rows_affected(),2);
+            tx.commit().await.unwrap();
             expected += 2;
-            let current: i64 = sqlx::query_scalar(revision).fetch_one(tx.connection()).await.unwrap();
-            assert_eq!(current,expected,"{statement}");
+            assert_eq!(revision().await,expected,"{statement}");
         }
-        tx.commit().await.unwrap();
     }).await;
 }
 
