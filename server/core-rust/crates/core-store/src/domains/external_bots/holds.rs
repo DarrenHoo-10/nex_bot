@@ -20,7 +20,7 @@ pub(super) fn expire(s: &mut Value, now: i64) {
             s["retryAt"] = json!(0);
         }
     }
-    for (name, ttl) in [("current", 660000), ("pending", 25000)] {
+    for (name, ttl) in [("current", 660000), ("pending", 25000), ("issued", 660000)] {
         if s[name]["startedAt"]
             .as_i64()
             .is_some_and(|t| now - t >= ttl)
@@ -87,23 +87,48 @@ impl PgWrite {
         }
         let release = s["release"] == true;
         if !lease.is_empty() && d.online && !release {
-            if s["pending"]["leaseId"] == lease {
-                s["current"] = s["pending"].take();
+            // Late ACKs use the Core-issued timestamp, even after the short
+            // pending window. An unrelated lease must not clear uncertainty.
+            let matched = if s["pending"]["leaseId"] == lease {
+                Some(s["pending"].take())
+            } else if s["pending"].is_null() && s["issued"]["leaseId"] == lease {
+                Some(s["issued"].clone())
+            } else {
+                None
+            };
+            if let Some(issued) = matched {
+                s["current"] = issued;
+                s["issued"] = Value::Null;
                 s["retryAt"] = json!(0);
                 s["failures"] = json!(0);
-                s["unknown"] = json!(false)
+                s["unknown"] = json!(false);
+                if let Some(receipt) = s["receipt"].as_str() {
+                    sqlx::query(
+                        "UPDATE app.external_wakes SET envelope=NULL,
+                        result=jsonb_build_object('ok',true,'detail','已发送','acknowledged',true)
+                        WHERE wid=$1 AND id=$2 AND bot_id=$3 AND kind='hold'",
+                    )
+                    .bind(self.context().wid())
+                    .bind(receipt)
+                    .bind(&bot)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                }
             } else if s["pending"].is_null()
+                && s["issued"].is_null()
+                && s["unknown"] != true
                 && (s["current"].is_null() || seq > s["current"]["leaseSeq"].as_i64().unwrap_or(0))
             {
-                let start = integer(&input["startedAt"])
-                    .filter(|n| *n > 0)
-                    .unwrap_or(now)
-                    .min(now);
-                let next = if seq > 0 { seq } else { start };
-                if now - start < 660000 && next > s["accepted"].as_i64().unwrap_or(0) {
-                    s["current"] = json!({"leaseId":lease,"leaseSeq":next,"startedAt":start});
-                    s["last"] = json!(next.max(s["last"].as_i64().unwrap_or_default()));
-                    s["unknown"] = json!(false)
+                // An imported legacy hold can lack a durable issuance row.
+                // Bound its recovery by local observation, never device time.
+                let next = if seq > 0 { seq } else { now };
+                if next > s["accepted"].as_i64().unwrap_or(0)
+                    && next > s["last"].as_i64().unwrap_or_default()
+                    && (seq > 0 || s["accepted"].is_null() && s["receipt"].is_null())
+                {
+                    s["current"] = json!({"leaseId":lease,"leaseSeq":next,"startedAt":now});
+                    s["last"] = json!(next);
                 }
             }
         }
@@ -209,6 +234,7 @@ impl PgWrite {
             .await?;
         if let Response::Pending(ref k) = result {
             s["pending"] = json!({"leaseId":lease,"startedAt":now,"leaseSeq":seq});
+            s["issued"] = s["pending"].clone();
             s["receipt"] = json!(k);
             s["last"] = json!(seq);
             s["release"] = json!(false);
@@ -241,7 +267,8 @@ impl PgWrite {
         {
             s["unknown"] = json!(status.is_none());
             if status.is_some_and(|code| !(200..300).contains(&code)) {
-                s["pending"] = Value::Null
+                s["pending"] = Value::Null;
+                s["issued"] = Value::Null;
             }
             if status.is_some() {
                 s["renewing"] = json!(false);

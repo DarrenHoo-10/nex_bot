@@ -183,7 +183,7 @@ impl PgWrite {
         let mut uncertain:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.outbox o
             LEFT JOIN app.external_wakes w ON w.wid=o.wid AND w.id=o.payload_ref
             WHERE o.wid=$1 AND o.kind IN ('external.wake','groups.external') AND o.state NOT IN ('sent','failed')
-            AND NOT (o.kind='external.wake' AND o.state='unknown' AND (coalesce(w.kind='hold' AND w.created_at<=$2,false)
+            AND NOT (o.kind='external.wake' AND o.state='unknown' AND (coalesce(w.kind='hold' AND (w.created_at<=$2 OR w.result->>'acknowledged'='true'),false)
                 OR (w.id IS NOT NULL AND NOT EXISTS(SELECT FROM app.external_bots b WHERE b.wid=w.wid AND b.bot_id=w.bot_id)))))")
             .bind(wid).bind(now-660000).fetch_one(self.connection()).await.map_err(db_error)?;
         let mut devices = vec![];

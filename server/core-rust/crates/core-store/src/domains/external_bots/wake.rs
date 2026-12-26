@@ -310,7 +310,7 @@ impl PgWrite {
         Ok(None)
     }
     async fn clear_unsent_hold(&mut self, id: &str) -> Result<bool> {
-        let cancelled:Option<bool>=sqlx::query_scalar("UPDATE app.external_holds SET state=state||jsonb_build_object('pending',NULL,'unknown',false,'renewing',false)
+        let cancelled:Option<bool>=sqlx::query_scalar("UPDATE app.external_holds SET state=state||jsonb_build_object('pending',NULL,'issued',NULL,'unknown',false,'renewing',false)
             WHERE wid=$1 AND state->>'receipt'=$2 RETURNING coalesce(state->>'release'='true',false)")
             .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?;
         Ok(cancelled == Some(true))
@@ -452,6 +452,11 @@ impl PgWrite {
             }
             json!({"ok":ok,"detail":detail})
         };
+        if status.is_none() {
+            return self
+                .store_wake_result(&a.payload_ref, &json!({"unknown":true}))
+                .await;
+        }
         self.store_wake_result(&a.payload_ref, &result).await
     }
 }

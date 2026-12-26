@@ -337,6 +337,10 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
         assert!(tx.external_cutover().await.expect("fence").uncertain);
         tx.commit().await.expect("timeout");
         let mut tx = store.write(&owner, &f).await.expect("owner");
+        assert!(matches!(
+            tx.wake_result(&ticket, None).await,
+            Err(CoreError::UnknownEffect)
+        ));
         let Response::Pending(fresh) = tx
             .external_owner(&svc, Op::Wake, &args)
             .await

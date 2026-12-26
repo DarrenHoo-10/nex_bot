@@ -539,6 +539,20 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         let store = db.fresh_store().await;
         let f = device.claim(&store, &call()).await.expect("claim");
         let mut tx = store.write(&device, &f).await.expect("status");
+        tx.lock_workflow().await.expect("order");
+        sqlx::query("UPDATE app.external_holds SET state=state-'pending' WHERE wid=$1")
+            .bind(db.wid)
+            .execute(tx.connection())
+            .await
+            .expect("pending window expired");
+        let wrong = json!({"lease":id(),"seq":hold["leaseSeq"],"startedAt":1});
+        let unrecognized = tx
+            .external_hold_status(&Adapter, "device", &wrong)
+            .await
+            .expect("wrong lease");
+        assert!(unrecognized["latestLeaseId"].is_null());
+        let mut lease = lease;
+        lease["startedAt"] = json!(1);
         let info = tx
             .external_hold_status(&Adapter, "device", &lease)
             .await
@@ -557,6 +571,15 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         tx.lock_workflow().await.expect("recover and release");
         tx.recover_effects().await.expect("recover");
         assert!(tx.unknown_attempt(&a.key).await.expect("unknown").is_some());
+        let ack: bool = sqlx::query_scalar(
+            "SELECT result->>'acknowledged'='true' FROM app.external_wakes WHERE wid=$1 AND id=$2",
+        )
+        .bind(db.wid)
+        .bind(&a.payload_ref)
+        .fetch_one(tx.connection())
+        .await
+        .expect("acknowledged");
+        assert!(ack);
         assert!(tx.claim_due(WAKE, 2).await.expect("no replay").is_empty());
         let reply = json_response(
             tx.external_owner(&svc, Op::Sleep, &json!({"deviceId":"device"}))
