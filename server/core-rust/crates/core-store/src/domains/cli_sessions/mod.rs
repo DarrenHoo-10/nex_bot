@@ -22,6 +22,13 @@ fn counter(v: &Value) -> Result<i64> {
         .ok_or(CoreError::Invalid)
 }
 
+const UNKNOWN_PAGE: &str = "SELECT created_at,id FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND status='unknown' AND (created_at,id)>($2,$3) ORDER BY created_at,id LIMIT 51";
+
+const HISTORY_PAGE: &str = "SELECT body,epoch FROM app.cli_agent_items
+ WHERE wid=app.current_wid() AND session_key=$1 AND ($2::text IS NULL OR (seq,ts,legacy_seq)<
+ (SELECT seq,ts,legacy_seq FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2))
+ ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 41";
+
 impl<M> PgTx<M> {
     pub async fn cli_unknown(
         &mut self,
@@ -32,8 +39,13 @@ impl<M> PgTx<M> {
             return sqlx::query_as("SELECT created_at,id FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND status='unknown' ORDER BY created_at DESC,legacy_seq DESC LIMIT 50").bind(device).fetch_all(self.connection()).await.map_err(db_error);
         }
         let (ts, id) = round.cursor.clone().unwrap_or((i64::MIN, String::new()));
-        sqlx::query_as("SELECT created_at,id FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND status='unknown' AND (created_at,id)>($2,$3) ORDER BY created_at,id LIMIT 51")
- .bind(device).bind(ts).bind(id).fetch_all(self.connection()).await.map_err(db_error)
+        sqlx::query_as(UNKNOWN_PAGE)
+            .bind(device)
+            .bind(ts)
+            .bind(id)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
     }
     pub async fn cli_list(&mut self, key: Option<&str>) -> Result<Vec<Value>> {
         sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object(
@@ -82,11 +94,12 @@ impl<M> PgTx<M> {
             }
             return Ok(v);
         }
-        let rows:Vec<(String,i64)>=sqlx::query_as("SELECT body,epoch FROM app.cli_agent_items
- WHERE wid=app.current_wid() AND session_key=$1 AND ($2::text IS NULL OR (seq,ts,legacy_seq)<
- (SELECT seq,ts,legacy_seq FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2))
- ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 41")
- .bind(key).bind(before).fetch_all(self.connection()).await.map_err(db_error)?;
+        let rows: Vec<(String, i64)> = sqlx::query_as(HISTORY_PAGE)
+            .bind(key)
+            .bind(before)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
         let mut v = json!({"items":rows.iter().take(40).rev().map(|r|cipher.decrypt_json::<Value>(&r.0)).collect::<Result<Vec<_>>>()?,"more":rows.len()>40});
         if let Some((_, e)) = rows.first() {
             v["epoch"] = json!(e)
@@ -184,3 +197,6 @@ pub use tasks::*;
 mod pastes;
 mod proofs;
 pub use pastes::paste_layout;
+
+#[cfg(all(test, feature = "test-support"))]
+mod postgres_tests;
