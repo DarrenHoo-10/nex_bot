@@ -670,13 +670,12 @@ async fn receipts(r: Run) -> Next {
         if let Ok(o) = link
             .post::<_, Outcome>(COMMAND, &Command::Lookup(request(&p)))
             .await
+            && matches!(o.state.as_str(), "sent" | "failed" | "cancelled")
         {
-            if matches!(o.state.as_str(), "sent" | "failed" | "cancelled") {
-                r.state
-                    .store()?
-                    .register_result(&r.context, &r.fence, &Confirmation::Lookup(&p, &o))
-                    .await?;
-            }
+            r.state
+                .store()?
+                .register_result(&r.context, &r.fence, &Confirmation::Lookup(&p, &o))
+                .await?;
         }
     }
     due(0)
