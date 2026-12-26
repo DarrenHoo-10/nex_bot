@@ -147,14 +147,17 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "vault.purge",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(600)),
+        schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.vault_purge().await?;
+                let more = tx.vault_purge().await?;
                 tx.commit().await?;
-                Ok(None)
+                Ok(Some(
+                    tokio::time::Instant::now()
+                        + Duration::from_millis(if more { 1 } else { 600000 }),
+                ))
             })
         },
     },
