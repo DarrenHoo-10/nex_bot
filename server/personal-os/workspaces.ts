@@ -1036,8 +1036,36 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
   requireLegacy(identity);
   if (pathname === "/internal/legacy/accept") {
     const grant = data.grantId, upstream = data.upstream as UpstreamSession;
-    requireLegacy(!env.sessionId && typeof grant === "string" && uuidPattern.test(grant) &&
-      upstream?.subject === subject && upstream.expiresAt > Date.now() && typeof data.name === "string" &&
+    requireLegacy(!env.sessionId && !env.sessionVersion && typeof grant === "string" && uuidPattern.test(grant));
+    if ("cancel" in data) {
+      requireLegacy(data.cancel === true && Object.keys(data).length === 2);
+      // G owns upstream cleanup. Fence a delayed accept even if its grant
+      // has not arrived yet. The receipt outlives the encrypted reply.
+      const result = store.transaction(() => {
+        const old = store.get("SELECT session_id,pending_hash FROM legacy_grants WHERE id=?", grant);
+        if (!old) {
+          store.run("INSERT INTO legacy_grants VALUES(?,?, '', '', NULL, 0)", grant, digest);
+          return { status: "absent" };
+        }
+        if (!old.session_id) return { status: "absent" };
+        const sid = String(old.session_id);
+        requireLegacy(sid !== store.session);
+        const session = store.get("SELECT * FROM user_sessions WHERE id=?", sid);
+        if (session && session.revoked_at == null) {
+          requireLegacy(session.workspace_id === store.workspace && session.user_id === store.owner &&
+            session.protocol === "native-v1" && session.version === 1 && session.token_hash === old.pending_hash);
+          store.run("UPDATE user_sessions SET revoked_at=?,version=version+1 WHERE id=?", Date.now(), sid);
+          if (session.upstream_session_ref) store.run("DELETE FROM secrets WHERE id=?", session.upstream_session_ref);
+          store.audit("identity.logout", "session", sid, { reason: "undelivered_grant" });
+        }
+        store.run("DELETE FROM legacy_refresh WHERE sid=?", sid);
+        store.run("UPDATE legacy_grants SET reply=NULL,until_ms=0 WHERE id=?", grant);
+        return { status: "revoked", sid: session && session.revoked_at == null ? sid : undefined };
+      });
+      if (result.sid) { identity.onSessionLost?.(result.sid); app.changed(); }
+      return legacyJson(response, 200, { grantId: grant, status: result.status });
+    }
+    requireLegacy(upstream?.subject === subject && upstream.expiresAt > Date.now() && typeof data.name === "string" &&
       (!data.instanceHash || typeof data.instanceHash === "string" && keyPattern.test(data.instanceHash)));
     const name = data.name, instanceHash = data.instanceHash as string | undefined;
     const options = legacyLoginOptions(data.options);
@@ -1059,7 +1087,10 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
         store.run("INSERT INTO user_sessions(id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at) VALUES(?,?,?,?, 'local','local',?,?)",
           store.session, store.workspace, store.owner, hash(randomBytes(32).toString("base64url")), at, at + 60_000);
       }
-      const result = identity.acceptVerified(upstream, { name, instanceHash }, options);
+      const issued = identity.acceptVerified(upstream, { name, instanceHash }, options);
+      const result = options?.isNewAccount
+        ? { ...issued, needsNickname: store.nicknameOnboardingState().pending }
+        : issued;
       if (linking) store.run("UPDATE user_sessions SET revoked_at=? WHERE id=? AND protocol='local' AND revoked_at IS NULL", Date.now(), store.session);
       store.run("UPDATE legacy_grants SET reply=NULL WHERE until_ms<=?", Date.now());
       store.run("INSERT INTO legacy_grants VALUES(?,?,?,?,?,?)", grant, digest, result.sessionId, hash(result.token),

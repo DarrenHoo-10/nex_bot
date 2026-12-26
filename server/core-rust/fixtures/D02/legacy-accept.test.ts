@@ -45,8 +45,7 @@ function fixture() {
 
   const grantId = randomUUID(), url = "/internal/legacy/accept";
   const upstream = { subject, displayName: "Synthetic", cookie: "nexbot_" + "a".repeat(64), csrf: "fixture", expiresAt: Date.now() + 120_000 };
-  const send = async (options?: unknown, tamper = false) => {
-    const data = { grantId, upstream, name: "Client", instanceHash: null, options };
+  const invokeGrant = async (data: Record<string, unknown>, tamper = false) => {
     const raw = JSON.stringify(data);
     const envelope = Buffer.from(JSON.stringify({
       version: 1, target: "N", wid, cutEpoch: config.cutEpoch, requestId: randomUUID(),
@@ -68,9 +67,12 @@ function fixture() {
       writeHead(status: number) { expect(status).toBe(200); },
       end(value: string) { body = value; },
     });
-    return JSON.parse(body) as { token: string; sessionId: string };
+    return JSON.parse(body) as { token: string; sessionId: string; needsNickname?: boolean };
   };
-  return { store, identity, send };
+  const send = (options?: unknown, tamper = false) =>
+    invokeGrant({ grantId, upstream, name: "Client", instanceHash: null, options }, tamper);
+  const cancel = (extra = {}, tamper = false) => invokeGrant({ grantId, cancel: true, ...extra }, tamper);
+  return { store, identity, send, cancel, grantId };
 }
 
 it("commits the onboarding suggestion once and binds options to the signed grant and its receipt", async () => {
@@ -78,6 +80,7 @@ it("commits the onboarding suggestion once and binds options to the signed grant
   const options = { isNewAccount: true, suggestedNickname: "  Alex  " };
   await expect(send(options, true)).rejects.toMatchObject({ status: 403 });
   const login = await send(options);
+  expect(login.needsNickname).toBe(true);
   expect(store.nicknameOnboardingState()).toEqual({ pending: true, suggestedNickname: "Alex" });
   expect(await send(options)).toEqual(login);
   await expect(send({ ...options, suggestedNickname: "Changed" })).rejects.toMatchObject({ status: 403 });
@@ -89,9 +92,41 @@ it("commits the onboarding suggestion once and binds options to the signed grant
 it("preserves ordinary grants without onboarding", async () => {
   for (const options of [undefined, {}, { isNewAccount: false, suggestedNickname: "ignored" }]) {
     const { store, send } = fixture();
-    await send(options);
+    expect((await send(options)).needsNickname).toBeUndefined();
     expect(store.nicknameOnboardingState()).toEqual({ pending: false });
   }
+});
+
+it("cancels an undelivered grant even after its sealed reply expires, without a second logout", async () => {
+  const { store, identity, send, cancel, grantId } = fixture();
+  const login = await send({ isNewAccount: true });
+  store.run("UPDATE legacy_grants SET reply=NULL,until_ms=1");
+  await expect(cancel({}, true)).rejects.toMatchObject({ status: 403 });
+  await expect(cancel({ name: "unexpected" })).rejects.toMatchObject({ status: 403 });
+  expect(identity.locallyAllowed(login.token)).toBeTruthy();
+  for (let i = 0; i < 2; i++) expect(await cancel()).toEqual({ grantId, status: "revoked" });
+  expect(identity.locallyAllowed(login.token)).toBeFalsy();
+  expect(store.get("SELECT version FROM user_sessions WHERE id=?", login.sessionId)?.version).toBe(2);
+  await expect(send({ isNewAccount: true })).rejects.toMatchObject({ status: 403 });
+});
+
+it("fences a late accept after confirming a grant is absent", async () => {
+  const { store, send, cancel, grantId } = fixture();
+  for (let i = 0; i < 2; i++) expect(await cancel()).toEqual({ grantId, status: "absent" });
+  await expect(send()).rejects.toMatchObject({ status: 403 });
+  expect(store.all("SELECT id FROM user_sessions")).toHaveLength(0);
+});
+
+it("does not cancel a changed session and rolls back a failed receipt update", async () => {
+  const { store, identity, send, cancel } = fixture();
+  const login = await send();
+  store.run("UPDATE user_sessions SET version=2 WHERE id=?", login.sessionId);
+  await expect(cancel()).rejects.toMatchObject({ status: 403 });
+  store.run("UPDATE user_sessions SET version=1 WHERE id=?", login.sessionId);
+  store.db.exec("CREATE TRIGGER fail_cancel BEFORE UPDATE ON legacy_grants BEGIN SELECT RAISE(ABORT,'rollback'); END;");
+  await expect(cancel()).rejects.toThrow("rollback");
+  expect(identity.locallyAllowed(login.token)).toBeTruthy();
+  expect(await send()).toEqual(login);
 });
 
 it("rejects invalid options before creating a workspace session, onboarding record or receipt", async () => {
