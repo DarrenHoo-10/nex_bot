@@ -100,7 +100,9 @@ async fn internal_delivery_pauses_per_reference_and_can_resume() {
             due(&db, &f).await;
             let mut tx = f.g.write(&call()).await.unwrap();
             let e = tx.claim_identity_change().await.unwrap().unwrap();
-            tx.retry_change(&e.id).await.unwrap();
+            tx.retry_change(&e.id, Some(Rejection::Invalid))
+                .await
+                .unwrap();
             assert!(tx.claim_identity_change().await.unwrap().is_none());
             tx.commit().await.unwrap();
         }
@@ -130,7 +132,7 @@ async fn stalled_callback_cannot_starve_another_monitor_or_a_newer_version() {
             .await
             .unwrap();
         let held = tx.pending_callback().await.unwrap().unwrap();
-        tx.defer_callback(&held).await.unwrap();
+        tx.reject_callback(&held, Rejection::Invalid).await.unwrap();
         tx.queue_callback(RouteChange::Monitor("second", true))
             .await
             .unwrap();
@@ -138,7 +140,7 @@ async fn stalled_callback_cannot_starve_another_monitor_or_a_newer_version() {
         assert_eq!(next.principal, "github.hook:second");
         tx.ack_callback(&next).await.unwrap();
         for _ in 1..10 {
-            tx.defer_callback(&held).await.unwrap();
+            tx.reject_callback(&held, Rejection::Invalid).await.unwrap();
         }
         tx.commit().await.unwrap();
         db.seed(
@@ -158,7 +160,7 @@ async fn stalled_callback_cannot_starve_another_monitor_or_a_newer_version() {
         tx.queue_callback(RouteChange::Monitor("first", false))
             .await
             .unwrap();
-        tx.defer_callback(&held).await.unwrap();
+        tx.reject_callback(&held, Rejection::Invalid).await.unwrap();
         tx.ack_callback(&held).await.unwrap();
         let fresh = tx.pending_callback().await.unwrap().unwrap();
         assert!(fresh.version > held.version);

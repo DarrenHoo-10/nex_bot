@@ -23,5 +23,22 @@ W 组装 DeviceIdentity 与 RemoteDirectory，后者的 nodes 由设备域实现
 - 不在恢复任务中重发注册、短信、换票、账号绑定、注销等对外请求。异常中断的 sending 由进程恢复或 120 秒超时扫描处理。明确未发送的尝试记为 not_dispatched。unknown 不能解释为失败或未发送。
 - 同一对象由用户重新发起时，原交互尝试保留原编号并审计为 closed。注册邮箱和绑定票据使用目录密钥生成摘要。登录挑战耗尽有效期、已取消或已消费时，关联尝试也按 closed 结清。旧令牌刷新使用原回执，不因超时换第二套令牌。
 - 注销单独隔离受影响的旧分区，禁止用活跃会话、HTTP 超时或普通登录状态推断删除结果。G 的可信控制层可注入 DeletionVerifier，查询必须独立于注销命令并匹配原分区、操作 UUID 和非空凭据。查询间隔由 Core 从 5 秒起指数退避，最多十次。不提供核对源时只允许受信控制器带证据调用 Gateway::reconcile_deleted 或 reconcile_not_deleted。后者先确认 N 已解除对应隔离，再在 G 结清。两者都不能向公网开放。
-- 身份内部事件与 W 回调目录允许幂等投递。失败从 1 秒起指数退避，单项连续十次失败后暂停，保留原键和记录。运维确认对端恢复后，在原分区写权事务用 PgWrite::resume_identity_check(id) 重开一条内部投递或一条注销查询。W 用 PgWrite::resume_callback(kind,digest) 恢复单条发布。用户更新或删除同一个监视也会重置旧代次的失败计数。任何操作都不清除其他分区的限制。
 - 上游退出仍按三次、间隔一分钟处理。达到次数后保留本地封禁和远端未确认的审计，清理本地密文。只读查询不会触发补发。
+
+## 内部投递
+
+G 分开投递 W 会话和资料变更、N 旧区命令、控制事件及本地保护记录。W 单独向 G 发布回调目录。连接失败、超时、认证失败、限流、对端繁忙、确认丢失或错配时，保留原队首，每轮只探测该接收方一次。下轮自动重试，恢复后按入队编号依次补投。重启无需人工解锁。W 在授权和流操作复核时仍向 G 核实会话，拒绝已撤销的会话，无法确认时拒绝放行。
+
+只有单条内容无效（invalid）、内容不匹配（mismatch）或过大（too_large）才计次。明确拒绝的条目从 1 秒起指数退避，累计十次暂停，其他条目继续投递。首次启动会重开旧版没有拒绝原因的积压。更新或删除监视会给新版本分配新编号，旧确认不会清除新版本。
+
+本机受信控制器用受限的 edge 或 runtime 登录，通过环境变量 `CORE_RUST_IDENTITY_DATABASE_URL` 指定对应分区的连接。只读状态命令返回暂停总数和各条目的队列编号、类型、拒绝次数与原因。edge 使用 G 自己的 wid，workspace 使用 W 的 wid。
+
+    core-admin identity-status edge <wid>
+    core-admin identity-status workspace <wid>
+
+修复单条原因后，控制器通过 `CORE_RUST_IDENTITY_WRITER` 传入当前写权的 JSON 对象，字段为 cut_id、cut_epoch、boot、epoch。仅在本次命令的进程环境中提供这些值。命令核对分区和有效租约，不会申请新租约或切换写者。成功后下一轮自动投递。
+
+    core-admin identity-resume edge <wid> <queue_no>
+    core-admin identity-resume workspace <wid> <queue_no>
+
+命令只处理暂停的内部投递。注销回执查询仍由受信控制器在原分区写权事务调用 `PgWrite::resume_identity_check(id)` 恢复。

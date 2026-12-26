@@ -30,7 +30,7 @@ impl PgWrite {
     /// Resume one idempotent internal delivery or one read-only deletion probe.
     /// Never make an uncertain external mutation eligible for execution.
     pub async fn resume_identity_check(&mut self, id: &str) -> Result<()> {
-        let n=sqlx::query("UPDATE control.identity_effect SET paused=false,attempts=0,due_ms=$2
+        let n=sqlx::query("UPDATE control.identity_effect SET paused=false,attempts=0,due_ms=$2,rejection=NULL
           WHERE wid=app.current_wid() AND id=$1 AND paused AND
           ((kind='delete' AND state='unknown') OR (state='ready' AND kind IN
           ('login','rotated','revoked','profile','legacy_hold','legacy_logout','rotation_log','isolate','deleted')))")

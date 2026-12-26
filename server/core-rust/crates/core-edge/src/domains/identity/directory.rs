@@ -139,10 +139,18 @@ pub(super) async fn command(
     let port = DeviceDirectory { gateway };
     let result = match op {
         DirectoryOp::Callback(route) => {
-            port.gateway
+            match port
+                .gateway
                 .publish(ctx.wid(), ctx.cut_epoch(), &route, &call)
-                .await?;
-            json!({"ok":true})
+                .await
+            {
+                Ok(()) => json!({"ok":true}),
+                Err(error) => match Rejection::from_error(&error) {
+                    Some(reason) => json!({"rejected":route.digest,"kind":route.kind,
+                        "version":route.version,"reason":reason}),
+                    None => return Err(error.into()),
+                },
+            }
         }
         DirectoryOp::Device {
             key,
@@ -247,6 +255,11 @@ impl IdentityChanges for ChangeSender {
                     .await
                     .map_err(|_| CoreError::Busy)?;
                 let v: Value = serde_json::from_slice(&bytes).map_err(|_| CoreError::Busy)?;
+                if v["rejected"] == change.id {
+                    let reason: Rejection =
+                        serde_json::from_value(v["reason"].clone()).map_err(|_| CoreError::Busy)?;
+                    return Err(reason.error());
+                }
                 if v["ack"] != change.id {
                     return Err(CoreError::Busy);
                 }

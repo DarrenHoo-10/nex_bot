@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 mod csp;
+mod delivery;
 mod resolution;
 struct Dependencies;
 impl Devices for Dependencies {
@@ -200,6 +201,13 @@ fn registration_reply(data: Value, code: bool) -> (axum::http::StatusCode, Json<
     )
 }
 async fn fixture(db: &Database) -> Fixture {
+    fixture_with_receivers(db, Arc::new(Dependencies), None).await
+}
+async fn fixture_with_receivers(
+    db: &Database,
+    receiver: Arc<dyn IdentityChanges>,
+    node_router: Option<Router>,
+) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
     let (w, workspace_addr) = socket().await;
@@ -330,6 +338,12 @@ async fn fixture(db: &Database) -> Fixture {
     )
     .unwrap();
 
+    let events = Arc::new(network.changes(Arc::new(Dependencies)));
+    let legacy_accounts: Arc<dyn LegacyAccounts> = if node_router.is_some() {
+        Arc::new(network.accounts())
+    } else {
+        Arc::new(Dependencies)
+    };
     let g = Arc::new(
         Gateway::new(
             store,
@@ -339,8 +353,8 @@ async fn fixture(db: &Database) -> Fixture {
             vault,
             ("core", "https://example.org"),
             Bindings {
-                events: Arc::new(Dependencies),
-                legacy: Arc::new(Dependencies),
+                events,
+                legacy: legacy_accounts,
                 devices: Arc::new(Dependencies),
                 protection: ProtectionLog::memory(db.cut),
                 index_key: key(5),
@@ -378,9 +392,7 @@ async fn fixture(db: &Database) -> Fixture {
         db.other.clone(),
         auth.clone(),
     )
-    .with_service(core_service::domains::identity::ChangeReceiver(Arc::new(
-        Dependencies,
-    )));
+    .with_service(core_service::domains::identity::ChangeReceiver(receiver));
     let workspace = wh::router(
         &[
             core_service::domains::identity::ROUTES,
@@ -509,7 +521,7 @@ async fn fixture(db: &Database) -> Fixture {
         serve(issuer, server),
         serve(edge, private.clone()),
         serve(w, workspace.clone()),
-        serve(n, old.fallback(csp::content)),
+        serve(n, node_router.unwrap_or_else(|| old.fallback(csp::content))),
     ];
     Fixture {
         auth,
@@ -1840,7 +1852,11 @@ async fn maintenance_recovers_internal_only_and_bounds_provider_retries() {
                 .await
                 .is_none()
         );
-        assert!(tx.claim_identity_change().await.unwrap().is_none());
+        assert_eq!(
+            tx.claim_identity_change().await.unwrap().unwrap().id,
+            event.id
+        );
+        tx.retry_change(&event.id, None).await.unwrap();
         tx.commit().await.unwrap();
         let states: Vec<(String, String)> =
             sqlx::query_as("SELECT id,state FROM control.identity_effect ORDER BY id")
@@ -1861,7 +1877,7 @@ async fn maintenance_recovers_internal_only_and_bounds_provider_retries() {
         let mut tx = f.g.write(&call()).await.unwrap();
         let replay = tx.claim_identity_change().await.unwrap().unwrap();
         assert_eq!(replay.id, event.id);
-        tx.retry_change(&replay.id).await.unwrap();
+        tx.retry_change(&replay.id, None).await.unwrap();
         tx.commit().await.unwrap();
         run(
             &f.public,
@@ -2260,7 +2276,7 @@ async fn legacy_self_kick_completes_with_an_offline_node() {
             f.g.deliver_change(&row, &call()).await,
             Err(CoreError::Busy)
         );
-        tx.retry_change(&row.id).await.unwrap();
+        tx.retry_change(&row.id, None).await.unwrap();
         tx.commit().await.unwrap();
     })
     .await

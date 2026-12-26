@@ -1,6 +1,8 @@
 //! Public (edge wid) projection of the frozen primary database.
+mod delivery;
 pub mod directory;
 use crate::import::{Column, Disposition, Kind, Mapping, Value};
+pub use delivery::COMMANDS;
 
 pub fn identity_secret(id: &str) -> bool {
     id.starts_with("identity-session:") || id.starts_with("identity-login:")

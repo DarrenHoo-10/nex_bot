@@ -114,12 +114,12 @@ impl IdentityChanges for WorkspaceChanges {
     fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()> {
         Box::pin(async move {
             if matches!(change.kind.as_str(), "login" | "revoked" | "rotated") {
-                let f = change.facts.as_ref().ok_or(CoreError::Busy)?;
+                let f = change.facts.as_ref().ok_or(CoreError::Invalid)?;
                 if f.session != change.reference
                     || change.session_version != Some(f.version)
                     || (change.kind == "revoked" && f.revoked.is_none())
                 {
-                    return Err(CoreError::Busy);
+                    return Err(CoreError::InputMismatch);
                 }
                 let fence = self.context.claim(&self.store, call).await?;
                 let mut tx = self.store.write(&self.context, &fence).await?;
@@ -148,6 +148,11 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
         Box::pin(async move {
             let store = run.state.store()?;
             let publisher = run.state.service::<Publisher>()?;
+            if matches!(run.phase, jobs::Phase::Recover) {
+                let mut tx = store.write(&run.context, &run.fence).await?;
+                tx.recover_callbacks().await?;
+                tx.commit().await?;
+            }
             for _ in 0..32 {
                 let Some(route) = store.read(&run.context).await?.pending_callback().await? else {
                     return Ok(Some(Instant::now() + Duration::from_secs(5)));
@@ -163,11 +168,19 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
                         .publish(run.context.wid(), run.context.cut_epoch(), &route, &call),
                 )
                 .await;
+                let rejection = match result.unwrap_or(Err(CoreError::Timeout)) {
+                    Ok(()) => None,
+                    Err(error) => match Rejection::from_error(&error) {
+                        Some(reason) => Some(reason),
+                        // Leave the original head pending. Do not send the
+                        // next 31 entries into the same outage.
+                        None => return Ok(Some(Instant::now() + Duration::from_secs(1))),
+                    },
+                };
                 let mut tx = store.write(&run.context, &run.fence).await?;
-                if matches!(result, Ok(Ok(()))) {
-                    tx.ack_callback(&route).await?;
-                } else {
-                    tx.defer_callback(&route).await?;
+                match rejection {
+                    Some(reason) => tx.reject_callback(&route, reason).await?,
+                    None => tx.ack_callback(&route).await?,
                 }
                 tx.commit().await?;
             }

@@ -261,6 +261,12 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         if recover {
+            // Old attempts included transport failures and interrupted claims.
+            sqlx::query("UPDATE control.identity_effect SET paused=false,attempts=0,due_ms=0
+                WHERE wid=$1 AND state IN ('ready','sending','unknown') AND rejection IS NULL
+                AND (paused OR attempts>0 OR due_ms>0) AND kind IN
+                ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold')")
+                .bind(w).execute(self.connection()).await.map_err(db_error)?;
             sqlx::query("UPDATE control.identity_effect SET state='ready',due_ms=$2
                 WHERE wid=$1 AND state='unknown' AND kind IN ('login','revoked','rotated','deleted','isolate','profile','logout','expire_login','legacy_logout','rotation_log','legacy_hold')")
                 .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
@@ -269,9 +275,9 @@ impl PgWrite {
         let sql = "UPDATE control.identity_effect SET state=CASE WHEN kind IN
                     ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold','expire_login','logout')
                     THEN 'ready' ELSE 'unknown' END,
-                    paused=CASE WHEN kind IN ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold') THEN attempts>=10 ELSE paused END,
-                    due_ms=updated_at+CASE WHEN kind IN ('logout','expire_login') THEN 60000
-                      ELSE 1000*(1 << least(8,greatest(attempts-1,0))) END
+                    due_ms=CASE WHEN kind IN ('logout','expire_login') THEN updated_at+60000
+                      WHEN kind IN ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold') THEN 0
+                      ELSE updated_at+1000*(1 << least(8,greatest(attempts-1,0))) END
                    WHERE wid=$1 AND state='sending' AND ($2 OR updated_at<$3)";
         sqlx::query(sql)
             .bind(w)
@@ -349,18 +355,25 @@ impl PgWrite {
         }
         Ok(row)
     }
-    pub async fn retry_change(&mut self, id: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE control.identity_effect SET state='ready',updated_at=$3,paused=attempts>=10,
-                    due_ms=$3+1000*(1 << least(8,greatest(attempts-1,0)))
-                    WHERE wid=$1 AND id=$2 AND state='sending'",
+    pub async fn retry_change(&mut self, id: &str, rejection: Option<Rejection>) -> Result<()> {
+        let n = sqlx::query(
+            "UPDATE control.identity_effect SET state='ready',updated_at=$3,
+                    rejection=coalesce($4,rejection),attempts=attempts+($4::text IS NOT NULL)::int,
+                    paused=($4 IS NOT NULL AND attempts>=9),
+                    due_ms=CASE WHEN $4 IS NULL THEN 0 ELSE $3+1000*(1 << least(8,attempts)) END
+                    WHERE wid=$1 AND id=$2 AND state='sending' AND kind IN
+                    ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold')",
         )
         .bind(self.context().wid())
         .bind(id)
         .bind(now())
+        .bind(rejection.map(Rejection::reason))
         .execute(self.connection())
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?.rows_affected();
+        if n != 1 {
+            return Err(CoreError::Conflict);
+        }
         Ok(())
     }
     // None means a missing/corrupt/expired secret. Retire only that item.

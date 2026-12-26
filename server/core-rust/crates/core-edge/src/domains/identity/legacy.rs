@@ -50,6 +50,7 @@ impl NodeAccounts {
         let data = serde_json::to_vec(&payload).map_err(|_| CoreError::Invalid)?;
         let (salt, bound) = env.nonce.split_once('.').ok_or(CoreError::Internal)?;
         env.nonce = format!("{salt}~body~{}.{bound}", hex(&sha(&data)));
+        let request_id = env.request_id;
         let (env, signature) = self.backend.key.sign(&env)?.encode();
         let req = Request::post(path)
             .header("host", "localhost")
@@ -60,6 +61,23 @@ impl NodeAccounts {
             .map_err(|_| CoreError::Internal)?;
         let work = async {
             let r = self.backend.send(req).await?;
+            if r.status().as_u16() == 422
+                && matches!(
+                    path,
+                    "/internal/legacy/logout" | "/internal/legacy/quarantine"
+                )
+            {
+                let data = to_bytes(r.into_body(), 4096)
+                    .await
+                    .map_err(|_| CoreError::Busy)?;
+                let reply: Value = serde_json::from_slice(&data).map_err(|_| CoreError::Busy)?;
+                if reply["rejected"] != request_id.to_string() {
+                    return Err(CoreError::Busy);
+                }
+                let reason: Rejection =
+                    serde_json::from_value(reply["reason"].clone()).map_err(|_| CoreError::Busy)?;
+                return Err(reason.error());
+            }
             if !r.status().is_success() {
                 return Err(match r.status().as_u16() {
                     401 => expired(),
@@ -235,6 +253,61 @@ mod tests {
     use axum::{Json, Router, body::Bytes, http::HeaderMap};
     use core_store::postgres::fixture::call;
     use core_wire::{domains::identity::Upstream, internal::RouteEnvelope};
+
+    #[tokio::test]
+    async fn only_an_item_refusal_bound_to_the_node_request_counts() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wid = Uuid::new_v4();
+        let accounts = NodeAccounts {
+            backend: Backend::new(
+                Endpoint::Loopback(listener.local_addr().unwrap()),
+                Key::new(&[42; 32]).unwrap(),
+                2,
+            )
+            .unwrap(),
+            legacy: [wid].into(),
+            enrolled: Default::default(),
+            epoch: 8,
+        };
+        let app = Router::new().fallback(|h: HeaderMap| async move {
+            let proof = Proof::decode(
+                h[ENVELOPE].to_str().unwrap(),
+                h[SIGNATURE].to_str().unwrap(),
+            )
+            .unwrap();
+            let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
+            let id = env.session_id.unwrap();
+            let status = axum::http::StatusCode::from_u16(id.parse().unwrap_or(422)).unwrap();
+            let rejected = if id == "stale" {
+                Uuid::new_v4()
+            } else {
+                env.request_id
+            };
+            (
+                status,
+                Json(json!({"rejected":rejected,"reason":"invalid"})),
+            )
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for id in ["401", "403", "404", "409", "429", "503", "stale", "422"] {
+            let error = accounts
+                .logout(
+                    wid,
+                    &Session {
+                        id: id.into(),
+                        version: 1,
+                    },
+                    &call(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                Rejection::from_error(&error),
+                (id == "422").then_some(Rejection::Invalid)
+            );
+        }
+        task.abort();
+    }
 
     #[tokio::test]
     async fn signed_legacy_commands_are_bound_to_the_recipient_and_body() {

@@ -394,9 +394,12 @@ impl Gateway {
 }
 async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::Instant>> {
     let g = run.state.service::<Arc<Gateway>>()?;
+    // One head-of-queue probe per unavailable destination per tick. No
+    // persistent circuit to reset on a peer restart or a successful request.
+    let mut unavailable = Vec::new();
     for _ in 0..32 {
         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-        let Some(change) = tx.claim_identity_change().await? else {
+        let Some(change) = tx.claim_available_change(&unavailable).await? else {
             break;
         };
         tx.commit().await?;
@@ -406,10 +409,21 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
         };
         let result = tokio::time::timeout_at(call.deadline, g.deliver_change(&change, &call)).await;
         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-        if matches!(result, Ok(Ok(()))) {
-            tx.finish_identity_effect(&change.id, "done").await?;
-        } else {
-            tx.retry_change(&change.id).await?;
+        match result.unwrap_or(Err(CoreError::Timeout)) {
+            Ok(()) => tx.finish_identity_effect(&change.id, "done").await?,
+            Err(error) => {
+                let rejection = Rejection::from_error(&error);
+                if rejection.is_none() {
+                    let kinds: &[&str] = match change.kind.as_str() {
+                        "legacy_logout" | "legacy_hold" => &["legacy_logout", "legacy_hold"],
+                        "rotation_log" => &["rotation_log"],
+                        "isolate" | "deleted" => &["isolate", "deleted"],
+                        _ => &["login", "revoked", "rotated", "profile"],
+                    };
+                    unavailable.extend_from_slice(kinds);
+                }
+                tx.retry_change(&change.id, rejection).await?;
+            }
         }
         tx.commit().await?;
     }

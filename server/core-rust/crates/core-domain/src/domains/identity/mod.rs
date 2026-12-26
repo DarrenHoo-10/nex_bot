@@ -228,6 +228,41 @@ pub trait IdentityChanges: Send + Sync {
     fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()>;
 }
 
+/// Only deterministic, item-specific refusals count against a delivery.
+/// Never persist a peer's free-form error, or infer a refusal from an HTTP
+/// status, a failed envelope check, a lost ack or a database conflict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rejection {
+    Invalid,
+    Mismatch,
+    TooLarge,
+}
+impl Rejection {
+    pub fn from_error(error: &CoreError) -> Option<Self> {
+        match error {
+            CoreError::Invalid => Some(Self::Invalid),
+            CoreError::InputMismatch => Some(Self::Mismatch),
+            CoreError::TooLarge => Some(Self::TooLarge),
+            _ => None,
+        }
+    }
+    pub fn error(self) -> CoreError {
+        match self {
+            Self::Invalid => CoreError::Invalid,
+            Self::Mismatch => CoreError::InputMismatch,
+            Self::TooLarge => CoreError::TooLarge,
+        }
+    }
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Mismatch => "mismatch",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
 // GrantVerifier::check also uses Unauthorized for malformed/expired internal
 // envelopes. Only explicit session failures may cross that boundary as 401.
 pub fn confirmed_failure(e: CoreError) -> CoreError {

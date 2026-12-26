@@ -1058,6 +1058,10 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
   if (pathname === "/internal/legacy/feishu" && feishu) {
     return legacyJson(response, 200, await feishu(env.wid, "deliver", data));
   }
+  if (pathname === "/internal/legacy/logout" &&
+      (!env.sessionId || env.sessionId === store.session || !Number.isSafeInteger(env.sessionVersion))) {
+    return legacyJson(response, 422, { rejected: env.requestId, reason: "invalid" });
+  }
   requireLegacy(!!env.sessionId && env.sessionId !== store.session && Number.isSafeInteger(env.sessionVersion));
   const sid = env.sessionId, version = env.sessionVersion!;
   if (pathname === "/internal/legacy/logout") {
@@ -1186,7 +1190,10 @@ export async function runLegacyService(
         busy.add(env.wid);
         try {
           if (req.url.endsWith("/enroll")) await enroll(env.wid, body);
-          else await quarantine(env.wid, body);
+          else {
+            const reason = await quarantine(env.wid, body);
+            if (reason) return legacyJson(res, 422, { rejected: env.requestId, reason });
+          }
           return legacyJson(res, 200, { ok: true });
         } finally { busy.delete(env.wid); }
       }
@@ -1307,11 +1314,11 @@ export async function runLegacyService(
   };
   const quarantine = async (wid: string, body: Record<string, unknown>) => {
     const { deletionId, hold } = body;
-    requireLegacy(typeof deletionId === "string" && uuidPattern.test(deletionId) && typeof hold === "boolean");
+    if (typeof deletionId !== "string" || !uuidPattern.test(deletionId) || typeof hold !== "boolean") return "invalid";
     const existing = accounts.find(a => a.account.wid === wid);
     requireLegacy(existing?.checked || registry.prepare("SELECT 1 FROM enrollment WHERE wid=?").get(wid));
     const old = registry.prepare("SELECT * FROM quarantine WHERE id=?").get(deletionId);
-    requireLegacy(!old || old.wid === wid);
+    if (old && old.wid !== wid) return "mismatch";
     if (hold) {
       // A retried hold cannot undo a later confirmed release.
       if (old) return;

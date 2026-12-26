@@ -15,11 +15,18 @@ pub(super) async fn changes(
         return Err(CoreError::Busy.into());
     }
     let change: Change = serde_json::from_slice(&data).map_err(|_| CoreError::Busy)?;
-    app.service::<ChangeReceiver>()?
+    match app
+        .service::<ChangeReceiver>()?
         .0
         .deliver(&change, &call)
-        .await?;
-    Ok(Json(json!({"ack":change.id})))
+        .await
+    {
+        Ok(()) => Ok(Json(json!({"ack":change.id}))),
+        Err(error) => match Rejection::from_error(&error) {
+            Some(reason) => Ok(Json(json!({"rejected":change.id,"reason":reason}))),
+            None => Err(error.into()),
+        },
+    }
 }
 
 impl WorkspaceAuth {
@@ -70,6 +77,14 @@ impl CallbackSink for WorkspaceAuth {
             let response = self
                 .command(None, &DirectoryOp::Callback(route.clone()), call)
                 .await?;
+            if response["rejected"] == route.digest
+                && response["version"] == route.version
+                && response["kind"] == route.kind
+            {
+                let reason: Rejection = serde_json::from_value(response["reason"].clone())
+                    .map_err(|_| CoreError::Busy)?;
+                return Err(reason.error());
+            }
             if response["ok"] != true {
                 return Err(CoreError::Busy);
             }
