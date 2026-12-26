@@ -13,8 +13,15 @@ mod review;
 pub use review::*;
 
 impl<M: Send> PgTx<M> {
-    pub async fn approval_rule(&mut self, call: &Call) -> Result<Option<String>> {
+    /// Read-only previews are not authority. The dispatch path uses approval_rule under row lock.
+    pub async fn approval_rule_preview(&mut self, call: &Call) -> Result<Option<String>> {
+        self.match_rule(call, false).await
+    }
+    async fn match_rule(&mut self, call: &Call, lock: bool) -> Result<Option<String>> {
         if !call.live
+            || (call.device
+                && !call.tool.starts_with("cli.")
+                && (call.local_active.is_none() || call.local_active != call.local_snapshot))
             || call.remember_disabled
             || rememberable(&call.tool, call.mismatch).is_err()
             || call.args["action"] != call.tool
@@ -22,20 +29,25 @@ impl<M: Send> PgTx<M> {
             return Ok(None);
         }
         let s = scope(&call.args)?;
-        sqlx::query_scalar(
+        let query =
             "SELECT id FROM app.agent_approval_rules WHERE wid=$1 AND bot_id=$2 AND action=$3
-            AND target_id=$4 AND operation=$5 AND policy_version=$6 AND resource_version=$7",
-        )
-        .bind(self.context().wid())
-        .bind(&call.bot)
-        .bind(s.action)
-        .bind(s.target)
-        .bind(s.operation)
-        .bind(call.policy)
-        .bind(call.resource)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)
+            AND target_id=$4 AND operation=$5 AND policy_version=$6 AND resource_version=$7";
+        let query = if lock {
+            format!("{query} FOR SHARE")
+        } else {
+            query.to_string()
+        };
+        sqlx::query_scalar(&query)
+            .bind(self.context().wid())
+            .bind(&call.bot)
+            .bind(s.action)
+            .bind(s.target)
+            .bind(s.operation)
+            .bind(call.policy)
+            .bind(call.resource)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)
     }
     pub async fn approval_rules(&mut self) -> Result<Vec<Value>> {
         sqlx::query_scalar("SELECT to_jsonb(r)-'wid' FROM app.agent_approval_rules r JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id
@@ -61,6 +73,9 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
+    pub async fn approval_rule(&mut self, call: &Call) -> Result<Option<String>> {
+        self.match_rule(call, true).await
+    }
     async fn approval_now(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
@@ -203,6 +218,9 @@ impl PgWrite {
         facts: &Call,
         external: Option<Effect>,
     ) -> Result<()> {
+        if facts.device && external.is_none() {
+            return Err(CoreError::Forbidden);
+        }
         if !facts.live
             || (facts.device
                 && !facts.tool.starts_with("cli.")

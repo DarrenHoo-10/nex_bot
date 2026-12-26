@@ -173,8 +173,17 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
                         .ok()
                         .and_then(Result::ok);
                 let mut tx = store.write(&run.context, &run.fence).await?;
-                tx.complete_review(auto, &attempt, &job, response.as_ref())
-                    .await?;
+                if let Err(error) = tx
+                    .complete_review(auto, &attempt, &job, response.as_ref())
+                    .await
+                {
+                    if matches!(error, core_domain::CoreError::StaleFence) {
+                        return Err(error);
+                    }
+                    drop(tx);
+                    tx = store.write(&run.context, &run.fence).await?;
+                    tx.release_unconfirmed_review(auto, &attempt, &job).await?;
+                }
                 tx.commit().await?;
             }
             Ok::<(), core_domain::CoreError>(())

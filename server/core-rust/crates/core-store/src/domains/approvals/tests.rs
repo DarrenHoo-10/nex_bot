@@ -109,7 +109,11 @@ impl Reviewer<PgWrite> for Fixture {
                     last_input: Some(self.0.load(Ordering::Relaxed)),
                     app_only: false,
                 },
-                context: json!({"bot":"b"}),
+                context: if self.0.load(Ordering::Relaxed) == 42 {
+                    json!({"input":"YWJjZA=="})
+                } else {
+                    json!({"bot":"b"})
+                },
             }))
         })
     }
@@ -167,10 +171,34 @@ async fn click_race_revocation_expiry_and_interrupted_device() {
             .await
             .expect("match")
             .expect("rule");
+        let mut stale = facts();
+        stale.local_active = None;
+        assert!(
+            tx.approval_rule(&stale)
+                .await
+                .expect("device authorization revoked")
+                .is_none()
+        );
         tx.revoke_rule(&port, &rule, "b").await.expect("revoke");
         assert!(tx.approval_rule(&facts()).await.expect("absent").is_none());
-        tx.propose_approval("cancel", &hash, 1).await.expect("card");
+        let cancelled = tx.propose_approval("cancel", &hash, 1).await.expect("card");
         assert!(tx.cancel_approval("cancel").await.expect("cancel"));
+        assert!(
+            tx.decide_approval(
+                &port,
+                &Decision {
+                    id: &cancelled,
+                    hash: &hash,
+                    allow: true,
+                    session: "s",
+                    remember: false,
+                    discuss: false,
+                    via: Via::Owner
+                }
+            )
+            .await
+            .is_err()
+        );
         let mut attempts = tx.claim_due("device", 5).await.expect("due");
         assert_eq!(attempts.len(), 1);
         let a = attempts.remove(0);
@@ -199,7 +227,21 @@ async fn click_race_revocation_expiry_and_interrupted_device() {
                 .expect("no retry")
                 .is_empty()
         );
-        assert!(tx.consume_approval("call", &facts(), None).await.is_err());
+        assert!(
+            tx.consume_approval(
+                "call",
+                &facts(),
+                Some(Effect {
+                    wid: db.wid,
+                    key: a.key.clone(),
+                    kind: "device".into(),
+                    payload_ref: "call".into(),
+                    due_ms: 1
+                })
+            )
+            .await
+            .is_err()
+        );
         let d = Decision {
             id: "late",
             hash: &hash,
@@ -285,6 +327,66 @@ async fn model_rechecks_input_watermark_and_consumes_once() {
             assert!(tx.approval_rule(&facts()).await.expect("rule").is_none());
             tx.commit().await.expect("commit");
         }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn encoded_vault_material_never_leaves_the_outbox() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        let key = VaultKey::from_root(&[42; 32], None).expect("key");
+        let p = Fixture(AtomicI64::new(42));
+        let auto = Auto {
+            key: &key,
+            runtime: &p,
+            reviewer: &p,
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        let s = json!({"enabled":true,"script":"","selection":null,"version":0});
+        tx.save_approval_config(&auto, &s).await.expect("config");
+        let body = json!({"scene":"example","form":{"fields":[{"type":"password","label":"PIN","key":"p"}]},"values":{"p":"abcd"}});
+        tx.vault_create(
+            &key,
+            &body,
+            "user",
+            &crate::domains::vault::Audit::app("user", None),
+        )
+        .await
+        .expect("secret");
+        let id = tx
+            .propose_approval("sensitive", &"a".repeat(64), 1)
+            .await
+            .expect("card");
+        let r = p
+            .current(&mut tx, "NexBot", &id)
+            .await
+            .expect("context")
+            .expect("open");
+        tx.queue_review(&auto, &r).await.expect("queue");
+        tx.commit().await.expect("saved");
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        let attempt = tx.claim_due(REVIEW, 1).await.expect("claim").remove(0);
+        tx.commit().await.expect("claim");
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        assert!(
+            tx.start_review(&auto, &attempt)
+                .await
+                .expect("check")
+                .is_none()
+        );
+        assert_eq!(
+            tx.approval_hint(&key, "NexBot", &id)
+                .await
+                .expect("hint")
+                .as_deref(),
+            Some("包含敏感信息")
+        );
+        assert_eq!(tx.pending_approvals().await.expect("owner").len(), 1);
+        tx.commit().await.expect("release");
     }
     isolated(scenario).await;
 }

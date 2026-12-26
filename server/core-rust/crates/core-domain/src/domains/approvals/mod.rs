@@ -166,6 +166,11 @@ pub struct Call {
 }
 impl Call {
     pub fn check(&self, choice: &Decision<'_>, policy: i64, expired: bool) -> Result<()> {
+        if matches!(choice.via, Via::Automatic { .. })
+            && (self.tool.starts_with("ask.") || self.tool == "memory.access")
+        {
+            return Err(CoreError::Forbidden);
+        }
         if choice.remember && self.tool == "plan.propose" {
             return rememberable(&self.tool, false);
         }

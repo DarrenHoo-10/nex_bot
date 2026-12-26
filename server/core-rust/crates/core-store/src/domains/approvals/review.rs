@@ -13,6 +13,7 @@ pub struct Auto<'a> {
 pub struct ReviewJob {
     pub prompt: Prompt,
     pub timeout: Duration,
+    attempt: Uuid,
     review: Review,
     version: i64,
     started: i64,
@@ -162,9 +163,10 @@ impl PgWrite {
         let now = self.approval_now().await?;
         let mut body = json!({"decision":result.decision,"reason":result.reason,"source":r.source,"tool":excerpt(&r.tool,120),
             "summary":excerpt(&r.summary,360),"model":model,"version":version,"createdAt":start,"elapsedMs":now.saturating_sub(start).max(0)});
-        for field in ["tool", "summary"] {
-            let text = body[field].as_str().ok_or(CoreError::Internal)?;
-            if self.vault_redact(key, text).await? != text {
+        // Inspect full values before clipping, so a token spanning the cutoff cannot leak a prefix.
+        let masks = self.vault_masks(key).await?;
+        for (field, text) in [("tool", &r.tool), ("summary", &r.summary)] {
+            if masks.contains(text) {
                 body[field] = json!("[敏感内容已省略]")
             }
         }
@@ -315,6 +317,14 @@ impl PgWrite {
         {
             return Ok(None);
         }
+        if let Origin::Bot { hash, .. } = &review.origin {
+            let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.approvals WHERE wid=$1 AND id=$2 AND status='pending'
+                AND argument_hash=$3 AND expires_at>extract(epoch FROM clock_timestamp())*1000)")
+                .bind(self.context().wid()).bind(&review.id).bind(hash).fetch_one(self.connection()).await.map_err(db_error)?;
+            if !pending {
+                return Ok(None);
+            }
+        }
         Ok(Some((review, model, config, start, deadline)))
     }
     pub async fn start_review(
@@ -331,14 +341,12 @@ impl PgWrite {
         if let Some((r, m, config, start, deadline)) = self.live_review(auto, id).await? {
             let version = config["version"].as_i64().ok_or(CoreError::Internal)?;
             let script = config["script"].as_str().ok_or(CoreError::Internal)?;
+            let masks = self.vault_masks(auto.key).await?;
             if let Some(prompt) = r.prompt(script, &m)
-                && self.vault_redact(auto.key, &prompt.content).await? == prompt.content
-                && self.vault_redact(auto.key, &prompt.instruction).await? == prompt.instruction
-                && self.vault_redact(auto.key, &r.summary).await? == r.summary
-                && self
-                    .vault_redact(auto.key, r.detail.as_deref().unwrap_or(""))
-                    .await?
-                    == r.detail.as_deref().unwrap_or("")
+                && !masks.contains(&prompt.content)
+                && !masks.contains(&prompt.instruction)
+                && !masks.contains(&r.summary)
+                && !masks.contains(r.detail.as_deref().unwrap_or(""))
             {
                 let now = self.approval_now().await?;
                 if now < deadline {
@@ -348,6 +356,7 @@ impl PgWrite {
                     return Ok(Some(ReviewJob {
                         prompt,
                         timeout: Duration::from_millis((deadline - now) as u64),
+                        attempt: attempt.attempt_id,
                         review: r,
                         version,
                         started: start,
@@ -355,13 +364,18 @@ impl PgWrite {
                     }));
                 }
             }
+            let expired = self.approval_now().await? >= deadline;
             self.record_review(
                 auto.key,
                 &r,
                 &m.model,
                 version,
                 start,
-                &Verdict::ask("包含敏感信息"),
+                &Verdict::ask(if expired {
+                    "审批时间不足或请求过多"
+                } else {
+                    "包含敏感信息"
+                }),
             )
             .await?;
         }
@@ -379,6 +393,33 @@ impl PgWrite {
         self.notify_on_commit("approvals.decided");
         Ok(())
     }
+    /// Only after rolling back a local application failure. The model request itself
+    /// has already left the process and may never be retried to obtain another verdict.
+    pub async fn release_unconfirmed_review(
+        &mut self,
+        auto: &Auto<'_>,
+        attempt: &Attempt,
+        job: &ReviewJob,
+    ) -> Result<()> {
+        if job.attempt != attempt.attempt_id || attempt.kind != REVIEW {
+            return Err(CoreError::Conflict);
+        }
+        self.auto_lock().await?;
+        self.finish(attempt, Outcome::Unknown).await?;
+        let now = self.approval_now().await?;
+        sqlx::query("UPDATE app.auto_approval_usage SET status='unknown',finished_at=$3 WHERE wid=$1 AND id=$2 AND status='running'")
+            .bind(self.context().wid()).bind(&attempt.payload_ref).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        self.record_review(
+            auto.key,
+            &job.review,
+            &job.prompt.model.model,
+            job.version,
+            job.started,
+            &Verdict::ask("未能确认审批结果"),
+        )
+        .await?;
+        self.release_review(&attempt.payload_ref).await
+    }
     pub async fn complete_review(
         &mut self,
         auto: &Auto<'_>,
@@ -386,6 +427,9 @@ impl PgWrite {
         job: &ReviewJob,
         response: Option<&Completion>,
     ) -> Result<()> {
+        if job.attempt != attempt.attempt_id || attempt.kind != REVIEW {
+            return Err(CoreError::Conflict);
+        }
         self.auto_lock().await?;
         let now = self.approval_now().await?;
         let id = &attempt.payload_ref;
@@ -409,7 +453,7 @@ impl PgWrite {
         if now >= job.deadline || response.is_none() {
             verdict = Verdict::ask("审批已取消或超时")
         } else if sensitive(&verdict.reason)
-            || self.vault_redact(auto.key, &verdict.reason).await? != verdict.reason
+            || self.vault_masks(auto.key).await?.contains(&verdict.reason)
         {
             verdict = Verdict::ask("审批结果包含敏感信息")
         } else if self
@@ -420,6 +464,9 @@ impl PgWrite {
             })
         {
             verdict = Verdict::ask("请求或设置已变化")
+        }
+        if verdict.decision != "ask" && self.approval_now().await? >= job.deadline {
+            verdict = Verdict::ask("审批已取消或超时")
         }
         if verdict.decision != "ask" {
             match &job.review.origin {
