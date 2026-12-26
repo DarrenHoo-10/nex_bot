@@ -2,6 +2,14 @@ use super::*;
 use crate::postgres::Decision;
 use std::time::Duration;
 
+// Materialize the limited page once. An IN-subquery with row locks
+// can be rescanned during deletion, defeating the 64-row page boundary.
+pub(super) const DISCARD_OLD_PREVIEWS: &str = "DELETE FROM app.bot_previews
+    WHERE wid=app.current_wid() AND id=ANY(ARRAY(
+        SELECT id FROM app.bot_previews WHERE wid=app.current_wid()
+          AND (owner_boot<$1 OR owner_boot>$1)
+        ORDER BY owner_boot,id LIMIT 64 FOR UPDATE SKIP LOCKED))";
+
 const KIND: &str = "bots.object.delete";
 pub struct ObjectClaim {
     pub key: String,
@@ -94,24 +102,20 @@ impl PgWrite {
     /// Only recovery needs the boot comparison. Keep it off the tick hot path.
     pub async fn discard_old_bot_previews(&mut self) -> Result<bool> {
         let boot = self.fence().owner_boot();
-        let n = sqlx::query(
-            "DELETE FROM app.bot_previews WHERE wid=app.current_wid() AND id IN
-            (SELECT id FROM app.bot_previews WHERE wid=app.current_wid() AND owner_boot<>$1
-            LIMIT 64 FOR UPDATE SKIP LOCKED)",
-        )
-        .bind(boot)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?
-        .rows_affected();
+        let n = sqlx::query(DISCARD_OLD_PREVIEWS)
+            .bind(boot)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected();
         Ok(n == 64)
     }
     /// Returns true when a full page warrants an immediate follow-up.
     pub async fn recover_bot_objects(&mut self) -> Result<bool> {
         let expired = sqlx::query(
-            "DELETE FROM app.bot_previews WHERE wid=app.current_wid() AND id IN
-            (SELECT id FROM app.bot_previews WHERE wid=app.current_wid() AND expires_at<=$1
-             ORDER BY expires_at LIMIT 64 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM app.bot_previews WHERE wid=app.current_wid() AND id=ANY(ARRAY(
+                SELECT id FROM app.bot_previews WHERE wid=app.current_wid() AND expires_at<=$1
+                ORDER BY expires_at LIMIT 64 FOR UPDATE SKIP LOCKED))",
         )
         .bind(now())
         .execute(self.connection())

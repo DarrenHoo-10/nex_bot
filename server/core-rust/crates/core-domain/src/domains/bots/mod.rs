@@ -89,20 +89,20 @@ pub struct Access {
 }
 impl Access {
     pub fn check(&self, action: Action, method: &str, target: Option<&str>) -> Result<()> {
+        if !self.owner {
+            return Err(error(403, "无权管理助手"));
+        }
         // D21 allowed() admits just these two exact method/path pairs in D06.
         if let Some(bot) = &self.finance_bot {
             if bot.is_empty() {
                 return Err(error(403, "此账号尚未连接金融助手"));
             }
-            if (action == Action::Skills && method == "GET" && self.owner)
+            if (action == Action::Skills && method == "GET")
                 || (action == Action::Model && method == "POST" && target == Some(bot.as_str()))
             {
                 return Ok(());
             }
             return Err(error(403, "此委托只可访问本人的金融助手"));
-        }
-        if !self.owner {
-            return Err(error(403, "无权管理助手"));
         }
         Ok(())
     }
@@ -208,9 +208,9 @@ impl Phase {
         match self {
             Self::References => "reference_versions",
             Self::Versions => "attachments",
-            Self::Attachments => "messages",
-            Self::Messages => "tasks",
-            Self::Tasks => "memories",
+            Self::Attachments => "tasks",
+            Self::Tasks => "messages",
+            Self::Messages => "memories",
             Self::Memories => "archives",
             Self::Archives => "sessions",
             Self::Sessions => "finish",
@@ -253,6 +253,8 @@ pub enum CleanupOwner {
     D26,
     D27,
 }
+/// A later foreign key may require revisiting a completed phase. All pages
+/// must be idempotent from an empty cursor as well as after a committed page.
 pub trait Cleaner<W>: Send + Sync {
     fn clean<'a>(&'a self, tx: &'a mut W, page: Cleanup<'a>) -> Pending<'a, Page>;
     /// Check indirect references, external intents and reverse indexes.
@@ -375,6 +377,20 @@ pub struct Cut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finance_binding_never_grants_a_non_owner_access() {
+        let access = Access {
+            owner: false,
+            platform: None,
+            finance_bot: Some("bot".into()),
+        };
+        for (action, method) in [(Action::Model, "POST"), (Action::Skills, "GET")] {
+            assert!(matches!(
+                access.check(action, method, Some("bot")),
+                Err(CoreError::Legacy { status: 403, .. })
+            ));
+        }
+    }
     #[test]
     fn policy_matches_legacy_and_ignores_untrusted_capabilities() {
         let v = policy(&json!({"tools":["device.wake","skill.list","device.wake"]})).unwrap();

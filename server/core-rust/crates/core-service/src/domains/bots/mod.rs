@@ -369,7 +369,15 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             break;
         };
         more |= step == 15;
-        if let Err(error) = tx.clean_bot(&bots.cleaners, &work).await {
+        // A deferred FK can also fail at commit. In either case advance
+        // only from the exact page we claimed, in an independent transaction.
+        let result = async {
+            tx.clean_bot(&bots.cleaners, &work).await?;
+            tx.commit().await?;
+            Ok::<_, CoreError>(())
+        }
+        .await;
+        if let Err(error) = result {
             if error == CoreError::StaleFence {
                 return Err(error);
             }
@@ -380,12 +388,9 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
                 _ => "cleanup failed",
             };
             eprintln!("WARN: bots.lifecycle deferred page ({reason})");
-            drop(tx);
             let mut retry = write().await?;
             retry.retry_cleanup(&work).await?;
             retry.commit().await?;
-        } else {
-            tx.commit().await?;
         }
         tokio::task::yield_now().await;
     }

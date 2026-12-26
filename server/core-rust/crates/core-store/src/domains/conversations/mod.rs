@@ -38,6 +38,8 @@ macro_rules! val {
 }
 
 mod actions;
+#[cfg(feature = "test-support")]
+pub mod fixture;
 mod history;
 mod input;
 mod privacy;
