@@ -1121,6 +1121,12 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
         );
         let mut write = store.write(&ctx, &f).await.expect("write");
         write.lock_workflow().await.expect("lock");
+        assert!(
+            !port
+                .session(&mut write, "owner", 0)
+                .await
+                .expect("stale version")
+        );
         assert!(port.session(&mut write, "owner", 1).await.expect("valid"));
         let mut revoke = store.write(&ctx, &f).await.expect("revoke");
         let update = "UPDATE app.user_sessions SET revoked_at=1 WHERE wid=$1 AND id='owner'";

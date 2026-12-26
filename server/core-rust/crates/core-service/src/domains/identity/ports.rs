@@ -107,7 +107,7 @@ pub struct WorkspaceChanges {
     pub store: PgStore,
     pub context: WorkspaceContext,
     pub devices: Arc<Gateway>,
-    pub connectors: Arc<dyn Runtime<PgWrite, core_store::postgres::PgRead>>,
+    pub connectors: Arc<dyn Runtime<PgWrite>>,
     pub downstream: Arc<dyn IdentityChanges>,
 }
 impl IdentityChanges for WorkspaceChanges {
