@@ -1,4 +1,5 @@
 use super::*;
+use crate::http;
 use uuid::Uuid;
 #[tokio::test(start_paused = true)]
 async fn pending_and_active_permits() {
@@ -98,6 +99,7 @@ struct Mock {
     wid: Uuid,
     cancel: CancellationToken,
     received: AtomicUsize,
+    started: mpsc::UnboundedSender<CancellationToken>,
 }
 impl GrantVerifier for Mock {
     async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
@@ -169,6 +171,11 @@ impl Provider for Mock {
         events: mpsc::Sender<Event>,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
+            // Observe the provider lifetime independently from both the
+            // WebSocket close frame and the outbox's final transaction.
+            let stopped = CancellationToken::new();
+            self.started.send(stopped.clone()).unwrap();
+            let _end = stopped.drop_guard();
             emit(&events, Event::Ready).await?;
             while let Some(action) = input.recv().await {
                 match action {
@@ -204,101 +211,198 @@ impl Provider for Mock {
 }
 type Client =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-async fn receive(ws: &mut Client) -> Value {
-    let msg = timeout(Duration::from_secs(5), ws.next())
+const FRAME_WAIT: Duration = Duration::from_secs(5);
+async fn frame(ws: &mut Client, stage: &str) -> Wire {
+    let start = Instant::now();
+    let frame = timeout(FRAME_WAIT, ws.next())
         .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+        .unwrap_or_else(|_| panic!("timed out waiting for {stage} after {:?}", start.elapsed()))
+        .unwrap_or_else(|| panic!("EOF before {stage}"))
+        .unwrap_or_else(|_| panic!("socket failed before {stage}"));
+    eprintln!("D05 {stage} {:?}", start.elapsed());
+    frame
+}
+async fn receive(ws: &mut Client, stage: &str) -> Value {
+    let msg = frame(ws, stage).await;
+    serde_json::from_str(msg.to_text().unwrap())
+        .unwrap_or_else(|_| panic!("expected JSON for {stage}"))
+}
+async fn ready(
+    ws: &mut Client,
+    started: &mut mpsc::UnboundedReceiver<CancellationToken>,
+    stage: &str,
+) -> CancellationToken {
+    // Both observations share one deadline. A slow begin() is distinguishable
+    // from a notification lost after the provider began.
+    let at = Instant::now();
+    let deadline = at + FRAME_WAIT;
+    let stopped = timeout_at(deadline, started.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{stage} timed out before provider startup"))
+        .expect("provider probe closed");
+    let startup = at.elapsed();
+    let value = timeout_at(deadline, receive(ws, stage))
+        .await
+        .unwrap_or_else(|_| panic!("{stage} timed out after provider started in {startup:?}"));
+    assert_eq!(value, json!({"type":"ready"}), "{stage}");
+    eprintln!("D05 {stage} startup {startup:?}");
+    stopped
+}
+async fn closed(ws: &mut Client, stage: &str) {
+    assert!(matches!(frame(ws, stage).await, Wire::Close(_)), "{stage}");
 }
 #[tokio::test]
 async fn isolated_stream_does_not_replay_after_disconnect() {
-    async fn run(db: Database) {
-        let store = db.store().await;
-        let (ctx, _) = core_store::test_support::workspace(db.wid, 1);
-        let f = ctx
-            .claim(&store, &core_store::postgres::fixture::call())
+    isolated(|db| run_streams(db, false)).await
+}
+
+#[tokio::test]
+async fn isolated_stream_shutdown_while_database_busy() {
+    isolated(|db| run_streams(db, true)).await
+}
+
+async fn run_streams(db: Database, busy: bool) {
+    let store = if busy {
+        db.single_store().await
+    } else {
+        db.store().await
+    };
+    let (ctx, _) = core_store::test_support::workspace(db.wid, 1);
+    let f = ctx
+        .claim(&store, &core_store::postgres::fixture::call())
+        .await
+        .unwrap();
+    db.seed(
+        &store,
+        &ctx,
+        &f,
+        "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+    )
+    .await;
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let mock = Arc::new(Mock {
+        started,
+        wid: db.wid,
+        cancel: CancellationToken::new(),
+        received: AtomicUsize::new(0),
+    });
+    let stop = CancellationToken::new();
+    let service = Dictation {
+        permits: Permits::default(),
+        account_workspaces: true,
+        access: mock.clone(),
+        provider: Some(mock.clone()),
+    };
+    let app = AppState::new(
+        stop.clone(),
+        http::Config {
+            core_id: "public".into(),
+            now: std::time::SystemTime::now,
+        },
+        store,
+        mock.clone(),
+    )
+    .with_service(service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}{}", listener.local_addr().unwrap(), PATH);
+    let server = tokio::spawn(http::serve(
+        listener,
+        http::router(&[ROUTES], app),
+        stop.clone(),
+    ));
+    let connect = || tokio_tungstenite::connect_async(&url);
+    let (mut first, _) = connect().await.unwrap();
+    let (mut second, _) = connect().await.unwrap();
+    assert!(
+        matches!(connect().await,Err(tokio_tungstenite::tungstenite::Error::Http(res)) if res.status()==429)
+    );
+    first.send(Wire::text(START)).await.unwrap();
+    let stopped = ready(&mut first, &mut starts, "first ready").await;
+    first.send(Wire::binary(vec![0, 1, 0, 1])).await.unwrap();
+    assert_eq!(receive(&mut first, "first partial").await["final"], false);
+    let held = if busy {
+        Some(db.single.acquire().await.unwrap())
+    } else {
+        None
+    };
+    drop(first);
+    second.send(Wire::text(START)).await.unwrap();
+    let disconnected = async {
+        let at = Instant::now();
+        timeout(FRAME_WAIT, stopped.cancelled())
             .await
-            .unwrap();
-        db.seed(
-            &store,
-            &ctx,
-            &f,
-            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+            .expect("first provider survived disconnect");
+        eprintln!("D05 first disconnect {:?}", at.elapsed());
+    };
+    let finished = if let Some(held) = held {
+        // DB work for both streams is parked. Disconnect must already
+        // have dropped the provider and released its permit.
+        disconnected.await;
+        assert!(starts.is_empty());
+        let (mut pending, _) = connect().await.unwrap();
+        pending.send(Wire::text(START)).await.unwrap();
+        pending.send(Wire::text(CANCEL)).await.unwrap();
+        closed(&mut pending, "cancel while waiting for database").await;
+        assert!(starts.is_empty());
+        drop(held);
+        ready(&mut second, &mut starts, "second ready").await
+    } else {
+        // Retain the original overlap: never wait for disconnect before
+        // observing the second stream's ready frame.
+        tokio::join!(
+            disconnected,
+            ready(&mut second, &mut starts, "second ready")
         )
-        .await;
-        let mock = Arc::new(Mock {
-            wid: db.wid,
-            cancel: CancellationToken::new(),
-            received: AtomicUsize::new(0),
-        });
-        let stop = CancellationToken::new();
-        let service = Dictation {
-            permits: Permits::default(),
-            account_workspaces: true,
-            access: mock.clone(),
-            provider: Some(mock.clone()),
-        };
-        let app = AppState::new(
-            stop.clone(),
-            http::Config {
-                core_id: "public".into(),
-                now: std::time::SystemTime::now,
-            },
-            store,
-            mock.clone(),
-        )
-        .with_service(service);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}{}", listener.local_addr().unwrap(), PATH);
-        let server = tokio::spawn(http::serve(
-            listener,
-            http::router(&[ROUTES], app),
-            stop.clone(),
-        ));
-        let connect = || tokio_tungstenite::connect_async(&url);
-        let (mut first, _) = connect().await.unwrap();
-        let (mut second, _) = connect().await.unwrap();
-        assert!(
-            matches!(connect().await,Err(tokio_tungstenite::tungstenite::Error::Http(res)) if res.status()==429)
-        );
-        first.send(Wire::text(START)).await.unwrap();
-        assert_eq!(receive(&mut first).await, json!({"type":"ready"}));
-        first.send(Wire::binary(vec![0, 1, 0, 1])).await.unwrap();
-        assert_eq!(receive(&mut first).await["final"], false);
-        drop(first);
-        second.send(Wire::text(START)).await.unwrap();
-        assert_eq!(receive(&mut second).await["type"], "ready");
-        second.send(Wire::binary(vec![0, 0])).await.unwrap();
-        assert_eq!(receive(&mut second).await["text"], "临时");
-        second.send(Wire::text(STOP)).await.unwrap();
-        assert_eq!(
-            receive(&mut second).await,
-            json!({"type":"transcript","final":true,"text":"定稿"})
-        );
-        second.next().await;
-        let (mut cancel, _) = connect().await.unwrap();
-        cancel.send(Wire::text(START)).await.unwrap();
-        assert_eq!(receive(&mut cancel).await["type"], "ready");
-        cancel.send(Wire::text(CANCEL)).await.unwrap();
-        assert!(matches!(cancel.next().await, Some(Ok(Wire::Close(_)))));
-        let (mut revoked, _) = connect().await.unwrap();
-        revoked.send(Wire::text(START)).await.unwrap();
-        assert_eq!(receive(&mut revoked).await["type"], "ready");
-        mock.cancel.cancel();
-        assert_eq!(
-            receive(&mut revoked).await,
-            json!({"type":"error","code":"unauthorized"})
-        );
-        revoked.next().await;
+        .1
+    };
+    second.send(Wire::binary(vec![0, 0])).await.unwrap();
+    assert_eq!(receive(&mut second, "second partial").await["text"], "临时");
+    second.send(Wire::text(STOP)).await.unwrap();
+    assert_eq!(
+        receive(&mut second, "final").await,
+        json!({"type":"transcript","final":true,"text":"定稿"})
+    );
+    closed(&mut second, "final close").await;
+    assert!(finished.is_cancelled());
+    let (mut cancel, _) = connect().await.unwrap();
+    cancel.send(Wire::text(START)).await.unwrap();
+    let cancelled = ready(&mut cancel, &mut starts, "cancel ready").await;
+    cancel.send(Wire::text(CANCEL)).await.unwrap();
+    closed(&mut cancel, "cancel close").await;
+    assert!(cancelled.is_cancelled());
+    let (mut revoked, _) = connect().await.unwrap();
+    revoked.send(Wire::text(START)).await.unwrap();
+    let revoked_end = ready(&mut revoked, &mut starts, "revoke ready").await;
+    let held = if busy {
+        Some(db.single.acquire().await.unwrap())
+    } else {
+        None
+    };
+    mock.cancel.cancel();
+    assert_eq!(
+        receive(&mut revoked, "revoke error").await,
+        json!({"type":"error","code":"unauthorized"})
+    );
+    assert!(revoked_end.is_cancelled());
+    // Cancellation in the shared upgrade wrapper used to drop record()
+    // here. The close is independent of PG, but drain must wait for it.
+    if busy {
         stop.cancel();
-        server.await.unwrap().unwrap();
-        assert_eq!(mock.received.load(Ordering::SeqCst), 6);
-        let counts:(i64,i64)=sqlx::query_as("SELECT count(*) FILTER (WHERE state='sent'),count(*) FILTER (WHERE state='unknown') FROM app.outbox WHERE kind LIKE 'dictation.%'").fetch_one(&db.admin).await.unwrap();
-        assert_eq!(counts, (1, 3));
     }
-    isolated(run).await
+    closed(&mut revoked, "revoke close").await;
+    drop(held);
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    assert_eq!(mock.received.load(Ordering::SeqCst), 6);
+    assert!(starts.is_empty());
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(*) FILTER (WHERE state='sent'),
+            count(*) FILTER (WHERE state='unknown') FROM app.outbox WHERE kind LIKE 'dictation.%'",
+    )
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    assert_eq!(counts, (4, 1, 3));
 }
 
 #[tokio::test(start_paused = true)]
