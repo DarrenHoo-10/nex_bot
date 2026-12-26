@@ -292,3 +292,62 @@ async fn error_and_http_failure_still_drain_all_siblings() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn busy_due_jobs_coalesce_wakes_without_resetting_backoff() {
+    const JOBS: &[Job] = &[Job {
+        name: "outbox",
+        owner: crate::OWNER,
+        schedule: Schedule::Due,
+        stop: Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                let probe = run.state.service::<Probe>()?;
+                probe
+                    .events
+                    .send((matches!(run.phase, Phase::Recover), Instant::now()))
+                    .expect("attempt");
+                match probe.count.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(None),
+                    3 => Err(CoreError::Timeout),
+                    _ => Err(CoreError::Busy),
+                }
+            })
+        },
+    }];
+    let (state, _, mut rx) = fixture();
+    let (tx, _) = broadcast::channel(8);
+    let revoked = CancellationToken::new();
+    let mut set = launch(&state, JOBS, &revoked, Some(&tx));
+    let notify = |topic| {
+        tx.send(Notice {
+            wid: WID,
+            topic,
+            cursor: Cursor(1),
+        })
+        .ok()
+        .expect("notice");
+    };
+    assert!(rx.recv().await.expect("recover").0);
+    let (_, start) = rx.recv().await.expect("first");
+    let (_, retry) = rx.recv().await.expect("timer");
+    assert_eq!(retry - start, FIRST_RETRY);
+    for _ in 0..30 {
+        notify("outbox");
+    }
+    let (_, early) = rx.recv().await.expect("one wake");
+    assert_eq!(early - retry, FIRST_RETRY);
+    notify("unrelated");
+    assert!(
+        timeout(Duration::from_millis(600), rx.recv())
+            .await
+            .is_err()
+    );
+    notify("outbox");
+    let (_, woke) = rx.recv().await.expect("wake after cooldown");
+    assert_eq!(woke - early, Duration::from_millis(600));
+    let (_, due) = rx.recv().await.expect("continued backoff");
+    assert_eq!(due - woke, FIRST_RETRY * 8);
+    state.shutdown.cancel();
+    assert!(matches!(set.join_next().await, Some(Ok(Ok(())))));
+}
