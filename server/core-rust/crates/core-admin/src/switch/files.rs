@@ -68,10 +68,39 @@ pub fn json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     }
     serde_json::from_reader(std::io::BufReader::new(f)).map_err(|_| Failure::InvalidConfig)
 }
+/// Own only a fresh UUID path. Never remove a pre-existing directory, nor
+/// the published destination after a rename.
+pub struct Temporary(PathBuf);
+impl Temporary {
+    pub fn dir(parent: &Path) -> Result<Self> {
+        let path = parent.join(Uuid::new_v4().to_string());
+        let builder = &mut fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).map_err(|_| Failure::Disk)?;
+        Ok(Self(path))
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if self.0.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let _ = fs::remove_dir_all(&self.0);
+        } else {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
 pub fn save<T: Serialize>(path: &Path, obj: &T) -> Result<()> {
     let parent = path.parent().ok_or(Failure::Permission)?;
     let temp = parent.join(Uuid::new_v4().to_string());
     let mut f = create(&temp)?;
+    let _cleanup = Temporary(temp.clone());
     serde_json::to_writer(&mut f, obj).map_err(|_| Failure::Disk)?;
     f.flush()
         .and_then(|_| f.sync_all())

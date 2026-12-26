@@ -87,8 +87,32 @@ pub async fn status(pool: &PgPool, s: &State) -> Result<DbStatus> {
         unknown,
     })
 }
-fn pg(_: sqlx::Error) -> Failure {
-    Failure::Postgres
+fn pg(error: sqlx::Error) -> Failure {
+    match error {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
+            Failure::Postgres
+        }
+        sqlx::Error::Database(ref db)
+            if db.code().is_some_and(|code| {
+                code.starts_with("08")
+                    || matches!(
+                        code.as_ref(),
+                        "53100"
+                            | "53200"
+                            | "53300"
+                            | "55P03"
+                            | "57014"
+                            | "57P01"
+                            | "57P02"
+                            | "57P03"
+                            | "58030"
+                    )
+            }) =>
+        {
+            Failure::Postgres
+        }
+        _ => Failure::Stale,
+    }
 }
 
 pub async fn prepare(pool: &PgPool, s: &State, public: bool) -> Result<()> {
@@ -214,17 +238,18 @@ impl Pg {
             }
         }
     }
-    fn export(&self, dir: &Path) -> Result<()> {
+    fn export(&self, dir: &Path, snapshot: &str) -> Result<()> {
+        let bound = format!("--snapshot={snapshot}");
         for (tool, file, args) in [
             (
                 "pg_dump",
                 "core.dump",
-                &["-Fc", "--lock-wait-timeout=2s"][..],
+                &["-Fc", "--lock-wait-timeout=2s", "--no-tablespaces", &bound][..],
             ),
             (
                 "pg_dumpall",
                 "globals.sql",
-                &["--globals-only", "--no-role-passwords"][..],
+                &["--roles-only", "--no-role-passwords"][..],
             ),
         ] {
             let path = dir.join(file);
@@ -250,15 +275,33 @@ impl Pg {
     pub fn dump(&self, base: &Path, kind: &str) -> Result<String> {
         let target = base.join(kind);
         if !target.exists() {
-            let tmp = base.join(Uuid::new_v4().to_string());
-            directory(&tmp)?;
-            self.export(&tmp)?;
+            let stage = Temporary::dir(base)?;
+            let tmp = stage.path();
+            run(async {
+                let mut source = self.source.clone();
+                source.role = self.backup_role.clone();
+                let pool = source.pool().await?;
+                let mut tx = pool.begin().await.map_err(pg)?;
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(pg)?;
+                let id: String = sqlx::query_scalar("SELECT pg_export_snapshot()")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(pg)?;
+                self.export(tmp, &id)?;
+                let counts = restore_check::tables(&mut tx).await?;
+                save(&tmp.join("tables.json"), &counts)?;
+                tx.commit().await.map_err(pg)
+            })?;
             let pair = [
                 hash(&tmp.join("core.dump"))?,
                 hash(&tmp.join("globals.sql"))?,
+                hash(&tmp.join("tables.json"))?,
             ];
             save(&tmp.join("pg.json"), &pair)?;
-            std::fs::rename(&tmp, &target).map_err(|_| Failure::Backup)?;
+            std::fs::rename(tmp, &target).map_err(|_| Failure::Backup)?;
             sync_dir(base)?;
         }
         verify_dump(&target)
@@ -274,27 +317,29 @@ impl Pg {
         }
         let sum = verify_dump(dir)?;
         let stamp = dir.join("restored.json");
-        if stamp.exists() && json::<String>(&stamp)? == sum {
-            return Ok(());
-        }
-        run(async {
+        let (source_id, restore_id, done) = run(async {
             let from = self.source.pool().await?;
             let to = self.restore.pool().await?;
             let id = "SELECT system_identifier FROM pg_control_system()";
             let a: i64 = sqlx::query_scalar(id).fetch_one(&from).await.map_err(pg)?;
             let b: i64 = sqlx::query_scalar(id).fetch_one(&to).await.map_err(pg)?;
             let empty:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM pg_namespace WHERE nspname NOT IN ('public','information_schema') AND nspname NOT LIKE 'pg_%') AND NOT EXISTS(SELECT FROM pg_class WHERE relnamespace='public'::regnamespace) AND inet_server_addr() IS NULL").fetch_one(&to).await.map_err(pg)?;
+            let bound = (sum.clone(), a, b);
+            if a != b && stamp.exists() && json::<(String, i64, i64)>(&stamp)? == bound {
+                return Ok((a, b, true));
+            }
             if a == b || !empty {
                 return Err(Failure::Restore);
             }
-            Ok(())
+            Ok((a, b, false))
         })?;
+        if done {
+            return Ok(());
+        }
         let t = &self.restore;
-        Self::quiet(
-            self.tool(t, &t.role, "psql")?
-                .args(["-X", "-v", "ON_ERROR_STOP=1", "-f"])
-                .arg(dir.join("globals.sql")),
-        )?;
+        let roles =
+            std::fs::read_to_string(dir.join("globals.sql")).map_err(|_| Failure::Restore)?;
+        run(async { restore_check::roles(&t.pool().await?, &t.role, &roles).await })?;
         Self::quiet(
             self.tool(t, &t.role, "pg_restore")?
                 .args(["--exit-on-error", "--single-transaction", "-d", &t.database])
@@ -303,18 +348,31 @@ impl Pg {
         run(async {
             let db = t.pool().await?;
             let ok:bool=sqlx::query_scalar("SELECT to_regclass('control.authority') IS NOT NULL AND to_regclass('app.tasks') IS NOT NULL AND NOT EXISTS(SELECT FROM pg_index WHERE NOT indisvalid)").fetch_one(&db).await.map_err(pg)?;
-            if ok { Ok(()) } else { Err(Failure::Restore) }
+            if !ok {
+                return Err(Failure::Restore);
+            }
+            let mut tx = db.begin().await.map_err(pg)?;
+            let expected: restore_check::Tables = json(&dir.join("tables.json"))?;
+            if restore_check::tables(&mut tx).await? != expected {
+                return Err(Failure::Restore);
+            }
+            // Rebind source OIDs exclusively inside the disposable target.
+            sqlx::query("UPDATE control.principal p SET role_oid=r.oid FROM pg_roles r WHERE p.login=r.rolname")
+                .execute(&mut *tx).await.map_err(pg)?;
+            tx.commit().await.map_err(pg)?;
+            restore_check::isolation(&db).await
         })?;
-        save(&stamp, &sum)
+        save(&stamp, &(sum, source_id, restore_id))
     }
 }
 pub fn verify_dump(target: &Path) -> Result<String> {
     private(target, true)?;
-    let pair: [String; 2] = json(&target.join("pg.json"))?;
+    let pair: [String; 3] = json(&target.join("pg.json"))?;
     if pair
         != [
             hash(&target.join("core.dump"))?,
             hash(&target.join("globals.sql"))?,
+            hash(&target.join("tables.json"))?,
         ]
     {
         return Err(Failure::Backup);

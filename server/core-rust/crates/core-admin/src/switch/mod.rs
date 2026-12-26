@@ -9,6 +9,7 @@ mod evidence;
 mod files;
 mod journal;
 pub mod postgres;
+mod restore_check;
 pub mod returning;
 pub use engine::*;
 pub use evidence::*;

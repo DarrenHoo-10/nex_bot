@@ -15,6 +15,8 @@ fn open(path: &Path, write: bool) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
     let db = Connection::open_with_flags(path, flags).map_err(|_| Failure::Journal)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|_| Failure::Journal)?;
     let settings = if write {
         "PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA journal_mode=DELETE;"
     } else {
