@@ -19,6 +19,15 @@ impl organizer::Sources<PgWrite> for Fake {
             }))
         })
     }
+    fn current<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        bot: &'a str,
+        s: &'a Source,
+        digest: &'a str,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move { Ok(bot == "b" && s.version == 7 && digest.len() == 64) })
+    }
     fn apply<'a>(
         &'a self,
         tx: &'a mut PgWrite,

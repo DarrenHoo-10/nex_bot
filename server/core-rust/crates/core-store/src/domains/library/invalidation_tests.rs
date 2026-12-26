@@ -150,7 +150,13 @@ async fn verify(tx: &mut PgWrite, op: &str, prefix: &str, n: i64) {
     .fetch_one(tx.connection())
     .await
     .unwrap();
-    let kept = 10002 - doc_count - i64::from(!note) - i64::from(op == "move");
+    // Moving a page invalidates both complete book caches, including
+    // references to sibling documents.
+    let kept = if op == "move" {
+        0
+    } else {
+        10002 - doc_count - i64::from(!note)
+    };
     assert_eq!(
         (reading, results, refs, receipts),
         (10000 - gone, kept, kept, 10002),
@@ -314,13 +320,16 @@ async fn nested_d27_chunk_cleanup_preserves_chapter_keys_for_source_withdrawal()
               source_json,status,created_at,updated_at,version,book_id,summary,access_level)
               SELECT app.current_wid(),k,'personal','local-owner','workspace','title',k,repeat('a',64),
               '{}','active',1,1,1,'book','prior','L1'
-              FROM unnest(ARRAY['keep','one','two']) k;
+              FROM unnest(ARRAY['keep','one','two','hard','archive']) k;
             INSERT INTO app.document_chunks SELECT wid,id,0,'',1,1,'body','h',1 FROM app.memory_documents;
             INSERT INTO app.library_page_catalog SELECT wid,id,book_id,scope,version,
               jsonb_build_object('chapters',jsonb_build_array(jsonb_build_object('id','prev:'||id))) FROM app.memory_documents;
             INSERT INTO app.library_reading(wid,chapter_id,book_id,saved)
               SELECT wid,'prev:'||id,book_id,true FROM app.memory_documents;
-            UPDATE app.memory_documents SET status='deleted' WHERE id<>'keep';
+            DELETE FROM app.memory_documents WHERE id='hard';
+            UPDATE app.memory_documents SET status='deleted' WHERE id='one';
+            UPDATE app.memory_documents SET status=CASE WHEN id='two' THEN 'deleted' ELSE 'archived' END
+              WHERE id IN ('two','archive');
         ").await;
         let counts:(i64,i64,i64,String)=sqlx::query_as(
             "SELECT (SELECT count(*) FROM app.library_page_catalog),
@@ -331,5 +340,74 @@ async fn nested_d27_chunk_cleanup_preserves_chapter_keys_for_source_withdrawal()
         let left:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_page_catalog")
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(left,0);
+    }).await;
+}
+
+#[tokio::test]
+async fn title_before_body_withdrawal_cannot_preserve_an_old_summary() {
+    isolated(|db|async move {
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BOOK).await;
+        sqlx::raw_sql(ATTACH).execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,"
+            INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,
+              source_json,status,created_at,updated_at,version,book_id,summary,access_level)
+              SELECT app.current_wid(),k,'personal','local-owner','workspace','title',k,repeat('a',64),
+              '{}','active',1,1,1,'book','prior','L1'
+              FROM unnest(ARRAY['erase','change','fresh']) k;
+            INSERT INTO app.memory_content SELECT wid,id,'original' FROM app.memory_documents;
+            UPDATE app.memory_documents SET title='changed';
+            UPDATE app.memory_documents SET summary='new',content_hash=encode(sha256(convert_to('replacement','UTF8')),'hex') WHERE id='fresh';
+            UPDATE app.memory_content SET content=CASE WHEN document_id='erase' THEN '' ELSE 'replacement' END;
+        ").await;
+        let summaries:Vec<String>=sqlx::query_scalar("SELECT summary FROM app.memory_documents ORDER BY id")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(summaries,["","","new"]);
+    }).await;
+}
+
+#[tokio::test]
+async fn graph_diff_leaves_unchanged_and_unrelated_edges_untouched() {
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"
+            INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+            SELECT app.current_wid(),k,'w','local-owner',k,'test','','workspace','active',1,1,1 FROM unnest(ARRAY['book','other']) k;
+            INSERT INTO app.kb_links SELECT app.current_wid(),'z','x','other','preserved','ref';
+        ").await;
+        let mut book=Book{id:"book".into(),pages:["a","b","c","d"].into_iter().map(|key| Page{
+            id:key.into(),slug:key.into(),title:key.into(),..Default::default()
+        }).collect(),..Default::default()};
+        book.pages[0].content="[[b|old]] [[c]]".into();
+        book.pages[1].content="[[d]]".into();
+        let persist=|book:Book|{
+            let (store,ctx,fence)=(store.clone(),ctx.clone(),fence.clone());
+            async move{
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                tx.library_lock().await.unwrap();
+                tx.library_links(&book).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+        };
+        persist(book.clone()).await;
+        let rows=||sqlx::query_as::<_,(String,String,String)>(
+            "SELECT from_document_id||to_document_id,link_text,xmin::text FROM app.kb_links ORDER BY 1"
+        ).fetch_all(&db.admin);
+        let before=rows().await.unwrap();
+        assert_eq!(before.len(),4);
+        book.pages[0].content="[[b|new]] [[d]]".into();
+        persist(book.clone()).await;
+        let after=rows().await.unwrap();
+        assert_eq!(after.len(),4);
+        assert_eq!(after[0].1,"new");
+        assert_eq!(after[1].0,"ad");
+        assert_eq!(after[2..],before[2..]);
+        persist(book).await;
+        assert_eq!(rows().await.unwrap(),after);
     }).await;
 }

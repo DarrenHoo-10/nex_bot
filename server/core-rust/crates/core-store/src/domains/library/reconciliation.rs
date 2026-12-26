@@ -20,6 +20,41 @@ impl PgWrite {
         }
     }
 
+    pub async fn library_rejected(&mut self, f: &Flight, kind: &str, at: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO app.library_rejections(wid,request_key,started_at,kind,reason,rejected_at)
+            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.context().wid())
+        .bind(&f.key)
+        .bind(f.started)
+        .bind(kind)
+        .bind(if kind == "merge" {
+            "merge_rejected"
+        } else {
+            "invalid_result"
+        })
+        .bind(at)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub async fn library_reject_draft(&mut self, chapter: &str, ticket: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE app.library_drafts SET failures=3,inflight='{}',review_cipher='',next_at=0
+             WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL",
+        )
+        .bind(self.context().wid())
+        .bind(chapter)
+        .bind(ticket)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
     pub async fn library_drop_draft(&mut self, chapter: &str, ticket: Uuid, at: i64) -> Result<()> {
         sqlx::query(
             "UPDATE app.library_drafts SET inflight='{}',review_cipher='',next_at=$4
@@ -261,7 +296,12 @@ impl<M: Send> PgTx<M> {
               UNION ALL SELECT inflight,'regroup',true FROM app.library_sort_wait WHERE wid=$1
               UNION ALL SELECT inflight,CASE WHEN review_cipher='' THEN 'compose' ELSE 'review' END,false
                 FROM app.library_drafts WHERE wid=$1 AND inflight<>'{}'
-             ) r WHERE (f->>'unknown'='true' OR (f->>'started')::bigint<=$2)
+             ) r WHERE (f->>'unknown'='true' OR
+                (coalesce(f->>'confirmed_at',f->>'started')::bigint<=$2 AND
+                 (f->>'external' IS DISTINCT FROM 'true' OR f->>'confirmed_at' IS NOT NULL
+                   OR NOT EXISTS (SELECT FROM app.organizer_requests q
+                     WHERE q.wid=$1 AND q.domain='library' AND q.source_id=f->>'key'
+                     AND q.version=(f->>'started')::bigint AND q.status IN ('waiting','open')))))
              AND ($3::text IS NULL OR f->>'key'=$3) ORDER BY f->>'key'")
             .bind(self.context().wid()).bind(at.saturating_sub(1_800_000)).bind(key)
             .fetch_all(self.connection()).await.map_err(db_error)

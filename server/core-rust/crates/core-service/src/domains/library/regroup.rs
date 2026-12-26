@@ -2,6 +2,17 @@ use super::worker::{dispatch, poll};
 use super::*;
 use core_domain::domains::library::work::{Answer, Flight, PageRef, WRITE_BATCH};
 use core_store::domains::library::PageOutcome;
+fn merge_stamp(book: &Book) -> String {
+    // Page order is presentation state. Compare membership by stable ID.
+    let mut members = book
+        .pages
+        .iter()
+        .map(|p| (&p.id, p.version, &p.slug, &p.access_level))
+        .collect::<Vec<_>>();
+    members.sort_unstable();
+    hash(&json!([book.id, book.version, book.project_key, book.title, members]).to_string())
+}
+
 /// Only imported books that still carry their folder name may be regrouped.
 /// Model requests expose titles and conclusions with transient numbered IDs.
 /// Any new project needs at least two votes from distinct live pages.
@@ -132,11 +143,23 @@ pub(super) async fn regroup(
             v
         })
         .collect::<Vec<_>>();
+    let merge_books = inv
+        .books
+        .iter()
+        .filter(|b| projects::visible(inv, b))
+        .filter(|b| {
+            b.project_key
+                .as_ref()
+                .is_some_and(|key| counts_by_key.contains_key(key))
+        })
+        .map(|b| (b.id.clone(), merge_stamp(b)))
+        .collect::<std::collections::BTreeMap<_, _>>();
     let data = json!({"projects":projects,"items":items});
     let stamp = json!([
         state.since,
         state.cursor,
         state.failures,
+        merge_books,
         pages
             .iter()
             .map(|(p, _, _)| (&p.id, p.version))
@@ -152,6 +175,7 @@ pub(super) async fn regroup(
         ),
         last: done,
         source_hash: hash(&bot),
+        merge_books: merge_books.clone(),
         pages: pages
             .iter()
             .map(|(p, key, loose)| PageRef {
@@ -163,7 +187,7 @@ pub(super) async fn regroup(
     };
     let response = if flight.key.is_empty() {
         flight = current();
-        dispatch(tx, w, &bot, &data, &stamp, &mut flight, "items").await?
+        dispatch(tx, w, &bot, &data, &stamp, &mut flight).await?
     } else {
         let result = poll(tx, w, &mut flight).await?;
         match result {
@@ -177,14 +201,14 @@ pub(super) async fn regroup(
                 return Ok(true);
             }
             Answer::Ready(ref v) if v["items"].is_array() => result,
-            _ if flight.external && flight.result_hash.is_empty() => {
+            Answer::Failed if flight.external && flight.result_hash.is_empty() => {
                 let previous = flight;
                 flight = current();
                 flight.range_key = previous.range_key;
                 flight.end = previous.end;
                 flight.last = previous.last;
                 flight.external = false;
-                dispatch(tx, w, &bot, &data, &stamp, &mut flight, "items").await?
+                dispatch(tx, w, &bot, &data, &stamp, &mut flight).await?
             }
             _ => result,
         }
@@ -200,6 +224,15 @@ pub(super) async fn regroup(
             flight.park();
             tx.library_defer_sort(&mut flight, at).await?;
             return Ok(false);
+        }
+        Answer::Ready(_) if flight.external => {
+            tx.library_rejected(&flight, "regroup", at).await?;
+            tx.library_finish_sort(&flight, at).await?;
+            return Ok(true);
+        }
+        Answer::Dropped => {
+            tx.library_finish_sort(&flight, at).await?;
+            return Ok(true);
         }
         _ if !flight.range_key.is_empty() => {
             tx.library_finish_sort(&flight, at).await?;
@@ -218,6 +251,7 @@ pub(super) async fn regroup(
         tx.library_defer_sort(&mut flight, at).await?;
         return Ok(false);
     }
+    flight.confirm(at);
     flight.result_hash = digest;
     // Preserve the numbered items across edits, reordering and prior batches.
     // Ignore moved, deleted and manually changed pages rather than renumbering.
@@ -247,6 +281,23 @@ pub(super) async fn regroup(
             })
         })
         .collect::<Vec<_>>();
+    let unchanged = |key: &str| {
+        projects::existing(inv, key).is_some_and(|book| {
+            merge_books
+                .get(&book.id)
+                .is_some_and(|now| flight.merge_books.get(&book.id) == Some(now))
+        })
+    };
+    // Do not recompute the pair from a changed catalog after a partial
+    // merge. Preserve committed pages and hold only this receipt for review.
+    if let Some((from, to, _)) = &flight.merge {
+        if !unchanged(from) || !unchanged(to) {
+            flight.park();
+            tx.library_defer_sort(&mut flight, at).await?;
+            return Ok(false);
+        }
+        return apply_merge(tx, svc, inv, &mut flight, at).await;
+    }
     let mut named = HashMap::new();
     for group in array(&reply["projects"])
         .iter()
@@ -268,6 +319,9 @@ pub(super) async fn regroup(
             })
             .cloned()
             .collect::<Vec<_>>();
+        if keys.iter().any(|key| !unchanged(string(key))) {
+            continue;
+        }
         let Some((first, others)) =
             projects::copies_to_merge(inv, &keys, state.since, &counts_by_key)
         else {
@@ -282,21 +336,8 @@ pub(super) async fn regroup(
             {
                 continue;
             }
-            if let Some((from, to, _)) = &flight.merge
-                && (from != other || to != first)
-            {
-                continue;
-            }
-            let from = other.to_owned();
-            let to = first.to_owned();
-            flight.merge.get_or_insert_with(|| (from, to, vec![]));
-            if !merge_step(tx, svc, inv, &mut flight, at).await? {
-                flight.retry_later(at);
-                tx.library_defer_sort(&mut flight, at).await?;
-                return Ok(false);
-            }
-            tx.library_save_flight(None, &flight).await?;
-            return Ok(true);
+            flight.merge = Some((other.to_owned(), first.to_owned(), vec![]));
+            return apply_merge(tx, svc, inv, &mut flight, at).await;
         }
         let plain = projects::plain_name(name);
         if plain.is_empty() || plain == "日常" || !safe(name) || units(name) > 24 {
@@ -329,11 +370,13 @@ pub(super) async fn regroup(
                 tx.library_save_flight(None, &flight).await?;
                 return Ok(true);
             }
+            let first = first.to_owned();
+            tx.library_load_project(&*svc.memory, inv, &first).await?;
             tx.library_memory(
                 inv,
                 &*svc.memory,
                 "project-update",
-                &json!({"key":feed::project(first),"name":name}),
+                &json!({"key":feed::project(&first),"name":name}),
                 at,
             )
             .await?;
@@ -467,6 +510,7 @@ async fn move_folder(
     at: i64,
 ) -> Result<PageOutcome> {
     let mut moved = false;
+    tx.library_load_project(&*svc.memory, inv, folder).await?;
     if let Some(b) = projects::existing(inv, folder) {
         let mut ids = b
             .pages
@@ -549,6 +593,42 @@ async fn move_folder(
     })
 }
 
+async fn apply_merge(
+    tx: &mut PgWrite,
+    svc: &Services,
+    inv: &mut Inventory,
+    flight: &mut Flight,
+    at: i64,
+) -> Result<bool> {
+    let more = match merge_step(tx, svc, inv, flight, at).await {
+        Ok(more) => more,
+        Err(CoreError::Busy | CoreError::Timeout) => false,
+        Err(e @ (CoreError::StaleFence | CoreError::UnknownEffect)) => return Err(e),
+        Err(_) => {
+            // Previously committed pages remain in their new book. The
+            // rejected final operation cannot create an alias or undo record.
+            tx.library_rejected(flight, "merge", at).await?;
+            tx.library_finish_sort(flight, at).await?;
+            return Ok(true);
+        }
+    };
+    if let Some((from, to, _)) = &flight.merge {
+        for key in [from, to] {
+            let book = projects::existing(inv, key).ok_or(CoreError::Conflict)?;
+            flight
+                .merge_books
+                .insert(book.id.clone(), merge_stamp(book));
+        }
+    }
+    if more {
+        tx.library_save_flight(None, flight).await?;
+    } else {
+        flight.retry_later(at);
+        tx.library_defer_sort(flight, at).await?;
+    }
+    Ok(more)
+}
+
 /// Background merges can be sliced. Keep one page in the source until
 /// recording the alias and undo history succeeds in the same item.
 async fn merge_step(
@@ -559,6 +639,8 @@ async fn merge_step(
     at: i64,
 ) -> Result<bool> {
     let (from, to, moved) = flight.merge.as_mut().ok_or(CoreError::Invalid)?;
+    tx.library_load_project(&*svc.memory, inv, from).await?;
+    tx.library_load_project(&*svc.memory, inv, to).await?;
     let mut ids = projects::existing(inv, from)
         .ok_or(CoreError::Conflict)?
         .pages
@@ -580,6 +662,9 @@ async fn merge_step(
             .await?;
         flight.merge_after.clone_from(id);
         attempted += 1;
+        if result == PageOutcome::Rejected {
+            return Err(CoreError::Conflict);
+        }
         if result == PageOutcome::Applied {
             moved.push(id.clone());
             remaining -= 1;

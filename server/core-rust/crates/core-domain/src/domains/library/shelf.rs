@@ -18,6 +18,9 @@ pub(super) static EN: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
 
 #[derive(Default)]
 pub struct Inventory {
+    /// Body-free project headers selected by the read-side organizer plan.
+    /// Only books actually used in a write are materialized.
+    pub unloaded_projects: HashSet<String>,
     pub merged: HashMap<String, Vec<Value>>,
     pub source: Snapshot,
     pub books: Vec<Book>,
@@ -516,7 +519,7 @@ impl Inventory {
             for p in &b.pages {
                 if let Some(meta) = &p.catalog {
                     for c in &meta.chapters {
-                        block_ids.insert(string(&c["id"]), array(&c["blocks"]));
+                        block_ids.insert(string(&c["id"]), (&p.id, array(&c["blocks"])));
                     }
                 }
             }
@@ -530,11 +533,11 @@ impl Inventory {
                 if request.get("initialize").is_none() && c["id"] != request["chapterId"] {
                     continue;
                 }
-                let Some(ids) = block_ids.get(string(&c["id"])) else {
+                let Some((document, ids)) = block_ids.get(string(&c["id"])) else {
                     continue;
                 };
                 let blocks = ids.iter().map(|id| json!({"id":id})).collect::<Vec<_>>();
-                chapters.push(json!({"id":c["id"],"revision":c["revision"],"blocks":blocks}));
+                chapters.push(json!({"id":c["id"],"revision":c["revision"],"blocks":blocks,"readingSource":format!("document:{document}")}));
             }
             if !chapters.is_empty() {
                 if let Some(v) = s.views.iter_mut().find(|v| v["book"]["id"] == b["id"]) {

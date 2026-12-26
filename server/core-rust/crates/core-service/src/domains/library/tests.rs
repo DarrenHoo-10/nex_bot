@@ -113,6 +113,10 @@ impl RequestAuth for Auth {
 }
 #[derive(Default)]
 struct IndexFixture {
+    page_rows: usize,
+    page_batches: usize,
+    positions: HashMap<String, usize>,
+    materials: Vec<Value>,
     notes: Vec<Value>,
     embedded: Vec<String>,
     match_text: Option<String>,
@@ -120,6 +124,7 @@ struct IndexFixture {
     change_on_embed: Option<fn(&mut Vec<Value>)>,
     page_locks: Option<Uuid>,
     blocked_moves: std::collections::HashSet<String>,
+    reject_merge: bool,
 }
 
 #[derive(Default, Clone)]
@@ -154,6 +159,7 @@ impl<T: Send> Sources<T> for Memory {
             for d in &mut s.documents {
                 d.page.content = String::new();
             }
+            s.materials.clear();
             for n in &mut s.notes {
                 n.as_object_mut().unwrap().remove("content");
             }
@@ -191,6 +197,27 @@ impl<T: Send> Sources<T> for Memory {
     }
     fn pages<'a>(&'a self, tx: &'a mut T, ids: &'a [String]) -> Reply<'a, Vec<Document>> {
         Box::pin(async move {
+            {
+                let docs = self.0.lock().unwrap();
+                let mut f = self.6.lock().unwrap();
+                f.page_rows += ids.len();
+                f.page_batches += 1;
+                if !f.positions.is_empty() {
+                    return Ok(ids
+                        .iter()
+                        .filter_map(|id| {
+                            let (book, page) = docs.get(*f.positions.get(id)?)?;
+                            Some(Document {
+                                book_id: Some(book.clone()),
+                                scope: "workspace".into(),
+                                bot_id: None,
+                                bot_name: None,
+                                page: page.clone(),
+                            })
+                        })
+                        .collect());
+                }
+            }
             Ok(self
                 .snapshot(tx)
                 .await?
@@ -260,7 +287,9 @@ impl<T: Send> Sources<T> for Memory {
                     page: p.clone(),
                 })
                 .collect();
+            let materials = self.6.lock().unwrap().materials.clone();
             Ok(Snapshot {
+                materials,
                 workspace: "w".into(),
                 owner_user_id: "local-owner".into(),
                 enabled: true,
@@ -325,6 +354,31 @@ impl MemoryWrite<PgWrite> for Memory {
     fn lock_delete_target<'a>(&'a self, tx: &'a mut PgWrite, _: &'a str, _: bool) -> Reply<'a, ()> {
         // Fixture membership changes use the same workspace workflow lock.
         Box::pin(async move { tx.lock_workflow().await })
+    }
+    fn delete_book_pages<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        book: &'a str,
+        members: &'a [(&'a str, i64)],
+        _: &'a str,
+        _: i64,
+    ) -> Reply<'a, ()> {
+        Box::pin(async move {
+            tx.lock_workflow().await?;
+            let mut docs = self.0.lock().unwrap();
+            let actual = docs
+                .iter()
+                .filter(|(id, _)| id == book)
+                .map(|(_, p)| (p.id.as_str(), p.version))
+                .collect::<HashMap<_, _>>();
+            if actual.len() != members.len()
+                || members.iter().any(|(k, v)| actual.get(k) != Some(v))
+            {
+                return Err(CoreError::Conflict);
+            }
+            docs.retain(|(id, _)| id != book);
+            Ok(())
+        })
     }
     fn automatic_body<'a>(
         &'a self,
@@ -410,6 +464,9 @@ impl MemoryWrite<PgWrite> for Memory {
                     | "project-delete-notes"
                     | "project-unmerge-notes"
             ) {
+                return Err(CoreError::Invalid);
+            }
+            if op == "project-merge-notes" && self.6.lock().unwrap().reject_merge {
                 return Err(CoreError::Invalid);
             }
             self.1.lock().unwrap().push(json!([op, v]));
@@ -725,6 +782,8 @@ async fn library_owner_http_and_conflicting_edits() {
 #[derive(Default, Clone)]
 struct Model {
     saved: Arc<std::sync::Mutex<String>>,
+    offline: Arc<std::sync::atomic::AtomicBool>,
+    invalid: Arc<std::sync::atomic::AtomicBool>,
     second: Arc<std::sync::atomic::AtomicBool>,
     unavailable: Arc<std::sync::atomic::AtomicBool>,
     dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -746,6 +805,12 @@ impl work::Organizer<PgWrite> for Model {
     }
     fn inbox<'a>(&'a self, _: &'a mut PgWrite, r: work::Request<'a>) -> Reply<'a, work::Answer> {
         *self.saved.lock().unwrap() = r.key.into();
+        if self.offline.load(Ordering::SeqCst) {
+            return Box::pin(async { Ok(work::Answer::Failed) });
+        }
+        if self.invalid.load(Ordering::SeqCst) {
+            return Box::pin(async { Ok(work::Answer::Ready(json!({"unexpected":"invalid"}))) });
+        }
         if self.pending.load(Ordering::SeqCst) || r.purpose.starts_with("library-") {
             self.inbox.fetch_add(1, Ordering::SeqCst);
             return Box::pin(async { Ok(work::Answer::Pending) });
@@ -1238,7 +1303,10 @@ async fn pending_turns_survive_restart_and_split_mixed_reply() {
         assert_eq!(cursor().await.unwrap().1,f);
         db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET next_at=0,inflight=jsonb_set(inflight,'{started}','1')").await;
         scheduler(run()).await.unwrap();
-        assert_eq!(cursor().await.unwrap().1["unknown"],true);
+        // The assistant still owns its deadline, even across a restart.
+        let waiting=cursor().await.unwrap().1;
+        assert_eq!(waiting["unknown"],false);
+        assert!(waiting["next_at"].as_i64().unwrap()<i64::MAX);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         assert!(!tx.library_reconciled("other").await.unwrap());
         assert!(tx.library_reconciled(string(&f["key"])).await.unwrap());
@@ -1342,7 +1410,8 @@ async fn ten_thousand_page_organizer_write_lock() {
 
 #[tokio::test]
 async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
-    isolated(|db| async move {
+    for historical_cover in ["", "travel"] {
+        isolated(move |db| async move {
         let ctx = trusted(db.wid, "JOB", "/recovery").await;
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -1359,7 +1428,7 @@ async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
         tx.library_lock().await.unwrap();
         let mut source=m.snapshot(&mut tx).await.unwrap();
         source.owner_user_id="different-owner".into();
-        source.merge_history.insert("src".into(),json!({"name":"src","cover":"","documents":["topic"],"aliases":[]}));
+        source.merge_history.insert("src".into(),json!({"name":"src","cover":historical_cover,"documents":["topic"],"aliases":[]}));
         let inv=tx.library_inventory(source,&cipher).await.unwrap();
         assert_eq!(inv.books.len(),2);
         tx.library_memory(&inv,&m,"project-unmerge",&json!({"key":"src"}),10).await.unwrap();
@@ -1373,6 +1442,7 @@ async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
         let other=m.snapshot(&mut tx).await.unwrap();
         assert!(tx.library_inventory(other,&cipher).await.unwrap().books.is_empty());
     }).await;
+    }
 }
 
 #[path = "reconciliation_tests.rs"]

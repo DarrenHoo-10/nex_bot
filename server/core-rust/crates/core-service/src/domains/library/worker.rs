@@ -268,9 +268,20 @@ pub(super) async fn draft_step(
     w: &Workers,
     c: &shelf::Chapter,
     stamp: &Value,
-    ticket: uuid::Uuid,
-    at: i64,
+    attempt: (uuid::Uuid, i64),
+    model_busy: &mut bool,
 ) -> Result<Option<Option<String>>> {
+    let (ticket, at) = attempt;
+    // Compose and review may use the same chapter slot. A fallback must
+    // claim it in exactly the same way as an initially selected model.
+    let available = !*model_busy;
+    let mut claim_model = || {
+        if !available {
+            return Err(CoreError::RateLimited);
+        }
+        *model_busy = true;
+        Ok(())
+    };
     let bot = string(&c.material["composeBot"]);
     let mut data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
     let (mut saved, mut review) = tx.library_draft_flight(&c.id, ticket).await?;
@@ -320,6 +331,7 @@ pub(super) async fn draft_step(
         } else if f.external {
             delivery(w.0.inbox(tx, req()).await)?
         } else {
+            claim_model()?;
             delivery(w.0.model(tx, req()).await)?
         };
         if matches!(answer, Answer::Dropped) {
@@ -327,12 +339,18 @@ pub(super) async fn draft_step(
             return Ok(None);
         }
         if f.external
-            && !matches!(&answer, Answer::Pending)
-            && !matches!(&answer,Answer::Ready(v) if valid(v))
+            && matches!(&answer,Answer::Ready(v) if !valid(v) || reviewing && v["supported"]!=true)
         {
+            tx.library_rejected(&f, if reviewing { "review" } else { "compose" }, at)
+                .await?;
+            tx.library_reject_draft(&c.id, ticket).await?;
+            return Ok(None);
+        }
+        if f.external && matches!(answer, Answer::Failed | Answer::Unavailable) {
             f.external = false;
             f.started = at;
             f.polls = 0;
+            claim_model()?;
             answer = delivery(w.0.model(tx, req()).await)?;
         }
         match answer {
@@ -355,14 +373,32 @@ pub(super) async fn draft_step(
 async fn compose(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
     let store = r.state.store()?;
-    let mut tx = store.write(&r.context, &r.fence).await?;
-    let inv = svc.write(&mut tx).await?;
-    if !inv.compose || !inv.source.enabled || !tx.library_idle().await? {
+    let mut read = store.read(&r.context).await?;
+    let revision = read.library_job_revision().await?;
+    if !read.library_compose_enabled().await? {
         return Ok(None);
     }
+    // Topic evidence is not part of the header-only catalog. Acquire it
+    // before the short write and keep no unrelated document in the plan.
+    let mut source = svc.reader.snapshot(&mut read).await?;
+    // Wiki chapters have one source each and cannot be composed. Only
+    // multi-source legacy decision documents and topics need material.
+    source.documents.retain(|doc| {
+        doc.book_id.is_none() && doc.page.source["generatedBy"] == "nexagent-decisions"
+    });
+    let inv = read.library_inventory(source, &svc.cipher).await?;
+    if !inv.compose || !inv.source.enabled {
+        return Ok(None);
+    }
+    drop(read);
     let w = r.state.service::<Workers>()?;
-    let at = now(&r.state)?;
     let s = inv.render(&*svc.memory);
+    let mut tx = store.write(&r.context, &r.fence).await?;
+    tx.library_lock().await?;
+    if tx.library_job_revision().await? != revision || !tx.library_idle().await? {
+        return Ok(None);
+    }
+    let at = now(&r.state)?;
     let mut per_bot = HashMap::new();
     let mut model_busy = false;
     let lane = hash("library.drafts");
@@ -380,40 +416,47 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
         if r.stop.is_cancelled() || tx.batch_full() {
             break;
         }
-        last = &c.id;
         let bot = string(&c.material["composeBot"]);
         let organized = w.0.organized(&format!("library:{bot}"));
         let count = per_bot.entry(bot).or_insert(0);
         if organized && *count >= 8 || !organized && model_busy {
-            continue;
+            break;
         }
         let data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
         if prompts::tokens(&data.to_string()) > w.0.window(bot).min(5000) {
+            last = &c.id;
             continue;
         }
         tx.begin_item().await?;
-        let result = tx.library_draft(c, bot, at).await;
-        let (n, ticket) = match tx.end_item(result).await? {
-            Ok(Some(item)) => item,
-            Ok(None) | Err(CoreError::Busy | CoreError::Timeout) => continue,
-            Err(error) => return Err(error),
-        };
-        *count += 1;
-        if !organized {
-            model_busy = tx.library_draft_flight(&c.id, ticket).await?.0.is_none();
+        let result: Result<bool> = async {
+            let Some((n, ticket)) = tx.library_draft(c, bot, at).await? else {
+                return Ok(false);
+            };
+            let stamp = json!([
+                ticket,
+                inv.settings_version,
+                c.fingerprint,
+                c.material["version"],
+                c.material["settingsVersion"],
+                n
+            ]);
+            if let Some(value) =
+                draft_step(&mut tx, &svc, &w, c, &stamp, (ticket, at), &mut model_busy).await?
+            {
+                tx.library_edition(c, n, ticket, value, at).await?;
+            }
+            Ok(true)
         }
-        let stamp = json!([
-            ticket,
-            inv.settings_version,
-            c.fingerprint,
-            c.material["version"],
-            c.material["settingsVersion"],
-            n
-        ]);
-        let Some(value) = draft_step(&mut tx, &svc, &w, c, &stamp, ticket, at).await? else {
-            continue;
-        };
-        tx.library_edition(c, n, ticket, value, at).await?;
+        .await;
+        match tx.end_item(result).await? {
+            Ok(attempted) => *count += usize::from(attempted),
+            // The unclaimed ticket and any provisional changes roll back.
+            // Resume at this chapter on the next turn.
+            Err(CoreError::RateLimited) => break,
+            Err(CoreError::Busy | CoreError::Timeout) => {}
+            Err(error) => return Err(error),
+        }
+        last = &c.id;
     }
     if last != after {
         tx.library_batch_mark(&lane, last, 0).await?;
@@ -432,7 +475,6 @@ pub(super) async fn dispatch(
     data: &Value,
     stamp: &Value,
     f: &mut Flight,
-    field: &str,
 ) -> Result<Answer> {
     let purpose = "nexagent-matters";
     let instruction = prompts::instruction(purpose, data);
@@ -447,10 +489,8 @@ pub(super) async fn dispatch(
     };
     if f.external {
         match delivery(w.0.inbox(tx, request()).await)? {
-            Answer::Pending => return Ok(Answer::Pending),
-            Answer::Dropped => return Ok(Answer::Dropped),
-            Answer::Ready(v) if v[field].is_array() => return Ok(Answer::Ready(v)),
-            _ => f.external = false,
+            Answer::Failed | Answer::Unavailable => f.external = false,
+            other => return Ok(other),
         }
     }
     delivery(w.0.model(tx, request()).await)
@@ -469,30 +509,57 @@ enum Outcome {
     More,
 }
 
+fn matters_next(again: bool) -> Option<Instant> {
+    // A full budget can also mean no row was writable. Never spin.
+    Some(Instant::now() + Duration::from_secs(if again { 5 } else { 30 }))
+}
+
 async fn matters_job(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
     let store = r.state.store()?;
+    let mut read = store.read(&r.context).await?;
+    let revision = read.library_job_revision().await?;
+    let inv = read.library_projects(&*svc.reader).await?;
+    drop(read);
+    matters_write(r, revision, inv).await
+}
+pub(super) async fn matters_write(
+    r: Run,
+    revision: (uuid::Uuid, i64, i64),
+    mut inv: Inventory,
+) -> Result<Option<Instant>> {
+    let store = r.state.store()?;
+    let svc = r.state.service::<Services>()?;
     let w = r.state.service::<Workers>()?;
+    if r.stop.is_cancelled() {
+        return Ok(None);
+    }
     let at = now(&r.state)?;
     let mut tx = store.write(&r.context, &r.fence).await?;
     tx.library_lock().await?;
-    let mut inv = tx.library_projects(&*svc.memory).await?;
+    if tx.library_job_revision().await? != revision {
+        return Ok(matters_next(true));
+    }
     let mut again = tx.library_gc(at).await?;
     if !inv.source.enabled {
         tx.commit().await?;
-        return Ok(next(again));
+        return Ok(matters_next(again));
     }
     if tx.batch_full()
         || super::regroup::regroup(&mut tx, &svc, &w, &mut inv, at).await?
         || tx.batch_full()
     {
         tx.commit().await?;
-        return Ok(next(true));
+        return Ok(matters_next(true));
     }
     let organized = w.0.organized("matters");
     let mut after = String::new();
     let mut queue = vec![];
     loop {
+        if tx.batch_full() || r.stop.is_cancelled() {
+            again = true;
+            break;
+        }
         let folders = w.0.folders(&mut tx, &after, 32).await?;
         if folders.is_empty() {
             break;
@@ -577,7 +644,54 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
         }
     }
     tx.commit().await?;
-    Ok(next(again))
+    Ok(matters_next(again))
+}
+
+/// Use D27's authorized lexical ranking to avoid materializing every
+/// project's bodies for a turn with no repository. Only the three best
+/// candidates per turn can participate in the existing round-robin.
+async fn loose_candidates(
+    tx: &mut PgWrite,
+    svc: &Services,
+    inv: &mut Inventory,
+    batch: &Batch,
+) -> Result<std::collections::HashSet<String>> {
+    let allowed = inv
+        .books
+        .iter()
+        .filter(|b| projects::visible(inv, b))
+        .flat_map(|b| &b.pages)
+        .filter(|p| p.matter.is_some())
+        .map(|p| p.id.clone())
+        .collect::<Vec<_>>();
+    let mut ids = std::collections::HashSet::new();
+    if allowed.is_empty() {
+        return Ok(ids);
+    }
+    for turn in &batch.turns {
+        let query = prompts::turn_query(turn);
+        ids.extend(
+            svc.memory
+                .lexical_pages(tx, &query, &allowed)
+                .await?
+                .into_iter()
+                .take(3),
+        );
+    }
+    for book in &mut inv.books {
+        let Some(project) = book.project_key.as_ref() else {
+            continue;
+        };
+        if !inv.unloaded_projects.contains(project) {
+            continue;
+        }
+        for i in 0..book.pages.len() {
+            if ids.contains(&book.pages[i].id) {
+                tx.library_load_pages(&*svc.memory, book, i..i + 1).await?;
+            }
+        }
+    }
+    Ok(ids)
 }
 
 fn source_hash(bot: &str, batch: &Batch) -> String {
@@ -637,15 +751,19 @@ async fn organize(
         }
     }
     batch.end(c)?;
-    let fallback = flight.external
-        && flight.result_hash.is_empty()
-        && reply
-            .as_ref()
-            .is_some_and(|a| !matches!(a,Answer::Ready(v) if v["pages"].is_array()));
+    let fallback =
+        flight.external && flight.result_hash.is_empty() && matches!(reply, Some(Answer::Failed));
     let result = if let Some(answer) = reply.filter(|_| !fallback) {
         answer
     } else {
         let loose = batch.project.is_empty();
+        let candidates = if loose {
+            Some(loose_candidates(tx, svc, fresh, &batch).await?)
+        } else {
+            tx.library_load_project(&*svc.memory, fresh, &batch.project)
+                .await?;
+            None
+        };
         let all = fresh
             .books
             .iter()
@@ -654,7 +772,9 @@ async fn organize(
                     && (loose || b.project_key.as_deref() == Some(&batch.project))
             })
             .flat_map(|b| &b.pages)
-            .filter(|p| p.matter.is_some())
+            .filter(|p| {
+                p.matter.is_some() && candidates.as_ref().is_none_or(|ids| ids.contains(&p.id))
+            })
             .collect::<Vec<_>>();
         let mut related = prompts::related(&all, &batch.turns, &*svc.retrieval);
         if loose {
@@ -734,7 +854,7 @@ async fn organize(
                 .collect(),
             ..Default::default()
         };
-        dispatch(tx, w, &c.bot, &data, &stamp, &mut flight, "pages").await?
+        dispatch(tx, w, &c.bot, &data, &stamp, &mut flight).await?
     };
     match result {
         Answer::Pending => {
@@ -753,6 +873,8 @@ async fn organize(
                 tx.library_save_flight(Some(&c.key), &flight).await?;
                 return Ok(Outcome::Waiting(0));
             }
+            tx.library_load_project(&*svc.memory, fresh, &batch.project)
+                .await?;
             let refs = flight
                 .pages
                 .iter()
@@ -765,6 +887,22 @@ async fn organize(
                 .iter()
                 .map(|v| slug(string(&v["slug"]), "item"))
                 .collect::<std::collections::HashSet<_>>();
+            if batch.project.is_empty() {
+                let keys = fresh
+                    .books
+                    .iter()
+                    .filter(|b| projects::visible(fresh, b))
+                    .filter(|b| {
+                        b.pages
+                            .iter()
+                            .any(|p| wanted.contains(&p.slug) && refs.contains_key(p.id.as_str()))
+                    })
+                    .filter_map(|b| b.project_key.clone())
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    tx.library_load_project(&*svc.memory, fresh, &key).await?;
+                }
+            }
             for b in fresh.books.iter().filter(|b| projects::visible(fresh, b)) {
                 let key = b.project_key.as_deref().unwrap();
                 for p in b
@@ -792,6 +930,7 @@ async fn organize(
                     });
                 }
             }
+            flight.confirm(at);
             flight.result_hash = digest;
             if flight.offset < changes.len() {
                 tx.library_save_flight(Some(&c.key), &flight).await?;
@@ -812,6 +951,16 @@ async fn organize(
             flight.park();
             tx.library_save_flight(Some(&c.key), &flight).await?;
             Ok(Outcome::Waiting(0))
+        }
+        Answer::Ready(_) if flight.external => {
+            tx.library_rejected(&flight, "matters", at).await?;
+            tx.library_progress(c, flight.end, at, false, Some("助手整理结果无效".into()))
+                .await?;
+            Ok(Outcome::Idle)
+        }
+        Answer::Dropped => {
+            tx.library_drop_flight(&c.key, &flight, at).await?;
+            Ok(Outcome::Idle)
         }
         _ => {
             tx.library_progress(c, flight.end, at, true, None).await?;

@@ -126,6 +126,17 @@ pub trait Sources<T>: Send + Sync {
         source: &'a Source,
     ) -> Pending<'a, Option<Material>>;
 
+    /// Check the live owner, selection, source revision, visibility and
+    /// forgetting journal against the enqueue digest. This is a lightweight
+    /// metadata check. Never load bodies or rebuild the prompt here.
+    fn current<'a>(
+        &'a self,
+        tx: &'a mut T,
+        bot: &'a str,
+        source: &'a Source,
+        digest: &'a str,
+    ) -> Pending<'a, bool>;
+
     /// Recheck domain invariants and apply the business changes in tx.
     /// For work exceeding the write budget, save a validated business draft
     /// in the owning domain under its forgetting policy. Never retain the raw

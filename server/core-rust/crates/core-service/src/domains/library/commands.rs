@@ -156,10 +156,11 @@ impl<'a> CommandRequest<'a> {
                 live,
                 call,
             } => {
+                let prior = tx.cli_accept_command(request, self.receipt).await?;
                 call.check()?;
                 tx.cli_environment_link(self.device(ctx)?, live.socket)
                     .await?;
-                tx.cli_accept_command(request, self.receipt).await
+                Ok(prior)
             }
             #[cfg(test)]
             Binding::Fixture { event, prior } => {
@@ -346,6 +347,16 @@ impl Commands {
         if let Some(prior) = req.accept(ctx, &mut tx).await? {
             // Release the writer, including its workflow lock, before replay.
             drop(tx);
+            // A concurrent D24 deletion may have won the receipt while
+            // this request waited for the workflow lock.
+            if command == "delete" && matches!(req.binding, Binding::D24 { .. }) {
+                return Ok(CommandReply {
+                    ok: true,
+                    text: Some("已完成".into()),
+                    data: Value::Null,
+                    error: None,
+                });
+            }
             return self
                 .replay(
                     state,

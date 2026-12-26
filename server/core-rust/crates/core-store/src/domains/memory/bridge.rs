@@ -383,6 +383,16 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
     fn lock_delete_target<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: bool) -> Reply<'a, ()> {
         Box::pin(async { Err(core_domain::CoreError::MissingService) })
     }
+    fn delete_book_pages<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a [(&'a str, i64)],
+        _: &'a str,
+        _: i64,
+    ) -> Reply<'a, ()> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
     fn automatic_body<'a>(
         &'a self,
         _: &'a mut PgWrite,
