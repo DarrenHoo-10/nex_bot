@@ -2,6 +2,10 @@ use super::*;
 use crate::postgres::Decision;
 use std::time::Duration;
 
+#[cfg(all(test, feature = "test-support"))]
+mod plans;
+mod queries;
+
 // Materialize the limited page once. An IN-subquery with row locks
 // can be rescanned during deletion, defeating the 64-row page boundary.
 pub(super) const DISCARD_OLD_PREVIEWS: &str = "DELETE FROM app.bot_previews
@@ -148,19 +152,11 @@ impl PgWrite {
         ) DELETE FROM app.bot_object_reservations r USING proved p WHERE r.wid=app.current_wid() AND r.token=p.token")
           .bind(KIND).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         // Reconciliation may have confirmed an earlier unknown send.
-        let done = sqlx::query_scalar::<_, i64>("WITH settled AS (
-              SELECT c.token FROM app.bot_object_cleanup c JOIN app.outbox x ON (c.wid,c.effect_key)=(x.wid,x.effect_key)
-              WHERE c.wid=app.current_wid() AND x.state IN ('sent','cancelled') LIMIT 64 FOR UPDATE OF c SKIP LOCKED
-            ), removed AS (
-              DELETE FROM app.bot_object_cleanup c USING settled s WHERE c.wid=app.current_wid() AND c.token=s.token
-              RETURNING c.wid,c.token,c.operation_id,c.object_key
-            ), released AS (
-              DELETE FROM app.bot_object_reservations v USING removed r WHERE (v.wid,v.token)=(r.wid,r.token)
-            ), forgotten AS (
-              DELETE FROM app.bot_lifecycle_objects o USING removed r
-              WHERE (o.wid,o.object_key)=(r.wid,r.object_key)
-            ) SELECT count(*) FROM removed")
-            .fetch_one(self.connection()).await.map_err(db_error)?;
+        let done = sqlx::query_scalar::<_, i64>(queries::SETTLED)
+            .bind(KIND)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
         // Isolate individual imported keys, including database errors during enqueue.
         let todo = sqlx::query_as::<_, (String, String)>(
             "SELECT operation_id,object_key FROM app.bot_lifecycle_objects
@@ -207,17 +203,12 @@ impl PgWrite {
         // A different token may refer to the same immutable object. Skip
         // that key without starving later work for other bots or avatars.
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Internal)?;
-        let row=sqlx::query_as::<_, (String,Uuid,String)>("WITH due AS (
-            SELECT x.wid,x.effect_key FROM app.outbox x JOIN app.bot_object_cleanup c USING(wid,effect_key)
-            WHERE x.wid=app.current_wid() AND x.kind=$1 AND x.state='ready' AND (x.due_at<=clock_timestamp() OR c.check_at='-infinity')
-              AND c.check_at<=clock_timestamp() AND NOT EXISTS (
-                SELECT FROM app.bot_object_reservations r WHERE r.wid=c.wid AND r.object_key=c.object_key AND r.token<>c.token)
-            ORDER BY x.due_at,x.effect_key LIMIT 1 FOR UPDATE OF x SKIP LOCKED)
-            UPDATE app.outbox x SET state='claimed',attempt_id=gen_random_uuid(),claim_epoch=$2,
-                claim_until=clock_timestamp()+interval '15 seconds'
-            FROM due WHERE (x.wid,x.effect_key)=(due.wid,due.effect_key)
-            RETURNING x.effect_key,x.attempt_id,x.payload_ref")
-            .bind(KIND).bind(epoch).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let row = sqlx::query_as::<_, (String, Uuid, String)>(queries::CLAIM)
+            .bind(KIND)
+            .bind(epoch)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
         row.map(|(key, attempt_id, payload_ref)| {
             Ok(Attempt {
                 key: EffectKey::from_stored(&key)?,
@@ -337,11 +328,10 @@ impl PgWrite {
     /// Mark a read-only probe due later before going offline. A crash or
     /// transport failure consumes a probe, never another DELETE.
     pub async fn claim_bot_probe(&mut self) -> Result<Option<(ObjectClaim, bool)>> {
-        let row=sqlx::query_as::<_,(String,String,String,Uuid,bool)>("SELECT c.object_key,c.token,c.effect_key,x.attempt_id,c.retry_after<=clock_timestamp()
-            FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
-            WHERE c.wid=app.current_wid() AND x.kind=$1 AND x.state='unknown' AND c.check_at<=clock_timestamp()
-            ORDER BY c.check_at,c.token LIMIT 1 FOR UPDATE OF c SKIP LOCKED")
-            .bind(KIND).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let row = sqlx::query_as::<_, (String, String, String, Uuid, bool)>(queries::PROBE)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
         let Some((key, payload_ref, effect, attempt_id, elapsed)) = row else {
             return Ok(None);
         };
@@ -423,17 +413,11 @@ impl PgWrite {
     }
     pub async fn close_bot_object(&mut self, attempt: Uuid) -> Result<()> {
         self.lock_workflow().await?;
-        let row = sqlx::query_as::<_, (String, String, String)>(
-            "SELECT c.token,c.object_key,x.effect_key
-            FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
-            WHERE c.wid=app.current_wid() AND x.attempt_id=$1 AND x.kind=$2 AND x.state='unknown'
-            FOR UPDATE OF c,x",
-        )
-        .bind(attempt)
-        .bind(KIND)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?;
+        let row = sqlx::query_as::<_, (String, String, String)>(queries::CLOSE)
+            .bind(attempt)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
         let Some((token, key, effect)) = row else {
             return if sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT FROM app.bot_object_closures WHERE wid=app.current_wid()
@@ -478,15 +462,12 @@ impl PgWrite {
     /// Wake even backed-off attempts. The shared outbox forbids failed ->
     /// ready, so replace the terminal intent without erasing its evidence.
     pub async fn recheck_bot_objects(&mut self, op: Option<&str>) -> Result<u64> {
-        let rows = sqlx::query_as::<_,(String,String)>(
-            "SELECT c.token,x.state FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
-            WHERE c.wid=app.current_wid() AND (c.operation_id IS NOT DISTINCT FROM $1 OR EXISTS(
-                SELECT FROM app.bot_lifecycle_objects o WHERE (o.wid,o.object_key)=(c.wid,c.object_key)
-                AND o.operation_id=$1))
-              AND x.kind=$2 AND (x.state='failed' OR (x.state IN ('unknown','ready')
-                  AND (c.check_at IS NULL OR c.check_at>clock_timestamp() OR x.due_at>clock_timestamp() AND c.check_at<>'-infinity')))
-            ORDER BY c.token LIMIT 32 FOR UPDATE OF c,x SKIP LOCKED")
-            .bind(op).bind(KIND).fetch_all(self.connection()).await.map_err(db_error)?;
+        let query = match op {
+            Some(id) => sqlx::query_as(queries::RECHECK_OPERATION).bind(id),
+            None => sqlx::query_as(queries::RECHECK_AVATARS),
+        };
+        let rows: Vec<(String, String)> =
+            query.fetch_all(self.connection()).await.map_err(db_error)?;
         for (token, state) in &rows {
             if state == "failed" {
                 self.replace_delete_intent(token).await?;
@@ -548,15 +529,9 @@ impl PgWrite {
 
 impl crate::postgres::PgRead {
     pub async fn unknown_bot_objects(&mut self) -> Result<Vec<Value>> {
-        sqlx::query_scalar(
-            "SELECT jsonb_build_object('attemptId',x.attempt_id,'requestId',c.operation_id)
-            FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
-            WHERE c.wid=app.current_wid() AND x.kind=$1 AND x.state='unknown'
-            ORDER BY c.token LIMIT 64",
-        )
-        .bind(KIND)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)
+        sqlx::query_scalar(queries::UNKNOWN)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
     }
 }

@@ -1438,6 +1438,50 @@ async fn daily_ticks_only_remove_expired_previews_and_boot_recovery_clears_old_p
 }
 
 #[tokio::test]
+async fn claim_skips_locked_sends_before_falling_back_to_manual_wakes() {
+    use core_store::events::EffectKey;
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let store = state.store().unwrap();
+        for (token, delay) in [("first", -2), ("second", -1), ("woken", 1)] {
+            let key = EffectKey::new("bots.object.delete", token, "objects", 0).unwrap();
+            db.seed(
+                store,
+                &ctx,
+                &fence,
+                &format!(
+                    "
+                INSERT INTO app.bot_object_cleanup(wid,token,object_key,effect_key)
+                VALUES(app.current_wid(),'{token}','{token}','{key}');
+                INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at)
+                VALUES(app.current_wid(),'{key}','bots.object.delete','{token}','ready',
+                    now()+interval '1 hour'*({delay}))",
+                    key = key.as_str()
+                ),
+            )
+            .await;
+        }
+        let mut locked = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT effect_key FROM app.outbox WHERE payload_ref='first' FOR UPDATE")
+            .fetch_one(&mut *locked)
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for expected in ["second", "woken"] {
+            let attempt = tx.claim_bot_object().await.unwrap().unwrap();
+            assert_eq!(attempt.payload_ref, expected);
+        }
+        assert!(tx.claim_bot_object().await.unwrap().is_none());
+        locked.rollback().await.unwrap();
+        assert_eq!(
+            tx.claim_bot_object().await.unwrap().unwrap().payload_ref,
+            "first"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn owner_wakes_failed_and_backed_off_deletes_even_after_many_reference_failures() {
     isolated(|db|async move{
         let (state,ctx,fence,partners)=state(&db).await;
