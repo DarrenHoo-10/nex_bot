@@ -94,6 +94,7 @@ pub struct Writer {
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
     workflow: bool,
+    commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     started: Instant,
     items: Vec<savepoint::Item>,
     busy: u32,
@@ -368,6 +369,7 @@ impl Store for PgStore {
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
             workflow: false,
+            commit_checks: Vec::new(),
             started,
             items: Vec::new(),
             busy: 0,
@@ -384,6 +386,11 @@ impl Store for PgStore {
 impl PgWrite {
     pub fn fence(&self) -> &WriteFence {
         &self.mode.fence
+    }
+    /// Revalidate local authority after all database waits, immediately before
+    /// COMMIT. Checks apply to the whole transaction and must never perform I/O.
+    pub fn check_before_commit(&mut self, check: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
+        self.mode.commit_checks.push(check);
     }
     /// Lossy hints only. Durable work must also be discoverable in the DB.
     pub fn notify_on_commit(&mut self, topic: &'static str) {
