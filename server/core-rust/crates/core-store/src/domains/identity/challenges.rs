@@ -266,6 +266,22 @@ impl PgWrite {
         &mut self,
         recover: bool,
     ) -> Result<Option<(String, Option<String>)>> {
+        self.maintain_identity_until(
+            recover,
+            &tokio_util::sync::CancellationToken::new(),
+            Uuid::new_v4(),
+        )
+        .await
+    }
+    pub async fn maintain_identity_until(
+        &mut self,
+        recover: bool,
+        stop: &tokio_util::sync::CancellationToken,
+        attempt: Uuid,
+    ) -> Result<Option<(String, Option<String>)>> {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
         let w = self.context().wid();
         let at = now();
         sqlx::query("DELETE FROM control.refresh_receipt WHERE wid=$1 AND expires<=$2")
@@ -363,6 +379,9 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
         let sql = "SELECT f.id,s.ciphertext FROM control.identity_effect f
                    LEFT JOIN control.identity_revocations r ON f.kind='logout' AND r.wid=f.wid AND r.session_id=f.ref
                    LEFT JOIN control.identity_secrets s ON f.wid=s.wid AND s.id=CASE WHEN f.kind='logout'
@@ -377,8 +396,12 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         if let Some((id, _)) = &row {
-            sqlx::query("UPDATE control.identity_effect SET state='sending',updated_at=$3,attempts=attempts+1
-                        WHERE wid=$1 AND id=$2").bind(w).bind(id).bind(at)
+            if stop.is_cancelled() {
+                return Ok(None);
+            }
+            sqlx::query("UPDATE control.identity_effect SET state='sending',updated_at=$3,attempts=attempts+1,
+                        dispatch_id=$4,dispatch_result=NULL
+                        WHERE wid=$1 AND id=$2").bind(w).bind(id).bind(at).bind(attempt)
                 .execute(self.connection()).await.map_err(db_error)?;
             if let Some(s) = id.strip_prefix("logout:") {
                 sqlx::query("UPDATE control.identity_revocations SET attempts=attempts+1,next_attempt_at=$3 WHERE wid=$1 AND session_id=$2")

@@ -469,7 +469,12 @@ impl PgWrite {
         &mut self,
     ) -> Result<Option<core_domain::domains::identity::Change>> {
         Ok(self
-            .claim_available_change(&[], &[])
+            .claim_available_change(
+                &[],
+                &[],
+                &tokio_util::sync::CancellationToken::new(),
+                Uuid::new_v4(),
+            )
             .await?
             .map(|(change, _)| change))
     }
@@ -477,7 +482,12 @@ impl PgWrite {
         &mut self,
         unavailable: &[&str],
         unavailable_legacy: &[Uuid],
+        stop: &tokio_util::sync::CancellationToken,
+        attempt: Uuid,
     ) -> Result<Option<(core_domain::domains::identity::Change, Option<Uuid>)>> {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
         let sql = "SELECT f.id,f.kind,f.ref,s.version,c.client_instance_hash,f.legacy_target FROM control.identity_effect f
                    LEFT JOIN control.user_sessions s ON f.wid=s.wid AND s.id=f.ref
                    LEFT JOIN control.client_sessions c ON c.wid=s.wid AND c.session_id=s.id
@@ -512,12 +522,16 @@ impl PgWrite {
         let Some((id, kind, reference, session_version, instance, target)) = row else {
             return Ok(None);
         };
-        let sql = "UPDATE control.identity_effect SET state='sending',updated_at=$3
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
+        let sql = "UPDATE control.identity_effect SET state='sending',updated_at=$3,dispatch_id=$4,dispatch_result=NULL
                    WHERE wid=$1 AND id=$2";
         sqlx::query(sql)
             .bind(self.context().wid())
             .bind(&id)
             .bind(now())
+            .bind(attempt)
             .execute(self.connection())
             .await
             .map_err(db_error)?;

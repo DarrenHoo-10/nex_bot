@@ -250,6 +250,15 @@ impl Gateway {
         self.protected_commit(tx).await
     }
     pub(super) async fn deliver_change(&self, change: &Change, call: &Call) -> Result<()> {
+        // Preflight may await the store. Check stop again at dispatch, then
+        // drain the request with its original deadline and an independent token.
+        let sending = || -> Result<Call> {
+            call.check()?;
+            Ok(Call {
+                deadline: call.deadline,
+                cancel: tokio_util::sync::CancellationToken::new(),
+            })
+        };
         match change.kind.as_str() {
             "legacy_logout" => {
                 let (wid, id, version): (Uuid, String, u64) =
@@ -260,7 +269,7 @@ impl Gateway {
                 self.admit_legacy(wid).await?;
                 self.bindings
                     .legacy
-                    .logout(wid, &Session { id, version }, call)
+                    .logout(wid, &Session { id, version }, &sending()?)
                     .await
             }
             "legacy_hold" => {
@@ -272,13 +281,17 @@ impl Gateway {
                     return Ok(());
                 }
                 self.allow_legacy(wid).await?;
-                self.bindings.legacy.quarantine(wid, id, true, call).await
+                self.bindings
+                    .legacy
+                    .quarantine(wid, id, true, &sending()?)
+                    .await
             }
             "rotation_log" => {
                 let (digest, version): (String, i64) =
                     serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;
                 use core_store::domains::identity::protection::{Action, Protection};
                 let tx = self.write(call).await?;
+                call.check()?;
                 tx.commit_protected(
                     &self.bindings.protection,
                     &change.id,
@@ -287,7 +300,7 @@ impl Gateway {
                 .await?;
                 Ok(())
             }
-            _ => self.bindings.events.deliver(change, call).await,
+            _ => self.bindings.events.deliver(change, &sending()?).await,
         }
     }
 }

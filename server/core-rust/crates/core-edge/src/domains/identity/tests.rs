@@ -152,6 +152,8 @@ struct Counters {
     resume: tokio::sync::Notify,
     status: AtomicUsize,
     logout: AtomicUsize,
+    hold_logout: std::sync::atomic::AtomicBool,
+    logout_started: tokio::sync::Notify,
     logout_response: AtomicUsize,
     registrations: AtomicUsize,
     sms: AtomicUsize,
@@ -293,7 +295,14 @@ async fn fixture_settings(
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             Json(json!({"user":{"userId":id,"displayName":"Login name","isInternal":!stats.public_account.load(SeqCst)}}))
         }))
-        .route("/v1/nexbot/logout",post(|Extension(c):Stats|async move{c.logout.fetch_add(1,SeqCst);(StatusCode::from_u16(c.logout_response.load(SeqCst) as u16).unwrap_or(StatusCode::OK),Json(json!({})))}))
+        .route("/v1/nexbot/logout",post(|Extension(c):Stats|async move{
+            c.logout.fetch_add(1,SeqCst);
+            if c.hold_logout.load(SeqCst) {
+                c.logout_started.notify_one();
+                c.resume.notified().await;
+            }
+            (StatusCode::from_u16(c.logout_response.load(SeqCst) as u16).unwrap_or(StatusCode::OK),Json(json!({})))
+        }))
         .route(provider::DELETE,post(|Extension(c):Stats|async move{
             c.delete_sent.fetch_add(1,SeqCst);
             let status=c.delete.load(SeqCst) as u16;
@@ -1802,13 +1811,14 @@ async fn maintenance_recovers_internal_only_and_bounds_provider_retries() {
         let mut tx = f.g.write(&call()).await.unwrap();
         let (broken, cipher) = tx.maintain_identity(true).await.unwrap().unwrap();
         assert!(cipher.is_none());
-        let outcome = f.g.revoke_pending(&broken, cipher).await;
-        assert!(outcome.is_none());
-        tx.finish_revoke(&broken, outcome).await.unwrap();
-        assert!(
-            f.g.revoke_pending("logout:bad", Some("not a ciphertext".into()))
-                .await
-                .is_none()
+        let stop = CancellationToken::new();
+        let outcome = f.g.revoke_pending(&broken, cipher, &stop).await;
+        assert_eq!(outcome, DispatchOutcome::Revoked(None));
+        tx.finish_revoke(&broken, None).await.unwrap();
+        assert_eq!(
+            f.g.revoke_pending("logout:bad", Some("not a ciphertext".into()), &stop)
+                .await,
+            DispatchOutcome::Revoked(None)
         );
         assert_eq!(
             tx.claim_identity_change().await.unwrap().unwrap().id,

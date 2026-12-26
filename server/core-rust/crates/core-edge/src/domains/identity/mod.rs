@@ -348,17 +348,43 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Arc<Gateway>>()?;
+            if run.stop.is_cancelled() {
+                return Ok(None);
+            }
             g.exchanged.lock().await.retain(|_, e| e.expires > now());
-            let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+            let store = run.state.store()?;
+            let mut tx = store.write(&run.context, &run.fence).await?;
+            if run.stop.is_cancelled() {
+                return Ok(None);
+            }
+            let attempt = Uuid::new_v4();
             let next = tx
-                .maintain_identity(matches!(&run.phase, http::jobs::Phase::Recover))
+                .maintain_identity_until(
+                    matches!(&run.phase, http::jobs::Phase::Recover),
+                    &run.stop,
+                    attempt,
+                )
                 .await?;
+            if run.stop.is_cancelled() {
+                return Ok(None);
+            }
             tx.commit().await?;
             if let Some((id, cipher)) = next {
-                let result = g.revoke_pending(&id, cipher).await;
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.finish_revoke(&id, result).await?;
-                tx.commit().await?;
+                let outcome = g.revoke_pending(&id, cipher, &run.stop).await;
+                store
+                    .register_result(
+                        &run.context,
+                        &run.fence,
+                        &DispatchReceipt {
+                            id: &id,
+                            attempt,
+                            outcome,
+                        },
+                    )
+                    .await?;
+            }
+            if run.stop.is_cancelled() {
+                return Ok(None);
             }
             if let Ok(checks) = run.state.service::<DeletionVerifier>() {
                 let call = Call {
@@ -378,7 +404,15 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
 }];
 
 impl Gateway {
-    async fn revoke_pending(&self, id: &str, cipher: Option<String>) -> Option<bool> {
+    async fn revoke_pending(
+        &self,
+        id: &str,
+        cipher: Option<String>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> DispatchOutcome {
+        if stop.is_cancelled() {
+            return DispatchOutcome::RevocationNotSent;
+        }
         let held = cipher.and_then(|cipher| {
             if id.starts_with("logout:") {
                 self.vault.open::<Upstream>(&cipher).ok().map(Some)
@@ -389,14 +423,17 @@ impl Gateway {
                     .map(|c| c.upstream)
             }
         });
-        match held {
+        if stop.is_cancelled() {
+            return DispatchOutcome::RevocationNotSent;
+        }
+        DispatchOutcome::Revoked(match held {
             Some(Some(s)) => Some(self.provider.revoke(&s).await.is_ok()),
             Some(None) => Some(true),
             None => {
                 eprintln!("WARN: retiring unusable identity revocation");
                 None
             }
-        }
+        })
     }
 }
 async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::Instant>> {
@@ -405,23 +442,39 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
     // defers its own ordered queue, never the entire Node transport.
     let mut unavailable = Vec::new();
     let mut unavailable_legacy = Vec::new();
+    let store = run.state.store()?;
     for _ in 0..32 {
-        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+        if run.stop.is_cancelled() {
+            break;
+        }
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        if run.stop.is_cancelled() {
+            break;
+        }
+        let attempt = Uuid::new_v4();
         let Some((change, target)) = tx
-            .claim_available_change(&unavailable, &unavailable_legacy)
+            .claim_available_change(&unavailable, &unavailable_legacy, &run.stop, attempt)
             .await?
         else {
             break;
         };
+        if run.stop.is_cancelled() {
+            break;
+        }
         tx.commit().await?;
         let call = Call {
             cancel: run.stop.child_token(),
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
         };
-        let result = tokio::time::timeout_at(call.deadline, g.deliver_change(&change, &call)).await;
-        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-        match result.unwrap_or(Err(CoreError::Timeout)) {
-            Ok(()) => tx.finish_identity_effect(&change.id, "done").await?,
+        let result = if run.stop.is_cancelled() {
+            Err(CoreError::Busy)
+        } else {
+            tokio::time::timeout_at(call.deadline, g.deliver_change(&change, &call))
+                .await
+                .unwrap_or(Err(CoreError::Timeout))
+        };
+        let outcome = match result {
+            Ok(()) => DispatchOutcome::Delivered,
             Err(error) => {
                 let rejection = Rejection::from_error(&error);
                 if rejection.is_none() {
@@ -438,10 +491,20 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
                     };
                     unavailable.extend_from_slice(kinds);
                 }
-                tx.retry_change(&change.id, rejection).await?;
+                DispatchOutcome::Retry(rejection)
             }
-        }
-        tx.commit().await?;
+        };
+        store
+            .register_result(
+                &run.context,
+                &run.fence,
+                &DispatchReceipt {
+                    id: &change.id,
+                    attempt,
+                    outcome,
+                },
+            )
+            .await?;
     }
     Ok(None)
 }
