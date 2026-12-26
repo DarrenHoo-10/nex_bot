@@ -141,8 +141,8 @@ async fn ten_thousand_mail_rows_use_run_and_window_index() {
  for batch in 0..20_i32{
  let mut tx=store.write(&ctx,&fence).await.unwrap();
  tx.lock_workflow().await.unwrap();
- sqlx::query("INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,status,created_at)
- SELECT app.current_wid(),'m'||i,'r'||((i-1)%100+1),(i-1)/100+1,'lead','worker:w','message','fixture',$1,'read',i::bigint*60000
+ sqlx::query("INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,status,created_at,payload_json)
+ SELECT app.current_wid(),'m'||i,'r'||((i-1)%100+1),(i-1)/100+1,'lead','worker:w','message','fixture',$1,'read',i::bigint*60000,jsonb_build_object('callRequestId','request-'||i)::text
  FROM generate_series($2::integer,$3::integer) i")
  .bind(&body).bind(batch*500+1).bind(batch*500+500).execute(tx.connection()).await.unwrap();
  tx.commit().await.unwrap();
@@ -160,6 +160,11 @@ async fn ten_thousand_mail_rows_use_run_and_window_index() {
  let scan=quota_index(root).unwrap_or_else(||panic!("expected team_mail_hour in {root}"));
  eprintln!("D23 quota 10000 rows, scan {} index {} matched {} blocks {}",scan["Node Type"],scan["Index Name"],scan["Actual Rows"],root["Shared Hit Blocks"]);
  assert_eq!(scan["Actual Rows"],1);
+ let missing:V=sqlx::query_scalar("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT id FROM app.cli_team_mail
+   WHERE wid=app.current_wid() AND type='message' AND payload_json IS NOT NULL
+   AND payload_json::jsonb ? 'callRequestId' AND payload_json::jsonb->>'callRequestId'='absent'
+   ORDER BY created_at DESC,id DESC LIMIT 1").fetch_one(tx.connection()).await.unwrap();
+ assert!(missing.to_string().contains("team_mail_call"),"{missing}");
  }).await
 }
 #[tokio::test]

@@ -63,7 +63,10 @@ impl PgWrite {
         };
         let m = one!(
             self,
-            "SELECT to_jsonb(m) FROM app.cli_team_mail m JOIN app.cli_team_runs r ON (r.wid,r.id)=(m.wid,m.run_id) WHERE m.wid=app.current_wid() AND m.type=$1 AND m.payload_json::jsonb->>'callRequestId'=$2 AND ((m.sender='lead' AND r.lead_key=$3 AND $4) OR (NOT $4 AND EXISTS(SELECT FROM app.cli_team_workers w WHERE w.wid=m.wid AND w.run_id=m.run_id AND w.session_key=$3 AND m.sender='worker:'||w.id))) ORDER BY m.created_at DESC,m.id DESC LIMIT 1",
+            "SELECT to_jsonb(m) FROM app.cli_team_mail m JOIN app.cli_team_runs r ON (r.wid,r.id)=(m.wid,m.run_id)
+             WHERE m.wid=app.current_wid() AND m.type=$1 AND m.payload_json IS NOT NULL
+             AND m.payload_json::jsonb ? 'callRequestId' AND m.payload_json::jsonb->>'callRequestId'=$2
+             AND ((m.sender='lead' AND r.lead_key=$3 AND $4) OR (NOT $4 AND EXISTS(SELECT FROM app.cli_team_workers w WHERE w.wid=m.wid AND w.run_id=m.run_id AND w.session_key=$3 AND m.sender='worker:'||w.id))) ORDER BY m.created_at DESC,m.id DESC LIMIT 1",
             ty,
             request,
             key,
