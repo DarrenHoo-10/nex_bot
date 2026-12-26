@@ -5,6 +5,8 @@ use crate::{
     test_support::workspace,
 };
 
+mod batches;
+
 fn reply(part: i64) -> Intent<'static> {
     Intent {
         source: "reply:abc",

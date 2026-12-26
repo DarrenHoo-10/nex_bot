@@ -166,6 +166,9 @@ async fn publish(r: Run) -> Next {
         tx.resume_feishu_waiting().await?;
     }
     let more = tx.feishu_waiting(&cfg.vault).await?;
+    // Release retry locks and give new replies a fresh batch budget.
+    tx.commit().await?;
+    let mut tx = write(&r).await?;
     let batch = tx.feishu_publish_batch(&cfg.vault).await?;
     tx.commit().await?;
     due(if more || batch { 0 } else { 5000 })

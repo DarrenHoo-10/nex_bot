@@ -584,6 +584,14 @@ async fn reclaims_real_version_and_deduplicates_business_rejections() {
         .await
         .unwrap();
         assert_eq!(kept, 3);
+        // The occupied actor's event is deduplicated, but its failed binding
+        // must leave the code available to the intended actor.
+        let unused: bool =
+            sqlx::query_scalar("SELECT consumed_at IS NULL FROM control.feishu_account_codes")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert!(unused);
     }
     isolated(scenario).await
 }

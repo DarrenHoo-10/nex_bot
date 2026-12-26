@@ -179,13 +179,18 @@ impl PgWrite {
             if image.quoted && !quote {
                 continue;
             }
+            // Images and their message share one receipt. Retry the durable
+            // inbound message rather than acknowledging a partial set of links.
+            if self.batch_full() {
+                return Err(CoreError::Busy);
+            }
             let file = &image.upload.file;
             if file.bot_id != bot {
                 return Err(CoreError::Conflict);
             }
             let id = file.id.clone();
             let link = format!("[{}](/api/attachments/{id})", file.name);
-            exec!(self, "SAVEPOINT feishu_picture");
+            self.begin_item().await?;
             let saved = self
                 .save_attachment(
                     image.upload,
@@ -194,11 +199,7 @@ impl PgWrite {
                     image.object.as_deref(),
                 )
                 .await;
-            if saved.is_err() {
-                exec!(self, "ROLLBACK TO SAVEPOINT feishu_picture");
-            }
-            exec!(self, "RELEASE SAVEPOINT feishu_picture");
-            match saved {
+            match self.end_item(saved).await? {
                 Ok(_) => {
                     ids.push(id);
                     if image.quoted {

@@ -21,40 +21,43 @@ impl PgWrite {
             seq,
             end
         );
+        let mut reached = seq;
+        let mut complete = rows.len() < 32;
         for row in &rows {
-            exec!(self, "SAVEPOINT feishu_reply");
-            let result = self.queue_reply(row, vault).await;
-            if result.is_err() {
-                exec!(self, "ROLLBACK TO SAVEPOINT feishu_reply");
+            if self.batch_full() {
+                complete = false;
+                break;
             }
-            if result != Ok(None) {
-                let wait = result.ok().flatten();
+            self.begin_item().await?;
+            let result = self.queue_reply(row, vault).await;
+            let at = now();
+            let retry = match self.end_item(result).await? {
+                Ok(None) => None,
+                Ok(Some(part)) => Some(("placeholder", Some(part), i64::MAX)),
+                Err(_) => Some(("error", None, at + 5000)),
+            };
+            if let Some((reason, part, next)) = retry {
                 exec!(
                     self,
                     "INSERT INTO app.feishu_reply_waiting(wid,message_id,created_at,reason,waiting_for,next_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
                     w,
                     value(&row["id"]),
-                    now(),
-                    if wait.is_some() {
-                        "placeholder"
-                    } else {
-                        "error"
-                    },
-                    &wait,
-                    if wait.is_some() {
-                        i64::MAX
-                    } else {
-                        now() + 5000
-                    }
+                    at,
+                    reason,
+                    part,
+                    next
                 );
             }
-            exec!(self, "RELEASE SAVEPOINT feishu_reply");
+            // A failed reply now has its own durable retry. Advance past it,
+            // leaving unvisited messages for the next scan.
+            reached = number(&row["seq"]).ok_or(CoreError::Internal)?;
         }
-        let reached = if rows.len() < 32 {
-            end
-        } else {
-            number(&rows[31]["seq"]).ok_or(CoreError::Internal)?
-        };
+        if complete {
+            // The remaining interval contains no visible replies.
+            reached = end;
+        } else if reached == seq {
+            return Ok(true);
+        }
         exec!(
             self,
             "INSERT INTO app.feishu_reply_cursors AS c(wid,bot_id,seq) VALUES($1,$2,$3) ON CONFLICT(wid,bot_id) DO UPDATE SET seq=GREATEST(excluded.seq,c.seq)",
@@ -78,18 +81,13 @@ impl PgWrite {
         let w = self.context().wid();
         let ids:Vec<String>=sqlx::query_scalar("SELECT message_id FROM app.feishu_reply_waiting WHERE wid=$1 AND next_at<=$2 ORDER BY next_at,created_at,message_id LIMIT 16 FOR UPDATE SKIP LOCKED").bind(w).bind(now()).fetch_all(self.connection()).await.map_err(db_error)?;
         for id in &ids {
-            let row: Option<Value> = opt!(
-                self,
-                "SELECT to_jsonb(m) FROM app.chat_visible m WHERE id=$1",
-                id
-            );
-            exec!(self, "SAVEPOINT feishu_wait");
-            let result = if let Some(row) = row {
-                self.queue_reply(&row, vault).await
-            } else {
-                Ok(None)
-            };
-            match result {
+            if self.batch_full() {
+                // Untouched rows stay due, even on a short page.
+                return Ok(true);
+            }
+            self.begin_item().await?;
+            let result = self.retry_reply(id, vault).await;
+            match self.end_item(result).await? {
                 Ok(None) => {
                     exec!(
                         self,
@@ -109,7 +107,6 @@ impl PgWrite {
                     );
                 }
                 Err(_) => {
-                    exec!(self, "ROLLBACK TO SAVEPOINT feishu_wait");
                     exec!(
                         self,
                         "UPDATE app.feishu_reply_waiting SET failures=failures+1,next_at=CASE WHEN failures>=7 THEN $4 ELSE $3+(5000::bigint << failures) END,reason='error' WHERE wid=$1 AND message_id=$2",
@@ -120,9 +117,19 @@ impl PgWrite {
                     );
                 }
             }
-            exec!(self, "RELEASE SAVEPOINT feishu_wait");
         }
         Ok(ids.len() == 16)
+    }
+    async fn retry_reply(&mut self, id: &str, vault: &VaultKey) -> Result<Option<String>> {
+        let row: Option<Value> = opt!(
+            self,
+            "SELECT to_jsonb(m) FROM app.chat_visible m WHERE id=$1",
+            id
+        );
+        match row {
+            Some(row) => self.queue_reply(&row, vault).await,
+            None => Ok(None),
+        }
     }
     async fn queue_reply(&mut self, row: &Value, vault: &VaultKey) -> Result<Option<String>> {
         let w = self.context().wid();

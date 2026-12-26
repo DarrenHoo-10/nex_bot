@@ -55,28 +55,25 @@ impl PgWrite {
         if tenant.as_ref().is_some_and(|t| t != &x.tenant) {
             return Ok(true);
         }
-        sqlx::query("SAVEPOINT feishu_business")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+        self.begin_item().await?;
         let result = self
             .pin_feishu(x, authorized, primary, observed, (bot, owner))
             .await;
-        let handled = matches!(result, Err(CoreError::Unauthorized | CoreError::Forbidden))
-            || matches!(&result,Err(CoreError::Legacy{message,..}) if matches!(message.as_ref(),"group_already_claimed"|"actor_already_bound"|"binding_required"|"verified_group_membership_required"));
-        if handled {
-            sqlx::query("ROLLBACK TO SAVEPOINT feishu_business")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-        } else {
-            result?;
+        match self.end_item(result).await? {
+            Ok(_) | Err(CoreError::Unauthorized | CoreError::Forbidden) => Ok(true),
+            Err(CoreError::Legacy { message, .. })
+                if matches!(
+                    message.as_ref(),
+                    "group_already_claimed"
+                        | "actor_already_bound"
+                        | "binding_required"
+                        | "verified_group_membership_required"
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
         }
-        sqlx::query("RELEASE SAVEPOINT feishu_business")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(true)
     }
     async fn pin_feishu(
         &mut self,
