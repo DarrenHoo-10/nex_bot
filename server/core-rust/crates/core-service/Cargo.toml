@@ -14,6 +14,7 @@ core-store = { path = "../core-store" }
 core-runner = { path = "../core-runner" }
 axum.workspace = true
 futures-util.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

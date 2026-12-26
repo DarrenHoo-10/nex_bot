@@ -832,3 +832,112 @@ async fn streaming_download_cancels_on_disconnect_and_bytes_keep_length() {
     assert_eq!(response.body().size_hint().exact(), Some(5));
     assert_eq!(response.headers()[header::CONTENT_LENGTH], "5");
 }
+
+#[tokio::test]
+async fn bounded_stream_checks_length_first_and_reports_chunk_overflow() {
+    use futures_util::{StreamExt, stream};
+    async fn upload(input: BoundedBody) -> Result<StatusCode, ApiError> {
+        let mut parts = input.into_stream()?;
+        let mut length = 0;
+        while let Some(chunk) = parts.next().await {
+            length += chunk?.len();
+        }
+        assert_eq!(length, 4);
+        Ok(StatusCode::NO_CONTENT)
+    }
+    let app = fixture(&[Route::new("/stream", Timeout::Upload, || post(upload))
+        .body_limit(4)
+        .public()
+        .errors(errors::cli_attachment)]);
+    let declared = HttpRequest::post("/stream")
+        .header(header::CONTENT_LENGTH, "5")
+        .body(unreadable())
+        .expect("request");
+    assert_eq!(send(&app, declared).await.status(), 413);
+    for (last, status) in [("cd", 204), ("cde", 413)] {
+        let data = Body::from_stream(stream::iter([Ok::<_, io::Error>("ab"), Ok(last)]));
+        let response = send(
+            &app,
+            HttpRequest::post("/stream").body(data).expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        if status == 413 {
+            assert_eq!(
+                body(response).await,
+                json!({"error":"附件不能超过 8 MB","code":"too_large"})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn csrf_accepts_mixed_case_json_with_parameters() {
+    let app = fixture(&[Route::new("/csrf", Timeout::Normal, || {
+        post(|_: LegacyJson<Value>| async { StatusCode::NO_CONTENT })
+    })
+    .public()
+    .csrf(Csrf::Json(""))]);
+    for (mime, status) in [
+        ("Application/JSON", 204),
+        ("APPLICATION/json; charset=UTF-8", 204),
+        ("text/plain", 403),
+    ] {
+        let req = HttpRequest::post("/csrf")
+            .header(header::CONTENT_TYPE, mime)
+            .body(Body::from("{}"))
+            .expect("request");
+        assert_eq!(send(&app, req).await.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn interrupted_http1_download_never_sends_a_successful_chunk_terminator() {
+    use futures_util::{StreamExt, stream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let stop = CancellationToken::new();
+    let app = router(
+        &[&[Route::new("/download", Timeout::Long, || {
+            get(|| async {
+                Body::from_stream(
+                    stream::once(async { Ok::<_, io::Error>("part") }).chain(stream::pending()),
+                )
+            })
+        })
+        .public()]],
+        AppState::locked(stop.clone()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(serve(listener, app, stop.clone()));
+    timeout(Duration::from_secs(5), async {
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("client");
+        client
+            .write_all(b"GET /download HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("request");
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"part\r\n") {
+            let n = client.read_buf(&mut bytes).await.expect("first chunk");
+            assert_ne!(n, 0);
+        }
+        assert!(
+            String::from_utf8_lossy(&bytes)
+                .to_lowercase()
+                .contains("transfer-encoding: chunked")
+        );
+        stop.cancel();
+        if let Err(error) = client.read_to_end(&mut bytes).await {
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ));
+        }
+        assert!(!bytes.ends_with(b"0\r\n\r\n"));
+        server.await.expect("join").expect("drain");
+    })
+    .await
+    .expect("bounded");
+}

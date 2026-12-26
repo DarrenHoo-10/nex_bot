@@ -518,3 +518,75 @@ async fn readme_example_oneshot_and_registered_jobs() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn due_job_only_wakes_on_committed_topic() {
+    use tokio::sync::mpsc;
+    const DUE: &[jobs::Job] = &[jobs::Job {
+        name: "example.due",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Due,
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                if matches!(run.phase, jobs::Phase::Tick) {
+                    run.state
+                        .service::<mpsc::UnboundedSender<()>>()?
+                        .send(())
+                        .expect("tick");
+                }
+                Ok(Some(
+                    tokio::time::Instant::now() + Duration::from_secs(3600),
+                ))
+            })
+        },
+    }];
+    isolated(|db| async move {
+        let ctx = core_store::test_support::workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("lease");
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let (send, mut ticks) = mpsc::unbounded_channel::<()>();
+        let state = AppState::new(
+            CancellationToken::new(),
+            Config {
+                core_id: "fixture".into(),
+                now: SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Auth(db.wid)),
+        )
+        .with_service(send);
+        let mut tasks = jobs::start(&state, &ctx, DUE).expect("jobs");
+        let limit = Duration::from_secs(3);
+        assert_eq!(
+            tokio::time::timeout(limit, ticks.recv())
+                .await
+                .expect("initial"),
+            Some(())
+        );
+        let mut write = store.write(&ctx, &fence).await.expect("begin");
+        write.notify_on_commit("example.due");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), ticks.recv())
+                .await
+                .is_err()
+        );
+        write.commit().await.expect("commit");
+        assert_eq!(
+            tokio::time::timeout(limit, ticks.recv())
+                .await
+                .expect("woken"),
+            Some(())
+        );
+        state.shutdown.cancel();
+        assert!(matches!(tasks.join_next().await, Some(Ok(Ok(())))));
+    })
+    .await;
+}

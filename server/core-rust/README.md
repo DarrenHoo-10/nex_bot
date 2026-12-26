@@ -46,7 +46,11 @@ G 组合根分别创建 `public_state` 和 `internal_state`，**必须注入不�
 
 请求上下文、写权、调用期限、流上下文、请求号统一用 `Required<T>`，缺失时只在服务端记录类型和路由模板。Axum 自带的 `Extension<T>` 会把缺失类型名输出到响应，请在域处理器中使用本文的提取器。WS 升级任务跟踪由 `StreamContext` 内部管理。未经过 `serve()` 的 `router().oneshot()` 也能提取该上下文。缺少真实升级传输时，合法 WS 请求头会得到 426，实际收发用回环连接验证。
 
-各域的任务入口在 `src/domains/job_registry/<模块>.rs`，可直接写 `pub use crate::domains::todos::JOBS;` 引用本域定义。G 和 W 的 `domains::JOB_REGISTRY` 已汇总全部入口。组合根调用 `http::supervise` 时先领取租约，再启动本进程任务。非空注册表须先用 `state.with_service(jobs::Authorization(job_context))` 注入本机可信的 `Principal::Job` 上下文，禁止复用用户会话。任务名在单个进程内唯一，指定所属进程、Every 或 Due、Cancel 或 Drain。先 Recover 再 Tick。Due 每次返回下一唤醒时间。监督器检查写权、停止任务并汇合，任务不得派生无人监管的工作。
+各域的任务入口在 `src/domains/job_registry/<模块>.rs`，可直接写 `pub use crate::domains::todos::JOBS;` 引用本域定义。G 和 W 的 `domains::JOB_REGISTRY` 已汇总全部入口。组合根调用 `http::supervise` 时先领取租约，再启动本进程任务。非空注册表须先用 `state.with_service(jobs::Authorization(job_context))` 注入本机可信的 `Principal::Job` 上下文，禁止复用用户会话。任务名在单个进程内唯一，指定所属进程、Every 或 Due、Cancel 或 Drain。任务不得派生无人监管的工作。
+
+- 同一任务串行执行。只有 `Recover` 成功后才运行 `Tick`。普通错误（含单条发件箱回执的 `StaleFence`）只重试失败阶段。回调 panic 后该任务重新从 `Recover` 开始，其他任务照常运行。退避从 250 毫秒起翻倍，最长 30 秒，成功后重置。每个任务的普通错误和 panic 分别每 30 秒至多记一次，只记录任务名和错误类别，不打印业务文案或 panic 正文。重试仍须查幂等键、回执和 unknown 状态。
+- `Schedule::Due` 每次 Tick 返回 `Some(下一唤醒时间)`。需要提前唤醒时在生产事务中调用 `tx.notify_on_commit("example.due")`，主题须与任务名完全相同。只处理本工作区提交后的通知，通知可合并或丢失，原定时间仍会触发数据库重查。避免使用每次提交都会发送的通用主题 `state` 作为任务名。
+- 写权由进程的租约监督器统一管理。撤销 Permit 会中止正在执行的任务。正常停机时 `Cancel` 直接取消，`Drain(limit)` 在自身期限内收尾，所有任务共享 15 秒排空上限。单项失败不会中断其余任务的收尾。HTTP 服务报错也要等所有任务收尾。G 的任一监听退出会通知另一侧并等待其退出。
 
 ### 读、写、WebSocket 和任务示例
 
@@ -174,8 +178,9 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
 
 - `Route::new(path, timeout, methods)` 默认鉴权，非 GET/HEAD/OPTIONS 还需写权。`.write()` 让读方法也领取写权，`.authenticate_only()` 适用于已鉴权且不在本地写入的代理。`.public()` 明确跳过鉴权，独立声明，禁止混入私有方法。以正文为凭据的公开入口仍须在域内完成校验。
 - `Timeout::Normal` 首响应 90 秒，`Long` 330 秒（给 300 秒上游操作留余量），`Upload` 600 秒。这三类从 `Required<Call>` 取期限。`Stream` 限握手或首响应 90 秒，只注入 `Required<StreamContext>`。SSE 和 WS 循环内每次复验都重新调用 `connection.operation()` 得到 5 秒的 `Call`。停机或流关闭取消挂起操作，SSE 自动结束，WS 发送 Close，15 秒未排空则警告后正常退出。
-- 鉴权和跨站检查先于读体。旧版检查 JSON 类型的写接口显式加 `.csrf(http::Csrf::Json("无效的账号请求"))`，只拒绝跨站的接口用 `.csrf(http::Csrf::SameSite("无效的跨站请求"))`。按原接口填写 403 文案，英文通用错误可传空串。`LegacyJson<T>` 忽略 Content-Type，只接受 JSON 对象，保留 `value` 和 `raw`。Vault 的可选正文用 `VaultJson<T>`，空白按 `{}` 处理。路径和查询使用 `LegacyPath<T>`、`LegacyQuery<T>`。原始正文用 `BoundedBody`，先核对监视器或凭据，再 `body.read().await?`。GitHub 用原始字节验签。
-- `.body_limit(字节数)` 默认 256000，分块和原始流同样受限。`.errors(fn(CoreError) -> Response)` 默认 `http::errors::api`，可传本域函数。处理器用 `Result<Response, ApiError>` 和 `?`，显式响应（含纯文本）原样保留。`CoreError::InputMismatch` 返回 400，`Conflict` 返回 409。`CoreError::Cli { code, message }` 允许设备文案或空串，动态文案用 `.into()`，禁止传入诊断或凭据。JSON 语法错误和非对象走 MalformedBody，合法对象的字段类型或缺失错误走 Invalid，CLI 响应保留 invalid 码。未知长度流随断连、停机和撤权取消，已知长度响应保留正文长度。
+- 鉴权和跨站检查先于读体。旧版检查 JSON 类型的写接口显式加 `.csrf(http::Csrf::Json("无效的账号请求"))`，只拒绝跨站的接口用 `.csrf(http::Csrf::SameSite("无效的跨站请求"))`。按原接口填写 403 文案，英文通用错误可传空串。`LegacyJson<T>` 忽略 Content-Type，只接受 JSON 对象，保留 `value` 和 `raw`。Vault 的可选正文用 `VaultJson<T>`，空白按 `{}` 处理。路径和查询使用 `LegacyPath<T>`、`LegacyQuery<T>`。JSON 类型和 SSE 类型按媒体类型做 ASCII 大小写无关的比较，允许带参数。原始正文用 `BoundedBody`，先核对监视器或凭据，再 `body.read().await?`。GitHub 用原始字节验签。
+- 流式上传可用 `let mut chunks = body.into_stream()?;`，引入 `futures_util::StreamExt`，循环读取 `chunks.next().await`，每块通过 `chunk?` 取得字节并写入暂存目标。创建流时先检查 Content-Length，读每块时仍检查累计大小，超限走该路由的 TooLarge 错误。出错须丢弃暂存内容，完整读完、验证后才确认。
+- `.body_limit(字节数)` 默认 256000，分块和原始流同样受限。`.errors(fn(CoreError) -> Response)` 默认 `http::errors::api`，可传本域函数。处理器用 `Result<Response, ApiError>` 和 `?`，显式响应（含纯文本）原样保留。`CoreError::InputMismatch` 返回 400，`Conflict` 返回 409。`CoreError::Cli { code, message }` 允许设备文案或空串，动态文案用 `.into()`，禁止传入诊断或凭据。JSON 语法错误和非对象走 MalformedBody，合法对象的字段类型或缺失错误走 Invalid，CLI 响应保留 invalid 码。下载、Range、代理流即使带 Content-Length 或精确长度提示也受取消管理，保留原长度头、size_hint 和 trailer。客户端断开取消上游调用。停机和撤权时 SSE 正常结束以便重连，其他流返回连接中断错误，防止客户端把截断内容视为完整下载。
 
 | 旧接口 | 上限（字节） | `http::errors` 中的函数 |
 |---|---:|---|
@@ -209,7 +214,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
 
 锁顺序为公共资源 → authority → 收据键 → 业务行和发件箱 → sync_head。读取用 REPEATABLE READ READ ONLY，写事务设置 2 秒 transaction_timeout。接管、冻结（control.freeze）和改变切换代次先在 authority 取 FOR UPDATE，等旧写事务结束后复核。写者首次登记前直接取 FOR NO KEY UPDATE，稳态持 FOR SHARE，首笔实际变更才登记 first_write_at。租约期限在 control.lease，续约只在 authority 取 KEY SHARE 并更新独立租约行。控制器禁止绕过此顺序直接换代。写权按语句核对，RLS 和 wid 不可变规则保护每行。PgTx 的领域仓库调用 self.connection()，只有最外层 WriteTx::commit 消费事务。
 
-G、W 用 http::supervise 包住服务，配置存储后启动领取一次，5 秒续约，200 毫秒检查墙钟和单调时钟。Busy 可在剩余租期内重试，StaleFence、撤权、墙钟倒退或超过 15 秒不能续约时取消 Permit 并停止任务、SSE、WS，排空后错误退出，由 launchd 换新 boot。validate 是只读检查。已领取的进程在中间件发放本地 fence，实际业务事务仍要验证 PG 写权。
+G、W 用 http::supervise 包住服务，配置存储后启动领取一次，5 秒续约，200 毫秒检查墙钟和单调时钟。单次续约最多等待 2 秒，超时或连接池繁忙在剩余租期内继续重试，每次返回后复查墙钟和单调时钟。续约明确返回 StaleFence 或 Forbidden、撤权、墙钟倒退或超过 15 秒不能续约时取消 Permit 并停止任务、SSE、WS，排空后错误退出，由 launchd 换新 boot。validate 是只读检查。已领取的进程在中间件发放本地 fence，实际业务事务仍要验证 PG 写权。
 
 `append_event` 返回 `Result<()>`，只登记意图，最终游标从 commit().await?.cursor 获取。直接 DML 同样由延迟约束触发器处理。显式事件保持登记顺序，state 每事务最多一条，排在末尾。一次提交的隐私变化共享一个新的 privacy_epoch，撤回自动带上生效后的代次与 state 游标。业务代码不能提前执行 SET CONSTRAINTS 或手动写 sync_head。
 

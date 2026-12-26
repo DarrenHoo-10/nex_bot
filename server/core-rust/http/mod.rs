@@ -147,6 +147,7 @@ pub fn legacy<T: Serialize>(value: LegacyResponse<T>) -> Response {
         // Never return a serialization diagnostic; it can contain user input.
         Err(_) => (StatusCode::BAD_REQUEST, r#"{"error":"请求失败"}"#).into_response(),
     };
+    response.extensions_mut().insert(streams::Buffered);
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -245,6 +246,15 @@ async fn bounded(
     response
 }
 
+fn media_type(headers: &axum::http::HeaderMap, expected: &[u8]) -> bool {
+    headers.get(header::CONTENT_TYPE).is_some_and(|v| {
+        v.as_bytes()
+            .split(|b| *b == b';')
+            .next()
+            .is_some_and(|mime| mime.trim_ascii().eq_ignore_ascii_case(expected))
+    })
+}
+
 async fn dispatch(
     route: Route,
     state: &AppState,
@@ -274,10 +284,7 @@ async fn dispatch(
             .get_all("sec-fetch-site")
             .iter()
             .any(|v| v.as_bytes().eq_ignore_ascii_case(b"cross-site"));
-        let json = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+        let json = media_type(&parts.headers, b"application/json");
         if cross_site || (matches!(policy, Csrf::Json(_)) && !json) {
             let (Csrf::Json(message) | Csrf::SameSite(message)) = policy;
             return Err(CoreError::Legacy {

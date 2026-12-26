@@ -42,6 +42,7 @@ async fn monitor<F: Future<Output = core_domain::Result<()>>>(
     now: impl Fn() -> SystemTime,
     mut renew: impl FnMut() -> F,
 ) {
+    const LEASE: Duration = Duration::from_secs(15);
     let mut monotonic = Instant::now();
     loop {
         // macOS monotonic timers pause during sleep. Check wall time often,
@@ -51,18 +52,20 @@ async fn monitor<F: Future<Output = core_domain::Result<()>>>(
         let Ok(wall) = at.duration_since(last) else {
             return;
         };
-        let elapsed = monotonic.elapsed();
-        if wall.max(elapsed) >= Duration::from_secs(15) {
+        let elapsed = wall.max(monotonic.elapsed());
+        if elapsed >= LEASE {
             return;
         }
-        if wall.max(elapsed) < Duration::from_secs(5) {
+        if elapsed < Duration::from_secs(5) {
             continue;
         }
         let attempt = Instant::now();
-        let result = timeout(Duration::from_secs(2), renew()).await;
-        if !now()
-            .duration_since(last)
-            .is_ok_and(|d| d < Duration::from_secs(15))
+        let budget = Duration::from_secs(2).min(LEASE - elapsed);
+        let result = timeout(budget, renew()).await;
+        let after = now();
+        if after < at
+            || monotonic.elapsed() >= LEASE
+            || !after.duration_since(last).is_ok_and(|d| d < LEASE)
         {
             return;
         }
@@ -71,8 +74,10 @@ async fn monitor<F: Future<Output = core_domain::Result<()>>>(
                 last = at;
                 monotonic = attempt;
             }
-            Ok(Err(CoreError::Busy)) => continue,
-            _ => return,
+            Ok(Err(CoreError::StaleFence | CoreError::Forbidden)) => return,
+            // PoolTimedOut is deliberately classified as Internal by the store.
+            // A timeout does not prove a lost lease. Never move the start on error.
+            Ok(Err(_)) | Err(_) => continue,
         }
     }
 }
@@ -115,5 +120,58 @@ mod tests {
         )
         .await;
         assert_eq!(attempts.get(), 3);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn transient_renewal_timeout_and_pool_pressure_recover_before_expiry() {
+        let attempts = Cell::new(0);
+        let start = Instant::now();
+        monitor(
+            SystemTime::UNIX_EPOCH,
+            || SystemTime::UNIX_EPOCH,
+            || async {
+                attempts.set(attempts.get() + 1);
+                match attempts.get() {
+                    1 => std::future::pending().await,
+                    2 => Err(CoreError::Internal),
+                    3 => Err(CoreError::Timeout),
+                    4 => Ok(()),
+                    _ => Err(CoreError::Forbidden),
+                }
+            },
+        )
+        .await;
+        assert_eq!(attempts.get(), 5);
+        assert!(start.elapsed() >= Duration::from_secs(12));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_success_cannot_revive_an_expired_monotonic_window() {
+        let attempts = Cell::new(0);
+        monitor(
+            SystemTime::UNIX_EPOCH,
+            || SystemTime::UNIX_EPOCH,
+            || async {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() > 1 {
+                    return Err(CoreError::StaleFence);
+                }
+                tokio::time::advance(Duration::from_secs(11)).await;
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_timeouts_are_capped_at_original_deadline() {
+        let start = Instant::now();
+        monitor(
+            SystemTime::UNIX_EPOCH,
+            || SystemTime::UNIX_EPOCH,
+            std::future::pending,
+        )
+        .await;
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
     }
 }

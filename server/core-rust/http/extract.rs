@@ -5,6 +5,7 @@ use axum::{
     http::{header, request::Parts},
 };
 use core_domain::CoreError;
+use futures_util::{Stream, StreamExt};
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
 use std::error::Error;
@@ -82,7 +83,7 @@ impl<S: Send + Sync> FromRequest<S> for BoundedBody {
 }
 
 impl BoundedBody {
-    pub async fn read(self) -> Result<Bytes, ApiError> {
+    fn checked(self) -> Result<Body, ApiError> {
         if let Some(size) = self.length {
             let bytes = size
                 .to_str()
@@ -93,20 +94,37 @@ impl BoundedBody {
                 return Err(ApiError(CoreError::TooLarge));
             }
         }
-        self.body
+        Ok(self.body)
+    }
+
+    pub async fn read(self) -> Result<Bytes, ApiError> {
+        self.checked()?
             .collect()
             .await
             .map(|frames| frames.to_bytes())
-            .map_err(|error| {
-                if error
-                    .source()
-                    .is_some_and(|e| e.is::<http_body_util::LengthLimitError>())
-                {
-                    ApiError(CoreError::TooLarge)
-                } else {
-                    ApiError(CoreError::Internal)
-                }
-            })
+            .map_err(body_error)
+    }
+
+    /// Preflight declared size before opening a sink. The route layer limits
+    /// actual frames even without Content-Length. Discard partial writes on error.
+    pub fn into_stream(
+        self,
+    ) -> Result<impl Stream<Item = Result<Bytes, ApiError>> + Send + 'static, ApiError> {
+        Ok(self
+            .checked()?
+            .into_data_stream()
+            .map(|chunk| chunk.map_err(body_error)))
+    }
+}
+
+fn body_error(error: axum::Error) -> ApiError {
+    if error
+        .source()
+        .is_some_and(|e| e.is::<http_body_util::LengthLimitError>())
+    {
+        ApiError(CoreError::TooLarge)
+    } else {
+        ApiError(CoreError::Internal)
     }
 }
 

@@ -13,6 +13,7 @@ core-wire = { path = "../core-wire" }
 core-store = { path = "../core-store" }
 axum.workspace = true
 futures-util.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
