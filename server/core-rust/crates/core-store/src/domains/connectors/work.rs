@@ -98,6 +98,26 @@ impl PgWrite {
         self.notify_on_commit(WORK);
         Ok(ticket)
     }
+    pub(super) async fn warn_github_refresh(
+        &mut self,
+        target: &str,
+        version: i64,
+        stamp: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE app.personal_connectors SET error=$5 WHERE wid=$1 AND provider='github'
+            AND id=$2 AND version=$3 AND encode(sha256(convert_to(credential,'UTF8')),'hex')=$4",
+        )
+        .bind(self.context().wid())
+        .bind(target)
+        .bind(version)
+        .bind(stamp)
+        .bind(GH_REFRESH_UNKNOWN)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
     pub(super) async fn refresh_connector(
         &mut self,
         svc: &Services<'_>,
@@ -153,6 +173,8 @@ impl<M: Send> PgTx<M> {
             if a["unknown"] == true || a["closedUnknown"] == true {
                 return if op == "revoke" {
                     Ok(Some(warning(&provider)))
+                } else if op == "refresh" && provider == "github" {
+                    Err(invalid(GH_REFRESH_UNKNOWN))
                 } else {
                     Err(CoreError::UnknownEffect)
                 };
@@ -343,6 +365,10 @@ impl PgWrite {
         }
         let result = match completion {
             Completion::Unknown => {
+                if p == "github" && op == "refresh" {
+                    self.warn_github_refresh(target, version, get(&r, "stamp")?)
+                        .await?;
+                }
                 if auth(op) {
                     self.oauth_error(target, "连接结果未确认，请重新连接")
                         .await?;
@@ -362,7 +388,7 @@ impl PgWrite {
             Completion::Value(v) if op == "revoke" => v,
             Completion::Value(v) if op == "refresh" => {
                 let enc = svc.key.encrypt_json(&v["credential"])?;
-                let n=sqlx::query("UPDATE app.personal_connectors SET credential=$4 WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$5")
+                let n=sqlx::query("UPDATE app.personal_connectors SET credential=$4,error=NULL WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$5")
  .bind(wid).bind(target).bind(version).bind(enc).bind(p).execute(self.connection()).await.map_err(db_error)?;
                 if n.rows_affected() != 1 {
                     return Err(CoreError::Conflict);

@@ -211,14 +211,22 @@ impl PgWrite {
         let mut more = self.prune_oauth(svc.port, now).await?;
         // Never infer upstream refusal from a timeout, abandoned send or lost commit.
         // In particular, an unknown refresh releases single-flight without touching credentials.
-        let expired=sqlx::query("UPDATE app.connector_work SET material=NULL,result='{\"unknown\":true}'
+        let expired:Vec<(String,String,String,Option<i64>,Option<String>)>=sqlx::query_as("UPDATE app.connector_work SET material=NULL,result='{\"unknown\":true}'
             WHERE wid=$1 AND ctid=ANY(ARRAY(SELECT w.ctid FROM app.connector_work w
             WHERE w.wid=$1 AND w.result IS NULL AND EXISTS(
                 SELECT FROM app.outbox o WHERE o.wid=$1 AND o.kind='connectors.work' AND o.payload_ref=w.id AND o.state='unknown')
-            ORDER BY w.created_at LIMIT 500))")
-            .bind(wid).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        more |= expired == 500;
-        if expired > 0 {
+            ORDER BY w.created_at LIMIT 500)) RETURNING operation,provider,target,version,stamp")
+            .bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
+        more |= expired.len() == 500;
+        for (op, provider, target, version, stamp) in &expired {
+            if op == "refresh"
+                && provider == "github"
+                && let (Some(version), Some(stamp)) = (version, stamp)
+            {
+                self.warn_github_refresh(target, *version, stamp).await?;
+            }
+        }
+        if !expired.is_empty() {
             self.notify_on_commit("connector.result");
         }
         sqlx::query("UPDATE app.connector_oauth SET status='error',error='连接结果未确认，请重新连接',verifier=NULL,device=NULL

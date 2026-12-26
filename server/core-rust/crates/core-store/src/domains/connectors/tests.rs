@@ -882,3 +882,60 @@ async fn corrupt_device_poll_isolated_and_busy_before_send_is_retryable() {
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_credentials() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::User("local-owner".into())).await;
+        let worker = context(db.wid, Principal::Job(WORK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mock = Mock(AtomicUsize::new(0));
+        let svc = Services {
+            port: &mock,
+            config: &config(),
+            key: &VaultKey::from_root(&[8; 32], None).expect("key"),
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("create");
+        let Answer::Done(item)=tx.connector_command(&svc,"save",&json!({"provider":"github","token":json!({"accessToken":"old","refreshToken":"rotating","expiresAt":0}).to_string()})).await.expect("save") else{panic!("save")};
+        let id = get(&item, "id").expect("id");
+        let stamp_before = stamp(&tx.connector(id).await.expect("before"));
+        tx.commit().await.expect("commit");
+        for restart in [false, true] {
+            let mut tx = store.write(&ctx, &f).await.expect("queue");
+            let Answer::Refresh(ticket) = tx
+                .connector_command(&svc, "test", &item)
+                .await
+                .expect("test")
+            else {
+                panic!("refresh")
+            };
+            let a = tx.claim_due(WORK, 1).await.expect("claim").remove(0);
+            tx.commit().await.expect("claim");
+            let mut tx = store.write(&worker, &f).await.expect("sender");
+            assert!(tx.start_connector(&svc, &a).await.expect("send").is_some());
+            tx.commit().await.expect("sent");
+            let mut tx = store.write(&worker, &f).await.expect("settle");
+            if restart {
+                tx.lock_workflow().await.expect("lock");
+                tx.finish(&a, Outcome::Unknown).await.expect("lost");
+                tx.connector_tick(&svc).await.expect("recover");
+            } else {
+                tx.settle_connector(&svc, &a, Completion::Unknown)
+                    .await
+                    .expect("unknown");
+            }
+            let current = tx.connector(id).await.expect("retained");
+            assert_eq!(current["error"], GH_REFRESH_UNKNOWN);
+            assert_eq!(stamp(&current), stamp_before);
+            tx.commit().await.expect("commit");
+            let mut read = store.read(&ctx).await.expect("read");
+            assert_eq!(
+                read.connector_result(&ticket).await,
+                Err(invalid(GH_REFRESH_UNKNOWN))
+            );
+        }
+    }
+    isolated(scenario).await
+}

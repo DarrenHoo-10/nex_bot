@@ -27,6 +27,7 @@ pub const GITHUB: &str = "https://api.github.com";
 pub const MAIL_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
 pub const GH_SCOPE: &str = "repo notifications read:org workflow";
 pub const GMAIL_AUTH: &str = "Gmail 授权已失效，请重新连接";
+pub const GH_REFRESH_UNKNOWN: &str = "GitHub 授权刷新结果未确认，请重新连接";
 pub const GH_AUTH: &str = "GitHub 授权已失效，请重新连接";
 pub fn owner(c: &WorkspaceContext) -> Result<&crate::access::Session> {
     if matches!(c.principal(),Principal::User(id) if id=="local-owner") {
