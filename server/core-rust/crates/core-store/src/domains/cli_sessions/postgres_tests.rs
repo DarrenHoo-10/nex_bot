@@ -1958,3 +1958,67 @@ async fn rejected_targeted_send_reuses_request_only_after_proven_non_admission()
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn expired_stop_deadline_waits_for_all_matching_receipts_before_unlocking() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[9; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        let board = tx.cli_board_id("d:pi:sample").await.unwrap();
+        let owner = Uuid::new_v4();
+        let sources = ["switch:one".to_owned(), "switch:two".to_owned()];
+        tx.cli_own_boards(
+            "switch:plan",
+            &[json!({"id":board,"version":1})],
+            owner,
+            &sources,
+        )
+        .await
+        .unwrap();
+        let mut ids = Vec::new();
+        for source in &sources {
+            let req = Operation {
+                source,
+                device: "d",
+                actor: "user",
+                op: "stop_session",
+                args: &json!({"ref":"pi:sample","force":false}),
+                socket,
+                timeout: 0,
+                via: None,
+            };
+            let Reservation::New(op) = tx.cli_reserve(&req, &c).await.unwrap() else {
+                panic!()
+            };
+            ids.push(op);
+        }
+        tx.cli_end_producer(Some(owner), 0).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_recover(false, &c).await.unwrap();
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_agent_ops WHERE wid=app.current_wid() AND status='unknown' AND op='stop_session'")
+            .fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(n, 2);
+        for id in ids {
+            assert!(tx.cli_changing(&board).await.unwrap());
+            tx.cli_reply(
+                "d",
+                &json!({"opId":id,"ok":true,"result":{"stopped":true}}),
+                &c,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!tx.cli_changing(&board).await.unwrap());
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
