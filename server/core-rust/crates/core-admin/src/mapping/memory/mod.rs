@@ -730,6 +730,11 @@ mod tests {
     }
     db.phase("IMPORTING").await;
     let plan=Plan{wid:db.wid,version:"memory.1",chunk_size:1,secrets:None,seal:false};
+    // An unresolved forget rule must block the snapshot before any rows
+    // are copied. Resume only once the legacy owner has finished its work.
+    let blocked=plan.run(&db.import,&[Snapshot{path:&path,tables:TABLES}],|_|true).await;
+    assert!(matches!(blocked,Err(crate::import::Error::Integrity)));
+    rusqlite::Connection::open(&path).unwrap().execute_batch("UPDATE memory_forget_rules SET status='completed',completed_at=2 WHERE id='f'").unwrap();
     for _ in 0..2{
        let result=plan.run(&db.import,&[Snapshot{path:&path,tables:TABLES}],|_|true).await.unwrap();
        assert_eq!(result.checked,6);
