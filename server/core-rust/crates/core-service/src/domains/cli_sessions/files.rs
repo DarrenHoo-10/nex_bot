@@ -1,4 +1,12 @@
 use super::*;
+use axum::http::{HeaderMap, HeaderValue, Method};
+mod preview;
+mod range;
+mod search;
+// Use the D14 lexer unchanged until its shared preview API is exported.
+#[allow(clippy::duplicate_mod)]
+#[path = "../attachments/syntax.rs"]
+mod syntax;
 use crate::http::{AppState, BoundedBody, LegacyPath, LegacyQuery, Required};
 use axum::{extract::State, http::Uri, response::IntoResponse};
 use base64::{
@@ -26,6 +34,19 @@ pub trait Resources: Send + Sync {
         call: &'a Call,
     ) -> Pending<'a, ()>;
     fn origin(&self, device: &str) -> Result<String>;
+    /// A host adapter may return a handle only after checking the canonical
+    /// path against its authorized directories. Never open an RPC path here.
+    fn local_media<'a>(
+        &'a self,
+        _device: &'a str,
+        _path: &'a str,
+        _call: &'a Call,
+    ) -> Pending<'a, Option<tokio::fs::File>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn signed_get(&self, _object: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn object(&self, id: &str) -> Result<String>;
     fn form(&self, object: &str, size: usize, expires: i64) -> Result<Option<(String, Value)>>;
     fn get<'a>(
@@ -51,17 +72,36 @@ impl Site {
 }
 pub struct Files {
     pub(super) resources: Arc<dyn Resources>,
-    pub(super) signing: ring::hmac::Key,
+    pub(super) signing: crate::domains::attachments::oss::ImageTickets,
+    syncing: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     sites: Mutex<HashMap<String, Site>>,
 }
 impl Files {
+    pub(super) fn image_lock(&self, id: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut locks = self.syncing.lock().map_err(|_| CoreError::Internal)?;
+        locks.retain(|_, v| v.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(id.into(), Arc::downgrade(&lock));
+        Ok(lock)
+    }
+    pub fn close_session(&self, session: &str) -> Result<()> {
+        self.sites
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .retain(|_, s| s.owner.session().is_none_or(|o| o.id != session));
+        Ok(())
+    }
     pub fn new(resources: Arc<dyn Resources>, signing: &[u8]) -> Result<Self> {
         if signing.len() < 32 {
             return Err(CoreError::Invalid);
         }
         Ok(Self {
             resources,
-            signing: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, signing),
+            signing: crate::domains::attachments::oss::ImageTickets::new(signing)?,
+            syncing: Mutex::default(),
             sites: Mutex::default(),
         })
     }
@@ -111,7 +151,12 @@ fn relative(root: &str, path: &str) -> Option<String> {
     if !prefix.starts_with('/') && prefix.as_bytes().get(1..3) != Some(b":/") {
         return None;
     }
-    let relative = path.strip_prefix(&prefix)?;
+    let (start, relative) = path.split_at_checked(prefix.len())?;
+    if start != prefix
+        && !(prefix.as_bytes().get(1) == Some(&b':') && start.eq_ignore_ascii_case(&prefix))
+    {
+        return None;
+    }
     relative.split('/').all(safe).then(|| relative.to_owned())
 }
 fn target(root: &str, path: &str) -> Option<String> {
@@ -133,11 +178,19 @@ fn target(root: &str, path: &str) -> Option<String> {
     ))
 }
 fn classify(path: &str) -> (&'static str, &'static str) {
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let ext = path
+        .rsplit(['/', '\\'])
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .filter(|(base, _)| !base.is_empty())
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
     match ext.as_str() {
         "html" | "htm" => ("html", "text/html; charset=utf-8"),
         "xhtml" => ("html", "application/xhtml+xml; charset=utf-8"),
-        "md" | "markdown" | "mdown" | "mkd" | "mdx" => ("markdown", "text/plain; charset=utf-8"),
+        "md" => ("markdown", "text/plain; charset=utf-8"),
+        "markdown" | "mdown" | "mkd" | "mdx" => ("markdown", "application/octet-stream"),
+        "webmanifest" => ("text", "application/manifest+json; charset=utf-8"),
         "js" | "mjs" | "cjs" | "jsx" => ("text", "text/javascript; charset=utf-8"),
         "css" => ("text", "text/css; charset=utf-8"),
         "json" | "map" => ("text", "application/json; charset=utf-8"),
@@ -177,6 +230,9 @@ fn bytes(v: &Value) -> Result<Vec<u8>> {
         .map_err(|_| CoreError::Invalid)
 }
 impl Hub {
+    pub fn close_file_session(&self, session: &str) -> Result<()> {
+        self.files()?.close_session(session)
+    }
     pub fn bind_files(&self, f: Files) -> Result<()> {
         self.0.files.set(f).map_err(|_| CoreError::Conflict)
     }
@@ -220,7 +276,8 @@ impl Hub {
     ) -> Result<Value> {
         let path = string(q, "path")?;
         let (kind, _) = classify(path);
-        let textual = matches!(kind, "text" | "html" | "markdown") || path.ends_with(".svg");
+        let textual = matches!(kind, "text" | "html" | "markdown")
+            || classify(path).1.starts_with("image/svg+");
         let read = self
             .file(
                 ctx,
@@ -234,15 +291,18 @@ impl Hub {
         let path = string(&read, "path")?;
         let mut v = json!({"path":path,"name":path.rsplit(['/','\\']).next(),"kind":kind,"size":read["size"],"updatedAt":read["mtime"],"truncated":textual&&read["truncated"]==true});
         if textual {
-            let b = bytes(&read)?;
-            if b.contains(&0) {
-                v["kind"] = json!("binary");
-                v["truncated"] = json!(false)
-            } else {
-                v["content"] = json!(String::from_utf8_lossy(&b))
-            }
+            let data = bytes(&read)?;
+            return tokio::task::spawn_blocking(move || preview::source(v, data))
+                .await
+                .map_err(|_| CoreError::Internal);
+        }
+        if matches!(kind, "audio" | "video") && self.local_host(string(q, "key")?)? {
+            v["streamable"] = json!(true);
         }
         Ok(v)
+    }
+    fn local_host(&self, key: &str) -> Result<bool> {
+        Ok(self.gateway()?.owner.host.as_deref() == Some(split(key)?.0))
     }
     pub(super) async fn issue_site(
         &self,
@@ -277,6 +337,7 @@ impl Hub {
         f.resources
             .register(ctx, "site", digest.clone(), now + 7200000, call)
             .await?;
+        self.owner(ctx, call).await?;
         let mut sites = f.sites.lock().map_err(|_| CoreError::Internal)?;
         sites.retain(|_, s| s.valid(now));
         let mine = sites
@@ -302,56 +363,94 @@ impl Hub {
         )
     }
 }
+fn isolated(reply: http::Reply, csp: &'static str) -> http::Reply {
+    // Render here. ApiError::into_response only attaches a marker, which
+    // the outer renderer replaces wholesale, dropping our isolation headers.
+    let mut response = reply.unwrap_or_else(|err| match err.0 {
+        CoreError::TooLarge => {
+            (axum::http::StatusCode::PAYLOAD_TOO_LARGE, "File too large").into_response()
+        }
+        CoreError::NotFound if csp == SITE_CSP => {
+            (axum::http::StatusCode::NOT_FOUND, "Not found").into_response()
+        }
+        other => crate::http::errors::api(other),
+    });
+    let h = response.headers_mut();
+    h.insert("content-security-policy", HeaderValue::from_static(csp));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.entry("cache-control")
+        .or_insert(HeaderValue::from_static("private, no-store"));
+    Ok(response)
+}
+
 pub(super) async fn raw(
     State(app): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     Required(call): Required<Call>,
     LegacyQuery(q): LegacyQuery<HashMap<String, String>>,
+    method: Method,
+    headers: HeaderMap,
 ) -> http::Reply {
-    let h = app.service::<Hub>()?;
-    h.owner(&ctx, &call).await?;
-    let v = json!(q);
-    let read = h
-        .file(
-            &ctx,
-            &call,
-            string(&v, "key")?,
-            string(&v, "path")?,
-            None,
-            RAW,
-        )
-        .await?;
-    if read["truncated"] != false {
-        return Ok((
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "文件超过 8 MB，请在电脑上打开",
-        )
-            .into_response());
-    }
-    let path = string(&read, "path")?;
-    let download = v["download"] == "1";
-    let disp = format!(
-        "{}; filename*=UTF-8''{}",
-        if download { "attachment" } else { "inline" },
-        encode(path.rsplit(['/', '\\']).next().unwrap_or(""))
-    );
-    Ok((
-        [
-            (
-                "Content-Type",
-                if download {
-                    "application/octet-stream"
-                } else {
-                    classify(path).1
-                },
-            ),
-            ("Content-Security-Policy", RAW_CSP),
-            ("Content-Disposition", &disp),
-            ("Cache-Control", "private, no-store"),
-        ],
-        bytes(&read)?,
+    isolated(
+        async {
+            let h = app.service::<Hub>()?;
+            h.owner(&ctx, &call).await?;
+            let v = json!(q);
+            let key = string(&v, "key")?;
+            let path = string(&v, "path")?;
+            let download = v["download"] == "1";
+            if !download && matches!(classify(path).0, "video" | "audio") && h.local_host(key)? {
+                let meta = h.file(&ctx, &call, key, path, None, 1).await?;
+                let resolved = string(&meta, "path")?;
+                let (kind, mime) = classify(resolved);
+                if matches!(kind, "video" | "audio")
+                    && let Some(file) = h
+                        .files()?
+                        .resources
+                        .local_media(split(key)?.0, resolved, &call)
+                        .await?
+                {
+                    h.owner(&ctx, &call).await?;
+                    return Ok(range::Source::Local(file)
+                        .serve(
+                            &headers,
+                            &method,
+                            mime,
+                            resolved.rsplit(['/', '\\']).next(),
+                            false,
+                            true,
+                        )
+                        .await?);
+                }
+            }
+            let read = h.file(&ctx, &call, key, path, None, RAW).await?;
+            h.owner(&ctx, &call).await?;
+            if read["truncated"] != false {
+                return Ok((
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    "文件超过 8 MB，请在电脑上打开",
+                )
+                    .into_response());
+            }
+            let path = string(&read, "path")?;
+            Ok(range::Source::Bytes(bytes(&read)?.into())
+                .serve(
+                    &headers,
+                    &method,
+                    classify(path).1,
+                    path.rsplit(['/', '\\']).next(),
+                    download,
+                    false,
+                )
+                .await?)
+        }
+        .await,
+        RAW_CSP,
     )
-        .into_response())
 }
 pub(super) async fn site(
     State(app): State<AppState>,
@@ -359,50 +458,70 @@ pub(super) async fn site(
     Required(call): Required<Call>,
     uri: Uri,
 ) -> http::Reply {
-    let h = app.service::<Hub>()?;
-    let (token, path) = uri
-        .path()
-        .strip_prefix("/api/cli-agents/site/")
-        .and_then(|p| p.split_once('/'))
-        .ok_or(CoreError::NotFound)?;
-    let site = {
-        let mut sites = h.files()?.sites.lock().map_err(|_| CoreError::Internal)?;
-        let now = now_ms();
-        let s = sites
-            .get_mut(&hash(token))
-            .filter(|s| s.valid(now) && s.owner.wid() == ctx.wid())
-            .ok_or(CoreError::NotFound)?;
-        s.used = now;
-        s.clone()
-    };
-    let target = target(&site.root, path).ok_or(CoreError::NotFound)?;
-    h.owner(&site.owner, &call).await?;
-    let read = h
-        .file(
-            &site.owner,
-            &call,
-            &site.key,
-            &target,
-            Some(&site.root),
-            RAW,
-        )
-        .await?;
-    if read["truncated"] != false {
-        return Err(CoreError::TooLarge.into());
-    }
-    let mime = classify(string(&read, "path")?).1;
-    Ok((
-        [
-            ("Content-Type", mime),
-            ("Content-Security-Policy", SITE_CSP),
-            ("Access-Control-Allow-Origin", "*"),
-            ("Cross-Origin-Resource-Policy", "cross-origin"),
-            ("Cache-Control", "no-store"),
-            ("Referrer-Policy", "no-referrer"),
-        ],
-        bytes(&read)?,
+    isolated(
+        async {
+            let h = app.service::<Hub>()?;
+            let (token, path) = uri
+                .path()
+                .strip_prefix("/api/cli-agents/site/")
+                .and_then(|p| p.split_once('/'))
+                .ok_or(CoreError::NotFound)?;
+            if token.len() != 43 || path.len() > 49152 {
+                return Err(CoreError::NotFound.into());
+            }
+            let digest = hash(token);
+            let (site, target) = {
+                let mut sites = h.files()?.sites.lock().map_err(|_| CoreError::Internal)?;
+                let now = now_ms();
+                let s = sites
+                    .get_mut(&digest)
+                    .filter(|s| s.valid(now) && s.owner.wid() == ctx.wid())
+                    .ok_or(CoreError::NotFound)?;
+                let target = target(&s.root, path).ok_or(CoreError::NotFound)?;
+                s.used = now;
+                (s.clone(), target)
+            };
+            h.owner(&site.owner, &call).await?;
+            let read = h
+                .file(
+                    &site.owner,
+                    &call,
+                    &site.key,
+                    &target,
+                    Some(&site.root),
+                    RAW,
+                )
+                .await?;
+            if read["truncated"] != false {
+                return Err(CoreError::TooLarge.into());
+            }
+            h.owner(&site.owner, &call).await?;
+            if !h
+                .files()?
+                .sites
+                .lock()
+                .map_err(|_| CoreError::Internal)?
+                .get(&digest)
+                .is_some_and(|s| s.valid(now_ms()))
+            {
+                return Err(CoreError::NotFound.into());
+            }
+            let mime = classify(string(&read, "path")?).1;
+            Ok((
+                [
+                    ("Content-Type", mime),
+                    ("Access-Control-Allow-Origin", "*"),
+                    ("Cross-Origin-Resource-Policy", "cross-origin"),
+                    ("Cache-Control", "no-store"),
+                    ("Referrer-Policy", "no-referrer"),
+                ],
+                bytes(&read)?,
+            )
+                .into_response())
+        }
+        .await,
+        SITE_CSP,
     )
-        .into_response())
 }
 pub(super) async fn upload(
     State(app): State<AppState>,
@@ -442,26 +561,106 @@ pub(super) async fn image(
     Required(ctx): Required<WorkspaceContext>,
     Required(call): Required<Call>,
     LegacyPath(id): LegacyPath<String>,
+    method: Method,
+    headers: HeaderMap,
     LegacyQuery(q): LegacyQuery<HashMap<String, String>>,
 ) -> http::Reply {
-    let h = app.service::<Hub>()?;
-    let (mime, data) = h
-        .image(&ctx, &id, q.get("ticket").map(String::as_str), &call)
-        .await?;
-    Ok((
-        [
-            ("Content-Type", mime.as_str()),
-            ("Cache-Control", "private, no-store"),
-            ("Content-Security-Policy", RAW_CSP),
-        ],
-        data,
+    isolated(
+        async {
+            let h = app.service::<Hub>()?;
+            let ticket = q.get("ticket").map(String::as_str);
+            if let Some(t) = ticket
+                && method == Method::GET
+                && headers.get("accept").is_some_and(|v| v == media::OSS_MIME)
+                && let Some(d) = h.device_download(&ctx, &id, t).await?
+            {
+                return Ok((
+                    [("content-type", media::OSS_MIME), ("vary", "Accept")],
+                    serde_json::to_vec(&d).map_err(|_| CoreError::Internal)?,
+                )
+                    .into_response());
+            }
+            let download = q.get("download").is_some_and(|v| v == "1");
+            let preview =
+                ticket.is_none() && !download && q.get("preview").is_some_and(|v| v == "1");
+            let (mime, data) = h.image(&ctx, &id, ticket, preview, &call).await?;
+            call.check()?;
+            if let Some(t) = ticket {
+                if !h.files()?.signing.valid(&id, t, now_ms()) {
+                    return Err(CoreError::Forbidden.into());
+                }
+            } else {
+                h.owner(&ctx, &call).await?
+            }
+            let video = mime.starts_with("video/");
+            let default = match mime.as_str() {
+                "video/quicktime" => "视频.mov",
+                "video/webm" => "视频.webm",
+                "video/mp4" => "视频.mp4",
+                "image/jpeg" => "图片.jpg",
+                "image/webp" => "图片.webp",
+                _ => "图片.png",
+            };
+            let name = if download {
+                let name = q
+                    .get("name")
+                    .map(|s| {
+                        s.replace(['\\', '/', '\r', '\n', '\0'], "_")
+                            .trim()
+                            .chars()
+                            .take(160)
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
+                Some(if name.is_empty() {
+                    default.to_string()
+                } else {
+                    name
+                })
+            } else {
+                video.then(|| default.to_string())
+            };
+            let mut response = range::Source::Bytes(data.into())
+                .serve(
+                    &headers,
+                    &method,
+                    &mime,
+                    name.as_deref(),
+                    download,
+                    video && !download,
+                )
+                .await?;
+            if preview && response.status().is_success() {
+                response.headers_mut().insert(
+                    "cache-control",
+                    HeaderValue::from_static("private, max-age=31536000, immutable"),
+                );
+                response
+                    .headers_mut()
+                    .insert("vary", HeaderValue::from_static("Cookie, Authorization"));
+            }
+            Ok(response)
+        }
+        .await,
+        RAW_CSP,
     )
-        .into_response())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn errors_never_lose_the_sandbox() {
+        let r = isolated(Err(CoreError::NotFound.into()), SITE_CSP)
+            .ok()
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert!(r.extensions().get::<CoreError>().is_none());
+        let csp = r.headers()["content-security-policy"].to_str().unwrap();
+        assert!(csp.starts_with("sandbox "));
+        assert!(!csp.contains("allow-same-origin"));
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    }
     #[test]
     fn confined() {
         for s in [
