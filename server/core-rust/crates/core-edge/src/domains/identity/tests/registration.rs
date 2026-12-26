@@ -1,0 +1,324 @@
+use super::*;
+
+const CONTINUE: &str = "/api/auth/email/continue";
+const REGISTER: &str = "/api/auth/register";
+
+fn form(email: &str) -> Value {
+    json!({"email":email,"code":"123456","password":"synthetic","passwordConfirm":"synthetic","autoLogin":true})
+}
+
+#[tokio::test]
+async fn continue_email_normalizes_branches_and_shares_the_login_budget() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let send = |mail: &str| req(CONTINUE, "", Some(json!({"email":mail,"invite":123})));
+        let mut insecure = send("new@example.org");
+        // Exercise the real ingress. It derives the scheme from the trusted
+        // host configuration and replaces any supplied origin extension.
+        insecure
+            .headers_mut()
+            .insert(header::HOST, "localhost:8800".parse().unwrap());
+        let (_, body) = run(&f.public, insecure, 426).await;
+        assert_eq!(body["error"], "远程账号登录须使用 HTTPS Core 地址");
+        run(&f.public, send("malformed"), 400).await;
+        let (_, v) = run(&f.public, send(" NEW@Example.Org "), 200).await;
+        assert_eq!(
+            v,
+            json!({"status":"register","email":"new@example.org","resendAfterSeconds":60})
+        );
+        for mail in [
+            "taken@example.org",
+            "closed@example.org",
+            "invited@example.org",
+        ] {
+            let (_, v) = run(&f.public, send(mail), 200).await;
+            assert_eq!(v, json!({"status":"login","email":mail}));
+        }
+        run(&f.public, send("busy@example.org"), 429).await;
+        let (_, v) = run(&f.public, send("broken@example.org"), 502).await;
+        assert_eq!(v["error"], "用户中心服务异常，请稍后重试");
+        let (_, v) = run(
+            &f.public,
+            req(
+                "/api/auth/start",
+                "",
+                Some(json!({"method":"sms","account":"+1234567890"})),
+            ),
+            503,
+        )
+        .await;
+        assert_eq!(v["error"], "手机号登录暂未开放");
+        assert_eq!(f.counts.sms.load(SeqCst), 0);
+        for _ in 0..11 {
+            run(
+                &f.public,
+                req(
+                    "/api/auth/register/code",
+                    "",
+                    Some(json!({"email":"new@example.org"})),
+                ),
+                202,
+            )
+            .await;
+        }
+        let (_, v) = run(&f.public, send("new@example.org"), 429).await;
+        assert_eq!(v["error"], "请求过于频繁，请稍后再试");
+    })
+    .await
+}
+
+#[tokio::test]
+async fn first_confirmation_uses_no_quota_even_for_the_same_name_and_a_full_window() {
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(&f.g.store,&f.g.ctx,&fence,&format!("INSERT INTO control.user_nickname_changes
+            SELECT app.current_wid(),i::text,'local-owner','nick',{} FROM generate_series(1,3) AS i",now())).await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.lock_owner().await.unwrap();
+        tx.nickname_onboarding(Some("  Jane\n \tDoe  "))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let (_, v) = run(&f.public, req("/api/user/profile", "synthetic", None), 200).await;
+        assert_eq!(v["needsNickname"], true);
+        assert_eq!(v["suggestedNickname"], "Jane Doe");
+        assert_eq!(v["quota"]["remaining"], 0);
+        let (_, status) = run(&f.public, req("/api/auth/status", "synthetic", None), 200).await;
+        assert_eq!(status["account"]["needsNickname"], true);
+        assert_eq!(status["account"]["suggestedNickname"], "Jane Doe");
+        let rename = |name: &str| {
+            req(
+                "/api/user/nickname",
+                "synthetic",
+                Some(json!({"nickname":name})),
+            )
+        };
+        let (_, updated) = run(&f.public, rename(v["nickname"].as_str().unwrap()), 200).await;
+        assert_eq!(updated["version"], v["version"].as_i64().unwrap() + 1);
+        assert_eq!(updated["quota"], v["quota"]);
+        assert_eq!(updated["isCustom"], true);
+        assert_eq!(updated["needsNickname"], false);
+        assert!(updated.get("suggestedNickname").is_none());
+        run(&f.public, rename("Next"), 429).await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.lock_owner().await.unwrap();
+        tx.nickname_onboarding(Some("ignored")).await.unwrap();
+        tx.commit().await.unwrap();
+        let row:(String,i64)=sqlx::query_as("SELECT value_json,version FROM control.user_preferences WHERE key='user.nickname.onboarding'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(row, (json!({"pending":false}).to_string(), 2));
+        let audits:i64=sqlx::query_scalar("SELECT count(*) FROM control.identity_effect WHERE kind='user.nickname.update' AND state='done' AND ref::jsonb->>'onboarding'='true'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(audits, 1);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn primary_signup_marks_pending_until_the_first_edit_then_charges_normally() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let (_, login) = run(
+            &f.public,
+            req(REGISTER, "", Some(form("name@example.org"))),
+            201,
+        )
+        .await;
+        let token = login["token"].as_str().unwrap();
+        let (_, v) = run(&f.public, req("/api/user/profile", token, None), 200).await;
+        assert_eq!(v["needsNickname"], true);
+        assert!(v.get("suggestedNickname").is_none());
+        for (name, used) in [("First", 0), ("Second", 1)] {
+            let (_, v) = run(
+                &f.public,
+                req("/api/user/nickname", token, Some(json!({"nickname":name}))),
+                200,
+            )
+            .await;
+            assert_eq!(v["quota"]["used"], used);
+            assert_eq!(v["needsNickname"], false);
+        }
+    })
+    .await
+}
+
+#[test]
+fn suggestions_discard_emails_placeholders_and_controls_and_count_unicode() {
+    for raw in [
+        "",
+        " OWNER ",
+        "NexorAI 用户",
+        "a@example.org",
+        "\u{0001}x@example.org",
+    ] {
+        assert!(suggested_nickname(raw).is_none());
+    }
+    assert_eq!(suggested_nickname(&"🌐".repeat(33)), Some("🌐".repeat(32)));
+}
+
+#[tokio::test]
+async fn signup_ignores_invites_and_never_replays_an_uncertain_registration() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        for confirm in [json!(null), json!("other"), json!(123)] {
+            let mut data = form("name@example.org");
+            data["passwordConfirm"] = confirm;
+            let (_, v) = run(&f.public, req(REGISTER, "", Some(data)), 400).await;
+            assert_eq!(v["error"], "两次输入的密码不一致");
+        }
+        assert_eq!(f.counts.registrations.load(SeqCst), 0);
+        let mut data = form("name@example.org");
+        data["displayName"] = json!("    ");
+        data["invite"] = json!({"obsolete":true});
+        data["autoLogin"] = json!("true");
+        run(
+            &f.public,
+            req("/api/auth/register/code", "", Some(data.clone())),
+            202,
+        )
+        .await;
+        let (h, v) = run(&f.public, req(REGISTER, "", Some(data)), 201).await;
+        assert_eq!(v, json!({"status":"registered"}));
+        assert!(!h.contains_key("set-cookie"));
+        let (_, v) = run(
+            &f.public,
+            req(REGISTER, "", Some(form("invited@example.org"))),
+            503,
+        )
+        .await;
+        assert_eq!(v["error"], "邮箱注册暂未开放");
+        let (h, v) = run(
+            &f.public,
+            req(REGISTER, "", Some(form("lost@example.org"))),
+            502,
+        )
+        .await;
+        assert!(v["error"].as_str().unwrap().contains("请直接尝试登录"));
+        assert!(!h.contains_key("set-cookie"));
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.maintain_identity(true).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(f.counts.registrations.load(SeqCst), 3);
+        assert_eq!(f.counts.status.load(SeqCst), 0);
+        let reference =
+            f.g.bindings
+                .index_key
+                .routing_digest(provider::REGISTER, "lost@example.org");
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT state,ref FROM control.identity_effect WHERE kind=$1 AND ref=$2",
+        )
+        .bind(provider::REGISTER)
+        .bind(&reference)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![("unknown".into(), reference.clone())]);
+        password_login(&f, "LOST@example.org", 200).await;
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM control.identity_effect WHERE kind=$1 AND ref=$2",
+        )
+        .bind(provider::REGISTER)
+        .bind(reference)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(state, "closed");
+        assert_eq!(f.counts.registrations.load(SeqCst), 3);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn refused_password_after_registration_does_not_request_revoke_without_a_cookie() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let (h, v) = run(
+            &f.public,
+            req(REGISTER, "", Some(form("badpassword@example.org"))),
+            201,
+        )
+        .await;
+        assert_eq!(v, json!({"status":"registered","autoLoginFailed":true}));
+        assert!(!h.contains_key("set-cookie"));
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        assert_eq!(f.counts.registrations.load(SeqCst), 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn new_email_auto_login_enrolls_in_node_and_sets_a_secure_cookie() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let mut data = form(" NEW@Example.org ");
+        data["displayName"] = Value::Null;
+        data["name"] = json!("  Auto device ");
+        data["clientInstanceId"] = json!("F9876543-1234-4123-8123-123456789ABC");
+        let (h, v) = run(&f.public, req(REGISTER, "", Some(data)), 201).await;
+        assert_eq!(v["status"], "registered");
+        assert_eq!(v["needsNickname"], true);
+        assert_eq!(v["token"], "enrolled");
+        assert_eq!(v["sessionId"], "new-client");
+        let cookie = h["set-cookie"].to_str().unwrap();
+        assert!(cookie.starts_with("nex=enrolled; HttpOnly; SameSite=Strict; Path=/; Max-Age="));
+        assert!(cookie.ends_with("; Secure"));
+        assert!(matches!(
+            f.g.resolve_token("enrolled", false, &call()).await,
+            Ok(Resolved::Old(_))
+        ));
+        assert!(
+            !f.g.read()
+                .await
+                .unwrap()
+                .identity_profile()
+                .await
+                .unwrap()
+                .needs_nickname
+        );
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unsuccessful_auto_login_revokes_even_before_verification_and_retains_unknown() {
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        for (mail, status) in [
+            ("refused@example.org", 200),
+            ("mismatch@example.org", 500),
+            ("mismatch@example.org", 403),
+        ] {
+            f.counts.logout_response.store(status, SeqCst);
+            let (h, v) = run(&f.public, req(REGISTER, "", Some(form(mail))), 201).await;
+            assert_eq!(v, json!({"status":"registered","autoLoginFailed":true}));
+            assert!(!h.contains_key("set-cookie"));
+        }
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.maintain_identity(true).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(f.counts.registrations.load(SeqCst), 3);
+        assert_eq!(f.counts.logout.load(SeqCst), 3);
+        let states: Vec<String> = sqlx::query_scalar(
+            "SELECT state FROM control.identity_effect WHERE kind='register_revoke' ORDER BY state",
+        )
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(states, vec!["done", "failed", "unknown"]);
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "UPDATE control.identity_effect SET valid_until=1 WHERE kind='register_revoke'",
+        )
+        .await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.maintain_identity(true).await.unwrap();
+        tx.commit().await.unwrap();
+        let closed:i64=sqlx::query_scalar("SELECT count(*) FROM control.identity_effect WHERE kind='register_revoke' AND state='closed' AND resolution='session_expired'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(closed, 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 3);
+    }
+    isolated(scenario).await
+}

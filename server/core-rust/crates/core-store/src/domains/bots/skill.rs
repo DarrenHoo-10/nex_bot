@@ -50,6 +50,7 @@ impl PgWrite {
         call_id: &str,
         args: &Value,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         let b = self.lock_bot(bot).await?;
         if b.status != "active" {
             return Err(missing());

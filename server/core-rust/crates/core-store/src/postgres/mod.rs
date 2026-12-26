@@ -24,6 +24,29 @@ use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Only the schema owner applies files. Import principals recheck the
+/// same postcondition and have no DDL rights to repair a missing trigger.
+pub enum Migration<'a> {
+    Apply(&'a std::path::Path),
+    VerifyImport,
+}
+pub async fn migrate(
+    pool: &PgPool,
+    mode: Migration<'_>,
+) -> std::result::Result<(), sqlx::migrate::MigrateError> {
+    if let Migration::Apply(path) = mode {
+        sqlx::migrate::Migrator::new(path.to_path_buf())
+            .await?
+            .run(pool)
+            .await?;
+    }
+    // Re-run even when SQLx skipped every file, including version 999.
+    sqlx::query("SELECT control.attach_bot_scope()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Issued by the local cutover controller, never derived from request headers.
 /// The controller cancels `revoked` on loss of its channel or a new cut.
 #[derive(Clone)]

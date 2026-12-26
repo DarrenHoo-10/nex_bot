@@ -810,6 +810,10 @@ export class CoreIdentity {
     this.store.run("UPDATE user_sessions SET revoked_at=?,version=version+1 WHERE id=? AND revoked_at IS NULL", now(), sessionId);
     this.sessionLost(sessionId);
   }
+  // Called after the signed legacy confirmation commits, never on receipt replay.
+  rememberLegacyRefresh(sessionId: string, version: number, at: number) {
+    this.checked.set(sessionId, { version, wall: at, mono: performance.now() });
+  }
   private sessionLost(sessionId: string) {
     this.checked.delete(sessionId); this.onSessionLost?.(sessionId);
   }
