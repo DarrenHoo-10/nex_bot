@@ -501,3 +501,73 @@ async fn burst_preserves_finish_and_stalled_consumer_times_out() {
     emit(&events, Event::Ready).await.unwrap();
     assert_eq!(emit(&events, Event::Ready).await, Err(CoreError::Timeout));
 }
+
+#[tokio::test]
+async fn recovery_continues_full_pages_without_another_utterance() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = core_store::test_support::workspace(db.wid, 1);
+        let f = ctx
+            .claim(&store, &core_store::postgres::fixture::call())
+            .await
+            .unwrap();
+        db.seed(&store, &ctx, &f, &format!("INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+            INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_until,claim_epoch,attempt_id)
+            SELECT app.current_wid(),'stream'||n,CASE WHEN n=131 THEN 'device.call' ELSE 'dictation.test' END,
+                'session',CASE WHEN n%2=0 THEN 'claimed' ELSE 'sending' END,now(),
+                CASE WHEN n=130 THEN now()+interval '1 minute' ELSE now()-interval '1 second' END,{},gen_random_uuid()
+                FROM generate_series(1,131) n", f.epoch())).await;
+        let auth = Arc::new(Mock {
+            revoke_first: Default::default(),
+            started: mpsc::unbounded_channel().0,
+            wid: db.wid,
+            cancel: CancellationToken::new(),
+            received: AtomicUsize::new(0),
+        });
+        let state = AppState::new(
+            Default::default(),
+            http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store,
+            auth,
+        );
+        let job = JOBS.iter().find(|j| j.name == "dictation.recover").unwrap();
+        for (index, remaining) in [65_i64, 1, 0].into_iter().enumerate() {
+            let due = (job.run)(jobs::Run {
+                state: state.clone(),
+                context: ctx.clone(),
+                fence: f.clone(),
+                stop: Default::default(),
+                phase: if index == 0 {
+                    jobs::Phase::Recover
+                } else {
+                    jobs::Phase::Tick
+                },
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(due <= Instant::now(), remaining > 0);
+            let actual: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.outbox WHERE kind='dictation.test'
+                AND claim_until<=clock_timestamp()",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(actual, remaining);
+        }
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER(WHERE state='unknown'),
+            count(*) FILTER(WHERE state='cancelled'),count(*) FILTER(WHERE claim_until IS NOT NULL)
+            FROM app.outbox",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(counts, (65, 64, 2));
+    }
+    isolated(run).await;
+}
