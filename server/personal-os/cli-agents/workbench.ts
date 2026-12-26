@@ -1071,12 +1071,7 @@ export class CliAgentWorkbench {
           "UPDATE cli_agent_outbox SET status='pending', op_id=NULL, session_key=?, version=version+1, updated_at=? WHERE id=? AND status='uncertain' AND op_id IS NULL",
           settledKey, now(), waitingId,
         );
-        const stillUncertain = Number(
-          this.store.get("SELECT COUNT(*) n FROM cli_agent_outbox WHERE workbench_id=? AND status='uncertain'", workbenchId)?.n ?? 0,
-        );
-        if (stillUncertain === 0 && this.queueState(workbenchId).pauseReason === "uncertain") {
-          this.store.run("UPDATE cli_agent_queue_state SET paused=0, pause_reason=NULL, updated_at=? WHERE workbench_id=?", now(), workbenchId);
-        }
+        this.clearResolvedPause(workbenchId);
       }
     });
     this.pushWorkbench();
@@ -2582,8 +2577,8 @@ export class CliAgentWorkbench {
   // A resolved but unconfirmed input with messages behind it needs an explicit
   // Resume. Persist this on the queue, not in individual encrypted messages.
   private retainUncertainPause(workbenchId: string): void {
-    this.store.run(`UPDATE cli_agent_queue_state SET pause_reason='uncertain_retained',updated_at=?
-      WHERE workbench_id=? AND paused=1 AND pause_reason IN ('failed','uncertain')
+    this.store.run(`UPDATE cli_agent_queue_state SET paused=1,pause_reason='uncertain_retained',updated_at=?
+      WHERE workbench_id=? AND (paused=0 OR pause_reason IN ('failed','uncertain'))
       AND EXISTS (SELECT 1 FROM cli_agent_outbox WHERE workbench_id=? AND status='pending')`,
       now(), workbenchId, workbenchId);
   }
@@ -3019,12 +3014,20 @@ export class CliAgentWorkbench {
     const wb = this.rowOf(workbenchId);
     if (!wb || wb.session_key === null) return;
     if (this.queueState(workbenchId).paused) return;
+    const head = this.headEntry(workbenchId);
+    if (!head) return;
+    // A steer can time out before the first queued input exists. Recheck when
+    // there is a head, including after recovery, before idle can dispatch it.
+    if (this.store.get(`SELECT 1 FROM cli_agent_outbox
+        WHERE workbench_id=? AND delivery='steer' AND status='uncertain' LIMIT 1`, workbenchId)) {
+      this.pause(workbenchId, "uncertain");
+      this.pushQueue(workbenchId);
+      return;
+    }
     // the previous dispatch opened a turn nobody has ended yet: even an idle
     // session row in between does not release the next entry
     const key = String(wb.session_key);
     if (this.awaitingTurnEnd.has(workbenchId) && this.hub.session(key)?.state !== "stopped") return;
-    const head = this.headEntry(workbenchId);
-    if (!head) return;
     const review = this.reviewDelivery(head);
     if (review === "hold") return;
     if (this.isStrictTeamSteer(head)) {

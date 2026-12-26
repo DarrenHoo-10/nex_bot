@@ -1793,10 +1793,11 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(s.steers).toHaveLength(1);
   });
 
-  it("keeps an uncertain pause and does not pump pending human input when a Codex steer expires unverified", async () => {
+  it.each(["before", "after"])("keeps human input queued %s an unverified Codex steer paused", async order => {
     let humanPendingId = "";
     const s = await codexSteerFixture({
       beforeSteer: async ({ workbench, key }) => {
+        if (order !== "before") return;
         const pending = await workbench.submit("owner", key, {
           delivery: "queue", text: "人工后续排队", clientMessageId: "human-q-unverified", requestId: "req-human-q-unverified",
         });
@@ -1804,6 +1805,13 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
         humanPendingId = pending.messageId;
       },
     });
+    if (order === "after") {
+      expect(s.workbench.queueForSessionKey(s.key)?.paused).toBe(false);
+      const pending = await s.workbench.submit("owner", s.key, {
+        delivery: "queue", text: "人工后续排队", clientMessageId: "human-q-later", requestId: "req-human-q-later",
+      });
+      humanPendingId = pending.messageId;
+    }
     expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
     expect((await s.report()).ok).toBe(true);
     s.end();
@@ -1820,6 +1828,32 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     });
     expect(s.dev.sentTexts.some(t => t.ref === s.ref && t.text.includes("人工后续排队"))).toBe(false);
     expect(s.dev.started).toHaveLength(1);
+  });
+
+  it("lifts a team pause after an inbox pull races submit and a late success lacks delivery metadata", async () => {
+    const s = await codexSteerFixture({
+      beforeSteer: ({ dev, ref }) => {
+        const original = dev.onOp;
+        dev.onOp = async message => {
+          if (message.op === "steer" && message.args.ref === ref) await dev.teamCall(ref, "inbox");
+          return original(message);
+        };
+      },
+    });
+    expect(s.mail()).toMatchObject({ status: "read", hold_reason: "uncertain", outbox_id: s.outbox().id });
+    expect(s.mail().delivered_at).not.toBeNull();
+    const pending = await s.workbench.submit("owner", s.key, {
+      delivery: "queue", text: "确认后再发", clientMessageId: "human-q-pull", requestId: "req-human-q-pull",
+    });
+    expect(s.workbench.queueForSessionKey(s.key)?.paused).toBe(true);
+    s.dev.send({ type: "cli.reply", opId: s.outbox().op_id, ok: true, result: { accepted: true } });
+    await until(() => s.outbox().status === "sent" && !s.workbench.queueForSessionKey(s.key)?.paused, "settled after pull");
+    expect(s.mail()).toMatchObject({ status: "read", hold_reason: null });
+    expect(s.notices()).toHaveLength(0);
+    expect(s.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", pending.messageId)?.status).toBe("pending");
+    s.end();
+    await until(() => s.dev.sentTexts.some(t => t.ref === s.ref && t.text === "确认后再发"));
+    expect(s.steers).toHaveLength(1);
   });
 
   it("never clears a preserved human unconfirmed-sent pause on team steer confirmation, clearTeamPause, or late failed cleanup", async () => {

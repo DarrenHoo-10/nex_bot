@@ -770,15 +770,14 @@ export class CliAgentTeamScheduler {
     }
 
     if (status === "uncertain") {
-      const nextHold = alreadyDelivered ? mail.hold_reason : "uncertain";
+      // A pull proves the worker read the mail, but the outstanding operation
+      // still owns its pause until the outbox settles.
       const res = this.store.run(
         `UPDATE cli_team_mail
-         SET hold_reason=?, outbox_id=?
-         WHERE id=? AND status='read' AND (outbox_id IS NULL OR (hold_reason IS NULL AND ? IS NOT NULL))`,
-        nextHold,
+         SET hold_reason='uncertain', outbox_id=?
+         WHERE id=? AND status='read' AND (outbox_id IS NULL OR hold_reason IS NULL)`,
         resolvedOutboxId,
         mailId,
-        nextHold,
       );
       return { changed: Number(res.changes) > 0, stillPending: ts - Number(mail.created_at) < this.maxHoldMs };
     }
@@ -4445,8 +4444,7 @@ export class CliAgentTeamScheduler {
           }
           this.store.run(
             `UPDATE cli_team_mail
-             SET hold_reason=CASE WHEN status='read' AND delivered_at IS NOT NULL THEN hold_reason ELSE 'uncertain' END,
-                 outbox_id=?
+             SET hold_reason='uncertain', outbox_id=?
              WHERE id=? AND (status='queued' OR (status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')))`,
             submitted.messageId,
             mailId,
@@ -6155,8 +6153,7 @@ export class CliAgentTeamScheduler {
             for (const idItem of claimedIds) {
               this.store.run(
                 `UPDATE cli_team_mail
-                 SET hold_reason=CASE WHEN status='read' AND delivered_at IS NOT NULL THEN hold_reason ELSE 'uncertain' END,
-                     outbox_id=?
+                 SET hold_reason='uncertain', outbox_id=?
                  WHERE id=? AND (status='queued' OR (status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')))`,
                 submitted.messageId,
                 idItem,
