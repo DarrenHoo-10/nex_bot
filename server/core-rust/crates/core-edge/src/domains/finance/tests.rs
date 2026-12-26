@@ -120,6 +120,167 @@ impl Transfer for Target {
         })
     }
 }
+// Exercise the body limit and parsing used by the generic D02 route.
+async fn forward(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> std::result::Result<Body, ApiError> {
+    let api = state.service::<FinanceEdge>()?;
+    let gateway = state.service::<Arc<Gateway>>()?;
+    let selected = req.headers()["authorization"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap()
+        .to_string();
+    let grant = api
+        .authorize_proxy(&gateway, &state, &selected, req, |_| Ok(()))
+        .await?;
+    assert!(!grant.request.headers().contains_key("cookie"));
+    assert!(!grant.request.headers().contains_key("authorization"));
+    api.recheck_proxy(&gateway, &grant.session, &grant.scope, |_| Ok(()))
+        .await?;
+    Ok(grant.request.into_body())
+}
+
+async fn proxy_checks(state: &AppState, gateway: &Gateway, token: &str) {
+    let api = state.service::<FinanceEdge>().unwrap();
+    let req = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+    let valid = "/api/agents/topics?bot=b";
+    let Ok(grant) = api
+        .authorize_proxy(gateway, state, token, req(valid), |digest| {
+            assert_eq!(digest, hash(token));
+            Ok(())
+        })
+        .await
+    else {
+        panic!("authorized finance session")
+    };
+    assert!(
+        api.recheck_proxy(gateway, &grant.session, &grant.scope, |_| Ok(()))
+            .await
+            .is_ok()
+    );
+    assert!(
+        api.recheck_proxy(gateway, &grant.session, "changed", |_| Ok(()))
+            .await
+            .is_err()
+    );
+    let mut changed = grant.session.clone();
+    changed.version += 1;
+    assert!(
+        api.recheck_proxy(gateway, &changed, &grant.scope, |_| Ok(()))
+            .await
+            .is_err()
+    );
+    assert!(
+        api.authorize_proxy(gateway, state, token, req(valid), |_| Err(
+            CoreError::Unauthorized
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        api.authorize_proxy(gateway, state, "ordinary", req(valid), |_| Ok(()))
+            .await
+            .is_err()
+    );
+    let upgrade = Request::get(valid)
+        .header("upgrade", "websocket")
+        .body(Body::empty())
+        .unwrap();
+    assert!(
+        api.authorize_proxy(gateway, state, token, upgrade, |_| Ok(()))
+            .await
+            .is_err()
+    );
+    for path in [
+        "/api/agents/topics?bot=other",
+        "/api/agents/topics?bot=b&bot=other",
+        "/api/devices/phone",
+        "/api/wecom",
+        "/api/finance/channel",
+        "/api/state",
+        "/api/events",
+        "/api/finance/exchange",
+    ] {
+        assert!(matches!(
+            api.authorize_proxy(gateway, state, token, req(path), |_| Ok(()))
+                .await,
+            Err(ApiError(CoreError::Identity { status: 403, .. }))
+        ));
+    }
+
+    let routes = [
+        Route::new("/api/agents/input", Timeout::Normal, || post(forward))
+            .public()
+            .body_limit(80),
+        Route::new("/api/bots/model", Timeout::Normal, || post(forward)).public(),
+        Route::new("/api/devices/phone", Timeout::Normal, || post(forward)).public(),
+    ];
+    let router = http::router(&[&routes], state.clone());
+    for (path, body, status) in [
+        (
+            "/api/agents/input",
+            r#"{ "botId" : "b", "content":"hi" }"#,
+            200,
+        ),
+        ("/api/agents/input", r#"{"botId":"other"}"#, 403),
+        ("/api/agents/input", r#"{"botId":"b","botId":"other"}"#, 403),
+        ("/api/agents/input", r#"{"id":"b"}"#, 403),
+        ("/api/agents/input", "{", 400),
+        (
+            "/api/agents/input",
+            "                                                                                     {}",
+            400,
+        ),
+        ("/api/bots/model", r#"{"id":"b"}"#, 200),
+        ("/api/bots/model", r#"{"botId":"b"}"#, 403),
+        ("/api/devices/phone", "{", 403),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("cookie", "nex=fixture")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status, "{path}");
+        if body.len() > 80 {
+            let bytes = to_bytes(res.into_body(), 256).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+                "请求过大"
+            );
+        } else if status == 200 {
+            assert_eq!(
+                to_bytes(res.into_body(), 256).await.unwrap().as_ref(),
+                body.as_bytes()
+            );
+        }
+    }
+    let mut tx = gateway.write(&call()).await.unwrap();
+    tx.block_credential(&hash(token), grant.session.version)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        api.recheck_proxy(gateway, &grant.session, &grant.scope, |_| Ok(()))
+            .await
+            .is_err()
+    );
+    assert!(
+        api.authorize_proxy(gateway, state, token, req(valid), |_| Ok(()))
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn edge_redeems_once_and_routes_only_the_finance_bot() {
     isolated(|db|async move{
@@ -156,8 +317,7 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
         let stock=Stock::new(&format!("http://{addr}"),"x".repeat(32),"i".into(),"core".into(),None).unwrap();
         let (state,_)=gateway.clone().install(CancellationToken::new());
         let state=state.with_service(FinanceEdge{primary,stock,transfer:Arc::new(Target(primary))});
-        let api=state.service::<FinanceEdge>().unwrap();
-        let router=http::router(&[ROUTES],state);
+        let router=http::router(&[ROUTES],state.clone());
         let req=||Request::post("/api/finance/exchange").header("content-type","application/json").header("authorization",format!("Bearer {}","x".repeat(32)));
         let payload=||Body::from(r#"{"instanceId":"i","code":"code"}"#);
         let response=router.clone().oneshot(req().header("origin","https://example.org").body(payload()).unwrap()).await.unwrap();
@@ -169,10 +329,7 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
         assert_eq!(v.as_object().unwrap().len(),3);
         let token=s(&v["token"]);
         assert!(token.starts_with("stock_"));
-        assert!(api.authorize(&gateway,token,"GET",&"/api/agents/topics?bot=b".parse().unwrap(),&Value::Null).await.is_ok());
-        for route in ["/api/agents/topics?bot=other","/api/devices/phone","/api/wecom","/api/finance/channel"]{
-            assert!(matches!(api.authorize(&gateway,token,"GET",&route.parse().unwrap(),&Value::Null).await,Err(CoreError::Identity{status:403,..})))
-        }
+        proxy_checks(&state,&gateway,token).await;
         let replay=router.oneshot(req().body(payload()).unwrap()).await.unwrap();
         assert!(!replay.status().is_success());
         server.abort();

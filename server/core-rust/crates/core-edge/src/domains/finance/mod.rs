@@ -1,14 +1,10 @@
-//! Dedicated G exchange. D02 invokes authorize before dispatching stock_ credentials.
+//! Dedicated G exchange. D02 invokes authorize_proxy before dispatching stock_ credentials.
+mod proxy;
 use crate::{
     domains::identity::Gateway,
     http::{ApiError, AppState, LegacyJson, Required, Route, Timeout, jobs, legacy},
 };
-use axum::{
-    extract::State,
-    http::{HeaderMap, Uri},
-    response::Response,
-    routing::post,
-};
+use axum::{extract::State, http::HeaderMap, response::Response, routing::post};
 use core_domain::{
     CoreError, Result,
     access::Session,
@@ -18,6 +14,7 @@ use core_domain::{
 };
 use core_store::{Store, WriteTx};
 use core_wire::public::LegacyResponse;
+pub use proxy::FinanceRequest;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -132,46 +129,6 @@ impl FinanceEdge {
             .await?;
         tx.commit().await?;
         Ok(json!({"botId":bot,"token":bearer,"expiresAt":grant["expiresAt"]}))
-    }
-    /// Call with D02's selected bearer/cookie and the same parsed request body that will be forwarded.
-    /// Never retry a rejected local session as an ordinary user.
-    pub async fn authorize(
-        &self,
-        g: &Gateway,
-        bearer: &str,
-        method: &str,
-        uri: &Uri,
-        body: &Value,
-    ) -> Result<Session> {
-        if !bearer.starts_with("stock_") {
-            return Err(CoreError::Unauthorized);
-        }
-        let digest = hash(bearer);
-        let row = g.read().await?.finance_local(&digest).await?;
-        let session = Session {
-            id: s(&row["id"]).into(),
-            version: row["version"].as_u64().ok_or(CoreError::Unauthorized)?,
-        };
-        let bot = self
-            .transfer
-            .verify(
-                self.primary,
-                &session,
-                s(&row["issuer"]),
-                s(&row["subject"]),
-            )
-            .await?;
-        allowed(
-            method,
-            uri.path(),
-            uri.query().unwrap_or_default(),
-            body,
-            &bot,
-        )?;
-        if g.read().await?.finance_local(&digest).await? != row {
-            return Err(CoreError::Unauthorized);
-        }
-        Ok(session)
     }
 }
 pub const JOBS: &[jobs::Job] = &[jobs::Job {

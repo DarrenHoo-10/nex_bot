@@ -66,12 +66,34 @@ impl<M: Send> PgTx<M> {
         )
         .and_then(|v| v.as_i64()))
     }
+    /// G only. A signed return call contains an exact session and version,
+    /// never the bearer. Never accept the local desktop bootstrap here.
+    pub async fn finance_digest(
+        &mut self,
+        session: &core_domain::access::Session,
+    ) -> Result<String> {
+        let version = i64::try_from(session.version).map_err(|_| CoreError::Unauthorized)?;
+        sqlx::query_scalar(
+            "SELECT token_hash FROM control.user_sessions
+               WHERE wid=$1 AND id=$2 AND version=$3 AND protocol='local' AND id<>'desktop-owner'
+                 AND revoked_at IS NULL AND expires_at>$4",
+        )
+        .bind(self.context().wid())
+        .bind(&session.id)
+        .bind(version)
+        .bind(now())
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Unauthorized)
+    }
+
     /// G handles protocol=local separately from D02 native sessions. W never receives the bearer.
     pub async fn finance_local(&mut self, digest: &str) -> Result<Value> {
         one!(self,"SELECT jsonb_build_object('id',s.id,'version',s.version,'issuer',e.issuer,'subject',e.subject) FROM control.user_sessions s JOIN control.memberships m USING(wid,workspace_id,user_id)
         JOIN control.users u ON u.wid=s.wid AND u.id=s.user_id JOIN control.workspaces w ON w.wid=s.wid AND w.id=s.workspace_id AND w.owner_user_id=u.id
         JOIN control.identity_provider p ON p.wid=s.wid AND p.id=1 AND p.connected JOIN control.external_identities e ON e.wid=s.wid AND e.id=p.external_identity_id AND e.user_id=u.id AND e.issuer=p.base_url
-        WHERE s.wid=$1 AND s.token_hash=$2 AND s.protocol='local' AND s.revoked_at IS NULL AND s.expires_at>$3 AND s.workspace_id='personal' AND s.user_id='local-owner'
+        WHERE s.wid=$1 AND s.token_hash=$2 AND s.protocol='local' AND s.id<>'desktop-owner' AND s.revoked_at IS NULL AND s.expires_at>$3 AND s.workspace_id='personal' AND s.user_id='local-owner'
         AND m.status='active' AND u.status='active' AND w.status='active' AND e.status='active'
         AND NOT EXISTS(SELECT FROM control.deleted_subjects d WHERE d.wid=s.wid AND d.issuer=e.issuer AND d.subject=e.subject)
         AND NOT EXISTS(SELECT FROM control.identity i WHERE i.wid=s.wid AND i.issuer=e.issuer AND i.subject=e.subject AND i.revoked_at IS NOT NULL)

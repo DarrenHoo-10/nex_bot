@@ -31,23 +31,24 @@ pub fn scope(binding: &Value) -> String {
         &json!({"instanceId":binding["instance_id"],"issuer":binding["issuer"],"subject":binding["subject"]}),
     ))
 }
-/// Exact method/path pairs only. The caller supplies the original, undecoded query.
-pub fn allowed(method: &str, path: &str, query: &str, body: &Value, bot: &str) -> Result<()> {
-    if bot.is_empty() {
-        return Err(error(403, "此账号尚未连接金融助手"));
-    }
-    let ok = match (method, path) {
+/// Single allowlist for G forwarding and W admission. A POST with a target
+/// field needs the same decoded object the handler will receive.
+#[derive(Clone, Copy)]
+pub enum Restriction {
+    QueryBot,
+    Body(&'static str),
+    Finance,
+}
+
+pub fn restriction(method: &str, path: &str) -> Result<Restriction> {
+    match (method, path) {
         (
             "GET",
             "/api/agents/topics"
             | "/api/agents/messages"
             | "/api/agents/tasks"
             | "/api/agents/context",
-        ) => {
-            let mut bots =
-                url::form_urlencoded::parse(query.as_bytes()).filter(|(k, _)| k == "bot");
-            bots.next().is_some_and(|(_, v)| v == bot) && bots.next().is_none()
-        }
+        ) => Ok(Restriction::QueryBot),
         (
             "POST",
             "/api/agents/input"
@@ -56,8 +57,8 @@ pub fn allowed(method: &str, path: &str, query: &str, body: &Value, bot: &str) -
             | "/api/agents/retry"
             | "/api/agents/edit"
             | "/api/agents/delete-topic",
-        ) => body["botId"] == bot,
-        ("POST", "/api/bots/model") => body["id"] == bot,
+        ) => Ok(Restriction::Body("botId")),
+        ("POST", "/api/bots/model") => Ok(Restriction::Body("id")),
         (
             "GET",
             "/api/agents/finance"
@@ -70,8 +71,24 @@ pub fn allowed(method: &str, path: &str, query: &str, body: &Value, bot: &str) -
         | (
             "POST",
             "/api/finance/alias" | "/api/finance/alias/compact" | "/api/finance/alias/delete",
-        ) => true,
-        _ => false,
+        ) => Ok(Restriction::Finance),
+        _ => Err(error(403, FORBIDDEN)),
+    }
+}
+
+/// Exact method/path pairs only. The caller supplies the original, undecoded query.
+pub fn allowed(method: &str, path: &str, query: &str, body: &Value, bot: &str) -> Result<()> {
+    if bot.is_empty() {
+        return Err(error(403, "此账号尚未连接金融助手"));
+    }
+    let ok = match restriction(method, path)? {
+        Restriction::QueryBot => {
+            let mut bots =
+                url::form_urlencoded::parse(query.as_bytes()).filter(|(k, _)| k == "bot");
+            bots.next().is_some_and(|(_, v)| v == bot) && bots.next().is_none()
+        }
+        Restriction::Body(field) => body[field] == bot,
+        Restriction::Finance => true,
     };
     if ok {
         Ok(())
