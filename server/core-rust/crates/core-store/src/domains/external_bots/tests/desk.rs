@@ -227,6 +227,7 @@ async fn gathered_inbox_survives_boot_and_wake_is_not_reissued() {
         assert_eq!(t.read(&chat).await["messages"][0]["seq"],1);
         assert_eq!(t.request(Op::Inbox,"",Value::Null).await["idle"],true);
         let mut tx=t.writer(&t.job).await;
+        tx.lock_workflow().await.unwrap();
         let mut due=tx.claim_due(WAKE,10).await.unwrap();
         assert_eq!(due.len(),1);
         assert!(tx.external_dispatch(&t.svc,&due.pop().unwrap()).await.unwrap().is_none());

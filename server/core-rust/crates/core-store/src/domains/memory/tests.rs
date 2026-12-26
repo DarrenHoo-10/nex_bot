@@ -350,7 +350,7 @@ async fn settings_and_task_scope() {
 }
 // Each insert also runs the posting and library triggers. Keep seed
 // transactions below the production two-second bound on shared hosts.
-const SEED_BATCH: usize = 100;
+const SEED_BATCH: usize = 50;
 
 #[tokio::test]
 async fn thirty_thousand_notes() {

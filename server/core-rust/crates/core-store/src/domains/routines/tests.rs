@@ -68,19 +68,19 @@ INSERT INTO app.inbox(wid,bot_id,owner_id)
 // Receipts and occurrences reference actual D08 tool calls and tasks.
 const CALLS: &str = "
 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
- SELECT app.current_wid(),'seed-'||id,id,'local-owner','open' FROM app.bots WHERE id IN ('b','c');
-INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
- SELECT app.current_wid(),t,b,'local-owner','seed-'||b,'running',1,100
+ SELECT app.current_wid(),'seed-'||t,b,'local-owner','open'
  FROM (VALUES ('routine:t1','b'),('routine:t2','c'),('routine:t3','c'),('rolled-back','b')) ids(t,b);
+INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+ SELECT wid,substr(id,6),bot_id,owner_user_id,id,'running',1,100 FROM app.conversations WHERE id LIKE 'seed-%';
 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
  run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
  SELECT wid,'run-'||id,id,'personal',owner_user_id,conversation_id,bot_id,'rt-'||id,1,'worker','model',1,'m','active',1
- FROM app.tasks WHERE conversation_id IN ('seed-b','seed-c');
+ FROM app.tasks WHERE conversation_id LIKE 'seed-%';
 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
  assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
  SELECT wid,task_id,task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
  'entry',task_id,'routine.run','1','connector',bot_id,'{}','{}',repeat('a',64),'executing',1
- FROM app.task_runs WHERE conversation_id IN ('seed-b','seed-c');";
+ FROM app.task_runs WHERE conversation_id LIKE 'seed-%';";
 
 struct Adapter;
 impl Runtime<PgWrite> for Adapter {

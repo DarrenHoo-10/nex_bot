@@ -359,8 +359,12 @@ async fn failed_merge_and_resource_wake_are_isolated() {
         .execute(tx.connection())
         .await
         .expect("end");
-        sqlx::query("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
-            VALUES($1,'m','b','local-owner',1,'assistant','result','merge-report','report',6)")
+        sqlx::query("WITH slot AS (
+            UPDATE app.inbox SET next_seq=next_seq+1 WHERE wid=$1 AND bot_id='b'
+            RETURNING wid,bot_id,owner_id,next_seq-1 AS seq
+          )
+          INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+          SELECT wid,'m',bot_id,owner_id,seq,'assistant','result','merge-report','report',6 FROM slot")
             .bind(db.wid).execute(tx.connection()).await.expect("report message");
         sqlx::query("INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
             SELECT $1,j.id,j.id,t.id,'ready','ok',0,'m',6 FROM app.agent_jobs j JOIN app.tasks t ON (t.wid,t.conversation_id)=(j.wid,j.conversation_id) WHERE j.wid=$1").bind(db.wid).execute(tx.connection()).await.expect("report");

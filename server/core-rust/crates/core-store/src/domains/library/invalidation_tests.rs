@@ -2,21 +2,11 @@ use super::*;
 use crate::postgres::PgStore;
 use core_domain::access::WriteFence;
 
-// Minimal D27 sources. Install the bindings after loading the reference
-// projection, as in a cutover. All measured writes use the runtime role.
-const SOURCES: &str = "
-CREATE TABLE app.memory_documents(
-    wid uuid,id text,status text,scope text,bot_id text,book_id text,title text,
-    access_level text,summary text,version bigint,content_hash text,PRIMARY KEY(wid,id));
-CREATE TABLE app.memory_content(wid uuid,document_id text,content text,PRIMARY KEY(wid,document_id));
-CREATE TABLE app.workspace_memories(
-    wid uuid,id text,status text,title text,content text,sensitivity text,version bigint,
-    content_hash text,updated_at bigint,PRIMARY KEY(wid,id));
-CREATE TABLE app.assistant_topic_evidence(
-    wid uuid,topic_id text,memory_id text,PRIMARY KEY(wid,topic_id,memory_id));
-SELECT control.protect(t),control.guard(t) FROM unnest(ARRAY['app.memory_documents',
-    'app.memory_content','app.workspace_memories','app.assistant_topic_evidence']::regclass[]) t;
-SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';";
+// D27 owns the source tables and their row triggers. Use its actual
+// schema, including book membership, posting lists and privacy checks.
+const BOOK: &str = "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+    INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+    SELECT app.current_wid(),k,'personal','local-owner',k,'test','','workspace','active',1,1,1 FROM unnest(ARRAY['book','dest']) k;";
 
 const ATTACH: &str = "
 CREATE FUNCTION app.old_source() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -29,18 +19,32 @@ DROP FUNCTION app.old_source();
 ANALYZE;";
 
 async fn seed(db: &Database, store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFence) {
-    sqlx::raw_sql(SOURCES).execute(&db.admin).await.unwrap();
+    db.seed(store, ctx, fence, BOOK).await;
+    // Bound the seed transactions, not the measured update or the source set.
+    for from in (1..=10000).step_by(50) {
+        if (from - 1) % 250 == 0 {
+            store.renew(ctx, fence).await.unwrap();
+        }
+        db.seed(store,ctx,fence,&format!(
+            "INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,
+                source_json,status,created_at,updated_at,version,book_id,summary,access_level)
+             SELECT app.current_wid(),'d'||i,'personal','local-owner','workspace','title','d'||i,repeat('a',64),
+                '{{}}','active',1,1,1,'book','summary','L1' FROM generate_series({from},{end})i;
+             INSERT INTO app.memory_content SELECT app.current_wid(),'d'||i,repeat('x',256) FROM generate_series({from},{end})i;
+             INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
+             SELECT app.current_wid(),'n'||i,'personal','local-owner','workspace','fact','title',repeat('n',256),repeat('b',64),1,1
+             FROM generate_series({from},{end})i;", end=from+49)).await;
+    }
+    // The reference projection represents a fully processed import. Keep
+    // the production bindings enabled and settle only the seed work.
+    db.seed(
+        store,
+        ctx,
+        fence,
+        "DELETE FROM app.library_work WHERE kind IN ('note','document')",
+    )
+    .await;
     for sql in [
-        "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-         INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
-           SELECT app.current_wid(),k,'w','local-owner',k,'test','','workspace','active',1,1,1 FROM unnest(ARRAY['book','dest']) k;
-         INSERT INTO app.memory_documents
-           SELECT app.current_wid(),'d'||i,'active','workspace',NULL,'book','title','L1','summary',1,repeat('a',64)
-           FROM generate_series(1,10000)i;
-         INSERT INTO app.memory_content SELECT wid,id,repeat('x',256) FROM app.memory_documents;
-         INSERT INTO app.workspace_memories
-           SELECT app.current_wid(),'n'||i,'active','title',repeat('n',256),'normal',1,repeat('b',64),1
-           FROM generate_series(1,10000)i;",
         "INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,ciphertext,failures,next_at)
            SELECT app.current_wid(),k||i,'f','test',0,0 FROM generate_series(1,10000)i,unnest(ARRAY['d','n']) k;
          INSERT INTO app.library_inputs SELECT wid,CASE WHEN chapter_id LIKE 'n%' THEN 'note:' ELSE 'document:' END||chapter_id,chapter_id FROM app.library_drafts;
@@ -57,6 +61,7 @@ async fn seed(db: &Database, store: &PgStore, ctx: &WorkspaceContext, fence: &Wr
          INSERT INTO app.library_command_results SELECT wid,lpad(id,64,'0'),'payload' FROM app.kb_books;
          INSERT INTO app.library_command_refs SELECT wid,lpad(id,64,'0'),id,'' FROM app.kb_books;",
     ] {
+        store.renew(ctx, fence).await.unwrap();
         db.seed(store,ctx,fence,sql).await;
     }
     // The state triggers on these tables also run in the fixture.
@@ -232,6 +237,7 @@ async fn ten_thousand_documents_and_notes_invalidate_by_statement() {
                 let sql = format!(
                     "{statement} WHERE {key} IN (SELECT '{prefix}'||i FROM generate_series(1,{n})i)"
                 );
+                store.renew(&ctx, &fence).await.unwrap();
                 let mut tx = store.write(&ctx, &fence).await.unwrap();
                 tx.lock_workflow().await.unwrap();
                 measured(&mut tx, op, &sql, n).await;
@@ -250,16 +256,19 @@ async fn mixed_edits_keep_appends_and_withdraw_both_ends_of_changed_sources() {
         let ctx=context(db.wid).await;
         let store=db.store().await;
         let fence=ctx.claim(&store,&call()).await.unwrap();
-        sqlx::raw_sql(SOURCES).execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,BOOK).await;
         sqlx::raw_sql(ATTACH).execute(&db.admin).await.unwrap();
         db.seed(&store,&ctx,&fence,"
-            INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-            INSERT INTO app.memory_documents SELECT app.current_wid(),k,'active','workspace',NULL,'book','title','L1','prior',1,'a'
+            INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,
+              source_json,status,created_at,updated_at,version,book_id,summary,access_level)
+              SELECT app.current_wid(),k,'personal','local-owner','workspace','title',k,repeat('a',64),
+              '{}','active',1,1,1,'book','prior','L1'
               FROM unnest(ARRAY['append','replace','same']) k;
             INSERT INTO app.memory_content SELECT wid,id,'original' FROM app.memory_documents;
-            INSERT INTO app.workspace_memories SELECT app.current_wid(),k,'active','note','text','normal',1,'h',1
+            INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
+              SELECT app.current_wid(),k,'personal','local-owner','workspace','fact','note','text',repeat('b',64),1,1
               FROM unnest(ARRAY['n1','n2']) k;
-            INSERT INTO app.assistant_topic_evidence SELECT app.current_wid(),'one',k FROM unnest(ARRAY['a','b']) k;
+            INSERT INTO app.assistant_topic_evidence(wid,topic_id,memory_id,added_at) SELECT app.current_wid(),'one',k,1 FROM unnest(ARRAY['a','b']) k;
             INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,failures,next_at)
               SELECT app.current_wid(),k,'ref',0,0 FROM unnest(ARRAY['document:append','document:replace',
               'document:same','note:n1','note:n2','memory:one','memory:two','memory:other']) k;
@@ -296,20 +305,15 @@ async fn nested_d27_chunk_cleanup_preserves_chapter_keys_for_source_withdrawal()
         let ctx=context(db.wid).await;
         let store=db.store().await;
         let fence=ctx.claim(&store,&call()).await.unwrap();
-        sqlx::raw_sql(SOURCES).execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,BOOK).await;
         sqlx::raw_sql(ATTACH).execute(&db.admin).await.unwrap();
-        // D27's row trigger runs before the outer AFTER STATEMENT trigger.
-        sqlx::raw_sql("CREATE FUNCTION app.remove_chunks_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN
-              DELETE FROM app.document_chunks WHERE wid=OLD.wid AND document_id=OLD.id;
-              RETURN NULL;
-            END $$;
-            CREATE TRIGGER memory_gone AFTER UPDATE OF status ON app.memory_documents
-              FOR EACH ROW WHEN(NEW.status='deleted') EXECUTE FUNCTION app.remove_chunks_fixture()")
-            .execute(&db.admin).await.unwrap();
+        // The actual D27 memory_gone row trigger deletes chunks before
+        // the outer D26 statement trigger processes the chapter references.
         db.seed(&store,&ctx,&fence,"
-            INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-            INSERT INTO app.memory_documents SELECT app.current_wid(),k,'active','workspace',NULL,'book','title','L1','prior',1,'a'
+            INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,
+              source_json,status,created_at,updated_at,version,book_id,summary,access_level)
+              SELECT app.current_wid(),k,'personal','local-owner','workspace','title',k,repeat('a',64),
+              '{}','active',1,1,1,'book','prior','L1'
               FROM unnest(ARRAY['keep','one','two']) k;
             INSERT INTO app.document_chunks SELECT wid,id,0,'',1,1,'body','h',1 FROM app.memory_documents;
             INSERT INTO app.library_page_catalog SELECT wid,id,book_id,scope,version,
