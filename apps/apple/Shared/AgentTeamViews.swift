@@ -288,7 +288,8 @@ struct AgentTeamPanel: View {
         let runId = run.id
         let tone = workerTone(worker.status)
         let active = worker.sessionKey == selectedKey
-        let canStop = allowStop && worker.status.isLive
+        let completed = worker.status == .reported && (worker.gate == nil || worker.gate?.phase == "accepted")
+        let canStop = allowStop && (worker.status.isLive || completed)
         let stopping = busyKey == "stop:\(runId):\(worker.name)"
         let permLabel = CliPermissions.label(engine: worker.engine, mode: worker.permissions)
         let remoteDevice = run.remoteDeviceName(for: worker, deviceName: { deviceName?($0) })
@@ -1174,7 +1175,7 @@ struct AgentTeamSettingsView: View {
     @State private var error = ""
     @State private var scriptError = ""
 
-    private let workerCounts = Array(1...10)
+    private let workerCounts = Array(1...CliTeamSettings.maxWorkerLimit)
     private let supportedEngines: [CliEngine] = [.claude, .codex, .agy]
     private let scriptPlaceholder = """
     用自然语言描述协作规则，主会话开启协作时注入提示词，例如：

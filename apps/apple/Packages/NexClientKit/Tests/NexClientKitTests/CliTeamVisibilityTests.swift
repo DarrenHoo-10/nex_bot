@@ -4,6 +4,16 @@ import XCTest
 // Collaboration workers that ended without ever being used are hidden, as on Web.
 
 final class CliTeamVisibilityTests: XCTestCase {
+    func testTeamWorkerLimit() throws {
+        XCTAssertEqual(CliTeamSettings(maxWorkers: 20).maxWorkers, 20)
+        XCTAssertEqual(CliTeamSettings(maxWorkers: 21).maxWorkers, 20)
+        for value in [1, 10, 15, 20, 21] {
+            let json = #"{"maxWorkers":\#(value)}"#
+            let settings = try JSONDecoder().decode(CliTeamSettings.self, from: Data(json.utf8))
+            XCTAssertEqual(settings.maxWorkers, min(20, value))
+        }
+    }
+
     private func worker(_ extra: String) throws -> CliTeamWorkerView {
         let json = #"{"id":"w1","runId":"r1","name":"agy-1","engine":"agy","status":"stopped""# + extra + "}"
         return try JSONDecoder().decode(CliTeamWorkerView.self, from: Data(json.utf8))

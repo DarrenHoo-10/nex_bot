@@ -654,7 +654,7 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var model: String?
     public var status: CliTeamWorkerStatus
     public var pendingRequest: CliTeamPendingRequest?
-    /// Ended without ever receiving its task or reporting: no place under the worker limit, never listed (as on Web).
+    /// Hide workers stopped before receiving a task or reporting, as on Web.
     public var unused: Bool
     public var summary: String?
     public var findingsCount: Int?
@@ -788,7 +788,7 @@ public struct CliTeamRunView: Sendable, Hashable, Identifiable, Decodable {
         title = rawTitle?.isEmpty == false ? String(rawTitle!.prefix(200)) : "协作"
         status = (try? c.decodeIfPresent(CliTeamRunStatus.self, forKey: .status)) ?? .finished
         let rawLimit = (try? c.decodeIfPresent(Int.self, forKey: .limit)) ?? 5
-        limit = max(1, min(20, rawLimit))
+        limit = max(1, min(CliTeamSettings.maxWorkerLimit, rawLimit))
         let rawLimitHit = (try? c.decodeIfPresent(String.self, forKey: .limitHit))?.trimmingCharacters(in: .whitespacesAndNewlines)
         limitHit = rawLimitHit?.isEmpty == false ? String(rawLimitHit!.prefix(300)) : nil
         if let n = try? c.decodeIfPresent(Int.self, forKey: .heldCount), n > 0 { heldCount = n } else { heldCount = nil }
@@ -849,6 +849,7 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
     public var script: String
     public var limits: CliTeamLimits
 
+    public static let maxWorkerLimit = 20
     public static let defaults = CliTeamSettings(
         dispatchMode: .prompt,
         maxWorkers: 5,
@@ -866,7 +867,7 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
                 enabledEngines: [CliEngine] = [.claude, .codex, .agy], installedEngines: [CliEngine] = [.claude, .codex, .agy],
                 defaultPermissions: [String: String] = [:], script: String = "", limits: CliTeamLimits = .defaults) {
         self.dispatchMode = dispatchMode
-        self.maxWorkers = max(1, min(10, maxWorkers))
+        self.maxWorkers = max(1, min(Self.maxWorkerLimit, maxWorkers))
         self.allowNexInAsk = allowNexInAsk
         self.networkProxy = networkProxy
         self.enabledEngines = enabledEngines
@@ -889,7 +890,7 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = Self.defaults
         dispatchMode = (try? c.decodeIfPresent(CliTeamDispatchMode.self, forKey: .dispatchMode)) ?? d.dispatchMode
-        maxWorkers = max(1, min(10, (try? c.decodeIfPresent(Int.self, forKey: .maxWorkers)) ?? d.maxWorkers))
+        maxWorkers = max(1, min(Self.maxWorkerLimit, (try? c.decodeIfPresent(Int.self, forKey: .maxWorkers)) ?? d.maxWorkers))
         if let v = try? c.decodeIfPresent(Bool.self, forKey: .allowNexInAsk) {
             allowNexInAsk = v
         } else if let v = try? c.decodeIfPresent(Bool.self, forKey: .allowNexagentInAsk) {

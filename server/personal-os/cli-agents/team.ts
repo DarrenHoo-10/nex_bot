@@ -43,6 +43,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import {
   DEFAULT_TEAM_SETTINGS,
+  MAX_TEAM_WORKERS,
   buildTeamReportBrief,
   buildTeamTaskBrief,
   extractTeamBlockerInfo,
@@ -52,6 +53,7 @@ import {
   isWorkerVisible,
   parseTeamSettings,
   teamReviewView,
+  teamWorkerLimit,
   type CliTeamCardKind,
   type CliTeamDeviceConfig,
   type CliTeamFinding,
@@ -309,6 +311,16 @@ interface WorkerSessionSnapshot {
 
 function asRec(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+const WORKER_LIMIT_HIT = "已达到单次协作工人上限";
+const REVIEW_LIMIT_HIT = "自动审查需要两个工人名额";
+
+function workerLimitError(limit: number, occupied: number, review: boolean): string | undefined {
+  const remaining = Math.max(0, limit - occupied);
+  if (remaining >= (review ? 2 : 1)) return;
+  return review ? `${REVIEW_LIMIT_HIT}（实现者和审查者各一个），当前剩余 ${remaining} 个`
+    : `${WORKER_LIMIT_HIT}（${limit} 个）`;
 }
 
 function asStr(value: unknown, max = 32_000): string {
@@ -1358,8 +1370,13 @@ export class CliAgentTeamScheduler {
   private runViewFromRow(row: Row): CliTeamRunView {
     const runId = String(row.id);
     const link = teamDispatchLink(this.store, runId);
+    const live = isRunLive(String(row.status) as CliTeamRunStatus);
     const limits = this.parseLimits(row.limits_json);
     const workerRows = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=? ORDER BY created_at, rowid", runId);
+    let limitHit = row.limit_hit ? String(row.limit_hit) : undefined;
+    if (live && (limitHit?.startsWith(WORKER_LIMIT_HIT) || limitHit?.startsWith(REVIEW_LIMIT_HIT))) {
+      limitHit = workerLimitError(limits.maxWorkers, this.occupiedWorkerSlots(runId, workerRows), limitHit.startsWith(REVIEW_LIMIT_HIT));
+    }
     const workers = workerRows.map((workerRow) => this.workerView(workerRow, link));
     const heldCount = Number(
       this.store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=? AND status='held' AND (hold_reason IS NULL OR hold_reason!='withdrawn')", runId)?.n ?? 0,
@@ -1372,7 +1389,7 @@ export class CliAgentTeamScheduler {
       title: String(row.title),
       status: String(row.status) as CliTeamRunStatus,
       limit: limits.maxWorkers,
-      ...(row.limit_hit ? { limitHit: String(row.limit_hit) } : {}),
+      ...(limitHit ? { limitHit } : {}),
       ...(heldCount > 0 ? { heldCount } : {}),
       ...(summary ? { summary } : {}),
       workers,
@@ -1546,9 +1563,21 @@ export class CliAgentTeamScheduler {
     );
   }
 
-  /** Ended without ever being used: takes no place under the worker limit and is hidden everywhere. */
-  private workerUnused(row: Row): boolean {
-    return String(row.status) === "stopped" && !this.workerEngaged(String(row.run_id), String(row.id));
+  /** Reported workers remain available for follow-up until stopped. An open
+   * review keeps both slots, including the seat of a reviewer being replaced. */
+  private occupiedWorkerSlots(runId: string, workers = this.store.all("SELECT id, status FROM cli_team_workers WHERE run_id=?", runId)): number {
+    const reserved = new Set<string>();
+    for (const gate of this.store.all("SELECT implementer, reviewer, phase FROM cli_team_reviews WHERE run_id=?", runId)) {
+      if (terminal(gate)) continue;
+      reserved.add(String(gate.implementer));
+      reserved.add(String(gate.reviewer));
+    }
+    return workers.filter(w => (w.status !== "failed" && w.status !== "stopped") || reserved.has(String(w.id))).length;
+  }
+
+  private workerLimitForLead(leadKey: string | undefined, settings: CliTeamSettings): number {
+    const run = leadKey && this.activeRunRow(leadKey);
+    return run ? this.parseLimits(run.limits_json).maxWorkers : settings.maxWorkers;
   }
 
   private notifyRun(runId: string): void {
@@ -2224,6 +2253,7 @@ export class CliAgentTeamScheduler {
     callerSession: CliSessionView | null = null,
   ): TeamCallResult {
     const current = this.settings();
+    const maxWorkers = this.workerLimitForLead(isWorker ? undefined : callerKey, current);
     const pushable = isWorker || !callerSession || this.leadPushable(callerSession);
     const trimmedScript = !isWorker ? current.script.trim() : "";
     let scriptBlock = "";
@@ -2299,7 +2329,7 @@ export class CliAgentTeamScheduler {
       "- `nex reply <消息ID> --text <答复>` — 回答工人的提问",
       "- `nex approve <请求ID> [--deny|--escalate] [--always] [--reason <原因>]` — 审批工人的权限请求（默认允许；判定为高危操作时加 `--escalate` 转交用户）",
       "- `nex read <工人> [--limit n]` — 读取工人最近对话记录",
-      "- `nex stop <工人> [--reason <原因>]` — 停止工人",
+      "- `nex stop <工人> [--reason <原因>]` — 停止已完成的工人可释放名额，保留交付结果、汇报和对话记录。停止未完成的工人会中断任务，自动审查请等验收后再释放。",
       "- `nex done --file <交付摘要文件>` — 所有工人结算且闭环完成后声明协作完成",
       "",
       "## 常见组合示例（并非固定流程，按用户要求灵活安排）",
@@ -2309,7 +2339,7 @@ export class CliAgentTeamScheduler {
       "",
       "## 规则",
       triggerRule,
-      `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）；多轮评审请用 \`nex send <工人>\` 复用已有工人。`,
+      `- 用户提出协作后由你安排分工，不用每一步都问用户。同时最多占用 ${maxWorkers} 个工人名额。已汇报的工人默认保留，可用 \`nex send <工人>\` 复用。无需跟进时可用 \`nex stop <工人>\` 释放名额，再用 \`nex start\` 派新工人。`,
       "- **严禁绕过协作模式**：不要在终端/PowerShell 直接执行 `claude`/`codex`/`agy` CLI 来做评审或协作；跨仓库或已有工作树请传 `--cwd <本机绝对目录>`。",
       "- **跨设备派发**：先用 `nex devices` 查看同账号在线设备，再用 `nex agents --device <设备>` / `nex models --device <设备>` 确认目标设备的工具与模型，最后用 `nex start <agent> --device <设备> --cwd \"<目标目录>\"` 派发（`--in here|worktree` 均可用，`--in <工人>` 跟随该工人的设备与目录）。跨设备工人看不到主会话本机文件，任务说明要写全所需背景与上下文，不要假设目标电脑上有本机未提交文件。",
       "- 所有协作工人均以最高权限（full）启动，无需传 `--permissions`；审查角色（review、审查、评审、验收、复核）通过任务规则软约束为只读，仅阅读与分析代码，不得修改代码。",
@@ -2327,7 +2357,7 @@ export class CliAgentTeamScheduler {
       text,
       data: {
         dispatchMode: current.dispatchMode,
-        maxWorkers: current.maxWorkers,
+        maxWorkers,
         pushable,
         ...(scriptInjected ? { script: trimmedScript } : {}),
       },
@@ -2547,6 +2577,7 @@ export class CliAgentTeamScheduler {
       }
     }
     const scriptBlock = leadKey ? this.consumeUnseenScript(leadKey, current) : "";
+    const maxWorkers = this.workerLimitForLead(leadKey, current);
     const deviceHeader = isRemote ? `设备 ${JSON.stringify(targetDeviceName)} · ` : "";
     const nextStep = dispatchOff
       ? "当前设置已关闭协作派活（用户可在 设置 -> 协作 中开启）。"
@@ -2556,7 +2587,7 @@ export class CliAgentTeamScheduler {
     return {
       ok: true,
       text: [
-        `可派活 Agent（${deviceHeader}上限 ${current.maxWorkers}，模式 ${current.dispatchMode}）：`,
+        `可派活 Agent（${deviceHeader}上限 ${maxWorkers}，模式 ${current.dispatchMode}）：`,
         ...lines,
         nextStep,
         ...(scriptBlock ? ["", scriptBlock] : []),
@@ -2565,7 +2596,7 @@ export class CliAgentTeamScheduler {
         ...(isRemote ? { deviceId: targetDeviceId, deviceName: targetDeviceName } : {}),
         agents: rows.map(({ terminalReady: _t, supportsFull: _s, ...rest }) => rest),
         dispatchMode: current.dispatchMode,
-        maxWorkers: current.maxWorkers,
+        maxWorkers,
       },
     };
   }
@@ -2617,7 +2648,7 @@ export class CliAgentTeamScheduler {
     const inTarget = asStr(args.in, 120).trim() || "here";
     const hasRawCwd = args.cwd !== undefined;
     const explicitCwd = asStr(args.cwd, 4096).trim() || undefined;
-    const afterNames = parseStringList(args.after, 20);
+    const afterNames = parseStringList(args.after, MAX_TEAM_WORKERS);
     const requestedModel = asStr(args.model, 200).trim() || undefined;
     const effort = asStr(args.effort, 32).trim() || undefined;
     const explicitGoal = asStr(args.goal, 400).trim() || undefined;
@@ -2935,17 +2966,10 @@ export class CliAgentTeamScheduler {
       }
       const existingWorkers = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=?", runId);
       const failedWorkers = existingWorkers.filter((w) => String(w.status) === "failed").length;
-      // Failed starts and workers that ended without ever being used do not take a place under the limit.
-      const liveOrSettledWorkers = existingWorkers.filter(w => {
-        if (w.status !== "failed" && !this.workerUnused(w)) return true;
-        const gate = reviewFor(this.store, String(w.id));
-        return gate && !terminal(gate); // A decision still owns its replacement seat.
-      });
-      if (liveOrSettledWorkers.length + (review ? 2 : 1) > limits.maxWorkers) {
-        limitHitReason = review ? `自动审查需要两个工人名额（实现者和审查者各一个），当前剩余 ${limits.maxWorkers - liveOrSettledWorkers.length} 个`
-          : `已达到单次协作工人上限（${limits.maxWorkers} 个）`;
+      limitHitReason = workerLimitError(limits.maxWorkers, this.occupiedWorkerSlots(runId, existingWorkers), Boolean(review)) ?? null;
+      if (limitHitReason) {
         this.store.run("UPDATE cli_team_runs SET limit_hit=?, updated_at=? WHERE id=?", limitHitReason, ts, runId);
-        validationError = `${limitHitReason}。请复用已有工人（\`nex send <工人>\`）或先完成当前协作（\`nex done\`）。`;
+        validationError = `${limitHitReason}。可用 \`nex stop <工人>\` 释放已完成工人的名额，或用 \`nex send <工人>\` 复用已有工人。`;
         return;
       }
       const maxFailedAttempts = Math.max(6, limits.circuitBreakerFailures * 3);
@@ -2991,8 +3015,9 @@ export class CliAgentTeamScheduler {
       }
 
       // Allocate unique worker name `<engine>-<n>` atomically inside the transaction
+      const names = new Set(existingWorkers.map(w => String(w.name)));
       let index = 1;
-      while (existingWorkers.some((w) => String(w.name) === `${engine}-${index}`)) index++;
+      while (names.has(`${engine}-${index}`)) index++;
       workerName = `${engine}-${index}`;
       unmetDeps = pendingDeps;
       if (retry?.worktree) {
@@ -3041,7 +3066,7 @@ export class CliAgentTeamScheduler {
           phase: unmetDeps.length ? "waiting" : "implementing", action: "baseline", updated_at: ts,
         });
       }
-      this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+      this.touchWorkerSlots(runId, ts);
       if (retry) {
         const notice = `用户重试了 ${retry.sourceName}，新工人 ${workerName}（${engine}/${model ?? "默认模型"}）`;
         if (!review) this.enqueueMail({ runId, sender: "nex", recipient: "lead", type: "notice", subject: notice, body: notice });
@@ -3726,10 +3751,10 @@ export class CliAgentTeamScheduler {
         : "\n注意：检测到频繁轮询。汇报不会自动唤醒本会话：启用钩子时下轮自动附带，否则请运行 `nex inbox` 查看。")
       : "";
 
-    const visibleWorkers = view.workers.filter(isWorkerVisible);
+    const occupied = isRunLive(view.status) ? this.occupiedWorkerSlots(view.id) : 0;
     const failedCount = view.workers.filter(worker => !isWorkerVisible(worker) && worker.phase !== "failed").length;
     const lines = [
-      `协作：${view.title}（${view.status}，有效工人 ${visibleWorkers.length}/${view.limit}${failedCount > 0 ? `，另有 ${failedCount} 个未生效的工人已隐藏` : ""}）`,
+      `协作：${view.title}（${view.status}，有效工人 ${occupied}/${view.limit}${failedCount > 0 ? `，另有 ${failedCount} 个未生效的工人已隐藏` : ""}）`,
       ...(view.limitHit ? [`限制提示：${view.limitHit}`] : []),
       ...(view.heldCount ? [`待投递/待确认消息：${view.heldCount} 条`] : []),
       ...view.workers.filter(worker => isWorkerVisible(worker) || worker.phase === "failed").map((worker) => {
@@ -4129,6 +4154,9 @@ export class CliAgentTeamScheduler {
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) return { ok: false, error: `找不到工人 ${workerName}` };
     if (worker.review_replaced_by) return { ok: false, error: "审查工人已被替换" };
+    if (worker.status === "stopped" || worker.status === "failed") {
+      return { ok: false, error: `工人 ${workerName} 已停止，请用 \`nex start\` 重新派活` };
+    }
     if (!worker.session_key) return { ok: false, error: `工人 ${workerName} 尚未启动完成，无法发送消息` };
 
     const workerId = String(worker.id);
@@ -4395,6 +4423,15 @@ export class CliAgentTeamScheduler {
       });
       const deliveredAt = this.clock();
 
+      // stop can release this seat while submit is awaiting the device. A late
+      // receipt must never reopen the assignment or consume a replacement's seat.
+      if (needsFollowUp && !this.store.get(
+        `SELECT 1 FROM cli_team_workers w JOIN cli_team_runs r ON r.id=w.run_id
+         WHERE w.id=? AND w.status='active' AND r.status IN ('active','paused')`, workerId,
+      )) {
+        withdrawSteerOutbox(submitted.messageId);
+        return { ok: false, error: `${workerName} 已停止，未开启跟进任务。` };
+      }
       if (submitted.status === "sent" || submitted.status === "confirmed") {
         this.leadDispatchedAt.set(leadKey, deliveredAt);
         this.store.transaction(() => {
@@ -4519,7 +4556,7 @@ export class CliAgentTeamScheduler {
       }
     }
     if (worker.status === "stopped" || worker.status === "failed") {
-      return { ok: false, error: `工人 ${String(worker.name)} 已停止，如需继续请使用 \`nex send ${String(worker.name)}\`` };
+      return { ok: false, error: `工人 ${String(worker.name)} 已停止，请用 \`nex start\` 重新派活` };
     }
 
     this.enforceRecipientQueueLimit(runId, sender, String(worker.name), false);
@@ -4729,9 +4766,12 @@ export class CliAgentTeamScheduler {
     const reason = asStr(args.reason, 400).trim() || "主会话停止";
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) return { ok: false, error: `找不到工人 ${workerName}` };
-    const link = this.taskLink(runId, this.workerTask(runId, String(worker.id)), args);
+    const task = this.workerTask(runId, String(worker.id));
+    const link = this.taskLink(runId, task, args);
+    const gate = reviewFor(this.store, String(worker.id));
+    const released = worker.status === "active" && task?.status === "succeeded" && (!gate || terminal(gate));
     await this.stopWorkerInternal(`team:${runId}:lead`, runId, worker, reason, false, isNative, callRequestId);
-    return { ok: true, text: `已停止 ${workerName}（${reason}）。`, data: { ...link, worker: workerName, status: "stopped" } };
+    return { ok: true, text: `已停止 ${workerName}（${reason}）。${released ? "已释放名额，交付结果已保留。" : ""}`, data: { ...link, worker: workerName, status: "stopped" } };
   }
 
 
@@ -5693,6 +5733,8 @@ export class CliAgentTeamScheduler {
     const workerName = String(worker.name);
     const freshWorker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId) ?? worker;
     if (freshWorker.review_replaced_by) throw new CliOpError("conflict", "审查工人已被替换");
+    const gate = reviewFor(this.store, workerId);
+    if (freshWorker.status === "stopped" && (!notifyLead || !gate || terminal(gate))) return;
     const unsettledDispatch = this.store.get(
       "SELECT id FROM cli_team_dispatches WHERE worker_id=? AND status IN ('starting','running','unknown') LIMIT 1",
       workerId,
@@ -5701,7 +5743,6 @@ export class CliAgentTeamScheduler {
       "SELECT id FROM cli_team_tasks WHERE worker_id=? AND status IN ('waiting','ready','running') LIMIT 1",
       workerId,
     );
-    const gate = reviewFor(this.store, workerId);
     // An explicit user stop still cancels the pair. A lead can retire
     // just the reviewer without discarding work in progress or its result.
     if (!notifyLead && gate?.reviewer === workerId && !terminal(gate)) {
@@ -5764,7 +5805,7 @@ export class CliAgentTeamScheduler {
         "UPDATE cli_team_mail SET status='read', hold_reason='cancelled', outbox_id=NULL, read_at=COALESCE(read_at, ?) WHERE run_id=? AND recipient=? AND status IN ('pending','held','queued')",
         ts, runId, `worker:${workerId}`,
       );
-      this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+      this.touchWorkerSlots(runId, ts);
       if (hadUnsettled) {
         this.applyWorkerSettledTx(runId, workerName, "stopped");
         if (notifyLead) {
@@ -5793,7 +5834,7 @@ export class CliAgentTeamScheduler {
     }
     if (sessionKey) {
       if (hadUnsettled) this.refreshWorkerGit(freshWorker, true);
-      await this.stopWorkerSession(actor, sessionKey, reason);
+      await this.stopWorkerSession(actor, sessionKey, reason, !hadUnsettled && freshWorker.status === "active");
     }
     this.flushSyncAbsenceGraceForWorker(workerId, sessionKey);
 
@@ -8408,7 +8449,14 @@ export class CliAgentTeamScheduler {
     }
   }
 
-  private async stopWorkerSession(actor: string, sessionKey: string, reason: string): Promise<void> {
+  private touchWorkerSlots(runId: string, ts: number): void {
+    // Keep unrelated warnings such as the mail rate limit and launch breaker.
+    this.store.run(`UPDATE cli_team_runs SET updated_at=?,
+      limit_hit=CASE WHEN limit_hit LIKE ? OR limit_hit LIKE ? THEN NULL ELSE limit_hit END
+      WHERE id=?`, ts, WORKER_LIMIT_HIT + "%", REVIEW_LIMIT_HIT + "%", runId);
+  }
+
+  private async stopWorkerSession(actor: string, sessionKey: string, reason: string, retire = false): Promise<void> {
     // Deny any pending device approval/question cards on the worker so blocked hooks/prompts unwind cleanly.
     try {
       for (const req of this.hub.requests(sessionKey, { includeHidden: true })) {
@@ -8419,6 +8467,17 @@ export class CliAgentTeamScheduler {
         }
       }
     } catch { /* Continue stopping even if the session disappeared. */ }
+    // Interrupt alone leaves idle worker processes alive for the rest of the
+    // run. Close only the managed session, keeping the workbench and transcript.
+    if (retire) {
+      const session = this.hub.session(sessionKey);
+      if (!session?.online || session.state === "stopped" || (session.liveIn !== "nexbot" && session.sendVia !== "acp")) return;
+      if (session.state === "idle") {
+        try {
+          if ((await this.hub.stopSession(actor, sessionKey)).stopped) return;
+        } catch { /* Older devices only support interrupt. */ }
+      }
+    }
     try {
       await this.workbench.stop(actor, sessionKey);
     } catch {
@@ -8482,7 +8541,7 @@ export class CliAgentTeamScheduler {
   private leadReportFooter(runId: string, workerId: string, workerName: string, isReview: boolean): string {
     if (reviewFor(this.store, workerId)) return "\n\n主控提示（审查流程）：请核对最终结果和其他工人状态后再用 nex done 收尾。";
     const peers = this.store.all(
-      "SELECT id, name, role, title, status FROM cli_team_workers WHERE run_id=? AND status!='failed' ORDER BY created_at DESC, rowid DESC",
+      "SELECT id, name, role, title, status FROM cli_team_workers WHERE run_id=? AND status='active' ORDER BY created_at DESC, rowid DESC",
       runId,
     );
     const others = peers.filter((row) => String(row.id) !== workerId && String(row.name) !== workerName);
@@ -8514,7 +8573,7 @@ export class CliAgentTeamScheduler {
   private parseLimits(raw: unknown): { maxWorkers: number; mailPerHour: number; idlePauseHours: number; circuitBreakerFailures: number } {
     const parsed = this.parseJson<Record<string, unknown>>(raw);
     return {
-      maxWorkers: typeof parsed?.maxWorkers === "number" ? parsed.maxWorkers : DEFAULT_TEAM_SETTINGS.maxWorkers,
+      maxWorkers: teamWorkerLimit(parsed?.maxWorkers),
       mailPerHour: typeof parsed?.mailPerHour === "number" ? parsed.mailPerHour : DEFAULT_TEAM_SETTINGS.limits.mailPerHour,
       idlePauseHours: typeof parsed?.idlePauseHours === "number" ? parsed.idlePauseHours : DEFAULT_TEAM_SETTINGS.limits.idlePauseHours,
       circuitBreakerFailures: typeof parsed?.circuitBreakerFailures === "number" ? parsed.circuitBreakerFailures : DEFAULT_TEAM_SETTINGS.limits.circuitBreakerFailures,

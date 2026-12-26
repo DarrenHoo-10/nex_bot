@@ -20,6 +20,7 @@ import {
   formatWorkerStats,
   isPureNexCommand,
   isSafeDirectAgentCliArgs,
+  parseTeamRun,
   parseTeamWorker,
   summarizeFindingCounts,
 } from "../../../shared/cli-team.ts";
@@ -264,6 +265,7 @@ async function connectDevice(
         device.interruptedRefs.push(String(message.args.ref));
         return { ok: true, result: { outcome: "interrupted" } };
       }
+      if (message.op === "stop_session") return { ok: true, result: { stopped: true } };
       if (message.op === "read") return { ok: true, result: { items: [], more: false } };
       if (message.op === "archive") {
         device.archivedOps.push({ ref: String(message.args.ref), archived: Boolean(message.args.archived) });
@@ -897,6 +899,106 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   const issues = Array.from({ length: 6 }, (_, i) => ({ severity: "P1", issue: `**异常**\n/repo/src/a.ts 问题${i}`, file: "src/a.ts", line: i + 1 }));
   const completed = { outcome: "succeeded", brief: "已核对" };
 
+  it("upgrades the old maximum only once, retaining lower settings and closed run limits", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams, store } = f.app;
+    const spec = { agent: "agy", title: "准备", body: "准备目录" };
+    cliTeams.saveSettings({ maxWorkers: 10 });
+    const closed = (await dev.teamCall(leadRef, "start", spec)).data;
+    await dev.teamCall(leadRef, "stop", { worker: closed.worker });
+    expect((await dev.teamCall(leadRef, "done", { body: "结束" })).ok).toBe(true);
+    cliTeams.saveSettings({ maxWorkers: 4 });
+    const lower = (await dev.teamCall(leadRef, "start", spec)).data;
+    await dev.teamCall(leadRef, "stop", { worker: lower.worker });
+    expect((await dev.teamCall(leadRef, "done", { body: "结束" })).ok).toBe(true);
+    cliTeams.saveSettings({ maxWorkers: 10 });
+    const active = (await dev.teamCall(leadRef, "start", spec)).data;
+    expect(cliTeams.runView(active.runId)?.limit).toBe(10);
+    store.run("DELETE FROM schema_migrations WHERE version=142");
+    await dev.disconnect();
+    await f.close();
+    const second = await fixture(undefined, f);
+    expect(second.app.cliTeams.settings().maxWorkers).toBe(20);
+    expect(second.app.cliTeams.runView(active.runId)?.limit).toBe(20);
+    expect(second.app.cliTeams.runView(closed.runId)?.limit).toBe(10);
+    expect(second.app.cliTeams.runView(lower.runId)?.limit).toBe(4);
+    second.app.cliTeams.saveSettings({ maxWorkers: 10 });
+    await second.close();
+    const third = await fixture(undefined, f);
+    expect(third.app.cliTeams.settings().maxWorkers).toBe(10);
+    expect(third.app.cliTeams.runView(active.runId)?.limit).toBe(20);
+  });
+
+  it("caps occupied slots at 20, keeping reports, names and dependencies across replacements", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams, store } = f.app;
+    expect(cliTeams.saveSettings({ maxWorkers: 21 }).maxWorkers).toBe(20);
+    const spec = { agent: "agy", title: "处理", body: "检查" };
+    const { worker, runId, taskId, sessionKey } = (await dev.teamCall(leadRef, "start", spec)).data;
+    const ref = dev.started[0].ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(t => t.ref === ref));
+    expect((await dev.teamCall(ref, "report", completed)).ok).toBe(true);
+    const result = store.get("SELECT status, result FROM cli_team_tasks WHERE id=?", taskId);
+    expect(result?.status).toBe("succeeded");
+    for (let i = 2; i <= 20; i++) {
+      expect((await dev.teamCall(leadRef, "start", { ...spec, title: `任务${i}` })).ok).toBe(true);
+    }
+    expect((await dev.teamCall(leadRef, "start", spec)).error).toContain("nex stop");
+    expect((await dev.teamCall(leadRef, "status")).text).toContain("有效工人 20/20");
+    const stop = await dev.teamCall(leadRef, "stop", { worker });
+    expect(stop.text).toContain("已释放名额");
+    expect((await dev.teamCall(leadRef, "stop", { worker })).ok).toBe(true);
+    expect(dev.msgs.filter(m => m.type === "cli.op" && m.op === "stop_session" && m.args.ref === ref)).toHaveLength(1);
+    expect(cliTeams.runView(runId)?.limitHit).toBeUndefined();
+    expect((await dev.teamCall(leadRef, "status")).text).toContain("有效工人 19/20");
+    expect((await dev.teamCall(leadRef, "read", { worker })).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "start", gated)).error).toContain("剩余 1 个");
+    const next = await dev.teamCall(leadRef, "start", { ...spec, after: worker, in: worker });
+    expect(next).toMatchObject({ ok: true, data: { worker: "agy-21", runId } });
+    for (const mode of ["queue", "steer"]) {
+      expect((await dev.teamCall(leadRef, "send", { worker, mode, body: "迟到跟进" })).ok).toBe(false);
+    }
+    expect((await dev.teamCall(leadRef, "start", spec)).ok).toBe(false);
+    expect(store.get("SELECT status, result FROM cli_team_tasks WHERE id=?", taskId)).toEqual(result);
+    expect(store.get("SELECT status FROM cli_team_dispatches WHERE task_id=?", taskId)?.status).toBe("reported");
+    const view = cliTeams.runView(runId)!;
+    expect(view.workers).toHaveLength(21);
+    expect(view.workers[0]).toMatchObject({ name: worker, sessionKey, status: "stopped", summary: "已核对" });
+    expect(view.workers[0].unused).toBeUndefined();
+    const history = Array.from({ length: 100 }, (_, i) => ({ ...view.workers[0], id: `old-${i}`, name: `old-${i}` }));
+    expect(parseTeamRun({ ...view, workers: [...history, ...view.workers] })?.workers.at(-1)?.name).toBe("agy-21");
+  });
+
+  it.each(["confirmed", "uncertain"] as const)("does not reclaim a released slot on a late %s steer", async status => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams, cliWorkbench, store } = f.app;
+    cliTeams.saveSettings({ maxWorkers: 1 });
+    const spec = { agent: "agy", title: "准备", body: "准备" };
+    const { worker, taskId, sessionKey } = (await dev.teamCall(leadRef, "start", spec)).data;
+    const ref = dev.started[0].ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(t => t.ref === ref));
+    expect((await dev.teamCall(ref, "report", completed)).ok).toBe(true);
+    const submit = cliWorkbench.submit.bind(cliWorkbench);
+    let release: (() => void) | undefined;
+    cliWorkbench.submit = async (actor, key, input) => {
+      if (key !== sessionKey || !input.requestId.startsWith("team-steer:")) return submit(actor, key, input);
+      await new Promise<void>(resolve => { release = resolve; });
+      return { messageId: "late-steer", operationId: null, status, version: 2, queued: false };
+    };
+    const pending = dev.teamCall(leadRef, "send", { worker, mode: "steer", body: "稍后跟进" });
+    try {
+      await until(() => release, "steer in flight");
+      expect((await dev.teamCall(leadRef, "stop", { worker })).ok).toBe(true);
+      expect((await dev.teamCall(leadRef, "start", spec)).ok).toBe(true);
+    } finally {
+      cliWorkbench.submit = submit;
+      release?.();
+    }
+    expect((await pending).ok).toBe(false);
+    expect(store.get("SELECT status FROM cli_team_tasks WHERE id=?", taskId)?.status).toBe("succeeded");
+    expect((await dev.teamCall(leadRef, "status")).text).toContain("有效工人 1/1");
+  });
+
   it("starts workers only with the default account or one the user allowed", async () => {
     const { f, dev, leadRef } = await launchFixture();
     const account = (id: string, name: string, more = {}) => ({
@@ -1270,11 +1372,27 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const original = (await task(0)).data.assignmentId;
     expect((await dev.teamCall(leadRef, "stop", { worker: "codex-1" })).ok).toBe(true);
     expect(gate().phase).toBe("needs_decision");
+    expect((await dev.teamCall(leadRef, "status")).text).toContain("有效工人 2/5");
     expect((await decide("accept")).ok).toBe(false);
     expect((await decide("extend", { review: "claude" })).ok).toBe(true);
     expect(await report(0)).toBe(original);
     await until(() => sends(1) === 1);
     expect(dev.started[1].engine).toBe("claude");
+  });
+
+  it("releases accepted reviewers independently without invalidating acceptance", async () => {
+    const { dev, leadRef, gate, sends, report } = await singleRound();
+    await report(0);
+    await until(() => sends(1) === 1);
+    await report(1, { verdict: "pass" });
+    expect(gate().phase).toBe("accepted");
+    expect((await dev.teamCall(leadRef, "stop", { worker: "codex-1" })).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "status")).text).toContain("有效工人 1/5");
+    expect((await dev.teamCall(leadRef, "stop", { worker: "agy-1" })).ok).toBe(true);
+    expect(gate().phase).toBe("accepted");
+    expect((await dev.teamCall(leadRef, "status")).text).toContain("有效工人 0/5");
+    expect((await dev.teamCall(leadRef, "start", { agent: "agy", title: "下游", body: "核对", after: "agy-1,codex-1" })).ok).toBe(true);
+    expect(dev.started).toHaveLength(3);
   });
 
   it("nudges a supplemented reviewer before escalating a second silent turn", async () => {
