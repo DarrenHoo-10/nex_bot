@@ -852,3 +852,6 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
     })
     .await;
 }
+
+#[path = "invalidation_tests.rs"]
+mod invalidation_tests;
