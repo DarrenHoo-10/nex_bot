@@ -461,7 +461,7 @@ impl<M> PgTx<M> {
         if call.native && result["ok"] == true && !matches!(cmd, "inbox" | "pull" | "pull-ack") {
             let pending=one!(self,"SELECT to_jsonb(count(*)) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND status='pending' AND read_at IS NULL",c.run_id()).as_i64().unwrap_or_default();
             if pending > 0 {
-                let text = s(&result, "text");
+                let text = s(result, "text");
                 result["text"] =
                     format!("{text}\n\n另有 {pending} 条待拉取汇报，运行 `nex inbox` 查看。")
                         .into();
@@ -531,6 +531,7 @@ mod batch;
 mod bot_approvals;
 mod bots;
 mod cards;
+mod closure;
 mod dispatch;
 mod groups;
 mod models;

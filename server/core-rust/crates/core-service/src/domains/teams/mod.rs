@@ -80,7 +80,9 @@ async fn handle(
         && matches!(call.command.as_str(), "start" | "wake" | "approve" | "send")
     {
         for _ in 0..3 {
-            let progressed = drain(state, ctx, fence, false).await.unwrap_or(false);
+            let progressed = drain(state, ctx, fence, false, Some(call))
+                .await
+                .unwrap_or(false);
             let mut tx = state.store()?.read(ctx).await?;
             if let Some(final_result) = tx.team_result(call, facts).await? {
                 result = final_result;
@@ -97,15 +99,18 @@ async fn drain(
     ctx: &WorkspaceContext,
     fence: &WriteFence,
     lookup: bool,
+    inline: Option<&TeamCall>,
 ) -> Result<bool> {
     let sessions = state.service::<Teams>()?;
     let cipher = state.service::<WorkspaceCipher>()?;
     let store = state.store()?;
     let mut tx = store.write(ctx, fence).await?;
     let facts = sessions.0.snapshot(ctx)?;
-    let next = tx
-        .team_claim(&cipher, lookup, facts.automation_paused || !facts.synced)
-        .await?;
+    let paused = facts.automation_paused || !facts.synced;
+    let next = match inline {
+        Some(call) => tx.team_claim_call(&cipher, call, paused).await?,
+        None => tx.team_claim(&cipher, lookup, paused).await?,
+    };
     tx.commit().await?;
     let Some(job) = next else { return Ok(false) };
     store.validate(ctx, fence).await?;
@@ -146,8 +151,8 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
                     tx.commit().await?;
                 }
             }
-            let lookup = drain(&run.state, &run.context, &run.fence, true).await?;
-            let sent = drain(&run.state, &run.context, &run.fence, false).await?;
+            let lookup = drain(&run.state, &run.context, &run.fence, true, None).await?;
+            let sent = drain(&run.state, &run.context, &run.fence, false, None).await?;
             Ok(Some(
                 tokio::time::Instant::now()
                     + if sent || lookup || more {

@@ -13,6 +13,21 @@ impl PgWrite {
         let bot = s(a, "botId");
         let sent = a["sentAt"].as_i64();
         let now = self.team_time().await?;
+        if matches!(op, "stop" | "transfer") {
+            for dispatch in rows!(
+                self,
+                "SELECT to_jsonb(id) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND group_id=$1 AND status IN ('running','needs_user','reviewing') AND ($2::text IS NULL OR group_root_id=$2) AND ($3::text IS NULL OR bot_id<>$3)",
+                group,
+                root,
+                a["leadId"].as_str()
+            ) {
+                self.team_close_scope(
+                    closure::Scope::Dispatch(dispatch.as_str().ok_or(CoreError::Invalid)?),
+                    now,
+                )
+                .await?;
+            }
+        }
         let changed = match op {
             "is-group-session" => {
                 return Ok(one!(

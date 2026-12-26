@@ -157,17 +157,34 @@ fn response(op: &Value, outcome: Result<Value>) -> Value {
     let mut v = match outcome {
         Ok(v) if v.is_object() => v,
         Err(CoreError::Cli {
-            code: CliErrorCode::Unknown,
+            code: CliErrorCode::Unknown | CliErrorCode::DeviceOffline | CliErrorCode::HcUnavailable,
             ..
         }) => return unknown(),
         Err(err @ CoreError::Cli { .. }) => return json!({"ok":false,"error":err.public().message}),
         _ => return unknown(),
     };
-    if v["uncertain"] == true || v["ok"] == false || v["status"] == "unknown" {
+    // The lookup adapter returns the original operation's sourceKey. A
+    // transport error is never proof that the device rejected the operation.
+    if v["notExecuted"] != true
+        && matches!(
+            v["code"].as_str(),
+            Some("device_offline" | "timeout" | "rate_limited" | "internal" | "hc_unavailable")
+        )
+    {
+        v["ok"] = false.into();
+        v["uncertain"] = true.into();
         return v;
     }
-    if v["status"] == "withdrawn" || v["status"] == "failed" {
+    if v["notExecuted"] == true
+        || matches!(
+            v["status"].as_str(),
+            Some("withdrawn" | "failed" | "cancelled" | "undelivered")
+        )
+    {
         v["ok"] = false.into();
+        return v;
+    }
+    if v["uncertain"] == true || v["ok"] == false || v["status"] == "unknown" {
         return v;
     }
     match op["op"].as_str().unwrap_or_default() {
@@ -219,14 +236,21 @@ pub(super) async fn invoke(
     let sessions = state.service::<Teams>()?;
     let action = request(op);
     if !lookup && op["op"] == "start" {
-        let snapshot = sessions.0.snapshot(ctx)?;
+        let snapshot = match sessions.0.snapshot(ctx) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                return Ok(
+                    json!({"ok":false,"notExecuted":true,"error":"读取设备状态失败，操作尚未发出"}),
+                );
+            }
+        };
         let device = snapshot.devices.iter().find(|d| d["id"] == op["deviceId"]);
         if device.is_none_or(|d| d["online"] != true || d["syncing"] == true)
             || snapshot.automation_paused
             || !snapshot.synced
         {
             return Ok(
-                json!({"ok":false,"notExecuted":true,"retryable":true,"error":"目标设备正在同步状态，请稍后重试"}),
+                json!({"ok":false,"notExecuted":true,"error":"目标设备正在同步状态，请稍后重试"}),
             );
         }
         if let Some(d) = device {
@@ -235,7 +259,9 @@ pub(super) async fn invoke(
                 .as_array()
                 .is_some_and(|list| list.contains(&args["engine"]))
             {
-                return Ok(json!({"ok":false,"error":"目标电脑没有可派工的协作 Agent。"}));
+                return Ok(
+                    json!({"ok":false,"notExecuted":true,"error":"目标电脑没有可派工的协作 Agent。"}),
+                );
             }
             if !args["accountId"].is_null()
                 && (d["accountApi"] != true
@@ -247,13 +273,22 @@ pub(super) async fn invoke(
                         })
                     }))
             {
-                return Ok(json!({"ok":false,"error":"所选账号已移除或不再允许协作使用"}));
+                return Ok(
+                    json!({"ok":false,"notExecuted":true,"error":"所选账号已移除或不再允许协作使用"}),
+                );
             }
         }
     }
     let mut action = action;
     if !lookup && op["op"] == "send" {
-        let snapshot = sessions.0.snapshot(ctx)?;
+        let snapshot = match sessions.0.snapshot(ctx) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                return Ok(
+                    json!({"ok":false,"notExecuted":true,"error":"读取设备状态失败，操作尚未发出"}),
+                );
+            }
+        };
         let key = op["sessionKey"].as_str().unwrap_or_default();
         action["body"]["text"] =
             delivery(op, snapshot.sessions.get(key).unwrap_or(&Value::Null)).into();
@@ -293,6 +328,21 @@ mod tests {
         assert_eq!(action["dispatchId"], "d");
         assert_eq!(action["toolCallId"], "t");
         assert_eq!(action["sentAt"], 3);
+    }
+    #[test]
+    fn transport_failure_cannot_confirm_a_negative_receipt() {
+        let op = json!({"op":"stop","id":"orig"});
+        for code in ["device_offline", "timeout", "rate_limited", "internal"] {
+            let v = response(&op, Ok(json!({"ok":false,"code":code})));
+            assert_eq!(v["uncertain"], true);
+            assert_ne!(v["code"], "forbidden");
+        }
+        let v = response(
+            &op,
+            Ok(json!({"ok":false,"code":"device_offline","notExecuted":true})),
+        );
+        assert!(v["uncertain"].is_null());
+        assert_eq!(v["notExecuted"], true)
     }
     #[test]
     fn translate_started_and_unknown() {

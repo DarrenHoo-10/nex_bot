@@ -67,9 +67,13 @@ async fn concurrent_claim_and_reboot_never_resend_an_inflight_operation() {
         );
         drop(tx);
         let mut tx = next.write(&ctx, &new_fence).await.unwrap();
-        tx.team_settle(&cipher, probe, &json!({"ok":true}))
-            .await
-            .unwrap();
+        tx.team_settle(
+            &cipher,
+            probe,
+            &json!({"ok":true,"sourceKey":"stop:w","key":"dev:pi:w"}),
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         let key = EffectKey::new(TOPIC, "stop:w", "stop", 0).unwrap();
         assert_eq!(
@@ -218,9 +222,13 @@ async fn unavailable_receipt_backs_off_then_requires_matching_evidence() {
         assert!(!tx.team_receipt_ready("stop", "another").await.unwrap());
         assert!(tx.team_receipt_ready("stop", "stop:test").await.unwrap());
         let late = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
-        tx.team_settle(&cipher, late, &json!({"ok":true}))
-            .await
-            .unwrap();
+        tx.team_settle(
+            &cipher,
+            late,
+            &json!({"ok":true,"sourceKey":"stop:test","key":"dev:pi:w"}),
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         let key = EffectKey::new(TOPIC, "stop:test", "stop", 0).unwrap();
         assert_eq!(

@@ -361,3 +361,75 @@ async fn bot_approval_is_private_once_and_times_out() {
     }
     isolated(scenario).await
 }
+#[tokio::test]
+async fn queued_bot_send_survives_offline_and_owner_cancellation_frees_only_its_slot() {
+    async fn scenario(db: Database) {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let owner = test_context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let scope = BotScope {
+            bot: "b",
+            session: "dev:pi:lead",
+            conversation: "chat",
+            request: "call",
+            turn: 2,
+            base_turn: Some(2),
+            base_ended_at: None,
+            git_base: None,
+        };
+        let args = json!({"key":scope.session,"title":"UI","text":"implement"});
+        let reply = tx
+            .team_bot_tool(&cipher, &Ports, &scope, &args)
+            .await
+            .unwrap();
+        let id = s(&reply["data"], "dispatchId");
+        let pending = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        let source = pending.operation["id"].clone();
+        tx.team_settle(&cipher, pending, &json!({"ok":true,"status":"queued"}))
+            .await
+            .unwrap();
+        let probe = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+        tx.team_settle(&cipher,probe,&json!({"ok":true,"sourceKey":source,"key":scope.session,"actor":"bot:other","sentAt":1})).await.unwrap();
+        let now = tx.team_time().await.unwrap();
+        tx.team_expire_bots(&Snapshot::default(), now + 172800000)
+            .await
+            .unwrap();
+        assert!(
+            tx.team_claim(&cipher, false, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let held: bool = sqlx::query_scalar(
+            "SELECT status='running' AND send_uncertain FROM app.bot_cli_dispatches WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert!(held);
+        sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at) VALUES(app.current_wid(),'other','b','dev:pi:other','other','running',1,1,1)").execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&owner, &fence).await.unwrap();
+        let cancel = tx
+            .team_bot_command(&cipher, Some(&Ports), "cancel", &json!({"id":id}))
+            .await
+            .unwrap();
+        assert_eq!(cancel["cancelled"], true);
+        let audit:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_team_closures WHERE actor='user:local-owner' AND prior_state='unknown'").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(audit, 1);
+        let active: String =
+            sqlx::query_scalar("SELECT id FROM app.bot_cli_dispatches WHERE status='running'")
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+        assert_eq!(active, "other");
+        sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at) VALUES(app.current_wid(),'next','b','dev:pi:lead','new','running',2,2,2)").execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}

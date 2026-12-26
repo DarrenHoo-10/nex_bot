@@ -1,0 +1,303 @@
+use super::*;
+use crate::events::EffectState;
+
+fn start(id: &str) -> TeamCall {
+    TeamCall {
+        kind: "cli.team.call".into(),
+        call_id: id.into(),
+        request_id: Some(id.into()),
+        r#ref: Some("pi:lead".into()),
+        native: false,
+        command: "start".into(),
+        args: json!({"agent":"pi","title":"worker","body":"synthetic","runTitle":"demo"}),
+    }
+}
+fn facts() -> Snapshot {
+    Snapshot {
+        device: "dev".into(),
+        key: "dev:pi:lead".into(),
+        cwd: "/src".into(),
+        current_link: true,
+        active: true,
+        synced: true,
+        managed: true,
+        devices: vec![json!({"id":"dev","online":true,"engines":["pi"]})],
+        ..Default::default()
+    }
+}
+const HEAD: &str =
+    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());";
+#[tokio::test]
+async fn stop_unknown_closes_receipt_releases_worker_and_contains_late_start() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let job = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let facts = facts();
+        let frame = start("unknown");
+        let first = tx.team_call(&frame, &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        let sending = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        let source = s(&sending.operation, "id").to_owned();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.team_settle(&cipher, sending, &json!({"ok":false,"uncertain":true}))
+            .await
+            .unwrap();
+        let lookup = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+        let bad =
+            json!({"ok":true,"deviceId":"dev","sourceKey":"unrelated","sessionKey":"dev:pi:other"});
+        tx.team_settle(&cipher, lookup, &bad).await.unwrap();
+        assert_eq!(
+            tx.team_worker(run, "pi-1").await.unwrap()["status"],
+            "starting"
+        );
+        let mut stop = start("stop");
+        stop.command = "stop".into();
+        stop.args = json!({"worker":"pi-1"});
+        assert_eq!(
+            tx.team_call(&stop, &facts, &cipher).await.unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            tx.team_call(&frame, &facts, &cipher).await.unwrap()["status"],
+            "closed"
+        );
+        let w = tx.team_worker(run, "pi-1").await.unwrap();
+        let task = tx.team_task(s(&w, "id")).await.unwrap();
+        assert_eq!(task["status"], "cancelled");
+        let audit:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_team_closures WHERE kind='effect' AND prior_state='unknown' AND actor='device:dev'").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(audit, 1);
+        assert!(tx.team_claim(&cipher, true, false).await.unwrap().is_none());
+        assert_eq!(
+            tx.team_call(&start("new"), &facts, &cipher).await.unwrap()["data"]["worker"],
+            "pi-2"
+        );
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&job, &fence).await.unwrap();
+        assert!(tx.team_receipt_ready("start", &source).await.unwrap());
+        let late = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+        tx.team_settle(
+            &cipher,
+            late,
+            &json!({"ok":true,"sourceKey":source,"deviceId":"dev","sessionKey":"dev:pi:late"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.team_worker(run, "pi-1").await.unwrap()["status"],
+            "stopped"
+        );
+        assert_eq!(
+            tx.team_worker(run, "pi-2").await.unwrap()["status"],
+            "starting"
+        );
+        let counts:(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE operation='stop'),count(*) FILTER(WHERE operation='start') FROM app.cli_team_effects").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(counts, (1, 1));
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn failed_preflight_and_claimed_cancellation_leave_no_seats() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut opening = start("preflight");
+        opening.args["review"] = "pi".into();
+        let facts = facts();
+        let first = tx.team_call(&opening, &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        let sending = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.team_settle(
+            &cipher,
+            sending,
+            &json!({"ok":false,"notExecuted":true,"retryable":true,"error":"设备离线"}),
+        )
+        .await
+        .unwrap();
+        let occupied: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_team_workers WHERE status IN ('starting','active')",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(occupied, 0);
+        let mut other = start("second");
+        other.args["title"] = "different".into();
+        let next = tx.team_call(&other, &facts, &cipher).await.unwrap();
+        assert!(next["data"]["worker"].is_string());
+        let claims = tx.claim_due(TOPIC, 10).await.unwrap();
+        assert!(!claims.is_empty());
+        let now = tx.team_time().await.unwrap();
+        tx.team_cancel(&cipher, run, now).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        for c in claims {
+            assert_eq!(
+                read.effect_state(&c.key).await.unwrap(),
+                Some(EffectState::Cancelled)
+            )
+        }
+        assert_eq!(
+            read.team_result(&other, &facts).await.unwrap().unwrap()["status"],
+            "closed"
+        );
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn receipt_and_mutation_rollback_together_and_offline_absence_cannot_settle() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[3; 32]).unwrap();
+        let frame = start("transaction");
+        let facts = facts();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.team_call(&frame, &facts, &cipher).await.unwrap();
+        drop(tx);
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(read.team_result(&frame, &facts).await.unwrap().is_none());
+        assert!(read.team_run(&facts.key).await.unwrap().is_null());
+        drop(read);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let first = tx.team_call(&frame, &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        let command = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        let source = command.operation["id"].clone();
+        tx.team_settle(&cipher, command, &json!({"uncertain":true,"ok":false}))
+            .await
+            .unwrap();
+        let lookup = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+        let mut missing = json!({"sourceKey":source,"deviceId":"dev","ok":false,"notExecuted":true,"online":false});
+        tx.team_settle(&cipher, lookup, &missing).await.unwrap();
+        assert_eq!(
+            tx.team_worker(run, "pi-1").await.unwrap()["status"],
+            "starting"
+        );
+        sqlx::query("UPDATE app.cli_team_effects SET due_ms=0")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let lookup = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+        missing["online"] = true.into();
+        tx.team_settle(&cipher, lookup, &missing).await.unwrap();
+        assert_eq!(
+            tx.team_worker(run, "pi-1").await.unwrap()["status"],
+            "failed"
+        );
+        assert_eq!(
+            tx.team_call(&frame, &facts, &cipher).await.unwrap()["notExecuted"],
+            true
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn damaged_unsent_envelope_cancels_only_its_assignment() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let facts = facts();
+        let broken = start("broken");
+        let first = tx.team_call(&broken, &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        sqlx::query("UPDATE app.cli_team_effects SET payload='damaged' WHERE operation='start'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let mut other = start("other");
+        other.args["title"] = "other".into();
+        let next = tx.team_call(&other, &facts, &cipher).await.unwrap();
+        let mut second = None;
+        for _ in 0..2 {
+            if let Some(job) = tx.team_claim(&cipher, false, false).await.unwrap() {
+                second = Some(job.operation)
+            }
+        }
+        assert_eq!(second.unwrap()["workerName"], next["data"]["worker"]);
+        assert_eq!(
+            tx.team_worker(run, "pi-1").await.unwrap()["status"],
+            "failed"
+        );
+        assert_eq!(tx.team_run(&facts.key).await.unwrap()["status"], "active");
+        assert_eq!(
+            tx.team_call(&broken, &facts, &cipher).await.unwrap()["notExecuted"],
+            true
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.outbox WHERE state='cancelled' AND kind='cli.team'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn inline_reply_cannot_claim_another_request() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let facts = facts();
+        let first = start("one");
+        let mut second = start("two");
+        second.args["title"] = "second".into();
+        tx.team_call(&first, &facts, &cipher).await.unwrap();
+        tx.team_call(&second, &facts, &cipher).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut forged = first.clone();
+        forged.r#ref = Some("pi:other".into());
+        assert!(
+            tx.team_claim_call(&cipher, &forged, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let selected = tx
+            .team_claim_call(&cipher, &second, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.operation["workerName"], "pi-2");
+        assert!(
+            tx.team_claim_call(&cipher, &second, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            tx.team_claim_call(&cipher, &first, false)
+                .await
+                .unwrap()
+                .unwrap()
+                .operation["workerName"],
+            "pi-1"
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}

@@ -184,7 +184,7 @@ impl PgWrite {
     pub(super) async fn team_expire_bots(&mut self, facts: &Snapshot, now: i64) -> Result<bool> {
         let list = rows!(
             self,
-            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d WHERE d.wid=app.current_wid() AND d.next_check<=$1 AND ((d.status='running' AND d.updated_at<=$1-1800000) OR (d.status='reviewing' AND d.updated_at<=$1-7200000)) ORDER BY d.next_check,d.legacy_seq LIMIT 10 FOR UPDATE SKIP LOCKED",
+            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d WHERE d.wid=app.current_wid() AND d.next_check<=$1 AND NOT d.send_uncertain AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=d.wid AND e.bot_dispatch_id=d.id AND e.operation='bot-send') AND ((d.status='running' AND d.updated_at<=$1-1800000) OR (d.status='reviewing' AND d.updated_at<=$1-7200000)) ORDER BY d.next_check,d.legacy_seq LIMIT 10 FOR UPDATE SKIP LOCKED",
             now
         );
         for d in &list {
@@ -198,8 +198,8 @@ impl PgWrite {
                 ) == true
             } else {
                 let online = session["online"] == true;
-                (online && matches!(s(session, "state"), "waiting" | "running"))
-                    || (!online && d["updated_at"].as_i64().unwrap_or(now) > now - 86400000)
+                !online
+                    || matches!(s(session, "state"), "waiting" | "running")
                     || one!(
                         self,
                         "SELECT to_jsonb(true) FROM app.cli_team_runs WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused') LIMIT 1",
@@ -306,6 +306,8 @@ impl PgWrite {
             _ => return Err(CoreError::NotFound),
         }] = changed.into();
         if changed {
+            self.team_close_scope(closure::Scope::Dispatch(dispatch), now)
+                .await?;
             exec!(
                 self,
                 "UPDATE app.bot_cli_dispatches SET status=$2,question=CASE WHEN $2='accepted' THEN NULL ELSE question END,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
@@ -436,6 +438,22 @@ impl PgWrite {
                 || (call["group"].is_null() && active["conversation_id"] != conversation))
         {
             return Err(CoreError::Forbidden);
+        }
+        if !active.is_null() {
+            let prior = s(&active, "id");
+            if verdict == "cancelled" || (!title.is_empty() && active["status"] == "needs_user") {
+                self.team_close_scope(closure::Scope::Dispatch(prior), now)
+                    .await?;
+            } else if active["status"] == "running"
+                && (active["send_uncertain"] == true
+                    || one!(
+                        self,
+                        "SELECT to_jsonb(true) FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key) WHERE e.wid=app.current_wid() AND e.bot_dispatch_id=$1 AND e.operation='bot-send' AND o.state IN ('sending','unknown') LIMIT 1",
+                        prior
+                    ) == true)
+            {
+                return Err(conflict("派活投递未确认，请核对会话或先取消这单派活"));
+            }
         }
         let now = now.max(active["sent_at"].as_i64().unwrap_or(0).saturating_add(1));
         let dir = if !title.is_empty() {
@@ -645,7 +663,7 @@ impl PgWrite {
         let now = self.team_time().await?;
         let mut d = one!(
             self,
-            "UPDATE app.bot_cli_dispatches d SET status='reviewing',result_turn=$2,result_reason=coalesce($4,'end'),result_text=$5,result_at=$6,updated_at=$6,result_error=$7,checks_json=$8,git_changes_json=coalesce($9,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0 WHERE wid=app.current_wid() AND session_key=$1 AND sent_at=$3 AND status='running' AND after_turn<$2 AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
+            "UPDATE app.bot_cli_dispatches d SET status='reviewing',send_uncertain=false,result_turn=$2,result_reason=coalesce($4,'end'),result_text=$5,result_at=$6,updated_at=$6,result_error=$7,checks_json=$8,git_changes_json=coalesce($9,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0 WHERE wid=app.current_wid() AND session_key=$1 AND sent_at=$3 AND status='running' AND after_turn<$2 AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
             session,
             turn,
             sent,

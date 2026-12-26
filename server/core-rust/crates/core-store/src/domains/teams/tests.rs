@@ -24,7 +24,10 @@ impl GrantVerifier for Owner {
             self.1.clone(),
             Default::default(),
             1,
-            None,
+            matches!(self.1, Principal::User(_)).then(|| core_domain::access::Session {
+                id: "owner".into(),
+                version: 1,
+            }),
         ))
     }
 }
@@ -37,8 +40,8 @@ async fn test_context(wid: Uuid, principal: Principal) -> WorkspaceContext {
         wid,
         target: Target::Workspace,
         route: "POST /fixture".into(),
-        session_id: None,
-        session_version: None,
+        session_id: matches!(principal, Principal::User(_)).then(|| "owner".into()),
+        session_version: matches!(principal, Principal::User(_)).then_some(1),
         cut_epoch: 1,
         request_id: Uuid::new_v4(),
         deadline: i64::MAX,
@@ -129,16 +132,18 @@ async fn dispatch_replay_and_late_receipt() {
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         let job = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
         assert!(job.lookup());
+        let source = job.operation["id"].clone();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.team_settle(
             &cipher,
             job,
-            &json!({"ok":true,"sessionKey":"dev:pi:worker","cwd":"/src"}),
+            &json!({"ok":true,"sourceKey":source,"deviceId":"dev","sessionKey":"dev:pi:worker","cwd":"/src"}),
         )
         .await
         .unwrap();
         tx.commit().await.unwrap();
+        // A matching receipt should now replay the original launch result.
         let res = submit().await;
         assert_eq!(res["data"]["sessionKey"], "dev:pi:worker");
         assert_eq!(res["data"]["taskId"], a["data"]["taskId"]);
@@ -387,3 +392,5 @@ async fn queries_bypass_workflow_and_native_pull_waits_for_ack() {
     }
     isolated(scenario).await
 }
+#[path = "recovery_tests.rs"]
+mod recovery_tests;

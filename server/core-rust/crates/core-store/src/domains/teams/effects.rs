@@ -11,6 +11,38 @@ impl Work {
         self.attempt.is_none() || self.operation["lookupOnly"] == true
     }
 }
+// Read-only reconciliation must identify the original operation. Missing
+// evidence (including an offline "not found") never settles the side effect.
+fn receipt_matches(op: &V, reply: &V) -> bool {
+    if reply["deleted"] == true || reply["notExecuted"] == true && reply["online"] != true {
+        return false;
+    }
+    if op["op"] == "send" {
+        return batch::matches(op, reply);
+    }
+    let expected = if op["op"] == "wake-start" {
+        format!("wake:{}", s(op, "id"))
+    } else {
+        s(op, "id").to_owned()
+    };
+    if expected.is_empty() || reply["sourceKey"] != expected {
+        return false;
+    }
+    if op["deviceId"].is_string() && reply["deviceId"] != op["deviceId"] {
+        return false;
+    }
+    if op["sessionKey"].is_string() && reply["key"] != op["sessionKey"] {
+        return false;
+    }
+    if op["op"] == "bot-send" && (reply["actor"] != op["actor"] || reply["sentAt"] != op["sentAt"])
+    {
+        return false;
+    }
+    if op["op"] == "approve" && reply["requestId"] != op["requestId"] {
+        return false;
+    }
+    true
+}
 impl PgWrite {
     pub(super) async fn team_stage(
         &mut self,
@@ -22,14 +54,21 @@ impl PgWrite {
         let payload = cipher.encrypt_json(&op)?;
         if exec!(
             self,
-            "INSERT INTO app.cli_team_effects(wid,effect_key,operation,run_id,worker_id,mail_id,payload,due_ms) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+            "INSERT INTO app.cli_team_effects(wid,effect_key,operation,run_id,worker_id,mail_id,payload,due_ms,bot_dispatch_id,caller_key,command,request_id,lookup_only) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING",
             key.as_str(),
             s(&op, "op"),
             op["runId"].as_str(),
             op["workerId"].as_str(),
             op["mailId"].as_str(),
             payload,
-            now
+            now,
+            op["dispatchId"]
+                .as_str()
+                .filter(|_| op["op"] == "bot-send" || op["botId"].is_string()),
+            op["receipt"]["caller"].as_str(),
+            op["receipt"]["command"].as_str(),
+            op["receipt"]["request"].as_str(),
+            op["lookupOnly"] == true
         ) == 1
         {
             self.enqueue(Effect {
@@ -154,6 +193,7 @@ impl PgWrite {
         self.lock_workflow().await?;
         let now = self.team_time().await?;
         let (key, attempt, proof) = if lookup {
+            // Workspace recovery may only query an existing attempt.
             let Some(raw)=sqlx::query_scalar::<_,String>("SELECT e.effect_key FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key) WHERE e.wid=app.current_wid() AND e.due_ms<=$1 AND o.state='unknown' ORDER BY e.due_ms,e.effect_key LIMIT 1 FOR UPDATE OF e SKIP LOCKED").bind(now).fetch_optional(self.connection()).await.map_err(db_error)? else{return Ok(None)};
             let key = EffectKey::from_stored(&raw)?;
             let proof = self.unknown_attempt(&key).await?;
@@ -170,30 +210,86 @@ impl PgWrite {
             };
             (a.key.clone(), Some(a), None)
         };
-        let ciphertext:String=sqlx::query_scalar("SELECT payload FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1").bind(key.as_str()).fetch_one(self.connection()).await.map_err(db_error)?;
-        let Ok(op) = cipher.decrypt_json::<V>(&ciphertext) else {
-            // Preserve the original envelope and the attempt for manual repair.
-            // A broken row must not monopolize the head of the due queue.
-            if let Some(a) = &attempt {
-                exec!(
-                    self,
-                    "UPDATE app.outbox SET state='failed',claim_until=NULL WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
-                    key.as_str(),
-                    a.attempt_id
-                );
+        self.team_open_claim(cipher, paused, now, key, attempt, proof)
+            .await
+    }
+
+    /// A synchronous DCP reply must not drive an unrelated operation under
+    /// the device's grant, even when that operation is first in the queue.
+    pub async fn team_claim_call(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        call: &TeamCall,
+        paused: bool,
+    ) -> Result<Option<Work>> {
+        let Principal::Device(device) = self.context().principal() else {
+            return Err(CoreError::Forbidden);
+        };
+        let Some(reference) = call.r#ref.as_deref() else {
+            return Err(CoreError::Invalid);
+        };
+        if !call.valid() || !matches!(call.command.as_str(), "start" | "approve" | "send" | "wake")
+        {
+            return Err(CoreError::Invalid);
+        }
+        let caller = format!("{device}:{reference}");
+        let request = call.request().unwrap_or_else(|| call.call_id.clone());
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
+        let selected:Option<(String,Uuid,String)>=sqlx::query_as(
+            "WITH picked AS (
+             SELECT o.wid,o.effect_key FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+             WHERE e.wid=app.current_wid() AND e.caller_key=$1 AND e.command=$2 AND e.request_id=$3
+               AND NOT e.lookup_only AND o.kind=$4 AND o.state='ready' AND o.due_at<=clock_timestamp()
+             ORDER BY o.due_at,o.effect_key LIMIT 1 FOR UPDATE OF o SKIP LOCKED)
+             UPDATE app.outbox o SET state='claimed',claim_epoch=$5,attempt_id=gen_random_uuid(),
+              claim_until=clock_timestamp()+interval '15 seconds' FROM picked p
+              WHERE (o.wid,o.effect_key)=(p.wid,p.effect_key)
+              RETURNING o.effect_key,o.attempt_id,o.payload_ref")
+            .bind(&caller).bind(&call.command).bind(&request).bind(TOPIC).bind(epoch)
+            .fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((raw, attempt_id, payload_ref)) = selected else {
+            return Ok(None);
+        };
+        let key = EffectKey::from_stored(&raw)?;
+        let attempt = Attempt {
+            key: key.clone(),
+            attempt_id,
+            kind: TOPIC.into(),
+            payload_ref,
+        };
+        let work = self
+            .team_open_claim(cipher, paused, now, key, Some(attempt), None)
+            .await?;
+        if let Some(w) = &work {
+            let receipt = &w.operation["receipt"];
+            if receipt["caller"] != caller
+                || receipt["command"] != call.command
+                || receipt["request"] != request
+            {
+                return Err(CoreError::Conflict);
             }
-            exec!(
-                self,
-                "UPDATE app.cli_team_effects SET due_ms=9223372036854775807 WHERE wid=app.current_wid() AND effect_key=$1",
-                key.as_str()
-            );
-            exec!(
-                self,
-                "UPDATE app.cli_team_runs r SET limit_hit='协作回执无法读取，请人工核对',status='paused',updated_at=$2 FROM app.cli_team_effects e WHERE e.wid=app.current_wid() AND e.wid=r.wid AND e.run_id=r.id AND e.effect_key=$1 AND r.status='active'",
-                key.as_str(),
-                now
-            );
-            self.team_changed(now).await?;
+        }
+        Ok(work)
+    }
+
+    async fn team_open_claim(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        paused: bool,
+        now: i64,
+        key: EffectKey,
+        attempt: Option<Attempt>,
+        proof: Option<Uuid>,
+    ) -> Result<Option<Work>> {
+        let ciphertext:Option<String>=sqlx::query_scalar("SELECT payload FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1").bind(key.as_str()).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some(op) = ciphertext
+            .and_then(|raw| cipher.decrypt_json::<V>(&raw).ok())
+            .filter(|v| v.is_object() && !s(v, "op").is_empty() && !s(v, "id").is_empty())
+        else {
+            self.team_corrupt_effect(cipher, &key, attempt.as_ref(), now)
+                .await?;
             return Ok(None);
         };
         if let Some(a) = &attempt {
@@ -221,6 +317,15 @@ impl PgWrite {
                 false
             };
             if stale {
+                if op["op"] == "bot-send" {
+                    exec!(
+                        self,
+                        "UPDATE app.bot_cli_dispatches SET status='cancelled',updated_at=$3 WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running'",
+                        s(&op, "dispatchId"),
+                        op["sentAt"].as_i64(),
+                        now
+                    );
+                }
                 if bot_approval {
                     self.team_bot_handoff(
                         cipher,
@@ -235,7 +340,7 @@ impl PgWrite {
                 }
                 exec!(
                     self,
-                    "UPDATE app.outbox SET state='cancelled',claim_epoch=NULL,attempt_id=NULL,claim_until=NULL WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
+                    "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
                     key.as_str(),
                     a.attempt_id
                 );
@@ -283,7 +388,7 @@ impl PgWrite {
                     .await?;
                     exec!(
                         self,
-                        "UPDATE app.outbox SET state='cancelled',claim_epoch=NULL,attempt_id=NULL,claim_until=NULL WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
+                        "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
                         key.as_str(),
                         a.attempt_id
                     );
@@ -330,7 +435,7 @@ impl PgWrite {
                     };
                     exec!(
                         self,
-                        "UPDATE app.outbox SET state=$3,claim_until=NULL,claim_epoch=NULL,attempt_id=NULL,due_at=clock_timestamp()+interval '5 seconds' WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
+                        "UPDATE app.outbox SET state=$3,claim_until=NULL,claim_epoch=CASE WHEN $3='cancelled' THEN claim_epoch END,attempt_id=CASE WHEN $3='cancelled' THEN attempt_id END,due_at=clock_timestamp()+interval '5 seconds' WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
                         key.as_str(),
                         a.attempt_id,
                         next
@@ -364,29 +469,33 @@ impl PgWrite {
         let now = self.team_time().await?;
         let lookup = job.lookup();
         let op = job.operation;
-        let mut evidence = reply.clone();
-        if lookup && op["op"] == "send" {
-            if !batch::matches(&op, reply) {
-                evidence = json!({"ok":false,"uncertain":true});
-            } else if (reply["uncertain"] == true || reply["status"] == "uncertain")
-                && let Some(status) = self.team_retire_steer(cipher, &op, reply, now).await?
-            {
-                if status == "unverified" {
-                    // No delivery proof. Preserve unknown in the public outbox and do
-                    // not turn the passage of time into permission for another send.
-                    if let Some(attempt) = job.attempt {
-                        self.finish(&attempt, Outcome::Unknown).await?
-                    }
-                    exec!(
-                        self,
-                        "UPDATE app.cli_team_effects SET due_ms=9223372036854775807 WHERE wid=app.current_wid() AND effect_key=$1",
-                        job.key.as_str()
-                    );
-                    self.team_changed(now).await?;
-                    return Ok(());
+        let mut evidence = if reply.is_object() {
+            reply.clone()
+        } else {
+            json!({"ok":false,"uncertain":true})
+        };
+        if lookup && !receipt_matches(&op, reply) {
+            evidence = json!({"ok":false,"uncertain":true});
+        } else if lookup
+            && op["op"] == "send"
+            && (reply["uncertain"] == true || reply["status"] == "uncertain")
+            && let Some(status) = self.team_retire_steer(cipher, &op, reply, now).await?
+        {
+            if status == "unverified" {
+                // No delivery proof. Preserve unknown in the public outbox and do
+                // not turn the passage of time into permission for another send.
+                if let Some(attempt) = job.attempt {
+                    self.finish(&attempt, Outcome::Unknown).await?
                 }
-                evidence = json!({"ok":status=="confirmed","status":status,"outboxId":reply["outboxId"],"error":"直接引导未送达，未自动重发。"});
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_effects SET due_ms=9223372036854775807 WHERE wid=app.current_wid() AND effect_key=$1",
+                    job.key.as_str()
+                );
+                self.team_changed(now).await?;
+                return Ok(());
             }
+            evidence = json!({"ok":status=="confirmed","status":status,"outboxId":reply["outboxId"],"error":"直接引导未送达，未自动重发。"});
         }
         // A lookup failure describes the query, not the original action.
         // An explicit terminal receipt or proof of non-execution is required.
@@ -400,12 +509,20 @@ impl PgWrite {
         {
             evidence["uncertain"] = true.into();
         }
+        if evidence["notExecuted"] == true
+            || matches!(
+                s(&evidence, "status"),
+                "cancelled" | "withdrawn" | "failed" | "undelivered"
+            )
+        {
+            evidence["ok"] = false.into();
+        }
         if lookup && evidence["retryable"] == true {
             evidence["retryable"] = false.into();
         }
         let reply = &evidence;
         let ok = reply["ok"] == true;
-        let uncertain = reply["status"] == "queued" && op["op"] == "send"
+        let uncertain = reply["status"] == "queued" && matches!(s(&op, "op"), "send" | "bot-send")
             || reply["uncertain"] == true
             || matches!(s(reply, "status"), "unknown" | "uncertain")
             || !reply["ok"].is_boolean();
@@ -430,6 +547,12 @@ impl PgWrite {
                     self,
                     "SELECT to_jsonb(true) FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND id=$1 AND status='starting'",
                     s(&op, "assignmentId")
+                ),
+                "bot-send" => one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running' AND NOT send_uncertain",
+                    s(&op, "dispatchId"),
+                    op["sentAt"].as_i64()
                 ),
                 "send" if reply["status"] != "queued" => one!(
                     self,
@@ -456,8 +579,8 @@ impl PgWrite {
             .await?;
         }
         let run = s(&op, "runId");
-        if op["op"] == "approve" {
-            if !ok || uncertain {
+        if op["op"] == "approve" && !uncertain {
+            if !ok {
                 self.team_handoff(
                     cipher,
                     s(&op, "sessionKey"),
@@ -472,23 +595,44 @@ impl PgWrite {
             }
         }
         let result = match s(&op, "op") {
-            "bot-send" if uncertain || !ok => {
-                exec!(
-                    self,
-                    "UPDATE app.bot_cli_dispatches SET status='needs_user',question='派活投递未确认，请核对会话',question_id=$3,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running'",
-                    s(&op, "dispatchId"),
-                    op["sentAt"].as_i64(),
-                    id(),
-                    now
-                );
+            "bot-send" => {
+                // A pending or ambiguous D25 delivery still owns its session.
+                // Never release the unique active slot on a timeout.
+                if uncertain {
+                    exec!(
+                        self,
+                        "UPDATE app.bot_cli_dispatches SET send_uncertain=true,updated_at=$3 WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running' AND NOT send_uncertain",
+                        s(&op, "dispatchId"),
+                        op["sentAt"].as_i64(),
+                        now
+                    );
+                } else {
+                    exec!(
+                        self,
+                        "UPDATE app.bot_cli_dispatches SET send_uncertain=false,status=CASE WHEN $3 THEN 'running' ELSE 'cancelled' END,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running'",
+                        s(&op, "dispatchId"),
+                        op["sentAt"].as_i64(),
+                        ok,
+                        now
+                    );
+                }
                 reply.clone()
             }
             "wake-start" if ok && !uncertain => {
-                let mut next = op.clone();
-                next["op"] = "start".into();
-                next["wake"] = false.into();
-                self.team_stage(cipher, next, now).await?;
-                V::Null
+                if one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.cli_team_dispatches d JOIN app.cli_team_workers w ON (d.wid,d.worker_id)=(w.wid,w.id) WHERE d.wid=app.current_wid() AND d.id=$1 AND w.status='starting' AND d.status IN ('starting','unknown')",
+                    s(&op, "assignmentId")
+                ) != true
+                {
+                    fail("唤醒完成时派活已关闭")
+                } else {
+                    let mut next = op.clone();
+                    next["op"] = "start".into();
+                    next["wake"] = false.into();
+                    self.team_stage(cipher, next, now).await?;
+                    V::Null
+                }
             }
             "wake-start" | "start" => {
                 let mut response = self
@@ -605,7 +749,7 @@ impl PgWrite {
         }
         self.team_changed(now).await
     }
-    async fn team_settle_start(
+    pub(super) async fn team_settle_start(
         &mut self,
         cipher: &WorkspaceCipher,
         op: &V,
@@ -700,29 +844,8 @@ impl PgWrite {
             ));
         }
         if !cancelled {
-            if !uncertain && reply["notExecuted"] == true && reply["retryable"] == true {
-                exec!(
-                    self,
-                    "DELETE FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND id=$1 AND status IN ('starting','unknown')",
-                    dispatch
-                );
-                exec!(
-                    self,
-                    "UPDATE app.cli_team_tasks SET status='ready',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
-                    task,
-                    now
-                );
-                let mut data = op["data"].clone();
-                data["deferred"] = true.into();
-                data["status"] = "queued".into();
-                data["permissions"] = "full".into();
-                return Ok(success(
-                    format!(
-                        "{name} 已排队，设备重连或协作恢复后将自动启动。请结束本轮等待，不要重复派活。"
-                    ),
-                    data,
-                ));
-            }
+            // A definite preflight failure relinquishes the worker and any
+            // reserved reviewer. Another launch needs a new user action.
             exec!(
                 self,
                 "UPDATE app.cli_team_dispatches SET status=$2,updated_at=$3,settled_at=CASE WHEN $2='failed' THEN $3 END, failures=failures+CASE WHEN $2='failed' THEN 1 ELSE 0 END WHERE wid=app.current_wid() AND id=$1",
@@ -746,6 +869,7 @@ impl PgWrite {
                 );
             }
             if !uncertain {
+                // Release the reserved reviewer when no worker was launched.
                 let gate = self.team_gate(worker).await?;
                 if gate["reviewer"] == worker {
                     self.team_review_error(cipher, &gate, "审查者启动失败", now)
@@ -767,8 +891,12 @@ impl PgWrite {
             } else {
                 reply["error"].as_str().unwrap_or("启动失败")
             };
-            self.team_notice(cipher, run, &format!("工人 {name} 启动失败：{reason}"), now)
-                .await?;
+            let notice = if uncertain {
+                format!("工人 {name} 启动结果未确认，请核对设备或停止该工人")
+            } else {
+                format!("工人 {name} 启动失败：{reason}")
+            };
+            self.team_notice(cipher, run, &notice, now).await?;
         }
         Ok(reply.clone())
     }
@@ -836,7 +964,53 @@ impl PgWrite {
         if changed == 0 && state == "queued" {
             self.team_stage(cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":reply["outboxId"],"requestId":op["id"],"sessionKey":op["sessionKey"]}),now).await?;
         }
-        if changed > 0 && op["payload"]["cardKind"] == "task" && !op["workerId"].is_null() {
+        if changed > 0
+            && state == "held"
+            && !uncertain
+            && op["payload"]["cardKind"] == "task"
+            && op["workerId"].is_string()
+        {
+            let worker = s(op, "workerId");
+            let w = self.team_member(worker).await?;
+            let run = s(op, "runId");
+            // A definite task-delivery rejection releases the seat. Leave
+            // uncertain attempts blocked until evidence or a user decision.
+            exec!(
+                self,
+                "UPDATE app.cli_team_dispatches SET status='failed',settled_at=$2,updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status='running'",
+                worker,
+                now
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_tasks SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('running','blocked')",
+                worker,
+                now
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_workers SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status='active'",
+                worker,
+                now
+            );
+            let gate = self.team_gate(worker).await?;
+            if gate["implementer"] == worker {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET phase='failed',action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                    worker,
+                    now
+                );
+                let other = self.team_member(s(&gate, "reviewer")).await?;
+                self.team_retire(cipher, &other, now).await?;
+            } else if gate["reviewer"] == worker {
+                self.team_review_error(cipher, &gate, "审查任务投递失败", now)
+                    .await?;
+            }
+            if w["session_key"].is_string() {
+                self.team_stage(cipher,json!({"op":"stop","id":format!("stop:{worker}"),"workerId":worker,"runId":run,"sessionKey":w["session_key"],"withdrawTeamOutbox":true}),now).await?;
+            }
+        } else if changed > 0 && op["payload"]["cardKind"] == "task" && !op["workerId"].is_null() {
             if state == "held" {
                 exec!(
                     self,

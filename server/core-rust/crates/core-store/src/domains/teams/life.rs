@@ -8,6 +8,8 @@ impl PgWrite {
     ) -> Result<()> {
         let worker = s(w, "id");
         let run = s(w, "run_id");
+        self.team_close_scope(closure::Scope::Worker(run, worker), now)
+            .await?;
         self.team_release_run(cipher, run, Some(worker), now)
             .await?;
         if exec!(
@@ -27,7 +29,7 @@ impl PgWrite {
         );
         exec!(
             self,
-            "UPDATE app.cli_team_tasks SET status='cancelled',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('waiting','ready','running')",
+            "UPDATE app.cli_team_tasks SET status='cancelled',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('waiting','ready','running','blocked')",
             worker,
             now
         );
@@ -119,9 +121,10 @@ impl PgWrite {
                 "还有未决审查（{p}），请等待验收或用 nex decide 裁决。"
             )));
         }
+        // An unknown start still owns its seat until stopped or confirmed.
         let pending = rows!(
             self,
-            "SELECT to_jsonb(w.name||'('||t.status||')') FROM app.cli_team_tasks t JOIN app.cli_team_workers w ON (t.wid,t.worker_id)=(w.wid,w.id) WHERE t.wid=app.current_wid() AND t.run_id=$1 AND t.status IN ('waiting','ready','running') ORDER BY t.legacy_seq LIMIT 20",
+            "SELECT to_jsonb(w.name||'('||t.status||')') FROM app.cli_team_tasks t JOIN app.cli_team_workers w ON (t.wid,t.worker_id)=(w.wid,w.id) WHERE t.wid=app.current_wid() AND t.run_id=$1 AND (t.status IN ('waiting','ready','running') OR t.status='blocked' AND w.status IN ('starting','active')) ORDER BY t.legacy_seq LIMIT 20",
             run
         );
         if !pending.is_empty() {

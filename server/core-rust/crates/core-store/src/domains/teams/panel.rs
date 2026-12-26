@@ -83,9 +83,10 @@ impl PgWrite {
         {
             return Ok(());
         }
+        self.team_close_scope(closure::Scope::Run(run), now).await?;
         for w in rows!(
             self,
-            "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('starting','active') ORDER BY legacy_seq LIMIT 100",
+            "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('starting','active') ORDER BY legacy_seq",
             run
         ) {
             self.team_retire(cipher, &w, now).await?
