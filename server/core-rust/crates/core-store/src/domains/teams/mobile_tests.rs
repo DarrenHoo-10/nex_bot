@@ -51,6 +51,8 @@ async fn mobile_batch_matches_legacy_roots_and_turn_routing() {
             75,
         );
         v["mobileCompletions"][1]["since"] = 101.into();
+        v["mobileCompletions"][0]["phase"] = "asked".into();
+        v["mobileCompletions"][1]["phase"] = "asked".into();
         let keep = v["mobileCompletions"][1].clone();
         tokio::time::timeout(
             std::time::Duration::from_secs(3),

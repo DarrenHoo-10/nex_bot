@@ -124,7 +124,7 @@ impl<M: Send> PgTx<M> {
         };
         items.retain(|item| {
             panel::valid_key(s(item, "key"))
-                && matches!(s(item, "phase"), "done" | "error")
+                && matches!(s(item, "phase"), "done" | "error" | "asked")
                 && item["since"].as_i64().is_some_and(|at| at >= 0)
         });
         if items.is_empty() {
