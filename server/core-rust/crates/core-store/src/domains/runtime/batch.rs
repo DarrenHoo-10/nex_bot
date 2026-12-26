@@ -1,8 +1,8 @@
 use super::*;
 
 impl PgWrite {
-    /// The shared savepoint restores both database and in-memory state.
-    /// Record D08 retries only after that rollback has succeeded.
+    /// Only a rolled-back item can be deferred. Losing the fence or failing
+    /// to restore the transaction must abort the whole batch.
     pub(super) async fn finish_runtime_item(
         &mut self,
         kind: &str,
@@ -23,7 +23,6 @@ impl PgWrite {
             Ok(false) => "in_use",
             Err(CoreError::Conflict) => "conflict",
             Err(CoreError::Busy) => "busy",
-            Err(CoreError::StaleFence) => "stale",
             Err(CoreError::Timeout) => "timeout",
             Err(CoreError::MissingService) => "unavailable",
             Err(CoreError::Invalid) => "invalid",

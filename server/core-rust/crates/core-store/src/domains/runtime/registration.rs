@@ -47,16 +47,6 @@ impl PgWrite {
         {
             return Err(CoreError::Conflict);
         }
-        // An explicit NotExecuted may have returned the outbox to ready
-        // and cleared its attempt. In that state allow only a proven replay.
-        let (run,sending): (String,bool)=get!(self,"SELECT c.delivery_run,o.state='sending'
-          FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key
-          WHERE c.id=$1 AND c.task_id=$2 AND c.argument_hash=$3 AND c.tool_name=$4 AND c.target_id=$5
-            AND o.effect_key=$6 AND o.kind=$7 AND o.payload_ref=c.id AND c.delivery_run IS NOT NULL
-            AND ((o.attempt_id=$8 AND o.claim_epoch=$9) OR (o.state='ready' AND o.attempt_id IS NULL))
-          FOR UPDATE OF c,o",&op.call_id,&op.task,&op.hash,&op.action,&op.target,attempt.key.as_str(),TOOLS,
-          attempt.attempt_id,number(self.fence().epoch())?).ok_or(CoreError::StaleFence)?;
-        let request = attempt.attempt_id.to_string();
         // Compare the full observation, even when different raw results
         // would be redacted to the same public text. Persist only a digest.
         let observation = match result {
@@ -75,6 +65,29 @@ impl PgWrite {
             ])
             .to_string(),
         );
+        if let Some(receipt) = self.check_tool_receipt(attempt, op, &digest).await? {
+            self.write_tool_outcome(attempt, op, result, mask).await?;
+            self.save_tool_receipt(attempt, &receipt, &digest).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_tool_receipt(
+        &mut self,
+        attempt: &Attempt,
+        op: &Operation,
+        digest: &str,
+    ) -> Result<Option<(String, i64)>> {
+        // An explicit NotExecuted may have returned the outbox to ready
+        // and cleared its attempt. In that state allow only a proven replay.
+        let (run,sending): (String,bool)=get!(self,"SELECT c.delivery_run,o.state='sending'
+          FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key
+          WHERE c.id=$1 AND c.task_id=$2 AND c.argument_hash=$3 AND c.tool_name=$4 AND c.target_id=$5
+            AND o.effect_key=$6 AND o.kind=$7 AND o.payload_ref=c.id AND c.delivery_run IS NOT NULL
+            AND ((o.attempt_id=$8 AND o.claim_epoch=$9) OR (o.state='ready' AND o.attempt_id IS NULL))
+          FOR UPDATE OF c,o",&op.call_id,&op.task,&op.hash,&op.action,&op.target,attempt.key.as_str(),TOOLS,
+          attempt.attempt_id,number(self.fence().epoch())?).ok_or(CoreError::StaleFence)?;
+        let request = attempt.attempt_id.to_string();
         let prior: Option<(String,)> = get!(
             self,
             "SELECT digest FROM app.runtime_receipt
@@ -84,7 +97,7 @@ impl PgWrite {
         );
         if let Some((saved,)) = prior {
             return if saved == digest {
-                Ok(())
+                Ok(None)
             } else {
                 Err(CoreError::InputMismatch)
             };
@@ -105,12 +118,28 @@ impl PgWrite {
             json!(op.args)
         )
         .ok_or(CoreError::StaleFence)?;
-        self.write_tool_outcome(attempt, op, result, mask).await?;
+        Ok(Some((run, through)))
+    }
+
+    pub(super) async fn save_tool_receipt(
+        &mut self,
+        attempt: &Attempt,
+        receipt: &(String, i64),
+        digest: &str,
+    ) -> Result<()> {
+        let (run, through) = receipt;
+        self.audit_run(
+            "tool.receipt",
+            "tool_call",
+            &attempt.payload_ref,
+            json!({"attempt":attempt.attempt_id}),
+        )
+        .await?;
         exec!(
             self,
             "INSERT INTO app.runtime_receipt VALUES(app.current_wid(),$1,$2,$3,$4,'tool')",
-            &run,
-            request,
+            run,
+            attempt.attempt_id.to_string(),
             through,
             digest
         );

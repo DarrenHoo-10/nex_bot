@@ -2,7 +2,7 @@ use super::*;
 use core_store::postgres::Attempt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-async fn sending(d: &Driver) -> (Run, Attempt, Operation) {
+pub(super) async fn sending(d: &Driver) -> (Run, Attempt, Operation) {
     let (run, intent) = proposal(d, "device.wake").await;
     let mut tx = d.tx().await;
     tx.propose(&run, &intent, &Fake).await.unwrap();

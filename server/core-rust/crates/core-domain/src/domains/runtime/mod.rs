@@ -186,9 +186,15 @@ pub trait ToolResultMask<W>: Send + Sync {
     ) -> Pending<'a, ()>;
 }
 
+/// Both the read-only wake check and the locked send must authorize the
+/// original operation, without turning a read into a write transaction.
+pub trait ToolRecheck<W>: Send + Sync {
+    fn recheck<'a>(&'a self, tx: &'a mut W, op: &'a Operation) -> Pending<'a, ()>;
+}
+
 /// W operations are short and local to the same PgWrite. Only dispatch and
 /// media may perform external I/O. D16 must mask all material before commit.
-pub trait Dependencies<W>: TaskModels<W> + ToolResultMask<W> {
+pub trait Dependencies<W>: TaskModels<W> + ToolResultMask<W> + ToolRecheck<W> {
     fn run_options<'a>(&'a self, tx: &'a mut W, work: &'a Candidate) -> Pending<'a, RunOptions>;
     fn permit<'a>(
         &'a self,
@@ -212,7 +218,6 @@ pub trait Dependencies<W>: TaskModels<W> + ToolResultMask<W> {
         intent: &'a Intent,
     ) -> Pending<'a, Authorization>;
     fn approval<'a>(&'a self, tx: &'a mut W, op: &'a Operation) -> Pending<'a, ()>;
-    fn recheck<'a>(&'a self, tx: &'a mut W, op: &'a Operation) -> Pending<'a, ()>;
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch>;
     fn media<'a>(
         &'a self,

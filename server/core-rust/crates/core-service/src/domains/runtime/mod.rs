@@ -562,9 +562,15 @@ pub const JOBS: &[jobs::Job] = &[
                 let driver = Driver::new(job).await?;
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
                 let expired = tx.reap_expired_runs(&*driver.engine.ports).await?;
+                // A backlog of blocked leases must not consume every stop tick.
+                if tx.batch_full() {
+                    tx.commit().await?;
+                    tx = driver.store.write(&driver.ctx, &driver.fence).await?;
+                }
                 let stopped = tx.drain_stops(&*driver.engine.ports).await?;
+                let more = expired || stopped == 32 || tx.batch_full();
                 tx.commit().await?;
-                let delay = if expired || stopped == 32 {
+                let delay = if more {
                     Duration::ZERO
                 } else {
                     Duration::from_secs(1)
