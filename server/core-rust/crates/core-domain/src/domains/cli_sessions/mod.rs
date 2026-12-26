@@ -51,6 +51,11 @@ pub enum Action {
         op: String,
         args: Value,
     },
+    /// Internal D23 receipt. The actor comes from the team intent, never HTTP.
+    TeamReceipt {
+        key: String,
+        actor: String,
+    },
     /// Query only, never resubmit.
     Receipt,
 }
@@ -165,3 +170,25 @@ pub fn latest_turn<'a>(session: &'a Value, items: &'a [Value]) -> Option<&'a str
     }
     ledger["id"].as_str().and_then(canonical_turn)
 }
+
+// D13 and D26 supply authoritative membership and project resolution.
+// A failed read must never be interpreted as a personal session.
+pub trait NexScope<R>: Send + Sync {
+    fn group<'a>(
+        &'a self,
+        tx: &'a mut R,
+        key: &'a str,
+    ) -> Pending<'a, crate::domains::cli_environment::calls::GroupScope>;
+    fn project<'a>(
+        &'a self,
+        tx: &'a mut R,
+        device: &'a str,
+        cwd: &'a str,
+        repo_root: Option<&'a str>,
+    ) -> Pending<'a, Option<String>>;
+}
+
+/// The cleanup callback is local to the sending task. Do not serialize it,
+/// put it in a replay cache or execute it after a successful write.
+pub type DeliveryFailure = Box<dyn FnOnce() + Send + Sync>;
+pub type ExtensionReply = (Value, Option<DeliveryFailure>);

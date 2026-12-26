@@ -29,8 +29,8 @@ pub fn reset_time(text: &str, at: i64) -> Option<i64> {
             return Some(time.timestamp_millis())
         }
         if let Ok(time)=NaiveDateTime::parse_from_str(&s,"%Y-%m-%dT%H:%M:%S%.f"){
-            let date=time.date().to_string().parse().ok()?;
-            let minute=REPORTING_ZONE.at(date,&time.format("%H:%M").to_string()).ok()?;
+            let day=time.date().to_string().parse().ok()?;
+            let minute=REPORTING_ZONE.at(day,&time.format("%H:%M").to_string()).ok()?;
             return minute.checked_add(i64::from(time.second())*1000 + i64::from(time.nanosecond()/1_000_000))
         }
     }
@@ -67,13 +67,15 @@ pub fn reset_time(text: &str, at: i64) -> Option<i64> {
     }
     let explicit = m.get(4).map(|s| Zone::parse(s.as_str())).transpose().ok()?;
     let zone = explicit.as_ref().unwrap_or(&REPORTING_ZONE);
-    let today = zone.local_date(at).ok()?;
+    let day = zone.local_date(at).ok()?;
     let clock = format!("{hour:02}:{minute:02}");
-    let first = zone.at(today, &clock).ok()?;
+    // The supervisor follows the device's wall-clock reset algorithm, which
+    // deliberately differs from recurring jobs on a skipped wall minute.
+    let first = zone.at(day, &clock).ok()?;
     if first > at {
         return Some(first);
     }
-    zone.at(today.tomorrow().ok()?, &clock).ok()
+    zone.at(day.tomorrow().ok()?, &clock).ok()
 }
 
 pub fn wait_ms(text: &str) -> Option<i64> {
@@ -117,12 +119,6 @@ mod tests {
     use serde_json::Value;
     #[test]
     fn wall_reset_uses_local_dates_across_gaps_and_folds() {
-        let ny = "resets 02:30 (America/New_York)";
-        assert_eq!(reset_time(ny, 1772949600000), Some(1772951400000));
-        let fold = "resets 01:30 (America/New_York)";
-        assert_eq!(reset_time(fold, 1793510999999), Some(1793511000000));
-        // At the first occurrence the next reset is tomorrow, not the repeated hour.
-        assert_eq!(reset_time(fold, 1793511000000), Some(1793601000000));
         assert_eq!(
             reset_time("恢复 02:30 (Europe/Berlin)", 1792886400000),
             Some(1792891800000)
@@ -131,6 +127,16 @@ mod tests {
             reset_time("恢复 00:10 (Asia/Shanghai)", 646844999999),
             Some(646845000000)
         );
+    }
+    #[test]
+    fn named_reset_calendar_handles_skipped_and_repeated_minutes() {
+        assert_eq!(
+            reset_time("resets 02:30 (America/New_York)", 1772949600000),
+            Some(1772951400000)
+        );
+        let fold = "resets 01:30 (America/New_York)";
+        assert_eq!(reset_time(fold, 1793510999999), Some(1793511000000));
+        assert_eq!(reset_time(fold, 1793511000000), Some(1793601000000));
         assert_eq!(reset_time("恢复 14:05 (Invalid/Zone)", 0), None);
         assert_eq!(reset_time("恢复 24:00", 0), None);
         assert_eq!(

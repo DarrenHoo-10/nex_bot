@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::cli_sessions::postgres_tests::connect;
 use std::time::Duration;
 const SEED:&str="INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
 INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
@@ -47,7 +48,7 @@ async fn reserved_send_survives_new_errors_and_cancellation_without_resetting_li
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         for (n, attempt) in [(1, 1), (2, 2), (3, 2), (4, 3), (5, 4)] {
             plan(&mut tx, &c, n, "overloaded").await;
             let (id, status, value) = latest(&mut tx).await;
@@ -61,7 +62,7 @@ async fn reserved_send_survives_new_errors_and_cancellation_without_resetting_li
             }
             reserve(&mut tx, &c, socket, &id).await.unwrap();
             assert_eq!(latest(&mut tx).await.1, "sent");
-            tx.cli_recover(true).await.unwrap();
+            tx.cli_recover(true, &c).await.unwrap();
             assert!(matches!(
                 reserve(&mut tx, &c, socket, &id).await,
                 Err(CoreError::UnknownEffect)
@@ -123,7 +124,7 @@ async fn turn_and_reservation_serialize_and_queue_always_wins() {
     let socket=Uuid::new_v4();
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     tx.lock_workflow().await.unwrap();
-    tx.cli_link("d",socket).await.unwrap();
+    connect(&mut tx, socket).await;
     plan(&mut tx,&c,1,"overloaded").await;
     let id=latest(&mut tx).await.0;
     tx.commit().await.unwrap();
@@ -149,6 +150,17 @@ async fn turn_and_reservation_serialize_and_queue_always_wins() {
         sqlx::query(sql).execute(tx.connection()).await.unwrap();
         assert!(reserve(&mut tx,&c,socket,&new).await.is_err());
     }
+    for sql in [
+        "INSERT INTO app.cli_turn_wait(wid,session_key,socket,turn) VALUES(app.current_wid(),'d:pi:sample',gen_random_uuid(),3)",
+        "INSERT INTO app.cli_board_changes(wid,workbench_id,source,version) VALUES(app.current_wid(),'w','switch:1',1)"
+    ] {
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query(sql).execute(tx.connection()).await.unwrap();
+        assert!(!tx.cli_eligible(KEY,2).await.unwrap());
+        assert!(matches!(reserve(&mut tx,&c,socket,&new).await, Err(CoreError::Conflict)));
+        assert_eq!(latest(&mut tx).await.1,"pending");
+    }
     for state in ["pending","claimed","uncertain"] {
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         tx.lock_workflow().await.unwrap();
@@ -159,7 +171,9 @@ async fn turn_and_reservation_serialize_and_queue_always_wins() {
     }
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     let Reservation::New(op)=reserve(&mut tx,&c,socket,&new).await.unwrap() else {panic!()};
-    tx.cli_unsent_automatic(&format!("supervision:{new}"),&op).await.unwrap();
+    tx.cli_unsent(&op,Uuid::new_v4(),&c).await.unwrap();
+    assert_eq!(latest(&mut tx).await.1,"sent");
+    tx.cli_unsent(&op,socket,&c).await.unwrap();
     assert_eq!(latest(&mut tx).await.1,"failed");
     tx.commit().await.unwrap();
  }).await
@@ -277,10 +291,15 @@ async fn triage_offline_can_change_answer_but_uncertain_cannot_repeat() {
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.lock_workflow().await.unwrap();
         let socket = Uuid::new_v4();
-        tx.cli_link("d", socket).await.unwrap();
+        connect(&mut tx, socket).await;
         sqlx::query("INSERT INTO app.cli_agent_supervision_actions(wid,id,session_key,turn,ended_at,kind,attempt,due_at,status,reason,created_at)
             VALUES(app.current_wid(),'card',$1,1,1,'wakeup',1,1,'skipped','triage:card',1)").bind(KEY).execute(tx.connection()).await.unwrap();
-        tx.cli_event(KEY,&json!({"type":"cli.request","id":"card","kind":"question","tool":"nexbot:triage","summary":"choose","questions":[],"expiresAt":now_ms()+10000}),&c,"ws","owner").await.unwrap();
+        assert!(tx.cli_event(KEY,&json!({"type":"cli.request","id":"card","kind":"question","tool":"nexbot:triage","summary":"choose","questions":[],"expiresAt":now_ms()+10000}),&c,"ws","owner").await.unwrap().is_none());
+        sqlx::query("INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at)
+            VALUES(app.current_wid(),'card',$1,'question','nexbot:triage',$2,$3,'pending',1,$4)")
+            .bind(KEY).bind(c.encrypt_json(&json!({"summary":"choose"})).unwrap())
+            .bind(c.encrypt_json(&json!({"questions":[]})).unwrap()).bind(now_ms()+60000)
+            .execute(tx.connection()).await.unwrap();
         let request = |args| Operation {
             source: "triage_answer:card",
             device: "d",
@@ -306,10 +325,30 @@ async fn triage_offline_can_change_answer_but_uncertain_cannot_repeat() {
         .await
         .unwrap();
         assert!(tx.cli_close_triage(&first).await.unwrap().is_none());
+        assert_eq!(
+            tx.cli_reply_card("d", &first).await.unwrap(),
+            Some((KEY.into(), "card".into()))
+        );
         let Reservation::New(second) = tx.cli_reserve(&request(&b), &c).await.unwrap() else {
             panic!()
         };
-        tx.cli_recover(true).await.unwrap();
+        assert!(matches!(
+            tx.cli_receipt_by_op(&first, &c).await,
+            Err(CoreError::Cli {
+                code: core_wire::public::CliErrorCode::Busy,
+                ..
+            })
+        ));
+        tx.cli_reply(
+            "d",
+            &json!({"opId":second,"ok":false,"error":{"code":"unknown"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(tx.cli_triage_card("card", &c).await.unwrap().is_none());
+        assert!(tx.cli_reply_card("d", &second).await.unwrap().is_none());
+        tx.cli_recover(true, &c).await.unwrap();
         assert!(matches!(
             tx.cli_reserve(&request(&b), &c).await,
             Err(CoreError::UnknownEffect)

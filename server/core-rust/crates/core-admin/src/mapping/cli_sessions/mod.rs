@@ -12,6 +12,10 @@ pub const TABLES: &[Mapping] = &[
             Column::new("native_id", Kind::Text),
             Column::new("config_dir", Kind::Text),
             Column::new("cwd", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("repo_root", Kind::Text)
+            },
             Column::new("title", Kind::Text),
             Column {
                 nullable: true,

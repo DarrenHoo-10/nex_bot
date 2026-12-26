@@ -4,7 +4,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Round {
     pub id: Option<Uuid>,
     pub cursor: Option<(i64, String)>,

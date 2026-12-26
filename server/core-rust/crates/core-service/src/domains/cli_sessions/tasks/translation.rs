@@ -66,7 +66,7 @@ impl Hub {
     }
     async fn translation_call(
         &self,
-        ctx: &WorkspaceContext,
+        (ctx, fence): (&WorkspaceContext, &WriteFence),
         t: &Task,
         call: &Call,
         stage: &str,
@@ -148,19 +148,24 @@ impl Hub {
             ) => None,
             Err(_) => return Err(CoreError::UnknownEffect),
         };
-        self.register_cli_result(Completion::Part {
-            task: t,
-            key: &key,
-            request: &source,
-            response: &result,
-            accepted: settled.is_some(),
-        })
+        self.register_cli_result(
+            ctx,
+            fence,
+            Completion::Part {
+                task: t,
+                key: &key,
+                request: &source,
+                response: &result,
+                accepted: settled.is_some(),
+            },
+        )
         .await?;
         result
     }
     pub(super) async fn translate(
         &self,
         ctx: &WorkspaceContext,
+        fence: &WriteFence,
         t: &Task,
         call: &Call,
     ) -> Result<Value> {
@@ -202,7 +207,7 @@ impl Hub {
                         .iter()
                         .map(|&i| &parts[i].prose)
                         .collect::<Vec<_>>();
-                    let answer=self.translation_call(ctx,t,call,"judge",json!({"purpose":"agentTranslation","parts":texts,"han":parts::han(&parts)}),None).await;
+                    let answer=self.translation_call((ctx,fence),t,call,"judge",json!({"purpose":"agentTranslation","parts":texts,"han":parts::han(&parts)}),None).await;
                     if t.reconcile && answer.is_err() || matches!(answer, Err(CoreError::NotFound))
                     {
                         return answer;
@@ -234,7 +239,7 @@ impl Hub {
                 record = tag(&digest, &selected, confidence, retry);
                 self.still_current(ctx, t, call).await?;
                 if confidence.is_some() {
-                    self.register_cli_result(Completion::Verdict(t, &record))
+                    self.register_cli_result(ctx, fence, Completion::Verdict(t, &record))
                         .await?;
                 } else {
                     let mut tx = self.write(ctx, call).await?;
@@ -288,7 +293,7 @@ impl Hub {
                 .map(|i| candidates[*i])
                 .collect::<Vec<_>>();
             let mask = parts::Mask::new(ids.iter().map(|&i| parts[i].text.clone()));
-            let v=self.translation_call(ctx,t,call,&format!("part-{start}"),json!({"purpose":"translate","selection":model["selection"],"instruction":PROMPT,"content":format!("<source>\n{}\n</source>",mask.text),"maxOutput":4096}),Some(&mask)).await?;
+            let v=self.translation_call((ctx,fence),t,call,&format!("part-{start}"),json!({"purpose":"translate","selection":model["selection"],"instruction":PROMPT,"content":format!("<source>\n{}\n</source>",mask.text),"maxOutput":4096}),Some(&mask)).await?;
             let translated = mask.restore(string(&v, "text")?)?;
             for (index, text) in ids.into_iter().zip(translated) {
                 parts[index].text = text

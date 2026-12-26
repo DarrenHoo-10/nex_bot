@@ -31,14 +31,20 @@ impl Hub {
             return Ok(());
         }
         drop(tx);
+        let job = &self.0.job;
+        let fence = job.claim(&self.0.store, &self.call()).await?;
         let publish = match self
-            .register_cli_result(Completion::Native {
-                device,
-                socket,
-                key,
-                turn,
-                text: &text,
-            })
+            .register_cli_result(
+                job,
+                &fence,
+                Completion::Native {
+                    device,
+                    socket,
+                    key,
+                    turn,
+                    text: &text,
+                },
+            )
             .await
         {
             Ok(value) => value,
@@ -48,7 +54,11 @@ impl Hub {
         if publish
             && self.watched(key)?
             && self.current(device, socket)
-            && session["state"] == "idle"
+            && self
+                .links()?
+                .get(device)
+                .and_then(|l| l.sessions.get(key))
+                .is_some_and(|s| s["state"] == "idle")
         {
             self.emit(json!({"type":"suggestion","key":key,"source":"native","text":text,"sourceTurnId":turn}))
         }

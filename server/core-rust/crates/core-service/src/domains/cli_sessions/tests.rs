@@ -22,6 +22,8 @@ async fn isolated_reconnect_duplicate_and_cross_workspace() {
         let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
+        db.seed(&store,&ctx,&f,&format!("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+        VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,'{a}')")).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.cli_link("d", a).await.unwrap();
         let directory = json!({"full":true,"seq":1,"upserts":[{"engine":"codex","nativeId":"n","cwd":"/tmp/example","configDir":"","state":"idle","title":"session","lastActivityAt":1000}],"removes":[]});
@@ -49,10 +51,22 @@ async fn isolated_reconnect_duplicate_and_cross_workspace() {
         let (first, second) = tokio::join!(claim(), claim());
         assert_ne!(first.is_some(), second.is_some());
         let op = first.or(second).unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &format!(
+                "UPDATE app.devices SET connection='{b}' WHERE wid=app.current_wid() AND id='d'"
+            ),
+        )
+        .await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(tx.cli_connected("d", a).await, Err(CoreError::Busy));
+        assert_eq!(tx.cli_connected("d", b).await, Err(CoreError::Busy));
+        assert_eq!(tx.cli_link("d", a).await, Err(CoreError::Busy));
         tx.cli_link("d", b).await.unwrap();
-        assert_eq!(tx.cli_connected("d", a).await, Err(CoreError::Forbidden));
-        tx.cli_recover(true).await.unwrap();
+        assert_eq!(tx.cli_connected("d", a).await, Err(CoreError::Busy));
+        tx.cli_recover(true, &cipher).await.unwrap();
         assert!(tx.cli_claim(KEY, b, None, &cipher).await.unwrap().is_none());
         let reply = json!({"opId":op.id,"ok":true,"result":{"started":true,"turn":1,"delivery":"unconfirmed"}});
         assert!(!tx.cli_reply("another", &reply, &cipher).await.unwrap());
@@ -65,7 +79,7 @@ async fn isolated_reconnect_duplicate_and_cross_workspace() {
         late["result"]["delivery"] = json!("confirmed");
         assert!(tx.cli_reply("d", &late, &cipher).await.unwrap());
         let saved = tx.cli_send_receipt(KEY, "r", "c").await.unwrap();
-        assert_eq!(saved["status"], "sent");
+        assert_eq!(saved["status"], "confirmed");
         assert!(tx.cli_reply("d", &late, &cipher).await.unwrap());
         assert_eq!(saved, tx.cli_send_receipt(KEY, "r", "c").await.unwrap());
         assert!(tx.cli_claim(KEY, b, None, &cipher).await.unwrap().is_none());
