@@ -259,8 +259,7 @@ impl PgWrite {
         let now = now_ms();
         sqlx::query("UPDATE app.cli_agent_ops SET status=$2,error_code=$3,finished_at=$4,session_key=$5 WHERE wid=app.current_wid() AND id=$1").bind(id).bind(state).bind(code).bind(now).bind(&target).execute(self.connection()).await.map_err(db_error)?;
         if op == "answer"
-            && ok
-            && !uncertain
+            && (ok || uncertain)
             && let Some(card) = args["id"].as_str()
         {
             sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='nexbot' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
@@ -282,8 +281,8 @@ impl PgWrite {
     }
 
     async fn cli_release_answer(&mut self, op: &str, args: &Value) -> Result<()> {
-        sqlx::query("UPDATE app.cli_agent_requests SET decision_json=NULL
-            WHERE wid=app.current_wid() AND id=$1 AND status='pending' AND tool NOT LIKE 'nexbot:%'")
+        sqlx::query("UPDATE app.cli_agent_requests SET decision_json=NULL,status='pending',decided_by=NULL
+            WHERE wid=app.current_wid() AND id=$1 AND (status='pending' OR (status='answered' AND decided_by='nexbot')) AND tool NOT LIKE 'nexbot:%'")
             .bind(field(args,"id")?).execute(self.connection()).await.map_err(db_error)?;
         // Keep the failing receipt for its waiter but free the card id for a new decision.
         sqlx::query(

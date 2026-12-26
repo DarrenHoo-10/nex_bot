@@ -349,10 +349,27 @@ impl Hub {
                 let op = string(v, "opId")?;
                 let before = tx.cli_op_status(op).await?;
                 let key = tx.cli_queue_key(op).await?;
+                let card = tx.cli_reply_card(d, op).await?;
                 let valid = tx.cli_reply(d, v, &self.0.cipher).await?;
                 let after = tx.cli_op_status(op).await?;
                 tx.commit().await?;
                 round.reply(string(v, "opId")?, valid);
+                if let Some((key, id)) = card
+                    && before != after
+                {
+                    if after.as_deref() == Some("failed") {
+                        if let Ok(mut read) = self.0.store.read(job).await
+                            && let Ok(rows) = read.cli_requests(Some(&key), &self.0.cipher).await
+                        {
+                            self.emit(json!({"type":"requests","key":key,"requests":rows}));
+                        }
+                    } else {
+                        self.emit(
+                            json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}),
+                        );
+                    }
+                    let _ = self.publish_summary().await;
+                }
                 self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 if let Some(key) = key {
                     if v["result"]["outcome"] == "interrupted" && before != after {
@@ -417,6 +434,12 @@ impl Hub {
                     .send(v.take());
             }
             "cli.request.resolved" => {
+                if !matches!(
+                    v["by"].as_str(),
+                    Some("terminal" | "gone" | "timeout" | "nexbot")
+                ) {
+                    return Err(CoreError::Invalid);
+                }
                 let mut tx = self.write(job, &self.call()).await?;
                 tx.cli_connected(d, socket).await?;
                 if let Some(key) = tx

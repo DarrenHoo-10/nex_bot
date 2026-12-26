@@ -1,0 +1,170 @@
+{
+  "server": [
+    {
+      "type": "queue",
+      "queue": {
+        "workbenchId": "wb",
+        "sessionKey": "d:pi:sample",
+        "paused": false,
+        "entries": [
+          {
+            "id": "first",
+            "seq": 1,
+            "text": "test",
+            "clientMessageId": "a",
+            "delivery": "queue",
+            "status": "failed",
+            "version": 1,
+            "createdAt": 1,
+            "updatedAt": 1,
+            "errorMessage": "发送失败"
+          }
+        ]
+      }
+    },
+    {
+      "type": "list.delta",
+      "upserts": [
+        {
+          "engine": "pi",
+          "nativeId": "sample",
+          "configDir": "",
+          "cwd": "/demo",
+          "title": "sample",
+          "state": "idle",
+          "createdAt": 1000,
+          "lastActivityAt": 1000,
+          "key": "d:pi:sample",
+          "deviceId": "d",
+          "hidden": true,
+          "online": true,
+          "sortOrder": 3
+        }
+      ],
+      "removes": []
+    },
+    {
+      "type": "request.resolved",
+      "key": "d:pi:sample",
+      "id": "q",
+      "by": "nexbot"
+    },
+    {
+      "type": "summary",
+      "waiting": 2,
+      "running": 1,
+      "paused": false
+    },
+    {
+      "type": "requests",
+      "key": "d:pi:sample",
+      "requests": [
+        {
+          "id": "q",
+          "key": "d:pi:sample",
+          "kind": "question",
+          "tool": "AskUserQuestion",
+          "summary": "Test",
+          "createdAt": 1,
+          "expiresAt": 2000
+        }
+      ]
+    },
+    {
+      "type": "error",
+      "code": "invalid"
+    },
+    {
+      "type": "error",
+      "code": "busy"
+    },
+    {
+      "type": "error",
+      "code": "read_only"
+    },
+    {
+      "type": "error",
+      "code": "device_offline"
+    }
+  ],
+  "answers": [
+    {
+      "decision": "discuss",
+      "expected": {
+        "type": "cli.op",
+        "opId": "op1",
+        "op": "answer",
+        "args": {
+          "id": "q",
+          "decision": "deny",
+          "message": "用户想先讨论，暂不执行，请等待用户的下一条消息。"
+        },
+        "deadlineMs": 10000
+      }
+    },
+    {
+      "decision": "skip",
+      "expected": {
+        "type": "cli.op",
+        "opId": "op1",
+        "op": "answer",
+        "args": {
+          "id": "q",
+          "decision": "deny",
+          "message": "用户跳过了本次提问，请按你的最佳判断继续。"
+        },
+        "deadlineMs": 10000
+      }
+    }
+  ],
+  "errors": {
+    "disabled": "Agent 会话已关闭",
+    "paused": "本机控制已暂停",
+    "hc_unavailable": "终端组件不可用",
+    "hc_version": "终端组件版本不符",
+    "cli_missing": "找不到所选运行工具",
+    "cwd_missing": "工作目录不存在",
+    "not_found": "会话不存在",
+    "not_in_terminal": "会话正在电脑其他窗口打开，关闭后可继续",
+    "stopped": "会话已停止",
+    "open_elsewhere": "这个会话正在电脑上运行",
+    "read_only": "只看，不能输入",
+    "too_large": "内容太长",
+    "invalid": "参数不合法",
+    "busy": "上一个操作还没完成",
+    "turn_changed": "目标轮次已经结束",
+    "conflict": "内容已被另一端修改，请刷新后重试",
+    "device_offline": "电脑离线",
+    "unknown": "结果未知"
+  },
+  "permissions": {
+    "pi": [
+      "readonly",
+      "ask",
+      "edits",
+      "full"
+    ],
+    "agy": [
+      "ask",
+      "edits",
+      "full"
+    ],
+    "zcode": [
+      "plan",
+      "ask",
+      "edits",
+      "full"
+    ],
+    "codex": [
+      "readonly",
+      "ask",
+      "full"
+    ],
+    "claude": [
+      "plan",
+      "ask",
+      "edits",
+      "full"
+    ]
+  }
+}

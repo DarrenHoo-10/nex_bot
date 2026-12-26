@@ -552,23 +552,7 @@ impl Hub {
                 if let Some(reply) = self.answer_nex(ctx, &b, call).await? {
                     return Ok(reply);
                 }
-                let id = string(&b, "id")?;
-                let k = self.0.store.read(ctx).await?.cli_card_key(id).await?;
-                let (device, _) = split(&k)?;
-                let result = self
-                    .op(
-                        ctx,
-                        &format!("answer:{id}"),
-                        device,
-                        "answer",
-                        b.clone(),
-                        call,
-                    )
-                    .await?;
-                let mut tx = self.write(ctx, call).await?;
-                tx.cli_resolve(id, device, "nexbot").await?;
-                tx.commit().await?;
-                Ok(result)
+                self.answer_device(ctx, &b, call).await
             }
             "probe" => {
                 let d = string(&b, "deviceId")?;

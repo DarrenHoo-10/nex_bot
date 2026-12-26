@@ -1,4 +1,5 @@
 //! Workspace-scoped hub. D04 owns sockets, D25 owns CLI generations and receipts.
+mod answer;
 mod files;
 mod http;
 mod media;

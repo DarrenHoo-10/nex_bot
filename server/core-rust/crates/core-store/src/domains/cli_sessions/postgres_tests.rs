@@ -1115,3 +1115,74 @@ async fn rejected_admission_and_transient_replies_return_only_unsent_input() {
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn card_limits_denial_retry_and_uncertain_answer() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let key = "d:pi:sample";
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        for i in 0..52 {
+            tx.cli_event(key,&json!({"type":"cli.request","kind":"permission","tool":"Write","id":format!("q{i}"),"summary":"test","expiresAt":if i==0{1i64}else{9_007_199_254_740_991}}),&c,"ws","user").await.unwrap();
+        }
+        let rows = tx.cli_requests(Some(key), &c).await.unwrap();
+        assert_eq!(rows.len(), 50);
+        assert!(rows.iter().all(|r| r["id"] != "q0"
+            && r["id"] != "q51"
+            && r["expiresAt"].as_i64().unwrap() <= now_ms() + 7200000));
+        let a = json!({"decision":"allow","id":"q1"});
+        let b = json!({"decision":"deny","id":"q1"});
+        let mut req = Operation {
+            source: "answer:q1",
+            device: "d",
+            actor: "test",
+            op: "answer",
+            args: &a,
+            socket,
+            via: None,
+            timeout: 10000,
+        };
+        let Reservation::New(first) = tx.cli_reserve(&req, &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":first,"ok":false,"error":{"code":"busy"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        req.args = &b;
+        let Reservation::New(second) = tx.cli_reserve(&req, &c).await.unwrap() else {
+            panic!()
+        };
+        assert_ne!(first, second);
+        tx.cli_reply(
+            "d",
+            &json!({"opId":second,"ok":false,"error":{"code":"unknown"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            tx.cli_reserve(&req, &c).await,
+            Err(CoreError::UnknownEffect)
+        ));
+        assert_eq!(tx.cli_requests(Some(key), &c).await.unwrap().len(), 49);
+        tx.cli_reply("d", &json!({"opId":second,"ok":true,"result":{}}), &c)
+            .await
+            .unwrap();
+        assert!(
+            matches!(tx.cli_reserve(&req,&c).await,Ok(Reservation::Replay(v)) if v["outcome"]=="ok")
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
