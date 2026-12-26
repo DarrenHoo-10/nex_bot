@@ -37,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -59,7 +60,6 @@ import com.nexorai.nexbot.sync.Repository
 import kotlinx.coroutines.delay
 
 const val DefaultOrigin = "https://bot.nexorai.com.cn"
-const val RegisterUrl = "$DefaultOrigin/#register"
 
 private const val ModePassword = "password"
 private const val ModeSms = "sms"
@@ -91,6 +91,12 @@ fun ConnectScreen(
     onRegisterAccount: () -> Unit = {},
     onCancelChoice: () -> Unit = {},
     onRetryCleanup: () -> Unit = {},
+    onRequestRegistrationCode: suspend (origin: String, email: String, invite: String?) -> Unit =
+        { _, _, _ -> error("Registration unavailable") },
+    onRegisterEmail: suspend (
+        origin: String, displayName: String, email: String, code: String, password: String, invite: String?,
+    ) -> Unit = { _, _, _, _, _, _ -> error("Registration unavailable") },
+    onResetAuthForm: (clearSms: Boolean) -> Unit = {},
 ) {
     val extra = LocalNexExtra.current
     val uriHandler = LocalUriHandler.current
@@ -100,16 +106,22 @@ fun ConnectScreen(
     val inputBackground = if (isDark) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface
     val tabTrack = if (isDark) extra.sidebar else MaterialTheme.colorScheme.surfaceVariant
 
-    val savedAccount = state.connection?.account.orEmpty()
+    val savedOrigin = state.connection?.origin?.takeIf { it.isNotBlank() } ?: DefaultOrigin
+    var origin by rememberSaveable { mutableStateOf(savedOrigin) }
+    val savedAccount = if (origin == savedOrigin) state.connection?.account.orEmpty() else ""
     val savedEmail = '@' in savedAccount
-    var origin by rememberSaveable { mutableStateOf(state.connection?.origin?.takeIf { it.isNotBlank() } ?: DefaultOrigin) }
-    var account by rememberSaveable { mutableStateOf(if (savedEmail) savedAccount else "") }
+    var account by remember(origin) { mutableStateOf(if (savedEmail) savedAccount else "") }
     val choice = state.choiceProvider
     var password by remember(origin, choice) { mutableStateOf("") }
-    var phone by rememberSaveable { mutableStateOf(if (savedEmail) "" else stripChinaPhonePrefix(savedAccount)) }
-    var code by remember(origin, choice) { mutableStateOf("") }
-    var chosenMode by rememberSaveable { mutableStateOf<String?>(null) }
-    var sending by rememberSaveable { mutableStateOf(false) }
+    var phone by remember(origin) { mutableStateOf(if (savedEmail) "" else stripChinaPhonePrefix(savedAccount)) }
+    var code by remember(origin, choice, state.browserLogin) { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    var registration by remember(origin, choice, state.browserLogin) { mutableStateOf<EmailRegistration?>(null) }
+    val draft = registration
+    val registering = draft != null
+    var registered by remember(origin, choice, state.browserLogin) { mutableStateOf(false) }
+    var chosenMode by remember(origin, registering) { mutableStateOf<String?>(null) }
+    var sending by remember(origin, choice) { mutableStateOf(false) }
     var serverOpen by rememberSaveable { mutableStateOf(false) }
     var serverDraft by rememberSaveable { mutableStateOf(origin) }
 
@@ -124,28 +136,51 @@ fun ConnectScreen(
     val mode = chosenMode?.takeIf { (it == ModePassword && hasPassword) || (it == ModeSms && hasSms) }
         ?: if (hasPassword) ModePassword else ModeSms
     val showForm = (mode == ModePassword && hasPassword) || (mode == ModeSms && hasSms)
-    var passwordVisible by remember(origin, choice, mode) { mutableStateOf(false) }
+    var passwordVisible by remember(origin, choice, mode, registering) { mutableStateOf(false) }
+    val busy = state.busy || draft?.busy == true
+    val emailDraft = draft?.takeIf { mode == ModePassword }
+
+    fun changePage(next: EmailRegistration?, registeredEmail: String? = null) {
+        draft?.close()
+        if (draft != null) phone = if (savedEmail) "" else stripChinaPhonePrefix(savedAccount)
+        password = ""
+        code = ""
+        sending = false
+        chosenMode = null
+        registration = next
+        registered = registeredEmail != null
+        if (registeredEmail != null) account = registeredEmail
+        onResetAuthForm(true)
+    }
+    BackHandler(enabled = (registering || registered) && !serverOpen) {
+        if (!state.busy) changePage(null)
+    }
 
     val sms = state.sms
-    val codeSent = sms != null && sms.origin == origin && sms.account == phone.trim()
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(sms?.resendAt) {
-        now = System.currentTimeMillis()
-        val until = sms?.resendAt ?: return@LaunchedEffect
+    val resendAt = emailDraft?.resendAt ?: sms?.takeIf { it.origin == origin && it.account == phone.trim() }?.resendAt
+    val codeSent = resendAt != null && resendAt > 0L
+    var now by remember(resendAt) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(resendAt) {
+        val until = resendAt ?: return@LaunchedEffect
         while (now < until) {
             delay(1_000)
             now = System.currentTimeMillis()
         }
     }
-    val resendIn = sms?.takeIf { codeSent }?.let { ((it.resendAt - now + 999) / 1_000).coerceAtLeast(0L) } ?: 0L
-
-    val canSubmit = !state.busy && account.isNotBlank() && password.isNotEmpty()
-    val canSend = !state.busy && phone.isNotBlank() && (!codeSent || resendIn == 0L)
-    val canVerify = !state.busy && codeSent && code.length == 6
+    val resendIn = ((resendAt ?: 0L) - now + 999).coerceAtLeast(0L) / 1_000
+    val canSubmit = !busy && (emailDraft?.canCreate ?: (account.isNotBlank() && password.isNotEmpty()))
+    val canSend = !busy && resendIn == 0L && (emailDraft?.canSend ?: phone.isNotBlank())
+    val canVerify = !busy && mode == ModeSms && codeSent && code.length == 6
     val sendCode = {
-        sending = true
-        code = ""
-        onSendCode(origin, phone)
+        passwordVisible = false
+        if (emailDraft != null) {
+            emailDraft.sendCode(scope) { address, invite -> onRequestRegistrationCode(origin, address, invite) }
+        } else {
+            registered = false
+            sending = true
+            code = ""
+            onSendCode(origin, phone)
+        }
     }
     val verifyCode = {
         sending = false
@@ -153,8 +188,17 @@ fun ConnectScreen(
     }
     val submitPassword = {
         passwordVisible = false
-        onLogin(origin, account, password)
+        if (emailDraft != null) {
+            emailDraft.create(scope, { name, address, otp, secret, invite ->
+                onRegisterEmail(origin, name, address, otp, secret, invite)
+            }) { address -> changePage(null, address) }
+        } else {
+            registered = false
+            onLogin(origin, account, password)
+        }
     }
+    val scroll = rememberScrollState()
+    LaunchedEffect(registering, origin) { scroll.scrollTo(0) }
 
     Box(
         modifier = Modifier
@@ -166,7 +210,7 @@ fun ConnectScreen(
     ) {
         Column(
             modifier = Modifier
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scroll)
                 .padding(horizontal = 24.dp, vertical = 32.dp)
                 .widthIn(max = 420.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -189,13 +233,38 @@ fun ConnectScreen(
                         )
                         return@card
                     }
+                    if (registered) {
+                        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box {
+                                NexMark(60.dp)
+                                Box(
+                                    Modifier.align(Alignment.BottomEnd).size(24.dp)
+                                        .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(50))
+                                        .padding(2.dp).background(MaterialTheme.colorScheme.primary, RoundedCornerShape(50)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("✓", fontSize = 13.sp, color = MaterialTheme.colorScheme.onPrimary)
+                                }
+                            }
+                            Spacer(Modifier.height(16.dp))
+                            Text("注册成功", fontWeight = FontWeight.SemiBold, fontSize = 23.sp)
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "现在可以用邮箱和密码登录 NexBot 了。",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.height(28.dp))
+                            NexButton("返回 NexBot 登录", { registered = false }, Modifier.fillMaxWidth(), shape = inputShape)
+                        }
+                        return@card
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(11.dp),
                     ) {
                         NexMark(40.dp)
                         Text(
-                            "登录 NexBot",
+                            if (registering) "注册 NexBot" else "登录 NexBot",
                             fontSize = 23.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onBackground,
@@ -221,64 +290,48 @@ fun ConnectScreen(
                     } else {
                         if (hasPassword && hasSms) {
                             Spacer(Modifier.height(21.dp))
-                            ModeTabs(mode, enabled = !state.busy, trackColor = tabTrack) { chosenMode = it }
+                            ModeTabs(mode, enabled = !busy, trackColor = tabTrack) {
+                                if (it != mode) {
+                                    chosenMode = it
+                                    registered = false
+                                    onResetAuthForm(false)
+                                }
+                            }
                         }
                         if (showForm) {
                             Spacer(Modifier.height(if (hasPassword && hasSms) 20.dp else 21.dp))
                         }
                         if (showForm && mode == ModePassword) {
+                            if (emailDraft != null) {
+                                NexField(
+                                    value = emailDraft.displayName,
+                                    onValueChange = { emailDraft.displayName = it; emailDraft.error = null },
+                                    label = "昵称", placeholder = "怎么称呼你", enabled = !busy,
+                                    shape = inputShape, borderColor = inputBorder, containerColor = inputBackground,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                )
+                                Spacer(Modifier.height(14.dp))
+                            }
                             NexField(
-                                value = account,
+                                value = emailDraft?.email ?: account,
                                 onValueChange = {
-                                    account = it
-                                    if (chosenMode == null) chosenMode = ModePassword
+                                    if (emailDraft != null) {
+                                        emailDraft.editEmail(it)
+                                    } else {
+                                        account = it
+                                        registered = false
+                                        if (chosenMode == null) chosenMode = ModePassword
+                                    }
                                 },
                                 label = "邮箱",
                                 placeholder = "输入邮箱地址",
-                                enabled = !state.busy,
+                                enabled = !busy,
                                 shape = inputShape,
                                 borderColor = inputBorder,
                                 containerColor = inputBackground,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
                             )
                             Spacer(Modifier.height(14.dp))
-                            NexField(
-                                value = password,
-                                onValueChange = {
-                                    password = it
-                                    if (chosenMode == null) chosenMode = ModePassword
-                                },
-                                label = "密码",
-                                placeholder = "输入密码",
-                                enabled = !state.busy,
-                                password = !passwordVisible,
-                                shape = inputShape,
-                                borderColor = inputBorder,
-                                containerColor = inputBackground,
-                                trailing = {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(44.dp)
-                                            .semantics { contentDescription = if (passwordVisible) "隐藏密码" else "显示密码" }
-                                            .clickable(enabled = !state.busy, role = Role.Button) {
-                                                passwordVisible = !passwordVisible
-                                            },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        EyeGlyph(MaterialTheme.colorScheme.onSurfaceVariant, crossed = passwordVisible)
-                                    }
-                                },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                                keyboardActions = KeyboardActions(onDone = { if (canSubmit) submitPassword() }),
-                            )
-                            Spacer(Modifier.height(20.dp))
-                            NexButton(
-                                text = if (state.busy) "正在登录…" else "登录",
-                                onClick = submitPassword,
-                                enabled = canSubmit,
-                                shape = inputShape,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
                         } else if (showForm && mode == ModeSms) {
                             NexField(
                                 value = phone,
@@ -290,7 +343,7 @@ fun ConnectScreen(
                                 },
                                 label = "手机号",
                                 placeholder = "输入手机号",
-                                enabled = !state.busy,
+                                enabled = !busy,
                                 shape = inputShape,
                                 borderColor = inputBorder,
                                 containerColor = inputBackground,
@@ -316,15 +369,23 @@ fun ConnectScreen(
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
                             )
                             Spacer(Modifier.height(14.dp))
+                        }
+                        if (emailDraft != null || (showForm && mode == ModeSms)) {
                             NexField(
-                                value = code,
+                                value = emailDraft?.code ?: code,
                                 onValueChange = { value ->
-                                    code = value.filter { it.isDigit() }.take(6)
-                                    if (chosenMode == null) chosenMode = ModeSms
+                                    val digits = value.filter { it in '0'..'9' }.take(6)
+                                    if (emailDraft != null) {
+                                        emailDraft.code = digits
+                                        emailDraft.error = null
+                                    } else {
+                                        code = digits
+                                        if (chosenMode == null) chosenMode = ModeSms
+                                    }
                                 },
-                                label = "短信验证码",
+                                label = if (emailDraft != null) "邮箱验证码" else "短信验证码",
                                 placeholder = "输入 6 位验证码",
-                                enabled = !state.busy,
+                                enabled = !busy,
                                 shape = inputShape,
                                 borderColor = inputBorder,
                                 containerColor = inputBackground,
@@ -348,7 +409,7 @@ fun ConnectScreen(
                                         ) {
                                             Text(
                                                 text = when {
-                                                    state.busy && sending -> "正在发送…"
+                                                    emailDraft?.operation == EmailRegistration.Operation.SendCode || (state.busy && sending) -> "正在发送…"
                                                     codeSent && resendIn > 0 -> "$resendIn 秒后重发"
                                                     codeSent -> "重新获取"
                                                     else -> "获取验证码"
@@ -361,12 +422,86 @@ fun ConnectScreen(
                                         }
                                     }
                                 },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                                keyboardActions = KeyboardActions(onDone = { if (canVerify) verifyCode() }),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.NumberPassword,
+                                    imeAction = if (emailDraft != null) ImeAction.Next else ImeAction.Done,
+                                ),
+                                keyboardActions = KeyboardActions(onDone = { if (emailDraft == null && canVerify) verifyCode() }),
                             )
+                        }
+                        if (showForm && mode == ModePassword) {
+                            if (emailDraft != null) {
+                                Spacer(Modifier.height(14.dp))
+                                if (emailDraft.inviteRequired) {
+                                    NexField(
+                                        value = emailDraft.invite,
+                                        onValueChange = { emailDraft.invite = it; emailDraft.error = null },
+                                        label = "邀请码", placeholder = "输入邀请码", enabled = !busy,
+                                        shape = inputShape, borderColor = inputBorder, containerColor = inputBackground,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
+                                    )
+                                    Spacer(Modifier.height(14.dp))
+                                }
+                            }
+                            NexField(
+                                value = emailDraft?.password ?: password,
+                                onValueChange = {
+                                    if (emailDraft != null) {
+                                        emailDraft.password = it
+                                        emailDraft.error = null
+                                    } else {
+                                        password = it
+                                        if (chosenMode == null) chosenMode = ModePassword
+                                    }
+                                },
+                                label = "密码",
+                                placeholder = if (emailDraft != null) "至少 8 个字符" else "输入密码",
+                                enabled = !busy,
+                                password = !passwordVisible,
+                                shape = inputShape,
+                                borderColor = inputBorder,
+                                containerColor = inputBackground,
+                                trailing = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .semantics { contentDescription = if (passwordVisible) "隐藏密码" else "显示密码" }
+                                            .clickable(enabled = !busy, role = Role.Button) {
+                                                passwordVisible = !passwordVisible
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        EyeGlyph(MaterialTheme.colorScheme.onSurfaceVariant, crossed = passwordVisible)
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = { if (canSubmit) submitPassword() }),
+                            )
+                            emailDraft?.error?.let {
+                                Spacer(Modifier.height(10.dp))
+                                Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+                            }
                             Spacer(Modifier.height(20.dp))
                             NexButton(
-                                text = if (state.busy && !sending) "正在登录…" else "登录",
+                                text = when {
+                                    emailDraft?.operation == EmailRegistration.Operation.Create -> "正在创建…"
+                                    registering -> "创建账号"
+                                    state.busy -> "正在登录…"
+                                    else -> "登录"
+                                },
+                                onClick = submitPassword,
+                                enabled = canSubmit,
+                                shape = inputShape,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else if (showForm && mode == ModeSms) {
+                            Spacer(Modifier.height(20.dp))
+                            NexButton(
+                                text = when {
+                                    state.busy && !sending -> "正在验证…"
+                                    registering -> "继续"
+                                    else -> "登录"
+                                },
                                 onClick = verifyCode,
                                 enabled = canVerify,
                                 shape = inputShape,
@@ -386,10 +521,12 @@ fun ConnectScreen(
                                 NexOutlineButton(
                                     text = browserButtonLabel(provider),
                                     onClick = {
+                                        registered = false
                                         sending = false
+                                        draft?.error = null
                                         onBrowserLogin(origin, provider)
                                     },
-                                    enabled = !state.busy,
+                                    enabled = !busy,
                                     shape = inputShape,
                                     borderColor = inputBorder,
                                     modifier = Modifier.fillMaxWidth(),
@@ -407,7 +544,7 @@ fun ConnectScreen(
                             NexOutlineButton(
                                 text = "重试清理",
                                 onClick = onRetryCleanup,
-                                enabled = !state.busy,
+                                enabled = !busy,
                                 shape = inputShape,
                                 borderColor = inputBorder,
                                 modifier = Modifier.fillMaxWidth(),
@@ -420,15 +557,17 @@ fun ConnectScreen(
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("没有账号？", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(if (registering) "已有账号？" else "没有账号？", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                "去注册",
+                                if (registering) "直接登录" else "去注册",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = extra.link,
                                 modifier = Modifier
-                                    .clickable { runCatching { uriHandler.openUri(RegisterUrl) } }
+                                    .clickable(enabled = !state.busy, role = Role.Button) {
+                                        changePage(if (registering) null else EmailRegistration())
+                                    }
                                     .padding(horizontal = 2.dp, vertical = 4.dp),
                             )
                         }
@@ -485,7 +624,11 @@ fun ConnectScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    origin = serverDraft.trim().trimEnd('/').ifEmpty { DefaultOrigin }
+                    val next = serverDraft.trim().trimEnd('/').ifEmpty { DefaultOrigin }
+                    if (next != origin) {
+                        changePage(null)
+                        origin = next
+                    }
                     serverOpen = false
                 }) { Text("保存") }
             },

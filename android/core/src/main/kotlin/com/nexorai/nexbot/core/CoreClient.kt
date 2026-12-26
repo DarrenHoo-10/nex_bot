@@ -71,6 +71,33 @@ class CoreClient(
 
     suspend fun identity(): IdentityInfo = get("/api/client/identity", IdentityInfo.serializer())
 
+    suspend fun requestRegistrationCode(email: String, invite: String? = null) {
+        val body = buildJsonObject {
+            put("email", email)
+            if (invite != null) put("invite", invite)
+        }
+        postRegistration("/api/auth/register/code", body, 202, "accepted")
+    }
+
+    suspend fun registerEmail(displayName: String, email: String, code: String, password: String, invite: String? = null) {
+        val body = buildJsonObject {
+            put("displayName", displayName)
+            put("email", email)
+            put("code", code)
+            put("password", password)
+            if (invite != null) put("invite", invite)
+        }
+        postRegistration("/api/auth/register", body, 201, "registered")
+    }
+
+    /** A registration acknowledgement never establishes or replaces a session. */
+    private suspend fun postRegistration(path: String, body: JsonObject, expectedCode: Int, expectedStatus: String) {
+        val response = execute("POST", path, body.toString(), bearer = null)
+        if (response.code != expectedCode || decode(response, JsonObject.serializer())["status"] != JsonPrimitive(expectedStatus)) {
+            throw CoreException(response.code, "服务器返回了无效的注册结果")
+        }
+    }
+
     suspend fun startLogin(account: String, name: String, clientInstanceId: String? = null): LoginTransaction = post(
         "/api/auth/start",
         jsonBody("account" to account, "name" to name, "clientInstanceId" to clientInstanceId),

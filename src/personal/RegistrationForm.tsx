@@ -2,7 +2,6 @@ import { Eye, EyeOff } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
-import { inviteRegistrationUrl } from "./privacy-url";
 
 export function PasswordField({ creating = false, disabled }: { creating?: boolean; disabled: boolean }) {
   const id = useId();
@@ -22,15 +21,17 @@ export function PasswordField({ creating = false, disabled }: { creating?: boole
 }
 
 type Operation = "email-code" | "register";
-type Issue = { text: string; invite?: boolean; code?: boolean };
+type Issue = { text: string; code?: boolean };
 
 export function RegistrationForm({ active, disabled, setBusy, complete }: {
   active: boolean;
   disabled: boolean;
   setBusy(value: Operation | ""): void;
-  complete(): void;
+  complete(email: string): void;
 }) {
   const email = useRef<HTMLInputElement>(null);
+  const invite = useRef<HTMLInputElement>(null);
+  const [inviteRequired, setInviteRequired] = useState(false);
   const code = useRef<HTMLInputElement>(null);
   const codeId = useId();
   const [issue, setIssue] = useState<Issue>();
@@ -45,20 +46,43 @@ export function RegistrationForm({ active, disabled, setBusy, complete }: {
 
   function showError(error: unknown) {
     const failure = error as { status?: number; code?: string } | undefined;
-    const text = userErrorText(error, "注册暂时不可用，请稍后重试");
-    setIssue({ text, invite: failure?.code === "invite_required", code: failure?.status === 401 });
+    if (failure?.status === 409 && failure.code === "invite_required") {
+      setInviteRequired(true);
+      setIssue({ text: "请输入有效的邀请码" });
+      return;
+    }
+    setIssue({ text: userErrorText(error, "注册暂时不可用，请稍后重试"), code: failure?.status === 401 });
+  }
+
+  function resetCode() {
+    setSent(undefined);
+    if (code.current) code.current.value = "";
+  }
+
+  function registrationAddress() {
+    if (!email.current?.reportValidity()) return;
+    const address = email.current.value.trim();
+    if (!inviteRequired) return { email: address };
+    const value = invite.current?.value.trim();
+    if (!value) {
+      setIssue({ text: "请输入邀请码" });
+      invite.current?.focus();
+      return;
+    }
+    return { email: address, invite: value };
   }
 
   async function send() {
-    if (!active || disabled || wait || !email.current?.reportValidity()) return;
-    const address = email.current.value.trim();
+    if (!active || disabled || wait) return;
+    const recipient = registrationAddress();
+    if (!recipient) return;
     setIssue(undefined);
     setBusy("email-code");
     try {
-      const result = await api<{ status: string }>("auth/register/code", { email: address });
+      const result = await api<{ status: string }>("auth/register/code", recipient);
       if (result.status !== "accepted") throw new Error("验证码发送失败，请重试");
       const at = Date.now();
-      setSent({ address, resendAt: at + 60_000 });
+      setSent({ address: recipient.email, resendAt: at + 60_000 });
       setNow(at);
       if (code.current) code.current.value = "";
       code.current?.focus();
@@ -71,28 +95,28 @@ export function RegistrationForm({ active, disabled, setBusy, complete }: {
     if (!active || disabled) return;
     const fields = new FormData(event.currentTarget);
     const displayName = String(fields.get("displayName")).trim();
-    const address = String(fields.get("email")).trim();
+    const recipient = registrationAddress();
+    if (!recipient) return;
     const password = String(fields.get("password"));
     if (!displayName) return setIssue({ text: "请输入昵称" });
     if (new TextEncoder().encode(password).length > 128) return setIssue({ text: "密码过长，请缩短后重试" });
     setBusy("register");
     setIssue(undefined);
     try {
-      const result = await api<{ status: string }>("auth/register", { displayName, email: address, code: fields.get("code"), password });
+      const result = await api<{ status: string }>("auth/register", { ...recipient, displayName, code: fields.get("code"), password });
       if (result.status !== "registered") throw new Error("注册未完成，请重试");
-      complete();
+      complete(recipient.email);
     } catch (error) { showError(error); }
     finally { setBusy(""); }
   }
 
   return <form hidden={!active} className="login-form" onSubmit={register} onInput={() => setIssue(undefined)}>
+    {inviteRequired && <label className="field">邀请码<input ref={invite} name="invite" required maxLength={64} autoComplete="off"
+      autoFocus disabled={disabled} placeholder="输入邀请码" onChange={resetCode}/></label>}
     <label className="field">昵称<input name="displayName" required maxLength={60} autoComplete="nickname" disabled={disabled} placeholder="怎么称呼你"/></label>
     <label className="field">邮箱<input ref={email} name="email" type="email" autoComplete="username" required maxLength={254} disabled={disabled}
       placeholder="输入邮箱地址" onChange={event => {
-        if (event.target.value.trim() !== sent?.address) {
-          setSent(undefined);
-          if (code.current) code.current.value = "";
-        }
+        if (event.target.value.trim() !== sent?.address) resetCode();
       }}/></label>
     <div className="field"><label htmlFor={codeId}>邮箱验证码</label>
       <div className="login-code">
@@ -106,8 +130,6 @@ export function RegistrationForm({ active, disabled, setBusy, complete }: {
     </div>
     <PasswordField creating disabled={disabled || !active}/>
     <button className="primary" disabled={disabled}>创建账号</button>
-    {issue && !issue.code && <p className="login-error" role="alert">{issue.text}
-      {issue.invite && <> <a href={inviteRegistrationUrl}>前往用户中心</a></>}
-    </p>}
+    {issue && !issue.code && <p className="login-error" role="alert">{issue.text}</p>}
   </form>;
 }

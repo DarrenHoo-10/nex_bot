@@ -654,7 +654,7 @@ describe("email registration", () => {
       "X-CSRF-Token": "forged-csrf",
     };
 
-    const sent = await request(app, "auth/register/code", { email: "  Newbie@Example.Test  ", role: "admin", invite: "IGNORED" }, strayHeaders);
+    const sent = await request(app, "auth/register/code", { email: "  Newbie@Example.Test  ", role: "admin", invite: "" }, strayHeaders);
     expect(sent.status).toBe(202);
     expect(sent.body).toEqual({ status: "accepted" });
     expect(sent.cookie).toBeUndefined();
@@ -708,23 +708,37 @@ describe("email registration", () => {
     expect(provider.state.registerCodes.has("owner@example.test")).toBe(false);
   });
 
-  it("maps legacy invite errors to 409 invite_required and distinguishes already-registered email and upstream errors", async () => {
+  it("allows an in-place retry with an invitation only for a provider requiring one", async () => {
+    const { app, provider } = await fixture({ trustProxy: true });
+    expect((await login(app, await bootstrap(app))).status).toBe(200);
+    const invite = "ABCDEFGH-JKLMNOPQ-RSTUVWXY", email = "invited@example.test";
+    provider.state.requiredInvite = invite;
+    const payload = { email, displayName: "新用户", code: "123456", password: "valid-password" };
+    for (const route of ["auth/register/code", "auth/register"]) {
+      const missing = await request(app, route, payload);
+      expect(missing.status).toBe(409);
+      expect(missing.body).toEqual({ error: "请输入有效的邀请码", code: "invite_required" });
+      expect((await request(app, route, { ...payload, invite: "bad\ninvite" })).status).toBe(400);
+    }
+    const sent = await request(app, "auth/register/code", { email, invite: invite.toLowerCase(), role: "admin" });
+    expect(sent.status).toBe(202);
+    expect(provider.state.registerRequests.at(-1)?.body).toEqual({ email, invite });
+    const created = await request(app, "auth/register", { ...payload, invite, code: provider.state.registerCodes.get(email) });
+    expect(created.status).toBe(201);
+    expect(created.body).toEqual({ status: "registered" });
+    expect(created.cookie).toBeUndefined();
+  });
+
+  it("distinguishes unavailable registration, already-registered email and upstream errors", async () => {
     const { app, provider } = await fixture({ trustProxy: true });
     expect((await login(app, await bootstrap(app))).status).toBe(200);
     const payload = { email: "fresh@example.test", displayName: "用户", code: "123456", password: "valid-password" };
 
-    for (const legacy of [
-      { status: 403, error: "invalid_invite" },
-      { status: 503, error: "registration_unavailable" },
-    ]) {
-      provider.state.registerError = legacy;
-      const codeRes = await request(app, "auth/register/code", { email: payload.email }, { "X-Forwarded-For": "10.0.10.1" });
-      expect(codeRes.status).toBe(409);
-      expect(codeRes.body).toEqual({ error: "请前往用户中心使用邀请码注册", code: "invite_required" });
-
-      const regRes = await request(app, "auth/register", payload, { "X-Forwarded-For": "10.0.10.1" });
-      expect(regRes.status).toBe(409);
-      expect(regRes.body).toEqual({ error: "请前往用户中心使用邀请码注册", code: "invite_required" });
+    provider.state.registerError = { status: 503, error: "registration_unavailable" };
+    for (const route of ["auth/register/code", "auth/register"]) {
+      const unavailable = await request(app, route, payload, { "X-Forwarded-For": "10.0.10.1" });
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.body).toEqual({ error: "邮箱注册暂未开放" });
     }
 
     provider.state.registerError = { status: 409, error: "conflict" };

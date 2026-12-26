@@ -123,6 +123,20 @@ public actor LoginService {
         } catch { throw CoreError.wrap(error) }
     }
 
+    /// Anonymous requests only. Registration never enters the session or Keychain flows.
+    func register(origin originText: String, action: EmailRegistration.Action, body: RegistrationBody) async throws {
+        let origin = try resolve(originText)
+        guard origin.allowsPasswordLogin else { throw CoreError.invalidOrigin("账号注册需要 HTTPS 或私有网络地址") }
+        let sending = action == .sendCode
+        let path = sending ? "/api/auth/register/code" : "/api/auth/register"
+        try Task.checkCancellation()
+        let (status, data) = try await client(origin).postForStatus(path, body: body)
+        guard status == (sending ? 202 : 201),
+              let reply = try? JSONDecoder().decode(RegistrationReply.self, from: data),
+              reply.status == (sending ? "accepted" : "registered")
+        else { throw CoreError(kind: .decoding, message: sending ? "验证码发送失败，请重试" : "注册未完成，请重试") }
+    }
+
     /// Phone login, step 1: Core texts a code to `phone`.
     public func startSMS(origin originText: String, name: String, phone: String) async throws -> SMSLogin {
         do {

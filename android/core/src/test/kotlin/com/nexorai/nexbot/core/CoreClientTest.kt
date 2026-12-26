@@ -53,6 +53,49 @@ class CoreClientTest {
     }
 
     @Test
+    fun `registration sends only the requested fields and ignores any existing session`() = runBlocking {
+        client.useToken("existing")
+        for (invite in listOf(null, "invitation")) {
+            server.enqueue(json("""{"status":"accepted"}""").setResponseCode(202).setHeader("Set-Cookie", "session=unused"))
+            server.enqueue(json("""{"status":"registered"}""").setResponseCode(201))
+            client.requestRegistrationCode("new@example.test", invite)
+            client.registerEmail("小林", "new@example.test", "012345", " synthetic ", invite)
+            val send = server.takeRequest()
+            val create = server.takeRequest()
+            assertEquals("/api/auth/register/code", send.path)
+            assertEquals("/api/auth/register", create.path)
+            for (request in listOf(send, create)) {
+                assertEquals("POST", request.method)
+                assertNull(request.getHeader("Authorization"))
+                assertNull(request.getHeader("Cookie"))
+            }
+            val optional = if (invite == null) "" else ",\"invite\":\"invitation\""
+            assertEquals(
+                CoreJson.parseToJsonElement("""{"email":"new@example.test"$optional}"""),
+                CoreJson.parseToJsonElement(send.body.readUtf8()),
+            )
+            assertEquals(
+                CoreJson.parseToJsonElement("""{"displayName":"小林","email":"new@example.test","code":"012345","password":" synthetic "$optional}"""),
+                CoreJson.parseToJsonElement(create.body.readUtf8()),
+            )
+            assertEquals("existing", client.token)
+        }
+    }
+
+    @Test
+    fun `registration requires the exact response pair and preserves typed errors`() = runBlocking {
+        server.enqueue(json("""{"status":"accepted"}""").setResponseCode(201))
+        server.enqueue(json("""{"status":"accepted"}""").setResponseCode(201))
+        server.enqueue(json("""{"error":"请输入邀请码","code":"invite_required"}""").setResponseCode(409))
+        assertFailsWith<CoreException> { client.requestRegistrationCode("new@example.test") }
+        assertFailsWith<CoreException> { client.registerEmail("林", "new@example.test", "123456", "synthetic") }
+        val failure = assertFailsWith<CoreException> { client.requestRegistrationCode("new@example.test") }
+        assertEquals(409, failure.status)
+        assertEquals("invite_required", failure.code)
+        assertEquals("请输入邀请码", failure.message)
+    }
+
+    @Test
     fun `login is a two step transaction and sends the password only once`() = runBlocking {
         server.enqueue(json("""{"transactionId":"t","bindingToken":"b","stepId":"s","challenge":"password","expiresAt":1}"""))
         server.enqueue(json("""{"token":"tok","sessionId":"sid","coreId":"c","expiresAt":2}"""))

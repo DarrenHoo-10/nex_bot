@@ -15,7 +15,8 @@ export interface ProviderCapabilities { phone: boolean; google: boolean; apple: 
 export type BrowserProvider = "google" | "apple";
 export type AccountAction = "methods" | "link/start" | "link/poll" | "link/confirm";
 export interface AccountChoice { provider: BrowserProvider | "phone"; ticket: string; expiresAt: number }
-export interface RegisterInput { email: string; displayName: string; code: string; password: string }
+interface RegisterAddress { email: string; invite?: string }
+export interface RegisterInput extends RegisterAddress { displayName: string; code: string; password: string }
 const CHOICE_ROUTE = "/v1/nexbot/login/choice", ACCOUNT_PREFIX = "/v1/nexbot/account/";
 export interface AppleCredential { identityToken: string; nonce: string; authorizationCode?: string; givenName?: string; familyName?: string }
 export class IdentityError extends Error {
@@ -75,9 +76,8 @@ async function errorCode(response: Response) {
 }
 function failure(route: string, status: number, code: string) {
   if (route === REGISTER_CODE_ROUTE || route === REGISTER_ROUTE) {
-    if (code === "invalid_invite" || code === "registration_unavailable") {
-      return new IdentityError(409, "请前往用户中心使用邀请码注册", { code: "invite_required" });
-    }
+    if (code === "invalid_invite") return new IdentityError(409, "请输入有效的邀请码", { code: "invite_required" });
+    if (code === "registration_unavailable") return new IdentityError(503, "邮箱注册暂未开放");
     if (status === 409) return new IdentityError(409, "该邮箱已注册，请直接登录");
     if (status === 400) {
       return new IdentityError(
@@ -212,8 +212,8 @@ export class NexUserProvider implements IdentityProvider {
     return this.session(response, data, scoped);
   }
   /** Asks the user center to email a registration code without forwarding any credentials. */
-  async requestRegisterCode(email: string, client?: ClientContext): Promise<{ status: "accepted" }> {
-    const { data } = await this.request(REGISTER_CODE_ROUTE, { email }, undefined, client);
+  async requestRegisterCode({ email, invite }: RegisterAddress, client?: ClientContext): Promise<{ status: "accepted" }> {
+    const { data } = await this.request(REGISTER_CODE_ROUTE, { email, ...(invite && { invite }) }, undefined, client);
     if (data.status !== "accepted") throw new IdentityError(502, "用户中心返回了无效的注册结果");
     return { status: "accepted" };
   }
@@ -221,7 +221,7 @@ export class NexUserProvider implements IdentityProvider {
   async register(input: RegisterInput, client?: ClientContext): Promise<{ status: "registered" }> {
     const { data } = await this.request(
       REGISTER_ROUTE,
-      { email: input.email, displayName: input.displayName, code: input.code, password: input.password },
+      { email: input.email, displayName: input.displayName, code: input.code, password: input.password, ...(input.invite && { invite: input.invite }) },
       undefined,
       client,
     );
