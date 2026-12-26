@@ -11,8 +11,10 @@ use core_wire::{
 use serde_json::Value;
 use uuid::Uuid;
 mod challenges;
+mod resources;
 mod sessions;
 pub use challenges::*;
+pub use resources::Resource;
 pub use sessions::*;
 
 pub struct Provider {

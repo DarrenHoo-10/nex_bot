@@ -28,9 +28,12 @@ pub use security::Security;
 mod protection;
 mod provider;
 pub use protection::ProtectionLog;
+mod legacy;
 mod login;
 mod proxy;
 mod routes;
+mod routing;
+pub use legacy::NodeAccounts;
 #[cfg(test)]
 mod tests;
 use auth::Resolved;
@@ -56,6 +59,7 @@ pub struct Bindings {
     pub devices: Arc<dyn Devices>,
     pub legacy: Arc<dyn LegacyAccounts>,
     pub protection: ProtectionLog,
+    pub index_key: Key,
     pub events: Arc<dyn IdentityChanges>,
 }
 pub struct Gateway {
@@ -218,8 +222,35 @@ pub const ROUTES: &[Route] = &[
 ];
 // Per-request authorization is inside the handler because the directory
 // distinguishes W from N and /api/session takes its credential from JSON.
-pub const PROXY_ROUTES: &[Route] =
-    &[Route::new("/api/{*path}", Timeout::Long, || any(routes::proxy)).public()];
+const fn upload(path: &'static str, limit: usize) -> Route {
+    Route::new(path, Timeout::Upload, || any(routes::proxy))
+        .public()
+        .body_limit(limit)
+}
+const fn stream(path: &'static str) -> Route {
+    Route::new(path, Timeout::Stream, || any(routes::proxy)).public()
+}
+pub const PROXY_ROUTES: &[Route] = &[
+    upload("/api/attachments/archive", 8_390_656),
+    upload("/api/attachments", 36_000_000),
+    upload("/api/groups/upload", 36_000_000),
+    upload("/api/feishu/stickers/import", 36_000_000),
+    upload("/api/feishu/stickers/create", 15_000_000),
+    upload("/api/bots/avatars", 15_000_000),
+    upload("/api/cli-agents/attach", 8_388_608),
+    upload("/api/cli-agents/images", 26_214_400),
+    stream("/api/events"),
+    stream("/api/cli-agents/stream"),
+    stream("/api/computer/stream"),
+    stream("/api/dictation/stream"),
+    stream("/dcp/v1/connect"),
+    Route::new("/hooks/github/{monitor}", Timeout::Normal, || {
+        any(routes::proxy)
+    })
+    .public(),
+    Route::new("/feishu/s/{token}", Timeout::Normal, || any(routes::proxy)).public(),
+    Route::new("/api/{*path}", Timeout::Long, || any(routes::proxy)).public(),
+];
 pub const INTERNAL_ROUTES: &[Route] =
     &[Route::new(CHECK, Timeout::Normal, || post(auth::check)).authenticate_only()];
 pub const PUBLIC_SECURITY: Option<crate::PublicSecurity> = Some(security::layer);

@@ -284,14 +284,21 @@ impl Gateway {
 
 pub(super) async fn proxy(
     State(state): State<http::AppState>,
-    Required(call): Required<Call>,
     Required(RequestId(id)): Required<RequestId>,
     req: Request,
 ) -> ResultResponse {
-    let token = auth::credential(req.headers())?;
+    let call = req
+        .extensions()
+        .get::<Call>()
+        .cloned()
+        .or_else(|| {
+            req.extensions()
+                .get::<http::StreamContext>()
+                .map(|s| s.operation())
+        })
+        .ok_or(CoreError::Internal)?;
     let g = state.service::<Arc<Gateway>>()?;
-    let identity = g.resolve_token(token, false, &call).await?;
-    Ok(g.network.forward(&identity, req, id).await?)
+    g.route(state, req, id, &call).await
 }
 
 pub(super) async fn handle(

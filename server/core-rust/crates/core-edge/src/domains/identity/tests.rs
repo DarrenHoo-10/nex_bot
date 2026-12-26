@@ -195,6 +195,7 @@ async fn fixture(db: &Database) -> Fixture {
                 legacy: Arc::new(Dependencies),
                 devices: Arc::new(Dependencies),
                 protection: ProtectionLog::memory(db.cut),
+                index_key: key(5),
             },
         )
         .unwrap(),
@@ -221,6 +222,59 @@ async fn fixture(db: &Database) -> Fixture {
     let workspace = wh::router(
         &[
             core_service::domains::identity::ROUTES,
+            &[
+                wh::Route::new("/api/devices/claim", wh::Timeout::Normal, || {
+                    post(
+                        |wh::Required(ctx): wh::Required<WorkspaceContext>,
+                         body: axum::body::Bytes| async move {
+                            assert!(
+                                matches!(ctx.principal(),Principal::Callback(id) if id=="fixture")
+                            );
+                            body
+                        },
+                    )
+                }),
+                wh::Route::new("/api/ext/v1/inbox", wh::Timeout::Normal, || {
+                    get(
+                        |wh::Required(ctx): wh::Required<WorkspaceContext>, h: HeaderMap| async move {
+                            assert!(
+                                matches!(ctx.principal(),Principal::ExternalBot(id) if id=="bot")
+                            );
+                            assert!(!h.contains_key("cookie"));
+                            Json(json!({"ok":true}))
+                        },
+                    )
+                }),
+                wh::Route::new("/api/attachments", wh::Timeout::Upload, || {
+                    post(|body: axum::body::Bytes| async move { Json(json!({"size":body.len()})) })
+                })
+                .body_limit(36_000_000),
+                wh::Route::new("/api/events", wh::Timeout::Stream, || {
+                    get(|| async {
+                        let stream = futures_util::stream::unfold(false, |sent| async move {
+                            if sent {
+                                std::future::pending::<()>().await
+                            }
+                            Some((Ok::<_, std::convert::Infallible>("data: ready\n\n"), true))
+                        });
+                        (
+                            [("content-type", "text/event-stream")],
+                            Body::from_stream(stream),
+                        )
+                    })
+                }),
+                wh::Route::new("/api/computer/stream", wh::Timeout::Stream, || {
+                    get(|upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+                        upgrade.on_upgrade(|mut socket| async move {
+                            while let Some(Ok(message)) = socket.recv().await {
+                                if socket.send(message).await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                    })
+                }),
+            ],
             &[wh::Route::new(
                 "/api/thing/{id}",
                 wh::Timeout::Normal,
@@ -885,6 +939,154 @@ async fn denied_browser_poll_is_terminal_and_only_visible_with_binding() {
         p["bindingToken"] = json!("bad");
         let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p)), 401).await;
         assert_eq!(v["error"], "登录事务无效或已过期，请重新登录");
+    })
+    .await
+}
+
+#[tokio::test]
+async fn special_routes_ignore_old_cookie_and_preserve_pairing_bytes() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let g = &f.g;
+        let mut tx = g.write(&call()).await.unwrap();
+        for (kind, token, id) in [
+            ("device_pair", "test-key", "fixture"),
+            ("ext", "external", "bot"),
+        ] {
+            let resource = Resource {
+                destination: g.network.main(),
+                version: 1,
+                principal: id.into(),
+            };
+            tx.register_resource(
+                kind,
+                &g.resource_digest(kind, token).unwrap(),
+                &resource,
+                now() + MONTH,
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut request = req("/api/ext/v1/inbox", "synthetic", None);
+        request
+            .headers_mut()
+            .insert("authorization", "Bearer external".parse().unwrap());
+        run(&f.public, request, 200).await;
+        run(&f.public, req("/api/ext/v1/inbox", "synthetic", None), 401).await;
+        let body = r#"{ "code":"TEST KEY", "name":"example" }"#;
+        let mut request = req("/api/devices/claim", "synthetic", Some(json!({})));
+        *request.body_mut() = Body::from(body);
+        let reply = f.public.clone().oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(to_bytes(reply.into_body(), 1024).await.unwrap(), body);
+        for path in [
+            "/api/connectors/oauth/google/callback?state=unknown",
+            "/api/connectors/oauth/github/callback?state=unknown",
+            "/api/cli-agents/site/missing/index.html",
+            "/api/devices/hold-status",
+            "/feishu/s/0123456789012345678901",
+            "/dcp/v1/connect",
+        ] {
+            run(&f.public, req(path, "synthetic", None), 401).await;
+        }
+        run(
+            &f.public,
+            req(
+                "/hooks/github/11111111-1111-1111-1111-111111111111",
+                "synthetic",
+                Some(json!({})),
+            ),
+            401,
+        )
+        .await;
+        run(
+            &f.public,
+            req(
+                "/api/ext/v1/pair",
+                "synthetic",
+                Some(json!({"code":"test-key"})),
+            ),
+            401,
+        )
+        .await;
+        let mut tx = g.write(&call()).await.unwrap();
+        tx.revoke_resource(
+            "device_pair",
+            &g.resource_digest("device_pair", "test-key").unwrap(),
+            g.network.primary,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        run(
+            &f.public,
+            req(
+                "/api/devices/claim",
+                "synthetic",
+                Some(json!({"code":"test-key"})),
+            ),
+            401,
+        )
+        .await;
+    })
+    .await
+}
+#[tokio::test]
+async fn upload_sse_and_websocket_cross_gateway() {
+    use futures_util::{SinkExt, StreamExt};
+    use http_body_util::BodyExt;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    isolated(|db| async move {
+        let mut f = fixture(&db).await;
+        let mut big = req("/api/attachments", "synthetic", Some(json!({})));
+        *big.body_mut() = Body::from(vec![42u8; 512000]);
+        let (_, value) = run(&f.public, big, 200).await;
+        assert_eq!(value["size"], 512000);
+        let response = f
+            .public
+            .clone()
+            .oneshot(req("/api/events", "synthetic", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        let mut body = response.into_body();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap(), "data: ready\n\n");
+        drop(body);
+        let (listener, addr) = socket().await;
+        f.servers.push(serve(listener, f.public.clone()));
+        let mut request = format!("ws://{addr}/api/computer/stream?x=1")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("host", "example.org".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("cookie", "nex=synthetic".parse().unwrap());
+        let (mut ws, r) = tokio_tungstenite::connect_async(request).await.unwrap();
+        assert_eq!(r.status(), 101);
+        let packet = Message::Binary(vec![0u8, 1, 2, 3, 255].into());
+        ws.send(packet.clone()).await.unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, packet);
+        drop(ws);
+        let _permit = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            f.g.network.workspace.limit_for_test(),
+        )
+        .await
+        .unwrap();
     })
     .await
 }

@@ -1,3 +1,4 @@
+use super::routing::{Check, Lifetime};
 use super::*;
 use axum::body::Bytes;
 use axum::{
@@ -18,11 +19,13 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[derive(Clone)]
 pub enum Endpoint {
     #[cfg(unix)]
     Unix(std::path::PathBuf),
     Loopback(std::net::SocketAddr),
 }
+#[derive(Clone)]
 pub struct Backend {
     pub endpoint: Endpoint,
     pub key: Key,
@@ -45,7 +48,7 @@ impl Backend {
             limit: Arc::new(Semaphore::new(limit)),
         })
     }
-    async fn send(&self, req: Request) -> Result<Response> {
+    pub(super) async fn send(&self, req: Request) -> Result<Response> {
         let permit = self
             .limit
             .clone()
@@ -107,24 +110,67 @@ impl HttpBody for Forward {
 }
 async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     stream: S,
-    req: Request,
+    mut req: Request,
     permit: OwnedSemaphorePermit,
 ) -> Result<Response> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| CoreError::Busy)?;
+    let lifetime = req.extensions_mut().remove::<Lifetime>();
+    let down = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>();
+    let idle = lifetime.clone();
     let driver = Driver {
         task: tokio::spawn(async move {
-            let _ = connection.await;
+            let run = connection.with_upgrades();
+            if let Some(watch) = idle {
+                tokio::select! {_=watch.expired()=>{},_=run=>{}}
+            } else {
+                let _ = run.await;
+            }
         }),
         _permit: permit,
     };
-    let response = sender
+    let mut response = sender
         .send_request(req)
         .await
         .map_err(|_| CoreError::Busy)?;
+    if response.status() == 101 {
+        let downstream = down.ok_or(CoreError::Forbidden)?;
+        let watch = lifetime.ok_or(CoreError::Forbidden)?;
+        if !is_ws(response.headers()) {
+            return Err(CoreError::Forbidden);
+        }
+        // Do not send the public 101 until the private upgrade succeeded.
+        let upstream = hyper::upgrade::on(&mut response)
+            .await
+            .map_err(|_| CoreError::Busy)?;
+        let (mut parts, _) = response.into_parts();
+        strip(&mut parts.headers);
+        ws_headers(&mut parts.headers);
+        tokio::spawn(async move {
+            let _hold = driver;
+            let relay = async {
+                let Ok(client) = downstream.await else { return };
+                let mut client = TokioIo::new(client);
+                let mut upstream = TokioIo::new(upstream);
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            };
+            tokio::select! {_=watch.expired()=>{},_=relay=>{}}
+        });
+        return Ok(Response::from_parts(parts, Body::empty()));
+    }
     let (mut parts, body) = response.into_parts();
     strip(&mut parts.headers);
+    if parts
+        .headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.starts_with("text/event-stream"))
+    {
+        parts
+            .headers
+            .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    }
     Ok(Response::from_parts(
         parts,
         Body::new(Forward {
@@ -132,6 +178,19 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
             _driver: driver,
         }),
     ))
+}
+fn is_ws(h: &HeaderMap) -> bool {
+    h.get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && h.get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
+}
+fn ws_headers(h: &mut HeaderMap) {
+    h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
 }
 fn strip(h: &mut HeaderMap) {
     let hop = h
@@ -227,10 +286,27 @@ impl Network {
         req: Request,
         id: Uuid,
     ) -> Result<Response> {
-        let (parts, body) = req.into_parts();
+        let check = Check::Session {
+            session: identity.session().clone(),
+            digest: String::new(),
+        };
+        self.route(identity.target(self.primary), &check, req, id)
+            .await
+    }
+    pub(super) async fn route(
+        &self,
+        target: RouteTarget,
+        check: &Check,
+        req: Request,
+        id: Uuid,
+    ) -> Result<Response> {
+        let (mut parts, body) = req.into_parts();
         let uri = parts.uri.path_and_query().ok_or(CoreError::Invalid)?;
         let path = uri.path();
-        if !path.starts_with("/api/")
+        if !(path.starts_with("/api/")
+            || path.starts_with("/feishu/s/")
+            || path.starts_with("/hooks/github/")
+            || path == "/dcp/v1/connect")
             || path.contains("//")
             || path.contains('\\')
             || path.split('/').any(|s| matches!(s, "." | ".."))
@@ -239,20 +315,33 @@ impl Network {
             return Err(CoreError::Invalid);
         }
         let template = self.templates.at(path).map(|m| *m.value).unwrap_or(path);
-        let target = identity.target(self.primary);
+
         let backend = match target.target {
             Target::Workspace => &self.workspace,
             Target::Legacy if self.legacy.contains(&target.wid) => &self.node,
             _ => return Err(CoreError::Forbidden),
         };
-        let env = envelope(
+        let session = match check {
+            Check::Session { session, .. } => Some(session),
+            _ => None,
+        };
+        let mut env = envelope(
             target,
             self.epoch,
             id,
-            Some(identity.session()),
+            session,
             format!("{} {template}", parts.method),
             uri.as_str(),
         )?;
+        if let Check::Resource {
+            kind,
+            digest,
+            version,
+        } = check
+        {
+            let (salt, uri) = env.nonce.split_once('.').ok_or(CoreError::Internal)?;
+            env.nonce = format!("{salt}~{kind}~{digest}~{version}.{uri}");
+        }
         let (raw, sig) = backend.key.sign(&env)?.encode();
         let mut out = Request::builder()
             .method(parts.method)
@@ -264,10 +353,42 @@ impl Network {
             )
             .body(body)
             .map_err(|_| CoreError::Invalid)?;
+        let upgrade = is_ws(&parts.headers);
+        if let Some(watch) = parts.extensions.remove::<Lifetime>() {
+            out.extensions_mut().insert(watch);
+        }
+        if upgrade {
+            if !matches!(
+                path,
+                "/api/computer/stream"
+                    | "/api/cli-agents/stream"
+                    | "/api/dictation/stream"
+                    | "/dcp/v1/connect"
+            ) || out.method() != "GET"
+            {
+                return Err(CoreError::Forbidden);
+            }
+            let transport = parts
+                .extensions
+                .remove::<hyper::upgrade::OnUpgrade>()
+                .ok_or(CoreError::Invalid)?;
+            out.extensions_mut().insert(transport);
+        }
         let h = out.headers_mut();
         *h = parts.headers;
         strip(h);
-        if target.target == Target::Workspace {
+        if upgrade {
+            ws_headers(h)
+        }
+        if let Check::Resource { kind, .. } = check {
+            h.remove(header::COOKIE);
+            if !matches!(kind.as_str(), "device" | "ext") {
+                h.remove(header::AUTHORIZATION);
+            }
+            if kind != "signal" {
+                h.remove("x-nexbot-signal-key");
+            }
+        } else if target.target == Target::Workspace {
             h.remove(header::COOKIE);
             h.remove(header::AUTHORIZATION);
         } else {

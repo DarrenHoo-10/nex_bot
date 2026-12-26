@@ -86,6 +86,7 @@ impl Vault {
     }
 }
 pub const TTL: i64 = 10_000;
+#[derive(Clone)]
 pub struct Key(hmac::Key);
 impl Key {
     /// Use a different random key for each destination and direction. Rotating
@@ -115,6 +116,9 @@ impl Key {
             .map_err(|_| CoreError::Invalid)?;
         Self::new(&*key)
     }
+    pub fn routing_digest(&self, kind: &str, secret: &str) -> String {
+        hex(hmac::sign(&self.0, format!("resource/v1/{kind}/{secret}").as_bytes()).as_ref())
+    }
     pub fn same_as(&self, other: &Self) -> bool {
         let tag = hmac::sign(&self.0, b"core/identity/key-check");
         hmac::verify(&other.0, b"core/identity/key-check", tag.as_ref()).is_ok()
@@ -138,7 +142,7 @@ impl Key {
             || env.cut_epoch != epoch
             || env.deadline <= now()
             || env.deadline > now() + TTL
-            || !matches!(env.nonce.split_once('.'),Some((salt,d)) if salt.len()==43 && d==hash(path))
+            || !matches!(env.nonce.split_once('.'),Some((salt,d)) if salt.split('~').next().is_some_and(|s|s.len()==43) && d==hash(path))
         {
             return Err(CoreError::Unauthorized);
         }

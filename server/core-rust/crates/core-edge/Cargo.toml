@@ -25,7 +25,7 @@ core-domain = { path = "../core-domain" }
 core-wire = { path = "../core-wire" }
 core-store = { path = "../core-store" }
 axum.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
 http-body.workspace = true
 http-body-util.workspace = true
 tokio = { workspace = true, features = ["fs"] }

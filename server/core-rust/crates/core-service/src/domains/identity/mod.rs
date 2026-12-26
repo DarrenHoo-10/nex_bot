@@ -61,7 +61,14 @@ impl RequestAuth for WorkspaceAuth {
     ) -> BoxFuture<'a, Result<WorkspaceContext>> {
         Box::pin(async move {
             let h = &parts.headers;
-            if h.contains_key("cookie") || h.contains_key("authorization") {
+            if h.contains_key("cookie")
+                || (h.contains_key("authorization")
+                    && !(parts.uri.path().starts_with("/api/ext/v1/")
+                        || matches!(
+                            parts.uri.path(),
+                            "/api/devices/hold-status" | "/dcp/v1/connect"
+                        )))
+            {
                 return Err(CoreError::Unauthorized);
             }
             let proof = Proof::decode(one(h, ENVELOPE)?, one(h, SIGNATURE)?)?;
@@ -87,15 +94,16 @@ impl GrantVerifier for Check<'_> {
         self.0
             .incoming
             .verify(v.signed, e, dest, self.0.epoch, self.1)?;
-        let session = Session {
-            id: e.session_id.clone().ok_or(CoreError::Unauthorized)?,
-            version: e.session_version.ok_or(CoreError::Unauthorized)?,
-        };
+        let session = e
+            .session_id
+            .clone()
+            .zip(e.session_version)
+            .map(|(id, version)| Session { id, version });
         let mut back = envelope(
             dest,
             self.0.epoch,
             e.request_id,
-            Some(&session),
+            session.as_ref(),
             format!("POST {CHECK}"),
             CHECK,
         )?;
@@ -103,13 +111,7 @@ impl GrantVerifier for Check<'_> {
         back.nonce = format!("{salt}.{}", hash(CHECK));
         back.deadline = e.deadline;
         let owner = self.0.confirm(&back).await?;
-        Ok(v.grant(
-            dest,
-            Principal::User(owner),
-            Default::default(),
-            self.0.epoch,
-            Some(session),
-        ))
+        Ok(v.grant(dest, owner, Default::default(), self.0.epoch, session))
     }
 }
 impl WorkspaceAuth {
@@ -136,12 +138,12 @@ impl WorkspaceAuth {
             _=call.cancel.cancelled()=>return Err(CoreError::Busy),
             result=tokio::time::timeout_at(call.deadline,self.confirm(&request))=>result.map_err(|_|CoreError::Timeout)??,
         };
-        if ctx.principal() != &Principal::User(owner) {
+        if ctx.principal() != &owner {
             return Err(CoreError::Forbidden);
         }
         Ok(())
     }
-    async fn confirm(&self, back: &core_wire::internal::RouteEnvelope) -> Result<String> {
+    async fn confirm(&self, back: &core_wire::internal::RouteEnvelope) -> Result<Principal> {
         let (raw, sig) = self.outgoing.sign(back)?.encode();
         let request = Request::post(CHECK)
             .header("host", "localhost")
@@ -177,7 +179,7 @@ impl WorkspaceAuth {
 async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: S,
     request: Request<Body>,
-) -> Result<String> {
+) -> Result<Principal> {
     let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| CoreError::Busy)?;
@@ -196,11 +198,21 @@ async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let bytes = to_bytes(Body::new(response.into_body()), 512)
             .await
             .map_err(|_| CoreError::Busy)?;
-        let owner: String = serde_json::from_slice(&bytes).map_err(|_| CoreError::Unauthorized)?;
-        if owner != "local-owner" {
-            return Err(CoreError::Forbidden);
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| CoreError::Unauthorized)?;
+        if value == "local-owner" {
+            return Ok(Principal::User("local-owner".into()));
         }
-        Ok(owner)
+        for (k, f) in [
+            ("device", Principal::Device as fn(String) -> Principal),
+            ("external", Principal::ExternalBot),
+            ("callback", Principal::Callback),
+        ] {
+            if let Some(id) = value[k].as_str().filter(|s| !s.is_empty()) {
+                return Ok(f(id.to_owned()));
+            }
+        }
+        Err(CoreError::Unauthorized)
     };
     tokio::pin!(receive);
     tokio::select! {r=&mut receive=>r, r=connection=>{r.map_err(|_|CoreError::Busy)?;receive.await}}

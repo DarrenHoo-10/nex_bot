@@ -97,7 +97,12 @@ impl Gateway {
             _ => Err(CoreError::Unauthorized),
         }
     }
-    async fn verify_user(&self, s: Active, fresh: bool, call: &Call) -> Result<Resolved> {
+    pub(super) async fn verify_user(
+        &self,
+        s: Active,
+        fresh: bool,
+        call: &Call,
+    ) -> Result<Resolved> {
         if s.issuer != self.provider.base {
             return Err(CoreError::Unauthorized);
         }
@@ -163,7 +168,19 @@ impl Directory for Gateway {
     async fn resolve(&self, c: &CredentialRef, call: &Call) -> Result<RouteTarget> {
         call.check()?;
         if c.kind != CredentialKind::Session {
-            return Err(CoreError::Unauthorized);
+            let kind = match c.kind {
+                CredentialKind::Device => "device",
+                CredentialKind::DevicePair => "device_pair",
+                CredentialKind::ExternalBot => "ext",
+                CredentialKind::ExternalPair => "ext_pair",
+                CredentialKind::Signal => "signal",
+                // OAuth, callbacks and tickets need a more specific namespace.
+                _ => return Err(CoreError::Unauthorized),
+            };
+            return Ok(self
+                .lookup_resource(kind, &hex(&c.digest))
+                .await?
+                .destination);
         }
         self.bindings.protection.check(&hex(&c.digest))?;
         let mut tx = self.read().await?;
@@ -324,6 +341,13 @@ impl GrantVerifier for InternalAuth {
         g.network
             .return_key
             .verify(v.signed, e, dest, g.network.epoch, CHECK)?;
+        if e.session_id.is_none() {
+            let principal = g.resource_principal(&e.nonce).await?;
+            let mut tx = g.write(call).await?;
+            tx.consume_nonce(&e.nonce, e.deadline).await?;
+            tx.commit().await?;
+            return Ok(v.grant(dest, principal, Default::default(), g.network.epoch, None));
+        }
         let session = Session {
             id: e.session_id.clone().ok_or(CoreError::Unauthorized)?,
             version: e.session_version.ok_or(CoreError::Unauthorized)?,
@@ -347,8 +371,11 @@ impl GrantVerifier for InternalAuth {
     }
 }
 pub(super) async fn check(http::Required(ctx): http::Required<WorkspaceContext>) -> ResultResponse {
-    let Principal::User(owner) = ctx.principal() else {
-        return Err(CoreError::Forbidden.into());
-    };
-    Ok(reply(200, json!(owner)))
+    Ok(match ctx.principal() {
+        Principal::User(owner) => reply(200, json!(owner)),
+        Principal::Device(id) => reply(200, json!({"device":id})),
+        Principal::ExternalBot(id) => reply(200, json!({"external":id})),
+        Principal::Callback(id) => reply(200, json!({"callback":id})),
+        _ => return Err(CoreError::Forbidden.into()),
+    })
 }
