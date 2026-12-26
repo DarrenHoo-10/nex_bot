@@ -174,6 +174,7 @@ async fn partition_scope(db: Database) {
 #[tokio::test]
 async fn retained_foreign_keys_have_explicit_surviving_anchors() {
     isolated(|db|async move{
+        memory::install(&db).await;
         let refs:Vec<(String,String,i64)>=sqlx::query_as("SELECT child.relation_name,parent.relation_name,count(*)
             FROM pg_constraint c JOIN control.bot_table_policy child ON child.relation_name=c.conrelid::regclass::text
             JOIN control.bot_table_policy parent ON parent.relation_name=c.confrelid::regclass::text
@@ -181,7 +182,8 @@ async fn retained_foreign_keys_have_explicit_surviving_anchors() {
             .fetch_all(&db.admin).await.unwrap();
         let expected=[("app.agent_input_receipts","app.inbox",1),("app.device_calls","app.device_grants",1),
             ("app.input_receipt","app.conversations",2),("app.input_receipt","app.inbox",1),
-            ("app.input_receipt","app.message",2),("app.tasks","app.conversations",1)];
+            ("app.input_receipt","app.message",2),("app.memory_write_receipts","app.memory_documents",1),
+            ("app.tasks","app.conversations",1)];
         assert_eq!(refs,expected.map(|(a,b,n)|(a.to_string(),b.to_string(),n)));
     }).await;
 }

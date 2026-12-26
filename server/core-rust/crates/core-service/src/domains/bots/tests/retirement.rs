@@ -38,6 +38,7 @@ async fn receipts_keep_only_scrubbed_messages_and_a_blocked_phase_revisits_after
 async fn retire_chat(db: Database) {
     use core_store::domains::conversations::{Publication, Submission, fixture::Local};
     use core_wire::domains::conversations::{History, Selection};
+    memory::install(&db).await;
     let (state, ctx, fence, partners) = state(&db).await;
     let store = state.store().unwrap();
     let app = crate::http::router(&[ROUTES], state.clone());
@@ -91,6 +92,8 @@ async fn retire_chat(db: Database) {
       UPDATE app.tasks SET status='succeeded',ended_at=created_at+1 WHERE id='{task}';
       INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,deleted_ms)
         VALUES(app.current_wid(),'anchor','{bot}','local-owner',99,'user','message','anchor','[已遗忘]',1,2);")).await;
+    db.seed(store, &ctx, &fence, &memory::seed(&bot)).await;
+    memory::assert_visible(&db, true).await;
     let ticket = preview(&app, &bot, "delete").await;
     assert_eq!(ticket["counts"]["messages"], 2);
     let mut read = store.read(&ctx).await.unwrap();
@@ -201,6 +204,7 @@ async fn retire_chat(db: Database) {
         }
     }
     assert_eq!(blocked, 1);
+    memory::assert_visible(&db, false).await;
     let clean:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.input_receipt r JOIN app.message m ON (m.wid,m.id)=(r.wid,r.message_id) WHERE m.content='[已遗忘]' AND m.deleted_ms IS NOT NULL)
         AND NOT EXISTS(SELECT FROM app.chat_visible) AND NOT EXISTS(SELECT FROM app.chat_inbox)
         AND NOT EXISTS(SELECT FROM app.conversation_note_items) AND NOT EXISTS(SELECT FROM app.bot_skills)
