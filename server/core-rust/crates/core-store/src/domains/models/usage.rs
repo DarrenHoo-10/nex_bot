@@ -256,37 +256,62 @@ pub struct ImageTarget {
     task: String,
     conversation: String,
     memory_epoch: i64,
+    pub(super) run_generation: i64,
 }
 impl PgWrite {
+    /// The run is alive while another call of the same turn waits for approval,
+    /// and while a message the owner added meanwhile is queued for it.
     pub async fn image_target(&mut self, task: String) -> Result<ImageTarget> {
         self.lock_workflow().await?;
-        let (bot,conversation,memory_epoch)=sqlx::query_as::<_,(String,String,i64)>(
-            "SELECT b.id,c.id,b.memory_epoch FROM app.tasks t
+        let (bot, conversation, memory_epoch, run_generation) = sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT b.id,c.id,b.memory_epoch,t.run_generation FROM app.tasks t
             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
             JOIN app.conversations c ON (c.wid,c.bot_id,c.id)=(t.wid,t.bot_id,t.conversation_id)
-            WHERE t.wid=app.current_wid() AND t.id=$1 AND b.status='active' AND c.status<>'deleted'
+            WHERE t.wid=app.current_wid() AND t.id=$1 AND t.status IN ('running','awaiting_approval','queued') AND t.ended_at IS NULL
+              AND b.status='active' AND c.status<>'deleted'
               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))
-            FOR SHARE OF t,b,c")
-            .bind(&task).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Forbidden)?;
+            FOR SHARE OF t,b,c",
+        )
+        .bind(&task)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Forbidden)?;
         Ok(ImageTarget {
             task,
             bot,
             conversation,
             memory_epoch,
+            run_generation,
         })
     }
-    /// Serialize uncertain commits with recovery. Never overwrite a completed receipt.
-    pub async fn image_attempt_state(&mut self, a: &crate::postgres::Attempt) -> Result<String> {
-        sqlx::query_scalar(
-            "SELECT state FROM app.outbox WHERE wid=app.current_wid() AND effect_key=$1
-            AND attempt_id=$2 AND kind=$3 FOR UPDATE",
+
+    /// Inspect the original task before asking D08 to resolve the operation
+    /// again. A cancelled tool may already have lost that mapping.
+    pub(super) async fn image_discard_reason(
+        &mut self,
+        target: &ImageTarget,
+    ) -> Result<Option<&'static str>> {
+        let Some((status, ended, generation)) = sqlx::query_as::<_, (String, bool, i64)>(
+            "SELECT status,ended_at IS NOT NULL,run_generation FROM app.tasks
+             WHERE wid=app.current_wid() AND id=$1 FOR SHARE",
         )
-        .bind(a.key.as_str())
-        .bind(a.attempt_id)
-        .bind(&a.kind)
+        .bind(&target.task)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?
-        .ok_or(CoreError::Conflict)
+        else {
+            // Absence alone does not prove cancellation. The full target
+            // check still rejects the save, and mark_unsaved can immediately
+            // record an uncertain outcome instead of stranding the claim.
+            return Ok(None);
+        };
+        Ok(match status.as_str() {
+            "cancelling" | "cancelled" => Some("cancelled"),
+            _ if ended => Some("ended"),
+            _ if generation != target.run_generation => Some("superseded"),
+            "running" | "awaiting_approval" | "queued" => None,
+            _ => Some("inactive"),
+        })
     }
 }

@@ -22,7 +22,7 @@ pub mod errors;
 mod extract;
 pub mod jobs;
 mod lease;
-pub use lease::supervise;
+pub use lease::{supervise, supervise_with};
 #[cfg(unix)]
 pub mod private_socket;
 pub use extract::{BoundedBody, LegacyJson, LegacyPath, LegacyQuery, Required, VaultJson};
