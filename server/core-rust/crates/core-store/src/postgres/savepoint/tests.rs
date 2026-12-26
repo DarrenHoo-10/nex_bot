@@ -1,0 +1,182 @@
+use super::*;
+use crate::{
+    Store, WriteTx,
+    events::{Effect, EffectKey, InputScope},
+    postgres::{
+        PgStore,
+        fixture::{Database, call, isolated},
+    },
+    test_support::workspace,
+};
+use core_domain::access::{WorkspaceContext, WriteFence};
+use std::time::Instant;
+
+const HEAD: &str =
+    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())";
+
+async fn open(db: &Database) -> (PgStore, WorkspaceContext, WriteFence) {
+    let store = db.store().await;
+    let ctx = workspace(db.wid, 1).0;
+    let fence = ctx.claim(&store, &call()).await.expect("claim");
+    db.seed(&store, &ctx, &fence, HEAD).await;
+    (store, ctx, fence)
+}
+async fn run(tx: &mut PgWrite, sql: &str) -> Result<()> {
+    sqlx::query(sql)
+        .execute(&mut *tx.sql)
+        .await
+        .map_err(db_error)?;
+    Ok(())
+}
+async fn post(tx: &mut PgWrite, db: &Database, event: &str) -> Result<EffectKey> {
+    tx.enqueue(Effect {
+        wid: db.wid,
+        key: EffectKey::new("post", event, "recipient", 0)?,
+        kind: "post".into(),
+        payload_ref: "ref".into(),
+        due_ms: 1,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_failed_item_does_not_switch_off_the_transaction_limit() {
+    isolated(|db| async move {
+        let (store, ctx, fence) = open(&db).await;
+        // With a statement error, and with an error from our own code.
+        for sql in ["SELECT 1/0", "SELECT 1"] {
+            let mut tx = store.write(&ctx, &fence).await.expect("write");
+            let start = Instant::now();
+            run(&mut tx, "SELECT pg_sleep(0.5)").await.expect("work");
+            tx.begin_item().await.expect("item");
+            let result = run(&mut tx, sql)
+                .await
+                .and(Err::<(), _>(CoreError::Invalid));
+            assert!(tx.end_item(result).await.expect("undo").is_err());
+            let limited = async {
+                run(&mut tx, "SELECT pg_sleep(1.2)").await?;
+                run(&mut tx, "SELECT pg_sleep(1.2)").await
+            }
+            .await;
+            assert_eq!(limited, Err(CoreError::Busy));
+            // The time spent before the item still counts.
+            assert!(start.elapsed() < WRITE_LIMIT + Duration::from_millis(400));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_undone_item_leaves_nothing_behind_and_its_siblings_commit() {
+    isolated(|db| async move {
+        let (store, ctx, fence) = open(&db).await;
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        tx.begin_item().await.expect("first");
+        let first = post(&mut tx, &db, "first").await;
+        let first = tx.end_item(first).await.expect("keep").expect("first");
+
+        // Reserves an input it never completes: would block the whole commit.
+        tx.begin_item().await.expect("second");
+        let key = InputKey {
+            scope: InputScope::Conversation(uuid::Uuid::new_v4().to_string()),
+            client_id: "client".into(),
+        };
+        tx.reserve_input(key, RequestHash::of(b"input"))
+            .await
+            .expect("reserve");
+        post(&mut tx, &db, "second").await.expect("second");
+        tx.notify_on_commit("second");
+        assert_eq!(
+            tx.end_item(Err::<(), _>(CoreError::Conflict)).await,
+            Ok(Err(CoreError::Conflict))
+        );
+
+        // An outer failure also undoes an inner item that was kept.
+        tx.begin_item().await.expect("outer");
+        tx.begin_item().await.expect("inner");
+        let inner = post(&mut tx, &db, "inner").await;
+        assert!(tx.end_item(inner).await.expect("inner").is_ok());
+        assert!(
+            tx.end_item(Err::<(), _>(CoreError::Invalid))
+                .await
+                .expect("outer")
+                .is_err()
+        );
+
+        let mut notices = store.subscribe();
+        let done = tx.commit().await.expect("commit");
+        assert!(done.effects.len() == 1 && done.effects[0] == first);
+        let mut topics = vec![];
+        while let Ok(notice) = notices.try_recv() {
+            topics.push(notice.topic);
+        }
+        assert_eq!(topics, ["state"]);
+        let stored: Vec<String> = sqlx::query_scalar("SELECT effect_key FROM app.outbox")
+            .fetch_all(&db.admin)
+            .await
+            .expect("outbox");
+        assert_eq!(stored, [first.as_str()]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_workflow_lock_taken_inside_an_undone_item_is_taken_again() {
+    const HELD: &str = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted
+        AND pid=pg_backend_pid() AND objsubid=1";
+    isolated(|db| async move {
+        let (store, ctx, fence) = open(&db).await;
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        let before: i64 = sqlx::query_scalar(HELD)
+            .fetch_one(&mut *tx.sql)
+            .await
+            .expect("before");
+        tx.begin_item().await.expect("item");
+        tx.lock_workflow().await.expect("inside");
+        assert!(
+            tx.end_item(Err::<(), _>(CoreError::Invalid))
+                .await
+                .expect("undo")
+                .is_err()
+        );
+        tx.lock_workflow().await.expect("again");
+        let after: i64 = sqlx::query_scalar(HELD)
+            .fetch_one(&mut *tx.sql)
+            .await
+            .expect("after");
+        assert_eq!(after, before + 1);
+        tx.commit().await.expect("commit");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_batch_stops_early_and_never_commits_an_open_item() {
+    isolated(|db| async move {
+        let (store, ctx, fence) = open(&db).await;
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        for count in 0..BATCH_BUSY {
+            assert!(!tx.batch_full(), "{count}");
+            tx.begin_item().await.expect("item");
+            let result = Err::<(), _>(CoreError::Busy);
+            assert!(tx.end_item(result).await.expect("undo").is_err());
+        }
+        assert!(tx.batch_full());
+        // Losing the lease ends the batch, it is not an item's own failure.
+        tx.begin_item().await.expect("item");
+        assert_eq!(
+            tx.end_item(Err::<(), _>(CoreError::StaleFence)).await,
+            Err(CoreError::StaleFence)
+        );
+        drop(tx);
+
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        assert_eq!(tx.end_item(Ok(())).await, Err(CoreError::Internal));
+        tx.begin_item().await.expect("item");
+        assert!(!tx.batch_full());
+        run(&mut tx, "SELECT pg_sleep(0.85)").await.expect("work");
+        assert!(tx.batch_full());
+        assert!(matches!(tx.commit().await, Err(CoreError::Internal)));
+    })
+    .await;
+}

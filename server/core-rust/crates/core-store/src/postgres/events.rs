@@ -165,6 +165,9 @@ impl PgWrite {
         mut self,
         commit_error: fn(sqlx::Error) -> CoreError,
     ) -> Result<Committed> {
+        if !self.mode.items.is_empty() {
+            return Err(CoreError::Internal);
+        }
         if !self.mode.pending.is_empty() {
             return Err(CoreError::Conflict);
         }
