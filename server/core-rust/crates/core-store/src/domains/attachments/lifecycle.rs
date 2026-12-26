@@ -152,7 +152,9 @@ impl<M: Send> PgTx<M> {
                   AND o.kind IN ('attachment.put','attachment.delete') AND (o.state='unknown'
                     OR o.state='ready' AND o.attempts>0))
                 OR a.settled_at IS NULL AND NOT EXISTS(SELECT FROM app.pending_attachment_deletions d
-                   WHERE d.wid=a.wid AND d.object_key=a.object_key))),
+                   WHERE d.wid=a.wid AND d.object_key=a.object_key)
+                  AND NOT EXISTS(SELECT FROM app.pending_attachment_uploads u
+                    WHERE u.wid=a.wid AND u.object_key=a.object_key))),
             EXISTS(SELECT FROM app.attachment_withdrawals a
               WHERE wid=$1 AND operation_id=$2 AND subject_id=$3 AND (settled_at IS NULL OR EXISTS(
                   SELECT FROM app.pending_attachment_uploads u WHERE u.wid=a.wid AND u.object_key=a.object_key)

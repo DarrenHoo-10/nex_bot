@@ -135,13 +135,40 @@ async fn waiters(db: Database) {
             .await
             .unwrap()
     );
-    assert_ne!(
+    assert_eq!(
         adapter
             .attachment_status(&mut tx, "upload", "b")
             .await
             .unwrap(),
-        AttachmentProgress::Complete
+        AttachmentProgress::Pending
     );
+    tx.stage_object("pending", "upload-key", now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        adapter
+            .attachment_status(&mut tx, "upload", "b")
+            .await
+            .unwrap(),
+        AttachmentProgress::Pending
+    );
+    let upload = tx.claim_due(PUT, 1).await.unwrap().pop().unwrap();
+    assert_eq!(
+        adapter
+            .attachment_status(&mut tx, "upload", "b")
+            .await
+            .unwrap(),
+        AttachmentProgress::Pending
+    );
+    tx.sending(&upload).await.unwrap();
+    assert_eq!(
+        adapter
+            .attachment_status(&mut tx, "upload", "b")
+            .await
+            .unwrap(),
+        AttachmentProgress::Pending
+    );
+    tx.finish(&upload, Outcome::Sent("verified")).await.unwrap();
     tx.confirm_object("pending", "upload-key", &"a".repeat(64))
         .await
         .unwrap();
