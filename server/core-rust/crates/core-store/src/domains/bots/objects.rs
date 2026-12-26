@@ -53,11 +53,36 @@ impl PgWrite {
         source: &str,
         key: &str,
     ) -> Result<()> {
+        self.lock_object_key(key).await?;
+        self.queue_locked_object(operation, source, key).await
+    }
+
+    async fn queue_imported_object(&mut self, op: &str, key: &str) -> Result<()> {
+        // Recovery already holds the waiter row. Live writers take the key
+        // first, so never wait for it in the opposite order.
+        let acquired: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended(app.current_wid()::text||$1,607))",
+        )
+        .bind(key)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !acquired {
+            return Err(CoreError::Busy);
+        }
+        self.queue_locked_object(Some(op), op, key).await
+    }
+
+    // Each operation has a waiter, but only the first one owns a send.
+    async fn queue_locked_object(
+        &mut self,
+        operation: Option<&str>,
+        source: &str,
+        key: &str,
+    ) -> Result<()> {
         if key.is_empty() {
             return Err(CoreError::Invalid);
         }
-        // Each operation has a waiter, but only the first one owns a send.
-        self.lock_object_key(key).await?;
         if sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM app.bot_object_closures
             WHERE wid=app.current_wid() AND object_key=$1 AND reason='owner_closed')",
@@ -114,7 +139,7 @@ impl PgWrite {
             .rows_affected();
         Ok(n == 64)
     }
-    /// Returns true when a full page warrants an immediate follow-up.
+    /// Returns true when a full or interrupted page needs another tick.
     pub async fn recover_bot_objects(&mut self) -> Result<bool> {
         let expired = sqlx::query(
             "DELETE FROM app.bot_previews WHERE wid=app.current_wid() AND id=ANY(ARRAY(
@@ -157,30 +182,29 @@ impl PgWrite {
             .fetch_one(self.connection())
             .await
             .map_err(db_error)?;
-        // Isolate individual imported keys, including database errors during enqueue.
-        let todo = sqlx::query_as::<_, (String, String)>(
-            "SELECT operation_id,object_key FROM app.bot_lifecycle_objects
-          WHERE wid=app.current_wid() AND enqueue_at<=$1 ORDER BY enqueue_at,operation_id,object_key
-          LIMIT 32 FOR UPDATE SKIP LOCKED",
-        )
-        .bind(now())
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        let more = released == 64 || expired == 64 || stale == 64 || done == 64 || todo.len() == 32;
-        for (op, key) in todo {
-            sqlx::query("SAVEPOINT queue_bot_object")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-            if let Err(error) = self.queue_object(Some(&op), &op, &key).await {
-                if error == CoreError::StaleFence {
-                    return Err(error);
-                }
-                sqlx::query("ROLLBACK TO SAVEPOINT queue_bot_object")
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
+        // enqueue_at is the durable cursor. Only lock the next waiter:
+        // success clears it, a failed item moves into the future, and
+        // unvisited rows stay due even when the page stops early.
+        let due = now();
+        for _ in 0..32 {
+            if self.batch_full() {
+                return Ok(true);
+            }
+            let Some((op, key)) = sqlx::query_as::<_, (String, String)>(
+                "SELECT operation_id,object_key FROM app.bot_lifecycle_objects
+                 WHERE wid=app.current_wid() AND enqueue_at<=$1
+                 ORDER BY enqueue_at,operation_id,object_key LIMIT 1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(due)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            else {
+                return Ok(released == 64 || expired == 64 || stale == 64 || done == 64);
+            };
+            self.begin_item().await?;
+            let result = self.queue_imported_object(&op, &key).await;
+            if let Err(error) = self.end_item(result).await? {
                 sqlx::query("UPDATE app.bot_lifecycle_objects SET enqueue_at=$3 WHERE wid=app.current_wid() AND operation_id=$1 AND object_key=$2")
                     .bind(&op).bind(&key).bind(now()+15_000).execute(self.connection()).await.map_err(db_error)?;
                 // No object key, provider payload or SQL error text in logs.
@@ -192,12 +216,8 @@ impl PgWrite {
                 };
                 eprintln!("WARN: bots.lifecycle deferred object ({reason})");
             }
-            sqlx::query("RELEASE SAVEPOINT queue_bot_object")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
         }
-        Ok(more)
+        Ok(true)
     }
     pub async fn claim_bot_object(&mut self) -> Result<Option<Attempt>> {
         // A different token may refer to the same immutable object. Skip

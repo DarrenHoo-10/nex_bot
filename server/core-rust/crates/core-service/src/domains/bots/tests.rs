@@ -766,6 +766,72 @@ async fn selected_model_and_user_portrait_survive_an_unrelated_delete() {
 }
 
 #[tokio::test]
+async fn object_recovery_commits_before_busy_keys_and_resumes_at_the_first_unvisited_waiter() {
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let store = state.store().unwrap();
+        let bot = create(&crate::http::router(&[ROUTES], state.clone()), "busy").await;
+        db.seed(store, &ctx, &fence, &format!("
+            INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at)
+            VALUES(app.current_wid(),'op','preview','{bot}',1);
+            INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key)
+            SELECT app.current_wid(),'op','busy-'||n FROM generate_series(1,12) n
+            UNION ALL SELECT app.current_wid(),'op',k FROM unnest(ARRAY['a-first','a-locked','z-last']) k")).await;
+
+        // A real row lock is skipped. A live writer owning a key must not
+        // cause recovery to wait for all twelve lock timeouts in sequence.
+        let mut held = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT object_key FROM app.bot_lifecycle_objects WHERE object_key='a-locked' FOR UPDATE")
+            .fetch_one(&mut *held).await.unwrap();
+        let locks = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(wid::text||object_key,607))
+            FROM app.bot_lifecycle_objects WHERE object_key LIKE 'busy-%'")
+            .fetch_all(&mut *held).await.unwrap();
+        assert_eq!(locks.len(), 12);
+
+        for round in 1..=4 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            assert!(tx.recover_bot_objects().await.unwrap());
+            assert!(tx.batch_full());
+            if round == 1 {
+                // The unprocessed suffix isn't pinned by this transaction.
+                sqlx::query("SELECT object_key FROM app.bot_lifecycle_objects
+                    WHERE object_key='z-last' FOR UPDATE NOWAIT")
+                    .fetch_one(&db.admin).await.unwrap();
+            }
+            assert_eq!(tx.commit().await.unwrap().effects.len(), usize::from(round == 1));
+            let counts: (i64,i64,i64) = sqlx::query_as(
+                "SELECT count(*) FILTER(WHERE enqueue_at IS NULL),
+                        count(*) FILTER(WHERE enqueue_at>0),count(*) FILTER(WHERE enqueue_at=0)
+                 FROM app.bot_lifecycle_objects")
+                .fetch_one(&db.admin).await.unwrap();
+            assert_eq!(counts, (1, 3*round, 14-3*round));
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.recover_bot_objects().await.unwrap());
+        assert_eq!(tx.commit().await.unwrap().effects.len(), 1);
+        let tail: bool = sqlx::query_scalar("SELECT enqueue_at IS NULL FROM app.bot_lifecycle_objects WHERE object_key='z-last'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(tail);
+        held.rollback().await.unwrap();
+
+        // Advance the retry deadlines and reopen the store. Both the
+        // skipped waiter and all deferred keys must be recoverable.
+        db.seed(store, &ctx, &fence, "UPDATE app.bot_lifecycle_objects SET enqueue_at=0 WHERE enqueue_at>0").await;
+        db.phase("RUST_ACTIVE").await;
+        let next = db.fresh_store().await;
+        let fence = ctx.claim(&next,&call()).await.unwrap();
+        let mut tx = next.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.recover_bot_objects().await.unwrap());
+        assert_eq!(tx.commit().await.unwrap().effects.len(), 13);
+        let totals: (i64,i64) = sqlx::query_as(
+            "SELECT count(enqueue_at),(SELECT count(*) FROM app.outbox WHERE kind='bots.object.delete')
+             FROM app.bot_lifecycle_objects")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(totals, (0,15));
+    }).await;
+}
+
+#[tokio::test]
 async fn recovery_isolates_an_invalid_import_and_enters_the_workflow_before_claiming_pages() {
     isolated(|db| async move {
         let (state, ctx, fence, _) = state(&db).await;
@@ -793,6 +859,26 @@ async fn recovery_isolates_an_invalid_import_and_enters_the_workflow_before_clai
             FROM app.bot_lifecycle_objects WHERE wid=$1 ORDER BY object_key")
             .bind(db.wid).fetch_all(&db.admin).await.unwrap();
         assert_eq!(queued, [("bad".into(),false),("good".into(),true)]);
+        // The same SQL error recurs at the head. A spent budget must
+        // leave both rows due, then the next tick can still commit "later".
+        db.seed(store,&ctx,&fence,"UPDATE app.bot_lifecycle_objects SET enqueue_at=0 WHERE object_key='bad';
+            INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key)
+            VALUES(app.current_wid(),'1','later')").await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        assert!(tx.recover_bot_objects().await.unwrap());
+        assert!(tx.commit().await.unwrap().effects.is_empty());
+        let due: i64 = sqlx::query_scalar("SELECT count(*) FROM app.bot_lifecycle_objects WHERE enqueue_at=0")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(due,2);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.recover_bot_objects().await.unwrap());
+        assert_eq!(tx.commit().await.unwrap().effects.len(),1);
+        let status: (bool,bool) = sqlx::query_as("SELECT
+            (SELECT enqueue_at>0 FROM app.bot_lifecycle_objects WHERE object_key='bad'),
+            (SELECT enqueue_at IS NULL FROM app.bot_lifecycle_objects WHERE object_key='later')")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(status,(true,true));
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert_eq!(tx.next_cleanup().await.unwrap().unwrap().id,"1");
         let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))")
