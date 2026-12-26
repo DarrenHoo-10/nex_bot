@@ -1,0 +1,40 @@
+#!/bin/sh
+# This launcher runs as the service user. It cannot issue a permit.
+set -eu
+umask 077
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+base=/Users/Shared/nexbot-local
+ulimit -c 0
+role=$1
+case "$role" in
+    edge|workspace)
+        permit="$base/permits/first-cut"
+        [ -f "$permit" ] && [ ! -L "$permit" ] && [ ! -w "$permit" ] || exit 0
+        [ "$(stat -f '%u:%Lp' "$permit")" = 0:644 ] || exit 0
+        read -r mode cut epoch machine boot < "$permit" || exit 0
+        [ "$machine" = "$(sysctl -n kern.bootsessionuuid)" ] || exit 0
+        case "$mode/$role" in gateway/edge|workspace/edge|workspace/workspace) ;; *) exit 0 ;; esac
+        export CORE_PERMIT_FILE="$permit"
+        export CORE_CONFIG_FILE="$base/config/$role.json"
+        [ -f "$CORE_CONFIG_FILE" ] && [ ! -L "$CORE_CONFIG_FILE" ] || exit 20
+        case "$(stat -f '%Lp' "$CORE_CONFIG_FILE")" in 400|600) ;; *) exit 20 ;; esac
+        if [ "$role" = edge ]; then
+            export CORE_EDGE_ADDR=127.0.0.1:8800 CORE_EDGE_INTERNAL_SOCKET="$base/run/edge.sock"
+            export CORE_DB_MAX_CONNECTIONS=2 CORE_MEMORY_BUDGET_MIB=384
+            program=core-edge
+        else
+            export CORE_DB_MAX_CONNECTIONS=6 CORE_MEMORY_BUDGET_MIB=640
+            export CORE_SERVICE_SOCKET="$base/run/workspace.sock"
+            program=core-service
+        fi
+        printf '%s boot %s generation=%s\n' "$(date -u +%s)" "$role" "$epoch" >> "$base/log/$role/starts.log"
+        exec "$base/current/bin/$program" >/dev/null 2>&1
+        ;;
+    legacy)
+        printf '%s boot legacy\n' "$(date -u +%s)" >> "$base/log/legacy/starts.log"
+        exec "$base/node/bin/node" --max-old-space-size=1792 "$base/node/core/service.js" start \
+            "--legacy-only=$base/legacy/config.json" >/dev/null 2>&1
+        ;;
+    *) exit 20 ;;
+esac

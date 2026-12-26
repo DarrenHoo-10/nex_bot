@@ -1,0 +1,259 @@
+use super::*;
+use host::{Health, Local, Process, Site, Traffic};
+use serde_json::json;
+use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Init,
+    Cut,
+    Rollback,
+    Status,
+    Next,
+    Backup,
+    RestoreCheck,
+    Preserve,
+}
+use Action::*;
+
+fn invoke(action: Action, args: &[OsString]) -> ExitCode {
+    match command(action, args) {
+        Ok(code) => ExitCode::from(code),
+        Err(reason) => {
+            eprintln!(
+                "{}",
+                json!({"error":reason,"traffic":"unknown","next":"status","exit":20})
+            );
+            ExitCode::from(20)
+        }
+    }
+}
+pub const COMMANDS: &[crate::Command] = &[
+    crate::Command {
+        name: "switch-init",
+        run: |args| invoke(Init, args),
+    },
+    crate::Command {
+        name: "switch-cut",
+        run: |args| invoke(Cut, args),
+    },
+    crate::Command {
+        name: "switch-rollback",
+        run: |args| invoke(Rollback, args),
+    },
+    crate::Command {
+        name: "switch-status",
+        run: |args| invoke(Status, args),
+    },
+    crate::Command {
+        name: "switch-next",
+        run: |args| invoke(Next, args),
+    },
+    crate::Command {
+        name: "switch-backup",
+        run: |args| invoke(Backup, args),
+    },
+    crate::Command {
+        name: "switch-restore-check",
+        run: |args| invoke(RestoreCheck, args),
+    },
+    crate::Command {
+        name: "switch-preserve",
+        run: |args| invoke(Preserve, args),
+    },
+];
+
+fn status(host: &Local<'_>, s: &State) {
+    let daily = host.root.join(s.cut_id.to_string()).join("daily");
+    let latest=files::json::<Uuid>(&daily.join("latest.json")).ok().and_then(|id|{
+        let path=daily.join(id.to_string());
+        files::json::<State>(&path.join("point.json")).ok().filter(|p|p.cut_id==s.cut_id).map(|p|
+            json!({"time_ms":p.backup_ms,"verified_ms":files::json::<i64>(&path.join("verified.json")).ok()}))
+    });
+    let capacity=backup::space(host.root).ok().map(|(total,free)|json!({
+        "total_bytes":total,"free_bytes":free,"admit":host.site.inventory.budget.check(total,free).is_ok()
+    }));
+    let processes = host.health(s).ok();
+    let db = postgres::run(async {
+        postgres::status(&host.site.postgres.source.pool().await?, s).await
+    })
+    .ok();
+    let traffic = processes.as_ref().map_or(Traffic::Unknown, |h| h.traffic);
+    println!(
+        "{}",
+        json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next":s.next,"pending":s.pending,
+        "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,
+        "disk":capacity,"daily":latest,"paused":s.paused,"backup_ms":s.backup_ms,"pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
+        "primary_window_ms":s.drain_ms.map(|t|s.work_live_ms.unwrap_or_else(now).saturating_sub(t)),
+        "public_window_ms":s.public_ms.map(|t|s.public_live_ms.unwrap_or_else(now).saturating_sub(t))})
+    );
+}
+fn accepted(h: &Health, returning: bool) -> bool {
+    let target = if returning {
+        Traffic::Node
+    } else {
+        Traffic::Gateway
+    };
+    h.traffic == target
+        && h.primary_writer == target
+        && h.public_writer == target
+        && h.node == Process::Healthy
+        && h.other_accounts_healthy == 12
+        && if returning {
+            !h.permit_live
+                && [h.workspace, h.gateway]
+                    .iter()
+                    .all(|p| matches!(p, Process::Disabled | Process::Stopped))
+        } else {
+            h.permit_live
+                && h.gateway == Process::Healthy
+                && h.workspace == Process::Healthy
+                && h.postgres == Process::Healthy
+        }
+}
+fn command(action: Action, args: &[OsString]) -> Result<u8> {
+    let [scope, value, flag, path] = args else {
+        return Err(Failure::Usage);
+    };
+    if scope != "--scope" || value != "first-cut" || flag != "--root" {
+        return Err(Failure::Usage);
+    }
+    let root = PathBuf::from(path);
+    let site = Site::load(&root)?;
+    let mut host = Local {
+        root: &root,
+        site: &site,
+    };
+    let new = |epoch| -> Result<State> {
+        let mut s = State::new(site.wid, site.edge, site.release.clone(), epoch)?;
+        s.config_digest = Some(site.fingerprint()?);
+        Ok(s)
+    };
+    if action == Init {
+        let state = new(site.initial_epoch)?;
+        Journal::init(&root, &state)?;
+        println!(
+            "{}",
+            json!({"cut_id":state.cut_id,"epoch":state.epoch(),"next":state.next})
+        );
+        return Ok(0);
+    }
+    if action == Status {
+        let s = Journal::read(&root)?;
+        status(&host, &s);
+        return Ok(0);
+    }
+    let (mut journal, mut s) = Journal::resume(&root)?;
+    site.bind(&s)?;
+    match action {
+        Init | Status => return Err(Failure::Usage),
+        Next => {
+            if s.rollback_id.is_none()
+                || s.phase != Phase::NodeActive
+                || s.exit() != 0
+                || (s.switched && !s.preserved)
+                || !accepted(&host.health(&s)?, true)
+            {
+                return Err(Failure::Stale);
+            }
+            s = new(s.epoch().checked_add(1).ok_or(Failure::Stale)?)?;
+            journal.append(&s)?;
+            println!(
+                "{}",
+                json!({"cut_id":s.cut_id,"epoch":s.epoch(),"next":s.next})
+            );
+            return Ok(0);
+        }
+        Backup | RestoreCheck => {
+            let path = files::generation(&root, &s)?;
+            let location = path.join("daily");
+            files::directory(&location)?;
+            let mut check = s.clone();
+            let (total, free) = host.capacity()?;
+            site.inventory.budget.check(total, free)?;
+            let current = location.join("latest.json");
+            let point = if action == Backup {
+                Uuid::new_v4()
+            } else {
+                files::json(&current)?
+            };
+            let dir = location.join(point.to_string());
+            if action == Backup {
+                files::directory(&dir)?;
+                check.backup_hash = Some(site.inventory.snapshot(&dir, &s, "backup")?);
+                check.pg_backup = Some(site.postgres.dump(&dir, "postgres")?);
+                check.backup_ms = Some(now());
+                files::save(&dir.join("point.json"), &check)?;
+                files::save(&current, &point)?;
+            } else {
+                check = files::json(&dir.join("point.json"))?;
+                if check.cut_id != s.cut_id
+                    || check.pg_backup != Some(postgres::verify_dump(&dir.join("postgres"))?)
+                {
+                    return Err(Failure::Restore);
+                }
+                backup::restore(&dir, &check, true)?;
+                site.postgres.drill(&dir.join("postgres"))?;
+                files::save(&dir.join("verified.json"), &now())?;
+            }
+            println!(
+                "{}",
+                json!({"point":point,"backup_ms":check.backup_ms,"restored":action==RestoreCheck})
+            );
+            return Ok(0);
+        }
+        Preserve => {
+            if s.rollback_id.is_none()
+                || !s.switched
+                || s.pending
+                || s.next != Step::Complete
+                || !accepted(&host.health(&s)?, true)
+            {
+                return Err(Failure::Stale);
+            }
+            if !s.preserved {
+                host.switch_pg(&s, false)?;
+                host.pg_backup(&files::generation(&root, &s)?, "returned", false)?;
+                s.preserved = true;
+                journal.append(&s)?;
+            }
+            return Ok(s.exit());
+        }
+        Rollback => rollback(&mut journal, &mut s)?,
+        Cut if s.rollback_id.is_some() => return Err(Failure::Stale),
+        Cut => (),
+    }
+    let protection = site.protection.join(format!("identity-{}.log", s.cut_id));
+    let mut driver = Engine {
+        platform: &mut host,
+        root: &root,
+        protection: &protection,
+        inventory: &site.inventory,
+        public_timeout_ms: site.public_timeout_ms,
+    };
+    let mut result = drive(&mut journal, &mut s, &mut driver);
+    let mut health = driver.platform.health(&s).ok();
+    if action == Cut && result.is_ok() && !health.as_ref().is_some_and(|h| accepted(h, false)) {
+        rollback(&mut journal, &mut s)?;
+        result = drive(&mut journal, &mut s, &mut driver).and(Err(Failure::Health));
+        health = driver.platform.health(&s).ok();
+    }
+    let verified = health
+        .as_ref()
+        .is_some_and(|h| accepted(h, s.rollback_id.is_some()));
+    let code = if !verified || s.next != Step::Complete {
+        20
+    } else if result.is_err() {
+        30
+    } else {
+        s.exit()
+    };
+    println!(
+        "{}",
+        json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"traffic":health.map(|h|h.traffic),
+        "recorded_route":s.traffic(),"error":result.err(),"next":s.next,"paused":s.paused,
+        "pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
+        "retry":if s.rollback_id.is_some(){"rollback"}else{"cut"},"exit":code})
+    );
+    Ok(code)
+}

@@ -1,0 +1,323 @@
+//! Local peer authentication only. Neither DSNs nor passphrases are part of the CLI.
+use super::*;
+use files::*;
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use std::{path::PathBuf, time::Duration};
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cluster {
+    pub socket: PathBuf,
+    pub port: u16,
+    pub database: String,
+    pub role: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pg {
+    pub bin: PathBuf,
+    pub source: Cluster,
+    pub restore: Cluster,
+    pub backup_role: String,
+}
+fn name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+impl Cluster {
+    fn valid(&self) -> bool {
+        self.socket.is_absolute() && self.port > 0 && name(&self.database) && name(&self.role)
+    }
+    pub async fn pool(&self) -> Result<PgPool> {
+        if !self.valid() {
+            return Err(Failure::InvalidConfig);
+        }
+        let opts = PgConnectOptions::new()
+            .socket(&self.socket)
+            .port(self.port)
+            .username(&self.role)
+            .database(&self.database)
+            .options([("statement_timeout", "5000"), ("lock_timeout", "1000")]);
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect_with(opts)
+            .await
+            .map_err(|_| Failure::Postgres)
+    }
+}
+pub fn run<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Failure::Process)?
+        .block_on(work)
+}
+#[derive(Serialize, Debug)]
+pub struct DbStatus {
+    pub writers: Vec<(Uuid, String, i64, i64, bool, bool)>,
+    pub queued_tasks: i64,
+    pub outbox: i64,
+    pub unknown: i64,
+}
+pub async fn status(pool: &PgPool, s: &State) -> Result<DbStatus> {
+    let mut tx = pool.begin().await.map_err(pg)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg)?;
+    let writers=sqlx::query_as("SELECT a.wid,a.phase,a.cut_epoch,a.epoch,a.first_write_at IS NOT NULL,
+        EXISTS(SELECT FROM control.lease l WHERE l.wid=a.wid AND l.boot=a.owner_boot AND l.epoch=a.epoch AND l.lease_until>clock_timestamp())
+        FROM control.authority a WHERE a.wid IN ($1,$2) ORDER BY a.wid")
+        .bind(s.edge).bind(s.wid).fetch_all(&mut *tx).await.map_err(pg)?;
+    let (queued_tasks,outbox,unknown)=sqlx::query_as("SELECT
+        (SELECT count(*) FROM app.tasks WHERE wid=$1 AND status IN ('queued','running','cancelling')),
+        (SELECT count(*) FROM app.outbox WHERE wid=$1 AND state IN ('ready','claimed','sending'))+
+        (SELECT count(*) FROM control.identity_effect WHERE wid=$2 AND state IN ('ready','sending')),
+        (SELECT count(*) FROM app.outbox WHERE wid=$1 AND state='unknown')+
+        (SELECT count(*) FROM control.identity_effect WHERE wid=$2 AND state='unknown')+
+        (SELECT count(*) FROM app.tasks WHERE wid=$1 AND status='needs_reconciliation')")
+        .bind(s.wid).bind(s.edge).fetch_one(&mut *tx).await.map_err(pg)?;
+    tx.commit().await.map_err(pg)?;
+    Ok(DbStatus {
+        writers,
+        queued_tasks,
+        outbox,
+        unknown,
+    })
+}
+fn pg(_: sqlx::Error) -> Failure {
+    Failure::Postgres
+}
+
+pub async fn prepare(pool: &PgPool, s: &State, public: bool) -> Result<()> {
+    let wid = if public { s.edge } else { s.wid };
+    let n=sqlx::query("UPDATE control.authority SET cut_id=$2,cut_epoch=$3,phase='IMPORTING'
+        WHERE wid=$1 AND owner_boot IS NULL AND first_write_at IS NULL AND
+        ((phase IN ('HOLD','NODE_ACTIVE') AND cut_epoch<$3 AND NOT EXISTS(SELECT FROM control.import_batch WHERE wid=$1))
+        OR (phase='IMPORTING' AND cut_id=$2 AND cut_epoch=$3))")
+        .bind(wid).bind(s.cut_id).bind(s.cut_epoch as i64).execute(pool).await.map_err(pg)?.rows_affected();
+    if n == 1 { Ok(()) } else { Err(Failure::Stale) }
+}
+/// Both scope rows move in one transaction, always public first. On a lost
+/// acknowledgement only the exact same cut and sealed batches are acceptable.
+pub async fn transition(pool: &PgPool, s: &State, activate: bool) -> Result<()> {
+    let mut tx = pool.begin().await.map_err(pg)?;
+    let mut phases = Vec::new();
+    for wid in [s.edge, s.wid] {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT phase FROM control.authority
+            WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3 FOR UPDATE",
+        )
+        .bind(wid)
+        .bind(s.cut_id)
+        .bind(s.cut_epoch as i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(pg)?;
+        phases.push(row.ok_or(Failure::Stale)?);
+    }
+    if activate {
+        if phases[0] != phases[1] || !matches!(phases[0].as_str(), "IMPORTING" | "RUST_ACTIVE") {
+            return Err(Failure::SingleWriter);
+        }
+        for public in [true, false] {
+            let proof = if public {
+                &s.public_import
+            } else {
+                &s.primary_import
+            }
+            .as_ref()
+            .ok_or(Failure::Import)?;
+            proof.check(s, public)?;
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM control.import_batch WHERE wid=$1 AND batch_id=$2
+                AND cut_id=$3 AND cut_epoch=$4 AND snapshot=decode($5,'hex') AND state='sealed')",
+            )
+            .bind(proof.wid)
+            .bind(proof.batch)
+            .bind(s.cut_id)
+            .bind(s.cut_epoch as i64)
+            .bind(&proof.source_hash)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(pg)?;
+            if !valid {
+                return Err(Failure::Import);
+            }
+        }
+        if phases[0] == "IMPORTING" {
+            let n=sqlx::query("UPDATE control.authority SET phase='RUST_ACTIVE' WHERE wid IN ($1,$2) AND owner_boot IS NULL AND first_write_at IS NULL")
+                .bind(s.edge).bind(s.wid).execute(&mut *tx).await.map_err(pg)?.rows_affected();
+            if n != 2 {
+                return Err(Failure::Stale);
+            }
+        }
+    } else {
+        for wid in [s.edge, s.wid] {
+            sqlx::query("SELECT control.freeze($1,$2,$3)")
+                .bind(wid)
+                .bind(s.cut_id)
+                .bind(s.cut_epoch as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(pg)?;
+        }
+    }
+    tx.commit().await.map_err(pg)
+}
+
+impl Pg {
+    fn tool(&self, cluster: &Cluster, role: &str, tool: &str) -> Result<std::process::Command> {
+        if !self.bin.is_absolute() || !cluster.valid() || !name(role) {
+            return Err(Failure::InvalidConfig);
+        }
+        let mut cmd = std::process::Command::new(self.bin.join(tool));
+        cmd.env_clear()
+            .env("PGHOST", &cluster.socket)
+            .env("PGPORT", cluster.port.to_string())
+            .env("PGUSER", role)
+            .env("PGDATABASE", &cluster.database)
+            .env("PGCONNECT_TIMEOUT", "3")
+            .env("PGAPPNAME", "first-cut")
+            .env("LC_ALL", "C")
+            .arg("--no-password");
+        Ok(cmd)
+    }
+    fn quiet(cmd: &mut std::process::Command) -> Result<()> {
+        use std::process::Stdio;
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Failure::Process)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            match child.try_wait() {
+                Ok(Some(s)) => {
+                    return if s.success() {
+                        Ok(())
+                    } else {
+                        Err(Failure::Backup)
+                    };
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(80))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Failure::Backup);
+                }
+            }
+        }
+    }
+    fn export(&self, dir: &Path) -> Result<()> {
+        for (tool, file, args) in [
+            (
+                "pg_dump",
+                "core.dump",
+                &["-Fc", "--lock-wait-timeout=2s"][..],
+            ),
+            (
+                "pg_dumpall",
+                "globals.sql",
+                &["--globals-only", "--no-role-passwords"][..],
+            ),
+        ] {
+            let path = dir.join(file);
+            create(&path)?;
+            Self::quiet(
+                self.tool(&self.source, &self.backup_role, tool)?
+                    .args(args)
+                    .arg("-f")
+                    .arg(&path),
+            )?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| Failure::Backup)?;
+        }
+        Self::quiet(
+            self.tool(&self.source, &self.backup_role, "pg_restore")?
+                .arg("--list")
+                .arg(dir.join("core.dump")),
+        )
+    }
+    pub fn dump(&self, base: &Path, kind: &str) -> Result<String> {
+        let target = base.join(kind);
+        if !target.exists() {
+            let tmp = base.join(Uuid::new_v4().to_string());
+            directory(&tmp)?;
+            self.export(&tmp)?;
+            let pair = [
+                hash(&tmp.join("core.dump"))?,
+                hash(&tmp.join("globals.sql"))?,
+            ];
+            save(&tmp.join("pg.json"), &pair)?;
+            std::fs::rename(&tmp, &target).map_err(|_| Failure::Backup)?;
+            sync_dir(base)?;
+        }
+        verify_dump(&target)
+    }
+    /// The restoration cluster must be a pristine, isolated installation
+    /// initialized under a distinct bootstrap role. Never clean an existing DB.
+    pub fn drill(&self, dir: &Path) -> Result<()> {
+        if self.source.socket == self.restore.socket
+            || self.source.port == self.restore.port
+            || self.source.role == self.restore.role
+        {
+            return Err(Failure::Restore);
+        }
+        let sum = verify_dump(dir)?;
+        let stamp = dir.join("restored.json");
+        if stamp.exists() && json::<String>(&stamp)? == sum {
+            return Ok(());
+        }
+        run(async {
+            let from = self.source.pool().await?;
+            let to = self.restore.pool().await?;
+            let id = "SELECT system_identifier FROM pg_control_system()";
+            let a: i64 = sqlx::query_scalar(id).fetch_one(&from).await.map_err(pg)?;
+            let b: i64 = sqlx::query_scalar(id).fetch_one(&to).await.map_err(pg)?;
+            let empty:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM pg_namespace WHERE nspname NOT IN ('public','information_schema') AND nspname NOT LIKE 'pg_%') AND NOT EXISTS(SELECT FROM pg_class WHERE relnamespace='public'::regnamespace) AND inet_server_addr() IS NULL").fetch_one(&to).await.map_err(pg)?;
+            if a == b || !empty {
+                return Err(Failure::Restore);
+            }
+            Ok(())
+        })?;
+        let t = &self.restore;
+        Self::quiet(
+            self.tool(t, &t.role, "psql")?
+                .args(["-X", "-v", "ON_ERROR_STOP=1", "-f"])
+                .arg(dir.join("globals.sql")),
+        )?;
+        Self::quiet(
+            self.tool(t, &t.role, "pg_restore")?
+                .args(["--exit-on-error", "--single-transaction", "-d", &t.database])
+                .arg(dir.join("core.dump")),
+        )?;
+        run(async {
+            let db = t.pool().await?;
+            let ok:bool=sqlx::query_scalar("SELECT to_regclass('control.authority') IS NOT NULL AND to_regclass('app.tasks') IS NOT NULL AND NOT EXISTS(SELECT FROM pg_index WHERE NOT indisvalid)").fetch_one(&db).await.map_err(pg)?;
+            if ok { Ok(()) } else { Err(Failure::Restore) }
+        })?;
+        save(&stamp, &sum)
+    }
+}
+pub fn verify_dump(target: &Path) -> Result<String> {
+    private(target, true)?;
+    let pair: [String; 2] = json(&target.join("pg.json"))?;
+    if pair
+        != [
+            hash(&target.join("core.dump"))?,
+            hash(&target.join("globals.sql"))?,
+        ]
+    {
+        return Err(Failure::Backup);
+    }
+    hash(&target.join("pg.json"))
+}

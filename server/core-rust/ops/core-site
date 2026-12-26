@@ -1,0 +1,36 @@
+#!/bin/sh
+# Pinned dispatcher. All input other than the operation names is on stdin.
+# The controller validates a fresh observation even after a successful action.
+set -eu
+umask 077
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+hooks=/Users/Shared/nexbot-local/ops/hooks
+[ "$#" -eq 3 ] || exit 20
+case "$1" in
+    status) program=inspect ;;
+    prepare_return)
+        case "$3" in ''|none|*[!a-z_]*) exit 20 ;; esac
+        program="return-$3" ;;
+    probe|perform)
+        case "$2" in
+            import_primary|import_public) program=import ;;
+            backup|verify|preflight|ready|activate|observe) program=evidence ;;
+            drain|fence_primary|snapshot_primary|fence_public|snapshot_public|cancel) program=node-fence ;;
+            route_public|enable_work|route_node) program=traffic ;;
+            hold|stop_rust|freeze|restore|prepare_return|preserve) program=offline ;;
+            start_safe|check_node|resume_node) program=node-return ;;
+            *) exit 20 ;;
+        esac ;;
+    *) exit 20 ;;
+esac
+# Refuse a missing or unpinned system hook. The inventory itself is protected
+# by the same release-independent root ACL as the controller.
+cd "$hooks"
+[ -f "$program" ] && [ ! -L "$program" ] && [ -x "$program" ] || exit 20
+[ "$(stat -f '%u:%Lp' "$program")" = 0:700 ] || exit 20
+[ "$(stat -f '%u:%Lp' "$program.sha256")" = 0:600 ] || exit 20
+expected=$(cat "$program.sha256")
+actual=$(shasum -a 256 "$program" | cut -d' ' -f1)
+[ "$expected" = "$actual" ] || exit 20
+exec "$hooks/$program" "$@"

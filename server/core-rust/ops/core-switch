@@ -1,0 +1,14 @@
+#!/bin/sh
+# Install outside all versioned releases, writable only by the operator.
+set -eu
+umask 077
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+base=/Users/Shared/nexbot-local
+case "${1:-}" in
+    init|cut|rollback|status|next|backup|restore-check|preserve) action=$1 ;;
+    *) echo 'core-switch {init|cut|rollback|status|next|backup|restore-check|preserve} --scope first-cut' >&2; exit 20 ;;
+esac
+[ "$#" -eq 3 ] && [ "$2" = --scope ] && [ "$3" = first-cut ] || exit 20
+cd "$base/control" || exit 20
+exec "$base/ops/core-admin" "switch-$action" --scope first-cut --root "$base/control"

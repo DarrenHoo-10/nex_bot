@@ -1,0 +1,117 @@
+use super::*;
+use serde::de::DeserializeOwned;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::PathBuf,
+};
+
+pub fn private(path: &Path, dir: bool) -> Result<()> {
+    let m = fs::symlink_metadata(path).map_err(|_| Failure::Permission)?;
+    if !(if dir { m.is_dir() } else { m.is_file() }) || !path.is_absolute() {
+        return Err(Failure::Permission);
+    }
+    for parent in path.ancestors() {
+        if fs::symlink_metadata(parent)
+            .map_err(|_| Failure::Permission)?
+            .is_symlink()
+        {
+            return Err(Failure::Permission);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.mode() & 0o077 != 0 || (!dir && m.nlink() != 1) {
+            return Err(Failure::Permission);
+        }
+    }
+    Ok(())
+}
+pub fn directory(path: &Path) -> Result<()> {
+    if !path.exists() {
+        let b = &mut fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(path).map_err(|_| Failure::Disk)?;
+        sync_dir(path.parent().ok_or(Failure::Permission)?)?;
+    }
+    private(path, true)
+}
+pub fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| Failure::Disk)?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+pub fn create(path: &Path) -> Result<File> {
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    o.open(path).map_err(|_| Failure::Disk)
+}
+pub fn json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    private(path, false)?;
+    let f = File::open(path).map_err(|_| Failure::Permission)?;
+    if f.metadata().map_err(|_| Failure::Permission)?.len() > 16 * 1024 * 1024 {
+        return Err(Failure::InvalidConfig);
+    }
+    serde_json::from_reader(std::io::BufReader::new(f)).map_err(|_| Failure::InvalidConfig)
+}
+pub fn save<T: Serialize>(path: &Path, obj: &T) -> Result<()> {
+    let parent = path.parent().ok_or(Failure::Permission)?;
+    let temp = parent.join(Uuid::new_v4().to_string());
+    let mut f = create(&temp)?;
+    serde_json::to_writer(&mut f, obj).map_err(|_| Failure::Disk)?;
+    f.flush()
+        .and_then(|_| f.sync_all())
+        .map_err(|_| Failure::Disk)?;
+    drop(f);
+    fs::rename(&temp, path).map_err(|_| Failure::Disk)?;
+    sync_dir(parent)
+}
+pub fn hash(path: &Path) -> Result<String> {
+    private(path, false)?;
+    let mut f = File::open(path).map_err(|_| Failure::Backup)?;
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|_| Failure::Backup)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+pub fn copy(src: &Path, dst: &Path) -> Result<()> {
+    private(src, false)?;
+    let mut f = File::open(src).map_err(|_| Failure::Backup)?;
+    let mut out = create(dst)?;
+    std::io::copy(&mut f, &mut out)
+        .and_then(|_| out.sync_all())
+        .map_err(|_| Failure::Backup)?;
+    if hash(src)? != hash(dst)? {
+        return Err(Failure::Backup);
+    }
+    Ok(())
+}
+pub fn generation(root: &Path, s: &State) -> Result<PathBuf> {
+    let dir = root.join(s.cut_id.to_string());
+    directory(&dir)?;
+    Ok(dir)
+}
