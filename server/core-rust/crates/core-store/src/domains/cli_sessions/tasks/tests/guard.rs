@@ -175,6 +175,8 @@ async fn turn_and_reservation_serialize_and_queue_always_wins() {
     assert_eq!(latest(&mut tx).await.1,"sent");
     tx.cli_unsent(&op,socket,&c).await.unwrap();
     assert_eq!(latest(&mut tx).await.1,"failed");
+    plan(&mut tx,&c,3,"overloaded").await;
+    assert_eq!(latest(&mut tx).await.2,1);
     tx.commit().await.unwrap();
  }).await
 }

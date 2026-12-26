@@ -550,6 +550,30 @@ async fn answered_triage_is_reserved_once_and_pushes_resolution_before_reply() {
         h.0.test_frames.set(tx).unwrap();
         let mut events = h.0.events.subscribe();
         let b = json!({"id":"q","decision":"allow","answers":{"Continue?":"yes"}});
+        // Force the synchronous try_send rejection after reservation.
+        for _ in 0..2 {
+            h.frame("d", socket, json!({"type":"fill"})).unwrap();
+        }
+        let rejected = json!({"id":"q","decision":"allow","answers":{"Continue?":"no"}});
+        assert_eq!(
+            h.change(job, "answer", rejected, &call()).await,
+            Err(CoreError::Busy)
+        );
+        for _ in 0..2 {
+            assert_eq!(frames.try_recv().unwrap().2["type"], "fill");
+        }
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            h.0.store
+                .read(job)
+                .await
+                .unwrap()
+                .cli_requests(None, c)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         let request = async { h.change(job, "answer", b.clone(), &call()).await.unwrap() };
         let respond = async {
             let (_, g, v) = frames.recv().await.unwrap();
@@ -935,4 +959,27 @@ async fn lifecycle_worker_set_change_releases_successful_plan_without_finalizing
         assert!(rx.try_recv().is_err());
     }
     isolated(run).await;
+}
+
+#[tokio::test]
+async fn full_outbound_channel_unwinds_supervision_before_admission() {
+    isolated(|db|async move {
+        let (h,socket)=linked(&db).await;
+        let job=&h.0.job;
+        let f=job.claim(&h.0.store,&call()).await.unwrap();
+        db.seed(&h.0.store,job,&f,"INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error)
+          VALUES(app.current_wid(),'d:pi:test','ws','owner','error',1,1,1,'error','overloaded');
+          INSERT INTO app.cli_agent_supervision_actions(wid,id,session_key,turn,ended_at,kind,attempt,due_at,status,created_at)
+          VALUES(app.current_wid(),'retry-one','d:pi:test',1,1,'retry',1,1,'pending',1)").await;
+        let (tx,mut frames) = mpsc::channel(1);
+        h.0.test_frames.set(tx).unwrap();
+        h.frame("d",socket,json!({"type":"fill"})).unwrap();
+        let source="supervision:retry-one";
+        let result=h.op_pinned(job,source,("d",Some(socket)),"send",json!({"ref":"pi:test","text":"continue"}),&call()).await;
+        assert_eq!(result,Err(CoreError::Busy));
+        assert_eq!(frames.try_recv().unwrap().2["type"],"fill");
+        let mut tx=h.0.store.read(job).await.unwrap();
+        assert_eq!(tx.cli_receipt(source,None,&h.0.cipher).await.unwrap(),None);
+        assert!(tx.cli_eligible("d:pi:test",1).await.unwrap());
+    }).await;
 }
