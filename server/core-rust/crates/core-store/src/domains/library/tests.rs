@@ -450,6 +450,7 @@ async fn automatic_version_coalesces_without_privacy_reset() {
         let fence=ctx.claim(&store,&call()).await.unwrap();
         // Exercise the D27 privacy trigger installed by the workspace migrations.
         db.seed(&store,&ctx,&fence,r#"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.memory_privacy_maintenance(wid,id,active) VALUES(app.current_wid(),1,0);
             INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,version,book_id,summary,access_level)
             VALUES(app.current_wid(),'d','personal','local-owner','workspace','Document','d',repeat('a',64),'{}','active',1,1,1,NULL,'','L1');
             INSERT INTO app.memory_content VALUES(app.current_wid(),'d','initial');
@@ -651,6 +652,8 @@ async fn forgotten_matter_does_not_resurface_after_body_erasure() {
         let store=db.store().await;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+            VALUES(app.current_wid(),'book','personal','local-owner','fixture','合成书','','workspace','active',1,1,1);
             INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,version,book_id,summary,access_level)
             VALUES(app.current_wid(),'d','personal','local-owner','workspace','合成事项','d',repeat('a',64),'{}','active',1,1,1,'book','旧摘要','L1');
             INSERT INTO app.memory_content VALUES(app.current_wid(),'d','');
