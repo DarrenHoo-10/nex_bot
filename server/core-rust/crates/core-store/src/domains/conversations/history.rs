@@ -29,7 +29,7 @@ const MATCH: &str =
     "strpos(translate(m.content,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),$2)>0";
 
 impl PgRead {
-    async fn visible_bot(&mut self, bot: &str, conv: Option<&str>) -> Result<()> {
+    pub(super) async fn visible_bot(&mut self, bot: &str, conv: Option<&str>) -> Result<()> {
         let owner = user(self.context())?.to_string();
         let exists: bool = val!(
             self,

@@ -45,8 +45,9 @@ pub const ROUTES: &[Route] = &[
         post(write)
     }),
     Route::new("/api/agents/messages/export", Timeout::Normal, || {
-        post(write)
-    }),
+        post(export)
+    })
+    .authenticate_only(),
     Route::new("/api/agents/messages/forward", Timeout::Normal, || {
         post(write)
     }),
@@ -141,6 +142,23 @@ async fn history(
             required(&data.value, "query", 200)?,
             &*state.service::<Links>()?.0,
         )
+        .await?;
+    Ok(legacy(LegacyResponse { status: 200, body }))
+}
+
+async fn export(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    data: LegacyJson<Value>,
+) -> std::result::Result<Response, ApiError> {
+    owner_only(&ctx, "无权操作聊天记录")?;
+    let selection =
+        serde_json::from_value(data.value).map_err(|_| invalid("请选择 1 至 500 条消息"))?;
+    let body = state
+        .store()?
+        .read(&ctx)
+        .await?
+        .export_messages(selection, &*state.service::<Links>()?.0)
         .await?;
     Ok(legacy(LegacyResponse { status: 200, body }))
 }

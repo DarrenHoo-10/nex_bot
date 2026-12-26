@@ -112,13 +112,12 @@ async fn export_forward_and_forget_are_ordered_and_atomic() {
             message_ids: vec![b.message_id.clone(), a.message_id.clone()],
             ..Default::default()
         };
-        let mut tx = store.write(&c, &f).await.unwrap();
-        let out = tx
-            .message_action("export", sel.clone(), &Local)
-            .await
-            .unwrap();
+        let mut read = store.read(&c).await.unwrap();
+        let out = read.export_messages(sel.clone(), &Local).await.unwrap();
         let body = out["text"].as_str().unwrap();
         assert!(body.find("第一").unwrap() < body.find("第二").unwrap());
+        drop(read);
+        let mut tx = store.write(&c, &f).await.unwrap();
         for _ in 0..2 {
             tx.message_action("forward", sel.clone(), &Local)
                 .await
@@ -152,8 +151,7 @@ async fn export_forward_and_forget_are_ordered_and_atomic() {
                 .to_string()
                 .contains("机密")
         );
-        let mut tx = store.write(&c, &f).await.unwrap();
-        assert!(tx.message_action("export", sel, &Local).await.is_err());
+        assert!(r.export_messages(sel, &Local).await.is_err());
     })
     .await;
 }
@@ -259,6 +257,89 @@ async fn topic_tombstone_rejects_late_drains_and_scrubs_attached_context() {
            WHERE c.conversation_id=$1 ORDER BY c.through DESC LIMIT 1").bind(conv).fetch_one(tx.connection()).await.unwrap();
         assert_eq!(revoked,(3,"redaction".into(),vec!["answer".into(),"summary".into()]));
     }).await
+}
+
+#[tokio::test]
+async fn workflow_serializes_chat_admission_but_not_export() {
+    isolated(|db| async move {
+        let (store, c, f) = setup(&db).await;
+        let available = || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap()
+        };
+        let mut tx = store.write(&c, &f).await.unwrap();
+        let accepted = tx
+            .send_chat(submission("test", "public", None), &Local)
+            .await
+            .unwrap();
+        assert!(!available().await);
+        tx.commit().await.unwrap();
+        assert!(available().await);
+        let mut tx = store.write(&c, &f).await.unwrap();
+        tx.lock_inbox("b").await.unwrap();
+        sqlx::query("SELECT id FROM app.message FOR UPDATE")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let mut read = store.read(&c).await.unwrap();
+        let s = Selection {
+            bot_id: Some("b".into()),
+            message_ids: vec![accepted.message_id],
+            ..Default::default()
+        };
+        assert!(
+            read.export_messages(s.clone(), &Local).await.unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("public")
+        );
+        assert!(
+            read.export_messages(
+                Selection {
+                    bot_id: Some("foreign".into()),
+                    ..s.clone()
+                },
+                &Local
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read.export_messages(
+                Selection {
+                    group_id: Some("unrelated".into()),
+                    ..s
+                },
+                &Local
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read.search_history("foreign", "public", &Local)
+                .await
+                .is_err()
+        );
+        let read_only: bool =
+            sqlx::query_scalar("SELECT current_setting('transaction_read_only')='on'")
+                .fetch_one(read.connection())
+                .await
+                .unwrap();
+        assert!(read_only);
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM app.outbox")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        drop(read);
+        tx.commit().await.unwrap();
+        assert_eq!(before, 0);
+    })
+    .await;
 }
 
 mod locking;

@@ -265,6 +265,9 @@ impl PgWrite {
         mut s: Selection,
         hooks: &Services,
     ) -> Result<Value> {
+        if !matches!(action, "delete" | "forward") {
+            return Err(CoreError::Invalid);
+        }
         self.lock_workflow().await?;
         selected(&mut s)?;
         if s.group_id.is_some() || s.target_group_id.is_some() {
@@ -303,43 +306,11 @@ impl PgWrite {
                 return Err(invalid("转发方式无效"));
             }
         }
-        let found:Vec<(String,String,String,i64,Option<i64>,String)>=rows!(self,"SELECT m.id,CASE WHEN EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id)
-          THEN '[已遗忘]' ELSE m.content END,m.role,m.created_ms,m.deleted_ms,coalesce(to_jsonb(b)->>'name','Agent')
-          FROM app.message m JOIN app.bots b ON b.id=coalesce(m.sender_bot_id,m.bot_id)
-          WHERE m.bot_id=$1 AND m.id=ANY($2) AND NOT EXISTS(SELECT FROM app.conversations WHERE id=m.conversation_id AND status='deleted')
-          ORDER BY m.seq FOR UPDATE OF m",bot,&s.message_ids);
-        if found.len() != s.message_ids.len() {
-            return Err(invalid("选中的消息已变化"));
-        }
+        let found = self.selection_rows(bot, &s, true).await?;
         if action == "delete" {
             return self.revoke_chat(bot, &s.message_ids, true, hooks).await;
         }
-        if found
-            .iter()
-            .any(|row| row.4.is_some() || row.1 == "[已遗忘]")
-        {
-            return Err(invalid("选中的消息已删除"));
-        }
-        let mut entries = Vec::new();
-        for (message, content, role, ms, _, name) in found {
-            let author = match role.as_str() {
-                "user" => "我",
-                "system" => "系统",
-                _ => &name,
-            };
-            entries.push((
-                message,
-                format_entry(author, ms, &content, action == "export")?,
-            ));
-        }
-        if action == "export" {
-            return Ok(
-                json!({"text":entries.iter().map(|row|&*row.1).collect::<Vec<_>>().join("\n\n")}),
-            );
-        }
-        if action != "forward" {
-            return Err(CoreError::Invalid);
-        }
+        let entries = render_selection(found, false)?;
         let active: bool = val!(
             self,
             "SELECT EXISTS(SELECT FROM app.bots WHERE id=$1 AND status='active')",
@@ -457,5 +428,81 @@ impl PgWrite {
                 .await?;
         }
         Ok(json!(sent))
+    }
+}
+
+type SelectionRow = (String, String, String, i64, Option<i64>, String);
+
+impl<M> crate::postgres::PgTx<M> {
+    async fn selection_rows(
+        &mut self,
+        bot: &str,
+        s: &Selection,
+        lock: bool,
+    ) -> Result<Vec<SelectionRow>> {
+        let mut sql=String::from("SELECT m.id,CASE WHEN EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id)
+          THEN '[已遗忘]' ELSE m.content END,m.role,m.created_ms,m.deleted_ms,coalesce(to_jsonb(b)->>'name','Agent')
+          FROM app.message m JOIN app.bots b ON b.id=coalesce(m.sender_bot_id,m.bot_id)
+          WHERE m.bot_id=$1 AND m.id=ANY($2) AND NOT EXISTS(SELECT FROM app.conversations WHERE id=m.conversation_id AND status='deleted')
+          ORDER BY m.seq");
+        if lock {
+            sql.push_str(" FOR UPDATE OF m");
+        }
+        let found: Vec<SelectionRow> = rows!(self, &sql, bot, &s.message_ids);
+        if found.len() != s.message_ids.len() {
+            return Err(invalid("选中的消息已变化"));
+        }
+        Ok(found)
+    }
+}
+
+fn render_selection(found: Vec<SelectionRow>, export: bool) -> Result<Vec<(String, String)>> {
+    if found
+        .iter()
+        .any(|row| row.4.is_some() || row.1 == "[已遗忘]")
+    {
+        return Err(invalid("选中的消息已删除"));
+    }
+    let mut entries = Vec::new();
+    for (message, content, role, ms, _, name) in found {
+        let author = match role.as_str() {
+            "user" => "我",
+            "system" => "系统",
+            _ => &name,
+        };
+        entries.push((message, format_entry(author, ms, &content, export)?));
+    }
+
+    Ok(entries)
+}
+
+impl PgRead {
+    pub async fn export_messages(&mut self, mut s: Selection, hooks: &Services) -> Result<Value> {
+        selected(&mut s)?;
+        if s.group_id.is_some() || s.target_group_id.is_some() {
+            if s.group_id.is_some() && s.bot_id.is_some() {
+                return Err(invalid("群聊不存在"));
+            }
+            return hooks.export_group(self, &s).await;
+        }
+        let bot = text(s.bot_id.as_deref().unwrap_or_default(), 100)?;
+        // Same owner and non-deleted bot as lock_inbox. A missing inbox
+        // cannot contain a selectable message. Never create it on export.
+        self.visible_bot(bot, None).await?;
+        let owner = user(self.context())?.to_owned();
+        let allowed: bool = val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.inbox WHERE bot_id=$1 AND owner_id=$2)",
+            bot,
+            owner
+        );
+        if !allowed {
+            return Err(CoreError::Forbidden);
+        }
+        let rows = self.selection_rows(bot, &s, false).await?;
+        let entries = render_selection(rows, true)?;
+        Ok(
+            json!({"text":entries.iter().map(|(_,body)|body.as_str()).collect::<Vec<_>>().join("\n\n")}),
+        )
     }
 }

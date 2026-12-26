@@ -237,6 +237,7 @@ pub trait Hooks<R, W>: Send + Sync {
         content: &'a str,
         client: &'a str,
     ) -> Pending<'a, core_wire::domains::conversations::Sent>;
+    fn export_group<'a>(&'a self, tx: &'a mut R, selection: &'a Selection) -> Pending<'a, Value>;
     fn groups<'a>(
         &'a self,
         tx: &'a mut W,
