@@ -342,24 +342,46 @@ BEGIN
     IF missing IS NOT NULL THEN
         RAISE EXCEPTION 'unregistered bot_id tables: %',missing;
     END IF;
+    -- PostgreSQL clones row triggers when the partitioned parent gains
+    -- one. Visit ancestors first so a leaf never creates a conflicting
+    -- UPDATE trigger. Plain INHERITS children own all three triggers.
     FOR item IN
-        SELECT c.oid AS rel,p.scope_mode FROM control.bot_table_policy p
+        SELECT c.oid AS rel,p.scope_mode,i.inhparent AS parent_rel,pp.scope_mode AS parent_mode
+          FROM control.bot_table_policy p
           JOIN pg_class c ON c.oid=to_regclass(p.relation_name)
           JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='bot_id' AND NOT a.attisdropped
-          WHERE p.scope_mode<>'none' AND c.relkind IN ('r','p') ORDER BY p.relation_name
+          LEFT JOIN pg_inherits i ON c.relispartition AND i.inhrelid=c.oid
+          LEFT JOIN control.bot_table_policy pp ON to_regclass(pp.relation_name)=i.inhparent
+          WHERE c.relkind IN ('r','p')
+          ORDER BY (SELECT count(*) FROM pg_partition_ancestors(c.oid) AS a(rel) WHERE a.rel<>c.oid),
+                   p.relation_name
     LOOP
+        IF item.parent_rel IS NOT NULL AND item.scope_mode IS DISTINCT FROM item.parent_mode THEN
+            RAISE EXCEPTION 'inconsistent bot scope modes on % and %',item.parent_rel::regclass,item.rel::regclass;
+        END IF;
+        CONTINUE WHEN item.scope_mode='none';
+        -- Statement triggers only fire on the named target, including
+        -- direct writes to an intermediate partition or a leaf.
         FOR trig IN SELECT * FROM (VALUES
           ('bot_scope_insert','INSERT','REFERENCING NEW TABLE AS scope_rows FOR EACH STATEMENT',4),
           ('bot_scope_delete','DELETE','REFERENCING OLD TABLE AS scope_rows FOR EACH STATEMENT',8),
           ('bot_scope_changed','UPDATE','FOR EACH ROW',17)
         ) AS hooks(name,op,bind_rows,bits) LOOP
-            SELECT tgfoid,tgenabled,tgtype,tgargs,tgnewtable,tgoldtable INTO existing FROM pg_trigger
-              WHERE tgrelid=item.rel AND tgname=trig.name;
+            SELECT t.tgfoid,t.tgenabled,t.tgtype,t.tgargs,t.tgnewtable,t.tgoldtable,
+                   t.tgqual IS NOT NULL OR cardinality(t.tgattr)>0 AS restricted,
+                   parent.tgrelid AS cloned_from
+              INTO existing FROM pg_trigger t
+              LEFT JOIN pg_trigger parent ON parent.oid=t.tgparentid AND parent.tgname=t.tgname
+              WHERE t.tgrelid=item.rel AND t.tgname=trig.name;
             IF NOT FOUND THEN
+                IF trig.op='UPDATE' AND item.parent_rel IS NOT NULL THEN
+                    RAISE EXCEPTION 'missing cloned bot scope trigger on %',item.rel::regclass;
+                END IF;
                 EXECUTE format('CREATE TRIGGER %I AFTER %s ON %s %s EXECUTE FUNCTION app.bump_bot_scope(%L)',
                   trig.name,trig.op,item.rel::regclass,trig.bind_rows,item.scope_mode);
             ELSIF existing.tgfoid<>'app.bump_bot_scope()'::regprocedure
-                OR existing.tgenabled NOT IN ('O','A') OR existing.tgtype<>trig.bits
+                OR existing.tgenabled NOT IN ('O','A') OR existing.tgtype<>trig.bits OR existing.restricted
+                OR (trig.op='UPDATE' AND existing.cloned_from IS DISTINCT FROM item.parent_rel)
                 OR existing.tgargs<>convert_to(item.scope_mode,'UTF8')||decode('00','hex')
                 OR (trig.op='INSERT' AND existing.tgnewtable IS DISTINCT FROM 'scope_rows')
                 OR (trig.op='DELETE' AND existing.tgoldtable IS DISTINCT FROM 'scope_rows') THEN
