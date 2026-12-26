@@ -103,7 +103,7 @@ impl Gateway {
             set_cookie(r, CLEAR)
         }
     }
-    async fn delete(
+    pub(super) async fn delete(
         &self,
         l: Locator,
         token: &str,
@@ -144,6 +144,7 @@ impl Gateway {
         if live.wid != l.wid || live.session != l.session || live.subject != l.subject {
             return Err(CoreError::Busy);
         }
+        let fence = tx.fence().clone();
         tx.start_identity_effect(&id.to_string(), "delete", &l.wid.to_string())
             .await?;
         if let Err(e) = tx.commit().await {
@@ -155,30 +156,51 @@ impl Gateway {
             return Err(e);
         }
         let (result, rejected) = self.provider.delete(&upstream, ip).await;
-        let mut tx = self.write(call).await?;
-        tx.lock_owner().await?;
-        if rejected {
-            tx.finish_identity_effect(&id.to_string(), "failed").await?;
-            tx.commit().await?;
-            return Err(result.err().unwrap_or(CoreError::Busy));
+        // Once the provider has seen the request, client cancellation is
+        // not evidence of failure. Bound persistence and isolation separately.
+        let registered = async {
+            if result.is_ok() {
+                let mut tx = self.store.write(&self.ctx, &fence).await?;
+                tx.lock_owner().await?;
+                tx.block_subject(&l).await?;
+                tx.tombstone(&l).await?;
+                tx.finish_identity_effect(&id.to_string(), "done").await?;
+                self.protected_commit_as(tx, &id.to_string()).await
+            } else {
+                self.store
+                    .register_result(
+                        &self.ctx,
+                        &fence,
+                        &InteractiveReceipt {
+                            id: &id.to_string(),
+                            kind: "delete",
+                            state: if rejected { "failed" } else { "unknown" },
+                            ticket: None,
+                        },
+                    )
+                    .await
+            }
         }
-        if result.is_ok() {
-            tx.block_subject(&l).await?;
-            tx.tombstone(&l).await?;
-            tx.finish_identity_effect(&id.to_string(), "done").await?;
-            self.protected_commit_as(tx, &id.to_string()).await?;
-        } else {
-            // A temporary gate is reversible. No session, subject version,
-            // or rollback record is ever invalidated on an uncertain answer.
-            tx.finish_identity_effect(&id.to_string(), "unknown")
-                .await?;
-            tx.commit().await?;
+        .await;
+        if !rejected {
+            self.hold_after_delete(l.wid, id).await;
         }
-        // Maintenance also retries this idempotent command after a crash.
-        let _ = self.bindings.legacy.quarantine(l.wid, id, true, call).await;
+        registered?;
         set_cookie(reply(202, result?), CLEAR)
     }
 
+    async fn hold_after_delete(&self, wid: Uuid, id: Uuid) {
+        let cleanup = Call {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        };
+        // A pending deletion is also picked up by maintenance after restart.
+        let _ = tokio::time::timeout_at(
+            cleanup.deadline,
+            self.bindings.legacy.quarantine(wid, id, true, &cleanup),
+        )
+        .await;
+    }
     /// For the trusted cutover controller only. Evidence is the upstream
     /// no-deletion confirmation reference. No public route accepts it.
     pub async fn reconcile_not_deleted(
@@ -200,11 +222,16 @@ impl Gateway {
         }
         self.allow_legacy(wid).await?;
         self.bindings.protection.check(&wid.to_string())?;
+        call.check()?;
+        let sent = Call {
+            deadline: call.deadline,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
         self.bindings
             .legacy
-            .quarantine(wid, id, false, call)
+            .quarantine(wid, id, false, &sent)
             .await?;
-        let mut tx = self.write(call).await?;
+        let mut tx = self.write(&sent).await?;
         tx.lock_owner().await?;
         tx.release_isolation(id, wid, evidence).await?;
         tx.commit().await?;
@@ -262,19 +289,22 @@ impl Gateway {
                     .await?,
             ));
         }
-        let scope = self.bindings.index_key.routing_digest(
-            &route,
-            &format!(
-                "{}:{}",
-                s.session.id,
-                payload["provider"]
-                    .as_str()
-                    .or_else(|| payload["ticket"].as_str())
-                    .unwrap_or_default()
-            ),
-        );
-        let out = self
-            .external(
+        let digest = |kind: &str, value: &str| {
+            self.bindings
+                .index_key
+                .routing_digest(kind, &json!([s.issuer, s.subject, value]).to_string())
+        };
+        let scope = if let Some(provider) = payload["provider"].as_str() {
+            digest("link", provider)
+        } else {
+            let ticket = digest(
+                "link-ticket",
+                payload["ticket"].as_str().ok_or(CoreError::Invalid)?,
+            );
+            self.read().await?.binding_scope(&ticket).await?
+        };
+        let (id, out, fence) = self
+            .send_interactive(
                 &route,
                 &scope,
                 call,
@@ -282,11 +312,19 @@ impl Gateway {
                 self.provider.action(&route, &payload, Some(u), client.ip),
             )
             .await?;
-        if let Some(mail) = out["email"].as_str().filter(|s| email(s)) {
-            let mut tx = self.write(call).await?;
-            tx.sync_name(None, Some(mail)).await?;
-            tx.commit().await?;
-        }
+        let ticket = out["ticket"].as_str().map(|v| digest("link-ticket", v));
+        self.store
+            .register_result(
+                &self.ctx,
+                &fence,
+                &InteractiveReceipt {
+                    id: &id,
+                    kind: &route,
+                    state: "done",
+                    ticket: ticket.as_deref(),
+                },
+            )
+            .await?;
         Ok(reply(200, out))
     }
     async fn continue_email(

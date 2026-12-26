@@ -1,4 +1,72 @@
 use super::*;
+use crate::postgres::registration::{Registration, sealed};
+
+const LINK_START: &str = "/v1/nexbot/account/link/start";
+const LINK_CONFIRM: &str = "/v1/nexbot/account/link/confirm";
+
+impl<M: Send> PgTx<M> {
+    pub async fn binding_scope(&mut self, ticket_digest: &str) -> Result<String> {
+        sqlx::query_scalar(
+            "SELECT ref FROM control.identity_effect
+            WHERE wid=app.current_wid() AND kind=$1 AND state='done' AND link_ticket_digest=$2
+            ORDER BY queue_no DESC LIMIT 1",
+        )
+        .bind(LINK_START)
+        .bind(ticket_digest)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(error(410, "验证已失效，请重试"))
+    }
+}
+
+/// One interactive attempt has a unique ID. Completing the same attempt
+/// twice must not apply a different result or replace its link ticket.
+pub struct InteractiveReceipt<'a> {
+    pub id: &'a str,
+    pub kind: &'a str,
+    pub state: &'static str,
+    pub ticket: Option<&'a str>,
+}
+impl sealed::Sealed for InteractiveReceipt<'_> {}
+impl Registration for InteractiveReceipt<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        if !matches!(self.state, "done" | "unknown" | "failed")
+            || self.ticket.is_some() && (self.kind != LINK_START || self.state != "done")
+        {
+            return Err(CoreError::Invalid);
+        }
+        if self.kind == "delete" {
+            // A positive deletion needs the tombstone and protection log.
+            if self.state == "done" {
+                return Err(CoreError::Invalid);
+            }
+            tx.lock_owner().await?;
+        }
+        let (prior, saved): (String, Option<String>) = sqlx::query_as(
+            "SELECT state,link_ticket_digest FROM control.identity_effect
+            WHERE wid=app.current_wid() AND id=$1 AND kind=$2 AND dispatch_id IS NULL FOR UPDATE",
+        )
+        .bind(self.id)
+        .bind(self.kind)
+        .fetch_optional(tx.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Conflict)?;
+        if prior == self.state && saved.as_deref() == self.ticket {
+            return Ok(());
+        }
+        if prior != "sending" {
+            return Err(CoreError::Conflict);
+        }
+        if let Some(ticket) = self.ticket {
+            sqlx::query("UPDATE control.identity_effect SET link_ticket_digest=$2 WHERE wid=app.current_wid() AND id=$1")
+                .bind(self.id).bind(ticket).execute(tx.connection()).await.map_err(db_error)?;
+        }
+        tx.finish_identity_effect(self.id, self.state).await
+    }
+}
 
 impl PgWrite {
     /// One precommitted auto-login attempt owns at most one revoke attempt.
@@ -25,6 +93,9 @@ impl PgWrite {
     // calls this method to replay requests. Never supersede an account deletion.
     pub async fn begin_interactive(&mut self, id: &str, kind: &str, object: &str) -> Result<()> {
         self.supersede_interactive(id, kind, object).await?;
+        if kind == LINK_START {
+            self.supersede_interactive(id, LINK_CONFIRM, object).await?;
+        }
         self.start_identity_effect(id, kind, object).await
     }
 

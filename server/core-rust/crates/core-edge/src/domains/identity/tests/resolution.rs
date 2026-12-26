@@ -1,6 +1,118 @@
 use super::*;
 use core_domain::domains::{connectors::RouteChange, devices::AuxiliaryPort};
 
+#[tokio::test]
+async fn new_link_ticket_closes_only_the_same_owner_and_provider_across_sessions() {
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        let start = |user: &str, provider: &str, password: &str| {
+            req(
+                "/api/account/link/start",
+                user,
+                Some(json!({"provider":provider,"password":password,"phone":"+1234567890"})),
+            )
+        };
+        let confirm = |user: &str, ticket: &Value| {
+            req(
+                "/api/account/link/confirm",
+                user,
+                Some(json!({"ticket":ticket,"code":"123456"})),
+            )
+        };
+        let (_, first) = run(&f.public, start("synthetic", "phone", "fixture"), 200).await;
+        run(&f.public, confirm("synthetic", &first["ticket"]), 503).await;
+        run(&f.public, start("synthetic", "google", "unavailable"), 503).await;
+        run(&f.public, start("synthetic", "phone", "unavailable"), 503).await;
+        let next = password_login(&f, "dev@example.org", 200).await;
+        let token = next["token"].as_str().unwrap();
+        let (_, second) = run(&f.public, start(token, "phone", "fixture"), 200).await;
+        assert_ne!(first["ticket"], second["ticket"]);
+        run(&f.public, confirm(token, &second["ticket"]), 200).await;
+        let (closed, pending, scopes): (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER(WHERE state='closed' AND resolution LIKE 'superseded:%'),
+                 count(*) FILTER(WHERE state='unknown'),count(DISTINCT ref)
+                 FROM control.identity_effect WHERE kind LIKE '/v1/nexbot/account/link/%'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!((closed, pending, scopes), (2, 1, 2));
+        let stored:Vec<String>=sqlx::query_scalar("SELECT link_ticket_digest FROM control.identity_effect WHERE link_ticket_digest IS NOT NULL")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(
+            stored
+                .iter()
+                .all(|t| !t.contains(&"t".repeat(43)) && !t.contains(&"u".repeat(43)))
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn client_disconnect_after_dispatch_records_results_and_quarantines_without_waiting_for_recovery()
+ {
+    async fn scenario(db: Database) {
+        let holds = Arc::new(AtomicUsize::new(0));
+        let count = holds.clone();
+        let node=Router::new().route("/internal/legacy/delete",post(|Json(v):Json<Value>|async move{
+            Json(json!({"deletionId":v["deletionId"],"inventoryHash":"a".repeat(64),
+               "upstream":{"cookie":format!("nexbot_{}","3".repeat(64)),"csrf":"csrf","subject":"old",
+                  "displayName":"Old","expiresAt":now()+MONTH}}))
+        })).route("/internal/legacy/quarantine",post(move|Json(v):Json<Value>|{
+            let count=count.clone();
+            async move{
+                assert_eq!(v["hold"],true);
+                count.fetch_add(1,SeqCst);
+                Json(json!({"ok":true}))
+            }
+        }));
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        for (kind, ok) in [("lost", false), ("ack", true)] {
+            let request = call();
+            let result =
+                f.g.external(kind, "fixture", &request, None, async {
+                    request.cancel.cancel();
+                    if ok { Ok(()) } else { Err(CoreError::Busy) }
+                })
+                .await;
+            assert_eq!(result.is_ok(), ok);
+            let state: String =
+                sqlx::query_scalar("SELECT state FROM control.identity_effect WHERE kind=$1")
+                    .bind(kind)
+                    .fetch_one(&db.admin)
+                    .await
+                    .unwrap();
+            assert_eq!(state, if ok { "done" } else { "unknown" });
+        }
+        let old = seed_old(&f, "interrupted").await;
+        f.counts.delete.store(503, SeqCst);
+        f.counts.hold_delete.store(true, SeqCst);
+        let request = call();
+        let disconnect = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                f.counts.delete_started.notified(),
+            )
+            .await
+            .unwrap();
+            request.cancel.cancel();
+            f.counts.resume.notify_one();
+        };
+        let (out, ()) = tokio::join!(f.g.delete(old, "interrupted", None, &request), disconnect);
+        assert!(out.is_err());
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM control.identity_effect WHERE kind='delete'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(state, "unknown");
+        assert_eq!(holds.load(SeqCst), 1);
+        assert_eq!(f.counts.delete_sent.load(SeqCst), 1);
+    }
+    isolated(scenario).await
+}
+
 struct ProofSource(Option<bool>, bool);
 impl DeletionChecks for ProofSource {
     fn lookup<'a>(

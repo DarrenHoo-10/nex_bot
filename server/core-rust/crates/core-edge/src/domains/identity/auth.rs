@@ -232,7 +232,7 @@ impl GrantVerifier for Local<'_> {
         ))
     }
 }
-async fn local(
+pub(super) async fn local(
     wid: Uuid,
     epoch: u64,
     id: Uuid,

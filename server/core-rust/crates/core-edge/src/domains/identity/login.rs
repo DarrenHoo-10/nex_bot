@@ -405,7 +405,7 @@ impl Gateway {
             .bindings
             .index_key
             .routing_digest("register_login", mail);
-        let (id, (mut upstream, invalid)) = self
+        let (id, (mut upstream, invalid), _) = self
             .send_interactive("register_login", &reference, call, None, async {
                 let mut acquired = None;
                 match self
@@ -595,7 +595,7 @@ impl Gateway {
                 instance,
                 name: request.name,
             };
-            let (effect, login) = self
+            let (effect, login, _) = self
                 .send_interactive(
                     "accept",
                     grant_id,
@@ -894,7 +894,7 @@ impl Gateway {
         }
         if p.attempts == 0 {
             let payload = json!({"code":code,"codeVerifier":p.secret.verifier,"redirectUri":p.secret.redirect_uri});
-            let (effect, result) = match self
+            let (effect, result, _) = match self
                 .send_interactive(
                     EXCHANGE,
                     &p.id,

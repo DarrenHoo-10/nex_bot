@@ -52,34 +52,66 @@ impl Identity for DeviceIdentity {
             else {
                 return Ok(false);
             };
-            let back = envelope(
-                RouteTarget {
-                    wid: ctx.wid(),
-                    target: Target::Workspace,
-                },
-                ctx.cut_epoch(),
-                ctx.request_id(),
-                Some(&Session {
-                    id: session.into(),
-                    version: version as u64,
-                }),
-                format!("POST {CHECK}"),
-                CHECK,
-            )?;
-            let result = tokio::select! {
-                _=call.cancel.cancelled()=>return Err(CoreError::Busy),
-                r=tokio::time::timeout_at(call.deadline,self.auth.confirm(&back))=>r.map_err(|_|CoreError::Busy)?,
-            };
-            match result {
-                Err(CoreError::Unauthorized) => Ok(false),
-                Ok((Principal::User(owner), Some(f)))
-                    if owner == "local-owner" && f.session == session && f.version == version =>
-                {
-                    Ok(f.revoked.is_none() && f.expires > now())
-                }
-                _ => Err(CoreError::Busy),
-            }
+            self.auth.active_session(ctx, session, version, call).await
         })
+    }
+}
+impl core_store::domains::identity::ConnectorSessionCheck for WorkspaceAuth {
+    fn active<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        id: &'a str,
+        version: i64,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move {
+            // Use the signed internal G check even for a callback/job with
+            // no user principal. Keep this below the W transaction timeout.
+            let call = Call {
+                deadline: Instant::now() + Duration::from_millis(750),
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            self.active_session(ctx, id, version, &call).await
+        })
+    }
+}
+impl WorkspaceAuth {
+    async fn active_session(
+        &self,
+        ctx: &WorkspaceContext,
+        session: &str,
+        version: i64,
+        call: &Call,
+    ) -> Result<bool> {
+        if ctx.wid() != self.wid || ctx.cut_epoch() != self.epoch || version <= 0 {
+            return Err(CoreError::Forbidden);
+        }
+        let back = envelope(
+            RouteTarget {
+                wid: ctx.wid(),
+                target: Target::Workspace,
+            },
+            ctx.cut_epoch(),
+            ctx.request_id(),
+            Some(&Session {
+                id: session.into(),
+                version: version as u64,
+            }),
+            format!("POST {CHECK}"),
+            CHECK,
+        )?;
+        let result = tokio::select! {
+            _=call.cancel.cancelled()=>return Err(CoreError::Busy),
+            r=tokio::time::timeout_at(call.deadline,self.confirm(&back))=>r.map_err(|_|CoreError::Busy)?,
+        };
+        match result {
+            Err(CoreError::Unauthorized) => Ok(false),
+            Ok((Principal::User(owner), Some(f)))
+                if owner == "local-owner" && f.session == session && f.version == version =>
+            {
+                Ok(f.revoked.is_none() && f.expires > now())
+            }
+            _ => Err(CoreError::Busy),
+        }
     }
 }
 /// D04's two methods repeat the Identity::owner check on the supplied
@@ -103,10 +135,18 @@ pub async fn resolve_review(
     Gateway::resolve_review(app, ctx, fence, call, review, decision, evidence).await
 }
 
+pub trait SessionCloser: Send + Sync {
+    fn close_session(&self, id: &str);
+}
+impl SessionCloser for Gateway {
+    fn close_session(&self, id: &str) {
+        Gateway::close_session(self, id)
+    }
+}
 pub struct WorkspaceChanges {
     pub store: PgStore,
     pub context: WorkspaceContext,
-    pub devices: Arc<Gateway>,
+    pub devices: Arc<dyn SessionCloser>,
     pub connectors: Arc<dyn Runtime<PgWrite>>,
     pub downstream: Arc<dyn IdentityChanges>,
 }

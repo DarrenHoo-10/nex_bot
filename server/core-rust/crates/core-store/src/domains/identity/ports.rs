@@ -62,10 +62,30 @@ pub trait ConnectorEvents: Send + Sync {
         version: i64,
     ) -> Pending<'a, Value>;
 }
-pub struct ConnectorLinks<T>(pub T);
+/// Connector callbacks and device-flow completions may run without a user
+/// request. A W projection alone cannot establish that G still accepts it.
+pub trait ConnectorSessionCheck: Send + Sync {
+    fn active<'a>(
+        &'a self,
+        ctx: &'a core_domain::access::WorkspaceContext,
+        id: &'a str,
+        version: i64,
+    ) -> Pending<'a, bool>;
+}
+pub struct ConnectorLinks<T> {
+    pub events: T,
+    pub auth: std::sync::Arc<dyn ConnectorSessionCheck>,
+}
 impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
     fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
-        Box::pin(tx.check_projection(id, version, true))
+        Box::pin(async move {
+            if !tx.check_projection(id, version, false).await?
+                || !self.auth.active(tx.context(), id, version).await?
+            {
+                return Ok(false);
+            }
+            tx.check_projection(id, version, true).await
+        })
     }
     fn route<'a>(&'a self, tx: &'a mut PgWrite, change: c::RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(tx.queue_callback(change))
@@ -75,7 +95,7 @@ impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
         tx: &'a mut PgWrite,
         event: c::Delivery<'a>,
     ) -> Pending<'a, Option<String>> {
-        self.0.deliver(tx, event)
+        self.events.deliver(tx, event)
     }
     fn audit<'a>(
         &'a self,
@@ -83,7 +103,7 @@ impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
         action: &'static str,
         id: &'a str,
     ) -> Pending<'a, ()> {
-        self.0.audit(tx, action, id)
+        self.events.audit(tx, action, id)
     }
     fn finance_test<'a>(
         &'a self,
@@ -91,6 +111,6 @@ impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
         id: &'a str,
         version: i64,
     ) -> Pending<'a, Value> {
-        self.0.finance_test(tx, id, version)
+        self.events.finance_test(tx, id, version)
     }
 }

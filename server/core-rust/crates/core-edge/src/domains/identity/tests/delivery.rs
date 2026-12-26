@@ -55,6 +55,7 @@ async fn edge_tick_with_stop(f: &Fixture, recover: bool, stop: CancellationToken
     (JOBS[0].run)(run).await.unwrap();
 }
 
+mod revocation;
 mod shutdown;
 
 async fn workspace_tick(

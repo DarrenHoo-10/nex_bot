@@ -22,6 +22,7 @@ mod links;
 mod recovery;
 mod resolution;
 pub use recovery::Receipt;
+pub use resolution::InteractiveReceipt;
 mod resources;
 mod sessions;
 pub use challenges::*;

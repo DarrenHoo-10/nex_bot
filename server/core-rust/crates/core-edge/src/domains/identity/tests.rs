@@ -162,6 +162,9 @@ struct Counters {
     choice: AtomicUsize,
     delete: AtomicUsize,
     delete_sent: AtomicUsize,
+    hold_delete: std::sync::atomic::AtomicBool,
+    delete_started: tokio::sync::Notify,
+    links: AtomicUsize,
 }
 struct Fixture {
     auth: Arc<WorkspaceAuth>,
@@ -305,6 +308,10 @@ async fn fixture_settings(
         }))
         .route(provider::DELETE,post(|Extension(c):Stats|async move{
             c.delete_sent.fetch_add(1,SeqCst);
+            if c.hold_delete.load(SeqCst) {
+                c.delete_started.notify_one();
+                c.resume.notified().await;
+            }
             let status=c.delete.load(SeqCst) as u16;
             (StatusCode::from_u16(status).unwrap(),Json(json!({"error":"admin_cannot_delete"})))
         }))
@@ -324,6 +331,15 @@ async fn fixture_settings(
             if v["code"]!="zyxwvutsrqponmlk" {return StatusCode::NOT_FOUND.into_response()}
             tokio::time::sleep(std::time::Duration::from_millis(70)).await;
             login("one","1").into_response()
+        }))
+        .route("/v1/nexbot/account/link/start",post(|Extension(c):Stats,Json(v):Json<Value>|async move{
+            if v["password"]=="unavailable" {return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            let ticket=if c.links.fetch_add(1,SeqCst)==0 {"t"} else {"u"};
+            Json(json!({"ticket":ticket.repeat(43),"expiresAt":now()+60000})).into_response()
+        }))
+        .route("/v1/nexbot/account/link/confirm",post(|Json(v):Json<Value>|async move{
+            if v["ticket"]=="t".repeat(43) {return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            Json(json!({"status":"linked"})).into_response()
         }))
         .layer(Extension(counters))
         .route(

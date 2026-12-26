@@ -208,14 +208,23 @@ impl Gateway {
         claim: Option<(&PendingLogin, i64)>,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let (id, value) = self
+        let (id, value, fence) = self
             .send_interactive(kind, reference, call, claim, work)
             .await?;
         // A provider acknowledgement is an audit record only. It is never
         // consulted to skip business processing on a later login.
-        let mut tx = self.write(call).await?;
-        tx.finish_identity_effect(&id, "done").await?;
-        tx.commit().await?;
+        self.store
+            .register_result(
+                &self.ctx,
+                &fence,
+                &InteractiveReceipt {
+                    id: &id,
+                    kind,
+                    state: "done",
+                    ticket: None,
+                },
+            )
+            .await?;
         Ok(value)
     }
     async fn send_interactive<T>(
@@ -225,9 +234,10 @@ impl Gateway {
         call: &Call,
         claim: Option<(&PendingLogin, i64)>,
         work: impl Future<Output = Result<T>>,
-    ) -> Result<(String, T)> {
+    ) -> Result<(String, T, core_domain::access::WriteFence)> {
         let id = Uuid::new_v4().to_string();
         let mut tx = self.write(call).await?;
+        let fence = tx.fence().clone();
         if let Some((p, max)) = claim {
             tx.claim_login(p, max).await?;
         }
@@ -241,7 +251,7 @@ impl Gateway {
             return Err(e);
         }
         let failure = match work.await {
-            Ok(value) => return Ok((id, value)),
+            Ok(value) => return Ok((id, value, fence)),
             Err(e) => e,
         };
         if matches!(
@@ -260,9 +270,18 @@ impl Gateway {
             } => "failed",
             _ => "unknown",
         };
-        let mut tx = self.write(call).await?;
-        tx.finish_identity_effect(&id, state).await?;
-        tx.commit().await?;
+        self.store
+            .register_result(
+                &self.ctx,
+                &fence,
+                &InteractiveReceipt {
+                    id: &id,
+                    kind,
+                    state,
+                    ticket: None,
+                },
+            )
+            .await?;
         Err(failure)
     }
 }

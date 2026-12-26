@@ -1,6 +1,6 @@
 use super::*;
 
-async fn logout(f: &Fixture) {
+pub(super) async fn logout(f: &Fixture) {
     run(
         &f.public,
         req("/api/auth/logout", "synthetic", Some(json!({}))),
