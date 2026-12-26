@@ -23,7 +23,7 @@ impl PgWrite {
         if !matches!(call.name, "todo.save" | "todo.delete") {
             return Err(invalid("未知的待办能力"));
         }
-        self.todo_lock().await?;
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let prior: Option<(String, String)> = sqlx::query_as(
             "SELECT argument_hash,todo_id FROM app.todo_tool_receipts WHERE wid=$1 AND call_id=$2",

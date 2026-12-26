@@ -269,7 +269,7 @@ impl PgWrite {
         );
         Ok(Some(Attempt { part: p, attempt }))
     }
-    async fn record_delivery(&mut self, p: &Part, mid: &str) -> Result<()> {
+    async fn record_feishu_delivery(&mut self, p: &Part, mid: &str) -> Result<()> {
         if mid.is_empty() {
             return Err(CoreError::Invalid);
         }
@@ -370,7 +370,7 @@ impl PgWrite {
         if outcome.state == "sent"
             && let Some(mid) = &outcome.message_id
         {
-            return self.record_delivery(p, mid).await;
+            return self.record_feishu_delivery(p, mid).await;
         }
         let state = match outcome.state.as_str() {
             "failed" => "failed",
@@ -450,7 +450,7 @@ impl PgWrite {
             if p.part > 0 && p.root_id.is_none() {
                 return Err(error("首段尚未确认送达，无法核验后续分段话题"));
             }
-            self.record_delivery(&p, mid).await?;
+            self.record_feishu_delivery(&p, mid).await?;
             "sent"
         } else {
             if !self.feishu_send_allowed(&p).await? {
@@ -515,7 +515,7 @@ impl PgWrite {
         }
         let action = if o.state == "sent" {
             let mid = o.message_id.as_deref().ok_or(CoreError::Invalid)?;
-            self.record_delivery(p, mid).await?;
+            self.record_feishu_delivery(p, mid).await?;
             "delivered"
         } else {
             exec!(

@@ -494,6 +494,7 @@ async fn external_ticket_retirement_and_withdrawal() {
         tx.drain_groups(&svc, false).await.expect("enqueue");
         tx.commit().await.expect("commit");
         let mut tx = store.write(&ctx, &fence).await.expect("tx");
+        tx.lock_workflow().await.expect("claim and relay");
         let mut due = tx.claim_due("groups.external", 5).await.expect("claim");
         assert_eq!(due.len(), 1);
         let a = due.remove(0);

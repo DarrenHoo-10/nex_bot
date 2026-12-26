@@ -129,7 +129,7 @@ impl<M: Send> PgTx<M> {
     pub async fn vault_masks(&mut self, key: &VaultKey) -> Result<vault::Masks> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT v.id,s.ciphertext FROM app.vault_items v JOIN app.secrets s
-            ON s.wid=v.wid AND s.id=v.secret_ref WHERE v.wid=$1",
+            ON s.wid=v.wid AND s.id=v.secret_ref WHERE v.wid=$1 AND v.deleted_at IS NULL",
         )
         .bind(self.context().wid())
         .fetch_all(self.connection())
@@ -171,12 +171,7 @@ pub enum Edit {
 impl PgWrite {
     // Serialize count, duplicate scene, ticket and version checks for this small personal vault.
     async fn vault_lock(&mut self) -> Result<i64> {
-        let wid = self.context().wid();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('vault:'||$1::uuid::text,0))")
-            .bind(wid)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+        self.lock_workflow().await?;
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
@@ -396,5 +391,5 @@ impl PgWrite {
     }
 }
 pub use requests::{CardLookup, Decision};
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests;

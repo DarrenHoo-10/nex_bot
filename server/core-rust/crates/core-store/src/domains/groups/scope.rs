@@ -40,6 +40,7 @@ impl PgWrite {
         })
     }
     pub async fn bind_group_session(&mut self, session: &str, group: &str) -> Result<()> {
+        self.lock_workflow().await?;
         trusted(self.context())?;
         sqlx::query("INSERT INTO app.group_cli_sessions VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(self.context().wid())
@@ -58,7 +59,7 @@ impl PgWrite {
         input: &Value,
     ) -> Result<ToolPermission> {
         trusted(self.context())?;
-        self.group_lock().await?;
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let origin = self.group_origin(port, task).await?;
         let key = input["key"].as_str().unwrap_or("");
@@ -189,7 +190,7 @@ impl PgWrite {
             Principal::Job(_) => {}
             _ => return Err(CoreError::Forbidden),
         }
-        self.group_lock().await?;
+        self.lock_workflow().await?;
         if !svc.port.bot(self, bot).await?.external {
             return Err(error(403, "外部 Bot 不存在"));
         }

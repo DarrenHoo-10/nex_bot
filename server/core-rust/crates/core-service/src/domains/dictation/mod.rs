@@ -1,6 +1,6 @@
 pub mod doubao;
 pub mod google;
-use crate::http::{self, ApiError, AppState, Required, Route, StreamContext, Timeout, jobs};
+use crate::http::{ApiError, AppState, Required, Route, StreamContext, Timeout, jobs};
 use axum::{
     extract::{
         State,
@@ -105,26 +105,38 @@ async fn open(
     if login.expires_at <= now_ms() || login.revoked.is_cancelled() {
         return Err(CoreError::Unauthorized.into());
     }
-    Ok(http::websocket(
-        upgrade.max_message_size(FRAME_LIMIT),
-        stream,
-        move |socket| {
-            Box::pin(async move {
-                if permit.activate().is_err() {
-                    return;
-                }
-                let mut utterance = Utterance {
-                    app,
-                    ctx,
-                    fence,
-                    attempt: None,
-                };
-                let result = utterance.run(socket, &service, &login, &permit).await;
-                drop(permit);
-                let _ = utterance.record(result).await;
-            })
-        },
-    ))
+    Ok(upgrade
+        .max_message_size(FRAME_LIMIT)
+        .on_upgrade(move |mut socket| async move {
+            if permit.activate().is_err() {
+                let _ = timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+                return;
+            }
+            let mut utterance = Utterance {
+                app,
+                ctx,
+                fence,
+                attempt: None,
+            };
+            // Cancellation stops audio immediately. Keep the HTTP drain guard
+            // until the last attempt has been recorded, even during shutdown.
+            let result = tokio::select! {
+                biased;
+                ()=stream.cancelled()=>false,
+                result=utterance.run(&mut socket,&service,&login,&permit)=>result,
+            };
+            drop(permit);
+            // Neither a stalled peer nor a busy database should delay the other.
+            let (_, recorded) = tokio::join!(
+                timeout(Duration::from_secs(1), socket.send(Message::Close(None))),
+                timeout(Duration::from_secs(5), utterance.record(result))
+            );
+            if !matches!(recorded, Ok(Ok(()))) {
+                // Lease recovery will quarantine a sending attempt. Never retry PCM.
+                eprintln!("WARN: dictation receipt deferred to recovery");
+            }
+            drop(stream);
+        }))
 }
 struct Utterance {
     app: AppState,
@@ -160,8 +172,10 @@ impl Utterance {
         tx.commit().await?;
         let mut tx = store.write(&self.ctx, &self.fence).await?;
         tx.sending_for(&attempt, Duration::from_secs(350)).await?;
-        tx.commit().await?;
+        // A disconnect can race the acknowledgement of COMMIT. Keep the
+        // attempt first so cleanup can still fence a committed sender.
         self.attempt = Some(attempt);
+        tx.commit().await?;
         store.validate(&self.ctx, &self.fence).await
     }
     async fn record(self, finalized: bool) -> Result<()> {
