@@ -327,6 +327,11 @@ impl PgWrite {
                 {
                     return Err(CoreError::Conflict);
                 }
+                exec!(
+                    self,
+                    "UPDATE app.memory_erasure_progress SET phase='stop',cursor_key='',rescan_hooks=false WHERE rule_id=$1 AND (phase='verify' OR rescan_hooks)",
+                    key
+                );
             }
             self.notify_on_commit("memory.due");
             return Ok(());

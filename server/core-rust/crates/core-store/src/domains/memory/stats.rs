@@ -88,7 +88,7 @@ impl PgRead {
         summary["organizers"] = json!(organizers);
         summary["pendingForget"] = val!(
             self,
-            "SELECT coalesce(jsonb_agg(jsonb_build_object('id',f.id,'attempts',coalesce(r.attempts,0),'paused',coalesce(r.attempts>=8,false)) ORDER BY f.created_at,f.id),'[]') FROM app.memory_forget_rules f LEFT JOIN app.memory_forget_retry r ON f.id=r.rule_id WHERE f.status<>'completed'"
+            "SELECT coalesce(jsonb_agg(jsonb_build_object('id',f.id,'status',f.status,'phase',coalesce(p.phase,CASE WHEN EXISTS(SELECT FROM app.memory_journal_intents j WHERE j.wid=f.wid AND j.rule_id=f.id) THEN 'journal' ELSE 'queued' END),'processed',coalesce(p.processed,0),'pages',coalesce(p.pages,0),'attempts',coalesce(r.attempts,0),'paused',coalesce(r.attempts>=8,false),'lastFailure',r.last_failure,'nextAttempt',CASE WHEN r.attempts<8 THEN r.due END) ORDER BY f.created_at,f.id),'[]') FROM app.memory_forget_rules f LEFT JOIN app.memory_erasure_progress p ON p.wid=f.wid AND p.rule_id=f.id LEFT JOIN app.memory_forget_retry r ON r.wid=f.wid AND f.id=r.rule_id WHERE f.status<>'completed'"
         );
         Ok(summary)
     }

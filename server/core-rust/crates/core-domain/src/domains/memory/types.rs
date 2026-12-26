@@ -275,9 +275,35 @@ pub struct Work {
     pub settings: Value,
 }
 
-/// Commit is allowed only after every implicated domain has scrubbed its
-/// rows in this transaction. Unwired adapters must return MissingService.
+/// Resume token belongs to the provider. It must identify a stable position
+/// within this rule and stage, never a user-visible title or body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ForgetStage {
+    RoutineReceipts,
+    JobReceipts,
+    Related,
+}
+pub struct ForgetPage<'a> {
+    pub rule_id: &'a str,
+    pub stage: ForgetStage,
+    pub plan: &'a ForgetPlan,
+    pub after: &'a str,
+    pub limit: usize,
+}
+pub struct ForgetBatch {
+    pub affected: usize,
+    pub next: Option<String>,
+}
+/// No network I/O. A page and its continuation commit atomically. Verification
+/// must only probe for remaining work and must not launch cleanup itself.
 pub trait ForgetHooks<W>: Send + Sync {
+    fn redact_page<'a>(&'a self, tx: &'a mut W, page: ForgetPage<'a>) -> Reply<'a, ForgetBatch>;
+    fn verify_forget<'a>(
+        &'a self,
+        tx: &'a mut W,
+        rule_id: &'a str,
+        plan: &'a ForgetPlan,
+    ) -> Reply<'a, bool>;
     fn redact_routine_receipts<'a>(
         &'a self,
         tx: &'a mut W,

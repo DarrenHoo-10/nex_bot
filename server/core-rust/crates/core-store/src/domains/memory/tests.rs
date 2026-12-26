@@ -186,10 +186,19 @@ async fn journal_and_causal_closure() {
     for _ in 0..8{tx.defer_forget("j").await.unwrap();}
     sqlx::query("UPDATE app.memory_forget_retry SET due=0").execute(tx.connection()).await.unwrap();
     assert!(tx.pending_forget().await.unwrap().is_empty());
+    tx.commit().await.unwrap();
+    let mut read=store.read(&ctx).await.unwrap();
+    let stats=read.memory_statistics("fixture",None,1,&core_domain::zone::Zone::parse("UTC").unwrap()).await.unwrap();
+    assert_eq!(stats["pendingForget"][0]["attempts"],8);
+    assert_eq!(stats["pendingForget"][0]["phase"],"queued");
+    assert_eq!(stats["pendingForget"][0]["paused"],true);
+    assert!(stats["pendingForget"][0]["lastFailure"].is_number());
+    drop(read);
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
     tx.save_memory_settings("fixture",&json!({"retryForgetId":"j"})).await.unwrap();
     assert_eq!(tx.pending_forget().await.unwrap(),["j"]);
-    tx.apply_forget("fixture","j",None,Some(&FixtureCleanup)).await.unwrap();
     tx.commit().await.unwrap();
+    complete_rule(&store,&ctx,&fence,"j").await;
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     tx.import_forget_journal(&cipher,&encrypted).await.unwrap();
     assert!(tx.pending_forget().await.unwrap().is_empty());
@@ -519,8 +528,60 @@ async fn bot_preview_revision_tracks_memory_writes_once_per_bot() {
     }).await;
 }
 
+// A small plan may still yield on a busy test machine. Assert the
+// checkpoint for each transaction and require a real terminal result.
+async fn complete_rule(
+    store: &crate::postgres::PgStore,
+    ctx: &core_domain::access::WorkspaceContext,
+    fence: &core_domain::access::WriteFence,
+    id: &str,
+) {
+    for page in 1..=12 {
+        let mut tx = store.write(ctx, fence).await.unwrap();
+        let state = tx
+            .apply_forget("fixture", id, None, Some(&FixtureCleanup))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        if state["status"] == "completed" {
+            return;
+        }
+        assert_eq!(state["status"], "cleaning");
+        assert_eq!(state["pages"], page);
+    }
+    panic!("small rule did not converge");
+}
+
 struct FixtureCleanup;
 impl ForgetHooks<PgWrite> for FixtureCleanup {
+    fn redact_page<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        page: ForgetPage<'a>,
+    ) -> Reply<'a, ForgetBatch> {
+        Box::pin(async move {
+            match page.stage {
+                ForgetStage::RoutineReceipts => {
+                    self.redact_routine_receipts(tx, &page.plan.tasks).await?
+                }
+                ForgetStage::JobReceipts => self.redact_job_receipts(tx, &page.plan.tasks).await?,
+                ForgetStage::Related => self.redact_related(tx, page.plan).await?,
+            }
+            Ok(ForgetBatch {
+                affected: 0,
+                next: None,
+            })
+        })
+    }
+    fn verify_forget<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a ForgetPlan,
+    ) -> Reply<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
     fn redact_routine_receipts<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -1027,18 +1088,19 @@ async fn legacy_book_mask_falls_back_only_when_match_list_is_missing() {
         for old in [false,true] {
             let mut plan=json!({"documents":[],"messages":[],"tasks":[],"bots":[],"kbBooks":["book"],"selectorHash":"s","revision":"r"});
             if !old {plan["matchedKbBooks"]=json!([]);}
-            let encrypted=cipher.encrypt_json(&json!([{"id":"legacy","plan":plan}])).unwrap();
+            let id=if old {"legacy"}else{"explicit-empty"};
+            let encrypted=cipher.encrypt_json(&json!([{"id":id,"plan":plan}])).unwrap();
             let mut tx=store.write(&ctx,&fence).await.unwrap();
             tx.import_forget_journal(&cipher,&encrypted).await.unwrap();
             let masked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.memory_blocked WHERE kind='matchedKbBooks' AND id='book')")
                 .fetch_one(tx.connection()).await.unwrap();
             assert_eq!(masked,old);
-            tx.apply_forget("fixture","legacy",None,Some(&FixtureCleanup)).await.unwrap();
+            tx.commit().await.unwrap();
+            complete_rule(&store,&ctx,&fence,id).await;
+            let mut tx=store.read(&ctx).await.unwrap();
             let state:(String,String)=sqlx::query_as("SELECT status,title FROM app.kb_books WHERE id='book'").fetch_one(tx.connection()).await.unwrap();
             assert_eq!(state.0,"active");
             assert_eq!(state.1,if old {"[已遗忘]"}else{"书名"});
-            // Roll back to test the same live page with the other journal shape.
-            drop(tx);
         }
     }).await;
 }
@@ -1064,8 +1126,8 @@ async fn metadata_forget_keeps_live_pages_and_index_during_and_after_replay() {
         assert_eq!(rows[0].id,"doc");
         assert_eq!(read.agent_rows(&AgentScope{owner:"fixture",only:false,others:true,project:None},None,false).await.unwrap()[0][0].extra["bookSlug"],Value::Null);
         drop(read);
-        let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.apply_forget("fixture","q",None,Some(&FixtureCleanup)).await.unwrap();
+        complete_rule(&store,&ctx,&fence,"q").await;
+        let mut tx=store.read(&ctx).await.unwrap();
         let books:Vec<(String,String,String,Option<String>)>=sqlx::query_as("SELECT status,title,description,index_document_id FROM app.kb_books ORDER BY id").fetch_all(tx.connection()).await.unwrap();
         assert_eq!(books[0],("active".into(),"[已遗忘]".into(),"".into(),Some("doc".into())));
         assert_eq!(books[1].0,"deleted");
@@ -1088,7 +1150,9 @@ async fn erase_bot_notes_editor_history_and_taskless_handover() {
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let p=ForgetPlan{bots:vec!["a".into()],messages:vec!["msg".into()],tasks:vec!["edit".into()],..Default::default()};
         tx.queue_forget(&JournalEntry{id:"q".into(),plan:p}).await.unwrap();
-        tx.apply_forget("fixture","q",None,Some(&FixtureCleanup)).await.unwrap();
+        tx.commit().await.unwrap();
+        complete_rule(&store,&ctx,&fence,"q").await;
+        let mut tx=store.read(&ctx).await.unwrap();
         for table in ["conversation_note_items","conversation_note_item_history","conversation_handovers"]{
             let remaining:Vec<String>=sqlx::query_scalar(&format!("SELECT conversation_id FROM app.{table}")).fetch_all(tx.connection()).await.unwrap();
             assert_eq!(remaining,["z"],"{table}");
