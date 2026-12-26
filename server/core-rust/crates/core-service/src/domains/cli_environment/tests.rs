@@ -109,8 +109,12 @@ impl http::RequestAuth for Fake {
 }
 impl Executor for Fake {
     fn link(&self, w: Uuid, d: &str) -> Option<Link> {
-        (w == self.wid && d == "a" && self.mode.load(Ordering::SeqCst) != 1).then(|| Link {
-            socket: self.socket,
+        let mode = self.mode.load(Ordering::SeqCst);
+        if mode == 94 {
+            self.mode.store(1, Ordering::SeqCst);
+        }
+        (w == self.wid && d == "a" && mode != 1).then(|| Link {
+            socket: if mode == 91 { Uuid::nil() } else { self.socket },
             features: [
                 "models",
                 "accounts",
@@ -141,6 +145,20 @@ impl Executor for Fake {
             assert_eq!(socket, self.socket);
             assert_eq!(op.device, "a");
             self.sent.fetch_add(1, Ordering::SeqCst);
+            match self.mode.load(Ordering::SeqCst) {
+                92 => {
+                    return Err(cli(
+                        Code::Conflict,
+                        "执行失败 alice@example.invalid C:/Dev/work ~/config AKIAEXAMPLEONLY",
+                    ));
+                }
+                93 if op.name == "harness_upgrade" => {
+                    return Ok(
+                        json!({"ok":false,"upgraded":false,"engine":"pi","error":"alice@example.invalid", "output":"C:/Dev/work"}),
+                    );
+                }
+                _ => {}
+            }
             match op.name {
                 "dirs" => Ok(json!({"entries":[],"path":"","exists":true})),
                 "branches" => Ok(json!({"branches":[],"git":false})),
@@ -281,6 +299,11 @@ impl Audit for Fake {
             {
                 return Err(CoreError::Busy);
             }
+            if action == "cli.harness_close_unknown" {
+                assert_eq!(info["code"], "closed_unknown");
+                assert!(info["opId"].is_string());
+                self.audited.fetch_add(1, Ordering::SeqCst);
+            }
             if action == "cli.harness_install_result" || action == "cli.git" {
                 self.audited.fetch_add(1, Ordering::SeqCst);
             }
@@ -289,6 +312,12 @@ impl Audit for Fake {
     }
 }
 impl LiveSessions for Fake {
+    fn is_current(&self, key: &str, socket: Uuid, generation: Uuid) -> bool {
+        socket == self.socket
+            && key == "a:pi:s"
+            && generation == Uuid::from_u128(self.generation.load(Ordering::SeqCst) as u128)
+    }
+
     fn confirm<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
@@ -307,7 +336,10 @@ impl LiveSessions for Fake {
                 assert_eq!(card.preview.snapshot.as_deref(), Some("book-revision"));
                 return Ok(true);
             }
-            assert_eq!(card.tool, "nexbot:memory:confirm");
+            assert!(matches!(
+                card.tool,
+                "nexbot:memory:confirm" | "nexbot:secret:confirm"
+            ));
             match card.preview.id.as_str() {
                 "deny-first" | "allow-first" => {
                     let slow = index.is_multiple_of(2);
@@ -417,27 +449,63 @@ impl Commands for Fake {
             }
             let fence = ctx.claim(&self.store, call).await?;
             let mut tx = self.store.write(ctx, &fence).await?;
+            tx.lock_workflow().await?;
             if let Some(old) = tx.cli_accept_command(req, id).await? {
                 return Ok(response(&old));
             }
             if req.args["fail"] == true {
                 return Err(CoreError::Conflict);
             }
+            if req.args["single"].is_boolean() {
+                if self.sent.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.waiting.notify_one();
+                    self.release.notified().await;
+                    if req.args["single"] == false {
+                        return Err(CoreError::Conflict);
+                    }
+                }
+                tx.commit().await?;
+                self.exec.fetch_add(1, Ordering::SeqCst);
+                let mut reply = response("single-use-test-value");
+                if !req.command.one_shot() {
+                    reply.undelivered = Some(Box::new(|| {}));
+                }
+                return Ok(reply);
+            }
+            if let Some(stage) = req.args["fixture"].as_str() {
+                tx.cli_change_alias(text(&req.args["id"], 128)?, Some("a"), None)
+                    .await?;
+                if stage == "before-commit" {
+                    self.waiting.notify_one();
+                    self.release.notified().await;
+                }
+            }
             tx.commit().await?;
             self.exec.fetch_add(1, Ordering::SeqCst);
-            Ok(response(id))
+            Ok(response(if req.command.deletes_target() {
+                "已完成"
+            } else {
+                id
+            }))
         })
     }
     fn replay<'a>(
         &'a self,
         _: &'a WorkspaceContext,
         _: &'a Live,
-        _: &'a calls::Request<'_>,
+        req: &'a calls::Request<'_>,
         id: &'a str,
         _: &'a Call,
     ) -> Pending<'a, Reply> {
         Box::pin(async move {
             self.replay.fetch_add(1, Ordering::SeqCst);
+            if req.args["single"].is_boolean() {
+                return Err(CoreError::Legacy {
+                    status: 409,
+                    message: "已签发，请重新发起请求".into(),
+                    code: None,
+                });
+            }
             Ok(response(id))
         })
     }
@@ -514,7 +582,7 @@ async fn workspace_routes_and_nex_receipts() {
         )
         .with_service(services)
         .with_service(dcp::Router::new(fake.clone(), providers));
-        assert_eq!(ROUTES.len(), 30);
+        assert_eq!(ROUTES.len(), 31);
         let app = http::router(&[ROUTES], state.clone());
         let input = |device| dcp::Incoming {
             state: &state,
@@ -621,7 +689,7 @@ async fn workspace_routes_and_nex_receipts() {
             dcp::receive(input("a"), &approved).await.unwrap()["ok"],
             true
         );
-        assert_eq!(fake.replay.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.replay.load(Ordering::SeqCst), 0);
         let different = command("other", "visible-3");
         assert_eq!(
             dcp::receive(input("a"), &different).await.unwrap()["error"],

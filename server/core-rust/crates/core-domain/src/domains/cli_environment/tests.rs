@@ -508,3 +508,28 @@ fn optional_probe_and_protocol_limits() {
         1000
     );
 }
+
+#[test]
+fn upgrade_diagnostics_never_include_device_strings() {
+    for detail in [
+        "alice@example.invalid",
+        "~/hidden/config",
+        "C:/Dev/worker/config",
+        "/Library/Application Support/Example",
+        r"\\server\share\details",
+        "eyJhbGciOiJub25lIn0.eyJ1c2VyIjoidGVzdCJ9.demo",
+        "shortKey123",
+        "AIzaExampleOnly",
+        "AKIAEXAMPLEONLY",
+        "glpat-test",
+        "xai-test",
+    ] {
+        for ok in [true, false] {
+            let raw = json!({"engine":"pi","ok":ok,"upgraded":false,"error":format!("升级异常 {detail}"),"output":detail});
+            let result = replies::result("a", "harness_upgrade", Some("pi"), &raw).unwrap();
+            assert_eq!(result.get("error").is_some(), !ok);
+            assert!(result.get("output").is_none());
+            assert!(!result.to_string().contains(detail));
+        }
+    }
+}

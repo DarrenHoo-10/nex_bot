@@ -67,6 +67,7 @@ pub const ROUTES: &[Route] = &[
     route!("branches", get),
     route!("dirs", get),
     route!("harnesses/install", post, write, Long),
+    route!("harnesses/close", post),
     route!("harnesses/status", post, read_post, Normal).authenticate_only(),
     route!("harnesses/upgrade", post, write, Long),
     route!("models", get),
@@ -144,6 +145,39 @@ async fn handle(
     let route = path.as_str().trim_start_matches("/api/cli-agents/");
     let body = match route {
         "accounts" => req.accounts(device(&v["deviceId"])?).await?,
+        "harnesses/status" => {
+            let dev = device(&v["deviceId"])?;
+            let status = req.send(route, v).await;
+            let pending = state
+                .store()?
+                .read(ctx)
+                .await?
+                .cli_pending_harnesses(dev)
+                .await?;
+            let mut body = match status {
+                Ok(body) => body,
+                Err(CoreError::Cli {
+                    code: Code::DeviceOffline | Code::Busy | Code::Unknown | Code::CliMissing,
+                    ..
+                }) if !pending.is_empty() => json!({"harnesses":[],"unavailable":true}),
+                Err(e) => return Err(e.into()),
+            };
+            if !pending.is_empty() {
+                body["pendingOperations"] = Value::Array(pending);
+            }
+            body
+        }
+        "harnesses/close" => {
+            check(v["confirm"] == true)?;
+            let dev = device(&v["deviceId"])?;
+            let engine = engine(&v["engine"])?;
+            let source = Uuid::parse_str(text(&v["opId"], 36)?).map_err(|_| invalid())?;
+            let mut tx = state.store()?.write(ctx, req.write_fence()?).await?;
+            tx.cli_close_harness(dev, engine, source, actor, req.svc.audit.as_ref())
+                .await?;
+            tx.commit().await?;
+            json!({"ok":true,"opId":source,"state":"closed_unknown"})
+        }
         "auth/flow" => {
             req.flow(device(&v["deviceId"])?, text(&v["flowId"], 128)?)
                 .await?
