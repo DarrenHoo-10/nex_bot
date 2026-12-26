@@ -1,3 +1,4 @@
+import { reason } from "./failure.ts";
 import { Pipe } from "./protocol.ts";
 import { Bridge } from "./bridge.ts";
 import { cancel, run, steer } from "./engine.ts";
@@ -32,8 +33,8 @@ pipe.onStart = (start, snapshot) => {
   void loaded.then(async active => {
     if (active) await run(bridge);
     exit(0);
-  }).catch(() => {
-    try { pipe.fail("model_unavailable"); } finally { exit(1); }
+  }).catch(error => {
+    try { pipe.fail(reason(error)); } finally { exit(1); }
   });
 };
 void pipe.listen("pi").then(() => exit(0), fail);

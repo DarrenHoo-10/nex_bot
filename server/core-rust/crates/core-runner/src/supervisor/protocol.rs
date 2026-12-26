@@ -1,19 +1,77 @@
-use super::checkpoint::Assembly;
+use super::checkpoint::{Assembly, part_size};
 use FailureCode::{InvalidFrame, SequenceGap};
-use core_domain::ports::{RunCommand, RunEvent, RunOutcome, RunSpec};
-use core_domain::session::v1::Event;
+use core_domain::{
+    ports::{RunCommand, RunEvent, RunOutcome, RunSpec},
+    session::v1::{Event, Snapshot, VERSION as SCHEMA},
+};
 use core_wire::runner::v1::*;
 use std::collections::{HashMap, HashSet};
 
 enum Reply {
     Tool(String),
-    Media,
+    Media(u64, u32),
     Permit(Purpose),
     Context,
     Activation,
     Ack,
-    Commit(String, u64),
+    Commit(Box<Delta>),
     Finish,
+}
+
+// Only a matching Ack makes these changes visible. Concurrent tool responses
+// never get overwritten by a stale clone of the whole protocol state.
+struct Delta {
+    id: String,
+    through: u64,
+    head: String,
+    consumed: Vec<String>,
+    progress: u64,
+    events: HashSet<String>,
+    proposals: HashMap<String, (String, ToolCall)>,
+    results: HashSet<String>,
+}
+
+#[derive(Default)]
+pub struct Ids {
+    events: HashSet<String>,
+    calls: HashSet<String>,
+    inputs: HashMap<String, (u64, String)>,
+}
+impl Ids {
+    pub fn history(snapshot: &Snapshot) -> Self {
+        let mut ids = Self::default();
+        for record in &snapshot.events {
+            ids.events.insert(record.event_id.clone());
+            ids.calls
+                .extend(record.event.calls().map(|c| c.call_id.clone()));
+            match &record.event {
+                Event::Redaction { event_ids, .. } => ids.events.extend(event_ids.iter().cloned()),
+                Event::ToolResult(result) => {
+                    ids.calls.insert(result.call_id.clone());
+                }
+                _ => (),
+            }
+        }
+        ids
+    }
+    fn add(&mut self, input: &Input) -> Result<(), FailureCode> {
+        let identity = (input.seq, input.request_hash.clone());
+        if input.event_id.is_empty() || input.request_hash.is_empty() {
+            return Err(InvalidFrame);
+        }
+        if let Some(existing) = self.inputs.get(&input.event_id) {
+            return if *existing == identity {
+                Ok(())
+            } else {
+                Err(InvalidFrame)
+            };
+        }
+        if self.events.contains(&input.event_id) {
+            return Err(InvalidFrame);
+        }
+        self.inputs.insert(input.event_id.clone(), identity);
+        Ok(())
+    }
 }
 
 pub struct Protocol {
@@ -26,23 +84,51 @@ pub struct Protocol {
     maintain: bool,
     model: String,
     max_tokens: u32,
+    tools: HashSet<String>,
     invocation: Option<(String, Purpose)>,
     pending: HashMap<String, (u64, Reply)>,
     effects: HashMap<String, PendingState>,
     proposals: HashMap<String, (String, ToolCall)>,
-    seen: HashSet<String>,
+    delivered: HashMap<String, ToolResult>,
+    ids: Ids,
     consumed: Vec<String>,
     progress_length: u64,
     unknown: bool,
     finishing: bool,
     pub completed: bool,
     assembly: Assembly,
+    pub limit: usize,
 }
-
 impl Protocol {
-    pub fn new(spec: &RunSpec) -> Self {
+    pub fn new(spec: &RunSpec, mut ids: Ids) -> Result<Self, FailureCode> {
         let cp = &spec.history.checkpoint;
-        Self {
+        for event in &spec.history.events {
+            if let Event::Input {
+                input_seq,
+                request_hash,
+                ..
+            } = &event.event
+            {
+                ids.inputs
+                    .insert(event.event_id.clone(), (*input_seq, request_hash.clone()));
+            }
+        }
+        for input in &spec.start.inputs {
+            ids.add(input)?;
+        }
+        let tools: HashSet<_> = spec.start.tools.iter().map(|t| t.name.clone()).collect();
+        if tools.len() != spec.start.tools.len()
+            || tools.contains("")
+            || cp.pending_call_ids.len() != spec.pending_calls.len()
+            || cp
+                .pending_call_ids
+                .iter()
+                .any(|id| !spec.pending_calls.contains_key(id))
+            || (spec.start.mode == Mode::Maintain && !spec.pending_calls.is_empty())
+        {
+            return Err(InvalidFrame);
+        }
+        Ok(Self {
             conversation: cp.conversation_id.clone(),
             branch: cp.branch_id.clone(),
             privacy_epoch: cp.privacy_epoch,
@@ -52,49 +138,165 @@ impl Protocol {
             maintain: spec.start.mode == Mode::Maintain,
             model: spec.start.model.clone(),
             max_tokens: spec.start.max_output_tokens,
+            tools,
             invocation: None,
             pending: HashMap::new(),
-            effects: cp
-                .pending_call_ids
-                .iter()
-                .map(|id| (id.clone(), PendingState::Executing))
-                .collect(),
+            effects: spec.pending_calls.clone(),
             proposals: HashMap::new(),
-            seen: cp
-                .pending_call_ids
-                .iter()
-                .cloned()
-                .chain(
-                    spec.history
-                        .events
-                        .iter()
-                        .filter_map(|record| match &record.event {
-                            Event::ToolResult(result) => Some(result.call_id.clone()),
-                            _ => None,
-                        }),
-                )
-                .collect(),
+            delivered: HashMap::new(),
+            ids,
             consumed: spec.history.consumed_input_ids.clone(),
             progress_length: spec.history.progress_length,
             unknown: false,
             finishing: false,
             completed: false,
             assembly: Assembly::default(),
-        }
+            limit: MAX_FRAME_BYTES,
+        })
     }
 
-    fn register(&mut self, entry: &str, call: &ToolCall) -> Result<(), FailureCode> {
-        if self.maintain || call.call_id.is_empty() || !self.seen.insert(call.call_id.clone()) {
+    fn validate(&self, id: String, s: &Snapshot) -> Result<Delta, FailureCode> {
+        let cp = &s.checkpoint;
+        if s.schema_version != SCHEMA
+            || cp.schema_version != SCHEMA
+            || s.anchor.is_some()
+            || cp.conversation_id != self.conversation
+            || cp.branch_id != self.branch
+            || cp.privacy_epoch != self.privacy_epoch
+            || cp.model != self.model
+            || (self.maintain
+                && (!s.consumed_input_ids.is_empty()
+                    || !s.applied_input_ids.is_empty()
+                    || s.progress_length != 0))
+        {
             return Err(InvalidFrame);
         }
-        self.proposals
-            .insert(call.call_id.clone(), (entry.to_owned(), call.clone()));
-        Ok(())
+        let mut d = Delta {
+            id,
+            through: self.through,
+            head: self.head.clone(),
+            consumed: s.consumed_input_ids.clone(),
+            progress: s.progress_length,
+            events: HashSet::new(),
+            proposals: HashMap::new(),
+            results: HashSet::new(),
+        };
+        let mut unresolved: HashSet<_> = self
+            .effects
+            .keys()
+            .chain(self.proposals.keys())
+            .chain(self.delivered.keys())
+            .cloned()
+            .collect();
+        for record in &s.events {
+            d.through = d.through.checked_add(1).ok_or(SequenceGap)?;
+            record.check(d.through).map_err(|_| SequenceGap)?;
+            let eid = &record.event_id;
+            if record.conversation_id != self.conversation
+                || record.parent_id.as_ref() != Some(&d.head)
+                || eid.is_empty()
+                || self.ids.events.contains(eid)
+                || !d.events.insert(eid.clone())
+                || (self.ids.inputs.contains_key(eid)
+                    && !matches!(record.event, Event::Input { .. }))
+            {
+                return Err(InvalidFrame);
+            }
+            match &record.event {
+                Event::Summary { content, .. } | Event::Excerpt { content, .. }
+                    if content.iter().all(|c| matches!(c, Content::Text { .. })) => {}
+                Event::Handover { keep_from, .. }
+                    if self.ids.events.contains(keep_from) || d.events.contains(keep_from) => {}
+                _ if self.maintain => return Err(InvalidFrame),
+                Event::Input {
+                    input_seq,
+                    request_hash,
+                    content,
+                    ..
+                } if self
+                    .ids
+                    .inputs
+                    .get(eid)
+                    .is_some_and(|(n, h)| n == input_seq && h == request_hash)
+                    && content
+                        .iter()
+                        .all(|c| matches!(c, Content::Text { .. } | Content::Media(_))) => {}
+                Event::Assistant { .. } | Event::ToolRequest(_) => {
+                    if let Event::Assistant { content } = &record.event
+                        && content.iter().any(|p| matches!(p, Content::ToolResult(_)))
+                    {
+                        return Err(InvalidFrame);
+                    }
+                    for call in record.event.calls() {
+                        if call.call_id.is_empty()
+                            || self.ids.calls.contains(&call.call_id)
+                            || !unresolved.insert(call.call_id.clone())
+                            || d.proposals
+                                .insert(call.call_id.clone(), (eid.clone(), call.clone()))
+                                .is_some()
+                        {
+                            return Err(InvalidFrame);
+                        }
+                    }
+                }
+                Event::ToolResult(result) => {
+                    let key = &result.call_id;
+                    let local = result.outcome == ToolOutcome::ValidationFailed
+                        && result.media.is_empty()
+                        && (d.proposals.contains_key(key) || self.proposals.contains_key(key));
+                    if (!local && self.delivered.get(key) != Some(result))
+                        || !unresolved.remove(key)
+                        || self.effects.contains_key(key)
+                        || !d.results.insert(key.clone())
+                    {
+                        return Err(InvalidFrame);
+                    }
+                }
+                _ => return Err(InvalidFrame),
+            }
+            d.head.clone_from(eid);
+        }
+        if d.through != cp.through || d.head != cp.branch_head {
+            return Err(SequenceGap);
+        }
+        if cp.pending_call_ids.len() != unresolved.len()
+            || cp.pending_call_ids.iter().any(|id| !unresolved.remove(id))
+            || s.applied_input_ids.iter().any(|id| {
+                !self.ids.inputs.contains_key(id)
+                    || !(self.ids.events.contains(id) || d.events.contains(id))
+            })
+            || s.consumed_input_ids
+                .iter()
+                .any(|id| !s.applied_input_ids.contains(id) || cp.pending_input_ids.contains(id))
+        {
+            return Err(InvalidFrame);
+        }
+        Ok(d)
+    }
+
+    fn commit(&mut self, d: Delta) {
+        self.base = d.id;
+        self.head = d.head;
+        self.through = d.through;
+        self.consumed = d.consumed;
+        self.progress_length = d.progress;
+        self.ids.events.extend(d.events);
+        self.ids.calls.extend(d.proposals.keys().cloned());
+        self.proposals.extend(d.proposals);
+        for key in d.results {
+            self.proposals.remove(&key);
+            self.delivered.remove(&key);
+        }
     }
 
     pub fn receive(&mut self, frame: Frame) -> Result<Option<RunEvent>, FailureCode> {
         if self.finishing
+            || self.unknown
             || (self.assembly.active() && !matches!(frame.message, Message::Checkpoint(_)))
+            || self
+                .pending
+                .values()
+                .any(|(_, r)| matches!(r, Reply::Commit(_)))
         {
             return Err(InvalidFrame);
         }
@@ -102,104 +304,46 @@ impl Protocol {
         let mut assembled = None;
         let reply = match &frame.message {
             Message::Checkpoint(chunk) => {
-                if chunk.base_id.as_deref() != Some(&self.base)
-                    || chunk.checkpoint_id == self.base
-                    || self
-                        .pending
-                        .values()
-                        .any(|(_, r)| matches!(r, Reply::Commit(..)))
+                if chunk.base_id.as_deref() != Some(&self.base) || chunk.checkpoint_id == self.base
                 {
                     return Err(SequenceGap);
                 }
-                let Some(snapshot) = self.assembly.append(key, chunk.clone())? else {
+                let Some(snapshot) =
+                    self.assembly
+                        .append(key, chunk.clone(), part_size(self.limit))?
+                else {
                     return Ok(None);
                 };
-                let cp = &snapshot.checkpoint;
-                if cp.conversation_id != self.conversation
-                    || cp.branch_id != self.branch
-                    || cp.privacy_epoch != self.privacy_epoch
-                {
-                    return Err(InvalidFrame);
-                }
-                let old_head = self.head.clone();
-                let mut parent = &old_head;
-                let mut seq = self.through;
-                for event in &snapshot.events {
-                    seq = seq.checked_add(1).ok_or(SequenceGap)?;
-                    event.check(seq).map_err(|_| SequenceGap)?;
-                    if event.conversation_id != self.conversation
-                        || event.parent_id.as_ref() != Some(parent)
-                        || event.event_id.is_empty()
-                        || event.event_id == *parent
-                    {
-                        return Err(InvalidFrame);
-                    }
-                    match &event.event {
-                        Event::ToolRequest(call) => self.register(&event.event_id, call)?,
-                        Event::Assistant { content } => {
-                            for item in content {
-                                if let Content::ToolRequest(call) = item {
-                                    self.register(&event.event_id, call)?;
-                                }
-                            }
-                        }
-                        Event::ToolResult(result) => {
-                            self.proposals.remove(&result.call_id);
-                        }
-                        Event::Input { .. } if !self.maintain => (),
-                        Event::Summary { .. } | Event::Handover { .. } => (),
-                        _ => return Err(InvalidFrame),
-                    }
-                    parent = &event.event_id;
-                }
-                if seq != cp.through || parent != &cp.branch_head {
-                    return Err(SequenceGap);
-                }
-                if snapshot.consumed_input_ids.iter().any(|id| {
-                    !snapshot.applied_input_ids.contains(id) || cp.pending_input_ids.contains(id)
-                }) {
-                    return Err(InvalidFrame);
-                }
-                self.consumed.clone_from(&snapshot.consumed_input_ids);
-                self.progress_length = snapshot.progress_length;
-                self.head.clone_from(&cp.branch_head);
+                let delta = self.validate(chunk.checkpoint_id.clone(), &snapshot)?;
                 assembled = Some(RunEvent::Checkpoint {
                     seq: frame.seq,
                     request_id: key.to_owned(),
                     id: chunk.checkpoint_id.clone(),
                     snapshot: Box::new(snapshot),
                 });
-                Reply::Commit(chunk.checkpoint_id.clone(), seq)
+                Reply::Commit(Box::new(delta))
             }
-            Message::ToolIntent {
-                entry_id, proposal, ..
-            } if !self.maintain => {
+            Message::ToolIntent { entry_id, proposal }
+                if !self.maintain && self.tools.contains(&proposal.name) =>
+            {
                 let (source, saved) = self
                     .proposals
                     .remove(&proposal.call_id)
                     .ok_or(InvalidFrame)?;
-                if *entry_id != source
-                    || proposal.name != saved.name
-                    || proposal.arguments != saved.arguments
-                    || proposal.provider_id != saved.provider_id
-                    || self
-                        .pending
-                        .values()
-                        .any(|(_, r)| matches!(r, Reply::Commit(..)))
-                {
+                if *entry_id != source || *proposal != saved {
                     return Err(InvalidFrame);
                 }
-                if self
-                    .effects
-                    .insert(proposal.call_id.clone(), PendingState::Executing)
-                    .is_some()
-                {
-                    return Err(InvalidFrame);
-                }
+                self.effects
+                    .insert(proposal.call_id.clone(), PendingState::Executing);
                 Reply::Tool(proposal.call_id.clone())
             }
             Message::ToolLookup { call_id }
-                if !self.maintain && self.effects.contains_key(call_id) =>
+                if !self.maintain
+                    && self.effects.contains_key(call_id)
+                    && !self
+                        .pending
+                        .values()
+                        .any(|(_, r)| matches!(r,Reply::Tool(id) if id==call_id)) =>
             {
                 Reply::Tool(call_id.clone())
             }
@@ -208,12 +352,33 @@ impl Protocol {
                 max_tokens,
                 purpose,
             } if *model == self.model
+                && *max_tokens > 0
                 && *max_tokens <= self.max_tokens
+                && self.invocation.is_none()
+                && self.effects.is_empty()
+                && self.proposals.is_empty()
+                && self.delivered.is_empty()
                 && (!self.maintain || *purpose == Purpose::Compact) =>
             {
                 Reply::Permit(*purpose)
             }
-            Message::MediaRead { limit, .. } if (1..=524288).contains(limit) => Reply::Media,
+            Message::MediaRead {
+                limit,
+                offset,
+                attachment_ref,
+            } if !attachment_ref.is_empty()
+                && *limit > 0
+                && *limit as usize <= part_size(self.limit)
+                && *offset <= 32 * 1024 * 1024
+                && self
+                    .pending
+                    .values()
+                    .filter(|(_, r)| matches!(r, Reply::Media(..)))
+                    .count()
+                    < 4 =>
+            {
+                Reply::Media(*offset, *limit)
+            }
             Message::HandoverContext { .. } => Reply::Context,
             Message::Compact(c)
                 if matches!(
@@ -225,12 +390,10 @@ impl Protocol {
             }
             Message::Compact(_) | Message::HandoverDiscard => Reply::Ack,
             Message::Usage(usage) => {
-                let Some((id, purpose)) = self.invocation.take() else {
-                    return Err(InvalidFrame);
-                };
-                if id != usage.invoke_id || purpose != usage.purpose {
+                if self.invocation.as_ref() != Some(&(usage.invoke_id.clone(), usage.purpose)) {
                     return Err(InvalidFrame);
                 }
+                self.invocation = None;
                 if key.is_empty() {
                     return Ok(Some(RunEvent::Message(frame)));
                 }
@@ -239,26 +402,18 @@ impl Protocol {
             Message::TextDelta { .. } if !self.maintain && key.is_empty() => {
                 return Ok(Some(RunEvent::Message(frame)));
             }
-            Message::ExtensionToolTrace(trace) if !self.maintain && key.is_empty() => {
-                // Traces are audit records. Only ToolIntent can start an effect.
-                if let ExtensionToolTrace::Start { proposal, .. } = trace
-                    && !self.proposals.contains_key(&proposal.call_id)
-                {
-                    return Err(InvalidFrame);
-                }
-                return Ok(Some(RunEvent::Message(frame)));
-            }
             Message::Finish {
                 consumed_input_ids,
                 progress_length,
-                ..
+                output,
             } if self.pending.is_empty()
                 && self.invocation.is_none()
                 && self.effects.is_empty()
                 && self.proposals.is_empty()
-                && !self.unknown
+                && self.delivered.is_empty()
                 && self.consumed == *consumed_input_ids
-                && self.progress_length == *progress_length =>
+                && self.progress_length == *progress_length
+                && (!self.maintain || output.is_empty()) =>
             {
                 self.finishing = true;
                 Reply::Finish
@@ -278,22 +433,31 @@ impl Protocol {
         Ok(Some(assembled.unwrap_or(RunEvent::Message(frame))))
     }
 
-    /// A durable commit wins even if the peer disconnects during the Ack write.
     pub fn command(&mut self, cmd: &RunCommand) -> Result<(), FailureCode> {
-        if matches!(cmd.message, Message::AddInput(_)) && cmd.request_id.is_none() && !self.maintain
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if let Message::AddInput(input) = &cmd.message
+            && cmd.request_id.is_none()
+            && !self.maintain
         {
-            return Ok(());
+            if self.pending.values().any(|(_,r)|matches!(r,Reply::Commit(d) if d.events.contains(&input.event_id) && !self.ids.inputs.contains_key(&input.event_id))){return Err(InvalidFrame)}
+            return self.ids.add(input);
         }
         let key = cmd.request_id.as_ref().ok_or(InvalidFrame)?;
-        let (seq, reply) = self.pending.get(key).ok_or(InvalidFrame)?;
-        match (&cmd.message, reply) {
-            (Message::ToolPending { call_id, state }, Reply::Tool(id)) if id == call_id => {
-                self.effects.insert(id.clone(), *state);
-                return Ok(());
+        if let Message::ToolPending { call_id, state } = &cmd.message {
+            if !matches!(self.pending.get(key),Some((_,Reply::Tool(id))) if id==call_id) {
+                return Err(InvalidFrame);
             }
-            (Message::ToolResult(result), Reply::Tool(id)) if id == &result.call_id => {
-                self.effects.remove(id);
+            self.effects.insert(call_id.clone(), *state);
+            return Ok(());
+        }
+        let (seq, reply) = self.pending.remove(key).ok_or(InvalidFrame)?;
+        match (&cmd.message, reply) {
+            (Message::ToolResult(result), Reply::Tool(id))
+                if id == result.call_id && result.outcome != ToolOutcome::ValidationFailed =>
+            {
+                self.effects.remove(&id);
                 self.unknown |= result.outcome == ToolOutcome::Unknown;
+                self.delivered.insert(id, result.clone());
             }
             (
                 Message::Ack {
@@ -301,11 +465,8 @@ impl Protocol {
                     committed_through,
                 },
                 r,
-            ) if seq == accepted => match r {
-                Reply::Commit(id, through) if committed_through == through => {
-                    self.base.clone_from(id);
-                    self.through = *through;
-                }
+            ) if seq == *accepted => match r {
+                Reply::Commit(delta) if *committed_through == delta.through => self.commit(*delta),
                 Reply::Finish if *committed_through == self.through => self.completed = true,
                 Reply::Ack if *committed_through == self.through => (),
                 _ => return Err(SequenceGap),
@@ -318,18 +479,31 @@ impl Protocol {
                 },
                 Reply::Permit(purpose),
             ) if !invoke_id.is_empty() && !credential.is_empty() && self.invocation.is_none() => {
-                self.invocation = Some((invoke_id.clone(), *purpose));
+                self.invocation = Some((invoke_id.clone(), purpose));
+            }
+            (Message::MediaChunk { offset, data, eof }, Reply::Media(start, limit))
+                if *offset == start =>
+            {
+                let bytes = STANDARD.decode(data).map_err(|_| InvalidFrame)?;
+                if bytes.len() > limit as usize
+                    || (bytes.is_empty() && (!*eof || start == 0))
+                    || start + bytes.len() as u64 > 32 * 1024 * 1024
+                {
+                    return Err(InvalidFrame);
+                }
             }
             (Message::HandoverInfo(_), Reply::Context)
             | (Message::Activated { .. }, Reply::Activation)
-            | (Message::MediaChunk { .. }, Reply::Media)
             | (
                 Message::Failure { .. },
-                Reply::Activation | Reply::Ack | Reply::Context | Reply::Media | Reply::Permit(_),
+                Reply::Activation
+                | Reply::Ack
+                | Reply::Context
+                | Reply::Media(..)
+                | Reply::Permit(_),
             ) => (),
             _ => return Err(InvalidFrame),
         }
-        self.pending.remove(key);
         Ok(())
     }
 
@@ -337,7 +511,6 @@ impl Protocol {
         if self.completed {
             RunOutcome::Completed
         } else if self.unknown
-            || self.invocation.is_some()
             || failure == FailureCode::UnknownEffect
             || self
                 .effects
@@ -345,7 +518,11 @@ impl Protocol {
                 .any(|state| *state == PendingState::Executing)
         {
             RunOutcome::UnknownEffect
-        } else if !self.effects.is_empty() {
+        } else if self
+            .effects
+            .values()
+            .any(|state| *state == PendingState::Approval)
+        {
             RunOutcome::AwaitingApproval
         } else if failure == FailureCode::Cancelled {
             RunOutcome::Cancelled

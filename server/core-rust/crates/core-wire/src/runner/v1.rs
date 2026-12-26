@@ -58,13 +58,11 @@ pub enum Message {
     ToolIntent {
         entry_id: String,
         proposal: ToolCall,
-        mapped_arguments: Option<Object>,
     },
     /// Never dispatch again on recovery. Only look up the existing receipt.
     ToolLookup {
         call_id: String,
     },
-    ExtensionToolTrace(ExtensionToolTrace),
     MediaRead {
         attachment_ref: String,
         offset: u64,
@@ -121,6 +119,27 @@ pub enum FailureCode {
     LimitExceeded,
     Cancelled,
     ModelUnavailable,
+    ContextOverflow,
+    CompactionFailed,
+    ServiceBusy,
+    EndpointNotFound,
+    AuthFailed,
+    RateLimited,
+    NetworkBlocked,
+    InvalidConfig,
+    PermitDenied,
+    ModelTimeout,
+    DnsFailure,
+    TlsFailure,
+    ConnectionRefused,
+    ConnectionReset,
+    InvalidPort,
+    ProviderError,
+    InvalidRequest,
+    Truncated,
+    InvalidSummary,
+    SummaryTooLong,
+    MediaUnavailable,
     UnknownEffect,
     Internal,
     Disconnected,
@@ -130,6 +149,7 @@ pub enum FailureCode {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
+    pub session_versions: Vec<u16>,
     pub major: u16,
     pub minor: u16,
     pub engine: String,
@@ -147,7 +167,7 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub fn check(&self, supported: &[&str]) -> Result<(), FailureCode> {
-        if self.major != VERSION {
+        if self.major != VERSION || !self.session_versions.contains(&1) {
             return Err(FailureCode::UnsupportedVersion);
         }
         if self
@@ -157,7 +177,7 @@ impl Capabilities {
         {
             return Err(FailureCode::UnsupportedCapability);
         }
-        if self.max_frame_bytes == 0 || self.max_frame_bytes as usize > MAX_FRAME_BYTES {
+        if self.max_frame_bytes < 65536 || self.max_frame_bytes as usize > MAX_FRAME_BYTES {
             return Err(FailureCode::LimitExceeded);
         }
         Ok(())
@@ -174,7 +194,8 @@ pub struct StartRun {
     pub task_input_ids: Vec<String>,
     pub inputs: Vec<Input>,
     pub tools: Vec<ToolDefinition>,
-    pub broker_only: bool,
+    pub api_protocol: ApiProtocol,
+    pub auth_scheme: AuthScheme,
     pub policy_ref: String,
     pub provider: String,
     pub endpoint: String,
@@ -188,7 +209,7 @@ pub struct StartRun {
     pub context_budget: Option<u32>,
     pub calibration: Option<f64>,
     pub calibration_trusted: bool,
-    pub blocked: Vec<String>,
+    pub blocked_ranges: Vec<BlockedRange>,
     pub opening_gap: Option<OpeningGap>,
     pub prepared_handover: Option<PreparedHandover>,
     pub handover_idle_timeout_ms: Option<u64>,
@@ -250,6 +271,9 @@ pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub input_schema: Object,
+    pub prompt_snippet: Option<String>,
+    #[serde(default)]
+    pub prompt_guidelines: Vec<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Eq, PartialEq)]
@@ -257,22 +281,7 @@ pub struct ToolDefinition {
 pub enum PendingState {
     Approval,
     Executing,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(
-    tag = "phase",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum ExtensionToolTrace {
-    Start {
-        entry_id: String,
-        proposal: ToolCall,
-    },
-    End {
-        result: ToolResult,
-    },
+    Settled,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -350,6 +359,7 @@ pub enum CompactMode {
 #[serde(rename_all = "camelCase")]
 pub struct Compact {
     pub compact_mode: CompactMode,
+    pub failure: Option<FailureCode>,
     pub first_entry: String,
     pub last_entry: String,
     pub started_at: Option<i64>,
@@ -374,9 +384,52 @@ pub struct Checkpoint {
     pub checkpoint_id: String,
     pub through: u64,
     pub base_id: Option<String>,
+    pub page: u32,
+    pub last_page: bool,
     pub part: u32,
     pub parts: u32,
     pub total_bytes: u64,
     pub digest: String,
     pub data: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiProtocol {
+    OpenaiCompletions,
+    AnthropicMessages,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthScheme {
+    Bearer,
+    XApiKey,
+    AnthropicOauth,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedRange {
+    pub first_entry: String,
+    pub last_entry: String,
+}
+
+impl FailureCode {
+    /// Only for retry planning after the Core has reconciled external effects.
+    pub fn transient(self) -> bool {
+        matches!(
+            self,
+            Self::ServiceBusy
+                | Self::RateLimited
+                | Self::ModelTimeout
+                | Self::DnsFailure
+                | Self::ConnectionRefused
+                | Self::ConnectionReset
+                | Self::ProviderError
+                | Self::Disconnected
+                | Self::HeartbeatTimeout
+                | Self::ModelUnavailable
+        )
+    }
 }

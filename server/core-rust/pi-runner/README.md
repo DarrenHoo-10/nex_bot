@@ -1,14 +1,15 @@
 # Pi 执行器与 runner/v1
 
-在已安装仓库依赖的环境中用 Node 24 启动本目录的 `index.ts`。传给 `Supervisor` 的可执行文件和脚本使用绝对路径，`slots` 在普通运行与维护间共享。每次独立进程使用临时工作目录。测试入口为仓库根目录下的 `node --test server/core-rust/pi-runner/test/continuity.test.ts`。
+在已安装仓库依赖的环境中用 Node 24 启动本目录的 `index.ts`。传给 `Supervisor` 的可执行文件和脚本使用绝对路径，上层分别注入 `chat_slots` 和 `maintenance_slots` 两个独立信号量，普通任务不排在维护队列之后。每次独立进程使用临时工作目录。测试入口为仓库根目录下的 `node --test server/core-rust/pi-runner/test/continuity.test.ts`。
 
 ## 传输与提交边界
 
-- stdin/stdout 每帧为四字节大端长度和 UTF-8 JSON，限 1 MiB。帧头 `v=1, run, generation, seq, requestId?, type, payload`。两侧 seq 各自从 1 递增。父发 Hello，子回 Ready，父发完整 Checkpoint 后只发一次 StartRun。双方必须支持约定帧长、内容类型、工具、窗口、流和压缩能力。Ping/Pong 回显 nonce，等待审批期间也响应。
-- 每个检查点先将 `session::v1::Snapshot` 编码为 UTF-8 JSON。每 524288 字节切一片，最后一片可以短，合计至多 32 MiB。data 为带填充的标准 Base64。totalBytes 和小写十六进制 SHA-256 digest 针对切分前整串字节。part 从 0 开始。启动历史的 checkpointId 等于 run，baseId 为空。后续子进程发增量，每次指向上个已提交 checkpointId，整组共享 requestId。任一步出错都不能应用部分事件。
+- stdin/stdout 每帧为四字节大端长度和 UTF-8 JSON，限 1 MiB。帧头 `v=1, run, generation, seq, requestId?, type, payload`。两侧 seq 各自从 1 递增。父发 Hello，子回 Ready，父发裁剪过的历史 Checkpoint 后只发一次 StartRun。双方必须支持约定帧长、内容类型、工具、窗口、流和压缩能力。Ping/Pong 回显 nonce，等待审批期间也响应。
+- 规范历史在父端按分支头回溯，先应用跨分支的撤回，再从最近有效 handover 的 keep_from 或 summary 的覆盖终点裁剪。保留工具配对和待处理输入。首条保留事件保留原 parent_id。anchor 绑定 parent_id、parent_seq、first_id、summary_id、summary_seq、through、branch_id 和 privacy_epoch。没有有效摘要才回溯到 session_start。已裁剪视图不能代替规范历史持久化。撤回改变隐私代次后，丢掉旧锚点，从规范源重新投影。
+- 对 UTF-8 JSON 的每次传输限 32 MiB。分片长为 min(524288, floor(协商帧长 / 2)) 字节，末片可短。data 用带填充的标准 Base64。totalBytes 和小写十六进制 SHA-256 digest 针对该页切片前的整串字节。启动历史由 Core 流式编码，每四片一页，前后页可跨 UTF-8 字符。page、part 从 0 开始，part 在每页重新编号。页号、摘要、水位和 lastPage 全部通过才可接收 StartRun。超长未整理历史仍能启动后台压缩。启动 checkpointId 等于 run，baseId 为空。子端增量为单页，baseId 指向上个已确认 checkpointId，所有片共享 requestId。发送期间到确认前仅 Pong 可穿插。
 - `RunEvent::Checkpoint` 是验完顺序、摘要、代次和父链后的整份增量。W 负责在当前工作区和运行代次下复核输入、工具、敏感字段与授权，提交后用最后一帧 seq、原 requestId 和新水位 committedThrough 回 Ack。Finish 另需事务和 Ack。即便 Ack 写出失败，已提交的 Finish 仍有效。未消费的引导留在父端队列。用本轮已落盘的 consumed_input_ids 和末条助手消息可以恢复 Finish。
-- 新工具只在提案检查点确认后发 ToolIntent。恢复中的未决调用只发 ToolLookup，按持久 callId 查原收据。ToolPending 标出 approval 或 executing。未证实的外部结果返回 UnknownEffect，禁止自动重发。状态变化由父端先持久化。媒体只传引用，MediaRead 按 attachmentRef、offset、limit 请求，父端在同一区内验权，回 MediaChunk 的 offset、Base64 data 和 eof。
-- 父端保留身份、模型连接版本、输入收据、密钥、数据库和工具执行权。子进程只继承 Windows 所需 SystemRoot，HOME、PI_CODING_AGENT_DIR 和临时目录均重新设置。stderr 原文丢弃，每秒最多一条固定提示。启动器仍须提供低权账号、独立文件权限、出网策略和系统资源限额。部署者按实测内存设置槽数。
+- 新工具只在提案检查点确认后发 ToolIntent。恢复中的未决调用只发 ToolLookup，按持久 callId 查原收据。RunSpec.pending_calls 由父端传入 approval、executing 或 settled，必须与未决集合匹配。ToolPending 更新其状态。未证实的外部结果返回 UnknownEffect，禁止自动重发。D09 可封存主人私聊设备中断为不可重放的 interrupted，并给出说明让模型继续回答。仅模型在途的取消正常返回 Cancelled。状态变化由父端先持久化。媒体只传引用，MediaRead 按 attachmentRef、offset、limit 请求，父端在同一区内验权，回 MediaChunk 的 offset、Base64 data 和 eof。单图片 32 MiB，并发上限 4，支持空尾片。过期时回 Failure(media_unavailable)，执行器代入占位文字。
+- 父端保留身份、模型连接版本、输入收据、密钥、数据库和工具执行权。子进程只继承 Windows 所需 SystemRoot，HOME、PI_CODING_AGENT_DIR 和临时目录均重新设置。stderr 按读取批次限频，只输出 run 哈希前缀，每秒最多一条。强杀后最多等待 5 秒，未证实组空会隔离名额并保留临时目录。启动器仍须提供低权账号、独立文件权限、出网策略和系统资源限额。部署者按实测内存设置槽数。
 
 ## 旧 IPC 字段对照
 
@@ -20,13 +21,13 @@
 |---|---|
 | start.config 的 mode、maintainReason、taskId、conversationId、taskInputIds | StartRun 同名。answer 有 taskId，maintain 的 budget / prepare 可无 taskId，无回答输入或工具派发。taskInputIds 包含恢复前已应用输入。 |
 | runtimeId、generation、dir | runtimeId 留在 W 关联任务与记录，跨进程用 run 和 conversationId。generation 进入帧头，dir 改为监督器创建的独立 cwd。 |
-| provider、endpoint、model、systemPrompt、volatilePrompt、contextWindow、maxOutputTokens、reasoning、imageInput、contextBudget | StartRun 同名。初始提示用于估算，每次实际发送前重新取许可。 |
+| provider、endpoint、model、systemPrompt、volatilePrompt、contextWindow、maxOutputTokens、reasoning、imageInput、contextBudget | StartRun 同名。另有明确的 apiProtocol 和 authScheme。初始提示用于估算，每次实际发送前重新取许可。 |
 | connectionId、apiKey | connectionId、连接版本和长效凭据留在 W。每次 ModelPermit 下发 credential 和 expiresAt，只在许可请求的 HTTP 头中使用。 |
-| calibration、calibrationTrusted、blocked、openingGap(inputId,gapMs,topic) | StartRun 同名，保留校准、退避、开场间隔和新话题决策。 |
+| calibration、calibrationTrusted、blocked、openingGap(inputId,gapMs,topic) | blocked 改为 blockedRanges 数组，每项含 firstEntry 和 lastEntry。其余同名，保留校准、退避、开场间隔和新话题决策。 |
 | preparedHandover(firstEntry,lastEntry,startedAt,endedAt,body,createdAt)、handoverIdleTimeoutMs、handoverTotalTimeoutMs、handoverExtendedTimeoutMs | StartRun 同名，对应预备交接和前后台超时。 |
 | entries、history[{ref,role,content}] | 导入方转为 session/v1 事件，ref 放 source_ref，role 转事件种类，内容转结构块。完整检查点携带模型、branch_id、branch_head、summary_id、privacy_epoch、through 和待决 ID。按 parent_id 回溯选中分支，对撤回目标和受影响摘要做替换。 |
 | inputs[]、steer.input 的 id、text、hash、seq | StartRun.inputs[] 或 AddInput 的 eventId、content 中的 text、requestHash、seq，加 delivery 为 prompt / steer / supplement。eventId 是规范输入标识，seq 是输入序号，和会话 seq、管道 seq 各自独立。 |
-| extensionPaths、brokerOnly、restrictPrivateNetwork、allowedPrivateModelHosts | brokerOnly、两项网络设置同名。extensionPaths 由受信配置端解析为允许的 tools(name,description,inputSchema) 和 policyRef，执行器不接收第三方代码路径。 |
+| extensionPaths、brokerOnly、restrictPrivateNetwork、allowedPrivateModelHosts | 两项网络设置同名。受信端按 brokerOnly 和 extensionPaths 选择 tools(name,description,inputSchema,promptSnippet,promptGuidelines) 和 policyRef，执行器不接收第三方代码路径。 |
 | reply.requestId、result、error | requestId 在帧头。结果按请求类型返回 ModelPermit、ToolResult、HandoverInfo、Activated、MediaChunk 或 Ack。拒绝 RPC 返回有 requestId 的 Failure.code，不透传错误原文。 |
 | stop、disconnect、父端直接 kill | Cancel.reason、管道 EOF、宽限后终止 Windows Job Object 或 Unix 进程组并 wait。取消排队不启动进程，已启动的名额在回收后归还。 |
 
@@ -36,20 +37,42 @@
 |---|---|
 | 公共 requestId、entries、inputs | requestId 关联 RPC。entries 转已提交水位之后的规范事件，先发 Checkpoint 并等 Ack。旧 projected 集合只表示收到，实际写入的输入记 applied_input_ids，最终采用的记 consumed_input_ids。 |
 | request.purpose | ModelPermitRequest 带 purpose(answer / compact)、model、maxTokens。回复 invokeId、systemPrompt、volatilePrompt 同名，另含按次凭据。 |
-| tool.providerId、entryId、toolName、args、rawArgs | ToolIntent.entryId 标出来源。proposal 含 callId、providerId、name 和原始 arguments。broker 的 arguments 是 args，桥接工具的 arguments 是 rawArgs、mappedArguments 是 args。W 按原提案重新验证映射。 |
-| tool 的 reply.result、images、error、isError、outcome | ToolResult 按 callId 携带结构化 result、media 引用和 outcome，区分 succeeded / failed / rejected / cancelled / unknown。图片按需取 PNG、JPEG、WebP。未知结果停止该次执行。 |
-| extension_tool.phase、providerId、entryId、toolName、args、result、isError | ExtensionToolTrace.start 关联 entryId 和 proposal，end 关联同一 callId 的 result 和 outcome。审计本身不触发执行。 |
+| tool.providerId、entryId、toolName、args、rawArgs | ToolIntent.entryId 标出来源。proposal 含 callId、providerId、name 和原始 arguments。arguments 为 rawArgs 或原 args。computer_use 的 device.computer 映射只在 Core 的 tools::action 执行。 |
+| tool 的 reply.result、images、error、isError、outcome | ToolResult 按 callId 携带结构化 result、media 引用和 outcome，区分 succeeded / failed / rejected / cancelled / interrupted / unknown。仅未派发的本地校验错误可在增量中使用 validation_failed。图片按需取 PNG、JPEG、WebP。未知结果停止该次执行。 |
+| extension_tool.phase、providerId、entryId、toolName、args、result、isError | 审计移至 Core。以 ToolIntent 的 entryId 和 proposal 开始，以同一 callId 的 ToolResult 和 outcome 结束。 |
 | snapshot.entries、invokeId、purpose、modelStatus、inputTokens、outputTokens、cacheRead、cacheWrite、estimatedTokens | 历史走 Checkpoint。Usage 同名，modelStatus 改为 status，输入总数含缓存读写。带 requestId 的用量需 Ack。原 saved=true 对应 Ack。 |
 | delta.text | TextDelta.text 和 offset。进度位置以 UTF-16 单元计，保留段落分隔。 |
 | done.text、inputs、progressLength | Finish.output、consumedInputIds、progressLength，最后检查点另含同一消费水位与进度。原 accepted=true 对应 Ack。 |
 | error.error | 无 requestId 的 Failure.code，原始异常不出进程。 |
 | handover_context.coveredIds | HandoverContext 同名。HandoverInfo 返回 workingNote、jobReports、notesSnapshot、gatheredAt、entryIndex。每条 jobReports 保留 ref、jobId、title、state、reportedAt、summary、detail。 |
 | handover_discard | HandoverDiscard，原 discarded=true 对应 Ack。 |
-| compact.compactMode、firstEntry、lastEntry、startedAt、endedAt、gatheredAt、isEpisodeBoundary、contextTokens、originalTokens、text、invokeId、notesSnapshot、durationMs | Compact 同名。prepare 和 record_failure 的 prepared / recorded 对应 Ack，失败 text 仅传安全类别。activate 和 activate_prepared 回 Activated(summary,checkpoint,episode)，写入同会话 handover 事件并保留 keep_from、覆盖区间。 |
+| compact.compactMode、firstEntry、lastEntry、startedAt、endedAt、gatheredAt、isEpisodeBoundary、contextTokens、originalTokens、text、invokeId、notesSnapshot、durationMs | Compact 同名。prepare 和 record_failure 的 prepared / recorded 对应 Ack，失败仅传 failure 安全枚举。activate 和 activate_prepared 回 Activated(summary,checkpoint,episode)，写入同会话 handover 事件并保留 keep_from、覆盖区间。 |
 | compact.inputTokens、outputTokens、cacheRead、cacheWrite | 复用同一 invokeId 已确认的 Usage，防止两份计费记录分歧。 |
 
-### Pi 实现边界
+## 版本与兼容性
 
-`engine.ts` 采用旧 worker 的上下文整理、限额、失败退避、流式交接、溢出重试与提示注入逻辑。旧模块加载时直接绑定 Node IPC，缺少可导入入口，因此这些私有函数随新入口独立维护。两个入口继续共用 context-tools、context-relief、handover-format、request-prompt、net-guard、broker-tool、tool-fields 与 pi-extensions 的内置 computer_use、参数映射和提示规范。第三方扩展的 JS 可绕开授权直接执行，因而只接收工具声明并经 Core 派发。依赖第三方生命周期钩子或自定义提示的扩展需要逐个在受信端适配。
+帧 v 和 runner major 均为 1。父端在 Hello 中发出最高 minor、sessionVersions、需要的工具顺序、内容类型和窗口。执行器验证声明，Ready 选取双方支持的 minor 和帧长较小值，当前支持 minor 0、sessionVersions [1]、64 KiB 至 1 MiB、最多 256 项工具、至多 16777216 上下文 token。未知必需能力或没有共同版本会拒绝启动。Snapshot、其中的 Checkpoint 和每条事件均有独立 schema_version，必须匹配握手结果。
 
-session/v1 不保存 SDK 记录、模型请求头、推理签名或图片字节。单条来源的上下文节选用 from 等于 through 的 summary 表示，整段交接保留起止和尾部边界。原始投影导入、持久化、审批、媒体读取、模型许可和工具执行由相应业务域提供。替换时传已确认的规范历史、待处理输入和未决调用，各次运行可以使用全新的临时目录。
+可缺省的新字段才提升 minor。破坏既有字段语义时增加 major 和独立模块，新旧执行器按协商分流。会话存储格式变化时提升 schema_version，先部署可读取旧版并输出目标版的转换器，用冻结夹具验证投影、待处理输入及工具关联，再启用新版写入。旧执行器无法识别新会话版本时拒绝接入。
+
+单条节选用 excerpt(target_id,content)，范围摘要用 summary(from,through,content)，即使范围只有一个事件也仍是摘要。系统通知用 notice，旧历史引用保存在 source_ref。已覆盖的媒体与被节选替代的媒体不再取回。审计、撤回、授权和执行均由 Core 在写事务中最终复核。
+
+## 模型与工具
+
+- apiProtocol 选择 openai_completions 或 anthropic_messages。OpenAI 配 bearer，Anthropic 配 x_api_key 或 anthropic_oauth。OAuth 由 SDK 按非机密标识选择 CLI 头、beta 能力和身份块，fetch 仅在拿到当次 ModelPermit 后替换认证头。FailureCode 与 Compact.failure 仅含安全枚举。Core 依据类别和当前连接设置生成提示，禁止将 SDK 异常、响应正文、地址、凭据回写到错误或日志。
+- 每次 StartRun 显式声明所有工具。core-runner/src/tools.json 由旧 broker-tool.ts 和 pi-extensions/computer-use.ts 的导出值生成。测试逐项比对 schema、说明和提示。先调用 core_runner::tools::builtins()，受限会话只选首项，其余按原顺序附加受管工具。附加工具未设片段时，配置端可沿用旧版说明首行。维护也带完整声明以复用提示前缀，执行器和监督器均禁止维护派发工具。第三方 JS 生命周期钩子须在受信端另行适配。
+- 每个动作都需先提交包含原始提案的检查点。未确认的增量不能改变头、水位、提案集合或消费记录。Core 只接受与已下发结果相同的工具回执，或者未派发的本地校验失败。检查点落盘后再确认，恢复只按 ID 查询。旧数据库导入、D08 写入、D09 授权、D14 媒体和 D15 凭据由相应业务域负责。
+
+## 同步旧执行器
+
+旧 worker.ts 加载时绑定 Node IPC，私有逻辑保留在独立入口。以下行号以旧代码提交 f246db091 为基线，组 3 首次移植为 24948bc59。修改旧版时检查同一行的两端，重新运行适配测试和 Rust 监督测试。
+
+| engine.ts | server/personal-os/worker.ts | 行为 |
+|---|---|---|
+| 1–173 | 1–190 | 状态、取消、输入投影与上下文辅助函数。原 IPC 由 protocol.ts、bridge.ts 代替 |
+| 174–594 | 191–610 | 上下文预算、图片和工具节选、交接触发与退避 |
+| 595–687 | 611–788 | 会话、模型和工具注册。历史、未决工具恢复移至 bridge.ts |
+| 688–784 | 789–887 | 模型许可、认证头、提示更新与出网检查 |
+| 785–1025 | 888–1119 | 流式交接、超时、用量与后台整理 |
+| 1026–文件末尾 | 1120–1239 | 前台上下文、增量、溢出重试与收尾 |
+| index.ts、protocol.ts | 1240–1255 | 启动、回复、引导、取消与断连 |

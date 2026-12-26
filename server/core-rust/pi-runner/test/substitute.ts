@@ -32,7 +32,7 @@ async function run(start: Start, history: Snapshot) {
     const proposal = { callId: randomUUID(), providerId: "fixture-call", name: request.name, arguments: {} };
     append(randomUUID(), { kind: "tool_request", payload: proposal });
     cp.pending_call_ids.push(proposal.callId);
-    await pipe.save({ ...history, events, applied_input_ids: [...applied], consumed_input_ids: [] });
+    await pipe.save({ ...history, anchor: null, events, applied_input_ids: [...applied], consumed_input_ids: [] });
     await pipe.request("ToolIntent", { entryId: cp.branch_head, proposal }, "ToolResult");
     return;
   }
@@ -42,7 +42,7 @@ async function run(start: Start, history: Snapshot) {
   append(randomUUID(), { kind: "assistant", payload: { content: output } });
   const consumedInputIds = [...applied].filter(id => cp.pending_input_ids.includes(id));
   cp.pending_input_ids = cp.pending_input_ids.filter(id => !applied.has(id));
-  await pipe.save({ checkpoint: cp, events, applied_input_ids: [...applied], consumed_input_ids: consumedInputIds, progress_length: 0 });
+  await pipe.save({ schema_version: 1, checkpoint: cp, events, applied_input_ids: [...applied], consumed_input_ids: consumedInputIds, progress_length: 0 });
   await pipe.request("Finish", { output, consumedInputIds, progressLength: 0 }, "Ack");
 }
 pipe.onStart = (start, history) => {

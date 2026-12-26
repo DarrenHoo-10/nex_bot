@@ -1,16 +1,14 @@
 // The legacy worker binds IPC at import. Keep its reduction and handover
 // algorithms here while both entry points ship independently.
 import { mkdirSync, writeFileSync } from "node:fs";
+import { reason, ModelFailure } from "./failure.ts";
 import path from "node:path";
 import type { Bridge, ProjectedInput } from "./bridge.ts";
 import { convertToLlm, createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type FileEntry } from "@earendil-works/pi-coding-agent";
 import type { HandoverContextReply, ModelPermit, PreparedHandoverBrief, WorkerEvent } from "../../personal-os/contracts.ts";
 import { compactionFailureReason, modelConnectionError } from "../../personal-os/model-errors.ts";
 import { modelInputBudget } from "../../personal-os/model-limits.ts";
-import { brokerDescription, brokerParameters } from "../../personal-os/broker-tool.ts";
-import { Check, Errors } from "typebox/value";
 import type { TSchema } from "typebox";
-import { toolFields } from "../../personal-os/tool-fields.ts";
 import { isImagePart, tokens } from '../../personal-os/token-estimate.ts';
 import { CALIBRATION } from '../../personal-os/calibration.ts';
 import {
@@ -36,9 +34,7 @@ import {
   isTurnStart,
   rangeTarget,
   reductionLimits,
-  systemMessage,
   systemPromptText,
-  tailBudgetFor,
   tailCut,
   targetStart,
 } from '../../personal-os/context-tools.ts';
@@ -60,10 +56,8 @@ import { applyRequestPrompt } from '../../personal-os/request-prompt.ts';
 import { isContextOverflow, localContext, protectedResults } from '../../personal-os/context-relief.ts';
 import { openAiBase } from '../../../shared/model-catalog.mjs';
 import { publicFetch, PublicNetGuardError } from '../../personal-os/net-guard.ts';
-import { createBuiltinPiExtensions, isBridgedExtensionTool, resolveBridgedExtensionTool, type NexBotCoreToolBridge } from '../../personal-os/pi-extensions/index.ts';
 
 let session: AgentSession | undefined;
-let extraToolDeclarations: Array<{ name: string; description: string; parameters: TSchema }> = [];
 let activeTools: Array<{ name: string; description: string; parameters: TSchema }> = [];
 let extensionPrompt = "";
 let bridge: Bridge;
@@ -144,28 +138,18 @@ function project(input: ProjectedInput, steering: boolean) {
   else manager.appendCustomMessageEntry("nex.input", input.content, false, details);
 }
 
-async function execute(
-  providerId: string,
-  entryId: string,
-  args: Record<string, unknown>,
-  toolName?: string,
-  rawArgs?: Record<string, unknown>,
-) {
-  return rpc({
-    type: "tool",
-    providerId,
-    entryId,
-    ...(toolName ? { toolName } : {}),
-    ...(rawArgs ? { rawArgs } : {}),
-    args,
-    entries: snapshot(),
-    inputs: [...projected],
-  });
+// SDK prompt/tool declarations have transient IDs. They cannot serve as
+// persistent handover boundaries even when adjacent to the current input.
+function contextEntries() {
+  return manager.buildContextEntries().filter(item => item.type === "custom_message" || item.type === "compaction"
+    || (item.type === "message" && ["assistant", "toolResult", "user"].includes(item.message.role)));
 }
-function toolContent(result: unknown): Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> {
-  const value = result && typeof result === "object" ? result as { images?: { type: "image"; data: string; mimeType: string }[] } : {};
-  const { images, ...metadata } = value;
-  return [{ type: "text", text: JSON.stringify(images ? metadata : result) }, ...(images ?? []).filter((image) => ["image/png", "image/jpeg", "image/webp"].includes(image.mimeType) && typeof image.data === "string").map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType }))];
+
+function systemMessage(content: string) {
+  return { role: "system" as const, content, toolsAdded: activeTools, timestamp: Date.now() };
+}
+function tailBudgetFor(limits: ReturnType<typeof reductionLimits>, prompt: number, tools: number) {
+  return Math.max(0, Math.floor(limits.soft * .3) - CONTEXT_OVERHEAD - prompt - tools - 4096);
 }
 function withExtensionPrompt(basePrompt: string): string {
   return extensionPrompt ? `${basePrompt}\n\n${extensionPrompt}` : basePrompt;
@@ -190,11 +174,11 @@ function liveTurnStart(entries: readonly FileEntry[], liveInputs: ReadonlySet<st
 async function reduceContext(signal: AbortSignal | undefined, maintain: boolean, localOnly = false) {
   let messages = manager.buildSessionContext().messages;
   const clean = (input: typeof messages) => {
-    return [systemMessage(withExtensionPrompt(config.systemPrompt), extraToolDeclarations), ...input.filter(message => message.role !== 'system')];
+    return [systemMessage(withExtensionPrompt(config.systemPrompt)), ...input.filter(message => message.role !== 'system')];
   };
   messages = clean(messages);
   const overhead = CONTEXT_OVERHEAD;
-  const extraToolTokens = tokens(extraToolDeclarations);
+  const extraToolTokens = tokens(activeTools);
   const volatileTokens = tokens(config.volatilePrompt), promptTokens = tokens(withExtensionPrompt(config.systemPrompt)) + volatileTokens;
   let estimated = tokens(messages) + overhead + volatileTokens;
   const count = () => estimated;
@@ -216,7 +200,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     manager.appendContextEdit(entry.id, { content: [{ type: 'text', text: JSON.stringify({ notice: '工具原文超过本次输入容量，以下为分页内容，并非完整结果。用 memory.source(ref,offset,limit) 继续读取。', ref: `entry:${entry.id}`, query: `entry:${entry.id}`, ...entryPage(entry.id, entryText(entry), 0, limit) }) }] });
   };
   const pageOversized = async () => {
-    const fixed = overhead + promptTokens + tokens(brokerParameters) + tokens(brokerDescription) + extraToolTokens;
+    const fixed = overhead + promptTokens + extraToolTokens;
     const resultBudget = hard - effectiveTokens(fixed, limits) - 4096;
     let paged = false;
     for (const { sourceEntry, messages: projectedMessages } of manager.buildSessionProjection().entries) {
@@ -296,7 +280,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     const proj = projectionOf();
     const keptMessages = currentEntries.slice(keepIndex).flatMap((entry) => proj.get(entry.id) ?? []).filter((message) => message.role !== 'system');
     const summaryMessage = { role: 'compactionSummary', summary: body, tokensBefore: count(), timestamp: Date.now() };
-    const rebuilt = [systemMessage(withExtensionPrompt(config.systemPrompt), extraToolDeclarations), summaryMessage, ...keptMessages];
+    const rebuilt = [systemMessage(withExtensionPrompt(config.systemPrompt)), summaryMessage, ...keptMessages];
     return tokens(rebuilt) + overhead + volatileTokens;
   };
   const discardPrepared = async () => {
@@ -437,7 +421,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
 
   const prepareHandoverBackground = async () => {
     if (!streamHandover) return;
-    const currentEntries = manager.buildContextEntries();
+    const currentEntries = contextEntries();
     const proj = projectionOf();
     if (!currentEntries.length || !foldable(currentEntries, proj)) return;
     const all = snapshot();
@@ -493,7 +477,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         (entry) => entry.type === 'custom_message' && entry.customType === 'nex.input' && (entry.details as { inputId?: string } | undefined)?.inputId === config.openingGap!.inputId,
       );
       if (opening) {
-        const entries = manager.buildContextEntries();
+        const entries = contextEntries();
         const current = entries.findIndex((entry) => entry.id === opening.id);
         if (current > 0) {
           const tailBudget = tailBudgetFor(limits, promptTokens, extraToolTokens);
@@ -547,7 +531,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     if (config.maintainReason === 'prepare') {
       await guard(prepareHandoverBackground);
     } else if (aboveSoft()) {
-      const entries = manager.buildContextEntries();
+      const entries = contextEntries();
       const proj = projectionOf();
       const keepIndex = handoverKeepCut(entries, { tailBudget: tailBudgetFor(limits, promptTokens, extraToolTokens), projection: proj, maintain: true });
       if (keepIndex > 0 && foldable(entries.slice(0, keepIndex), proj)) {
@@ -571,7 +555,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     if (collapseEnough) {
       await guard(() => collapseOlder(plan));
     } else {
-      const entries = manager.buildContextEntries();
+      const entries = contextEntries();
       const current = liveTurnStart(entries, liveInputs);
       const tailBudget = tailBudgetFor(limits, promptTokens, extraToolTokens);
       let swapped = false;
@@ -584,7 +568,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         }
       }
       if (!swapped && !folded && aboveTarget()) {
-        const latestEntries = manager.buildContextEntries();
+        const latestEntries = contextEntries();
         const latestCurrent = liveTurnStart(latestEntries, liveInputs);
         const proj = projectionOf();
         const keepIndex = handoverKeepCut(latestEntries, { tailBudget, projection: proj, protectedInputs: liveInputs });
@@ -614,7 +598,7 @@ export async function run(value: Bridge) {
   taskCalibration = reductionLimits(config).calibration;
   retryLocalOnly = false;
   turnStartChecked = false;
-  retryable = new Set(config.blocked ?? []);
+  retryable = new Set(config.blockedRanges.map(range => rangeTarget(range.firstEntry, range.lastEntry)));
   const isMaintain = config.mode === "maintain";
   mkdirSync(config.dir, { recursive: true });
   const cwd = path.join(config.dir, "work"), agentDir = path.join(config.dir, "pi");
@@ -628,63 +612,27 @@ export async function run(value: Bridge) {
   }
 
   const runtime = await ModelRuntime.create({ authPath: path.join(agentDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
-  const api = config.provider === "anthropic" ? "anthropic-messages" : "openai-completions";
-  runtime.registerProvider("nex", { name: "NexBot API", apiKey: "per-request", baseUrl: config.provider === "anthropic" ? config.endpoint : openAiBase(config.endpoint), api,
+  const anthropic = config.apiProtocol === "anthropic_messages";
+  const api = anthropic ? "anthropic-messages" : "openai-completions";
+  // Pi selects its OAuth serializer (including identity block and beta headers)
+  // from this non-secret discriminator. The actual credential arrives in fetch.
+  const serializerKey = config.authScheme === "anthropic_oauth" ? "sk-ant-oat-placeholder" : "per-request";
+  runtime.registerProvider("nex", { name: "NexBot API", apiKey: serializerKey, baseUrl: anthropic ? config.endpoint : openAiBase(config.endpoint), api,
     models: [{ id: config.model, name: config.model, api, reasoning: !!config.reasoning && config.reasoning !== "off",
       thinkingLevelMap: { xhigh: "xhigh", max: "max" }, input: config.imageInput === false ? ["text"] : ["text", "image"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: config.contextWindow, maxTokens: config.maxOutputTokens }] });
   const model = runtime.getModel("nex", config.model);
   if (!model) throw new Error("Model registration failed");
-  const broker = defineTool({ name: "broker", label: "Core Broker", description: brokerDescription,
-    parameters: brokerParameters,
-    execute: async (providerId) => {
+  const managed = config.tools.map(tool => defineTool({
+    name: tool.name, label: tool.name, description: tool.description, parameters: tool.inputSchema as TSchema,
+    execute: async providerId => {
       if (isMaintain) throw new Error("维护运行不能调用工具");
-      const source = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((p) => p.type === "toolCall" && p.id === providerId && p.name === "broker"));
-      if (!source || source.type !== "message" || source.message.role !== "assistant") throw new Error("Tool proposal source missing");
-      const proposal = source.message.content.find((p) => p.type === "toolCall" && p.id === providerId && p.name === "broker");
-      if (!proposal || proposal.type !== "toolCall") throw new Error("Tool proposal source missing");
-      const args = proposal.arguments;
-      if (!Check(toolFields, args)) {
-        const fields = [...Errors(toolFields, args)].slice(0, 5).map((error) => `${error.instancePath || "/"} ${error.message}`).join("; ");
-        throw new Error(`工具参数类型无效：${fields}；请用 tool.search 查询用法`);
-      }
-      const result = await execute(providerId, source.id, args);
-      return { content: toolContent(result), details: { source: "core" }, isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error };
-    } });
-  const coreBridge: NexBotCoreToolBridge = {
-    async executeCoreAction({ providerId, toolName, validateArgs }) {
-      if (isMaintain) throw new Error("维护运行不能调用工具");
-      const source = manager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((p) => p.type === "toolCall" && p.id === providerId && p.name === toolName));
-      if (!source || source.type !== "message" || source.message.role !== "assistant") throw new Error("Tool proposal source missing");
-      const proposal = source.message.content.find((p) => p.type === "toolCall" && p.id === providerId && p.name === toolName);
-      if (!proposal || proposal.type !== "toolCall") throw new Error("Tool proposal source missing");
-      const rawArgs = proposal.arguments;
-      validateArgs?.(rawArgs);
-      const coreArgs = resolveBridgedExtensionTool(toolName, rawArgs);
-      if (!coreArgs) throw new Error(`${toolName} 工具参数无效`);
-      const result = await execute(providerId, source.id, coreArgs, toolName, rawArgs);
-      return {
-        content: toolContent(result),
-        details: { source: "core", extensionTool: toolName },
-        isError: !!(result as { isError?: boolean; error?: string })?.isError || !!(result as { error?: string })?.error,
-      };
+      const source = manager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant" &&
+        entry.message.content.some(part => part.type === "toolCall" && part.id === providerId && part.name === tool.name));
+      if (source?.type !== "message") throw new Error("Invalid source");
+      return bridge.tool(providerId, source.id, snapshot());
     },
-  };
-  // Only Core can dispatch third-party tools. No ambient JS extension paths.
-  const managed = config.brokerOnly || isMaintain ? [] : config.tools
-    .filter(tool => tool.name !== "broker" && !isBridgedExtensionTool(tool.name))
-    .map(tool => defineTool({
-      name: tool.name, label: tool.name, description: tool.description, parameters: tool.inputSchema as TSchema,
-      execute: async (providerId) => {
-        const source = manager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant" &&
-          entry.message.content.some(part => part.type === "toolCall" && part.id === providerId && part.name === tool.name));
-        if (source?.type !== "message" || source.message.role !== "assistant") throw new Error("Invalid source");
-        const proposal = source.message.content.find(part => part.type === "toolCall" && part.id === providerId);
-        if (proposal?.type !== "toolCall") throw new Error("Invalid call");
-        const result = await execute(providerId, source.id, proposal.arguments, tool.name);
-        return { content: toolContent(result), details: { source: "core" }, isError: !!(result as { isError?: boolean }).isError };
-      },
-    }));
+  }));
   const inputBudget = modelInputBudget(config.contextWindow, config.maxOutputTokens);
   const settings = SettingsManager.inMemory({ defaultTools: [], cacheWarming: "off", defaultProjectTrust: "always", compaction: { enabled: false, reserveTokens: config.contextWindow - inputBudget, keepRecentTokens: Math.min(20_000, Math.floor(inputBudget / 3)) }, retry: { enabled: false, provider: { maxRetries: 0 } } });
   const loader = new DefaultResourceLoader({
@@ -696,7 +644,6 @@ export async function run(value: Bridge) {
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    extensionFactories: config.brokerOnly ? [] : createBuiltinPiExtensions(coreBridge),
 
     systemPrompt: config.systemPrompt,
   });
@@ -710,30 +657,19 @@ export async function run(value: Bridge) {
     settingsManager: settings,
     resourceLoader: loader,
     noTools: "builtin",
-    customTools: [broker, ...managed],
+    customTools: managed,
     thinkingLevel: config.reasoning ?? "off",
   })).session;
   if (stopped) { session.dispose(); return; }
   for (const input of queued.splice(0)) project(input, true);
   await session.bindExtensions({ mode: "rpc", onError: () => {} });
-  const activeNames = session.getActiveToolNames();
-  if (activeNames.includes("broker") && activeNames[0] !== "broker") {
-    session.setActiveToolsByName(["broker", ...activeNames.filter((name) => name !== "broker")]);
-  }
+  session.setActiveToolsByName(config.tools.map(tool => tool.name));
   const refreshExtensionState = () => {
-    const active = new Set(session!.getActiveToolNames());
-    const allActive = session!.getAllTools().filter((tool) => active.has(tool.name));
-    activeTools = [
-      ...allActive.filter((tool) => tool.name === "broker"),
-      ...allActive.filter((tool) => tool.name !== "broker"),
-    ].map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
-    const extraTools = allActive.filter((tool) => tool.name !== "broker");
-    extraToolDeclarations = extraTools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
+    activeTools = config.tools.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.inputSchema as TSchema }));
     const toolLines: string[] = [];
     const guidelines = new Set<string>();
-    for (const tool of extraTools) {
-      const def = session!.getToolDefinition(tool.name);
-      const snippet = (def?.promptSnippet ?? tool.description.split(/\r?\n/)[0] ?? "").trim();
+    for (const tool of config.tools) {
+      const snippet = tool.promptSnippet?.trim();
       if (snippet) toolLines.push(`- ${tool.name}: ${snippet}`);
       for (const rule of tool.promptGuidelines ?? []) {
         const cleaned = rule.trim();
@@ -771,7 +707,7 @@ export async function run(value: Bridge) {
       refreshExtensionState();
       config.systemPrompt = permit.systemPrompt;
       if (purpose === 'answer') config.volatilePrompt = permit.volatilePrompt;
-      applyRequestPrompt(config.provider, payload, {
+      applyRequestPrompt(anthropic ? "anthropic" : "openai", payload, {
         volatilePrompt: purpose === 'answer' ? permit.volatilePrompt : '',
         systemPrompt: withExtensionPrompt(permit.systemPrompt),
       });
@@ -780,7 +716,7 @@ export async function run(value: Bridge) {
       const limits = reductionLimits({ ...config, calibration: taskCalibration });
       const used = Math.ceil(effectiveTokens(estimated, limits));
       const available = Math.floor(config.contextWindow - used - 256);
-      const outputKey = config.provider !== 'anthropic' && payload.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
+      const outputKey = !anthropic && payload.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
       const requested = Number(payload[outputKey] ?? config.maxOutputTokens);
       if (available < 256 || (purpose === 'compact' && used >= limits.ceiling)) {
         throw new Error('当前请求超出上下文窗口，原文已保留');
@@ -801,7 +737,7 @@ export async function run(value: Bridge) {
       const headers = new Headers(init.headers);
       headers.delete("authorization");
       headers.delete("x-api-key");
-      if (config.provider === "anthropic") headers.set("x-api-key", permit.credential);
+      if (config.authScheme === "x_api_key") headers.set("x-api-key", permit.credential);
       else headers.set("authorization", "Bearer " + permit.credential);
       const requestInit: RequestInit = { ...init, headers, body, redirect: "error", signal: fetchSignal };
       const response = config.restrictPrivateNetwork
@@ -872,7 +808,7 @@ export async function run(value: Bridge) {
         { role: "user", content: userInstruction, timestamp: Date.now() },
       ] as never);
     const fitOf = (llmMessages: ReturnType<typeof convertToLlm>) => {
-      const raw = tokens([systemMessage(withExtensionPrompt(config.systemPrompt), extraToolDeclarations), ...llmMessages]) + CONTEXT_OVERHEAD;
+      const raw = tokens([systemMessage(withExtensionPrompt(config.systemPrompt)), ...llmMessages]) + CONTEXT_OVERHEAD;
       const used = Math.ceil(effectiveTokens(raw, limits));
       const available = Math.floor(config.contextWindow - used - 256);
       return {
@@ -924,7 +860,7 @@ export async function run(value: Bridge) {
     if (!fit.fitsAny) {
       const err = new Error("待整理对话超出模型窗口，无法生成交接说明");
       if (!cancelled()) {
-        try { await rpc({ type: "compact", compactMode: "record_failure", firstEntry, lastEntry, text: err.message }); } catch { /* best-effort */ }
+        try { await rpc({ type: "compact", compactMode: "record_failure", firstEntry, lastEntry, text: "context_overflow" }); } catch { /* best-effort */ }
       }
       throw err;
     }
@@ -964,7 +900,7 @@ export async function run(value: Bridge) {
     totalTimer.unref?.();
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal;
 
-    const reasoning = handoverReasoning(config.provider, config.reasoning, maintain);
+    const reasoning = handoverReasoning(anthropic ? "anthropic" : "openai", config.reasoning, maintain);
     purpose = "compact";
     activeInvoke = undefined;
     const startedMs = Date.now();
@@ -985,7 +921,7 @@ export async function run(value: Bridge) {
           maxRetries: 0,
           fetch: globalThis.fetch,
           reasoning,
-          ...(config.provider === "anthropic" && {
+          ...(anthropic && {
             cacheRetention: "long" as const,
             ...(extendedBudget && { thinkingBudgets: { high: extendedBudget } }),
           }),
@@ -1050,7 +986,7 @@ export async function run(value: Bridge) {
           compactMode: "record_failure",
           firstEntry,
           lastEntry,
-          text: failure.message,
+          text: reason(failure, httpFailure?.status),
         });
       } catch { /* best-effort failure recording */ }
       throw failure;
@@ -1096,7 +1032,7 @@ export async function run(value: Bridge) {
     if (state.unfit()) {
       const wan = (value: number) => `${(value / 10_000).toFixed(1)} 万`;
       const detail = state.trusted || state.level() >= state.hard ? `约 ${wan(state.level())} Token，上限 ${wan(state.hard)}` : `约 ${wan(state.count())} Token，已到模型窗口 ${wan(state.window)}的九成`;
-      const live = new Set(manager.buildContextEntries().map(entry => entry.id));
+      const live = new Set(contextEntries().map(entry => entry.id));
       const failure = [...failedHere].findLast(([target]) => live.has(targetStart(target)));
       if (failure) {
         const reason = failure[1] ? `（${failure[1]}）` : '';
@@ -1106,7 +1042,7 @@ export async function run(value: Bridge) {
     }
     return transform ? transform(state.messages, signal) : state.messages;
   };
-  if (config.provider === "anthropic") {
+  if (anthropic) {
     const stream = session.agent.streamFunction;
     session.agent.streamFunction = (requestModel, context, options) => stream(requestModel, context, {
       ...options, cacheRetention: "long",
@@ -1139,6 +1075,7 @@ export async function run(value: Bridge) {
         }
       }
       send({ type: "snapshot", invokeId: activeInvoke, inputTokens, estimatedTokens: requestEstimate, cacheRead: event.message.usage.cacheRead, cacheWrite: event.message.usage.cacheWrite, outputTokens: event.message.usage.output, modelStatus: event.message.stopReason === "error" || overflow ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded" });
+      activeInvoke = undefined;
     }
   });
 
@@ -1170,7 +1107,9 @@ export async function run(value: Bridge) {
           continue;
         }
       }
-      throw new Error("Model unavailable");
+      if (overflow) throw new ModelFailure("context_overflow");
+      if (last?.role === "assistant" && last.stopReason === "length") throw new ModelFailure("truncated");
+      throw new ModelFailure(reason(requestFailure ?? new Error(last?.role === "assistant" ? last.errorMessage : ""), httpFailure?.status));
     }
   } catch (error) { throw requestFailure ?? error; }
   finally { globalThis.fetch = originalFetch; session.dispose(); }

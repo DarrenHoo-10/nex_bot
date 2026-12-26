@@ -66,6 +66,7 @@ pub struct Effect {
 pub struct RunSpec {
     pub context: WorkspaceContext,
     pub history: Snapshot,
+    pub pending_calls: std::collections::HashMap<String, core_wire::runner::v1::PendingState>,
     pub run_id: String,
     pub generation: u64,
     pub start: StartRun,

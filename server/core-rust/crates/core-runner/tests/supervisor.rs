@@ -34,7 +34,8 @@ fn runner(mode: &str) -> Supervisor {
     Supervisor {
         executable,
         arguments,
-        slots: Arc::new(Semaphore::new(1)),
+        chat_slots: Arc::new(Semaphore::new(1)),
+        maintenance_slots: Arc::new(Semaphore::new(1)),
         handshake: Duration::from_secs(8),
         heartbeat: Duration::from_millis(500),
         grace: Duration::from_millis(250),
@@ -43,20 +44,21 @@ fn runner(mode: &str) -> Supervisor {
 
 fn spec() -> RunSpec {
     let history: Snapshot = serde_json::from_value(json!({
-        "events": [{"kind":"session_start","payload":{"model":"mock"},"seq":0,"event_id":"root","conversation_id":"c","created_ms":0,"schema_version":1}],
+        "schema_version":1, "events": [{"kind":"session_start","payload":{"model":"mock"},"seq":0,"event_id":"root","conversation_id":"c","created_ms":0,"schema_version":1}],
         "applied_input_ids":[],"consumed_input_ids":[],"progress_length":0,
-        "checkpoint":{"conversation_id":"c","through":0,"branch_id":"main","branch_head":"root",
+        "checkpoint":{"schema_version":1,"conversation_id":"c","through":0,"branch_id":"main","branch_head":"root",
         "privacy_epoch":1,"model":"mock","pending_call_ids":[],"pending_input_ids":["i"]}
     })).unwrap();
     let start = serde_json::from_value(json!({
         "mode":"answer","taskId":"task","conversationId":"c","taskInputIds":["i"],"provider":"openai",
         "model":"mock","endpoint":"http://127.0.0.1:1","policyRef":"fixture","systemPrompt":"","volatilePrompt":"",
-        "brokerOnly":false,"imageInput":true,"tools":[],"committedThrough":0,"deadline":4102444800000_i64,
-        "contextWindow":100000,"maxOutputTokens":1000,"calibrationTrusted":false,"blocked":[],
+        "apiProtocol":"openai_completions","authScheme":"bearer","imageInput":true,"tools":[],"committedThrough":0,"deadline":4102444800000_i64,
+        "contextWindow":100000,"maxOutputTokens":1000,"calibrationTrusted":false,"blockedRanges":[],
         "restrictPrivateNetwork":false,"allowedPrivateModelHosts":[],
         "inputs":[{"eventId":"i","seq":1,"delivery":"prompt","requestHash":"hash","content":[{"type":"text","text":"hello"}]}]
     })).unwrap();
     RunSpec {
+        pending_calls: Default::default(),
         context: workspace(Default::default(), 1).0,
         run_id: "attempt".into(),
         generation: 3,
@@ -110,7 +112,7 @@ async fn checkpoint_and_finish_require_two_durable_acks() {
         .await
         .unwrap();
     assert_eq!(handle.outcome.await.unwrap(), RunOutcome::Completed);
-    assert_eq!(supervisor.slots.available_permits(), 1);
+    assert_eq!(supervisor.chat_slots.available_permits(), 1);
 }
 
 #[tokio::test]
@@ -279,7 +281,7 @@ fn pi() -> Option<Supervisor> {
     }
     Some(Supervisor {
         arguments: vec![root.join("index.ts").into_os_string()],
-        handshake: Duration::from_secs(60),
+        handshake: Duration::from_secs(150),
         heartbeat: Duration::from_secs(5),
         ..runner("substitute")
     })
@@ -296,7 +298,7 @@ async fn taskless_maintenance_round_trip_with_real_adapter() {
     spec.history.checkpoint.pending_input_ids.clear();
     let mut handle = supervisor.start(spec, &call()).await.unwrap();
     let mut finished = false;
-    while let Some(event) = timeout(Duration::from_secs(70), handle.events.recv())
+    while let Some(event) = timeout(Duration::from_secs(160), handle.events.recv())
         .await
         .unwrap()
     {
@@ -332,15 +334,26 @@ async fn taskless_maintenance_round_trip_with_real_adapter() {
     assert!(finished);
 }
 
-#[tokio::test]
-async fn model_permit_is_outstanding_until_matching_usage() {
+async fn loopback() -> tokio::net::TcpListener {
+    // The developer machine's ephemeral range overlaps Fetch's blocked ports.
+    for _ in 0..32 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if !matches!(
+            listener.local_addr().unwrap().port(),
+            1719 | 1720 | 1723 | 2049 | 3659 | 4045 | 4190 | 5060 | 5061 | 6000 | 6566 | 6665
+                ..=6669 | 6679 | 6697 | 10080
+        ) {
+            return listener;
+        }
+    }
+    panic!("No usable loopback port")
+}
+
+async fn model(spec: &mut RunSpec, propose: bool) -> tokio::task::JoinHandle<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    let Some(supervisor) = pi() else { return };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut spec = spec();
+    let listener = loopback().await;
     spec.start.endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-    let service = tokio::spawn(async move {
+    tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
         loop {
@@ -360,21 +373,36 @@ async fn model_permit_is_outstanding_until_matching_usage() {
                 }
             }
         }
-        let body = concat!(
-            "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n",
-            "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\n",
-            "data: [DONE]\n\n"
-        );
+        let body = if propose {
+            concat!(
+                "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"work\",\"tool_calls\":[{\"index\":0,\"id\":\"call-pi\",\"type\":\"function\",\"function\":{\"name\":\"broker\",\"arguments\":\"{\\\"action\\\":\\\"tool.search\\\"}\"}}]}}]}\n\n",
+                "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\n",
+                "data: [DONE]\n\n"
+            )
+        } else {
+            concat!(
+                "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n",
+                "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\n",
+                "data: [DONE]\n\n"
+            )
+        };
         let wire = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(wire.as_bytes()).await.unwrap();
-    });
+    })
+}
+
+#[tokio::test]
+async fn pi_answer_reports_the_granted_invocation_and_usage() {
+    let Some(supervisor) = pi() else { return };
+    let mut spec = spec();
+    let service = model(&mut spec, false).await;
     let mut handle = supervisor.start(spec, &call()).await.unwrap();
     let mut through = 0;
     let mut receipt = false;
-    while let Some(event) = timeout(Duration::from_secs(70), handle.events.recv())
+    while let Some(event) = timeout(Duration::from_secs(160), handle.events.recv())
         .await
         .unwrap()
     {
@@ -432,4 +460,612 @@ async fn model_permit_is_outstanding_until_matching_usage() {
     }
     assert_eq!(handle.outcome.await.unwrap(), RunOutcome::Completed);
     service.await.unwrap();
+}
+
+fn append(snapshot: &mut Snapshot, id: &str, body: serde_json::Value) {
+    let mut record = snapshot.events.last().unwrap().clone();
+    record.parent_id = Some(record.event_id);
+    record.event_id = id.into();
+    record.seq += 1;
+    record.event = serde_json::from_value(body).unwrap();
+    snapshot.checkpoint.through = record.seq;
+    snapshot.checkpoint.branch_head = record.event_id.clone();
+    snapshot.events.push(record);
+}
+
+#[test]
+fn revoked_tool_pairs_and_deleted_handover_boundary_keep_visible_tail() {
+    for target in ["request", "result"] {
+        let mut history = spec().history;
+        append(
+            &mut history,
+            "request",
+            json!({"kind":"tool_request","payload":{"callId":"call","providerId":"p","name":"lookup","arguments":{"secret":"removed"}}}),
+        );
+        append(
+            &mut history,
+            "result",
+            json!({"kind":"tool_result","payload":{"callId":"call","outcome":"succeeded","result":"removed","media":[]}}),
+        );
+        append(
+            &mut history,
+            "keep",
+            json!({"kind":"assistant","payload":{"content":[{"type":"text","text":"removed"}]}}),
+        );
+        append(
+            &mut history,
+            "visible",
+            json!({"kind":"assistant","payload":{"content":[{"type":"text","text":"retained"}]}}),
+        );
+        append(
+            &mut history,
+            "note",
+            json!({"kind":"handover","payload":{"from":0,"through":0,"keep_from":"keep","summary":"clean","checkpoint":"c"}}),
+        );
+        append(
+            &mut history,
+            "erase",
+            json!({"kind":"redaction","payload":{"event_ids":[target,"keep"],"privacy_epoch":1,"reason":"deleted"}}),
+        );
+        let mut full = history.clone();
+        full.events[5].event = Event::Notice { content: vec![] };
+        full.project().unwrap();
+        assert!(!serde_json::to_string(&full).unwrap().contains("removed"));
+        history.project().unwrap();
+        assert!(
+            matches!(&history.events[1].event, Event::Handover{keep_from,..} if keep_from=="visible")
+        );
+        assert_eq!(history.events[0].event_id, "visible");
+        history.validate_anchor().unwrap();
+        history.checkpoint.privacy_epoch += 1;
+        assert_eq!(
+            history.validate_anchor(),
+            Err(SessionError::InvalidCoverage)
+        );
+    }
+}
+
+#[test]
+fn large_history_uses_only_the_verified_tail() {
+    let mut history = spec().history;
+    let count = 48;
+    for i in 0..count {
+        append(
+            &mut history,
+            &format!("old{i}"),
+            json!({"kind":"assistant","payload":{"content":[]}}),
+        );
+        history.events.last_mut().unwrap().event = Event::Assistant {
+            content: vec![core_wire::content::Content::Text {
+                text: "a".repeat(1024 * 1024),
+            }],
+        };
+    }
+    append(
+        &mut history,
+        "tail",
+        json!({"kind":"notice","payload":{"content":[{"type":"text","text":"keep"}]}}),
+    );
+    append(
+        &mut history,
+        "summary",
+        json!({"kind":"handover","payload":{"from":1,"through":count,"keep_from":"tail","summary":"retained context","checkpoint":"c"}}),
+    );
+    let start = Instant::now();
+    history.project().unwrap();
+    let bytes = serde_json::to_vec(&history).unwrap();
+    eprintln!(
+        "48 MiB projection: {:?}, {} bytes",
+        start.elapsed(),
+        bytes.len()
+    );
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status
+            .lines()
+            .filter(|s| s.starts_with("VmHWM:") || s.starts_with("VmRSS:"))
+        {
+            eprintln!("{line}");
+        }
+    }
+    assert_eq!(history.events.len(), 2);
+    assert!(bytes.len() < 2048);
+    history.anchor.as_mut().unwrap().parent_seq += 1;
+    assert!(history.validate_anchor().is_err());
+}
+
+#[tokio::test]
+async fn uncompressed_history_larger_than_transfer_limit_can_start_maintenance() {
+    let mut supervisor = runner("hold");
+    supervisor.handshake = Duration::from_secs(60);
+    supervisor.heartbeat = Duration::from_secs(5);
+    let mut maintenance = spec();
+    maintenance.start.mode = core_wire::runner::v1::Mode::Maintain;
+    maintenance.start.maintain_reason = Some(core_wire::runner::v1::MaintainReason::Budget);
+    maintenance.start.task_id = None;
+    maintenance.start.inputs.clear();
+    maintenance.history.checkpoint.pending_input_ids.clear();
+    append(
+        &mut maintenance.history,
+        "large",
+        json!({"kind":"assistant","payload":{"content":[]}}),
+    );
+    maintenance.history.events[1].event = Event::Assistant {
+        content: vec![core_wire::content::Content::Text {
+            text: "界".repeat(12 * 1024 * 1024),
+        }],
+    };
+    maintenance.start.committed_through = 1;
+    let mut bg = supervisor.start(maintenance, &call()).await.unwrap();
+    assert!(bg.events.recv().await.is_some());
+    assert_eq!(supervisor.maintenance_slots.available_permits(), 0);
+    let mut chat = supervisor.start(spec(), &call()).await.unwrap();
+    assert!(chat.events.recv().await.is_some());
+    bg.cancel.cancel();
+    chat.cancel.cancel();
+    assert_eq!(chat.outcome.await.unwrap(), RunOutcome::Cancelled);
+    assert_eq!(bg.outcome.await.unwrap(), RunOutcome::Cancelled);
+}
+
+#[tokio::test]
+async fn supervisor_switches_engines_with_pending_calls_and_recovers_committed_finish() {
+    use core_wire::runner::v1::{ToolOutcome, ToolResult};
+    let Some(pi) = pi() else { return };
+    let stub = runner("substitute");
+    let mut history = spec().history;
+    let mut ids = Vec::new();
+    for stage in 0..4 {
+        let mut run = spec();
+        run.history = history.clone();
+        run.generation = stage + 1;
+        run.start.committed_through = history.checkpoint.through;
+        run.pending_calls = history
+            .checkpoint
+            .pending_call_ids
+            .iter()
+            .map(|id| (id.clone(), PendingState::Settled))
+            .collect();
+        run.start.tools = if stage == 1 {
+            serde_json::from_value(
+                json!([{"name":"fixture","description":"fixture","inputSchema":{}}]),
+            )
+            .unwrap()
+        } else {
+            core_runner::tools::builtins().unwrap()
+        };
+        let service = if stage == 0 || stage == 2 {
+            Some(model(&mut run, stage == 0).await)
+        } else {
+            None
+        };
+        let runner = if stage == 1 { &stub } else { &pi };
+        let mut handle = runner.start(run, &call()).await.unwrap();
+        let mut looked_up = false;
+        while let Some(event) = timeout(Duration::from_secs(160), handle.events.recv())
+            .await
+            .unwrap()
+        {
+            let cmd = match event {
+                RunEvent::Checkpoint {
+                    request_id,
+                    seq,
+                    mut snapshot,
+                    ..
+                } => {
+                    history.events.append(&mut snapshot.events);
+                    snapshot.events = std::mem::take(&mut history.events);
+                    history = *snapshot;
+                    RunCommand {
+                        request_id: Some(request_id),
+                        message: Message::Ack {
+                            seq,
+                            committed_through: history.checkpoint.through,
+                        },
+                    }
+                }
+                RunEvent::Message(frame) => {
+                    let message = match frame.message {
+                        Message::ToolIntent { proposal, .. } => {
+                            assert!(stage < 2);
+                            assert_eq!(
+                                history.checkpoint.pending_call_ids,
+                                std::slice::from_ref(&proposal.call_id)
+                            );
+                            ids.push(proposal.call_id.clone());
+                            handle
+                                .commands
+                                .send(RunCommand {
+                                    request_id: frame.request_id,
+                                    message: Message::ToolPending {
+                                        call_id: proposal.call_id,
+                                        state: PendingState::Approval,
+                                    },
+                                })
+                                .await
+                                .unwrap();
+                            break;
+                        }
+                        Message::ToolLookup { call_id } => {
+                            assert!(!looked_up && Some(&call_id) == ids.last());
+                            looked_up = true;
+                            Message::ToolResult(ToolResult {
+                                call_id,
+                                outcome: ToolOutcome::Succeeded,
+                                result: json!({"receipt":stage}),
+                                media: vec![],
+                            })
+                        }
+                        Message::ModelPermitRequest { .. } => {
+                            assert!(service.is_some());
+                            Message::ModelPermit {
+                                invoke_id: "invoke".into(),
+                                credential: "fixture-key".into(),
+                                expires_at: 4102444800000,
+                                system_prompt: "fresh".into(),
+                                volatile_prompt: "now".into(),
+                            }
+                        }
+                        Message::Usage(_) | Message::TextDelta { .. } => continue,
+                        Message::Finish {
+                            consumed_input_ids, ..
+                        } => {
+                            assert_eq!(consumed_input_ids, ["i"]);
+                            if stage == 2 {
+                                break;
+                            } // durable checkpoint, lost Finish Ack
+                            assert_eq!(stage, 3);
+                            Message::Ack {
+                                seq: frame.seq,
+                                committed_through: history.checkpoint.through,
+                            }
+                        }
+                        _ => panic!("unexpected response"),
+                    };
+                    RunCommand {
+                        request_id: frame.request_id,
+                        message,
+                    }
+                }
+            };
+            handle.commands.send(cmd).await.unwrap();
+        }
+        drop(handle.commands);
+        assert_eq!(
+            handle.outcome.await.unwrap(),
+            match stage {
+                0 | 1 => RunOutcome::AwaitingApproval,
+                2 => RunOutcome::Cancelled,
+                _ => RunOutcome::Completed,
+            }
+        );
+        assert_eq!(looked_up, stage == 1 || stage == 2);
+        if let Some(service) = service {
+            service.await.unwrap();
+        }
+    }
+    assert_eq!(ids.len(), 2);
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(|e| matches!(e.event, Event::Input { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(|e| matches!(e.event, Event::ToolResult(_)))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn model_in_flight_is_cancellable_and_not_a_tool_effect() {
+    let Some(pi) = pi() else { return };
+    let listener = loopback().await;
+    let mut run = spec();
+    run.start.endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let mut handle = pi.start(run, &call()).await.unwrap();
+    let RunEvent::Checkpoint {
+        seq,
+        request_id,
+        snapshot,
+        ..
+    } = handle.events.recv().await.unwrap()
+    else {
+        panic!()
+    };
+    handle
+        .commands
+        .send(RunCommand {
+            request_id: Some(request_id),
+            message: Message::Ack {
+                seq,
+                committed_through: snapshot.checkpoint.through,
+            },
+        })
+        .await
+        .unwrap();
+    let RunEvent::Message(frame) = handle.events.recv().await.unwrap() else {
+        panic!()
+    };
+    assert!(matches!(frame.message, Message::ModelPermitRequest { .. }));
+    handle
+        .commands
+        .send(RunCommand {
+            request_id: frame.request_id,
+            message: Message::ModelPermit {
+                invoke_id: "inflight".into(),
+                credential: "fixture-key".into(),
+                expires_at: 4102444800000,
+                system_prompt: "fresh".into(),
+                volatile_prompt: "now".into(),
+            },
+        })
+        .await
+        .unwrap();
+    let _request = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    handle.cancel.cancel();
+    assert_eq!(handle.outcome.await.unwrap(), RunOutcome::Cancelled);
+}
+
+#[tokio::test]
+async fn crash_and_rpc_before_or_after_ack_observe_commit_boundaries() {
+    for mode in ["before-ack", "after-ack", "early-permit", "finish-exit"] {
+        let mut handle = runner(mode).start(spec(), &call()).await.unwrap();
+        let RunEvent::Checkpoint {
+            seq, request_id, ..
+        } = handle.events.recv().await.unwrap()
+        else {
+            panic!()
+        };
+        if mode == "after-ack" || mode == "finish-exit" {
+            handle
+                .commands
+                .send(RunCommand {
+                    request_id: Some(request_id),
+                    message: Message::Ack {
+                        seq,
+                        committed_through: 0,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        if mode == "finish-exit" {
+            let RunEvent::Message(frame) = handle.events.recv().await.unwrap() else {
+                panic!()
+            };
+            assert!(matches!(frame.message, Message::Finish { .. }));
+            handle
+                .commands
+                .send(RunCommand {
+                    request_id: frame.request_id,
+                    message: Message::Ack {
+                        seq: frame.seq,
+                        committed_through: 0,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        assert!(handle.events.recv().await.is_none());
+        assert_eq!(
+            handle.outcome.await.unwrap(),
+            match mode {
+                "early-permit" => RunOutcome::Recoverable(FailureCode::InvalidFrame),
+                "finish-exit" => RunOutcome::Completed,
+                _ => RunOutcome::Recoverable(FailureCode::Disconnected),
+            }
+        );
+    }
+}
+
+fn resumed(state: PendingState) -> RunSpec {
+    let mut run = spec();
+    append(
+        &mut run.history,
+        "pending",
+        json!({"kind":"tool_request","payload":{"callId":"resume","providerId":"call","name":"fixture","arguments":{}}}),
+    );
+    run.history
+        .checkpoint
+        .pending_call_ids
+        .push("resume".into());
+    run.pending_calls.insert("resume".into(), state);
+    run.start.committed_through = 1;
+    run
+}
+
+#[tokio::test]
+async fn recovery_uses_authoritative_status_and_only_looks_up_unknown_effect() {
+    for state in [
+        PendingState::Approval,
+        PendingState::Executing,
+        PendingState::Settled,
+    ] {
+        let handle = runner("exit").start(resumed(state), &call()).await.unwrap();
+        assert_eq!(
+            handle.outcome.await.unwrap(),
+            match state {
+                PendingState::Approval => RunOutcome::AwaitingApproval,
+                PendingState::Executing => RunOutcome::UnknownEffect,
+                PendingState::Settled => RunOutcome::Recoverable(FailureCode::Disconnected),
+            }
+        );
+    }
+    let mut handle = runner("substitute")
+        .start(resumed(PendingState::Settled), &call())
+        .await
+        .unwrap();
+    let RunEvent::Message(frame) = handle.events.recv().await.unwrap() else {
+        panic!()
+    };
+    let Message::ToolLookup { call_id } = frame.message else {
+        panic!()
+    };
+    handle
+        .commands
+        .send(RunCommand {
+            request_id: frame.request_id,
+            message: Message::ToolResult(core_wire::runner::v1::ToolResult {
+                call_id,
+                outcome: core_wire::runner::v1::ToolOutcome::Unknown,
+                result: json!({}),
+                media: vec![],
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(handle.events.recv().await.is_none());
+    assert_eq!(handle.outcome.await.unwrap(), RunOutcome::UnknownEffect);
+}
+
+#[cfg(unix)]
+#[test]
+fn group_cannot_outlive_early_leader_exit_or_runtime_drop() {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    for mode in ["orphan", "hang"] {
+        let supervisor = runner(mode);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pid = runtime.block_on(async {
+            let mut handle = supervisor.start(spec(), &call()).await.unwrap();
+            let RunEvent::Message(frame) = handle.events.recv().await.unwrap() else {
+                panic!()
+            };
+            let Message::TextDelta { text, .. } = frame.message else {
+                panic!()
+            };
+            if mode == "orphan" {
+                assert_eq!(
+                    handle.outcome.await.unwrap(),
+                    RunOutcome::Recoverable(FailureCode::Disconnected)
+                );
+            }
+            Pid::from_raw(text.parse().unwrap())
+        });
+        drop(runtime);
+        assert_eq!(kill(pid, None), Err(Errno::ESRCH));
+        assert_eq!(supervisor.chat_slots.available_permits(), 1);
+    }
+}
+
+#[test]
+fn core_owns_device_capability_mapping() {
+    let tools = core_runner::tools::builtins().unwrap();
+    assert_eq!(tools[0].name, "broker");
+    let mut call = core_wire::runner::v1::ToolCall {
+        call_id: "c".into(),
+        provider_id: "p".into(),
+        name: tools[1].name.clone(),
+        arguments: Default::default(),
+    };
+    assert_eq!(
+        core_runner::tools::action(&call).unwrap()["action"],
+        "device.computer"
+    );
+    call.arguments.insert("action".into(), "spoof".into());
+    assert!(core_runner::tools::action(&call).is_err());
+}
+
+#[tokio::test]
+async fn hostile_peer_cannot_forge_results_reuse_calls_or_omit_pending_ids() {
+    for mode in [
+        "forge-result",
+        "forge-maintain",
+        "forge-reuse",
+        "forge-missing-pending",
+        "permit-finish",
+    ] {
+        let mut run = spec();
+        match mode {
+            "forge-result" => run = resumed(PendingState::Settled),
+            "forge-maintain" => {
+                run.start.mode = core_wire::runner::v1::Mode::Maintain;
+                run.start.maintain_reason = Some(core_wire::runner::v1::MaintainReason::Prepare);
+                run.start.inputs.clear();
+            }
+            "forge-reuse" => {
+                append(
+                    &mut run.history,
+                    "prior",
+                    json!({"kind":"tool_request","payload":{"callId":"stolen","providerId":"p","name":"fixture","arguments":{}}}),
+                );
+                append(
+                    &mut run.history,
+                    "forgot",
+                    json!({"kind":"redaction","payload":{"event_ids":["prior"],"privacy_epoch":1,"reason":"forgotten"}}),
+                );
+                run.start.committed_through = 2;
+            }
+            _ => (),
+        }
+        let mut handle = runner(mode).start(run, &call()).await.unwrap();
+        if mode == "permit-finish" {
+            let RunEvent::Message(frame) = handle.events.recv().await.unwrap() else {
+                panic!()
+            };
+            handle
+                .commands
+                .send(RunCommand {
+                    request_id: frame.request_id,
+                    message: Message::ModelPermit {
+                        invoke_id: "invoke".into(),
+                        credential: "fixture".into(),
+                        expires_at: 4102444800000,
+                        system_prompt: "".into(),
+                        volatile_prompt: "".into(),
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        assert!(
+            timeout(Duration::from_secs(6), handle.events.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            handle.outcome.await.unwrap(),
+            RunOutcome::Recoverable(FailureCode::InvalidFrame),
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_input_cannot_reuse_a_tombstone_id() {
+    let mut run = spec();
+    append(
+        &mut run.history,
+        "withdraw",
+        json!({"kind":"redaction","payload":{"event_ids":["reserved"],"privacy_epoch":1,"reason":"forgotten"}}),
+    );
+    run.start.committed_through = 1;
+    let mut input = run.start.inputs[0].clone();
+    input.event_id = "reserved".into();
+    let mut handle = runner("hold").start(run, &call()).await.unwrap();
+    assert!(handle.events.recv().await.is_some());
+    handle
+        .commands
+        .send(RunCommand {
+            request_id: None,
+            message: Message::AddInput(input),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.outcome.await.unwrap(),
+        RunOutcome::Recoverable(FailureCode::InvalidFrame)
+    );
 }

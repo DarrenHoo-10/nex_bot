@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FileEntry } from "@earendil-works/pi-coding-agent";
 import type { WorkerEvent } from "../../personal-os/contracts.ts";
-import { isBridgedExtensionTool } from "../../personal-os/pi-extensions/index.ts";
+import { Refusal } from "./protocol.ts";
 import { Pipe, type Call, type Entry, type Input, type Media, type Part, type RecordBody, type Result, type Snapshot, type Start } from "./protocol.ts";
 
 type Image = { type: "image"; data: string; mimeType: string };
@@ -14,12 +14,13 @@ function check(value: unknown): asserts value {
   if (!value) throw new Error("Invalid session");
 }
 const marker = (text: string): Text => ({ type: "text", text });
-const api = (provider: string) => provider === "anthropic" ? "anthropic-messages" : "openai-completions";
+const api = (provider: string) => provider === "anthropic_messages" ? "anthropic-messages" : "openai-completions";
 
 export class Bridge {
   config: Config;
   private pipe: Pipe;
   private state: Snapshot;
+  private stateAnchor: Snapshot["anchor"];
   private events = new Map<string, Entry>();
   private inputs = new Map<string, Input>();
   private calls = new Map<string, Source>();
@@ -28,29 +29,50 @@ export class Bridge {
   private ids = new Map<string, string>();
   private offset = 0;
   private serial = Promise.resolve();
+  private mediaCount = 0;
+  private waitMedia: (() => void)[] = [];
+  private edits = new Map<string, string>();
+  private revoked = new Set<string>();
   private dirty = false;
   private unknown = false;
 
   constructor(pipe: Pipe, start: Start, snapshot: Snapshot) {
     this.pipe = pipe;
     this.config = { ...start, entries: [], inputs: [], dir: process.cwd() };
-    this.state = { ...snapshot, events: [] };
+    this.stateAnchor = snapshot.anchor;
+    this.state = { ...snapshot, anchor: null, events: [] };
     for (const entry of snapshot.events) {
       check(!this.events.has(entry.event_id) && entry.schema_version === 1 && entry.conversation_id === start.conversationId);
       this.events.set(entry.event_id, entry);
+      if (entry.kind === "redaction") for (const id of entry.payload.event_ids) this.revoked.add(id);
     }
   }
 
-  private async image(media: Media): Promise<Image> {
+  private async image(media: Media): Promise<Image | Text> {
+    if (this.mediaCount >= 4) await new Promise<void>(resolve => this.waitMedia.push(resolve));
+    else this.mediaCount++;
+    try {
+      return await this.read(media);
+    } catch (error) {
+      if (error instanceof Refusal && error.message === "media_unavailable") return marker("[图片已过期]");
+      throw error;
+    } finally {
+      const next = this.waitMedia.shift();
+      if (next) next();
+      else this.mediaCount--;
+    }
+  }
+
+  private async read(media: Media): Promise<Image> {
     check(["image/png", "image/jpeg", "image/webp"].includes(media.mime));
     const parts = [];
-    for (let offset = 0; offset < 32 * 1024 * 1024;) {
-      const limit = 256 * 1024;
+    for (let offset = 0; offset <= 32 * 1024 * 1024;) {
+      const limit = Math.min(256 * 1024, this.pipe.part);
       const part = await this.pipe.request<{ offset: number; data: string; eof: boolean }>(
         "MediaRead", { attachmentRef: media.attachmentRef, offset, limit }, "MediaChunk");
       check(part.offset === offset);
       const bytes = Buffer.from(part.data, "base64");
-      check(bytes.length > 0 && bytes.length <= limit);
+      check((bytes.length > 0 || (part.eof && offset > 0)) && bytes.length <= limit && offset + bytes.length <= 32 * 1024 * 1024);
       parts.push(bytes);
       offset += bytes.length;
       if (part.eof) return { type: "image", data: Buffer.concat(parts).toString("base64"), mimeType: media.mime };
@@ -65,6 +87,7 @@ export class Bridge {
   async input(item: Input): Promise<ProjectedInput | undefined> {
     check(this.config.mode !== "maintain" && item.eventId && item.requestHash);
     const prior = this.inputs.get(item.eventId);
+    check(!this.revoked.has(item.eventId) && (prior || !this.events.has(item.eventId)));
     if (prior) {
       check(item.requestHash === prior.requestHash && item.seq === prior.seq && JSON.stringify(item.content) === JSON.stringify(prior.content));
       return;
@@ -92,10 +115,17 @@ export class Bridge {
       return { ...base, type: "custom_message", customType: "nex.history", display: false,
         content: entry.payload.reason === "forgotten" ? "[已遗忘]" : "[已替换]" };
     }
+    if (entry.kind === "notice" || (entry.source_ref?.startsWith("message:") && (entry.kind === "input" ||
+        (entry.kind === "assistant" && entry.payload.content.every(part => part.type === "text"))))) {
+      const role = entry.kind === "notice" ? "system" : entry.kind === "input" ? "user" : "assistant";
+      return { ...base, type: "custom_message", customType: "nex.history", display: false,
+        content: JSON.stringify({ historical: true, ref: entry.source_ref ?? id, role,
+          content: entry.payload.content.map(part => part.type === "text" ? part.text : "[图片]").join("") }) };
+    }
     if (entry.kind === "input") {
       const { content, input_seq: seq, request_hash: hash, delivery } = entry.payload;
       this.inputs.set(id, { eventId: id, seq, requestHash: hash, content, delivery });
-      return { ...base, type: "custom_message", customType: "nex.input", content: await this.content(content),
+      return { ...base, type: "custom_message", customType: "nex.input", content: this.edits.has(id) ? [] : await this.content(content),
         display: false, details: { inputId: id, seq, hash } };
     }
     if (entry.kind === "assistant" || entry.kind === "tool_request") {
@@ -107,7 +137,7 @@ export class Bridge {
         return { type: "toolCall" as const, id: part.providerId, name: part.name, arguments: part.arguments };
       });
       return { ...base, type: "message", message: { role: "assistant", timestamp, content,
-        api: api(this.config.provider), provider: "nex", model: this.config.model,
+        api: api(this.config.apiProtocol), provider: "nex", model: this.config.model,
         stopReason: content.some(p => p.type === "toolCall") ? "toolUse" : "stop",
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } };
@@ -117,21 +147,22 @@ export class Bridge {
       check(source && !this.results.has(result.callId));
       this.results.set(result.callId, result);
       return { ...base, type: "message", message: { role: "toolResult", timestamp, toolCallId: source.call.providerId,
-        toolName: source.call.name, content: await this.resultContent(result), isError: result.outcome !== "succeeded" } };
+        toolName: source.call.name, content: this.edits.has(id) ? [] : await this.resultContent(result), isError: result.outcome !== "succeeded" } };
     }
     if (entry.kind === "handover") {
       const { from, through, keep_from, summary, checkpoint, episode } = entry.payload;
       return { ...base, type: "compaction", summary, firstKeptEntryId: keep_from, tokensBefore: 0,
         details: { checkpoint, episode, sourceFirst: path.find(e => e.seq === from)?.event_id, sourceLast: path.find(e => e.seq === through)?.event_id } };
     }
-    check(entry.kind === "summary");
-    const { from, through, content } = entry.payload;
-    if (from === through) {
-      const target = path.find(e => e.seq === from);
-      check(target);
-      return { ...base, type: "context_edit", targetId: target.event_id, replacement: { content: await this.content(content) } };
+    if (entry.kind === "excerpt") {
+      if (this.edits.get(entry.payload.target_id) !== id) return;
+      return { ...base, type: "context_edit", targetId: entry.payload.target_id, replacement: { content: await this.content(entry.payload.content) } };
     }
-    const firstKeptEntryId = path.find(e => e.seq > through && e.seq < entry.seq)?.event_id ?? id;
+    check(entry.kind === "summary");
+    const { through, content } = entry.payload;
+    const firstKeptEntryId = path.find(e => (this.stateAnchor?.summary_id === id || e.seq > through) &&
+      e.seq < entry.seq && e.kind !== "branch" && e.kind !== "session_start" &&
+      !(e.kind === "redaction" && e.payload.reason === "deleted"))?.event_id ?? id;
     return { ...base, type: "compaction", summary: content.map(part => part.type === "text" ? part.text : "[图片]").join(""),
       firstKeptEntryId, tokensBefore: 0 };
   }
@@ -139,18 +170,46 @@ export class Bridge {
   async load(start: Start) {
     const cp = this.state.checkpoint;
     const path: Entry[] = [];
-    for (let id: string | null = cp.branch_head; id;) {
+    const anchor = this.stateAnchor;
+    for (let id: string | null = cp.branch_head; id && id !== anchor?.parent_id;) {
       const entry = this.events.get(id);
       check(entry && (!path.length || path.at(-1)!.seq > entry.seq));
       path.push(entry);
       id = entry.parent_id;
     }
     path.reverse();
-    check(path[0]?.kind === "session_start");
+    if (anchor) {
+      check(anchor.through === cp.through && anchor.privacy_epoch === cp.privacy_epoch && anchor.branch_id === cp.branch_id &&
+        path[0]?.event_id === anchor.first_id && path[0].seq > anchor.parent_seq && path[0].parent_id === anchor.parent_id &&
+        cp.summary_id === anchor.summary_id && path.some(e => e.event_id === anchor.summary_id && e.seq === anchor.summary_seq &&
+          (e.kind === "handover" || e.kind === "summary")));
+      this.config.entries.push({ type: "session", version: 3, id: cp.conversation_id, timestamp: new Date(0).toISOString(), cwd: this.config.dir });
+    } else check(path[0]?.kind === "session_start");
+    // Even an uncut import fixture must not trigger reads for covered pictures.
+    const at = path.findLastIndex(e => e.kind === "handover" || e.kind === "summary");
+    const summary = path[at];
+    let begin = 0;
+    if (summary?.kind === "handover") {
+      const keep = summary.payload.keep_from;
+      begin = path.findIndex(e => e.event_id === keep);
+      check(begin >= 0 && begin <= at);
+    } else if (!anchor && summary?.kind === "summary") begin = path.findIndex(e => e.seq > summary.payload.through);
+    const visible = path.filter((entry, index) => index >= begin || entry.kind === "session_start");
+    const skipped = (entry: Entry) => entry.kind === "branch" || (entry.kind === "redaction" &&
+      (entry.payload.reason === "deleted" || !entry.payload.event_ids.includes(entry.event_id)));
+    if (summary?.kind === "handover") summary.payload.keep_from = visible.find(e => e.kind !== "session_start" && !skipped(e))?.event_id ?? summary.event_id;
+    for (const entry of visible) if (entry.kind === "excerpt") this.edits.set(entry.payload.target_id, entry.event_id);
     let parent: string | null = null;
-    for (const entry of path) {
-      const restored = await this.restore(entry, parent, path);
+    for (const entry of visible) {
+      const restored = await this.restore(entry, parent, visible);
       if (!restored) continue;
+      const previous = this.config.entries.at(-1);
+      if (previous?.type === "message" && previous.message.role === "assistant" &&
+          restored.type === "message" && restored.message.role === "assistant") {
+        previous.message.content.push(...restored.message.content);
+        if (restored.message.stopReason === "toolUse") previous.message.stopReason = "toolUse";
+        continue;
+      }
       this.config.entries.push(restored);
       if (restored.type !== "session") parent = restored.id;
     }
@@ -206,8 +265,9 @@ export class Bridge {
 
   private capture(entries: FileEntry[]) {
     const cp = this.state.checkpoint;
+    const removed = new Set(entries.flatMap(e => e.type === "context_edit" && e.replacement === null ? [e.targetId] : []));
     for (const item of entries) {
-      if (item.type === "session" || this.projected.has(item.id)) continue;
+      if (item.type === "session" || this.projected.has(item.id) || removed.has(item.id)) continue;
       this.projected.add(item.id);
       if (item.type === "custom_message" && item.customType === "nex.input") {
         const id = (item.details as { inputId: string }).inputId, input = this.inputs.get(id);
@@ -217,7 +277,7 @@ export class Bridge {
           delivery: input.delivery, content: input.content } });
         this.state.applied_input_ids.push(id);
       } else if (item.type === "message" && item.message.role === "assistant") {
-        if (["error", "aborted"].includes(item.message.stopReason)) continue;
+        if (["error", "aborted"].includes(item.message.stopReason) || (item.message.stopReason === "length" && !item.message.usage.output)) continue;
         const content: Extract<RecordBody, { kind: "assistant" }>["payload"]["content"] = [];
         for (const part of item.message.content) {
           if (part.type === "text") content.push(marker(part.text));
@@ -234,14 +294,20 @@ export class Bridge {
         const source = [...this.calls.values()].findLast(s => s.call.providerId === msg.toolCallId && cp.pending_call_ids.includes(s.call.callId));
         check(source);
         const callId = source.call.callId;
-        const result: Result = this.results.get(callId) ?? { callId, outcome: "failed", media: [], result: { error: "Invalid tool request" } };
+        const detail = msg.content.flatMap(part => part.type === "text" ? [part.text] : []).join(" ");
+        const error = /steer|skipped|interrupt/i.test(detail) ? "skipped_by_input"
+          : /truncat|length/i.test(detail) ? "truncated" : /not found|unknown tool/i.test(detail) ? "unknown_tool" : "invalid_arguments";
+        const result: Result = this.results.get(callId) ?? { callId, outcome: "validation_failed", media: [], result: { error } };
         cp.pending_call_ids = cp.pending_call_ids.filter(id => id !== callId);
         this.append(item.id, { kind: "tool_result", payload: result });
       } else if (item.type === "compaction") {
         const details = item.details as { sourceFirst: string; sourceLast: string; checkpoint: string; episode?: string };
         const first = this.events.get(this.id(details.sourceFirst)), last = this.events.get(this.id(details.sourceLast));
         check(first && last);
-        this.append(item.id, { kind: "handover", payload: { from: first.seq, through: last.seq, summary: item.summary,
+        // A leading summary is projected before the retained tail even when
+        // its durable sequence follows that tail.
+        const from = first.kind === "summary" || first.kind === "handover" ? first.payload.from : first.seq;
+        this.append(item.id, { kind: "handover", payload: { from, through: last.seq, summary: item.summary,
           checkpoint: details.checkpoint, episode: details.episode, keep_from: this.id(item.firstKeptEntryId) } });
         cp.summary_id = item.id;
       } else if (item.type === "context_edit" && item.replacement) {
@@ -249,7 +315,7 @@ export class Bridge {
         if (!target) continue;
         const raw = item.replacement.content;
         const content = typeof raw === "string" ? [marker(raw)] : raw.flatMap(part => part.type === "text" ? [marker(part.text)] : []);
-        this.append(item.id, { kind: "summary", payload: { from: target.seq, through: target.seq, content } });
+        this.append(item.id, { kind: "excerpt", payload: { target_id: target.event_id, content } });
       }
     }
   }
@@ -282,6 +348,17 @@ export class Bridge {
       progressLength: this.state.progress_length }, "Ack");
   }
 
+  async tool(providerId: string, entryId: string, entries: FileEntry[]) {
+    await this.rpc({ type: "snapshot", entries });
+    const source = [...this.calls.values()].find(s => s.entryId === entryId && s.call.providerId === providerId);
+    check(source);
+    const result = await this.pipe.request<Result>("ToolIntent", { entryId, proposal: source.call }, "ToolResult");
+    check(result.callId === source.call.callId);
+    this.results.set(result.callId, result);
+    this.requireKnown(result);
+    return { content: await this.resultContent(result), details: { source: "core" }, isError: result.outcome !== "succeeded" };
+  }
+
   async rpc(event: WorkerEvent): Promise<unknown> {
     check(!this.unknown);
     // Tools may run concurrently. Serialize only the append/commit boundary.
@@ -305,23 +382,6 @@ export class Bridge {
     switch (event.type) {
       case "request": return this.pipe.request("ModelPermitRequest", { purpose: event.purpose, model: this.config.model,
         maxTokens: this.config.maxOutputTokens }, "ModelPermit");
-      case "tool": {
-        const source = [...this.calls.values()].find(s => s.entryId === event.entryId && s.call.providerId === event.providerId);
-        check(source);
-        const proposal = source.call;
-        const external = proposal.name !== "broker" && !isBridgedExtensionTool(proposal.name);
-        if (external) this.pipe.send("ExtensionToolTrace", { phase: "start", entryId: source.entryId, proposal });
-        const result = await this.pipe.request<Result>("ToolIntent", { entryId: source.entryId, proposal,
-          mappedArguments: event.rawArgs ? event.args : undefined }, "ToolResult");
-        check(result.callId === proposal.callId);
-        this.results.set(result.callId, result);
-        if (external) this.pipe.send("ExtensionToolTrace", { phase: "end", result });
-        this.requireKnown(result);
-        const images = await Promise.all(result.media.map(media => this.image(media)));
-        if (!images.length && result.outcome === "succeeded") return result.result;
-        return { ...(result.result && typeof result.result === "object" ? result.result : { result: result.result }),
-          images, ...(result.outcome !== "succeeded" && { isError: true, outcome: result.outcome }) };
-      }
       case "done": return this.finish(event.text ? [marker(event.text)] : []);
       case "snapshot": return event.invokeId ? this.pipe.request("Usage", this.usage(event), "Ack") : { saved: true };
       case "handover_context": return this.pipe.request("HandoverContext", { coveredIds: event.coveredIds?.map(id => this.id(id)) }, "HandoverInfo");
@@ -332,7 +392,7 @@ export class Bridge {
         check(firstEntry && lastEntry);
         return this.pipe.request("Compact", { compactMode, firstEntry: this.id(firstEntry), lastEntry: this.id(lastEntry),
           startedAt, endedAt, gatheredAt, isEpisodeBoundary, contextTokens, originalTokens,
-          text: compactMode === "record_failure" ? "handover_failed" : text, invokeId, notesSnapshot, durationMs },
+          ...(compactMode === "record_failure" ? { failure: text } : { text }), invokeId, notesSnapshot, durationMs },
           compactMode === "activate" || compactMode === "activate_prepared" ? "Activated" : "Ack");
       }
       default: throw new Error("Invalid operation");

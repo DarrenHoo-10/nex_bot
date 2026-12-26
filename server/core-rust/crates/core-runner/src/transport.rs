@@ -22,8 +22,14 @@ fn validate(frame: &Frame) -> Result<(), TransportError> {
 /// Abandon the pipe after a read or write failure, including cancellation.
 /// The peer may already have consumed part of the length prefix.
 pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Frame, TransportError> {
+    read_limited(reader, MAX_FRAME_BYTES).await
+}
+pub(crate) async fn read_limited(
+    reader: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> Result<Frame, TransportError> {
     let size = reader.read_u32().await.map_err(|_| Disconnected)? as usize;
-    if size > MAX_FRAME_BYTES {
+    if size > limit {
         return Err(Protocol(FailureCode::LimitExceeded));
     }
     let mut bytes = vec![0; size];
@@ -40,9 +46,16 @@ pub async fn write_frame(
     writer: &mut (impl AsyncWrite + Unpin),
     frame: &Frame,
 ) -> Result<(), TransportError> {
+    write_limited(writer, frame, MAX_FRAME_BYTES).await
+}
+pub(crate) async fn write_limited(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &Frame,
+    limit: usize,
+) -> Result<(), TransportError> {
     validate(frame)?;
     let bytes = serde_json::to_vec(frame).map_err(|_| Protocol(FailureCode::InvalidFrame))?;
-    if bytes.len() > MAX_FRAME_BYTES {
+    if bytes.len() > limit {
         return Err(Protocol(FailureCode::LimitExceeded));
     }
     writer

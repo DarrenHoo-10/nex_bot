@@ -1,11 +1,13 @@
 //! One slot covers the whole process tree, including handshaking and reaping.
 mod checkpoint;
 mod protocol;
+mod tree;
+use core_domain::session::v1::Snapshot;
 
-use crate::transport::{TransportError, read_frame, write_frame};
+use crate::transport::{TransportError, read_frame, read_limited, write_limited};
 use core_domain::{CoreError, ports::*};
 use core_wire::runner::v1::*;
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use protocol::Protocol;
 use std::{
     ffi::OsString,
@@ -25,7 +27,8 @@ pub struct Supervisor {
     pub executable: PathBuf,
     /// Trusted launcher arguments only. Per-run data belongs on the pipe.
     pub arguments: Vec<OsString>,
-    pub slots: Arc<Semaphore>,
+    pub chat_slots: Arc<Semaphore>,
+    pub maintenance_slots: Arc<Semaphore>,
     pub handshake: Duration,
     pub heartbeat: Duration,
     pub grace: Duration,
@@ -65,35 +68,34 @@ impl Runner for Supervisor {
         {
             return Err(CoreError::Invalid);
         }
+        let slots = match start.mode {
+            Mode::Answer => &self.chat_slots,
+            Mode::Maintain => &self.maintenance_slots,
+        };
         let slot = tokio::select! {
             biased;
             () = call.cancel.cancelled() => return Err(CoreError::Busy),
             () = sleep_until(deadline.min(call.deadline)) => return Err(CoreError::Timeout),
-            slot = self.slots.clone().acquire_owned() => slot.map_err(|_| CoreError::Busy)?,
+            slot = slots.clone().acquire_owned() => slot.map_err(|_| CoreError::Busy)?,
         };
-        spec.history.project().map_err(|_| CoreError::Invalid)?;
-        // A queued pre-withdrawal input must not reintroduce a masked body.
-        for event in &spec.history.events {
-            if matches!(
-                event.event,
-                core_domain::session::v1::Event::Redaction { .. }
-            ) {
-                if spec
-                    .start
-                    .inputs
-                    .iter()
-                    .any(|input| input.event_id == event.event_id)
-                {
-                    return Err(CoreError::Conflict);
-                }
-                spec.start.prepared_handover = None;
-            }
+        let ids = protocol::Ids::history(&spec.history);
+        // A later valid handover may cut the tombstone out of the selected
+        // tail. Never forward a prepared body from an unverified privacy epoch.
+        if spec
+            .history
+            .events
+            .iter()
+            .any(|r| matches!(r.event, core_domain::session::v1::Event::Redaction { .. }))
+        {
+            spec.start.prepared_handover = None;
         }
-        let history =
-            checkpoint::split(&spec.run_id, &spec.history).map_err(|_| CoreError::TooLarge)?;
-        let protocol = Protocol::new(&spec);
+        spec.history.project().map_err(|_| CoreError::Invalid)?;
+        let protocol = Protocol::new(&spec, ids).map_err(|_| CoreError::Invalid)?;
+        let history = spec.history;
         let home = tempfile::tempdir().map_err(|_| CoreError::Internal)?;
         let mut launch = CommandWrap::with_new(&self.executable, |cmd| {
+            #[cfg(unix)]
+            cmd.process_group(0);
             cmd.args(&self.arguments)
                 .env_clear()
                 .current_dir(home.path())
@@ -112,10 +114,10 @@ impl Runner for Supervisor {
         launch.wrap(KillOnDrop);
         #[cfg(windows)]
         launch.wrap(process_wrap::tokio::JobObject);
-        #[cfg(unix)]
-        launch.wrap(process_wrap::tokio::ProcessGroup::leader());
         call.check()?;
-        let mut child = launch.spawn().map_err(|_| CoreError::Internal)?;
+        let mut tree =
+            tree::Tree::new(launch.spawn().map_err(|_| CoreError::Internal)?, home, slot)?;
+        let child = &mut tree.child;
         let input = child.stdin().take().ok_or(CoreError::Internal)?;
         let output = child.stdout().take().ok_or(CoreError::Internal)?;
         let mut stderr = child.stderr().take().ok_or(CoreError::Internal)?;
@@ -146,19 +148,25 @@ impl Runner for Supervisor {
             commands,
             events,
             cancellation: None,
+            interrupted_write: false,
         };
         let grace = self.grace;
         let handshake = self.handshake;
         tokio::spawn(async move {
             // Discard every byte. At most one content-free diagnostic per second.
+            let run = core_domain::access::RequestHash::of(pipe.run.as_bytes());
             let drain = tokio::spawn(async move {
                 let mut buf = [0; 4096];
                 let mut next = Instant::now();
                 while let Ok(1..) = stderr.read(&mut buf).await {
                     if Instant::now() >= next {
-                        eprintln!("runner stderr suppressed");
+                        eprintln!(
+                            "runner stderr suppressed run_hash={:02x?}",
+                            &run.bytes()[..6]
+                        );
                         next = Instant::now() + Duration::from_secs(1);
                     }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             });
             let mut reason = CancelReason::User;
@@ -169,7 +177,7 @@ impl Runner for Supervisor {
                 code = pipe.drive(history, spec.start, handshake) => code,
             };
             let result = pipe.protocol.outcome(failed);
-            if !pipe.protocol.completed {
+            if !pipe.protocol.completed && !pipe.interrupted_write {
                 let _ = timeout(
                     grace.min(Duration::from_millis(250)),
                     pipe.send(
@@ -182,32 +190,19 @@ impl Runner for Supervisor {
                 .await;
             }
             drop(pipe);
-            reap(&mut *child, grace).await;
+            tree.reap(grace).await;
             drain.abort();
             let _ = drain.await;
-            drop(child);
-            drop(home);
-            drop(slot);
             let _ = finish.send(result);
         });
         Ok(handle)
     }
 }
 
-async fn reap(child: &mut dyn ChildWrapper, grace: Duration) {
-    let exited = matches!(timeout(grace, child.wait()).await, Ok(Ok(_)));
-    // Unix wait can reap the leader while its grandchildren still hold files.
-    if !exited || cfg!(unix) {
-        let _ = child.start_kill();
-        if !exited {
-            let _ = child.wait().await;
-        }
-    }
-}
-
 struct Pipe {
     run: String,
     generation: u64,
+    interrupted_write: bool,
     sent: u64,
     received: u64,
     input: ChildStdin,
@@ -241,10 +236,16 @@ impl Pipe {
             request_id,
             message,
         };
-        timeout(self.heartbeat, write_frame(&mut self.input, &frame))
-            .await
-            .map_err(|_| FailureCode::HeartbeatTimeout)?
-            .map_err(failure)
+        self.interrupted_write = true;
+        timeout(
+            self.heartbeat,
+            write_limited(&mut self.input, &frame, self.protocol.limit),
+        )
+        .await
+        .map_err(|_| FailureCode::HeartbeatTimeout)?
+        .map_err(failure)?;
+        self.interrupted_write = false;
+        Ok(())
     }
 
     fn check(&mut self, frame: &Frame) -> Result<(), FailureCode> {
@@ -258,12 +259,9 @@ impl Pipe {
         Ok(())
     }
 
-    async fn begin(
-        &mut self,
-        history: Vec<Checkpoint>,
-        start: StartRun,
-    ) -> Result<(), FailureCode> {
+    async fn begin(&mut self, history: Snapshot, start: StartRun) -> Result<(), FailureCode> {
         let offered = Capabilities {
+            session_versions: vec![core_domain::session::v1::VERSION],
             major: VERSION,
             minor: 0,
             engine: "core".into(),
@@ -288,7 +286,10 @@ impl Pipe {
         };
         ready.check(&[])?;
         if ready.engine.is_empty()
-            || ready.max_frame_bytes != offered.max_frame_bytes
+            || ready.minor > offered.minor
+            || ready.max_frame_bytes > offered.max_frame_bytes
+            || ready.session_versions != offered.session_versions
+            || ready.tools != offered.tools
             || !ready.streaming
             || !ready.compression
             || ready.context_tokens < offered.context_tokens
@@ -300,15 +301,23 @@ impl Pipe {
         {
             return Err(FailureCode::UnsupportedCapability);
         }
-        for chunk in history {
+        self.protocol.limit = ready.max_frame_bytes as usize;
+        let mut pages = checkpoint::encode(history, self.run.clone(), self.protocol.limit);
+        let mut last = false;
+        while let Some(chunk) = pages.recv().await {
+            let chunk = chunk?;
+            last = chunk.last_page && chunk.part + 1 == chunk.parts;
             self.send(None, Message::Checkpoint(chunk)).await?;
+        }
+        if !last {
+            return Err(FailureCode::InvalidFrame);
         }
         self.send(None, Message::StartRun(Box::new(start))).await
     }
 
     async fn drive(
         &mut self,
-        history: Vec<Checkpoint>,
+        history: Snapshot,
         start: StartRun,
         handshake: Duration,
     ) -> FailureCode {
@@ -332,7 +341,7 @@ impl Pipe {
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut waiting = None;
         loop {
-            let frame = read_frame(output);
+            let frame = read_limited(output, self.protocol.limit);
             tokio::pin!(frame);
             loop {
                 tokio::select! {
@@ -359,6 +368,7 @@ impl Pipe {
                     frame = &mut frame => {
                         let frame = frame.map_err(failure)?;
                         self.check(&frame)?;
+                        ping.reset();
                         if let Message::Pong { nonce } = frame.message {
                             if waiting.take() != Some(nonce) {
                                 return Err(FailureCode::InvalidFrame);
@@ -367,6 +377,7 @@ impl Pipe {
                             timeout(self.heartbeat, self.events.send(event)).await
                                 .map_err(|_| FailureCode::LimitExceeded)?
                                 .map_err(|_| FailureCode::Cancelled)?;
+                            ping.reset();
                         }
                         break;
                     }

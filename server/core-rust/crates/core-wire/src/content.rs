@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 pub type Object = Map<String, Value>;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
     Prompt,
@@ -12,7 +12,7 @@ pub enum Delivery {
     Supplement,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -25,14 +25,14 @@ pub enum Content {
     ToolResult(ToolResult),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Media {
     pub attachment_ref: String,
     pub mime: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     /// Stable across attempts, independent of a provider reusing a proposal id.
@@ -49,10 +49,14 @@ pub enum ToolOutcome {
     Failed,
     Rejected,
     Cancelled,
+    /// No dispatch took place. Only valid for a rejected proposal in the same checkpoint.
+    ValidationFailed,
+    /// Core sealed the external call as non-replayable and supplied an explanation.
+    Interrupted,
     Unknown,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResult {
     pub call_id: String,
