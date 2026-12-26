@@ -22,6 +22,7 @@ pub const JOBS: &[Job] = &[
     job!(AUTHORIZE, authorize),
     job!("feishu.maintenance", maintenance),
     job!(PROFILE, profile),
+    job!("feishu.groups", groups),
     job!("feishu.approvals", approvals),
     Job {
         name: PRIVATE,
@@ -54,9 +55,11 @@ async fn send(r: Run) -> Next {
         let a = tx.claim_feishu_part().await?;
         tx.commit().await?;
         let Some(a) = a else { break };
+        // Only preparation errors escape perform. A lost send response must
+        // never be classified as a retryable preflight exception.
         let outcome = perform(&r, &cfg, &a.part)
             .await
-            .unwrap_or_else(|_| transport::unknown());
+            .unwrap_or_else(|e| transport::before_send(&e));
         let mut tx = write(&r).await?;
         tx.settle_feishu(&a, &outcome).await?;
         tx.commit().await?;
@@ -103,10 +106,7 @@ async fn perform(r: &Run, cfg: &Feishu, p: &Part) -> Result<Outcome> {
             },
             None => Command::Send(s.clone()),
         };
-        return match link.post::<_, Outcome>(COMMAND, &command).await {
-            Ok(result) => Ok(result),
-            Err(_) => link.post(COMMAND, &Command::Lookup(s)).await,
-        };
+        return Ok(link.dispatch(&command).await);
     }
     let permit = cfg.permit(&p.app_id)?;
     let app = store
@@ -137,15 +137,19 @@ async fn perform(r: &Run, cfg: &Feishu, p: &Part) -> Result<Outcome> {
     if permit.is_cancelled() {
         return Err(CoreError::StaleFence);
     }
-    if let Some(body) = upload {
+    let sent = if let Some(body) = upload {
         api.upload(&s, &body).await
     } else {
         api.send(&s).await
-    }
+    };
+    Ok(transport::send_outcome(sent))
 }
 async fn publish(r: Run) -> Next {
     let cfg = r.state.service::<Feishu>()?;
     let mut tx = write(&r).await?;
+    if matches!(r.phase, Phase::Recover) {
+        tx.resume_feishu_waiting().await?;
+    }
     let more = tx.feishu_waiting(&cfg.vault).await?;
     let batch = tx.feishu_publish_batch(&cfg.vault).await?;
     tx.commit().await?;
@@ -162,6 +166,11 @@ async fn inbound(r: Run) -> Next {
     let store = r.state.store()?;
     let cfg = r.state.service::<Feishu>()?;
     let chat = r.state.service::<Links>()?;
+    if matches!(r.phase, Phase::Recover) {
+        let mut tx = write(&r).await?;
+        tx.resume_feishu_inbound().await?;
+        tx.commit().await?;
+    }
     for _ in 0..16 {
         let Some((x, at)) = store.read(&r.context).await?.feishu_next_inbound().await? else {
             return due(30000);
@@ -355,17 +364,36 @@ pub(super) async fn avatar(url: Option<&str>) -> Option<(Vec<u8>, String)> {
     }
     (!bytes.is_empty()).then_some((bytes, mime))
 }
-pub(super) async fn refresh_groups(
-    state: &AppState,
-    ctx: &WorkspaceContext,
-    call: &Call,
-    cfg: &Feishu,
-    app: &str,
-) -> Result<()> {
+async fn groups(r: Run) -> Next {
+    if matches!(r.phase, Phase::Recover) {
+        return due(0);
+    }
+    let cfg = r.state.service::<Feishu>()?;
+    let next = r
+        .state
+        .store()?
+        .read(&r.context)
+        .await?
+        .feishu_next_group_refresh()
+        .await?;
+    let Some((app, at)) = next else {
+        return Ok(Some(Instant::now() + Duration::from_secs(300)));
+    };
+    if at > now() {
+        return due(at - now());
+    }
+    let result = timeout(Duration::from_secs(45), refresh_groups(&r, &cfg, &app)).await;
+    let mut tx = write(&r).await?;
+    tx.feishu_group_refresh_result(&app, matches!(result, Ok(Ok(()))))
+        .await?;
+    tx.commit().await?;
+    due(0)
+}
+async fn refresh_groups(r: &Run, cfg: &Feishu, app: &str) -> Result<()> {
     let permit = cfg.permit(app)?;
-    let store = state.store()?;
+    let store = r.state.store()?;
     let creds = store
-        .read(ctx)
+        .read(&r.context)
         .await?
         .private_credentials(app, &cfg.cipher)
         .await?;
@@ -375,7 +403,7 @@ pub(super) async fn refresh_groups(
     for _ in 0..10 {
         let v = api.get(&url).await?;
         let data = &v["data"];
-        let complete = data["has_more"] != true;
+        let complete = !data["has_more"].as_bool().ok_or(CoreError::Invalid)?;
         let rows = data["items"].as_array().ok_or(CoreError::Invalid)?;
         for row in rows {
             if let Some(chat) = row["chat_id"].as_str() {
@@ -385,8 +413,7 @@ pub(super) async fn refresh_groups(
         if permit.is_cancelled() {
             return Err(CoreError::StaleFence);
         }
-        cfg.auth.recheck(ctx, call).await?;
-        let mut tx = store.write(ctx, &ctx.claim(store, call).await?).await?;
+        let mut tx = write(r).await?;
         tx.feishu_group_page(app, rows, complete.then_some(seen.as_slice()))
             .await?;
         tx.commit().await?;
@@ -515,8 +542,21 @@ async fn receipts(r: Run) -> Next {
         let mut tx = write(&r).await?;
         let part = tx.feishu_lookup_due().await?;
         tx.commit().await?;
-        let Some(p) = part else { return due(30000) };
-        let link = &cfg.shared(&p.app_id)?.link;
+        let Some(p) = part else {
+            let at = r
+                .state
+                .store()?
+                .read(&r.context)
+                .await?
+                .feishu_next_lookup()
+                .await?;
+            let ms = at.map_or(3600000, |at| at.saturating_sub(now()).clamp(0, 3600000));
+            return Ok(Some(Instant::now() + Duration::from_millis(ms as u64)));
+        };
+        let Ok(shared) = cfg.shared(&p.app_id) else {
+            continue;
+        };
+        let link = &shared.link;
         if let Ok(o) = link
             .post::<_, Outcome>(COMMAND, &Command::Lookup(request(&p)))
             .await

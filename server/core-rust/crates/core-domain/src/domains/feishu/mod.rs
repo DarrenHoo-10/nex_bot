@@ -245,15 +245,12 @@ pub fn validate_reconciliation(r: &Reconcile) -> Result<Option<&str>> {
             Ok(Some(id))
         }
         ("delivered", _) => Err(error("请输入有效的飞书 message_id")),
-        ("not_delivered", _) if r.confirmed_not_delivered => Ok(None),
+        ("cancel", None) => Ok(None),
+        ("not_delivered", None) if r.confirmed_not_delivered => Ok(None),
         _ => Err(error("必须明确核实未送达后才能重试")),
     }
 }
 pub enum Connector<'a> {
-    Check {
-        id: &'a str,
-        version: i64,
-    },
     Create {
         id: &'a str,
         brand: &'a str,
@@ -276,7 +273,13 @@ pub enum Connector<'a> {
     ValidateBot(&'a str),
 }
 /// Implementations operate within the supplied transaction and perform no network I/O.
-pub trait Hooks<T>: Send + Sync {
+pub trait Hooks<T, R>: Send + Sync {
+    fn check_connector<'a>(
+        &'a self,
+        tx: &'a mut R,
+        id: &'a str,
+        version: i64,
+    ) -> BoxFuture<'a, Result<()>>;
     fn connector<'a>(&'a self, tx: &'a mut T, change: Connector<'a>) -> BoxFuture<'a, Result<()>>;
     fn session<'a>(
         &'a self,

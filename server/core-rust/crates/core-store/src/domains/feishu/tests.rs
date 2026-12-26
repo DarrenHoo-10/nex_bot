@@ -183,7 +183,10 @@ use core_domain::domains::identity::envelope;
 use core_wire::domains::conversations::{Selection, Sent};
 use core_wire::internal::{RouteTarget, Target};
 struct Fixture;
-impl Hooks<PgWrite> for Fixture {
+impl Hooks<PgWrite, PgRead> for Fixture {
+    fn check_connector<'a>(&'a self, _: &'a mut PgRead, _: &'a str, _: i64) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn connector<'a>(&'a self, _: &'a mut PgWrite, _: Connector<'a>) -> Pending<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -340,7 +343,47 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
             .unwrap()
         };
         let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        // A crash after inserting the receipt must roll back the nonce and
+        // message too. Reusing that exact request must then succeed.
         let first_env = nonce();
+        sqlx::query("INSERT INTO app.personal_feishu_messages(wid,message_id,app_id,chat_id,chat_type,sender_open_id,created_at,state,payload,attempts,binding)
+           VALUES(app.current_wid(),'earlier','shared','chat','p2p','alice',1,'pending','{}',9,$1),
+                 (app.current_wid(),'other','shared','other','p2p','alice',2,'parked','{}',10,$1)")
+            .bind(json!(d.scope)).execute(tx.connection()).await.unwrap();
+        let (earlier, _) = tx.feishu_next_inbound().await.unwrap().unwrap();
+        tx.feishu_inbound_failure(&earlier, false).await.unwrap();
+        assert!(tx.feishu_next_inbound().await.unwrap().is_none());
+        let rolled_back = tx
+            .accept_feishu(Some(&first_env), &d, &Fixture)
+            .await
+            .unwrap();
+        let (recovered, _) = tx.feishu_next_inbound().await.unwrap().unwrap();
+        assert_eq!(recovered.message_id, "earlier");
+        assert_eq!(recovered.attempts, 0);
+        let other: String = sqlx::query_scalar(
+            "SELECT state FROM app.personal_feishu_messages WHERE message_id='other'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(other, "parked");
+        tx.resume_feishu_inbound().await.unwrap();
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.personal_feishu_messages WHERE state='parked'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0);
+        drop(tx);
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM app.feishu_receipts")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(receipts, 0);
+        assert!(tx.feishu_next_inbound().await.unwrap().is_none());
         let first = tx
             .accept_feishu(Some(&first_env), &d, &Fixture)
             .await
@@ -352,6 +395,7 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
                 .await
                 .is_err()
         );
+        assert_eq!(rolled_back.receipt_id, first.receipt_id);
         let second = tx
             .accept_feishu(Some(&nonce()), &d, &Fixture)
             .await
@@ -404,6 +448,18 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
         })
         .await
         .unwrap();
+        let placeholder = Intent {
+            source: "placeholder:shared:chat:m",
+            app: "shared",
+            chat: "chat",
+            conversation: &conv,
+            ..reply(0)
+        };
+        assert!(tx.enqueue_feishu(&placeholder).await.unwrap());
+        let pending = tx.claim_feishu_part().await.unwrap().unwrap();
+        tx.settle_feishu(&pending, &transport::unknown())
+            .await
+            .unwrap();
         tx.feishu_published();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
@@ -411,6 +467,25 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(!tx.feishu_publish_batch(&vault).await.unwrap());
+        assert!(tx.claim_feishu_part().await.unwrap().is_none());
+        let parked: (String, i64) =
+            sqlx::query_as("SELECT waiting_for,next_at FROM app.feishu_reply_waiting")
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+        assert_eq!(parked, (pending.part.id.clone(), i64::MAX));
+        let placeholder = tx.feishu_close_candidate(&pending.part.id).await.unwrap();
+        let close = Reconcile {
+            id: pending.part.id.clone(),
+            action: "cancel".into(),
+            message_id: None,
+            evidence: "close old placeholder".into(),
+            confirmed_not_delivered: false,
+        };
+        tx.reconcile_feishu(&placeholder, &close, "owner")
+            .await
+            .unwrap();
+        tx.feishu_waiting(&vault).await.unwrap();
         let p = tx.claim_feishu_part().await.unwrap().unwrap();
         assert_eq!(
             p.part.uuid,
@@ -419,10 +494,12 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
         assert!(p.part.binding == Some(d.scope));
         tx.commit().await.unwrap();
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM app.feishu_delivery_parts")
-                .fetch_one(&db.admin)
-                .await
-                .unwrap(),
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM app.feishu_delivery_parts WHERE source_key='reply:answer'"
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap(),
             2
         );
     }
@@ -668,14 +745,52 @@ async fn group_scope_delivery_tools_and_late_gateway_receipt() {
         .await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let p = tx.feishu_lookup_due().await.unwrap().unwrap();
+        let mut last = tx.feishu_next_lookup().await.unwrap().unwrap();
+        for _ in 1..8 {
+            assert!(tx.feishu_lookup_due().await.unwrap().is_none());
+            sqlx::query("UPDATE app.feishu_delivery_parts SET next_at=0 WHERE state='unknown'")
+                .execute(tx.connection())
+                .await
+                .unwrap();
+            let again = tx.feishu_lookup_due().await.unwrap().unwrap();
+            assert_eq!(again.uuid, p.uuid);
+            tx.feishu_accept_lookup(&again, &transport::unknown())
+                .await
+                .unwrap();
+            if let Some(next) = tx.feishu_next_lookup().await.unwrap() {
+                assert!(next > last);
+                last = next;
+            }
+        }
+        assert!(tx.feishu_next_lookup().await.unwrap().is_none());
+        assert!(tx.claim_feishu_part().await.unwrap().is_none());
+        assert_eq!(tx.feishu_part(&p.id).await.unwrap().state, "unknown");
         let response = Outcome {
             state: "sent".into(),
             message_id: Some("om_gateway".into()),
             evidence: Some("delivery-1".into()),
         };
+        let mut stale = p.clone();
+        stale.attempts -= 1;
+        tx.feishu_accept_lookup(&stale, &response).await.unwrap();
+        assert_eq!(tx.feishu_part(&p.id).await.unwrap().state, "unknown");
         tx.feishu_accept_lookup(&p, &response).await.unwrap();
         tx.feishu_accept_lookup(&p, &response).await.unwrap();
         assert_eq!(tx.feishu_part(&p.id).await.unwrap().state, "sent");
+        let mut rejected = intent;
+        rejected.source = "reply:rejected";
+        tx.enqueue_feishu(&rejected).await.unwrap();
+        let a = tx.claim_feishu_part().await.unwrap().unwrap();
+        tx.settle_feishu(&a, &transport::unknown()).await.unwrap();
+        let before = tx.feishu_part(&a.part.id).await.unwrap();
+        let closed = Outcome {
+            state: "failed".into(),
+            message_id: None,
+            evidence: Some("gateway_rejected".into()),
+        };
+        tx.feishu_accept_lookup(&before, &closed).await.unwrap();
+        assert_eq!(tx.feishu_part(&before.id).await.unwrap().state, "failed");
+        assert!(tx.claim_feishu_part().await.unwrap().is_none());
         tx.commit().await.unwrap();
     }
     isolated(scenario).await
@@ -718,6 +833,16 @@ async fn interrupted_refresh_is_not_replayed() {
             tx.feishu_user_access("a", "owner", false, &cipher).await,
             Err(CoreError::Busy)
         ));
+        tx.feishu_refresh_result("a", attempt, &cipher, Err(CoreError::StaleFence))
+            .await
+            .unwrap();
+        let Access::Refresh { attempt, .. } = tx
+            .feishu_user_access("a", "owner", false, &cipher)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
         tx.feishu_refresh_result("a", attempt, &cipher, Err(CoreError::UnknownEffect))
             .await
             .unwrap();
@@ -731,6 +856,40 @@ async fn interrupted_refresh_is_not_replayed() {
                 .await
                 .is_err()
         );
+        tx.feishu_manage(
+            "user-auth/start",
+            &json!({"id":"connector"}),
+            &cipher,
+            None,
+            &Fixture,
+        )
+        .await
+        .unwrap();
+        let flow = tx.claim_feishu_flow(&cipher).await.unwrap().unwrap();
+        tx.settle_feishu_flow(
+            &flow,
+            Ok(Step::Authorized {
+                actor: "alice".into(),
+                grant: json!({"accessToken":"new","expiresAt":now()+600000,"scope":[]}),
+            }),
+            None,
+            &cipher,
+            None,
+            &Fixture,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            tx.feishu_user_access("a", "owner", false, &cipher).await,
+            Ok(Access::Ready(_))
+        ));
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.feishu_closed_effects WHERE kind='refresh'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
         tx.commit().await.unwrap();
     }
     isolated(scenario).await
@@ -883,6 +1042,187 @@ async fn image_upload_then_revocation_and_card_replay() {
             tx.accept_feishu(None, &d, &Fixture).await,
             Err(CoreError::InputMismatch)
         ));
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn owner_close_unblocks_only_the_affected_reply() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        for i in 0..3 {
+            assert!(tx.enqueue_feishu(&reply(i)).await.unwrap());
+        }
+        let a = tx.claim_feishu_part().await.unwrap().unwrap();
+        tx.settle_feishu(&a, &transport::unknown()).await.unwrap();
+        assert!(tx.claim_feishu_part().await.unwrap().is_none());
+        assert!(tx.claim_feishu_part().await.unwrap().is_none());
+        assert_eq!(tx.feishu_next_send().await.unwrap(), i64::MAX);
+        let m = Intent {
+            source: "independent",
+            ..reply(0)
+        };
+        assert!(tx.enqueue_feishu(&m).await.unwrap());
+        let other = tx.claim_feishu_part().await.unwrap().unwrap();
+        assert_eq!(other.part.source_key, "independent");
+        tx.settle_feishu(&other, &transport::before_send(&CoreError::Timeout))
+            .await
+            .unwrap();
+        let other = tx.feishu_part(&other.part.id).await.unwrap();
+        assert_eq!(other.state, "pending");
+        assert!(other.first_post_at.is_none());
+        let close = Reconcile {
+            id: a.part.id.clone(),
+            action: "cancel".into(),
+            message_id: None,
+            evidence: "owner closed".into(),
+            confirmed_not_delivered: false,
+        };
+        sqlx::query("UPDATE app.feishu_destinations SET enabled=0")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let prior = tx.feishu_close_candidate(&close.id).await.unwrap();
+        tx.reconcile_feishu(&prior, &close, "owner").await.unwrap();
+        let current = tx.feishu_close_candidate(&close.id).await.unwrap();
+        tx.reconcile_feishu(&current, &close, "owner")
+            .await
+            .unwrap();
+        assert_eq!(current.state, "cancelled");
+        assert!(tx.settle_feishu(&a, &transport::unknown()).await.is_err());
+        tx.commit().await.unwrap();
+        let counts:(i64,i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE state='cancelled'),count(*) FILTER(WHERE state='pending'),(SELECT count(*) FROM app.feishu_delivery_reconciliations WHERE action='cancel') FROM app.feishu_delivery_parts").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(counts, (3, 1, 1));
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn stale_profiles_and_flows_require_explicit_restart() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let cipher = WorkspaceCipher::from_root(&[5; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.feishu_queue_profile("bot").await.unwrap();
+        let (_, _, _, revision) = tx.feishu_claim_profile().await.unwrap().unwrap();
+        tx.feishu_recover_profile().await.unwrap();
+        assert_eq!(
+            tx.feishu_app("connector").await.unwrap()["profile_status"],
+            "sending"
+        );
+        sqlx::query("UPDATE app.personal_feishu_apps SET profile_started_at=1")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        tx.feishu_maintenance().await.unwrap();
+        tx.feishu_queue_profile("bot").await.unwrap();
+        assert!(tx.feishu_claim_profile().await.unwrap().is_none());
+        assert_eq!(
+            tx.feishu_app("connector").await.unwrap()["profile_status"],
+            "unknown"
+        );
+        tx.feishu_manage(
+            "receiver",
+            &json!({"id":"connector","version":1,"botId":"bot"}),
+            &cipher,
+            None,
+            &Fixture,
+        )
+        .await
+        .unwrap();
+        let (_, _, _, new) = tx.feishu_claim_profile().await.unwrap().unwrap();
+        assert!(new > revision);
+        tx.feishu_profile_finish("connector", revision, "publication")
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.feishu_app("connector").await.unwrap()["profile_status"],
+            "sending"
+        );
+        let v = json!({"botId":"bot"});
+        tx.feishu_manage("register/start", &v, &cipher, None, &Fixture)
+            .await
+            .unwrap();
+        let first = tx.claim_feishu_flow(&cipher).await.unwrap().unwrap();
+        tx.settle_feishu_flow(
+            &first,
+            Err(CoreError::UnknownEffect),
+            None,
+            &cipher,
+            None,
+            &Fixture,
+        )
+        .await
+        .unwrap();
+        assert!(tx.claim_feishu_flow(&cipher).await.unwrap().is_none());
+        assert!(
+            value(&tx.feishu_flow_state(&cipher).await.unwrap()["job"]["error"])
+                .contains("结果不明")
+        );
+        tx.feishu_manage("register/start", &v, &cipher, None, &Fixture)
+            .await
+            .unwrap();
+        let next = tx.claim_feishu_flow(&cipher).await.unwrap().unwrap();
+        assert_ne!(first.generation, next.generation);
+        tx.feishu_manage("register/cancel", &json!({}), &cipher, None, &Fixture)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.feishu_closed_effects")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn group_cache_reads_do_not_schedule_or_lock() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.feishu_connect_state("a", "connected", None)
+            .await
+            .unwrap();
+        tx.feishu_group_page(
+            "a",
+            &[json!({"chat_id":"group","name":"test"})],
+            Some(&["group".into()]),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        for _ in 0..5 {
+            tx.feishu_group_refresh_result("a", false).await.unwrap();
+        }
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.feishu_next_group_refresh().await.unwrap().unwrap().1,
+            0
+        );
+        assert!(read.feishu_group_cache("a").await.unwrap() > now());
+        assert_eq!(
+            read.feishu_groups("connector", None, true)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(read);
+        assert!(tx.feishu_next_group_refresh().await.unwrap().is_none());
         tx.commit().await.unwrap();
     }
     isolated(scenario).await

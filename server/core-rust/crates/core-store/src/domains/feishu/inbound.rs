@@ -186,8 +186,17 @@ impl PgWrite {
                 &incoming.actor,
                 now(),
                 d.event.to_string(),
-                binding,
+                &binding,
                 client_id(app, chat, &d.message_id)
+            );
+            // A later inbound event for this chat is a fresh liveness signal.
+            exec!(
+                self,
+                "UPDATE app.personal_feishu_messages SET state='retry',attempts=0,next_at=0 WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND state='parked' AND binding IS NOT DISTINCT FROM $4::jsonb",
+                w,
+                app,
+                chat,
+                &binding
             );
             self.notify_on_commit(RECEIVE_JOB)
         } else {
@@ -237,6 +246,15 @@ impl PgWrite {
         }
         Ok(())
     }
+    pub async fn resume_feishu_inbound(&mut self) -> Result<()> {
+        let w = self.context().wid();
+        exec!(
+            self,
+            "UPDATE app.personal_feishu_messages SET state='retry',attempts=0,next_at=0 WHERE wid=$1 AND state='parked'",
+            w
+        );
+        Ok(())
+    }
     pub async fn feishu_inbound_failure(&mut self, x: &Inbound, permanent: bool) -> Result<()> {
         let w = self.context().wid();
         exec!(
@@ -246,7 +264,13 @@ impl PgWrite {
             &x.app_id,
             &x.chat_id,
             &x.message_id,
-            if permanent { "ignored" } else { "retry" },
+            if permanent {
+                "ignored"
+            } else if x.attempts >= 9 {
+                "parked"
+            } else {
+                "retry"
+            },
             now() + (500_i64 << x.attempts.clamp(0, 7)).min(60000),
             if permanent { "revoked" } else { "routing" }
         );

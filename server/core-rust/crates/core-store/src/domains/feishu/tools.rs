@@ -3,6 +3,11 @@
 use super::*;
 use core_domain::legacy_digest::canonical;
 impl<M: Send> PgTx<M> {
+    pub async fn feishu_delivery_list(&mut self, task: &str, other_group: bool) -> Result<Value> {
+        self.feishu_authorize_tool(task, true, other_group, None)
+            .await?;
+        self.feishu_subscriptions().await
+    }
     /// Resolve delegated tasks and queued inputs as well as directly accepted
     /// messages. No fallback from an unrecognized public topic to a private grant.
     pub async fn feishu_origin(&mut self, task: &str) -> Result<Option<Value>> {
@@ -55,13 +60,12 @@ impl PgWrite {
         args: &Value,
     ) -> Result<Value> {
         let w = self.context().wid();
-        if self
-            .feishu_authorize_tool(task, true, other_group, None)
+        self.feishu_authorize_tool(task, true, other_group, None)
             .await
-            .is_err()
-        {
-            return Err(error("投递设置仅在本人私人话题操作"));
-        }
+            .map_err(|e| match e {
+                CoreError::Forbidden => error("投递设置仅在本人私人话题操作"),
+                other => other,
+            })?;
         if args["operation"] == "list" {
             return self.feishu_subscriptions().await;
         }
@@ -199,25 +203,29 @@ impl PgWrite {
             let inline = !args["reply_in_thread"]
                 .as_bool()
                 .unwrap_or(target.is_some() && m["inline"] != 1);
-            self.enqueue_feishu(&Intent {
-                source: &source,
-                app,
-                chat,
-                conversation: value(&m["conversation_id"]),
-                actor: value(&m["sender_open_id"]),
-                audience: if group { "public" } else { "private" },
-                root: target,
-                target: None,
-                job: None,
-                subscription: None,
-                kind: None,
-                scenario: "conversation",
-                inline,
-                part: 0,
-                msg_type,
-                content: body,
-            })
-            .await?;
+            let queued = self
+                .enqueue_feishu(&Intent {
+                    source: &source,
+                    app,
+                    chat,
+                    conversation: value(&m["conversation_id"]),
+                    actor: value(&m["sender_open_id"]),
+                    audience: if group { "public" } else { "private" },
+                    root: target,
+                    target: None,
+                    job: None,
+                    subscription: None,
+                    kind: None,
+                    scenario: "conversation",
+                    inline,
+                    part: 0,
+                    msg_type,
+                    content: body,
+                })
+                .await?;
+            if !queued {
+                return Err(CoreError::Conflict);
+            }
             json!({"sourceKey":source,"part":0})
         };
         exec!(

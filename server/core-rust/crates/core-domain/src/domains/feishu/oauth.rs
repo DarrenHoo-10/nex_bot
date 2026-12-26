@@ -37,7 +37,13 @@ fn registration_url(raw: &str, name: &str) -> Result<String> {
     Ok(url.into())
 }
 pub async fn json_response(request: reqwest::RequestBuilder) -> Result<Value> {
-    let response = request.send().await.map_err(|_| CoreError::UnknownEffect)?;
+    let response = request
+        .send()
+        .await
+        .map_err(crate::domains::shared_feishu::transport::dispatch_error)?;
+    if response.status().as_u16() == 429 {
+        return Err(CoreError::Busy);
+    }
     if response.status().is_server_error() {
         return Err(CoreError::UnknownEffect);
     }
@@ -175,7 +181,10 @@ pub fn grant(v: &Value, previous: Option<&str>) -> Result<Value> {
     let token = v["access_token"]
         .as_str()
         .filter(|t| !t.is_empty())
-        .ok_or(CoreError::Unauthorized)?;
+        .ok_or_else(|| match value(&v["error"]) {
+            "invalid_grant" | "access_denied" => CoreError::Unauthorized,
+            _ => CoreError::UnknownEffect,
+        })?;
     let refresh = v["refresh_token"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -188,4 +197,20 @@ pub fn grant(v: &Value, previous: Option<&str>) -> Result<Value> {
     Ok(
         json!({"accessToken":token,"refreshToken":refresh,"expiresAt":now()+number(&v["expires_in"]).unwrap_or(7200).clamp(0,31536000)*1000,"refreshExpiresAt":now()+number(&v["refresh_token_expires_in"]).unwrap_or(604800).clamp(0,31536000)*1000,"scope":scopes}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn token_outage_is_not_a_login_rejection() {
+        assert!(matches!(
+            grant(&json!({"error":"server_error"}), None),
+            Err(CoreError::UnknownEffect)
+        ));
+        assert!(matches!(
+            grant(&json!({"error":"invalid_grant"}), None),
+            Err(CoreError::Unauthorized)
+        ));
+    }
 }

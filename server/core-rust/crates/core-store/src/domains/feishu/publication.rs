@@ -27,17 +27,24 @@ impl PgWrite {
             if result.is_err() {
                 exec!(self, "ROLLBACK TO SAVEPOINT feishu_reply");
             }
-            if result != Ok(false) {
+            if result != Ok(None) {
+                let wait = result.ok().flatten();
                 exec!(
                     self,
-                    "INSERT INTO app.feishu_reply_waiting(wid,message_id,created_at,reason) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                    "INSERT INTO app.feishu_reply_waiting(wid,message_id,created_at,reason,waiting_for,next_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
                     w,
                     value(&row["id"]),
                     now(),
-                    if result.is_err() {
-                        "error"
-                    } else {
+                    if wait.is_some() {
                         "placeholder"
+                    } else {
+                        "error"
+                    },
+                    &wait,
+                    if wait.is_some() {
+                        i64::MAX
+                    } else {
+                        now() + 5000
                     }
                 );
             }
@@ -57,6 +64,16 @@ impl PgWrite {
         );
         Ok(true)
     }
+    pub async fn resume_feishu_waiting(&mut self) -> Result<()> {
+        let w = self.context().wid();
+        exec!(
+            self,
+            "UPDATE app.feishu_reply_waiting SET next_at=0,failures=0 WHERE wid=$1 AND next_at=$2 AND waiting_for IS NULL AND reason='error'",
+            w,
+            i64::MAX
+        );
+        Ok(())
+    }
     pub async fn feishu_waiting(&mut self, vault: &VaultKey) -> Result<bool> {
         let w = self.context().wid();
         let ids:Vec<String>=sqlx::query_scalar("SELECT message_id FROM app.feishu_reply_waiting WHERE wid=$1 AND next_at<=$2 ORDER BY next_at,created_at,message_id LIMIT 16 FOR UPDATE SKIP LOCKED").bind(w).bind(now()).fetch_all(self.connection()).await.map_err(db_error)?;
@@ -70,47 +87,54 @@ impl PgWrite {
             let result = if let Some(row) = row {
                 self.queue_reply(&row, vault).await
             } else {
-                Ok(false)
+                Ok(None)
             };
-            if result.is_err() {
-                exec!(self, "ROLLBACK TO SAVEPOINT feishu_wait");
-            }
-            if result == Ok(false) {
-                exec!(
-                    self,
-                    "DELETE FROM app.feishu_reply_waiting WHERE wid=$1 AND message_id=$2",
-                    w,
-                    id
-                );
-            } else {
-                exec!(
-                    self,
-                    "UPDATE app.feishu_reply_waiting SET next_at=$3,reason=$4 WHERE wid=$1 AND message_id=$2",
-                    w,
-                    id,
-                    now() + 5000,
-                    if result.is_err() {
-                        "error"
-                    } else {
-                        "placeholder"
-                    }
-                );
+            match result {
+                Ok(None) => {
+                    exec!(
+                        self,
+                        "DELETE FROM app.feishu_reply_waiting WHERE wid=$1 AND message_id=$2",
+                        w,
+                        id
+                    );
+                }
+                Ok(Some(part)) => {
+                    exec!(
+                        self,
+                        "UPDATE app.feishu_reply_waiting SET next_at=$3,reason='placeholder',waiting_for=$4 WHERE wid=$1 AND message_id=$2",
+                        w,
+                        id,
+                        i64::MAX,
+                        part
+                    );
+                }
+                Err(_) => {
+                    exec!(self, "ROLLBACK TO SAVEPOINT feishu_wait");
+                    exec!(
+                        self,
+                        "UPDATE app.feishu_reply_waiting SET failures=failures+1,next_at=CASE WHEN failures>=7 THEN $4 ELSE $3+(5000::bigint << failures) END,reason='error' WHERE wid=$1 AND message_id=$2",
+                        w,
+                        id,
+                        now(),
+                        i64::MAX
+                    );
+                }
             }
             exec!(self, "RELEASE SAVEPOINT feishu_wait");
         }
         Ok(ids.len() == 16)
     }
-    async fn queue_reply(&mut self, row: &Value, vault: &VaultKey) -> Result<bool> {
+    async fn queue_reply(&mut self, row: &Value, vault: &VaultKey) -> Result<Option<String>> {
         let w = self.context().wid();
         let key = value(&row["source_key"]);
         let Some(task) = row["task_id"].as_str() else {
-            return Ok(false);
+            return Ok(None);
         };
         if key.starts_with("routine-report:")
             || key.starts_with("secret:")
             || !matches!(value(&row["role"]), "assistant" | "system")
         {
-            return Ok(false);
+            return Ok(None);
         }
         let report = key.starts_with("job-report:");
         let mapped:Option<Value>=opt!(self,"SELECT to_jsonb(m) FROM (
@@ -118,7 +142,7 @@ impl PgWrite {
  UNION ALL
  (SELECT f.* FROM app.agent_topic_inputs i JOIN app.personal_feishu_messages f ON f.wid=i.wid AND f.client_id=i.client_id WHERE i.wid=$1 AND i.task_id=$2 AND i.status='accepted' AND f.state='routed' ORDER BY f.created_at DESC,f.legacy_seq DESC LIMIT 1)
  ) m WHERE NOT EXISTS(SELECT FROM app.conversations c WHERE c.wid=m.wid AND c.id=m.conversation_id AND c.status='deleted') ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",w,task);
-        let Some(m) = mapped else { return Ok(false) };
+        let Some(m) = mapped else { return Ok(None) };
         let app = value(&m["app_id"]);
         let mut chat = value(&m["chat_id"]).to_owned();
         let system = row["role"] == "system";
@@ -133,7 +157,7 @@ impl PgWrite {
                 task
             )
         {
-            return Ok(false);
+            return Ok(None);
         }
         let src = if private_error {
             format!("feishu-private-error:{key}")
@@ -148,33 +172,33 @@ impl PgWrite {
                 w,
                 app
             );
-            let Some(dest) = dest else { return Ok(false) };
+            let Some(dest) = dest else { return Ok(None) };
             (chat, actor) = dest;
         }
         let live:Option<Value>=opt!(self,"SELECT binding FROM app.feishu_destinations WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND enabled=1",w,app,&chat).flatten();
         if !private_error && live.unwrap_or_default() != m["binding"] {
-            return Ok(false);
+            return Ok(None);
         }
         let placeholder = format!("placeholder:{app}:{chat}:{}", value(&m["message_id"]));
-        let pending: Option<(String, Option<String>)> = if report || private_error {
+        let pending: Option<(String, Option<String>, String)> = if report || private_error {
             None
         } else {
             row!(
                 self,
-                "SELECT state,message_id FROM app.feishu_delivery_parts WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=0",
+                "SELECT state,message_id,id FROM app.feishu_delivery_parts WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=0 FOR SHARE",
                 w,
                 placeholder,
                 app,
                 &chat
             )
         };
-        if pending
-            .as_ref()
-            .is_some_and(|p| !matches!(p.0.as_str(), "sent" | "cancelled"))
-        {
-            return Ok(true);
-        }
-        let patch = pending.and_then(|p| p.1);
+        let patch = match pending {
+            Some((state, mid, _)) if state == "sent" => mid,
+            Some((state, _, id)) if !matches!(state.as_str(), "cancelled" | "failed") => {
+                return Ok(Some(id));
+            }
+            _ => None,
+        };
         let mut body = self.vault_redact(vault, value(&row["content"])).await?;
         if system {
             body = format!("出错了：{body}")
@@ -222,7 +246,7 @@ impl PgWrite {
             })
             .await?;
         }
-        Ok(false)
+        Ok(None)
     }
     pub async fn feishu_report(
         &mut self,

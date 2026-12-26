@@ -64,10 +64,11 @@ impl Feishu {
         self.shared.as_ref().map(|s| s.app.as_str())
     }
     fn shared(&self, app: &str) -> Result<&SharedApp> {
-        self.shared
-            .as_ref()
-            .filter(|s| s.app == app)
-            .ok_or(CoreError::Forbidden)
+        let shared = self.shared.as_ref().ok_or(CoreError::MissingService)?;
+        if shared.app != app {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(shared)
     }
     fn permit(&self, app: &str) -> Result<CancellationToken> {
         if self.shared_id() == Some(app) {
@@ -86,7 +87,7 @@ impl Feishu {
             .post(COMMAND, &Command::Check(scope.clone()))
             .await?;
         if v["ok"] != true {
-            return Err(CoreError::Forbidden);
+            return Err(CoreError::Busy);
         }
         Ok(())
     }
@@ -230,24 +231,14 @@ async fn read(
         "groups" => {
             let a = t.feishu_group_app(&q.id).await?;
             let cache = t.feishu_group_cache(value(&a["app_id"])).await?;
-            drop(t);
-            let (remaining, err) = if a["connection"] == "connected" && cache <= now() {
-                let result =
-                    worker::refresh_groups(&state, &ctx, &call, &cfg, value(&a["app_id"])).await;
-                if result.is_ok() {
-                    (300000, None)
-                } else {
-                    (30000, Some("群列表未完整加载"))
-                }
+            let stale = number(&a["groups_failures"]).unwrap_or_default() > 0;
+            let remaining = if stale {
+                30000
             } else {
-                ((cache - now()).max(0), None)
+                (cache - now()).clamp(0, 300000)
             };
-            let groups = state
-                .store()?
-                .read(&ctx)
-                .await?
-                .feishu_groups(&q.id, None, configured)
-                .await?;
+            let err = stale.then_some("群列表未完整加载");
+            let groups = t.feishu_groups(&q.id, None, configured).await?;
             json!({"groups":groups,"error":err,"cacheForMs":remaining})
         }
         "group-avatar" => {
@@ -367,34 +358,73 @@ async fn reconcile(
     owner(&ctx, true)?;
     let cfg = state.service::<Feishu>()?;
     let store = state.store()?;
-    let p = store.read(&ctx).await?.feishu_part(&r.id).await?;
-    if !matches!(p.state.as_str(), "unknown" | "needs_reconciliation") {
+    let cancel = r.action.trim() == "cancel";
+    let p = if cancel {
+        store
+            .read(&ctx)
+            .await?
+            .feishu_close_candidate(&r.id)
+            .await?
+    } else {
+        store.read(&ctx).await?.feishu_part(&r.id).await?
+    };
+    if !matches!(p.state.as_str(), "unknown" | "needs_reconciliation")
+        && !(cancel && p.state == "cancelled")
+    {
         return Err(error("此分段当前无需对账，请刷新状态").into());
+    }
+    if r.action.trim() == "lookup" {
+        if p.binding.is_none() {
+            return Err(CoreError::Invalid.into());
+        }
+        cfg.auth.recheck(&ctx, &call).await?;
+        let outcome: Outcome = cfg
+            .shared(&p.app_id)?
+            .link
+            .post(COMMAND, &Command::Lookup(request(&p)))
+            .await?;
+        cfg.auth.recheck(&ctx, &call).await?;
+        let mut tx = store.write(&ctx, &fence).await?;
+        tx.feishu_accept_lookup(&p, &outcome).await?;
+        let current = tx.feishu_part(&p.id).await?;
+        tx.commit().await?;
+        return Ok(ok(json!({"id":p.id,"state":current.state})));
     }
     let mid = validate_reconciliation(&r)?;
     let send = request(&p);
     if p.part > 0 && mid.is_some() && p.root_id.is_none() {
         return Err(error("首段尚未确认送达，无法核验后续分段话题").into());
     }
-    if mid.is_none() && !store.read(&ctx).await?.feishu_send_allowed(&p).await? {
+    if !cancel && mid.is_none() && !store.read(&ctx).await?.feishu_send_allowed(&p).await? {
         return Err(error("当前投递规则不允许重试，请先核对目的地与订阅").into());
     }
-    if p.binding.is_some() {
+    if p.binding.is_some() && p.state != "cancelled" {
         cfg.auth.recheck(&ctx, &call).await?;
-        let _: Outcome = cfg
+        let decision = r.action.trim();
+        let outcome: Outcome = cfg
             .shared(&p.app_id)?
             .link
             .post(
                 COMMAND,
                 &Command::Reconcile {
                     send,
-                    decision: r.action.clone(),
+                    decision: decision.to_owned(),
                     message_id: mid.map(str::to_owned),
                     evidence: r.evidence.clone(),
                 },
             )
             .await?;
-    } else {
+        let expected = if cancel {
+            "cancelled"
+        } else if mid.is_some() {
+            "sent"
+        } else {
+            "pending"
+        };
+        if outcome.state != expected || outcome.message_id.as_deref() != mid {
+            return Err(CoreError::InputMismatch.into());
+        }
+    } else if !cancel {
         cfg.permit(&p.app_id)?;
         if let Some(mid) = mid {
             let app = store

@@ -21,23 +21,40 @@ impl Feishu {
         c: &ToolCall<'_>,
         app: &transport::Credentials,
     ) -> Result<Zeroizing<String>> {
+        let permit = self.permit(&app.app)?;
+        if let Some(token) = c
+            .store
+            .read(c.context)
+            .await?
+            .feishu_cached_access(&app.app, c.task, c.other_group, &self.cipher)
+            .await?
+        {
+            return Ok(Zeroizing::new(token));
+        }
+        // A rotating grant is the only operation requiring a write transaction.
+        c.store.validate(c.context, c.fence).await?;
         let mut tx = c.store.write(c.context, c.fence).await?;
         let access = tx
             .feishu_user_access(&app.app, c.task, c.other_group, &self.cipher)
             .await?;
+        if permit.is_cancelled() {
+            return Err(CoreError::StaleFence);
+        }
         tx.commit().await?;
         match access {
             Access::Ready(s) => Ok(Zeroizing::new(s)),
             Access::Refresh { attempt, token } => {
                 let token = Zeroizing::new(token);
-                self.permit(&app.app)?;
-                c.store.validate(c.context, c.fence).await?;
-                let outcome = oauth::exchange(
-                    app,
-                    json!({"grant_type":"refresh_token","refresh_token":token.as_str()}),
-                )
-                .await
-                .and_then(|body| oauth::grant(&body, Some(&token)));
+                let outcome = if permit.is_cancelled() {
+                    Err(CoreError::StaleFence)
+                } else {
+                    oauth::exchange(
+                        app,
+                        json!({"grant_type":"refresh_token","refresh_token":token.as_str()}),
+                    )
+                    .await
+                    .and_then(|body| oauth::grant(&body, Some(&token)))
+                };
                 let mut tx = c.store.write(c.context, c.fence).await?;
                 tx.feishu_refresh_result(
                     &app.app,
@@ -77,15 +94,9 @@ impl Feishu {
             return Err(error("消息投递必须使用已核实内容和目的地的投递通道"));
         }
         let as_user = v["as"] == "user";
-        let mut tx = c.store.write(c.context, c.fence).await?;
+        let mut tx = c.store.read(c.context).await?;
         self.hooks
-            .connector(
-                &mut tx,
-                Connector::Check {
-                    id: c.connector,
-                    version: c.version,
-                },
-            )
+            .check_connector(&mut tx, c.connector, c.version)
             .await?;
         let origin = tx
             .feishu_authorize_tool(c.task, as_user, c.other_group, None)
@@ -118,7 +129,7 @@ impl Feishu {
         }
         let body: Value = serde_json::from_str(&masks.redact(&body.to_string()))
             .map_err(|_| CoreError::Invalid)?;
-        tx.commit().await?;
+        drop(tx);
         if let Some(m) = origin.as_ref().filter(|m| !m["binding"].is_null()) {
             let scope: Scope =
                 serde_json::from_value(m["binding"].clone()).map_err(|_| CoreError::Forbidden)?;
@@ -139,15 +150,9 @@ impl Feishu {
         } else {
             credentials.authenticate().await?.into_token()
         };
-        let mut tx = c.store.write(c.context, c.fence).await?;
+        let mut tx = c.store.read(c.context).await?;
         self.hooks
-            .connector(
-                &mut tx,
-                Connector::Check {
-                    id: c.connector,
-                    version: c.version,
-                },
-            )
+            .check_connector(&mut tx, c.connector, c.version)
             .await?;
         if tx
             .feishu_authorize_tool(c.task, as_user, c.other_group, None)
@@ -156,9 +161,12 @@ impl Feishu {
         {
             return Err(CoreError::Forbidden);
         }
-        tx.commit().await?;
+        drop(tx);
         if permit.is_cancelled() {
             return Err(CoreError::StaleFence);
+        }
+        if write_op {
+            c.store.validate(c.context, c.fence).await?;
         }
         let client = transport::client()?;
         let url = format!("{}{path}", credentials.origin()?);

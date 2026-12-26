@@ -45,9 +45,23 @@ impl<M: Send> PgTx<M> {
         }
         Ok(p)
     }
+    // Owner-only cancellation can discard an orphan after its destination was
+    // disabled. Never expose this unrestricted projection to a listing or retry.
+    pub async fn feishu_close_candidate(&mut self, id: &str) -> Result<Part> {
+        let w = self.context().wid();
+        part(opt!(self,"SELECT to_jsonb(p) FROM app.feishu_delivery_parts p WHERE wid=$1 AND id=$2 AND state IN ('unknown','needs_reconciliation','cancelled')",w,id).ok_or(CoreError::NotFound)?)
+    }
+    pub async fn feishu_next_lookup(&mut self) -> Result<Option<i64>> {
+        let w = self.context().wid();
+        Ok(opt!(
+            self,
+            "SELECT next_at FROM app.feishu_delivery_parts WHERE wid=$1 AND state='unknown' AND binding IS NOT NULL AND lookup_count<8 ORDER BY next_at,id LIMIT 1",
+            w
+        ))
+    }
     pub async fn feishu_deliveries(&mut self) -> Result<Value> {
         let w = self.context().wid();
-        let rows=list!(self,"SELECT (to_jsonb(p)-ARRAY['wid','attempt','started_at','claim_epoch','binding']) ||
+        let rows=list!(self,"SELECT (to_jsonb(p)-ARRAY['wid','attempt','started_at','claim_epoch','binding','lookup_count']) ||
  jsonb_build_object('dedupUntil',p.first_post_at+3600000,'state',CASE WHEN p.state='unknown' OR
  (p.state='pending' AND p.operation='send' AND (p.first_post_at>$2 OR p.first_post_at<=$2-3600000)) THEN 'needs_reconciliation' ELSE p.state END,
  'reconciliation',COALESCE((SELECT jsonb_agg(to_jsonb(h)-'id' ORDER BY h.recorded_at,h.id) FROM
@@ -56,7 +70,9 @@ impl<M: Send> PgTx<M> {
  LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
  WHERE p.wid=$1 AND ((p.binding IS NULL AND a.owner_open_id=d.actor_open_id) OR (p.binding IS NOT NULL AND p.binding=d.binding AND p.binding->>'actorOpenId'=d.actor_open_id))
  ORDER BY p.created_at DESC,p.source_key,p.part,p.id LIMIT 1000",w,now());
-        Ok(json!({"parts":rows}))
+        let unresolved:Vec<String>=sqlx::query_scalar("SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND state IN ('unknown','needs_reconciliation') ORDER BY created_at DESC,id LIMIT 1000")
+            .bind(w).fetch_all(self.connection()).await.map_err(db_error)?;
+        Ok(json!({"parts":rows,"unresolvedIds":unresolved}))
     }
     pub async fn feishu_send_allowed(&mut self, p: &Part) -> Result<bool> {
         let w = self.context().wid();
@@ -77,6 +93,33 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
+    async fn wake_feishu_reply(&mut self, p: &Part) -> Result<()> {
+        if p.source_key.starts_with("placeholder:") {
+            let w = self.context().wid();
+            exec!(
+                self,
+                "UPDATE app.feishu_reply_waiting SET next_at=0,waiting_for=NULL WHERE wid=$1 AND waiting_for=$2",
+                w,
+                &p.id
+            );
+            self.notify_on_commit(PUBLISH);
+        }
+        Ok(())
+    }
+    async fn cancel_following(&mut self, p: &Part) -> Result<()> {
+        let w = self.context().wid();
+        // Only untouched successors of this reply depend on the failed part.
+        exec!(
+            self,
+            "UPDATE app.feishu_delivery_parts SET state='cancelled',error='previous_part_closed' WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part>$5 AND state='pending' AND (attempts=0 OR next_at=9223372036854775807)",
+            w,
+            &p.source_key,
+            &p.app_id,
+            &p.chat_id,
+            p.part
+        );
+        self.wake_feishu_reply(p).await
+    }
     pub async fn enqueue_feishu(&mut self, m: &Intent<'_>) -> Result<bool> {
         let w = self.context().wid();
         let key = part_key(m.source, m.app, m.chat, m.part);
@@ -101,10 +144,13 @@ impl PgWrite {
     pub async fn recover_feishu_parts(&mut self) -> Result<bool> {
         let w = self.context().wid();
         let n=exec!(self,"WITH batch AS (SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND
- ((state='sending' AND (claim_epoch IS DISTINCT FROM $2 OR started_at<$3-60000))
+ ((state='sending' AND (claim_epoch IS DISTINCT FROM $2 OR started_at IS NULL OR started_at<$3-60000 OR started_at>$3))
  OR (state='pending' AND operation='send' AND ((attempts>0 AND post_tracking_version=0) OR first_post_at>$3 OR first_post_at<=$3-3600000)))
  LIMIT 64 FOR UPDATE SKIP LOCKED)
- UPDATE app.feishu_delivery_parts p SET state='unknown',error=CASE WHEN state='sending' THEN 'interrupted' WHEN post_tracking_version=0 THEN 'legacy_unknown_post_time' ELSE 'uuid_window_expired' END WHERE wid=$1 AND id IN (SELECT id FROM batch)",w,self.fence().epoch() as i64,now());
+ UPDATE app.feishu_delivery_parts p SET state='unknown',lookup_count=0,next_at=$3,error=CASE WHEN state='sending' THEN 'interrupted' WHEN post_tracking_version=0 THEN 'legacy_unknown_post_time' ELSE 'uuid_window_expired' END WHERE wid=$1 AND id IN (SELECT id FROM batch)",w,self.fence().epoch() as i64,now());
+        if n > 0 {
+            self.notify_on_commit("feishu.receipts");
+        }
         Ok(n == 64)
     }
     pub async fn claim_feishu_part(&mut self) -> Result<Option<Attempt>> {
@@ -148,12 +194,17 @@ impl PgWrite {
                     "rules_changed"
                 }
             );
+            if expired || p.first_post_at.is_some() {
+                self.notify_on_commit("feishu.receipts");
+            } else {
+                self.cancel_following(&p).await?;
+            }
             return Ok(None);
         }
         if p.part > 0 {
             let prev: Option<String> = opt!(
                 self,
-                "SELECT state FROM app.feishu_delivery_parts WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=$5",
+                "SELECT state FROM app.feishu_delivery_parts WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=$5 FOR SHARE SKIP LOCKED",
                 w,
                 &p.source_key,
                 &p.app_id,
@@ -161,13 +212,34 @@ impl PgWrite {
                 p.part - 1
             );
             if prev.as_deref() != Some("sent") {
-                exec!(
-                    self,
-                    "UPDATE app.feishu_delivery_parts SET next_at=$3 WHERE wid=$1 AND id=$2",
-                    w,
-                    &p.id,
-                    at + 30000
-                );
+                let locked = prev.is_none()
+                    && val!(
+                        self,
+                        "SELECT EXISTS(SELECT FROM app.feishu_delivery_parts WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=$5)",
+                        w,
+                        &p.source_key,
+                        &p.app_id,
+                        &p.chat_id,
+                        p.part - 1
+                    );
+                if !locked && matches!(prev.as_deref(), None | Some("cancelled" | "failed")) {
+                    exec!(
+                        self,
+                        "UPDATE app.feishu_delivery_parts SET state='cancelled',error='previous_part_closed' WHERE wid=$1 AND id=$2",
+                        w,
+                        &p.id
+                    );
+                    self.cancel_following(&p).await?;
+                } else {
+                    // A terminal predecessor wakes or closes its direct successors.
+                    exec!(
+                        self,
+                        "UPDATE app.feishu_delivery_parts SET next_at=$3 WHERE wid=$1 AND id=$2",
+                        w,
+                        &p.id,
+                        if locked { at + 1000 } else { i64::MAX }
+                    );
+                }
                 return Ok(None);
             }
             if p.root_id.is_none() {
@@ -175,10 +247,11 @@ impl PgWrite {
                 if p.root_id.is_none() {
                     exec!(
                         self,
-                        "UPDATE app.feishu_delivery_parts SET state='unknown',error='missing_first_part' WHERE wid=$1 AND id=$2",
+                        "UPDATE app.feishu_delivery_parts SET state='cancelled',error='missing_first_part' WHERE wid=$1 AND id=$2",
                         w,
                         &p.id
                     );
+                    self.cancel_following(&p).await?;
                     return Ok(None);
                 }
             }
@@ -186,7 +259,7 @@ impl PgWrite {
         let attempt = Uuid::new_v4();
         exec!(
             self,
-            "UPDATE app.feishu_delivery_parts SET state='sending',attempt=$3,claim_epoch=$4,started_at=$5,attempts=attempts+1,root_id=$6,first_post_at=CASE WHEN operation='send' THEN coalesce(first_post_at,$5) ELSE first_post_at END,post_tracking_version=1 WHERE wid=$1 AND id=$2",
+            "UPDATE app.feishu_delivery_parts SET state='sending',lookup_count=0,attempt=$3,claim_epoch=$4,started_at=$5,attempts=attempts+1,root_id=$6,first_post_at=CASE WHEN operation='send' THEN coalesce(first_post_at,$5) ELSE first_post_at END,post_tracking_version=1 WHERE wid=$1 AND id=$2",
             w,
             &p.id,
             attempt,
@@ -251,13 +324,14 @@ impl PgWrite {
         );
         exec!(
             self,
-            "UPDATE app.feishu_delivery_parts SET next_at=0 WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=$5 AND state='pending' AND attempts=0",
+            "UPDATE app.feishu_delivery_parts SET next_at=0 WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=$5 AND state='pending' AND (attempts=0 OR next_at=9223372036854775807)",
             w,
             &p.source_key,
             &p.app_id,
             &p.chat_id,
             p.part + 1
         );
+        self.wake_feishu_reply(p).await?;
         if let Some(call) = p.source_key.strip_prefix("tool:") {
             exec!(
                 self,
@@ -300,21 +374,27 @@ impl PgWrite {
         }
         let state = match outcome.state.as_str() {
             "failed" => "failed",
+            "cancelled" => "cancelled",
             "retry" if attempts < 8 => "pending",
             "retry" => "failed",
             _ => "unknown",
         };
         exec!(
             self,
-            "UPDATE app.feishu_delivery_parts SET state=$3,next_at=$4,error=$5 WHERE wid=$1 AND id=$2",
+            "UPDATE app.feishu_delivery_parts SET state=$3,next_at=$4,error=$5,
+             first_post_at=CASE WHEN $5='before_send' AND $3<>'unknown' THEN $6 ELSE first_post_at END WHERE wid=$1 AND id=$2",
             w,
             &p.id,
             state,
             now() + (500_i64 << attempts.clamp(0, 7)).min(60000),
-            &outcome.evidence
+            &outcome.evidence,
+            p.first_post_at
         );
-        if state == "pending" {
-            self.notify_on_commit(SEND)
+        match state {
+            "pending" => self.notify_on_commit(SEND),
+            "unknown" if p.binding.is_some() => self.notify_on_commit("feishu.receipts"),
+            "failed" | "cancelled" => self.cancel_following(p).await?,
+            _ => {}
         }
         Ok(())
     }
@@ -326,6 +406,13 @@ impl PgWrite {
     ) -> Result<Value> {
         let mid = validate_reconciliation(r)?;
         let w = self.context().wid();
+        let cancel = r.action.trim() == "cancel";
+        if r.id != prior.id {
+            return Err(CoreError::InputMismatch);
+        }
+        if cancel && prior.state == "cancelled" {
+            return Ok(json!({"id":prior.id,"state":"cancelled"}));
+        }
         let lock: Option<String> = opt!(
             self,
             "SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND id=$2 AND uuid=$3 AND state IN ('unknown','needs_reconciliation') FOR UPDATE",
@@ -336,14 +423,30 @@ impl PgWrite {
         if lock.is_none() {
             return Err(error("此分段当前无需对账，请刷新状态"));
         }
-        let p = self.feishu_part(&r.id).await?;
-        if request(&p).content != prior.content
+        let p = if cancel {
+            self.feishu_close_candidate(&r.id).await?
+        } else {
+            self.feishu_part(&r.id).await?
+        };
+        if p.id != prior.id
+            || p.attempts != prior.attempts
+            || p.msg_type != prior.msg_type
+            || request(&p).content != prior.content
             || p.binding != prior.binding
             || p.root_id != prior.root_id
         {
             return Err(error("投递状态或权限已改变，请刷新"));
         }
-        let state = if let Some(mid) = mid {
+        let state = if cancel {
+            exec!(
+                self,
+                "UPDATE app.feishu_delivery_parts SET state='cancelled',error='closed_unknown' WHERE wid=$1 AND id=$2",
+                w,
+                &r.id
+            );
+            self.cancel_following(&p).await?;
+            "cancelled"
+        } else if let Some(mid) = mid {
             if p.part > 0 && p.root_id.is_none() {
                 return Err(error("首段尚未确认送达，无法核验后续分段话题"));
             }
@@ -356,7 +459,7 @@ impl PgWrite {
             // Manual evidence unlocks the same operation. Never mint a second UUID.
             exec!(
                 self,
-                "UPDATE app.feishu_delivery_parts SET state='pending',first_post_at=NULL,post_tracking_version=1,next_at=0,error=NULL WHERE wid=$1 AND id=$2",
+                "UPDATE app.feishu_delivery_parts SET state='pending',lookup_count=0,first_post_at=NULL,post_tracking_version=1,next_at=0,error=NULL WHERE wid=$1 AND id=$2",
                 w,
                 &r.id
             );
@@ -386,38 +489,58 @@ impl PgWrite {
     /// its receipt. No caller of this function is allowed to start a new send.
     pub async fn feishu_lookup_due(&mut self) -> Result<Option<Part>> {
         let w = self.context().wid();
-        let row:Option<Value>=opt!(self,"WITH due AS (SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND state='unknown' AND binding IS NOT NULL AND next_at<=$2 ORDER BY next_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
- UPDATE app.feishu_delivery_parts p SET next_at=$2+60000 WHERE wid=$1 AND id IN (SELECT id FROM due) RETURNING to_jsonb(p)",w,now());
+        let row:Option<Value>=opt!(self,"WITH due AS (SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND state='unknown' AND binding IS NOT NULL AND lookup_count<8 AND next_at<=$2 ORDER BY next_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
+ UPDATE app.feishu_delivery_parts p SET lookup_count=lookup_count+1,next_at=$2+(5000::bigint << lookup_count) WHERE wid=$1 AND id IN (SELECT id FROM due) RETURNING to_jsonb(p)",w,now());
         row.map(part).transpose()
     }
     pub async fn feishu_accept_lookup(&mut self, p: &Part, o: &Outcome) -> Result<()> {
         let w = self.context().wid();
-        let Some(mid) = o.message_id.as_deref().filter(|_| o.state == "sent") else {
+        if !matches!(o.state.as_str(), "sent" | "failed" | "cancelled") {
             return Ok(());
-        };
-        if let Some(_id) = opt!(
+        }
+        let found: Option<String> = opt!(
             self,
-            "SELECT id::text FROM app.feishu_delivery_parts WHERE wid=$1 AND id=$2 AND state='unknown' AND uuid=$3 AND binding=$4 FOR UPDATE",
+            "SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND id=$2 AND state IN ('unknown','needs_reconciliation') AND uuid=$3 AND binding=$4 AND attempts=$5 AND msg_type=$6 AND content=$7 AND first_post_at IS NOT DISTINCT FROM $8 FOR UPDATE",
             w,
             &p.id,
             &p.uuid,
-            json!(p.binding)
-        ) as Option<String>
-        {
+            json!(p.binding),
+            p.attempts,
+            &p.msg_type,
+            &p.content,
+            p.first_post_at
+        );
+        if found.is_none() || p.binding.is_none() {
+            return Ok(());
+        }
+        let action = if o.state == "sent" {
+            let mid = o.message_id.as_deref().ok_or(CoreError::Invalid)?;
             self.record_delivery(p, mid).await?;
+            "delivered"
+        } else {
             exec!(
                 self,
-                "INSERT INTO app.feishu_delivery_reconciliations(wid,id,part_id,action,actor,evidence,message_id,previous_uuid,first_post_at,recorded_at) VALUES($1,$2,$3,'delivered','gateway',$4,$5,$6,$7,$8)",
+                "UPDATE app.feishu_delivery_parts SET state=$3,error='gateway_closed' WHERE wid=$1 AND id=$2",
                 w,
-                id(),
                 &p.id,
-                o.evidence.as_deref().unwrap_or("gateway_receipt"),
-                mid,
-                &p.uuid,
-                p.first_post_at,
-                now()
+                &o.state
             );
-        }
+            self.cancel_following(p).await?;
+            "closed"
+        };
+        exec!(
+            self,
+            "INSERT INTO app.feishu_delivery_reconciliations(wid,id,part_id,action,actor,evidence,message_id,previous_uuid,first_post_at,recorded_at) VALUES($1,$2,$3,$4,'gateway',$5,$6,$7,$8,$9)",
+            w,
+            id(),
+            &p.id,
+            action,
+            o.evidence.as_deref().unwrap_or("gateway_receipt"),
+            &o.message_id,
+            &p.uuid,
+            p.first_post_at,
+            now()
+        );
         Ok(())
     }
 }

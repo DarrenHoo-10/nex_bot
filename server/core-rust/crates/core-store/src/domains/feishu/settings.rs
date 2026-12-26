@@ -378,6 +378,14 @@ impl PgWrite {
     }
 }
 impl<M: Send> PgTx<M> {
+    pub async fn feishu_next_group_refresh(&mut self) -> Result<Option<(String, i64)>> {
+        let w = self.context().wid();
+        Ok(row!(
+            self,
+            "SELECT app_id,groups_next_at FROM app.personal_feishu_apps WHERE wid=$1 AND connection='connected' AND groups_failures<5 ORDER BY groups_next_at,app_id LIMIT 1",
+            w
+        ))
+    }
     pub async fn feishu_group_cache(&mut self, app: &str) -> Result<i64> {
         let w = self.context().wid();
         let latest: Option<i64> = opt!(
@@ -390,6 +398,12 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
+    pub async fn feishu_group_refresh_result(&mut self, app: &str, success: bool) -> Result<()> {
+        let w = self.context().wid();
+        exec!(self,"UPDATE app.personal_feishu_apps SET groups_next_at=$3+CASE WHEN $4 THEN 300000 ELSE (30000::bigint << least(groups_failures,4)) END,
+           groups_failures=CASE WHEN $4 THEN 0 ELSE groups_failures+1 END WHERE wid=$1 AND app_id=$2 AND connection='connected'",w,app,now(),success);
+        Ok(())
+    }
     pub async fn feishu_group_page(
         &mut self,
         app: &str,

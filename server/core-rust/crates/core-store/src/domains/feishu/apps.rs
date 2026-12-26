@@ -2,6 +2,26 @@ use super::*;
 use core_domain::domains::identity::random;
 
 impl<M: Send> PgTx<M> {
+    pub async fn feishu_cached_access(
+        &mut self,
+        app: &str,
+        task: &str,
+        other_group: bool,
+        cipher: &WorkspaceCipher,
+    ) -> Result<Option<String>> {
+        self.feishu_authorize_tool(task, true, other_group, None)
+            .await?;
+        let w = self.context().wid();
+        let stored: Option<(String, Option<String>)> = row!(
+            self,
+            "SELECT user_token,refresh_state FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2 AND owner_open_id IS NOT NULL AND user_token IS NOT NULL AND connection<>'disabled'",
+            w,
+            app
+        );
+        let (token, status) = stored.ok_or(error("主人尚未完成飞书授权"))?;
+        let v: Value = cipher.decrypt_json(&token)?;
+        cached_token(&v, status.as_deref())
+    }
     pub async fn feishu_scan(&mut self, token: &str) -> Result<Option<String>> {
         if !valid_token(token) {
             return Ok(None);
@@ -47,7 +67,9 @@ impl<M: Send> PgTx<M> {
                 state["scanPath"] = format!("/feishu/s/{}", cipher.decrypt(token)?.as_str()).into()
             }
             if stage == "error" {
-                state["error"] = if registration {
+                state["error"] = if row["stage"] == "unknown" {
+                    "上次请求的结果不明，可取消或重新发起"
+                } else if registration {
                     "飞书连接失败，请稍后重试"
                 } else {
                     "飞书授权失败，请稍后重试"
@@ -199,7 +221,8 @@ impl PgWrite {
                         },
                     )
                     .await?;
-                if a["bot_id"] != bot {
+                if a["bot_id"] != bot || matches!(value(&a["profile_status"]), "unknown" | "error")
+                {
                     exec!(
                         self,
                         "UPDATE app.personal_feishu_apps SET bot_id=$3,profile_revision=profile_revision+1,profile_status='pending' WHERE wid=$1 AND connector_id=$2",
@@ -231,6 +254,12 @@ impl PgWrite {
                 );
             }
             "delete" => {
+                exec!(
+                    self,
+                    "DELETE FROM app.feishu_reply_waiting q USING app.feishu_delivery_parts p WHERE q.wid=$1 AND p.wid=q.wid AND p.app_id=$2 AND q.waiting_for=p.id",
+                    w,
+                    app
+                );
                 for table in [
                     "personal_feishu_messages",
                     "personal_feishu_outbound",
@@ -299,7 +328,7 @@ impl PgWrite {
         let w = self.context().wid();
         if exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET connection=$3,bot_open_id=COALESCE($4,bot_open_id),bot_name=COALESCE($5,bot_name),bot_avatar=COALESCE($6,bot_avatar) WHERE wid=$1 AND app_id=$2 AND connection<>'disabled'",
+            "UPDATE app.personal_feishu_apps SET connection=$3,groups_failures=CASE WHEN $3='connected' THEN 0 ELSE groups_failures END,groups_next_at=CASE WHEN $3='connected' THEN 0 ELSE groups_next_at END,bot_open_id=COALESCE($4,bot_open_id),bot_name=COALESCE($5,bot_name),bot_avatar=COALESCE($6,bot_avatar) WHERE wid=$1 AND app_id=$2 AND connection<>'disabled'",
             w,
             app,
             status,
@@ -310,13 +339,16 @@ impl PgWrite {
         {
             return Err(CoreError::Forbidden);
         }
+        if status == "connected" {
+            self.notify_on_commit("feishu.groups");
+        }
         Ok(())
     }
     pub async fn claim_feishu_flow(&mut self, cipher: &WorkspaceCipher) -> Result<Option<Flow>> {
         let w = self.context().wid();
         exec!(
             self,
-            "UPDATE app.feishu_flows SET stage='unknown',payload=NULL,scan_digest=NULL,url=NULL WHERE wid=$1 AND stage='sending' AND next_at<=$2",
+            "UPDATE app.feishu_flows SET stage='unknown',payload=NULL,scan_digest=NULL,scan_cipher=NULL,url=NULL,expires_at=NULL WHERE wid=$1 AND stage='sending' AND next_at<=$2",
             w,
             now()
         );
@@ -330,11 +362,24 @@ impl PgWrite {
         let Some((kind, owner, generation, payload, expires)) = next else {
             return Ok(None);
         };
+        let payload = match payload.map(|s| cipher.decrypt_json(&s)).transpose() {
+            Ok(v) => v,
+            Err(_) => {
+                exec!(
+                    self,
+                    "UPDATE app.feishu_flows SET stage='error',payload=NULL,scan_digest=NULL,scan_cipher=NULL,url=NULL WHERE wid=$1 AND kind=$2 AND generation=$3",
+                    w,
+                    &kind,
+                    generation
+                );
+                return Ok(None);
+            }
+        };
         Ok(Some(Flow {
             kind,
             owner,
             generation,
-            payload: payload.map(|s| cipher.decrypt_json(&s)).transpose()?,
+            payload,
             expires,
         }))
     }
@@ -440,7 +485,7 @@ impl PgWrite {
         let w = self.context().wid();
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET profile_status='pending',profile_revision=profile_revision+1 WHERE wid=$1 AND bot_id=$2",
+            "UPDATE app.personal_feishu_apps SET profile_status='pending',profile_revision=profile_revision+1 WHERE wid=$1 AND bot_id=$2 AND profile_status IS DISTINCT FROM 'unknown' AND profile_status IS DISTINCT FROM 'sending'",
             w,
             bot
         );
@@ -450,7 +495,7 @@ impl PgWrite {
     pub async fn feishu_claim_profile(&mut self) -> Result<Option<(String, String, String, i64)>> {
         let w = self.context().wid();
         Ok(row!(self,"WITH due AS (SELECT connector_id FROM app.personal_feishu_apps WHERE wid=$1 AND profile_status='pending' AND connection<>'disabled' ORDER BY created_at,connector_id LIMIT 1 FOR UPDATE SKIP LOCKED)
- UPDATE app.personal_feishu_apps SET profile_status='sending' WHERE wid=$1 AND connector_id IN (SELECT connector_id FROM due) RETURNING connector_id,app_id,bot_id,profile_revision",w))
+ UPDATE app.personal_feishu_apps SET profile_status='sending',profile_started_at=$2,profile_epoch=$3 WHERE wid=$1 AND connector_id IN (SELECT connector_id FROM due) RETURNING connector_id,app_id,bot_id,profile_revision",w,now(),self.fence().epoch() as i64))
     }
     pub async fn feishu_profile_finish(
         &mut self,
@@ -473,8 +518,9 @@ impl PgWrite {
         let w = self.context().wid();
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET profile_status='unknown' WHERE wid=$1 AND profile_status='sending'",
-            w
+            "UPDATE app.personal_feishu_apps SET profile_status='unknown' WHERE wid=$1 AND profile_status='sending'
+            AND (profile_epoch IS DISTINCT FROM $2 OR profile_started_at IS NULL OR profile_started_at<$3-60000 OR profile_started_at>$3)",
+            w,self.fence().epoch() as i64,now()
         );
         Ok(())
     }
@@ -502,13 +548,11 @@ impl PgWrite {
         );
         let (stored, status) = record.ok_or(error("主人尚未完成飞书授权"))?;
         let v: Value = cipher.decrypt_json(&stored)?;
-        if number(&v["refreshExpiresAt"]).is_some_and(|x| x <= now())
-            || status.as_deref() == Some("unknown")
-        {
-            return Err(error("主人尚未完成飞书授权"));
+        if let Some(token) = cached_token(&v, status.as_deref())? {
+            return Ok(Access::Ready(token));
         }
-        if number(&v["expiresAt"]).is_some_and(|x| x > now() + 300000) {
-            return Ok(Access::Ready(text(&v["accessToken"], 16384)?.to_owned()));
+        if number(&v["refreshExpiresAt"]).is_some_and(|x| x <= now()) {
+            return Err(error("飞书刷新凭证已过期，请重新发起授权"));
         }
         if status.as_deref() == Some("sending") {
             return Err(CoreError::Busy);
@@ -539,13 +583,14 @@ impl PgWrite {
         let state = match result {
             Ok(_) => "done",
             Err(CoreError::Unauthorized) => "denied",
+            Err(CoreError::StaleFence | CoreError::Busy) => "not_started",
             Err(_) => "unknown",
         };
         let v = result.ok();
         let n=exec!(self,"UPDATE app.personal_feishu_apps SET refresh_state=$5,
- user_token=CASE WHEN $5='unknown' THEN user_token ELSE $6 END,
- user_token_expires_at=CASE WHEN $5='unknown' THEN user_token_expires_at ELSE $7 END,
- user_scopes_json=CASE WHEN $5='unknown' THEN user_scopes_json ELSE $8 END
+ user_token=CASE WHEN $5 IN ('unknown','not_started') THEN user_token ELSE $6 END,
+ user_token_expires_at=CASE WHEN $5 IN ('unknown','not_started') THEN user_token_expires_at ELSE $7 END,
+ user_scopes_json=CASE WHEN $5 IN ('unknown','not_started') THEN user_scopes_json ELSE $8 END
  WHERE wid=$1 AND app_id=$2 AND refresh_state='sending' AND refresh_attempt=$3 AND refresh_epoch=$4",w,app,attempt,self.fence().epoch() as i64,state,v.map(|x|cipher.encrypt_json(x)).transpose()?,v.and_then(|x|number(&x["expiresAt"])),v.map_or("[]".into(),|x|x["scope"].to_string()));
         if n != 1 {
             return Err(CoreError::StaleFence);
@@ -562,15 +607,29 @@ impl PgWrite {
         );
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET refresh_state='unknown' WHERE wid=$1 AND refresh_state='sending' AND (refresh_epoch<>$2 OR refresh_at<$3)",
+            "UPDATE app.personal_feishu_apps SET refresh_state='unknown' WHERE wid=$1 AND refresh_state='sending' AND (refresh_epoch IS DISTINCT FROM $2 OR refresh_at IS NULL OR refresh_at<$3 OR refresh_at>$3+60000)",
             w,
             self.fence().epoch() as i64,
             now() - 60000
         );
+        self.feishu_recover_profile().await?;
         Ok(n == 256)
     }
 }
 pub enum Access {
     Ready(String),
     Refresh { attempt: Uuid, token: String },
+}
+
+fn cached_token(v: &Value, status: Option<&str>) -> Result<Option<String>> {
+    let remaining = number(&v["expiresAt"])
+        .unwrap_or_default()
+        .saturating_sub(now());
+    if remaining > 300000 || (remaining > 15000 && matches!(status, Some("sending" | "unknown"))) {
+        return Ok(Some(text(&v["accessToken"], 16384)?.to_owned()));
+    }
+    if status == Some("unknown") {
+        return Err(error("上次刷新飞书授权的结果不明，请重新发起授权"));
+    }
+    Ok(None)
 }

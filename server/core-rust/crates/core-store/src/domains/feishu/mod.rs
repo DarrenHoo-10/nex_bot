@@ -23,7 +23,7 @@ pub const PUBLISH: &str = "feishu.publications";
 pub const AUTHORIZE: &str = "feishu.authorization";
 pub const PRIVATE: &str = "feishu.private";
 pub const PROFILE: &str = "feishu.profile";
-pub type Services = dyn Hooks<PgWrite>;
+pub type Services = dyn Hooks<PgWrite, crate::postgres::PgRead>;
 
 macro_rules! exec {($tx:expr,$sql:expr $(,$p:expr)* $(,)?)=>{sqlx::query($sql)$(.bind($p))*.execute($tx.connection()).await.map_err(db_error)?.rows_affected()};}
 macro_rules! row {($tx:expr,$sql:expr $(,$p:expr)* $(,)?)=>{sqlx::query_as($sql)$(.bind($p))*.fetch_optional($tx.connection()).await.map_err(db_error)?};}
