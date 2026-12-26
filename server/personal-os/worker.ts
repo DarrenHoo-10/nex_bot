@@ -740,7 +740,7 @@ async function main(value: WorkerConfig) {
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    extensionFactories: createBuiltinPiExtensions(coreBridge),
+    extensionFactories: config.brokerOnly ? [] : createBuiltinPiExtensions(coreBridge),
     additionalExtensionPaths: config.extensionPaths ?? [],
     systemPrompt: config.systemPrompt,
   });

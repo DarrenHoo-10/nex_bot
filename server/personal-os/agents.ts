@@ -255,12 +255,14 @@ export class AgentModule {
     this.store.transaction(() => {
       this.ensure(botId);
       if (this.store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", botId)) throw new Error("请先停止并核对该助手的未结束工作");
-      if (this.store.run("UPDATE bots SET status='archived',version=version+1 WHERE id=? AND version=? AND status='active'", botId, version).changes !== 1) throw new Error("助手已变化，请刷新");
+      if (!this.store.get("SELECT 1 FROM bots WHERE id=? AND version=? AND status='active'", botId, version)) throw new Error("助手已变化，请刷新");
+      // Transfer pending discussion summaries before group_bot_inactive stops all deliveries for this Bot.
+      this.onArchive?.(botId);
+      this.store.run("UPDATE bots SET status='archived',version=version+1 WHERE id=?", botId);
       // Jobs waiting for an answer have no unfinished task; archiving ends them too. Finished jobs keep their outcome.
       for (const job of this.jobs?.openFor(botId) ?? []) this.store.run("UPDATE agent_jobs SET stopped_at=? WHERE id=? AND stopped_at IS NULL", now(), job.id);
       this.store.run("UPDATE agent_routines SET enabled=0,version=version+1 WHERE bot_id=?", botId);
       this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='助手已归档',retry_at=NULL,finished_at=? WHERE status IN ('pending','retrying') AND routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)", now(), botId);
-      this.onArchive?.(botId);
       this.store.audit("agent.archive", "bot", botId, { version: version + 1 });
     });
     this.runtime.changed();

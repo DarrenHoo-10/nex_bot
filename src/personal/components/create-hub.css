@@ -199,6 +199,9 @@
   gap: 12px;
   padding: 6px 0 2px;
 }
+.create-hub-bento[data-solo] {
+  grid-template-columns: 1fr;
+}
 
 .create-hub-tile {
   position: relative;
@@ -586,47 +589,13 @@
   }
 }
 
-.create-hub-roster {
-  display: grid;
-  gap: 7px;
-  max-height: 224px;
-  overflow-y: auto;
-  scrollbar-width: none;
-  padding: 1px;
-}
-
-.create-hub-roster::-webkit-scrollbar {
-  display: none;
-}
-
-.create-hub-roster-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 10px 7px 9px;
-  border-radius: 15px;
-  border: 1px solid var(--hub-hair);
-  background: var(--hub-surface);
-  cursor: pointer;
-  user-select: none;
-  transition: border-color 150ms ease, background 150ms ease, transform 120ms ease, box-shadow 150ms ease;
-}
-
+.create-hub-roster { display: grid; gap: 7px; max-height: 280px; overflow-y: auto; scrollbar-width: none; padding: 1px; }
+.create-hub-roster::-webkit-scrollbar { display: none; }
+.create-hub-roster-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px 7px 9px; border: 0; border-radius: 15px; background: transparent; cursor: pointer; user-select: none; transition: background-color 150ms ease, transform 120ms ease; }
 @media (hover: hover) {
-  .create-hub-roster-row:hover {
-    border-color: var(--hub-hair-strong);
-  }
+  .create-hub-roster-row:hover { background: var(--hub-wash); }
 }
-
-.create-hub-roster-row:active {
-  transform: scale(0.99);
-}
-
-.create-hub-roster-row.is-selected {
-  border-color: color-mix(in srgb, var(--hub-brand) 44%, var(--hub-hair));
-  background: color-mix(in srgb, var(--hub-brand) 6%, var(--hub-surface));
-  box-shadow: 0 4px 14px -6px rgba(69, 121, 255, 0.22);
-}
+.create-hub-roster-row:active { transform: scale(0.99); }
 
 .create-hub-check {
   width: 20px;
@@ -653,36 +622,6 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.create-hub-mgr-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 1px solid var(--hub-hair);
-  background: var(--hub-wash);
-  color: var(--hub-muted);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  padding: 4px 9px;
-  border-radius: 999px;
-  cursor: pointer;
-  flex: none;
-  transition: all 140ms ease;
-}
-
-@media (hover: hover) {
-  .create-hub-mgr-chip:hover {
-    color: var(--hub-ink);
-    border-color: var(--hub-hair-strong);
-  }
-}
-
-.create-hub-mgr-chip.is-on {
-  background: color-mix(in srgb, var(--hub-teal) 14%, transparent);
-  border-color: color-mix(in srgb, var(--hub-teal) 38%, transparent);
-  color: var(--hub-teal);
 }
 
 .create-hub-empty-roster {

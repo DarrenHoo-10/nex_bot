@@ -11,7 +11,7 @@ type Entry = { action: string; title: string; fields: string; required: string; 
 // This is the single help catalog. Only brief entries are resident; details are queried.
 export const toolCatalog: Entry[] = [
   { action: "user.avatar", title: "更换用户头像", fields: "name attachmentId", required: "", help: "仅在本人私聊明确要求更换自己的账号头像时使用。name 填预设名称（" + userPortraits.map(item => item.name).join("、") + "），或用 attachmentId 指定本对话用户上传或 image.generate 生成的图片，二者互斥。支持 PNG/JPG/WebP/GIF，最多 10 MB。成功后才能确认更改。", keywords: "头像 我的头像 用户头像 账号头像 动态头像 动图 换头像 修改头像 avatar profile" },
-  { action: "group.create", title: "创建群聊", fields: "name memberIds rules", required: "name", help: "在本人工作区建群。memberIds 填 agent.directory 返回的助手 ID，建群后你是负责 Bot 和管理员。rules.instructions 可指定分工。", keywords: "群组 原生群 建群 群聊 group" },
+  { action: "group.create", title: "创建群聊", fields: "name memberIds rules", required: "name", help: "仅在用户明确说要建群时使用，不要主动建群或劝用户建群。在本人工作区建群。memberIds 填 agent.directory 返回的助手 ID，建群后你是负责 Bot 和管理员。rules.instructions 可指定分工。", keywords: "群组 原生群 建群 群聊 group" },
   { action: "group.list", title: "我的群聊", fields: "", required: "", help: "列出当前助手加入的群。使用 group.get 和 group.history 获取详情。", keywords: "群组 群列表 列出群聊" },
   { action: "group.get", title: "群资料", fields: "groupId", required: "groupId", help: "取得成员 ID、负责 Bot（leadId）、管理员、版本与分工规则。", keywords: "群组 成员 分工 规则" },
   { action: "group.history", title: "群消息记录", fields: "groupId before through limit", required: "groupId", help: "before 填群消息序号向前翻页，through 填消息 ID 定位引用，含附件与投递状态。", keywords: "原生 群组 上下文 历史" },

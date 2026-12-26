@@ -6,6 +6,7 @@ import type { Appearance } from "./avatars/appearance";
 import { AgentAvatar } from "./components/AgentAvatar";
 import { ContactJobRows } from "./components/ContactSidebar";
 import { UserAvatar } from "./components/UserAvatar";
+import { cleanGroupPreview } from "./group-discuss";
 import { PRIVACY_CHANGE } from "./workspace-sync";
 import "./groups.css";
 
@@ -182,7 +183,7 @@ function GroupSearch({
           />
           <span className="contact-item-copy">
             <strong>{hit.name}</strong>
-            <small>{hit.content.slice(0, 90)}</small>
+            <small>{cleanGroupPreview(hit.content).slice(0, 90)}</small>
           </span>
         </button>
       ))}
@@ -198,7 +199,7 @@ function GroupLoadError({ text }: { text: string }) {
 function GroupLine({ group, work }: { group: PersonalGroup; work?: { text: string; wait: boolean } }) {
   if (group.archived) return <span>已归档</span>;
   if (work?.wait) return <span className="is-waiting">等你定：{work.text}</span>;
-  return <span>{group.preview.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ")}</span>;
+  return <span>{cleanGroupPreview(group.preview ?? "")}</span>;
 }
 
 export function GroupContacts({
