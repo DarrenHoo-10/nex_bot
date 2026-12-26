@@ -30,7 +30,7 @@ pub fn word(s: &str, min: usize, max: usize) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
-fn scoped(s: &str) -> bool {
+pub(super) fn scoped(s: &str) -> bool {
     s.strip_prefix("nexbot_").is_some_and(|x| {
         x.len() == 64
             && x.bytes()
@@ -296,6 +296,28 @@ impl ProviderClient {
         s: Option<&Upstream>,
         ip: Option<IpAddr>,
     ) -> Result<(u16, HeaderMap, Value)> {
+        self.request_classified(path, data, s, ip, &mut false).await
+    }
+    pub(super) async fn delete(&self, s: &Upstream, ip: Option<IpAddr>) -> (Result<Value>, bool) {
+        let mut rejected = false;
+        let result = match self
+            .request_classified(DELETE, Some(&json!({})), Some(s), ip, &mut rejected)
+            .await
+        {
+            Ok((202, _, _)) => Ok(json!({"status":"deleting"})),
+            Ok(_) => Err(error(502, "用户中心未确认注销结果")),
+            Err(e) => Err(e),
+        };
+        (result, rejected)
+    }
+    async fn request_classified(
+        &self,
+        path: &str,
+        data: Option<&Value>,
+        s: Option<&Upstream>,
+        ip: Option<IpAddr>,
+        rejected: &mut bool,
+    ) -> Result<(u16, HeaderMap, Value)> {
         let url = format!("{}{path}", self.base);
         let mut r = if let Some(data) = data {
             let mut r = self
@@ -304,6 +326,7 @@ impl ProviderClient {
                 .header("origin", &self.base)
                 .json(data);
             if let (Some(key), Some(ip)) = (&self.secret, ip) {
+                let ip = ip.to_canonical();
                 let timestamp = now() / 1000;
                 let msg = format!("nexbot-client-v1\nPOST\n{path}\n{ip}\n{timestamp}");
                 r = r
@@ -338,6 +361,7 @@ impl ProviderClient {
             .map_err(|_| unreachable())?;
         let status = res.status().as_u16();
         let ok = res.status().is_success();
+        *rejected = matches!(status, 400 | 401 | 403 | 404 | 429);
         if ok && path.ends_with("/logout") {
             return Ok((status, HeaderMap::new(), json!({})));
         }
@@ -442,20 +466,33 @@ impl ProviderClient {
             return Ok(Verified::Choice(c));
         }
         let (cookie, expires_at) = cookie(&h, new)?;
-        let u = user(&v)?;
         let mut s = Upstream {
             cookie,
             expires_at,
-            csrf: field(&v["csrfToken"], 256)?,
-            subject: u.subject,
-            display_name: u.display,
-            email: u.email,
-            is_internal: u.is_internal,
+            csrf: v["csrfToken"].as_str().unwrap_or_default().to_owned(),
+            subject: String::new(),
+            display_name: String::new(),
+            email: None,
+            is_internal: false,
         };
-        let checked = self.status(&s).await?;
-        if checked.subject != s.subject {
-            return Err(error(502, "用户中心身份不一致"));
-        }
+        let u = match user(&v).and_then(|u| field(&v["csrfToken"], 256).map(|_| u)) {
+            Ok(u) => u,
+            Err(e) => {
+                let _ = self.revoke(&s).await;
+                return Err(e);
+            }
+        };
+        s.subject = u.subject;
+        s.email = u.email;
+        let checked = match self.status(&s).await {
+            Ok(user) if user.subject == s.subject => user,
+            other => {
+                let _ = self.revoke(&s).await;
+                return Err(other
+                    .err()
+                    .unwrap_or_else(|| error(502, "用户中心身份不一致")));
+            }
+        };
         s.display_name = checked.display;
         s.email = checked.email.or(s.email);
         s.is_internal = checked.is_internal;

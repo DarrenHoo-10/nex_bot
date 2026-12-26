@@ -11,6 +11,8 @@ use core_wire::{
 use serde_json::Value;
 use uuid::Uuid;
 mod challenges;
+mod recovery;
+pub use recovery::Receipt;
 mod resources;
 mod sessions;
 pub use challenges::*;
@@ -63,6 +65,20 @@ impl<M: Send> PgTx<M> {
         digest: Option<&str>,
         session: Option<&Session>,
     ) -> Result<Option<Active>> {
+        self.primary_at(digest, session, now()).await
+    }
+    pub async fn primary_exchange(&mut self, r: &Receipt) -> Result<Active> {
+        self.primary_at(Some(&r.previous), None, 0)
+            .await?
+            .filter(|s| s.session == r.session)
+            .ok_or(CoreError::Unauthorized)
+    }
+    async fn primary_at(
+        &mut self,
+        digest: Option<&str>,
+        session: Option<&Session>,
+        at: i64,
+    ) -> Result<Option<Active>> {
         let sql = "SELECT s.id,s.version,c.name,s.expires_at,k.ciphertext,e.subject,s.token_hash,c.last_seen_at,e.issuer
                    FROM control.user_sessions s
                    JOIN control.memberships m USING(wid,workspace_id,user_id)
@@ -100,7 +116,7 @@ impl<M: Send> PgTx<M> {
         .bind(digest)
         .bind(session.map(|s| s.id.as_str()))
         .bind(session.map(|s| i64::try_from(s.version).unwrap_or(-1)))
-        .bind(now())
+        .bind(at)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
@@ -121,11 +137,25 @@ impl<M: Send> PgTx<M> {
         ))
     }
     pub async fn legacy(&mut self, digest: &[u8]) -> Result<Option<Locator>> {
+        self.legacy_at(digest, now()).await
+    }
+    pub async fn legacy_exchange(&mut self, r: &Receipt) -> Result<Locator> {
+        let bytes: Vec<u8> = sqlx::query_scalar("SELECT decode($1,'hex')")
+            .bind(&r.previous)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+        self.legacy_at(&bytes, 0)
+            .await?
+            .filter(|l| l.wid == r.target && l.session == r.session)
+            .ok_or(CoreError::Unauthorized)
+    }
+    async fn legacy_at(&mut self, digest: &[u8], at: i64) -> Result<Option<Locator>> {
         let sql = "SELECT r.target_wid,l.session_id,r.session_version,l.issuer,l.subject
                    FROM control.route r
                    JOIN control.legacy_session l USING(wid,kind,digest)
                    JOIN control.identity i ON i.wid=r.wid AND i.issuer=l.issuer AND i.subject=l.subject AND i.target_wid=r.target_wid
-                   WHERE r.wid=$1 AND r.kind='session' AND r.digest=$2 AND r.target='N' AND r.revoked_at IS NULL AND r.expires_at>clock_timestamp()
+                   WHERE r.wid=$1 AND r.kind='session' AND r.digest=$2 AND r.target='N' AND r.revoked_at IS NULL AND r.expires_at>to_timestamp($3::bigint/1000.0)
                    AND i.revoked_at IS NULL AND i.version=r.route_version AND r.session_version>0
                    AND NOT EXISTS(SELECT FROM control.external_identities e
                    WHERE e.wid=i.wid AND e.issuer=i.issuer AND e.subject=i.subject)
@@ -136,6 +166,7 @@ impl<M: Send> PgTx<M> {
         let row = sqlx::query_as::<_, (Uuid, String, i64, String, String)>(sql)
             .bind(self.context().wid())
             .bind(digest)
+            .bind(at)
             .fetch_optional(self.connection())
             .await
             .map_err(db_error)?;
@@ -183,6 +214,8 @@ impl<M: Send> PgTx<M> {
             (true, None) => Ok(primary),
             (true, Some(t)) if t == primary => Ok(t),
             (false, Some(t)) if t != primary => Ok(t),
+            (false,None) if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM control.external_identities WHERE wid=$1 AND issuer=$2 AND subject=$3)")
+                .bind(w).bind(issuer).bind(subject).fetch_one(self.connection()).await.map_err(db_error)?=>Err(CoreError::NotFound),
             _ => Err(error(403, "此账号未获准访问这个 Core")),
         }
     }

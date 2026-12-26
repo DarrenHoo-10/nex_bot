@@ -30,6 +30,7 @@ pub struct Upstream {
     pub csrf: String,
     pub subject: String,
     pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     pub expires_at: i64,
     #[serde(default)]
@@ -46,20 +47,29 @@ pub struct Choice {
 #[serde(rename_all = "camelCase")]
 pub struct Challenge {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_hash: Option<String>,
     pub account: String,
     pub nonce: String,
     pub version: i64,
     pub purpose: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub verifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
     #[serde(default)]
     pub app_return: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream: Option<Upstream>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub apple_nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
 }
 #[derive(Serialize, Clone)]

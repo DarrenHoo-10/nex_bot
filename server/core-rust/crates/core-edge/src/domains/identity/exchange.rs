@@ -1,0 +1,322 @@
+use super::*;
+use core_domain::access::Session;
+
+impl Gateway {
+    #[inline]
+    pub(super) fn fault(&self, _point: u8) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fault
+            .compare_exchange(
+                _point,
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            return Err(CoreError::Busy);
+        }
+        Ok(())
+    }
+    pub(super) async fn refresh(
+        &self,
+        r: Resolved,
+        old: &str,
+        origin: &str,
+        call: &Call,
+    ) -> Result<Response> {
+        let previous = hash(old);
+        // A concurrent exchange retains Node's 409. A later retry, including
+        // after a lost reply, reads the committed receipt with its old bearer.
+        let _refresh = self
+            .exchange_lock(&format!("refresh:{previous}"))
+            .await
+            .try_lock_owned()
+            .map_err(|_| error(409, "登录已刷新，请使用新凭据"))?;
+        let target = r.target(self.network.primary).wid;
+        let session = r.session().clone();
+        let cached = self.read().await?.refresh_receipt(&previous, false).await?;
+        if cached.is_none() {
+            let login = match &r {
+                Resolved::Main(s, u) => {
+                    let at = now();
+                    let expires = u.expires_at.min(at + MONTH);
+                    if expires <= at {
+                        return Err(expired());
+                    }
+                    let ceiling = expires <= s.expires && expires - at <= 1_800_000;
+                    Login {
+                        token: if ceiling { old.to_owned() } else { token()? },
+                        session_id: session.id.clone(),
+                        expires_at: if ceiling { s.expires } else { expires },
+                        core_id: self.core_id.clone(),
+                        protocol: "native-v1".into(),
+                        version: 1,
+                    }
+                }
+                Resolved::Old(_) => {
+                    self.bindings
+                        .legacy
+                        .prepare_refresh(target, &session, old, call)
+                        .await?
+                }
+            };
+            self.fault(1)?;
+            if login.session_id != session.id
+                || login.core_id != self.core_id
+                || login.expires_at <= now()
+                || login.protocol != "native-v1"
+                || !provider::word(&login.token, 1, 200)
+            {
+                return Err(CoreError::Busy);
+            }
+            let mut tx = self.write(call).await?;
+            tx.lock_owner().await?;
+            self.bindings.protection.check(&previous)?;
+            if target == self.network.primary {
+                tx.primary(None, Some(&session))
+                    .await?
+                    .ok_or(CoreError::Busy)?;
+                tx.seen(&session.id).await?;
+            } else {
+                tx.require_available(target).await?;
+                tx.legacy(&sha(old.as_bytes()))
+                    .await?
+                    .ok_or(CoreError::Busy)?;
+            }
+            if login.token == old {
+                tx.commit().await?;
+                if target == self.network.primary {
+                    self.remember(&session.id, session.version).await;
+                }
+                return self.logged_in(login, origin);
+            }
+            tx.stage_receipt(&Receipt {
+                previous: previous.clone(),
+                replacement: hash(&login.token),
+                target,
+                session: session.clone(),
+                expires: login.expires_at,
+                reply: self.vault.seal(&login)?,
+            })
+            .await?;
+            self.fault(2)?;
+            // Re-read on a separate transaction even on a lost COMMIT response.
+            // A concurrent request can have inserted the winning receipt.
+            let outcome = tx.commit().await;
+            if outcome.is_err() || self.fault(3).is_err() {
+                // A failed transaction and a lost ACK are indistinguishable
+                // until we observe the winning row from the primary.
+                if self
+                    .read()
+                    .await?
+                    .refresh_receipt(&previous, false)
+                    .await?
+                    .is_none()
+                {
+                    return Err(CoreError::Busy);
+                }
+            }
+        }
+        let receipt = self
+            .read()
+            .await?
+            .refresh_receipt(&previous, false)
+            .await?
+            .ok_or(CoreError::Busy)?;
+        self.bindings.protection.check(&previous)?;
+        let login: Login = self
+            .vault
+            .open(&receipt.reply)
+            .map_err(|_| CoreError::Busy)?;
+        if receipt.target != target
+            || receipt.session != session
+            || receipt.replacement != hash(&login.token)
+            || login.session_id != session.id
+            || login.expires_at != receipt.expires
+        {
+            return Err(CoreError::Busy);
+        }
+        if target == self.network.primary {
+            self.remember(&session.id, session.version).await;
+        }
+        self.fault(4)?;
+        self.logged_in(login, origin)
+    }
+
+    // This is the first presentation of a replacement. It proves delivery
+    // without requiring a new endpoint or any client changes.
+    pub(super) async fn activate(&self, r: Receipt, call: &Call) -> Result<()> {
+        let primary = r.target == self.network.primary;
+        self.bindings.protection.check(&r.previous)?;
+        if !primary {
+            self.admit_legacy(r.target).await?;
+            let present = self
+                .read()
+                .await?
+                .refresh_receipt(&r.replacement, true)
+                .await?;
+            if present.is_none() {
+                return Ok(());
+            }
+            self.read().await?.legacy_exchange(&r).await?;
+            self.bindings
+                .legacy
+                .confirm_refresh(r.target, &r.session, &r.replacement, call)
+                .await?;
+        }
+        self.fault(5)?;
+        let mut tx = self.write(call).await?;
+        if tx.fence().cut_id() != self.bindings.protection.cut_id() {
+            return Err(CoreError::StaleFence);
+        }
+        tx.lock_owner().await?;
+        if !tx.consume_receipt(&r).await? {
+            return Ok(());
+        }
+        self.bindings.protection.check(&r.previous)?;
+        if primary {
+            tx.promote_primary(&r).await?;
+        } else {
+            tx.require_available(r.target).await?;
+            let mut l = tx.legacy_exchange(&r).await?;
+            let reply: Login = self.vault.open(&r.reply).map_err(|_| CoreError::Busy)?;
+            if hash(&reply.token) != r.replacement {
+                return Err(CoreError::Busy);
+            }
+            tx.block_credential(&r.previous, r.session.version).await?;
+            l.session.version += 1;
+            tx.record_legacy(&l, &sha(reply.token.as_bytes()), r.expires)
+                .await?;
+        }
+        let reference = serde_json::to_string(&(&r.previous, r.session.version))
+            .map_err(|_| CoreError::Internal)?;
+        tx.queue_identity("rotation_log", &reference).await?;
+        self.fault(6)?;
+        let committed = tx.commit().await;
+        if committed.is_err() || self.fault(7).is_err() {
+            // Never infer a commit from a transport failure, or a rollback
+            // from the absence of a response.
+            let mut read = self.read().await?;
+            if !read.revoked_digest(&r.previous).await?
+                || read.refresh_receipt(&r.replacement, true).await?.is_some()
+            {
+                return Err(CoreError::Busy);
+            }
+        }
+        self.fault(8)?;
+        // PG enforces the revocation immediately. A durable, idempotent job
+        // repairs a missing rollback-log entry after I/O failure or a crash.
+        let _ = self
+            .bindings
+            .protection
+            .protect(vec![(
+                "session".into(),
+                r.previous,
+                r.session.version as i64,
+            )])
+            .await;
+        if primary && self.cached(&r.session.id, r.session.version).await {
+            self.remember(&r.session.id, r.session.version + 1).await;
+        }
+        self.fault(9)
+    }
+
+    pub(super) async fn logout_legacy(&self, l: &Locator, old: &str, call: &Call) -> Result<()> {
+        let mut tx = self.write(call).await?;
+        tx.lock_owner().await?;
+        tx.revoke_legacy_client(l, &l.session.id).await?;
+        tx.block_credential(&hash(old), l.session.version).await?;
+        let reference = serde_json::to_string(&(l.wid, &l.session.id, l.session.version))
+            .map_err(|_| CoreError::Internal)?;
+        tx.queue_identity("legacy_logout", &reference).await?;
+        self.protected_commit(tx).await
+    }
+    pub(super) async fn deliver_change(&self, change: &Change, call: &Call) -> Result<()> {
+        match change.kind.as_str() {
+            "legacy_logout" => {
+                let (wid, id, version): (Uuid, String, u64) =
+                    serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;
+                self.allow_legacy(wid).await?;
+                self.bindings
+                    .legacy
+                    .logout(wid, &Session { id, version }, call)
+                    .await
+            }
+            "legacy_hold" => {
+                let (wid, id): (Uuid, Uuid) =
+                    serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;
+                if !matches!(
+                    self.read().await?.deletion_status(id, wid).await?.as_str(),
+                    "unknown" | "done"
+                ) {
+                    return Ok(());
+                }
+                self.allow_legacy(wid).await?;
+                self.bindings.legacy.quarantine(wid, id, true, call).await
+            }
+            "rotation_log" => {
+                let (digest, version): (String, i64) =
+                    serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;
+                self.bindings
+                    .protection
+                    .protect(vec![("session".into(), digest, version)])
+                    .await
+            }
+            _ => self.bindings.events.deliver(change, call).await,
+        }
+    }
+}
+
+impl Gateway {
+    pub(super) async fn lookup_session(
+        &self,
+        digest: &[u8],
+        call: &Call,
+    ) -> Result<(Option<Active>, Option<Locator>)> {
+        let key = hex(digest);
+        let mut read = self.read().await?;
+        let main = read.primary(Some(&key), None).await?;
+        let legacy = read.legacy(digest).await?;
+        if main.is_some() || legacy.is_some() {
+            return Ok((main, legacy));
+        }
+        let receipt = read.refresh_receipt(&key, true).await?;
+        drop(read);
+        if let Some(r) = receipt {
+            // Concurrent confirmations may have already completed the swap.
+            if let Err(e) = self.activate(r, call).await
+                && e != CoreError::Unauthorized
+            {
+                return Err(e);
+            }
+        }
+        let mut read = self.read().await?;
+        Ok((
+            read.primary(Some(&key), None).await?,
+            read.legacy(digest).await?,
+        ))
+    }
+    pub(super) async fn allow_legacy(&self, wid: Uuid) -> Result<()> {
+        if wid == self.ctx.wid() || wid == self.network.primary || wid.is_nil() {
+            return Err(CoreError::Forbidden);
+        }
+        if !self.network.is_legacy(wid) {
+            if !self.read().await?.enrolled(wid).await? {
+                return Err(CoreError::Forbidden);
+            }
+            self.network
+                .enrolled
+                .write()
+                .map_err(|_| CoreError::Busy)?
+                .insert(wid);
+        }
+        Ok(())
+    }
+    pub(super) async fn admit_legacy(&self, wid: Uuid) -> Result<()> {
+        self.allow_legacy(wid).await?;
+        self.read().await?.require_available(wid).await?;
+        self.bindings.protection.check(&wid.to_string())
+    }
+}
