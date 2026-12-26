@@ -9,7 +9,7 @@ import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, type CliContextUsage, type Cli
 import { codexContext } from "./context-usage.ts";
 import { isCodexCompactRecord } from "./native-compact.ts";
 import { CodexAppDb } from "./codex-app-db.ts";
-import { codexPromptTitle, emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
+import { codexPrompt, emptyCodexTitle, isNexAgentCodexTitle, type CodexPrompt, type CodexRename } from "./codex-title.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
 import { codexWriter, warmWindowsCodexLocks, type CodexWriter } from "./liveness.ts";
 
@@ -146,7 +146,7 @@ function contentText(content: unknown): string | undefined {
   return parts.length ? parts.join("\n") : undefined;
 }
 
-function firstUserText(records: Rec[]): string | undefined {
+function firstUserPrompt(records: Rec[]): CodexPrompt | undefined {
   for (const rec of records) {
     const payload = asRec(rec.payload);
     if (!payload) continue;
@@ -157,8 +157,8 @@ function firstUserText(records: Rec[]): string | undefined {
       const item = asRec(payload.item);
       if (item?.type === "UserMessage") value = contentText(item.content);
     }
-    const title = codexPromptTitle(value);
-    if (title) return title;
+    const prompt = codexPrompt(value);
+    if (prompt) return prompt;
   }
   return undefined;
 }
@@ -166,7 +166,7 @@ function firstUserText(records: Rec[]): string | undefined {
 interface HeadInfo {
   size: number;
   meta: CodexMeta | null;
-  firstUser?: string;
+  firstUser?: CodexPrompt;
   model?: string;
 }
 
@@ -186,7 +186,7 @@ async function parseHead(file: string, size: number, onError?: (error: unknown) 
     const records = jsonLines(complete);
     const meta = records.length > 0 ? parseMeta(records[0]) : null;
     const info: HeadInfo = { size, meta };
-    const user = firstUserText(records);
+    const user = firstUserPrompt(records);
     if (user) info.firstUser = user;
     for (const rec of records) {
       if (rec.type === "turn_context") {
@@ -346,7 +346,7 @@ export interface CodexScannerOptions {
   writer?: (home: string, threadId: string, now: number) => CodexWriter;
   /** tests: decides whether a rollout path from the App database exists */
   appDbFileExists?: (file: string) => boolean;
-  updateNames?: (home: string, names: ReadonlyMap<string, string>) => Promise<void>;
+  updateNames?: (home: string, names: ReadonlyMap<string, CodexRename>) => Promise<void>;
   onError?: (error: unknown) => void;
 }
 
@@ -445,18 +445,20 @@ export class CodexScanner {
     return rows;
   }
 
-  private syncNames(rows: LocalSession[], sources: ReadonlyMap<string, { meta: CodexMeta }>, now: number): void {
+  private syncNames(rows: LocalSession[], sources: ReadonlyMap<string, { meta: CodexMeta; head: HeadInfo }>, now: number): void {
     const update = this.options.updateNames;
     if (!update || this.renaming) return;
-    const batch = new Map<string, string>();
+    const batch = new Map<string, CodexRename>();
     for (const [id, attempt] of this.renameAttempts) if (attempt.retryAt <= now) this.renameAttempts.delete(id);
     for (const row of rows) {
       const id = row.nativeId;
       const stored = this.appDb.nexagentNames.get(id);
-      if (!stored && sources.get(id)?.meta.originator !== "nexbot") continue;
+      const source = sources.get(id);
+      if (!stored && source?.meta.originator !== "nexbot") continue;
       const name = this.names.get(id) ?? stored?.name;
-      if (!isNexAgentCodexTitle(id, name) || name === row.title || !row.title || this.renameAttempts.get(id)?.title === row.title) continue;
-      batch.set(id, row.title);
+      if (!name || !isNexAgentCodexTitle(id, name, source?.head.firstUser ?? stored?.prompt)) continue;
+      if (!row.title || name === row.title || this.renameAttempts.get(id)?.title === row.title) continue;
+      batch.set(id, { expected: name, title: row.title });
       this.renameAttempts.set(id, { title: row.title, retryAt: now + 60_000 });
       if (batch.size === 8) break;
     }
@@ -492,8 +494,9 @@ export class CodexScanner {
     }
     const stored = this.appDb.nexagentNames.get(meta.id);
     const name = this.names.get(meta.id) ?? stored?.name;
-    const title = isNexAgentCodexTitle(meta.id, name) && (stored || meta.originator === "nexbot")
-      ? head.firstUser ?? stored?.title ?? emptyCodexTitle(meta.id) : name ?? head.firstUser ?? "";
+    const prompt = head.firstUser ?? stored?.prompt;
+    const title = isNexAgentCodexTitle(meta.id, name, prompt) && (stored || meta.originator === "nexbot")
+      ? prompt?.title ?? emptyCodexTitle(meta.id) : name ?? prompt?.title ?? "";
     const row: LocalSession = {
       engine: "codex",
       nativeId: meta.id,

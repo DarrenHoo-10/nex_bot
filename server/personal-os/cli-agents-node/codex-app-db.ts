@@ -10,7 +10,7 @@ import { readdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { codexPromptTitle, emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
+import { codexPrompt, emptyCodexTitle, isNexAgentCodexTitle, type CodexPrompt } from "./codex-title.ts";
 import { CLI_LIMITS, MAX_SESSIONS, PAGE_SIZE, isCliNativeId, type CliItem } from "../../../shared/cli-agents.ts";
 import { clipUnits, codexThreadItemToItems, imageLocator, itemHasImage, type LedgerToolInputs, type TranscriptImage, type LocalSession } from "./items.ts";
 
@@ -119,7 +119,7 @@ export interface CodexAppDbOptions {
 
 export class CodexAppDb {
   /** Includes threads with rollouts whose first input may fall beyond the scanned header. */
-  readonly nexagentNames = new Map<string, { name: string; title: string }>();
+  readonly nexagentNames = new Map<string, { name: string; prompt?: CodexPrompt }>();
   /** Thread ids marked `archived = 1` in `state_<n>.sqlite`. */
   readonly archivedIds = new Set<string>();
   private cache: { key: string; at: number; rows: LocalSession[] } | null = null;
@@ -198,10 +198,13 @@ export class CodexAppDb {
         if (!archived && at < cutoff) continue;
         const name = text(row.name);
         let title = name ?? text(row.title) ?? text(row.preview) ?? text(row.first_user_message) ?? "";
-        if (meta.originator === "nexbot" && name && isNexAgentCodexTitle(id, name)) {
+        if (meta.originator === "nexbot" && (isNexAgentCodexTitle(id, name) || title.startsWith("<nexbot-memory-context>"))) {
           const nativeTitle = isNexAgentCodexTitle(id, row.title) ? undefined : text(row.title);
-          title = codexPromptTitle(text(row.first_user_message)) ?? codexPromptTitle(text(row.preview)) ?? codexPromptTitle(nativeTitle) ?? emptyCodexTitle(id);
-          this.nexagentNames.set(id, { name, title });
+          const prompt = codexPrompt(text(row.first_user_message)) ?? codexPrompt(text(row.preview)) ?? codexPrompt(nativeTitle);
+          if (!name || isNexAgentCodexTitle(id, name, prompt)) {
+            title = prompt?.title ?? emptyCodexTitle(id);
+            if (name) this.nexagentNames.set(id, { name, prompt });
+          }
         }
         const rollout = text(row.rollout_path);
         if (rollout && exists(rollout)) continue; // the rollout scan has it

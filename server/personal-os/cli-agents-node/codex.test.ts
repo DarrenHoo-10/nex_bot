@@ -112,12 +112,52 @@ describe("CodexScanner rows", () => {
     }
     writeFileSync(path.join(home, "session_index.jsonl"), entries.map(e => JSON.stringify({ id: e.id, thread_name: e.name })).join("\n") + "\n");
     const writes: Record<string, string>[] = [];
-    const scanner = new CodexScanner(home, { ...writerOf("no"), updateNames: async (_, names) => { writes.push(Object.fromEntries(names)); } });
+    const scanner = new CodexScanner(home, { ...writerOf("no"), updateNames: async (_, names) => {
+      writes.push(Object.fromEntries([...names].map(([id, change]) => [id, change.title])));
+    } });
     const rows = await scan(scanner);
     expect(rows.find(row => row.nativeId === ID(3))?.title).toBe("我取的名字");
     expect(writes).toEqual([{ [ID(1)]: "修复侧栏排序", [ID(2)]: "核对下载链接", [ID(4)]: "NexAgent 新会话 · 00000004", [ID(5)]: "NexAgent 新会话 · 00000005" }]);
     await scan(scanner);
     expect(writes).toHaveLength(1);
+  });
+  it("strips recalled memory before clipping and only repairs the exact old NexAgent title", async () => {
+    const context = `<nexbot-memory-context>\r\n${"参考信息".repeat(30)}\r\n</nexbot-memory-context>\r\n\r\n`;
+    const message = context + "核对  发布\n进度";
+    const oldName = Array.from(message.replace(/\s+/g, " ")).slice(0, 60).join("");
+    const manual = oldName.slice(0, -1) + "改";
+    const entries = [
+      { id: ID(1), name: "NexAgent 新会话", message },
+      { id: ID(2), name: oldName, message },
+      { id: ID(3), name: manual, message },
+      { id: ID(4), name: oldName, message, originator: "codex_cli_rs" },
+      { id: ID(5), name: oldName, message: oldName },
+    ];
+    for (const entry of entries) {
+      rollout(entry.id, [meta(entry.id, { originator: entry.originator ?? "nexbot" }), userMsg(entry.message)]);
+    }
+    const index = path.join(home, "session_index.jsonl");
+    writeFileSync(index, entries.map(e => JSON.stringify({ id: e.id, thread_name: e.name })).join("\n") + "\n");
+    const writes: unknown[] = [];
+    const scanner = new CodexScanner(home, { ...writerOf("no"), updateNames: async (_, names) => { writes.push(Object.fromEntries(names)); } });
+    const rows = await scan(scanner);
+    expect(Object.fromEntries(rows.map(row => [row.nativeId, row.title]))).toEqual({
+      [ID(1)]: "核对 发布 进度", [ID(2)]: "核对 发布 进度", [ID(3)]: manual, [ID(4)]: oldName, [ID(5)]: oldName,
+    });
+    expect(writes).toEqual([{
+      [ID(1)]: { expected: "NexAgent 新会话", title: "核对 发布 进度" },
+      [ID(2)]: { expected: oldName, title: "核对 发布 进度" },
+    }]);
+    appendFileSync(index, JSON.stringify({ id: ID(2), thread_name: "手动改名" }) + "\n");
+    expect((await scan(scanner)).find(row => row.nativeId === ID(2))?.title).toBe("手动改名");
+  });
+  it("skips context-only and injected records before choosing a Unicode title", async () => {
+    const context = "<nexbot-memory-context>提示</nexbot-memory-context>\n";
+    rollout(ID(1), [
+      meta(ID(1)), userMsg(context), userMsg(context + "<environment_context>"),
+      userMsg(context + "🧩".repeat(61)),
+    ]);
+    expect((await scan(new CodexScanner(home, writerOf("no"))))[0].title).toBe("🧩".repeat(60));
   });
   it("builds a row from session_meta, turn_context and the first user message", async () => {
     rollout(ID(1), [
