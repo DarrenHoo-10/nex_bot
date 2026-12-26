@@ -59,6 +59,8 @@ Evidence 绑定当前操作、版本、代次和观测时间，字段名以 swit
 
 原端恢复候选为 control/<cut_id>/<rollback_id>/。只含主区两库及 return.json，绝不覆盖 N 目录。身份保护文件使用组 2 的 identity-<cut_id>.log 帧，先验证长度、内容校验值、事件号和版本，再按 event_id 去重写 cut_denied。session 同时失效主库对应凭据。N 启动或恢复目录时也必须先查该拒绝集。其他变更须从公开域的已核实回执补齐。身份未明即暂停对应授权，绝不从旧快照还原已撤销的令牌或解绑关系。
 
+定时任务的回退证明还要携带冻结时的写权代次 `authority_epoch`、冻结时间 `frozen_at`（Unix 毫秒）和待跳过的 `skipped` 清单。每个清单项依次是执行记录 ID、计划 ID 和预定时间。控制器会在同一个 PostgreSQL 实例上锁定本次切换的写权行，独立核对代次、冻结状态及租约。首次回退或后续恢复时缺少这份证据，调度保持暂停。
+
 完整性不明的域写入 paused。routines 直接调用本仓库该域的 prepare_return。账本缺失时停计划，并取消待补跑项。其他域通过 ReturnProvider 获取按域分类的原稳定键、请求摘要、终态和可核实的回执引用。identity、public_assets、shared_feishu 使用公共 wid，其余用业务 wid。发送中按 unknown 处理。设备必须使用同一同步轮、原 assignment、round、设备和 opId，未证实的迟到动作不得创建新键。
 
 NODE_SAFE 在开放前必须核实 return.json 及候选副本摘要，并用 policy 字段回传 return.json 文件摘要及准确的 paused 集合。所有恢复路径先应用 cut_denied、cut_effect 和 paused，包括设备回流、构造器、自动重连、定时器与启动恢复。已完成且摘要一致的同键请求只回旧收据。其他已有键全部禁止执行。新键只接受由可信端证明属于新 boot 且严格晚于 fresh_keys_after 的请求，不能使用客户端自报时间。对应判定见 returning::decide。未接入这些约束时禁止确认 start_safe 或 resume_node。

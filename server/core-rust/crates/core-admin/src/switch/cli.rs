@@ -214,7 +214,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             }
             let d = domain()?;
             let proof = host.fresh_return(&s, d)?;
-            returning::resume_domain(&dir, &mut s, d, &proof)?;
+            returning::resume_domain(&dir, &mut s, d, &proof, &host)?;
             journal.append(&s)?;
         }
         Next => {

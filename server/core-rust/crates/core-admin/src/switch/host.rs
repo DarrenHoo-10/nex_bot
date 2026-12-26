@@ -266,6 +266,37 @@ fn terminate(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 impl ReturnProvider for Local<'_> {
+    fn with_routine_epoch(
+        &self,
+        s: &State,
+        apply: impl FnOnce(i64) -> Result<bool>,
+    ) -> Result<bool> {
+        if s.pg_offline && !s.preserved {
+            return Err(Failure::Postgres);
+        }
+        run(async {
+            let pool = self.site.postgres.source.pool().await?;
+            let mut tx = pool.begin().await.map_err(|_| Failure::Postgres)?;
+            let system: i64 =
+                sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| Failure::Postgres)?;
+            if Some(system) != s.pg_system_id {
+                return Err(Failure::Stale);
+            }
+            let epoch:i64=sqlx::query_scalar("SELECT a.epoch FROM control.authority a
+                WHERE a.wid=$1 AND a.cut_id=$2 AND a.cut_epoch=$3 AND a.phase IN ('HOLD','FROZEN')
+                AND a.owner_boot IS NULL AND NOT EXISTS(SELECT FROM control.lease l WHERE l.wid=a.wid)
+                FOR SHARE OF a")
+                .bind(s.wid).bind(s.cut_id).bind(s.cut_epoch as i64)
+                .fetch_optional(&mut *tx).await.map_err(|_|Failure::Postgres)?.ok_or(Failure::Stale)?;
+            let applied = apply(epoch)?;
+            tx.commit().await.map_err(|_| Failure::Postgres)?;
+            Ok(applied)
+        })
+    }
+
     fn seals(&mut self, s: &State) -> Result<Option<BTreeSet<String>>> {
         if s.pg_offline && !s.preserved {
             return Ok(None);

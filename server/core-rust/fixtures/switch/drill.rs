@@ -33,7 +33,7 @@ impl Sandbox {
         let db = Connection::open(&main).unwrap();
         db.execute_batch("CREATE TABLE user_sessions(token_hash TEXT,version INTEGER,revoked_at INTEGER);
             CREATE TABLE agent_routines(id TEXT,enabled INTEGER,version INTEGER,next_due_at INTEGER);
-            CREATE TABLE routine_occurrences(id TEXT,routine_id TEXT,scheduled_at INTEGER,status TEXT,reason TEXT,retry_at INTEGER,finished_at INTEGER);
+            CREATE TABLE routine_occurrences(id TEXT,routine_id TEXT,scheduled_at INTEGER,status TEXT,reason TEXT,retry_at INTEGER,finished_at INTEGER,trigger_source TEXT DEFAULT 'schedule');
             INSERT INTO agent_routines VALUES('plan',1,4,20);
             INSERT INTO routine_occurrences(id,routine_id,scheduled_at,status) VALUES('run','plan',20,'pending');").unwrap();
         db.execute(
@@ -450,6 +450,13 @@ impl Platform for Node {
     }
 }
 impl ReturnProvider for Node {
+    fn with_routine_epoch(
+        &self,
+        _: &State,
+        apply: impl FnOnce(i64) -> Result<bool>,
+    ) -> Result<bool> {
+        apply(7)
+    }
     fn prepare_return(&mut self, s: &State, domain: Domain) -> Result<ReturnProof> {
         self.visited.insert(domain);
         if self.missing == Some(domain) {
@@ -491,6 +498,9 @@ impl ReturnProvider for Node {
             complete: true,
             effects,
             routines: Some(RoutineProof {
+                authority_epoch: 7,
+                frozen_at: 1,
+                skipped: vec![],
                 cursors: vec![("plan".into(), 4, Some(40), true)],
                 consumed: vec![("plan".into(), 20)],
                 manual_ids: vec![],
@@ -883,7 +893,7 @@ fn paused_domain_has_an_audited_operator_exit_and_unknown_keys_stay_blocked() {
     );
     n.missing = None;
     let proof = n.prepare_return(&s, Domain::Conversations).unwrap();
-    returning::resume_domain(&dir, &mut s, Domain::Conversations, &proof).unwrap();
+    returning::resume_domain(&dir, &mut s, Domain::Conversations, &proof, &n).unwrap();
     assert_eq!(s.next, ResumeNode);
     assert!(s.paused.is_empty());
 }

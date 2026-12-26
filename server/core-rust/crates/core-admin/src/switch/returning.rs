@@ -30,6 +30,9 @@ pub struct Effect {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutineProof {
+    pub authority_epoch: i64,
+    pub frozen_at: i64,
+    pub skipped: Vec<(String, String, i64)>,
     pub cursors: Vec<(String, i64, Option<i64>, bool)>,
     pub consumed: Vec<(String, i64)>,
     pub manual_ids: Vec<(String, String, i64)>,
@@ -47,6 +50,13 @@ pub struct ReturnProof {
     pub routines: Option<RoutineProof>,
 }
 pub trait ReturnProvider {
+    /// Hold the independently observed PostgreSQL fence until the candidate
+    /// has accepted or rejected the scheduler ledger.
+    fn with_routine_epoch(
+        &self,
+        s: &State,
+        apply: impl FnOnce(i64) -> Result<bool>,
+    ) -> Result<bool>;
     /// None means that no trustworthy database snapshot is available.
     fn seals(&mut self, _s: &State) -> Result<Option<BTreeSet<String>>> {
         Ok(None)
@@ -221,7 +231,27 @@ pub fn settle(
     Ok(changed)
 }
 
-fn apply(db: &mut Connection, s: &State, d: Domain, p: &ReturnProof) -> Result<bool> {
+fn apply_verified(
+    db: &mut Connection,
+    s: &State,
+    d: Domain,
+    p: &ReturnProof,
+    provider: &impl ReturnProvider,
+) -> Result<bool> {
+    if d == Domain::Routines {
+        provider.with_routine_epoch(s, |epoch| apply(db, s, d, p, Some(epoch)))
+    } else {
+        apply(db, s, d, p, None)
+    }
+}
+
+fn apply(
+    db: &mut Connection,
+    s: &State,
+    d: Domain,
+    p: &ReturnProof,
+    authority_epoch: Option<i64>,
+) -> Result<bool> {
     scope(s, d, p)?;
     let mut safe = p.complete;
     let tx = db.transaction().map_err(|_| Failure::Ledger)?;
@@ -236,6 +266,9 @@ fn apply(db: &mut Connection, s: &State, d: Domain, p: &ReturnProof) -> Result<b
         let ledger = p.routines.as_ref().map(|r| Cutover {
             wid: s.wid,
             cut_epoch: s.cut_epoch,
+            authority_epoch: r.authority_epoch,
+            frozen_at: r.frozen_at,
+            skipped: r.skipped.clone(),
             unsettled: !p.complete || unsettled,
             cursors: r
                 .cursors
@@ -252,11 +285,12 @@ fn apply(db: &mut Connection, s: &State, d: Domain, p: &ReturnProof) -> Result<b
         });
         safe &= crate::mapping::routines::prepare_return(
             db,
-            (s.wid, s.cut_epoch),
+            (s.wid, s.cut_epoch, authority_epoch.ok_or(Failure::Stale)?),
             ledger.as_ref(),
             now(),
         )
-        .map_err(|_| Failure::Ledger)?;
+        .map_err(|_| Failure::Ledger)?
+        .safe;
     }
     Ok(safe)
 }
@@ -307,14 +341,16 @@ pub fn prepare_return(
     for &domain in DOMAINS {
         let applied = provider
             .prepare_return(s, domain)
-            .and_then(|p| apply(&mut db, s, domain, &p));
+            .and_then(|p| apply_verified(&mut db, s, domain, &p, provider));
         if !matches!(applied, Ok(true)) {
             if domain == Domain::Routines {
                 // A missing legacy module is a local quarantine, not a
                 // reason to discard the other proven domains.
                 crate::mapping::routines::prepare_return(
                     &mut db,
-                    (s.wid, s.cut_epoch),
+                    // With no ledger, D11 only disables scheduling. It never
+                    // compares epochs or restores any task from this tuple.
+                    (s.wid, s.cut_epoch, 0),
                     None,
                     now(),
                 )
@@ -415,12 +451,18 @@ pub fn reconcile(dir: &Path, s: &State, d: Domain, key: &str, mut p: ReturnProof
         Ok(())
     })
 }
-pub fn resume_domain(dir: &Path, s: &mut State, d: Domain, p: &ReturnProof) -> Result<()> {
+pub fn resume_domain(
+    dir: &Path,
+    s: &mut State,
+    d: Domain,
+    p: &ReturnProof,
+    provider: &impl ReturnProvider,
+) -> Result<()> {
     if !s.paused.contains(&d) || !p.complete {
         return Err(Failure::Ledger);
     }
     let mut db = candidate(dir, s, true)?;
-    if !apply(&mut db, s, d, p)? {
+    if !apply_verified(&mut db, s, d, p, provider)? {
         return Err(Failure::Ledger);
     }
     let path = dir
@@ -621,7 +663,7 @@ mod tests {
             candidate_hash: digest(b"primary"),
             runtime_hash: digest(b"runtime"),
         };
-        assert!(apply(&mut db, &s, p.domain, &p).unwrap());
+        assert!(apply(&mut db, &s, p.domain, &p, None).unwrap());
         (db, s, p, policy)
     }
     fn decision(db: &Connection, p: &Policy, key: &[u8], created: i64) -> Decision {
@@ -640,7 +682,7 @@ mod tests {
         let (mut db, s, mut proof, mut policy) = setup();
         let held = digest(b"device-a");
         proof.effects[0].resource_ref = Some(held.clone());
-        apply(&mut db, &s, proof.domain, &proof).unwrap();
+        apply(&mut db, &s, proof.domain, &proof, None).unwrap();
         let next = |db: &Connection, resource: &str| {
             decide_for(
                 db,
@@ -693,7 +735,7 @@ mod tests {
         assert_eq!(decision(&db, &policy, b"a", now()), Decision::Blocked);
         assert!(settle(&mut db, &s, p.domain, &p, record).unwrap());
         assert!(!settle(&mut db, &s, p.domain, &p, record).unwrap());
-        assert!(apply(&mut db, &s, p.domain, &old).unwrap());
+        assert!(apply(&mut db, &s, p.domain, &old, None).unwrap());
         assert_eq!(decision(&db, &policy, b"a", now()), Decision::Receipt(ack));
         let count: i64 = db
             .query_row("SELECT count(*) FROM cut_effect_audit", [], |r| r.get(0))
@@ -707,8 +749,11 @@ mod tests {
         p.effects[0].receipt = Some(digest(b"receipt"));
         let mut stale = p.clone();
         stale.rollback_id = Uuid::new_v4();
-        assert_eq!(apply(&mut db, &s, p.domain, &stale), Err(Failure::Stale));
-        assert!(apply(&mut db, &s, p.domain, &p).unwrap());
+        assert_eq!(
+            apply(&mut db, &s, p.domain, &stale, None),
+            Err(Failure::Stale)
+        );
+        assert!(apply(&mut db, &s, p.domain, &p, None).unwrap());
         assert_eq!(
             decision(&db, &policy, b"a", now()),
             Decision::Receipt(digest(b"receipt"))
@@ -719,7 +764,7 @@ mod tests {
             settle(&mut db, &s, p.domain, &stale, |_| panic!("must not apply")),
             Err(Failure::Stale)
         );
-        assert!(apply(&mut db, &s, p.domain, &stale).unwrap());
+        assert!(apply(&mut db, &s, p.domain, &stale, None).unwrap());
         assert_eq!(decision(&db, &policy, b"a", now()), Decision::Blocked);
         assert_eq!(decision(&db, &policy, b"new", now()), Decision::New);
         assert_eq!(
@@ -756,5 +801,36 @@ mod tests {
             assert_eq!(decision(&db, &policy, b"a", now()), Decision::Blocked);
             assert_eq!(decision(&db, &policy, b"new", now()), Decision::New);
         }
+    }
+
+    #[test]
+    fn scheduler_rejects_a_ledger_from_an_earlier_authority_epoch() {
+        let (mut db, s, mut proof, _) = setup();
+        db.execute_batch("CREATE TABLE agent_routines(id TEXT,enabled INTEGER,version INTEGER,next_due_at INTEGER);
+            CREATE TABLE routine_occurrences(id TEXT,routine_id TEXT,scheduled_at INTEGER,status TEXT,reason TEXT,retry_at INTEGER,finished_at INTEGER,trigger_source TEXT);
+            INSERT INTO agent_routines VALUES('plan',1,4,20);").unwrap();
+        proof.domain = Domain::Routines;
+        proof.effects.clear();
+        proof.complete = true;
+        proof.routines = Some(RoutineProof {
+            authority_epoch: 7,
+            frozen_at: now(),
+            skipped: vec![],
+            cursors: vec![("plan".into(), 4, Some(40), true)],
+            consumed: vec![],
+            manual_ids: vec![],
+        });
+        assert!(!apply(&mut db, &s, Domain::Routines, &proof, Some(8)).unwrap());
+        assert!(
+            !db.query_row("SELECT enabled FROM agent_routines", [], |r| r
+                .get::<_, bool>(0))
+                .unwrap()
+        );
+        assert!(apply(&mut db, &s, Domain::Routines, &proof, Some(7)).unwrap());
+        assert!(
+            db.query_row("SELECT enabled FROM agent_routines", [], |r| r
+                .get::<_, bool>(0))
+                .unwrap()
+        );
     }
 }
