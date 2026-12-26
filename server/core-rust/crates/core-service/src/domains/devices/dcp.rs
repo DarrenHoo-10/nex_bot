@@ -58,6 +58,7 @@ pub(super) async fn connect(
                 send,
                 call_order: Default::default(),
                 cancel,
+                reconcile_stop: Default::default(),
                 preview: watch::channel(None).0,
                 cli_data,
                 cli_done: watch::channel(None).0,
@@ -264,9 +265,14 @@ impl Socket {
                         biased;
                         ()=self.c.stop.cancelled()=>break,
                         Some(frame)=stops.recv(), if bound=>Some(frame),
-                        Some(next)=rx.recv()=>Some(next.frame),
-                        Ok(())=preview.changed()=>preview.borrow_and_update().clone(),
-                        Ok(())=done.changed()=>{
+                        ()=self.c.reconcile_stop.notified(), if bound=>{
+                            let mut live=self.c.live.lock().map_err(|_| CoreError::Internal)?;
+                            control.append(&mut live.late_stops);
+                            None
+                        },
+                        Some(next)=rx.recv(), if bound=>Some(next.frame),
+                        Ok(())=preview.changed(), if bound=>preview.borrow_and_update().clone(),
+                        Ok(())=done.changed(), if bound=>{
                             // Release the watch read guard before advance takes
                             // live or calls back into the CLI provider.
                             let completed = *done.borrow_and_update();
@@ -275,8 +281,8 @@ impl Socket {
                             }
                             None
                         },
-                        ()=self.c.ping.notified()=>Some(Message::Ping(Bytes::new())),
-                        Some(frame)=data.recv()=>Some(frame),
+                        ()=self.c.ping.notified(), if bound=>Some(Message::Ping(Bytes::new())),
+                        Some(frame)=data.recv(), if bound=>Some(frame),
                         next=queue.recv()=>{
                             let Some((frame,_permit))=next else{break};
                             let call=self.stream.operation();
@@ -373,6 +379,21 @@ impl Socket {
         let calls = tx
             .device_reconcile(link, self.g.ports.runtime.as_ref())
             .await?;
+        // Publish the snapshot before releasing the workflow lock. A stop
+        // committed earlier is already in calls. A later stop sees this map.
+        self.c
+            .live
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .recovered = calls
+            .iter()
+            .map(|row| {
+                (
+                    row.id.clone(),
+                    matches!(row.task_status.as_str(), "cancelled" | "cancelling"),
+                )
+            })
+            .collect();
         tx.commit().await?;
         if let Some(receipt) = upgrade_ack {
             self.app
@@ -513,6 +534,7 @@ impl Socket {
                     return self.advance(control, round, &v);
                 }
                 let mut live = self.c.live.lock().map_err(|_| CoreError::Internal)?;
+                live.recovered.remove(proof.id);
                 if let Some(p) = live.pending.remove(proof.id) {
                     let _=p.send(Ok(json!({"callId":proof.id,"status":if proof.failed{"failed"}else{"succeeded"}})));
                 }
@@ -908,6 +930,13 @@ impl Gateway {
             .map(|(device, id, digest, key)| async move {
                 let delivery: Result<()> = async {
                     let c = gateway.connection(&device).ok_or(CoreError::Busy)?;
+                    if !c.direct_stop(&id, &digest)? {
+                        // The committed intent also survives a crash before hello.
+                        let mut tx = store.write(ctx, fence).await?;
+                        tx.drop_unsent_cancel(&key).await?;
+                        tx.commit().await?;
+                        return Ok(());
+                    }
                     let mut tx = store.write(ctx, fence).await?;
                     let active = tx.begin_device_cancel(&c.link, &id, &digest).await?;
                     tx.commit().await?;

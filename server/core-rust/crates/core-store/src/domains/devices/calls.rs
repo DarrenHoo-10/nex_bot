@@ -683,9 +683,9 @@ impl PgWrite {
         let w = self.context().wid();
         let active=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.device_calls c
             JOIN app.device_dispatch p USING(wid,id)
-            WHERE c.wid=$1 AND c.id=$2 AND c.device_id=$3 AND p.device_id=c.device_id AND p.argument_hash=$4
+            WHERE c.wid=$1 AND c.id=$2 AND c.device_id=$3 AND p.device_id=c.device_id AND p.argument_hash=$4 AND p.connection=$5
              AND c.received_at IS NULL AND c.status IN ('unknown','running','delivered'))")
-             .bind(w).bind(id).bind(&link.device).bind(digest).fetch_one(self.connection()).await.map_err(db_error)?;
+             .bind(w).bind(id).bind(&link.device).bind(digest).bind(link.socket).fetch_one(self.connection()).await.map_err(db_error)?;
         let key = operation_key("device.cancel", id, &link.device)?;
         if !active {
             self.drop_unsent_cancel(&key).await?;

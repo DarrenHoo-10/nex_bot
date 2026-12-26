@@ -1698,6 +1698,7 @@ fn connection(link: Link) -> (Arc<Connection>, mpsc::Receiver<Outbound>) {
             call_order: Default::default(),
             preview: watch::channel(None).0,
             cancel: mpsc::channel(1).0,
+            reconcile_stop: Default::default(),
             cli_data: mpsc::channel(256).0,
             cli_done: watch::channel(None).0,
             ping: Default::default(),
@@ -1963,18 +1964,24 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
     isolated(run).await
 }
 
-async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
+async fn open_device(addr: std::net::SocketAddr, token: &str) -> Client {
     let mut request = format!("ws://{addr}/dcp/v1/connect")
         .into_client_request()
         .unwrap();
     request
         .headers_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    let (mut node, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    tokio_tungstenite::connect_async(request).await.unwrap().0
+}
+async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
+    let mut node = open_device(addr, token).await;
     node.send(Wire::text(hello().to_string())).await.unwrap();
     assert_eq!(json_frame(&mut node).await["type"], "bound");
     node
 }
+
+#[path = "reconnect_tests.rs"]
+mod reconnect_tests;
 
 #[tokio::test]
 async fn delayed_socket_close_leaves_the_replacement_connected() {
@@ -2100,8 +2107,9 @@ async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect()
         let cancel = json!({"type":"cancel","callId":"stalled","argumentHash":cmd["argumentHash"]});
         assert_eq!(json_frame(&mut reconnected).await, cancel);
         assert_eq!(json_frame(&mut reconnected).await["type"], "reconcile");
+        // The replacement already sent this stop in its handshake.
+        // The very next frame must acknowledge the receipt.
         Gateway::cancel_task(&app, &ctx, &f, "task").await.unwrap();
-        assert_eq!(json_frame(&mut reconnected).await, cancel);
         let result = json!({"type":"result","callId":"stalled","argumentHash":cmd["argumentHash"],"resultHash":hash("{}"),"result":{}});
         reconnected
             .send(Wire::text(result.to_string()))

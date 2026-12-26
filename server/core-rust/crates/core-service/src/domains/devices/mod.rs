@@ -144,6 +144,7 @@ struct Connection {
     send: mpsc::Sender<Outbound>,
     call_order: Arc<tokio::sync::Mutex<()>>,
     cancel: mpsc::Sender<Message>,
+    reconcile_stop: tokio::sync::Notify,
     preview: watch::Sender<Option<Message>>,
     cli_data: mpsc::Sender<Message>,
     cli_done: watch::Sender<Option<Uuid>>,
@@ -162,6 +163,10 @@ struct Live {
     telemetry: Option<Value>,
     history: Vec<f64>,
     pending: HashMap<String, oneshot::Sender<Result<Value>>>,
+    // One entry per call in this socket's hello snapshot. true means
+    // this reconnect already owns a stop (including later v2 pages).
+    recovered: HashMap<String, bool>,
+    late_stops: std::collections::VecDeque<Message>,
 }
 impl Connection {
     fn frame(&self, v: Value) -> Result<()> {
@@ -171,6 +176,22 @@ impl Connection {
                 _order: None,
             })
             .map_err(|_| CoreError::Busy)
+    }
+    fn direct_stop(&self, id: &str, digest: &str) -> Result<bool> {
+        let mut live = self.live.lock().map_err(|_| CoreError::Internal)?;
+        if let Some(scheduled) = live.recovered.get_mut(id) {
+            if !*scheduled {
+                *scheduled = true;
+                // The cancellation committed after the hello snapshot.
+                // Keep it behind bound, with at most one slot per recovered call.
+                live.late_stops.push_back(message(
+                    json!({"type":"cancel","callId":id,"argumentHash":digest}),
+                ));
+                self.reconcile_stop.notify_one();
+            }
+            return Ok(false);
+        }
+        Ok(live.synced && !self.stop.is_cancelled())
     }
     fn ready(&self) -> bool {
         !self.stop.is_cancelled() && self.live.lock().is_ok_and(|l| l.synced)
