@@ -20,7 +20,8 @@ pub async fn routine_cutover(admin: &sqlx::PgPool, wid: Uuid, cut_epoch: u64) ->
         .bind(wid).bind(i64::try_from(cut_epoch).map_err(|_|Error::Invalid)?).fetch_optional(&mut *tx).await?.ok_or(Error::Integrity)?;
     let cursors=sqlx::query_as::<_,(String,i64,Option<i64>,bool)>("SELECT id,version,next_due_at,enabled=1 AND deleted_at IS NULL FROM app.agent_routines WHERE wid=$1")
         .bind(wid).fetch_all(&mut *tx).await?.into_iter().map(|(id,version,due,enabled)|Cursor{id,version,due,enabled}).collect();
-    let consumed=sqlx::query_as("SELECT routine_id,scheduled_at FROM app.routine_occurrences WHERE wid=$1 AND trigger_source='schedule'")
+    let consumed=sqlx::query_as("SELECT routine_id,scheduled_at FROM app.routine_occurrences WHERE wid=$1 AND trigger_source='schedule'
+        AND (attempt>0 OR status IN ('succeeded','running','failed','retrying'))")
         .bind(wid).fetch_all(&mut *tx).await?;
     let manual_ids=sqlx::query_as("SELECT id,routine_id,scheduled_at FROM app.routine_occurrences WHERE wid=$1 AND trigger_source='manual'")
         .bind(wid).fetch_all(&mut *tx).await?;
@@ -113,7 +114,8 @@ pub fn prepare_return(
                     continue;
                 };
                 let mut due = c.due;
-                let last:Option<i64>=tx.query_row("SELECT max(scheduled_at) FROM routine_occurrences WHERE routine_id=? AND trigger_source='schedule'",[id],|r|r.get(0))?;
+                let last:Option<i64>=tx.query_row("SELECT max(scheduled_at) FROM routine_occurrences WHERE routine_id=? AND trigger_source='schedule'
+        AND (attempt>0 OR status IN ('succeeded','running','failed','retrying'))",[id],|r|r.get(0))?;
                 if let (Some(t), Some(end)) = (due, last.max(high.get(id.as_str()).copied())) {
                     let (kind,step,time,zone):(String,Option<i64>,Option<String>,String)=tx.query_row("SELECT schedule_kind,interval_ms,local_time,time_zone FROM agent_routines WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
                     if kind == "daily" {
@@ -156,6 +158,54 @@ pub fn prepare_return(
 mod tests {
     use super::*;
     use core_store::postgres::fixture::{Database, isolated};
+    #[test]
+    fn daily_return_counts_only_slots_that_started() {
+        let mut copy = rusqlite::Connection::open_in_memory().expect("copy");
+        copy.execute_batch("CREATE TABLE agent_routines(id,version,enabled,next_due_at,schedule_kind,interval_ms,local_time,time_zone);
+            CREATE TABLE routine_occurrences(routine_id,scheduled_at,trigger_source,status,attempt,reason,retry_at,finished_at);
+            INSERT INTO agent_routines VALUES ('r',1,1,36000000,'daily',NULL,'10:00','UTC');
+            INSERT INTO routine_occurrences(routine_id,scheduled_at,trigger_source,status,attempt)
+                VALUES ('r',32400000,'schedule','cancelled',0), ('r',33000000,'schedule','skipped',0);")
+            .expect("daily schedule");
+        let ledger = Cutover {
+            wid: Uuid::new_v4(),
+            cut_epoch: 1,
+            authority_epoch: 2,
+            frozen_at: 34000000,
+            cursors: vec![Cursor {
+                id: "r".into(),
+                version: 1,
+                enabled: true,
+                due: Some(36000000),
+            }],
+            consumed: vec![],
+            manual_ids: vec![],
+            skipped: vec![],
+            unsettled: false,
+        };
+        for (attempt, expected) in [(0, 36000000_i64), (1, 122400000)] {
+            copy.execute(
+                "UPDATE routine_occurrences SET attempt=? WHERE status='cancelled'",
+                [attempt],
+            )
+            .expect("attempt");
+            assert!(
+                prepare_return(&mut copy, (ledger.wid, 1, 2), Some(&ledger), 35000000)
+                    .expect("return")
+                    .safe
+            );
+            assert_eq!(
+                copy.query_row(
+                    "SELECT next_due_at FROM agent_routines WHERE enabled=1",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .expect("due"),
+                expected
+            );
+        }
+    }
+
     #[tokio::test]
     async fn snapshot_requires_frozen_authority_and_no_lease() {
         async fn scenario(db: Database) {
@@ -171,7 +221,10 @@ mod tests {
         VALUES(app.current_wid(),'r','b','p','x','interval',60000,'UTC',1,60001,1,1,'monitor');
         INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts,retry_at)
         VALUES(app.current_wid(),'o','r',1,1,'pending',1,'p','x','monitor','manual',0,5,NULL),
-        (app.current_wid(),'o2','r',1,2,'retrying',1,'p','x','monitor','schedule',1,5,5000);").await;
+        (app.current_wid(),'o2','r',1,2,'retrying',1,'p','x','monitor','schedule',1,5,5000),
+        (app.current_wid(),'o3','r',1,3,'cancelled',1,'p','x','monitor','schedule',0,5,NULL),
+        (app.current_wid(),'o4','r',1,4,'skipped',1,'p','x','monitor','schedule',0,5,NULL),
+        (app.current_wid(),'o5','r',1,5,'cancelled',1,'p','x','monitor','schedule',1,5,NULL);").await;
             db.phase("FROZEN").await;
             assert!(routine_cutover(&db.admin, db.wid, 1).await.is_err());
             sqlx::query("DELETE FROM control.lease WHERE wid=$1")
@@ -179,12 +232,14 @@ mod tests {
                 .execute(&db.admin)
                 .await
                 .expect("freeze");
-            let proof = routine_cutover(&db.admin, db.wid, 1)
+            let mut proof = routine_cutover(&db.admin, db.wid, 1)
                 .await
                 .expect("controller snapshot");
             assert_eq!(proof.authority_epoch, f.epoch() as i64);
             assert!(!proof.unsettled);
             assert_eq!(proof.skipped.len(), 2);
+            proof.consumed.sort();
+            assert_eq!(proof.consumed, [("r".into(), 2), ("r".into(), 5)]);
             assert!(routine_cutover(&db.admin, db.wid, 2).await.is_err());
             assert!(routine_cutover(&db.runtime, db.wid, 1).await.is_err());
         }

@@ -75,19 +75,43 @@ impl PgWrite {
         ))
     }
     async fn prune_oauth(&mut self, port: &Port, now: i64) -> Result<bool> {
-        let hashes: Vec<Option<String>> = sqlx::query_scalar(
-            "DELETE FROM app.connector_oauth WHERE wid=$1 AND ctid IN
-                (SELECT ctid FROM app.connector_oauth WHERE wid=$1 AND expires_at<=$2 ORDER BY expires_at LIMIT 32) RETURNING state_hash",
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let wid = self.context().wid();
+        let mut page = self.workflow_page("connectors.expiry").await?;
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT expires_at,id FROM app.connector_oauth WHERE wid=$1 AND expires_at<=$2 AND
+             ($3::bigint IS NULL OR (expires_at,id)>($3,$4)) ORDER BY expires_at,id LIMIT 32",
         )
-        .bind(self.context().wid())
+        .bind(wid)
         .bind(now)
+        .bind(page.after[0].as_i64())
+        .bind(page.after[1].as_str())
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
-        for hash in hashes.iter().flatten() {
-            port.route(self, RouteChange::Consumed(hash)).await?
+        let full = rows.len() == 32;
+        for (expires, id) in rows {
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
+            let result =
+                async {
+                    let hash:Option<String>=sqlx::query_scalar(
+                    "DELETE FROM app.connector_oauth WHERE wid=$1 AND id=$2 RETURNING state_hash")
+                    .bind(wid).bind(&id).fetch_one(self.connection()).await.map_err(db_error)?;
+                    if let Some(hash) = hash {
+                        port.route(self, RouteChange::Consumed(&hash)).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+            let item = self.finish_maintenance(result).await?;
+            page.advance(json!([expires, id]), &item);
         }
-        Ok(hashes.len() == 32)
+        page.finish(self, full).await
     }
     pub async fn cancel_connector_session(&mut self, port: &Port, session: &str) -> Result<()> {
         if !matches!(self.context().principal(), Principal::Job(_))
@@ -211,54 +235,88 @@ impl PgWrite {
         let mut more = self.prune_oauth(svc.port, now).await?;
         // Never infer upstream refusal from a timeout, abandoned send or lost commit.
         // In particular, an unknown refresh releases single-flight without touching credentials.
-        type Abandoned = (String, String, String, Option<i64>, Option<String>);
-        let expired:Vec<Abandoned>=sqlx::query_as("UPDATE app.connector_work SET material=NULL,result='{\"unknown\":true}'
+        if self.batch_full() {
+            return Ok(true);
+        }
+        self.begin_item().await?;
+        let expired=sqlx::query_scalar::<_,i64>(r#"WITH closed AS (
+            UPDATE app.connector_work SET material=NULL,result='{"unknown":true}'
             WHERE wid=$1 AND ctid=ANY(ARRAY(SELECT w.ctid FROM app.connector_work w
             WHERE w.wid=$1 AND w.result IS NULL AND EXISTS(
                 SELECT FROM app.outbox o WHERE o.wid=$1 AND o.kind='connectors.work' AND o.payload_ref=w.id AND o.state='unknown')
-            ORDER BY w.created_at LIMIT 500)) RETURNING operation,provider,target,version,stamp")
-            .bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
-        more |= expired.len() == 500;
-        for (op, provider, target, version, stamp) in &expired {
-            if op == "refresh"
-                && provider == "github"
-                && let (Some(version), Some(stamp)) = (version, stamp)
-            {
-                self.warn_github_refresh(target, *version, stamp).await?;
+            ORDER BY w.created_at LIMIT 500 FOR UPDATE SKIP LOCKED))
+            RETURNING operation,provider,target,version,stamp
+        ), warned AS (
+            UPDATE app.personal_connectors c SET error=$2 FROM closed r
+            WHERE c.wid=$1 AND c.provider='github' AND r.provider='github' AND r.operation='refresh'
+            AND c.id=r.target AND c.version=r.version AND encode(sha256(convert_to(c.credential,'UTF8')),'hex')=r.stamp
+        ) SELECT count(*) FROM closed"#)
+            .bind(wid).bind(GH_REFRESH_UNKNOWN).fetch_one(self.connection()).await.map_err(db_error);
+        if let crate::domains::routines::WorkflowItem::Done(count) =
+            self.finish_maintenance(expired).await?
+        {
+            more |= count == 500;
+            if count > 0 {
+                self.notify_on_commit("connector.result");
             }
         }
-        if !expired.is_empty() {
-            self.notify_on_commit("connector.result");
+        if self.batch_full() {
+            return Ok(true);
         }
-        sqlx::query("UPDATE app.connector_oauth SET status='error',error='连接结果未确认，请重新连接',verifier=NULL,device=NULL
+        self.begin_item().await?;
+        let result=sqlx::query("UPDATE app.connector_oauth SET status='error',error='连接结果未确认，请重新连接',verifier=NULL,device=NULL
             WHERE wid=$1 AND status IN ('pending','exchanging') AND EXISTS(SELECT FROM app.connector_work w
                 WHERE w.wid=$1 AND w.target=connector_oauth.id AND w.operation IN ('device_begin','device_poll','exchange') AND w.result->>'unknown'='true')")
-            .bind(wid).execute(self.connection()).await.map_err(db_error)?;
+            .bind(wid).execute(self.connection()).await.map_err(db_error);
+        self.finish_maintenance(result).await?;
         // One-time codes cannot be replayed. Once an attempt is cancelled,
         // superseded, or expired, discard its local wait and keep the audit trail.
-        let abandoned:Vec<String>=sqlx::query_scalar("SELECT w.target FROM app.connector_work w
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut page = self.workflow_page("connectors.abandoned").await?;
+        let abandoned:Vec<String>=sqlx::query_scalar("SELECT DISTINCT w.target FROM app.connector_work w
             WHERE w.wid=$1 AND w.result->>'unknown'='true' AND w.operation IN ('exchange','device_begin','device_poll')
             AND NOT EXISTS(SELECT FROM app.connector_oauth o WHERE o.wid=w.wid AND o.id=w.target
-                AND o.status IN ('pending','exchanging','error') AND o.expires_at>$2) LIMIT 16")
-            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
-        more |= abandoned.len() == 16;
+                AND o.status IN ('pending','exchanging','error') AND o.expires_at>$2) AND ($3::text IS NULL OR w.target>$3) ORDER BY w.target LIMIT 16")
+            .bind(wid).bind(now).bind(page.after.as_str()).fetch_all(self.connection()).await.map_err(db_error)?;
+        let full = abandoned.len() == 16;
         for id in abandoned {
-            self.close_unknown_work(svc, &id, None).await?;
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
+            let result = self.close_unknown_work(svc, &id, None).await;
+            let item = self.finish_maintenance(result).await?;
+            page.advance(Value::String(id), &item);
         }
-        let devices:Vec<(String,String)>=sqlx::query_as("SELECT id,device FROM app.connector_oauth WHERE wid=$1 AND status='pending' AND device IS NOT NULL AND poll_after<=$2 AND expires_at>$2 ORDER BY poll_after LIMIT 20 FOR UPDATE")
-            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
-        for (id, d) in devices {
-            self.begin_workflow_item().await?;
+        more |= page.finish(self, full).await?;
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut page = self.workflow_page("connectors.device").await?;
+        let devices:Vec<(String,String,i64)>=sqlx::query_as("SELECT id,device,poll_after FROM app.connector_oauth WHERE wid=$1 AND status='pending' AND device IS NOT NULL AND poll_after<=$2 AND expires_at>$2
+            AND ($3::bigint IS NULL OR (poll_after,id)>($3,$4)) ORDER BY poll_after,id LIMIT 20")
+            .bind(wid).bind(now).bind(page.after[0].as_i64()).bind(page.after[1].as_str()).fetch_all(self.connection()).await.map_err(db_error)?;
+        let full = devices.len() == 20;
+        for (id, d, due) in devices {
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
             let result = async {
                 let device:Value = serde_json::from_str(&svc.key.decrypt(&d)?).map_err(|_|CoreError::Internal)?;
                 sqlx::query("UPDATE app.connector_oauth SET status='exchanging',poll_after=NULL WHERE wid=$1 AND id=$2")
                     .bind(wid).bind(&id).execute(self.connection()).await.map_err(db_error)?;
                 self.queue_connector(svc,Intent::oauth("device_poll","github",&id,&device),now).await
             }.await;
-            if self.finish_workflow_item(result).await?.failed() {
+            let item = self.finish_workflow_item(result).await?;
+            page.advance(json!([due, id]), &item);
+            if item.failed() {
                 self.oauth_error(&id, STALE).await?;
             }
         }
+        more |= page.finish(self, full).await?;
         Ok(more)
     }
     pub(super) async fn save_authorization(

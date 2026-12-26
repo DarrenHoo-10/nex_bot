@@ -245,6 +245,22 @@ async fn returns_choose_a_live_local_fallback_and_continue_full_batches() {
     isolated(scenario).await;
 }
 
+async fn queued_workers(
+    db: &Database,
+    store: &crate::postgres::PgStore,
+    ctx: &core_domain::access::WorkspaceContext,
+    f: &core_domain::access::WriteFence,
+    count: i64,
+) {
+    db.seed(store,ctx,f,&format!("INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+            SELECT app.current_wid(),'recover'||i,'b','local-owner','open' FROM generate_series(1,{count})i;
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+            SELECT app.current_wid(),'queued'||i,'b','local-owner','recover'||i,'queued',1,100 FROM generate_series(1,{count})i;
+            INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
+            SELECT app.current_wid(),'m'||i,'one','root','owner','q','[]','quiet','',1,0 FROM generate_series(1,{count})i;
+            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt,task_id)
+            SELECT app.current_wid(),'d'||i,'one','root','m'||i,'b','reply','running','',0,1,'queued'||i FROM generate_series(1,{count})i ORDER BY i;")).await;
+}
 #[tokio::test]
 async fn recover_continues_past_first_page_of_queued_workers() {
     async fn scenario(db: Database) {
@@ -255,14 +271,7 @@ async fn recover_continues_past_first_page_of_queued_workers() {
             key: &key,
             port: &p,
         };
-        db.seed(&store,&ctx,&f,"INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
-            SELECT app.current_wid(),'recover'||i,'b','local-owner','open' FROM generate_series(1,25)i;
-            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
-            SELECT app.current_wid(),'queued'||i,'b','local-owner','recover'||i,'queued',1,100 FROM generate_series(1,25)i;
-            INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
-            SELECT app.current_wid(),'m'||i,'one','root','owner','q','[]','quiet','',1,0 FROM generate_series(1,25)i;
-            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt,task_id)
-            SELECT app.current_wid(),'d'||i,'one','root','m'||i,'b','reply','running','',0,1,'queued'||i FROM generate_series(1,25)i;").await;
+        queued_workers(&db, &store, &ctx, &f, 25).await;
         for (recovery, more, total) in [(true, true, 24), (false, false, 25), (false, false, 25)] {
             let mut tx = store.write(&ctx, &f).await.expect("tx");
             assert_eq!(tx.drain_groups(&svc, recovery).await.expect("drain"), more);
@@ -363,9 +372,17 @@ async fn busy_delivery_stays_queued_while_sibling_commits() {
         .expect("rows");
         assert_eq!(statuses, ["queued", "running"]);
         assert!(matches!(
-            tx.commit_workflow_batch().await,
+            tx.commit_workflow_batch(&tokio_util::sync::CancellationToken::new())
+                .await,
             Err(CoreError::Busy)
         ));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut tx = store.write(&ctx, &f).await.expect("shutdown");
+        tx.drain_groups(&svc, false).await.expect("deferred");
+        stop.cancel();
+        tx.commit_workflow_batch(&stop)
+            .await
+            .expect("already committed while stopping");
     }
     isolated(scenario).await;
 }
@@ -393,6 +410,91 @@ async fn concurrent_invites_append_under_the_parent_lock() {
         let positions:Vec<i64>=sqlx::query_scalar("SELECT position FROM app.group_members WHERE wid=$1 AND group_id='one' AND bot_id IN ('x','y') ORDER BY position")
             .bind(db.wid).fetch_all(read.connection()).await.expect("positions");
         assert_eq!(positions, [4, 5]);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn recovery_retries_only_the_busy_second_page_item_after_the_third_page() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        queued_workers(&db, &store, &ctx, &f, 60).await;
+        let mut holder = db.admin.begin().await.expect("holder");
+        sqlx::query("SELECT FROM app.group_deliveries WHERE wid=$1 AND id='d25' FOR UPDATE")
+            .bind(db.wid)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("row");
+        let stop = tokio_util::sync::CancellationToken::new();
+        for (expected, busy) in [(24, false), (47, true), (59, true), (59, true)] {
+            let mut tx = store.write(&ctx, &f).await.expect("page");
+            assert!(tx.drain_groups(&svc, true).await.expect("recover"));
+            let result = tx.commit_workflow_batch(&stop).await;
+            if busy {
+                assert_eq!(result, Err(CoreError::Busy));
+            } else {
+                result.expect("commit");
+            }
+            assert_eq!(p.recovered.load(Ordering::Relaxed), expected);
+        }
+        holder.rollback().await.expect("release");
+        for _ in 0..2 {
+            let mut tx = store.write(&ctx, &f).await.expect("catch up");
+            assert!(!tx.drain_groups(&svc, true).await.expect("recovery"));
+            tx.commit_workflow_batch(&stop).await.expect("done");
+            assert_eq!(p.recovered.load(Ordering::Relaxed), 60);
+        }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn locked_external_timeout_is_revisited_even_on_a_short_page() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let key = VaultKey::from_root(&[1; 32], None).expect("key");
+        let p = Adapter::default();
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        db.seed(&store,&ctx,&f,"INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt,task_id)
+            SELECT app.current_wid(),n::text,'one','root','old','d','reply'||n,'running','',0,1,'ext:1:'||n FROM generate_series(1,2)n ORDER BY n").await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut holder = db.admin.begin().await.expect("holder");
+        sqlx::query("SELECT FROM app.group_deliveries WHERE wid=$1 AND id='1' FOR UPDATE")
+            .bind(db.wid)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("lock");
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        assert!(tx.drain_groups(&svc, false).await.expect("partial"));
+        assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+        let states: Vec<String> =
+            sqlx::query_scalar("SELECT status FROM app.group_deliveries WHERE wid=$1 ORDER BY id")
+                .bind(db.wid)
+                .fetch_all(&db.admin)
+                .await
+                .expect("states");
+        assert_eq!(states, ["running", "failed"]);
+        holder.rollback().await.expect("release");
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        assert!(!tx.drain_groups(&svc, false).await.expect("complete"));
+        tx.commit_workflow_batch(&stop).await.expect("committed");
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.group_deliveries WHERE wid=$1 AND status='failed'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("expired");
+        assert_eq!(failed, 2);
     }
     isolated(scenario).await;
 }

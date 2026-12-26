@@ -193,14 +193,25 @@ impl PgWrite {
     }
     async fn routine_tick_at(&mut self, port: &dyn Runtime<Self>, now: i64) -> Result<u64> {
         let wid = self.context().wid();
-        let plans:Vec<Value>=sqlx::query_scalar(&format!("{LIVE} AND r.deleted_at IS NULL AND b.status='active' AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=r.wid AND e.bot_id=r.bot_id) AND r.enabled=1 AND r.next_due_at<=$2 ORDER BY r.next_due_at,r.legacy_seq,r.id LIMIT 32 FOR UPDATE OF r"))
-            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
-        let mut more = plans.len() == 32;
+        if self.batch_full() {
+            return Ok(1);
+        }
+        let mut page = self.workflow_page("routines.advance").await?;
+        let plans:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r)-'wid' FROM app.agent_routines r JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id
+            WHERE r.wid=$1 AND b.owner_user_id='local-owner' AND r.deleted_at IS NULL AND b.status='active' AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=r.wid AND e.bot_id=r.bot_id) AND r.enabled=1 AND r.next_due_at<=$2
+            AND ($3::bigint IS NULL OR (r.next_due_at,r.legacy_seq)>($3,$4)) ORDER BY r.next_due_at,r.legacy_seq LIMIT 32")
+            .bind(wid).bind(now).bind(page.after[0].as_i64()).bind(page.after[1].as_i64()).fetch_all(self.connection()).await.map_err(db_error)?;
+        let full = plans.len() == 32;
         let mut zones = Calendars::default();
         for plan in plans {
-            self.begin_workflow_item().await?;
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
             let result = self.advance(&plan, now, &mut zones).await;
-            if self.finish_workflow_item(result).await?.failed() {
+            let item = self.finish_workflow_item(result).await?;
+            page.advance(json!([plan["next_due_at"], plan["legacy_seq"]]), &item);
+            if item.failed() {
                 sqlx::query("UPDATE app.agent_routines SET enabled=0 WHERE wid=$1 AND id=$2")
                     .bind(wid)
                     .bind(s(&plan, "id")?)
@@ -216,25 +227,46 @@ impl PgWrite {
                 .await?;
             }
         }
-        let expired:Vec<(String,Option<String>)>=sqlx::query_as("SELECT id,task_id FROM app.routine_occurrences WHERE wid=$1 AND status IN ('pending','retrying') AND expires_at<$2 ORDER BY expires_at,legacy_seq LIMIT 32 FOR UPDATE")
-            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
-        more |= expired.len() == 32;
-        for (id, task) in expired {
-            self.begin_workflow_item().await?;
+        let mut more = page.finish(self, full).await?;
+        if self.batch_full() {
+            return Ok(1);
+        }
+        let mut page = self.workflow_page("routines.expire").await?;
+        let expired:Vec<(String,Option<String>,i64,i64)>=sqlx::query_as("SELECT id,task_id,expires_at,legacy_seq FROM app.routine_occurrences WHERE wid=$1 AND status IN ('pending','retrying') AND expires_at<$2
+            AND ($3::bigint IS NULL OR (expires_at,legacy_seq)>($3,$4)) ORDER BY expires_at,legacy_seq LIMIT 32")
+            .bind(wid).bind(now).bind(page.after[0].as_i64()).bind(page.after[1].as_i64()).fetch_all(self.connection()).await.map_err(db_error)?;
+        let full = expired.len() == 32;
+        for (id, task, expires, seq) in expired {
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
             let result=async{
                 sqlx::query("UPDATE app.routine_occurrences SET status=CASE status WHEN 'pending' THEN 'skipped' ELSE 'failed' END, reason=CASE WHEN status='pending' THEN $3 ELSE reason END,retry_at=NULL,finished_at=$2 WHERE wid=$1 AND id=$4")
                     .bind(wid).bind(now).bind(MISSED).bind(id).execute(self.connection()).await.map_err(db_error)?;
                 if let Some(task)=task{port.report(self,&task).await?;}
                 Ok(())
             }.await;
-            self.finish_workflow_item(result).await?;
+            let item = self.finish_workflow_item(result).await?;
+            page.advance(json!([expires, seq]), &item);
         }
-        let active:Vec<(String,bool)>=sqlx::query_as("SELECT t.id,t.ended_at IS NOT NULL FROM app.routine_occurrences o JOIN app.tasks t ON t.wid=o.wid AND t.id=o.task_id
-            WHERE o.wid=$1 AND o.status='running' AND (t.ended_at IS NOT NULL OR (o.expires_at<$2 AND o.started_at IS NULL)) ORDER BY t.ended_at NULLS LAST LIMIT 64")
-            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
-        more |= active.len() == 64;
-        for (task, ended) in active {
-            self.begin_workflow_item().await?;
+        more |= page.finish(self, full).await?;
+        if self.batch_full() {
+            return Ok(1);
+        }
+        let mut page = self.workflow_page("routines.active").await?;
+        let active:Vec<(String,Option<i64>,i64)>=sqlx::query_as("SELECT t.id,t.ended_at,o.legacy_seq FROM app.routine_occurrences o JOIN app.tasks t ON t.wid=o.wid AND t.id=o.task_id
+            WHERE o.wid=$1 AND o.status='running' AND (t.ended_at IS NOT NULL OR (o.expires_at<$2 AND o.started_at IS NULL))
+            AND ($3::bigint IS NULL OR (coalesce(t.ended_at,9223372036854775807),o.legacy_seq)>($3,$4))
+            ORDER BY t.ended_at NULLS LAST,o.legacy_seq LIMIT 64")
+            .bind(wid).bind(now).bind(page.after[0].as_i64()).bind(page.after[1].as_i64()).fetch_all(self.connection()).await.map_err(db_error)?;
+        let full = active.len() == 64;
+        for (task, end, seq) in active {
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
+            let ended = end.is_some();
             let result = async {
                 if ended {
                     self.settle_routine(port, &task).await?;
@@ -244,8 +276,14 @@ impl PgWrite {
                 Ok(())
             }
             .await;
-            self.finish_workflow_item(result).await?;
+            let item = self.finish_workflow_item(result).await?;
+            page.advance(json!([end.unwrap_or(i64::MAX), seq]), &item);
         }
+        more |= page.finish(self, full).await?;
+        if self.batch_full() {
+            return Ok(1);
+        }
+        let mut page = self.workflow_page("routines.ready").await?;
         let ready:Vec<Value>=sqlx::query_scalar("WITH head AS (
             SELECT DISTINCT ON (r.bot_id) r.bot_id,r.schedule_kind,r.time_zone,o.id,coalesce(o.retry_at,o.scheduled_at) AS due,o.legacy_seq
             FROM app.routine_occurrences o JOIN app.agent_routines r ON r.wid=o.wid AND r.id=o.routine_id JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id
@@ -254,10 +292,15 @@ impl PgWrite {
             AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=r.wid AND e.bot_id=r.bot_id)
             AND NOT EXISTS(SELECT FROM app.routine_occurrences busy JOIN app.agent_routines plan ON plan.wid=busy.wid AND plan.id=busy.routine_id WHERE busy.wid=o.wid AND busy.status='running' AND plan.bot_id=r.bot_id)
             ORDER BY r.bot_id,due,o.legacy_seq)
-            SELECT to_jsonb(o)||jsonb_build_object('bot',head.bot_id,'daily_zone',CASE WHEN head.schedule_kind='daily' THEN head.time_zone END) FROM head JOIN app.routine_occurrences o ON o.wid=$1 AND o.id=head.id ORDER BY head.due,head.legacy_seq LIMIT 32 FOR UPDATE OF o")
-            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
-        more |= ready.len() == 32;
+            SELECT to_jsonb(o)||jsonb_build_object('due',head.due,'bot',head.bot_id,'daily_zone',CASE WHEN head.schedule_kind='daily' THEN head.time_zone END) FROM head JOIN app.routine_occurrences o ON o.wid=$1 AND o.id=head.id
+            WHERE $3::bigint IS NULL OR (head.due,head.legacy_seq)>($3,$4)
+            ORDER BY head.due,head.legacy_seq LIMIT 32")
+            .bind(wid).bind(now).bind(page.after[0].as_i64()).bind(page.after[1].as_i64()).fetch_all(self.connection()).await.map_err(db_error)?;
+        let full = ready.len() == 32;
         for o in ready {
+            if self.batch_full() {
+                break;
+            }
             let bot = s(&o, "bot")?;
             let id = s(&o, "id")?;
             let attempt = n(&o, "attempt")? + 1;
@@ -273,8 +316,10 @@ impl PgWrite {
                 source: &source,
                 expires: o["expires_at"].as_i64(),
             };
-            self.begin_workflow_item().await?;
+            self.begin_item().await?;
             let result=async{
+                sqlx::query("SELECT FROM app.routine_occurrences WHERE wid=$1 AND id=$2 FOR UPDATE")
+                    .bind(wid).bind(id).fetch_one(self.connection()).await.map_err(db_error)?;
                 if o["trigger_source"]=="schedule" && let Some(name)=o["daily_zone"].as_str() &&
                     self.date_consumed(zones.get(name)?,s(&o,"routine_id")?,n(&o,"scheduled_at")?,Some(id)).await? {
                     sqlx::query("UPDATE app.routine_occurrences SET status='skipped',reason='当天已执行',retry_at=NULL,finished_at=$3 WHERE wid=$1 AND id=$2")
@@ -293,31 +338,37 @@ impl PgWrite {
                 }}
                 Ok(true)
             }.await;
-            match self.finish_workflow_item(result).await? {
-                WorkflowItem::Done(true) | WorkflowItem::Deferred => {}
-                WorkflowItem::Done(false) => {
-                    sqlx::query(
-                        "UPDATE app.routine_occurrences SET retry_at=$3 WHERE wid=$1 AND id=$2",
-                    )
-                    .bind(wid)
-                    .bind(id)
-                    .bind(now + 5000)
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
+            let item = self.finish_workflow_item(result).await?;
+            let position = json!([o["due"], o["legacy_seq"]]);
+            if item.failed() {
+                if self.batch_full() {
+                    break;
                 }
-                WorkflowItem::Failed => {
-                    self.begin_workflow_item().await?;
-                    let result=async{
-                        sqlx::query("UPDATE app.routine_occurrences SET status='failed',reason='无法派发任务',retry_at=NULL,finished_at=$3 WHERE wid=$1 AND id=$2")
-                            .bind(wid).bind(id).bind(now).execute(self.connection()).await.map_err(db_error)?;
-                        if let Some(task)=o["task_id"].as_str(){port.report(self,task).await?;}
-                        Ok(())
-                    }.await;
-                    self.finish_workflow_item(result).await?;
-                }
+                self.begin_item().await?;
+                let failed=async{
+                    sqlx::query("UPDATE app.routine_occurrences SET status='failed',reason='无法派发任务',retry_at=NULL,finished_at=$3 WHERE wid=$1 AND id=$2")
+                        .bind(wid).bind(id).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                    if let Some(task)=o["task_id"].as_str(){port.report(self,task).await?;}
+                    Ok(())
+                }.await;
+                let reported = self.finish_workflow_item(failed).await?;
+                page.advance(position, &reported);
+                continue;
+            }
+            page.advance(position, &item);
+            if matches!(item, WorkflowItem::Done(false)) {
+                sqlx::query(
+                    "UPDATE app.routine_occurrences SET retry_at=$3 WHERE wid=$1 AND id=$2",
+                )
+                .bind(wid)
+                .bind(id)
+                .bind(now + 5000)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
             }
         }
+        more |= page.finish(self, full).await?;
         if more {
             return Ok(1);
         }

@@ -2,12 +2,12 @@ use super::*;
 use monitor::{Event, accepted};
 pub(super) const CLEANUP:[(&str,i64);3]=[
     ("DELETE FROM app.personal_connector_deliveries WHERE wid=$1 AND ctid = ANY(ARRAY
-        (SELECT ctid FROM app.personal_connector_deliveries WHERE wid=$1 AND delivered_at<$2 ORDER BY delivered_at LIMIT 500))",604800000),
+        (SELECT ctid FROM app.personal_connector_deliveries WHERE wid=$1 AND delivered_at<$2 ORDER BY delivered_at LIMIT 500 FOR UPDATE SKIP LOCKED))",604800000),
     ("DELETE FROM app.connector_matches WHERE wid=$1 AND ctid = ANY(ARRAY
-        (SELECT ctid FROM app.connector_matches WHERE wid=$1 AND seen_at<$2 ORDER BY seen_at LIMIT 500))",604800000),
+        (SELECT ctid FROM app.connector_matches WHERE wid=$1 AND seen_at<$2 ORDER BY seen_at LIMIT 500 FOR UPDATE SKIP LOCKED))",604800000),
     ("DELETE FROM app.connector_work WHERE wid=$1 AND ctid = ANY(ARRAY
         (SELECT ctid FROM app.connector_work WHERE wid=$1 AND result IS NOT NULL AND (result->>'unknown') IS DISTINCT FROM 'true'
-        AND created_at<$2 ORDER BY created_at LIMIT 500))",3600000),
+        AND created_at<$2 ORDER BY created_at LIMIT 500 FOR UPDATE SKIP LOCKED))",3600000),
 ];
 #[derive(Debug, PartialEq)]
 pub enum HookAnswer {
@@ -348,31 +348,67 @@ impl PgWrite {
         let now = self.connector_lock().await?;
         let wid = self.context().wid();
         self.recover_effects().await?;
+        if self.batch_full() {
+            return Ok(true);
+        }
         let mut more = self.expire_connectors(svc, now).await?;
         more |= self.admit_scans(svc, now).await?;
         for (sql, age) in CLEANUP {
+            if self.batch_full() {
+                return Ok(true);
+            }
+            self.begin_item().await?;
             let removed = sqlx::query(sql)
                 .bind(wid)
                 .bind(now - age)
                 .execute(self.connection())
                 .await
-                .map_err(db_error)?
-                .rows_affected();
-            more |= removed == 500;
+                .map_err(db_error);
+            if let crate::domains::routines::WorkflowItem::Done(done) =
+                self.finish_maintenance(removed).await?
+            {
+                more |= done.rows_affected() == 500;
+            }
         }
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut page = self.workflow_page("connectors.monitors").await?;
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m JOIN app.personal_connectors c ON (c.wid,c.id)=(m.wid,m.connector_id)
  WHERE m.wid=$1 AND c.enabled=1 AND c.provider='github' AND c.credential IS NOT NULL AND m.enabled=1 AND (m.last_run_at IS NULL OR m.last_run_at+m.interval_seconds*1000<=$2)
  AND NOT EXISTS(SELECT FROM app.connector_work w WHERE w.wid=m.wid AND w.operation='scan' AND w.target=m.id AND w.result IS NULL)
- ORDER BY m.last_run_at NULLS FIRST,m.legacy_seq LIMIT 20 FOR UPDATE OF m").bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+ AND ($3::bigint IS NULL OR (coalesce(m.last_run_at,-1),m.legacy_seq)>($3,$4))
+ ORDER BY m.last_run_at NULLS FIRST,m.legacy_seq LIMIT 20").bind(wid).bind(now).bind(page.after[0].as_i64()).bind(page.after[1].as_i64()).fetch_all(self.connection()).await.map_err(db_error)?;
+        let full = rows.len() == 20;
         for m in rows {
+            if self.batch_full() {
+                break;
+            }
             let mid = get(&m, "id")?;
-            self.begin_workflow_item().await?;
-            let result = self.schedule_monitor_scan(svc, &m, now).await;
-            if self.finish_workflow_item(result).await?.failed() {
+            self.begin_item().await?;
+            let result = async {
+                sqlx::query(
+                    "SELECT FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2 FOR UPDATE",
+                )
+                .bind(wid)
+                .bind(mid)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+                self.schedule_monitor_scan(svc, &m, now).await
+            }
+            .await;
+            let item = self.finish_workflow_item(result).await?;
+            page.advance(
+                json!([m["last_run_at"].as_i64().unwrap_or(-1), m["legacy_seq"]]),
+                &item,
+            );
+            if item.failed() {
                 sqlx::query("UPDATE app.personal_connector_monitors SET last_error='轮询失败',last_run_at=$3 WHERE wid=$1 AND id=$2")
                     .bind(wid).bind(mid).bind(now).execute(self.connection()).await.map_err(db_error)?;
             }
         }
+        more |= page.finish(self, full).await?;
         Ok(more)
     }
     async fn schedule_monitor_scan(
@@ -401,18 +437,31 @@ impl PgWrite {
     /// reply. Recheck the monitor and credential before admitting any task.
     async fn admit_scans(&mut self, svc: &Services<'_>, now: i64) -> Result<bool> {
         let wid = self.context().wid();
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut page = self.workflow_page("connectors.admit").await?;
         let rows: Vec<Value> = sqlx::query_scalar(
             "SELECT to_jsonb(w) FROM app.connector_work w
-            WHERE wid=$1 AND pending_scan IS NOT NULL ORDER BY created_at,id LIMIT 4 FOR UPDATE",
+            WHERE wid=$1 AND pending_scan IS NOT NULL AND ($2::bigint IS NULL OR (created_at,id)>($2,$3)) ORDER BY created_at,id LIMIT 4",
         )
-        .bind(wid)
+        .bind(wid).bind(page.after[0].as_i64()).bind(page.after[1].as_str())
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
         let more = rows.len() == 4;
         for r in rows {
-            self.begin_workflow_item().await?;
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
             let applied = async {
+                sqlx::query("SELECT FROM app.connector_work WHERE wid=$1 AND id=$2 FOR UPDATE")
+                    .bind(wid)
+                    .bind(get(&r, "id")?)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?;
                 if !self.valid_work(svc, &r, now).await? {
                     return Ok(json!({"error":CHANGED}));
                 }
@@ -426,7 +475,9 @@ impl PgWrite {
             }
             .await;
             use crate::domains::routines::WorkflowItem;
-            let result = match self.finish_workflow_item(applied).await? {
+            let item = self.finish_workflow_item(applied).await?;
+            page.advance(json!([r["created_at"], r["id"]]), &item);
+            let result = match item {
                 WorkflowItem::Deferred => continue,
                 WorkflowItem::Done(answer) => answer,
                 WorkflowItem::Failed => {
@@ -440,7 +491,7 @@ impl PgWrite {
                 .bind(wid).bind(get(&r,"id")?).bind(result).execute(self.connection()).await.map_err(db_error)?;
             self.notify_on_commit("connector.result");
         }
-        Ok(more)
+        page.finish(self, more).await
     }
     async fn apply_scan(
         &mut self,
