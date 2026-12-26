@@ -15,12 +15,51 @@
 |---|---|
 | 0 | 指定操作已完成。对 rollback 表示原端接管已核实。检查 pg_preservation_pending，待 PG 恢复后用 preserve 完成封存。 |
 | 10 | Node 受限服务已核实。按 paused 逐域核对，禁用的域不得自动启用。 |
-| 20 | 接管未核实或仍有封锁。看 status 中的实际 traffic、recorded_route、phase、pending、next 和 jobs。保留现场并修复证据或控制通道，重跑同一命令。 |
+| 20 | 接管未核实或仍有封锁。看 status 中的实际 traffic、recorded_route、phase、pending、next_step 和 launchd_pg_n_g_w。保留现场并修复证据或控制通道，重跑同一命令。 |
 | 30 | 切换未通过，自动退回且核实了旧端。查阅 error、paused 与交接记录。 |
 
 没有有效 JSON、程序崩溃或其他返回码一律按 20 处理。控制目录不可读、无法证明进程树退出、隔离文件损坏而无法限定范围时禁止手动指回旧主库。切回命令可以重入。已完成的 rollback 只复查接管。已禁止全量覆盖旧 data 目录、手动删除 WAL、重置旧交接记录或强开双主。
 
+## 受限模式恢复
+
+在独立终端先检查实际路由、阶段与未决项。遇到 20 先排除进程、文件、代次或证据错误。PG 曾经离线时，恢复连接后执行 preserve，再核对保护记录。
+
+```sh
+sw=/Users/Shared/nexbot-local/ops/core-switch
+"$sw" status --scope first-cut
+"$sw" pending --scope first-cut
+"$sw" preserve --scope first-cut
+```
+
+每次只结清一个键。把 pending 所列的 key 粘贴给 read，选择该条对应的域运行。保护意图使用 protection。登录、聊天或协作分别使用 identity、conversations 或 teams。命令通过受信提供方核对原请求和回执，不能传入自拟结果。
+
+```sh
+read -r key
+"$sw" reconcile --scope first-cut protection "$key"
+read -r key
+"$sw" reconcile --scope first-cut identity "$key"
+read -r key
+"$sw" reconcile --scope first-cut conversations "$key"
+read -r key
+"$sw" reconcile --scope first-cut teams "$key"
+```
+
+确认登录撤销和隔离清单完整，核对聊天历史及旧消息收据，确认协作无未决派发或重复启动。仅对 paused 仍列出的域逐项执行下列命令。每一步重新核对 pending。出现未核实或冲突对象时保留该对象的限制。只读查询继续执行身份和隐私校验。全部解除后应看到 NODE_ACTIVE、traffic=node、退出码 0。
+
+```sh
+"$sw" resume-domain --scope first-cut identity
+"$sw" pending --scope first-cut
+"$sw" resume-domain --scope first-cut conversations
+"$sw" pending --scope first-cut
+"$sw" resume-domain --scope first-cut teams
+"$sw" status --scope first-cut
+```
+
 ## 安装与保护
+
+- 只有 launchd 的 legacy 作业可以启动 Node。提前按交接记录安装 root 持有的 permits/node-mode，0644。legacy-only 使用 service.js 的签名通道。node-safe、node-active 使用现场安装的受信模式入口 node/core/return.js，root 持有、0444 或 0644，消费 CORE_NODE_MODE_FILE。它须核对模式文件和交接记录的 cut、代次和 boot，缺失时拒绝启动。切换时先卸载旧模式再原子更新文件。node-return 钩子只做验证和控制，禁止另起第二个 Node。旧版默认自动恢复全部定时器，严禁替用。
+- 旧区从 G 停止至 route_legacy 经核验前有短暂中断，包含必要的停机与租约到期等待。route_legacy 由站点适配器核对公共凭据并向 N 签发请求，必须验证旧区实际可用和主区返回 503，随后才恢复主区副本。旧区进程只接受签名请求，禁止将浏览器直接转发给它。切回前须实测这段时间，未安装适配器或无法证明隔离时保持 HOLD。
+- 同机 PG 的私有 socket 组为 _nex_pg_clients。将 PG、Edge、Workspace、导入、影子与备份的本机账号加入此组，确认目录属组和 0750。预建日志目录和 startup.log，归 PG 用户、0600。核对 newsyslog 与按大小轮转的数据库日志保留期限。备份角色须授予 pg_read_all_data 和 BYPASSRLS，控制角色须能读取两张 protection_commit 的所有行。备份按 pg_export_snapshot 同一快照保存逐表行数、关键表摘要和仅角色清单。恢复时不执行 globals.sql，只在全新隔离集群创建必要的无登录角色，跳过初始化角色，拒绝表空间路径。恢复角色须能切换为受限 runtime 与 edge，核实本区与跨区 RLS。
 
 - 模板根为 /Users/Shared/nexbot-local，父目录仅管理员可写。ops 内放入同一次签核的 core-admin、core-switch、core-launch、core-site，均须使用 LF。core-site 由控制器核摘要，root 持有、0700。钩子只由 root 安装在 ops/hooks，0700，每个同名 .sha256 文件仅写 64 位小写散列，0600。安装器须独立校验整个发行清单和本工具，不允许服务进程改写。
 - control 为 root 独占的 0700 目录，包含 site.json、switch.lock 和 handoff.db。配置只填固定本机路径、身份编号、发行清单摘要、控制器证据程序摘要与实测预算，按 site.example.json 替换全部示例。首次选用未占用且高于两个 PG 目标代次的 initial_epoch。开始后固定配置指纹。交接日志不跟发行物、PG 或 SQLite 业务快照一起回滚。目录需要独立备份。缺失或冲突不能就地重新 init。

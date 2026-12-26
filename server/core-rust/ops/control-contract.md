@@ -36,14 +36,14 @@
 
 Evidence 绑定当前操作、版本、代次和观测时间，字段名以 switch/evidence.rs 为准。全局事实、域名、步骤名使用 snake_case，阶段使用 SCREAMING_SNAKE_CASE。现场必须保存原始证据，程序另将结构化结果存于本次交接的 evidence 目录。
 
-- 备份清单与恢复。preflight、verify、ready、activate 还要提交 audit，给出匹配本轮的 backup_hash 和 pg_hash、恢复文件数、零错误，并逐项满足 GATES。登录续期、历史、消息、设备和协作五条对照保留结论，非硬门槛差异另记。
+- 备份清单与恢复。preflight、verify、ready、activate 要提交 audit，给出匹配本轮的 backup_hash 和 pg_hash、与清单完全相等的恢复文件数、零错误，并逐项满足 GATES。必须验证 login_refresh、history、message_ack、device_admission、worker_ack。资源键、类别和预检一致，隔离样本绑定 config_digest 和最近一小时内的 isolation_ms。
 - 每个资源提交一个 ResourceSample。class 依次为 1 定时、2 共享通道、3 私有通道、4 派活、5 设备、6 其他外发。key 是稳定别名的摘要。按 class 和 key 唯一。接管前 Node 独占，两端封锁后均为零。starting、派发未决、未核实的设备执行、活动工人均阻断。不能因为超时或进程离线就认定已停。
 - 隔离样本逐项覆盖配置中的 12 个不同 wid。错身份拒读和拒写均须实测，越权成功数为零。W 停机期间登录、写入和事件接收均须有正样本，另需 W 挂死与公共入口恢复结论。
-- 同一发行物有独立的离线切回演练号和返回码，未重放。不得拿当前 cut_id 充当演练号。操作者已在独立终端复核工具和旧发行物。准备切换期间禁止依赖即将被切换的团队会话。
+- audit.drills 提供最近 24 小时内各一次在线和离线切回演练，按 switch/evidence.rs 的 Drill 提交。每份须有独立 id、匹配的工作区、站点配置摘要、PG system_identifier、发行物、完成时间、退出码、暂停域与零重放。保存同一演练的最终 State 到受限的 control/drills/<id>.json，report_hash 取文件 SHA-256。不得拿业务标识或当前 cut_id 充当演练号。核心功能受限禁止激活。
 
 ## 导入结果
 
-主区从 control/<cut_id>/primary/ 取冻结的 core.db 和 runtime.db。公共域在两端封锁后从 public/ 取最新集合。原件禁止以普通复制替代 SQLite 在线备份。import_primary 和 import_public 的 Evidence.report 需要以下字段。
+主区从 control/<cut_id>/primary/ 按 core.db、runtime.db 顺序取冻结文件。archive_primary 在公共停写之前复核早期快照、归档业务 PG。公共域封锁后只从 public/ 取 core.db。控制器按顺序拼接文件摘要的原始字节，重算 SHA-256 并与 source_hash 核对。原件禁止以普通复制替代 SQLite 在线备份。import_primary 和 import_public 的 Evidence.report 需要以下字段。
 
 | 字段 | 含义 |
 |---|---|
@@ -67,7 +67,11 @@ NODE_SAFE 在开放前必须核实 return.json 及候选副本摘要，并用 po
 
 旧区恢复时，prepare_return 校验 cut_id、cut_epoch、rollback_id、分区和域，候选库 cut_scope 另绑定当前 boot。只在手持当前写权、退出或恢复已核实的前提下使用这份账本。清单缺失仍按域停用。已知原操作键的冲突只冻结该键，未涉及的键照常处理。若冲突涉及定时游标，继续使用定时域的保守核对规则。
 
-对一个未决操作，可信的回执提供方应给出原操作键、请求摘要及以下一种经过核实的结果。receipt 只传核验凭据的 SHA-256，小写十六进制，不存正文、令牌或账号。
+对一个未决操作，可信的回执提供方应给出原操作键、请求摘要及以下一种经过核实的结果。receipt 使用真实非空标识符，最多 512 字节，禁止控制字符、正文、密钥、令牌或账号。可附 resource_ref（最小影响对象的稳定摘要）。用 decide_for 区分只读查询和写入，有未决资源时未指定资源的写入保守拒绝。逐项核对只登记有可信证据的现有键，涉及本地业务写入须先在原端用 settle 同事务完成。按域解除需新的完整清单和更新后策略摘要的 resume_node 回执，钩子按策略摘要区分不同轮解封。
+
+route_legacy 在确认 G、W、子树停机和租约到期后、恢复主区前运行。traffic 钩子须把旧区送往受保护的旧区入口，未恢复的主区统一 503，验证 legacy_responsive 和 primary_unavailable。旧区必须先加载本代 legacy-<rollback_id>.db 的 cut_denied 与未决对象。此时不得用普通 Node 直通公共路由。原生 legacy-only 只识别 G 的签名请求，入口认证与主区 503 必须由已验证的站点接管适配器提供。未接入时保持 HOLD。
+
+两份保护文件分别为 identity-<cut_id>.log、workspace-<cut_id>-<wid>.log。激活前建好，服务重启只允许打开已有文件。切回逐帧核实并提交有效前缀，尾帧不完整仅暂停所涉域，损坏或缺失保持 HOLD。可访问冻结的 PG 时按 sealed 与操作记录核对；无法访问时 cut_protection 标 pending，仅屏蔽对象，不据此删除数据。
 
 | outcome | 所需证据 | 旧键的处理 |
 | --- | --- | --- |
