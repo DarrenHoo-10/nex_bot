@@ -80,3 +80,121 @@ async fn bytes_cache_headers_and_negotiation() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn source(name: &str) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    template(&std::fs::read_to_string(root.join(name)).unwrap())
+}
+fn between<'a>(s: &'a str, prefix: &str, suffix: &str) -> &'a str {
+    s.split_once(prefix)
+        .unwrap()
+        .1
+        .split_once(suffix)
+        .unwrap()
+        .0
+}
+/// Compare the bytes to the tracked legacy literals without starting a
+/// Node application or accessing a real release directory.
+#[test]
+fn trusted_preview_and_bootstrap_track_the_shared_sources() {
+    let js = source("shared/html-preview-shell.mjs");
+    let function = |start: &str| {
+        let from = js.find(start).unwrap();
+        let body = &js[from..];
+        &body[..body.find("\n}").unwrap() + 2]
+    };
+    let policy = between(&js, "const HTML_PREVIEW_CSP = \"", "\";");
+    assert_eq!(include_str!("templates/preview-csp.txt").trim_end(), policy);
+    let bootstrap = format!("({})()", function("function contentBootstrap("));
+    let script = format!(
+        "({})({},{})",
+        function("function previewHost("),
+        json!(bootstrap),
+        json!(policy)
+    );
+    let page = between(&js, "  return '<!doctype html>", "';\n}");
+    let (start, end) = page.split_once("' + script.replace").unwrap();
+    let tail = end.split_once(" + '").unwrap().1;
+    let expected = format!(
+        "<!doctype html>{}{}{tail}",
+        start.replace("' + HTML_PREVIEW_CSP + '", policy),
+        script.replace("</script", "<\\/script")
+    );
+    assert!(template(include_str!("templates/preview.txt")).trim_end_matches('\n') == expected);
+    let theme = source("shared/theme-boot.ts");
+    let mut script = between(&theme, "THEME_BOOT_SCRIPT =\n  `", "`;").to_string();
+    for color in ["THEME_COLOR_LIGHT", "THEME_COLOR_DARK"] {
+        script = script.replace(
+            &format!("${{{color}}}"),
+            between(&theme, &format!("const {color} = \""), "\";"),
+        );
+    }
+    assert_eq!(script, include_str!("templates/theme.txt").trim_end());
+}
+fn unescape(text: &str) -> String {
+    let mut output = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let next = chars.next().unwrap();
+            assert!(matches!(next, '$' | '`' | '\\'));
+            output.push(next)
+        } else {
+            output.push(c)
+        }
+    }
+    output
+}
+#[test]
+fn scripts_and_guides_track_the_legacy_literals() {
+    let linux = source("server/personal-os/linux-install.ts");
+    let unit = between(&linux, "const unitBody = `", "`;");
+    let body = between(&linux, "return `#!", "`;");
+    let expected = unescape(&format!("#!{body}"))
+        .replace("${unitBody}", unit)
+        .replace("${core}", "@@ORIGIN@@")
+        .replace(
+            "${shellQuote(core + LINUX_INSTALL_PATH)}",
+            "'@@ORIGIN@@/api/client/linux/install.sh'",
+        )
+        .replace("${shellQuote(core)}", "'@@ORIGIN@@'");
+    assert!(template(include_str!("templates/linux.txt")) == expected);
+    let bots = source("server/personal-os/external-bots.ts");
+    let api = source("server/personal-os/external-bot-ecosystem.ts");
+    let task: String = serde_json::from_str(between(&bots, "const TASK_CHATS = ", ";\n")).unwrap();
+    let tools = between(&api, "const MCP_TOOLS: readonly McpToolDef[] = [", "\n];")
+        .lines()
+        .filter(|s| s.starts_with("    name: "))
+        .count();
+    for (input, title, compiled) in [
+        (
+            &bots,
+            "接入 NexBot（Grok Bot）",
+            include_str!("templates/grok.txt"),
+        ),
+        (
+            &bots,
+            "接入 NexBot（Dot）",
+            include_str!("templates/dot.txt"),
+        ),
+        (
+            &bots,
+            "接入 NexBot（Muse）",
+            include_str!("templates/muse.txt"),
+        ),
+        (
+            &api,
+            "NexBot 完整生态接口参考（REST & MCP）",
+            include_str!("templates/api.txt"),
+        ),
+    ] {
+        let prefix = format!("return `# {title}");
+        let text = between(input, &prefix, "\n`;");
+        let expected = unescape(&format!("# {title}{text}\n"))
+            .replace("${origin}", "@@ORIGIN@@")
+            .replace("${new URL(origin).host}", "@@HOST@@")
+            .replace("${TASK_CHATS}", &task)
+            .replace("${MCP_TOOLS.length}", &tools.to_string());
+        assert!(template(compiled) == expected, "{title}");
+    }
+}
