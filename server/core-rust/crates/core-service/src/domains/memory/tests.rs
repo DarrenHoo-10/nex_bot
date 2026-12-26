@@ -431,9 +431,26 @@ async fn device_writes_and_safe_receipts_commit_together_and_reads_are_fresh() {
         let list=calls::Request::parse("device",&val).unwrap();
         let first=cmd.execute(&ctx,&live,&list,"",&call()).await.unwrap().data.unwrap();
         assert_eq!(first["total"],0);
+        let endpoint=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        db.seed(store,&ctx,&fence,&format!("INSERT INTO app.memory_retrieval_settings VALUES(app.current_wid(),'embedding',1,NULL,'http://{}','test',2,1,1)",endpoint.local_addr().unwrap())).await;
+        let initial=frame("embed","embed",json!({"limit":1}));
+        let embed=calls::Request::parse("device",&initial).unwrap();
+        let original=cmd.execute(&ctx,&live,&embed,"embedded",&call()).await.unwrap().data.unwrap();
         let val=frame("create","create",json!({"scope":"workspace","content":"private words","title":"private heading"}));
         let create=calls::Request::parse("device",&val).unwrap();
         let result=cmd.execute(&ctx,&live,&create,"first",&call()).await.unwrap().data.unwrap();
+        // The note now needs a vector. A replay must not reach the listener.
+        tokio::select! {
+            biased;
+            _=endpoint.accept()=>panic!("embed replay opened a provider connection"),
+            ()=async{
+                let again=cmd.execute(&ctx,&live,&embed,"duplicate",&call()).await.unwrap().data.unwrap();
+                assert_eq!(again,original);
+                let changed=frame("embed","embed",json!({"limit":2}));
+                let mismatch=calls::Request::parse("device",&changed).unwrap();
+                assert!(matches!(cmd.execute(&ctx,&live,&mismatch,"different",&call()).await,Err(CoreError::InputMismatch)));
+            }=>{}
+        }
         let safe=store.read(&ctx).await.unwrap().memory_command_result("first",&create.key,"create").await.unwrap();
         assert!(!safe.to_string().contains("private"));
         assert_eq!(result["item"]["content"],"private words");

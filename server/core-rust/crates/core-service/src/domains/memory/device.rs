@@ -290,6 +290,15 @@ async fn execute(
     let command = req.command.wire_name();
     let config = state.service::<Config>()?;
     let store = state.store()?;
+    if command == "embed" {
+        // Release the read before any provider I/O or reauthorization.
+        let prior = store.read(ctx).await?.cli_command_receipt(req).await?;
+        match prior {
+            CommandReceipt::Committed(id) => return replay(store, ctx, req, &id).await,
+            CommandReceipt::Denied => return Err(CoreError::Forbidden),
+            CommandReceipt::Missing => {}
+        }
+    }
     let mut v = req.args.clone();
     let raw = string(&v, "project").trim();
     let all = v["all"] == true || raw == "all";
