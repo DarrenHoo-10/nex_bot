@@ -641,6 +641,24 @@ async fn dispatch_all_channels_once_without_network() {
             tx.effect_state(&keys[1]).await.unwrap(),
             Some(EffectState::Unknown)
         ));
+        drop(tx);
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.retire_expired_pushes(now + 60001).await.unwrap();
+        assert_eq!(
+            tx.effect_state(&keys[1]).await.unwrap(),
+            Some(EffectState::Cancelled)
+        );
+        tx.commit().await.unwrap();
+        push::dispatch(jobs::Run {
+            state: app.clone(),
+            fence: f.clone(),
+            context: ctx.clone(),
+            stop: Default::default(),
+            phase: jobs::Phase::Tick,
+        })
+        .await
+        .unwrap();
+        assert_eq!(mock.0.load(Ordering::SeqCst), 4);
     }
     isolated(run).await
 }

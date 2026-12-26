@@ -128,12 +128,15 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
         return Ok(Some(Instant::now() + Duration::from_secs(15)));
     };
     let store = run.state.store()?;
-    for _ in 0..16 {
+    for index in 0..16 {
         if run.stop.is_cancelled() {
             break;
         }
         let mut tx = store.write(&run.context, &run.fence).await?;
         tx.recover_effects().await?;
+        if index == 0 {
+            tx.retire_expired_pushes(now_ms()).await?;
+        }
         let Some(attempt) = tx.claim_due("push", 1).await?.pop() else {
             let delay = tx.push_delay().await?;
             tx.commit().await?;

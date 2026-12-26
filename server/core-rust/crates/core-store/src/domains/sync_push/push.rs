@@ -341,14 +341,39 @@ impl PgWrite {
 }
 
 impl PgWrite {
+    /// APNs has no delivery-status lookup. Retire the event only after its
+    /// Core-defined delivery window ends. Never label it sent or retriable.
+    pub async fn retire_expired_pushes(&mut self, at: i64) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query("SELECT control.reconcile_effect(effect_key,attempt_id,'push-expired','delivery-window-ended','cancelled',NULL)
+          FROM (SELECT effect_key,attempt_id FROM app.outbox WHERE wid=$1 AND kind='push' AND state='unknown'
+            AND CASE WHEN payload_ref IS JSON OBJECT THEN CASE WHEN payload_ref::jsonb->>'expires_ms' ~ '^-?[0-9]{1,19}$'
+              THEN (payload_ref::jsonb->>'expires_ms')::numeric<=$2::bigint ELSE false END ELSE false END
+            ORDER BY due_at,effect_key LIMIT 32 FOR UPDATE SKIP LOCKED) expired")
+          .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
     pub async fn end_preflight(&mut self, a: &crate::postgres::Attempt, retry: bool) -> Result<()> {
         let w = self.context().wid();
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
+        // Age is derived from the Core-issued delivery window. Traffic that
+        // cannot yet be authorized backs off without counting a send.
+        let delay = serde_json::from_str::<PushRef>(&a.payload_ref).map_or(5000, |p| {
+            let lifetime = if p.channel == Channel::Activity {
+                120000
+            } else {
+                3600000
+            };
+            now_ms()
+                .saturating_sub(p.expires_ms.saturating_sub(lifetime))
+                .saturating_add(5000)
+                .clamp(5000, 60000)
+        });
         let count=sqlx::query("UPDATE app.outbox SET state=CASE WHEN $5 THEN 'ready' ELSE 'cancelled' END,
             claim_epoch=CASE WHEN NOT $5 THEN claim_epoch END, attempt_id=CASE WHEN NOT $5 THEN attempt_id END,
-            claim_until=NULL, due_at=clock_timestamp()+interval '5 seconds'
+            claim_until=NULL, due_at=clock_timestamp()+$6::bigint*interval '1 millisecond'
             WHERE wid=$1 AND kind='push' AND effect_key=$2 AND attempt_id=$3 AND claim_epoch=$4 AND state='claimed'")
-            .bind(w).bind(a.key.as_str()).bind(a.attempt_id).bind(epoch).bind(retry)
+            .bind(w).bind(a.key.as_str()).bind(a.attempt_id).bind(epoch).bind(retry).bind(delay)
             .execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if count != 1 {
             return Err(CoreError::StaleFence);
