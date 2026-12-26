@@ -47,7 +47,7 @@ const modes = [
     image: agentDemo, alt: "协作示例：在订单中心新建会话，请 Claude Code 组织协作。Codex 汇总订单，Antigravity 核对退款，主会话收到汇报后交付销售周报。",
     features: [
       { icon: FolderSearch, title: "新建或接手会话", text: "选好电脑和项目，开始新任务，或继续上次没做完的工作。" },
-      { icon: Network, title: "让多个 Agent 协作", text: "在对话里提出协作，让一个 Agent 汇总订单，另一个同时核对退款。" },
+      { icon: Network, title: "让多个 Agent 协作", text: "每场协作最多可安排 20 个工人，共享每小时 1000 条协作消息的额度。" },
       { icon: PanelsTopLeft, title: "在主会话里跟进", text: "按协作名称查找历史记录，查看每位工人的进度和汇报。" },
     ],
   },

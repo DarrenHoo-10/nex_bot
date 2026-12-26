@@ -911,6 +911,53 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   const issues = Array.from({ length: 6 }, (_, i) => ({ severity: "P1", issue: `**异常**\n/repo/src/a.ts 问题${i}`, file: "src/a.ts", line: i + 1 }));
   const completed = { outcome: "succeeded", brief: "已核对" };
 
+  it("shares a rolling 1000-message hourly allowance across one team's senders", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams, store } = f.app;
+    expect(cliTeams.settings().limits.mailPerHour).toBe(1000);
+    const { worker, runId } = (await dev.teamCall(leadRef, "start", { agent: "agy", title: "准备", body: "检查" })).data;
+    await until(() => dev.sentTexts.some(t => t.ref === dev.started[0].ref));
+    const now = Date.now();
+    // The initial task already counts as one message.
+    store.run(`WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<998)
+      INSERT INTO cli_team_mail(id,run_id,seq,sender,recipient,type,subject,body,status,created_at,delivered_at,read_at)
+      SELECT 'quota-'||n,?,n+1,?,'lead','message','已读',?,'read',?,?,? FROM numbers`,
+      runId, worker, store.encrypt("已读"), now, now, now);
+    const send = (body: string) => dev.teamCall(leadRef, "send", { worker, mode: "queue", body });
+    expect((await send("第 1000 条")).ok).toBe(true);
+    expect((await send("第 1001 条")).error).toContain("每小时协作消息上限（1000 条）");
+    expect(store.get("SELECT COUNT(*) n FROM cli_team_mail WHERE run_id=?", runId)?.n).toBe(1000);
+    store.run("UPDATE cli_team_mail SET created_at=? WHERE id='quota-1'", now - 3_600_001);
+    expect((await send("额度恢复")).ok).toBe(true);
+  });
+
+  it("upgrades only live 60-message snapshots and clears only their old quota warning", async () => {
+    const f = await fixture();
+    const oldWarning = "已达到每小时协作消息上限（60 条）";
+    const cases = [
+      ["active", 60, oldWarning, 1000, null],
+      ["paused", 60, "工人名额不足", 1000, "工人名额不足"],
+      ["finished", 60, oldWarning, 60, oldWarning],
+      ["cancelled", 60, null, 60, null],
+      ["active", 75, null, 75, null],
+    ] as const;
+    for (const [status, mailPerHour, warning] of cases) {
+      const id = `${status}-${mailPerHour}`;
+      f.app.store.insert("cli_team_runs", {
+        id, lead_key: `dev:agy:${id}`, device_id: "dev", title: id, cwd: "/repo", status, limit_hit: warning,
+        limits_json: JSON.stringify({ maxWorkers: 4, mailPerHour }), created_at: Date.now(), updated_at: Date.now(),
+      });
+    }
+    f.app.store.run("DELETE FROM schema_migrations WHERE version=143");
+    await f.close();
+    const second = await fixture(undefined, f);
+    for (const [status, before, , after, warning] of cases) {
+      const row = second.app.store.get("SELECT limits_json, limit_hit FROM cli_team_runs WHERE id=?", `${status}-${before}`);
+      expect(JSON.parse(String(row?.limits_json))).toEqual({ maxWorkers: 4, mailPerHour: after });
+      expect(row?.limit_hit).toBe(warning);
+    }
+  });
+
   it("keeps the lead's run title separate from every worker task and names the next run independently", async () => {
     const { f, dev, leadRef, leadKey } = await launchFixture();
     const { cliTeams, store } = f.app;
