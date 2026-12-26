@@ -23,7 +23,7 @@ mod membership;
 mod messages;
 mod scope;
 pub use scope::ToolPermission;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests;
 mod views;
 pub struct Services<'a> {

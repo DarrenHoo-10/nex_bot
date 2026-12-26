@@ -1,0 +1,242 @@
+use super::*;
+use core_domain::domains::models::network::{self, Network, Url};
+use core_store::domains::models::{Catalog, Listing};
+use reqwest::{Client, Response as Remote, header::HeaderValue};
+use std::{collections::HashSet, net::SocketAddr};
+use tokio::time::timeout;
+
+const PRIVATE: &str = "不允许访问本机或私有网络地址";
+const LOOKUP: &str = "无法解析目标域名";
+const NETWORK: &str = "无法获取模型列表，请检查服务地址或网络连接";
+const BAD_JSON: &str = "服务返回的模型列表格式无效";
+const LARGE: &str = "模型列表响应过大，请手动填写模型 ID";
+const MIB: usize = 1024 * 1024;
+fn vetted(policy: &Network, host: &str, addresses: &[SocketAddr]) -> Result<()> {
+    let Network::Public { exceptions } = policy else {
+        return Ok(());
+    };
+    if network::private_name(host) {
+        return Err(fail(PRIVATE));
+    }
+    if addresses.is_empty() {
+        return Err(fail(LOOKUP));
+    }
+    let allowed = exceptions.iter().any(|name| {
+        name.len() <= 253
+            && name
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(host.trim_end_matches('.'))
+            && name.parse::<std::net::IpAddr>().is_err()
+    });
+    if !allowed && addresses.iter().any(|a| network::forbidden(a.ip())) {
+        return Err(fail(PRIVATE));
+    }
+    Ok(())
+}
+/// Validate every DNS answer, then bind the original hostname to the
+/// vetted addresses for the lifetime of this request (including pagination).
+pub(super) async fn client(policy: &Network, url: &Url) -> Result<Client> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    if !matches!(policy, Network::Local) {
+        let host = url.host_str().ok_or_else(|| fail(LOOKUP))?;
+        if url.scheme() != "https" || network::private_name(host) {
+            return Err(fail(PRIVATE));
+        }
+        let name = host.trim_matches(['[', ']']);
+        let addrs: Vec<_> = timeout(
+            Duration::from_secs(10),
+            tokio::net::lookup_host((name, url.port_or_known_default().unwrap_or(443))),
+        )
+        .await
+        .map_err(|_| fail("域名解析超时"))?
+        .map_err(|_| fail(LOOKUP))?
+        .collect();
+        vetted(policy, host, &addrs)?;
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+    builder.build().map_err(|_| CoreError::Internal)
+}
+fn secret(value: &str) -> Result<HeaderValue> {
+    let mut h = HeaderValue::from_str(value).map_err(|_| fail(NETWORK))?;
+    h.set_sensitive(true);
+    Ok(h)
+}
+pub(super) async fn read(
+    mut response: Remote,
+    limit: usize,
+    oversize: &'static str,
+    failed: &'static str,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| fail(failed))? {
+        if body.len() + chunk.len() > limit {
+            return Err(fail(oversize));
+        }
+        body.extend_from_slice(&chunk)
+    }
+    Ok(body)
+}
+pub(super) async fn list(request: &Listing, policy: &Network) -> Result<Directory> {
+    timeout(Duration::from_secs(30), pages(request, policy))
+        .await
+        .map_err(|_| fail(NETWORK))?
+}
+async fn pages(r: &Listing, policy: &Network) -> Result<Directory> {
+    let anthropic = r.provider == "anthropic";
+    let mut base = Url::parse(&r.endpoint).map_err(|_| CoreError::Invalid)?;
+    let suffix = if anthropic && !base.path().ends_with("/v1")
+        || base.path().trim_end_matches('/').is_empty()
+    {
+        "/v1/models"
+    } else {
+        "/models"
+    };
+    base.set_path(&format!("{}{suffix}", base.path().trim_end_matches('/')));
+    let http = client(policy, &base).await?;
+    let mut next = base.clone();
+    let mut result = Directory::default();
+    let mut ids = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut left = 8 * MIB;
+    for _ in 0..100 {
+        let req = http.get(next);
+        let req = if anthropic {
+            req.header("x-api-key", secret(&r.key)?)
+                .header("anthropic-version", "2023-06-01")
+        } else {
+            req.header(
+                "Authorization",
+                secret(&zeroize::Zeroizing::new(format!(
+                    "Bearer {}",
+                    r.key.as_str()
+                )))?,
+            )
+        };
+        let resp = req.send().await.map_err(|_| fail(NETWORK))?;
+        if !resp.status().is_success() {
+            return Err(match resp.status().as_u16() {
+                401 | 403 => fail("API Key 无效或没有读取模型列表的权限"),
+                404 => fail("此地址未提供模型列表，可手动填写模型 ID"),
+                status => fail(format!("获取模型列表失败（{status}），请稍后重试")),
+            });
+        }
+        let bytes = read(resp, left.min(2 * MIB), LARGE, "读取模型列表失败，请重试").await?;
+        left -= bytes.len();
+        let data: Value = serde_json::from_slice(&bytes).map_err(|_| fail(BAD_JSON))?;
+        for item in data["data"].as_array().ok_or_else(|| fail(BAD_JSON))? {
+            let Ok(id) = text(&item["id"], 200) else {
+                continue;
+            };
+            let name = item["display_name"].as_str().unwrap_or_default().trim();
+            // Even a successful, malicious response can echo the bearer key.
+            if id.contains(r.key.as_str()) || name.contains(r.key.as_str()) {
+                return Err(fail(BAD_JSON));
+            }
+            ids.insert(id.to_owned());
+            if !name.is_empty()
+                && name != id
+                && name.encode_utf16().count() <= 200
+                && id != "__proto__"
+            {
+                result.names.insert(id.into(), name.into());
+            }
+        }
+        result.has_more = data["has_more"] == true;
+        if !result.has_more || ids.len() >= 10000 {
+            break;
+        }
+        let (param, cursor) = match data["next_cursor"].as_str() {
+            Some(s) => ("cursor", s),
+            None => ("after_id", data["last_id"].as_str().unwrap_or_default()),
+        };
+        if cursor.contains(r.key.as_str()) {
+            return Err(fail(BAD_JSON));
+        }
+        if cursor.is_empty()
+            || cursor.encode_utf16().count() > 1000
+            || !cursors.insert(cursor.to_owned())
+        {
+            break;
+        }
+        next = base.clone();
+        next.query_pairs_mut().append_pair(param, cursor);
+    }
+    result.models = ids.into_iter().collect();
+    result
+        .models
+        .sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    Ok(result)
+}
+
+pub(super) async fn download(url: &Url, old: Option<&Catalog>) -> Result<(Catalog, &'static str)> {
+    let http = client(&Network::Local, url).await?;
+    let mut get = http
+        .get(url.clone())
+        .header("accept", "application/json")
+        .header("user-agent", "OpenMausBot");
+    let etag = old.and_then(|c| c.etag.as_ref());
+    if let Some(etag) = etag {
+        get = get.header("if-none-match", etag)
+    }
+    let resp = get.send().await.map_err(|_| CoreError::Internal)?;
+    let (providers, etag, status) = if resp.status().as_u16() == 304 && etag.is_some() {
+        (
+            old.ok_or(CoreError::Internal)?.document["providers"].clone(),
+            etag.cloned(),
+            "not-modified",
+        )
+    } else {
+        if !resp.status().is_success() || resp.content_length().is_some_and(|n| n > 20 * MIB as u64)
+        {
+            return Err(CoreError::Internal);
+        }
+        let tag = resp
+            .headers()
+            .get("etag")
+            .and_then(|h| h.to_str().ok())
+            .filter(|s| s.len() <= 256 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
+        let body = read(resp, 20 * MIB, LARGE, NETWORK).await?;
+        let raw = serde_json::from_slice(&body).map_err(|_| CoreError::Internal)?;
+        (
+            limits::trim(raw).ok_or(CoreError::Internal)?,
+            tag,
+            "updated",
+        )
+    };
+    let at = now();
+    let timestamp = time::OffsetDateTime::from_unix_timestamp_nanos(at as i128 * 1_000_000)
+        .map_err(|_| CoreError::Internal)?
+        .format(&time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .map_err(|_| CoreError::Internal)?;
+    Ok((
+        Catalog {
+            at,
+            etag,
+            document: json!({"updatedAt":timestamp,"providers":providers}),
+        },
+        status,
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn every_dns_record_is_checked_and_only_exact_names_may_be_exempt() {
+    let policy = Network::Public {
+        exceptions: vec!["relay.example".into()],
+    };
+    let answers = [
+        "8.8.8.8:443".parse().unwrap(),
+        "127.0.0.1:443".parse().unwrap(),
+    ];
+    assert!(vetted(&policy, "relay.example", &answers).is_ok());
+    assert!(vetted(&policy, "sub.relay.example", &answers).is_err());
+    assert!(vetted(&policy, "relay.example.evil", &answers).is_err());
+    assert!(vetted(&policy, "localhost", &answers).is_err());
+    assert!(vetted(&policy, "other.example", &answers[..1]).is_ok());
+}

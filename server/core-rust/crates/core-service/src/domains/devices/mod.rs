@@ -1,4 +1,5 @@
 mod dcp;
+mod directory;
 mod preview;
 mod upgrade;
 mod wake;
@@ -80,35 +81,39 @@ pub const ROUTES: &[Route] = &[
         get(preview::connect)
     }),
 ];
-pub const JOBS: &[jobs::Job] = &[jobs::Job {
-    name: "devices.recover",
-    owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Cancel,
-    run: |run| {
-        Box::pin(async move {
-            let g = run.state.service::<Gateway>()?;
-            let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-            let more = tx
-                .sweep_devices(
-                    matches!(run.phase, jobs::Phase::Recover),
-                    g.ports.runtime.as_ref(),
-                )
-                .await?;
-            tx.commit().await?;
-            Ok(Some(
-                Instant::now()
-                    + if more {
-                        Duration::ZERO
-                    } else {
-                        Duration::from_secs(15)
-                    },
-            ))
-        })
+pub const JOBS: &[jobs::Job] = &[
+    directory::JOB,
+    jobs::Job {
+        name: "devices.recover",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Due,
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                let g = run.state.service::<Gateway>()?;
+                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                let more = tx
+                    .sweep_devices(
+                        matches!(run.phase, jobs::Phase::Recover),
+                        g.ports.runtime.as_ref(),
+                    )
+                    .await?;
+                tx.commit().await?;
+                Ok(Some(
+                    Instant::now()
+                        + if more {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(15)
+                        },
+                ))
+            })
+        },
     },
-}];
+];
 pub struct Ports {
     pub identity: Arc<dyn Identity>,
+    pub finance: Arc<dyn FinanceSessions<PgWrite>>,
     pub runtime: Arc<dyn Runtime<PgWrite>>,
     pub views: Arc<dyn Views<PgRead>>,
     pub wake: Arc<dyn WakePort<PgRead>>,
@@ -123,6 +128,7 @@ pub struct Gateway {
     online: watch::Sender<u64>,
     waking: wake::Flights,
     preview: preview::Hub,
+    directory_cursor: Mutex<String>,
 }
 struct Connection {
     link: Link,
@@ -166,6 +172,7 @@ impl Gateway {
             online: watch::channel(0).0,
             waking: Default::default(),
             preview: Default::default(),
+            directory_cursor: Default::default(),
         }
     }
     fn connection(&self, id: &str) -> Option<Arc<Connection>> {
@@ -302,8 +309,13 @@ impl Request<'_> {
     }
     async fn auxiliary(&self, kind: &str, target: &str, op: Auxiliary) -> Result<Value> {
         let mut tx = self.write().await?;
+        let operation = if kind == "device.collector" {
+            Uuid::new_v4()
+        } else {
+            self.ctx.request_id()
+        };
         let key = tx
-            .device_intent(kind, &self.ctx.request_id().to_string(), target)
+            .device_intent(kind, &operation.to_string(), target)
             .await?;
         tx.commit().await?;
         let mut tx = self.write().await?;
@@ -343,15 +355,7 @@ impl Request<'_> {
         {
             old.stop.cancel()
         }
-        self.auxiliary(
-            "device.register",
-            device,
-            Auxiliary::Paired {
-                device: device.clone(),
-                digest: hash(&pair.token),
-            },
-        )
-        .await?;
+        self.sync_now(device).await;
         Ok(ok(json!(pair)))
     }
     async fn revoke(&self, id: &str, input: &Value) -> Result<Value> {
@@ -368,20 +372,14 @@ impl Request<'_> {
         // A socket may have finished installing while the revocation waited.
         // Re-read after commit, without terminating a later, valid re-pair.
         if let Some(current) = self.g.connection(id)
-            && !self
-                .devices(Some(id))
-                .await?
-                .iter()
-                .any(|row| row.status == "bound" && row.connection == Some(current.link.socket))
+            && !self.devices(Some(id)).await.is_ok_and(|rows| {
+                rows.iter()
+                    .any(|row| row.status == "bound" && row.connection == Some(current.link.socket))
+            })
         {
             current.stop.cancel()
         }
-        self.auxiliary(
-            "device.revoked",
-            id,
-            Auxiliary::Revoked { device: id.into() },
-        )
-        .await?;
+        self.sync_now(id).await;
         Ok(json!({"ok":true,"revoked":true}))
     }
     async fn binding(&self, id: &str, token: Option<&str>, login: &Login) -> Reply {
@@ -449,7 +447,6 @@ async fn manage(
     Required(fence): Required<WriteFence>,
     Required(call): Required<Call>,
     Required(route): Required<RouteId>,
-    headers: HeaderMap,
     body: LegacyJson<Value>,
 ) -> Reply {
     let g = app.service::<Gateway>()?;
@@ -477,7 +474,7 @@ async fn manage(
                 login
                     .client
                     .clone()
-                    .filter(|_| bearer(&headers).is_ok())
+                    .filter(|name| login.phone_grant_allowed && !name.is_empty())
                     .ok_or(error(403, "请在 Android 客户端登录后授权"))?
             } else {
                 text(v["name"].as_str(), 80)?
@@ -494,6 +491,10 @@ async fn manage(
                 .map(|(s, _)| s.clone())
                 .collect::<Vec<_>>();
             let mut tx = r.write().await?;
+            tx.lock_workflow().await?;
+            if phone && g.ports.finance.has_session(&mut tx, sid).await? {
+                return Err(error(403, "请在 Android 客户端登录后授权").into());
+            }
             let pair = tx
                 .pair_device(
                     &g.owner,
@@ -522,7 +523,7 @@ async fn manage(
         "/api/devices/revoke" => Ok(ok(r.revoke(&required("id")?, &v).await?)),
         "/api/devices/rename" => {
             let device = optional("deviceId")?;
-            let mut linked = optional("sessionId")?;
+            let linked = optional("sessionId")?;
             if device.is_empty() && linked.is_empty() {
                 return Err(bad("请指定要重命名的设备").into());
             }
@@ -531,7 +532,6 @@ async fn manage(
                 .unwrap_or_default()
                 .replace(char::is_control, " ");
             let mut name = limited(raw.trim(), 80);
-            let mut machine = None;
             if !device.is_empty() {
                 let d = r
                     .devices(Some(&device))
@@ -551,20 +551,18 @@ async fn manage(
                 if name.is_empty() {
                     return Err(bad("请输入设备名称").into());
                 }
-                linked = d.session.unwrap_or_default();
-                machine = d.machine;
                 let mut tx = r.write().await?;
                 tx.rename_device(&device, &name).await?;
                 tx.commit().await?;
-            }
-            if !linked.is_empty() || machine.is_some() {
+                r.sync_now(&device).await;
+            } else {
                 let response = r
                     .auxiliary(
                         "device.rename",
-                        if device.is_empty() { &linked } else { &device },
+                        &linked,
                         Auxiliary::Rename {
-                            session: (!linked.is_empty()).then(|| linked.clone()),
-                            machine,
+                            session: Some(linked.clone()),
+                            machine: None,
                             name: name.clone(),
                         },
                     )
@@ -600,6 +598,7 @@ async fn manage(
                 r.revoke(&device, &Value::Null).await?;
             }
             if !linked.is_empty() {
+                g.close_session(&linked);
                 let _ = r
                     .auxiliary(
                         "device.logout",
@@ -625,8 +624,20 @@ async fn manage(
                 if wake.is_some_and(|w| w.wakeable) {
                     continue;
                 }
-                if r.revoke(&d.id, &Value::Null).await?["revoked"] == true {
+                let result = match r.revoke(&d.id, &Value::Null).await {
+                    Ok(v) => v,
+                    Err(e @ (CoreError::StaleFence | CoreError::Unauthorized)) => {
+                        return Err(e.into());
+                    }
+                    Err(_) => {
+                        call.check()?;
+                        eprintln!("WARN: skipped one offline device");
+                        continue;
+                    }
+                };
+                if result["revoked"] == true {
                     if let Some(s) = d.session {
+                        g.close_session(&s);
                         let _ = r
                             .auxiliary(
                                 "device.logout",
@@ -678,3 +689,47 @@ async fn manage(
 }
 #[cfg(test)]
 mod tests;
+
+impl Gateway {
+    /// D02 owner-only entry for manual investigation. No receipt body is
+    /// stored or replayed, and D08 closes the task in the same transaction.
+    pub async fn pending_reviews(
+        app: &AppState,
+        ctx: &WorkspaceContext,
+        call: &Call,
+    ) -> Result<Vec<ReceiptReview>> {
+        session(ctx)?;
+        let gateway = app.service::<Gateway>()?;
+        gateway.ports.identity.owner(ctx, call).await?;
+        app.store()?
+            .read(ctx)
+            .await?
+            .pending_device_reviews(&gateway.owner)
+            .await
+    }
+    pub async fn resolve_review(
+        app: &AppState,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        call: &Call,
+        review: &ReceiptReview,
+        decision: Resolution,
+        evidence: &str,
+    ) -> Result<()> {
+        session(ctx)?;
+        let gateway = app.service::<Gateway>()?;
+        gateway.ports.identity.owner(ctx, call).await?;
+        call.check()?;
+        let mut tx = app.store()?.write(ctx, fence).await?;
+        tx.resolve_device_review(
+            &gateway.owner,
+            review,
+            decision,
+            evidence,
+            gateway.ports.runtime.as_ref(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
