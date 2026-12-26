@@ -1,0 +1,428 @@
+use super::*;
+use crate::{
+    Store, WriteTx,
+    postgres::fixture::{Database, call, isolated},
+};
+use core_domain::domains::todos::Pending;
+use core_domain::{
+    access::{Grant, GrantVerifier, Session, SignedEnvelope, Verification, WorkspaceContext},
+    ports::{Authorize, Call},
+};
+use core_wire::{
+    internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+    public::RouteId,
+};
+struct Owner(Uuid, Principal);
+impl GrantVerifier for Owner {
+    async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+        Ok(req.grant(
+            RouteTarget {
+                wid: self.0,
+                target: Target::Workspace,
+            },
+            self.1.clone(),
+            Default::default(),
+            1,
+            matches!(self.1, Principal::User(_)).then_some(Session {
+                id: "owner".into(),
+                version: 1,
+            }),
+        ))
+    }
+}
+async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
+    let owner = matches!(principal, Principal::User(_));
+    let raw = serde_json::to_vec(&RouteEnvelope {
+        version: ROUTE_VERSION,
+        wid,
+        target: Target::Workspace,
+        route: "POST /fixture".into(),
+        session_id: owner.then_some("owner".into()),
+        session_version: owner.then_some(1),
+        cut_epoch: 1,
+        request_id: Uuid::new_v4(),
+        deadline: i64::MAX,
+        nonce: "test".into(),
+    })
+    .expect("request");
+    Owner(wid, principal)
+        .check(
+            SignedEnvelope {
+                raw: &raw,
+                signature: b"fixture",
+            },
+            "POST",
+            RouteId("/fixture"),
+            &call(),
+        )
+        .await
+        .expect("authorized")
+}
+
+struct Adapter;
+impl Runtime<PgWrite> for Adapter {
+    fn directory<'a>(&'a self, _: &'a mut PgWrite, v: Directory<'a>) -> Pending<'a, ()> {
+        Box::pin(async move {
+            match v {
+                Directory::Code { digest, .. } => assert_eq!(digest.len(), 64),
+                Directory::Bind { token, .. } => assert_eq!(token.len(), 64),
+                Directory::Revoke(id) => assert_eq!(id, "b"),
+            }
+            Ok(())
+        })
+    }
+    fn lifecycle<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        v: Lifecycle<'a>,
+    ) -> Pending<'a, Option<Created>> {
+        Box::pin(async move {
+            match v {
+                Lifecycle::Pair(info) => {
+                    if info.rebind.is_none() {
+                        sqlx::query("INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'b','local-owner','active',$1)").bind(info.name).execute(tx.connection()).await.map_err(db_error)?;
+                    }
+                    Ok(Some(Created {
+                        id: "b".into(),
+                        read: 0,
+                        install: None,
+                    }))
+                }
+                Lifecycle::Remove(id) => {
+                    assert_eq!(id, "b");
+                    Ok(None)
+                }
+                _ => Err(CoreError::Forbidden),
+            }
+        })
+    }
+    fn machine<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        hash: &'a str,
+    ) -> Pending<'a, Option<(String, String)>> {
+        Box::pin(async move {
+            assert_eq!(hash, sha("test-device"));
+            Ok(Some(("device".into(), "fixture".into())))
+        })
+    }
+    fn device<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, Option<Device>> {
+        Box::pin(async move {
+            assert_eq!(id, "device");
+            Ok(Some(Device {
+                online: true,
+                calls: 0,
+                sessions: 0,
+                running: 0,
+            }))
+        })
+    }
+    fn mail<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, op: Mail<'a>) -> Pending<'a, Value> {
+        Box::pin(async move {
+            match op {
+                Mail::Unread { after } => {
+                    assert_eq!(after, 0);
+                    Ok(json!({"count":0,"seq":0}))
+                }
+                Mail::Visible(_) => Ok(json!("visible")),
+                Mail::Intervening(_) => Ok(json!(false)),
+                _ => Err(CoreError::Forbidden),
+            }
+        })
+    }
+    fn resource<'a>(&'a self, _: &'a mut PgWrite, r: Resource<'a>) -> Pending<'a, Response> {
+        Box::pin(async move {
+            assert_eq!(r.actor.id, "b");
+            assert!(r.input.get("botId").is_none());
+            assert_eq!(r.operation, Op::Todos);
+            Ok(Response::Json(json!({"todos":[]})))
+        })
+    }
+    fn result<'a>(&'a self, _: &'a mut PgWrite, _: &'a Bot, _: &'a str) -> Pending<'a, Response> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
+fn json_response(r: Response) -> Value {
+    if let Response::Json(v) = r {
+        v
+    } else {
+        panic!("expected JSON")
+    }
+}
+fn req(op: Op, data: Value) -> Request {
+    Request {
+        op,
+        data,
+        object: String::new(),
+        sub: String::new(),
+    }
+}
+async fn seed<'a>(
+    db: &Database,
+    platform: &str,
+    key: &'a VaultKey,
+) -> (Value, Services<'a>, crate::postgres::PgStore) {
+    sqlx::query("ALTER TABLE app.bots ADD COLUMN name text")
+        .execute(&db.admin)
+        .await
+        .expect("fixture D06");
+    let ctx = context(db.wid, Principal::User("local-owner".into())).await;
+    let store = db.store().await;
+    let f = ctx.claim(&store, &call()).await.expect("claim");
+    assert!(db.other.write(&ctx, &f).await.is_err());
+    db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');").await;
+    let svc = Services {
+        key,
+        port: &Adapter,
+        origin: "https://test.example",
+        groups: None,
+    };
+    let mut tx = store.write(&ctx, &f).await.expect("tx");
+    let code = json_response(
+        tx.external_owner(&svc, Op::PairStart, &json!({"platform":platform}))
+            .await
+            .expect("start"),
+    );
+    assert!(tx.external_pair(&svc, &code).await.is_err());
+    tx.commit().await.expect("save");
+    let pair = context(db.wid, Principal::Callback("external.pair".into())).await;
+    let run = async || {
+        let mut tx = store.write(&pair, &f).await?;
+        let out = tx.external_pair(&svc, &code).await?;
+        tx.commit().await?;
+        Ok::<_, CoreError>(out)
+    };
+    let (a, b) = tokio::join!(run(), run());
+    assert_ne!(a.is_ok(), b.is_ok());
+    (a.or(b).expect("one pair"), svc, store)
+}
+#[tokio::test]
+async fn pairing_signal_group_rejoin_and_revoke() {
+    async fn scenario(db: Database) {
+        let key = VaultKey::from_root(&[9; 32], None).expect("key");
+        let (grant, svc, store) = seed(&db, "muse", &key).await;
+        let token = sha(get(&grant, "token").expect("token"));
+        let signal = sha(get(&grant, "signalKey").expect("signal"));
+        let bot = context(db.wid, Principal::ExternalBot("b".into())).await;
+        let f = bot.claim(&store, &call()).await.expect("claim");
+        let mut tx = store.write(&bot, &f).await.expect("tx");
+        assert!(tx.external_signal(&svc, &token, false).await.is_err());
+        assert!(
+            tx.external_api(&svc, &signal, &req(Op::Me, Value::Null))
+                .await
+                .is_err()
+        );
+        assert!(
+            tx.external_api(&svc, &token, &req(Op::Remove, Value::Null))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tx.external_signal(&svc, &signal, false)
+                .await
+                .expect("idle"),
+            json!({"wake":false,"token":"","seq":0})
+        );
+        let me = json_response(
+            tx.external_api(&svc, &token, &req(Op::Me, Value::Null))
+                .await
+                .expect("me"),
+        );
+        assert!(me.get("token").is_none() && me.get("signalKey").is_none());
+        assert!(
+            tx.external_api(&svc, &token, &req(Op::Todos, json!({"botId":"spoof"})))
+                .await
+                .is_ok()
+        );
+        tx.commit().await.expect("saved");
+        db.seed(&store,&bot,&f,"INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at) VALUES(app.current_wid(),'g','group','{}',1,0,0,0);
+ INSERT INTO app.group_roots VALUES(app.current_wid(),'root',0,0,'s',0);
+ INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
+ VALUES(app.current_wid(),'old','g','root','owner','hidden','[]','quiet','',1,0);
+ INSERT INTO app.group_members(wid,group_id,bot_id,manager) VALUES(app.current_wid(),'g','b',0);
+ INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
+ VALUES(app.current_wid(),'new','g','root','owner','visible','[]','quiet','',2,0);").await;
+        let mut tx = store.write(&bot, &f).await.expect("tx");
+        assert_eq!(
+            tx.external_signal(&svc, &signal, true)
+                .await
+                .expect("unread")["wake"],
+            true
+        );
+        let mut r = req(Op::ReadChat, json!({}));
+        r.object = "group:g".into();
+        let history = json_response(tx.external_api(&svc, &token, &r).await.expect("page"));
+        assert_eq!(history["messages"][0]["text"], "visible");
+        assert_eq!(history["messages"].as_array().expect("page").len(), 1);
+        assert_eq!(
+            tx.external_signal(&svc, &signal, true).await.expect("read")["wake"],
+            false
+        );
+        tx.commit().await.expect("page");
+        db.seed(&store,&bot,&f,"DELETE FROM app.group_members WHERE wid=app.current_wid();INSERT INTO app.group_members(wid,group_id,bot_id,manager) VALUES(app.current_wid(),'g','b',0);").await;
+        let mut tx = store.write(&bot, &f).await.expect("tx");
+        assert_eq!(
+            json_response(tx.external_api(&svc, &token, &r).await.expect("rejoin"))["messages"],
+            json!([])
+        );
+        tx.commit().await.expect("done");
+        let owner = context(db.wid, Principal::User("local-owner".into())).await;
+        let mut tx = store.write(&owner, &f).await.expect("tx");
+        let code = json_response(
+            tx.external_owner(&svc, Op::PairStart, &json!({"platform":"muse","botId":"b"}))
+                .await
+                .expect("code"),
+        );
+        tx.commit().await.expect("saved");
+        let pair = context(db.wid, Principal::Callback("external.pair".into())).await;
+        let mut tx = store.write(&pair, &f).await.expect("tx");
+        let rebound = tx.external_pair(&svc, &code).await.expect("rebind");
+        tx.commit().await.expect("done");
+        let mut tx = store.write(&bot, &f).await.expect("tx");
+        assert!(tx.external_signal(&svc, &signal, true).await.is_err());
+        assert!(tx.external_api(&svc, &token, &r).await.is_err());
+        tx.commit().await.expect("finish");
+        let mut tx = store.write(&owner, &f).await.expect("tx");
+        tx.external_owner(&svc, Op::Remove, &json!({"botId":"b"}))
+            .await
+            .expect("remove");
+        tx.commit().await.expect("revoked");
+        let mut tx = store.write(&bot, &f).await.expect("tx");
+        assert!(
+            tx.external_signal(&svc, &sha(get(&rebound, "signalKey").expect("key")), true)
+                .await
+                .is_err()
+        );
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn device_hold_handover_unknown_and_delegation_correlation() {
+    async fn scenario(db: Database) {
+        let key = VaultKey::from_root(&[9; 32], None).expect("key");
+        let (grant, svc, store) = seed(&db, "grok", &key).await;
+        let token = sha(get(&grant, "token").expect("token"));
+        assert!(grant.get("signalKey").is_none());
+        let bot = context(db.wid, Principal::ExternalBot("b".into())).await;
+        let operator = context(db.wid, Principal::User("local-owner".into())).await;
+        let device = context(db.wid, Principal::Device("device".into())).await;
+        let f = bot.claim(&store, &call()).await.expect("fence");
+        let mut tx = store.write(&bot, &f).await.expect("request");
+        tx.external_api(
+            &svc,
+            &token,
+            &req(Op::Link, json!({"machineId":"Test-Device"})),
+        )
+        .await
+        .expect("link");
+        let Response::Pending(ticket) = tx
+            .external_api(
+                &svc,
+                &token,
+                &req(Op::SetWake, json!({"url":"https://test.example/hook"})),
+            )
+            .await
+            .expect("candidate")
+        else {
+            panic!("expected ticket")
+        };
+        tx.commit().await.expect("save");
+        let mut tx = store.write(&operator, &f).await.expect("dispatch");
+        let a = tx.claim_due(WAKE, 1).await.expect("due").remove(0);
+        let job = tx
+            .external_dispatch(&svc, &a)
+            .await
+            .expect("material")
+            .expect("live");
+        assert!(
+            tx.sending_external(&svc, &a, &job)
+                .await
+                .expect("preflight")
+        );
+        tx.commit().await.expect("send");
+        let mut tx = store.write(&operator, &f).await.expect("finish");
+        tx.finish_external(&a, &job, Some(204))
+            .await
+            .expect("confirmed");
+        assert_eq!(
+            tx.wake_result(&ticket, None)
+                .await
+                .expect("lookup")
+                .expect("settled")["ok"],
+            true
+        );
+        tx.external_owner(&svc, Op::Wake, &json!({"deviceId":"device"}))
+            .await
+            .expect("hold");
+        tx.commit().await.expect("enqueued");
+        let mut tx = store.write(&operator, &f).await.expect("dispatch");
+        let a = tx.claim_due(WAKE, 1).await.expect("due").remove(0);
+        let job = tx
+            .external_dispatch(&svc, &a)
+            .await
+            .expect("material")
+            .expect("live");
+        assert!(tx.sending_external(&svc, &a, &job).await.expect("sent"));
+        tx.commit().await.expect("crash");
+        let hold: Value = serde_json::from_str(&job.raw).expect("wire");
+        let lease =
+            json!({"lease":hold["leaseId"],"seq":hold["leaseSeq"],"startedAt":hold["startedAt"]});
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1").bind(db.wid).execute(&db.admin).await.expect("expire");
+        let store = db.fresh_store().await;
+        let f = device.claim(&store, &call()).await.expect("claim");
+        let mut tx = store.write(&device, &f).await.expect("status");
+        let info = tx
+            .external_hold_status(&Adapter, "device", &lease)
+            .await
+            .expect("adopt");
+        assert_eq!(info["latestLeaseId"], lease["lease"]);
+        assert_eq!(info["release"], false);
+        let old = json!({"lease":id(),"seq":1,"startedAt":1});
+        assert_eq!(
+            tx.external_hold_status(&Adapter, "device", &old)
+                .await
+                .expect("old")["superseded"],
+            true
+        );
+        tx.commit().await.expect("ack");
+        let mut tx = store.write(&operator, &f).await.expect("recovery");
+        tx.recover_effects().await.expect("recover");
+        assert!(tx.unknown_attempt(&a.key).await.expect("unknown").is_some());
+        assert!(tx.claim_due(WAKE, 2).await.expect("no replay").is_empty());
+        let reply = json_response(
+            tx.external_owner(&svc, Op::Sleep, &json!({"deviceId":"device"}))
+                .await
+                .expect("sleep"),
+        );
+        assert_eq!(reply["state"], "releasing");
+        sqlx::query("INSERT INTO app.external_bot_delegations(wid,call_id,bot_id,sender_id,conversation_id,session_id,message_id,message_seq,created_at)
+ SELECT app.current_wid(),'call'||n,'b','sender','conv','session','m'||n,n,floor(extract(epoch from clock_timestamp())*1000) FROM generate_series(1,2) n")
+ .execute(tx.connection()).await.expect("pending");
+        for reference in ["invalid", "m2", "m2"] {
+            tx.match_external_reply(&Adapter, "b", "reply", &json!({"replyTo":reference}))
+                .await
+                .expect("assign")
+        }
+        assert!(
+            tx.take_external_reply(&Adapter, "call1", "b")
+                .await
+                .expect("no fifo")
+                .is_none()
+        );
+        assert!(
+            tx.take_external_reply(&Adapter, "call2", "b")
+                .await
+                .expect("take")
+                .is_some()
+        );
+        assert!(
+            tx.take_external_reply(&Adapter, "call2", "b")
+                .await
+                .expect("replay")
+                .is_none()
+        );
+        tx.commit().await.expect("close");
+    }
+    isolated(scenario).await;
+}

@@ -1,3 +1,423 @@
-//! D22 · external_bots (group 6).
+use crate::http::{
+    ApiError, AppState, BoundedBody, LegacyPath, LegacyQuery, Required, Route, Timeout, jobs,
+    legacy,
+};
+use axum::{
+    extract::{MatchedPath, State},
+    http::{HeaderMap, Method, header},
+    response::{IntoResponse, Response},
+};
+use core_domain::{
+    CoreError, Result,
+    access::{Principal, WorkspaceContext, WriteFence},
+    domains::{
+        external_bots::{
+            self as ext,
+            mcp::{Request, Rpc},
+            *,
+        },
+        vault::VaultKey,
+    },
+};
+use core_store::{Store, WriteTx, domains::external_bots::Services, postgres::PgWrite};
+use core_wire::public::LegacyResponse;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep, timeout},
+};
+use uuid::Uuid;
+mod routes;
+mod worker;
+pub use routes::ROUTES;
+pub use worker::JOBS;
+pub struct External {
+    pub port: Box<dyn Runtime<PgWrite>>,
+    pub transport: Box<dyn net::Transport>,
+    pub origin: String,
+    pub groups: Option<Arc<crate::domains::groups::Groups>>,
+    pub signals: Signals,
+}
+impl External {
+    fn services<'a>(&'a self, key: &'a VaultKey) -> Services<'a> {
+        Services {
+            port: &*self.port,
+            key,
+            origin: &self.origin,
+            groups: self.groups.as_ref().map(|g| &*g.0),
+        }
+    }
+}
+type Queue = HashMap<(Uuid, String), VecDeque<Arc<Notify>>>;
+#[derive(Default)]
+pub struct Signals(Mutex<Queue>);
+struct Slot<'a>(&'a Signals, (Uuid, String), Arc<Notify>);
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.0.0.lock()
+            && let Some(q) = map.get_mut(&self.1)
+        {
+            q.retain(|n| !Arc::ptr_eq(n, &self.2));
+            if q.is_empty() {
+                map.remove(&self.1);
+            }
+        }
+    }
+}
+impl Signals {
+    fn enter(&self, key: (Uuid, String)) -> Result<Slot<'_>> {
+        let mut map = self.0.lock().map_err(|_| CoreError::Internal)?;
+        let q = map.entry(key.clone()).or_default();
+        if q.len() >= 3
+            && let Some(old) = q.pop_front()
+        {
+            old.notify_one()
+        }
+        let next = Arc::new(Notify::new());
+        q.push_back(next.clone());
+        Ok(Slot(self, key, next))
+    }
+}
+struct Run<'a> {
+    state: &'a AppState,
+    ctx: &'a WorkspaceContext,
+    fence: &'a WriteFence,
+    svc: Services<'a>,
+}
+impl Run<'_> {
+    async fn write(&self) -> Result<PgWrite> {
+        self.state.store()?.write(self.ctx, self.fence).await
+    }
+    async fn signal(&self, external: &External, hash: &str, v: &Value) -> Result<Value> {
+        let Principal::ExternalBot(bot) = self.ctx.principal() else {
+            return Err(CoreError::Forbidden);
+        };
+        let mut rx = self.state.store()?.subscribe();
+        let mut tx = self.write().await?;
+        let first = tx.external_signal(&self.svc, hash, false).await?;
+        tx.commit().await?;
+        let wait = clamp(&v["wait"], 0, 0, 25);
+        let after = v["after"]
+            .as_str()
+            .filter(|s| s.encode_utf16().count() <= 64)
+            .unwrap_or("");
+        if wait == 0 || first["wake"] == true && first["token"] != after {
+            return Ok(first);
+        }
+        let slot = external.signals.enter((self.ctx.wid(), bot.clone()))?;
+        let until = Instant::now() + Duration::from_secs(wait as u64);
+        loop {
+            let end = tokio::select! {
+            _=slot.2.notified()=>true,
+            _=self.state.shutdown.cancelled()=>return Ok(json!({"wake":false,"token":"","seq":0})),
+            _=tokio::time::sleep_until(until)=>true,
+            _=sleep(Duration::from_secs(1))=>false,
+            notice=rx.recv()=>{if notice.is_ok_and(|n|n.topic!=SIGNAL){continue}false}
+            };
+            let mut tx = self.write().await?;
+            let latest = tx.external_signal(&self.svc, hash, true).await?;
+            tx.commit().await?;
+            if end || latest != first || Instant::now() >= until {
+                return Ok(latest);
+            }
+        }
+    }
+    async fn complete(
+        &self,
+        r: &Request,
+        auth: Option<&str>,
+        mut reply: ext::Response,
+    ) -> Result<ext::Response> {
+        let limit = Instant::now() + Duration::from_secs(45);
+        while let ext::Response::Pending(ticket) = reply {
+            if Instant::now() >= limit {
+                return Err(CoreError::Timeout);
+            }
+            tokio::select! {_=self.state.shutdown.cancelled()=>return Err(CoreError::StaleFence),_=sleep(Duration::from_millis(125))=>{}}
+            let mut tx = self.write().await?;
+            reply = if r.op == Op::Fetch {
+                match tx
+                    .external_fetch_result(&self.svc, &ticket, auth.ok_or(CoreError::Forbidden)?)
+                    .await?
+                {
+                    Some(v) => ext::Response::Json(v),
+                    None => ext::Response::Pending(ticket),
+                }
+            } else if matches!(r.op, Op::SetWake | Op::Wake | Op::DeviceWake) {
+                match tx.wake_result(&ticket, auth).await? {
+                    Some(v) => ext::Response::Json(v),
+                    None => ext::Response::Pending(ticket),
+                }
+            } else {
+                tx.external_pending(&self.svc, auth.ok_or(CoreError::Forbidden)?, r, &ticket)
+                    .await?
+            };
+            tx.commit().await?;
+        }
+        if let ext::Response::Json(ref mut v) = reply {
+            if r.op == Op::Peer
+                && v["external"] == false
+                && let Some(task) = v["taskId"].as_str().map(str::to_string)
+            {
+                let until = Instant::now()
+                    + Duration::from_secs(clamp(&r.data["waitSec"], 0, 0, 45) as u64);
+                while Instant::now() < until {
+                    let mut tx = self.write().await?;
+                    let task = tx
+                        .external_task_wait(auth.ok_or(CoreError::Forbidden)?, &task)
+                        .await?;
+                    tx.commit().await?;
+                    if !task["endedAt"].is_null() {
+                        v["status"] = task["status"].clone();
+                        v["result"] = task["result"].clone();
+                        break;
+                    }
+                    sleep(Duration::from_millis(350)).await;
+                }
+            }
+            if matches!(r.op, Op::DeviceWake | Op::Wake) {
+                let device = if r.op == Op::DeviceWake {
+                    r.object.as_str()
+                } else {
+                    r.data["deviceId"].as_str().unwrap_or("").trim()
+                };
+                if !device.is_empty() {
+                    let wait = if r.op == Op::DeviceWake {
+                        60000
+                    } else {
+                        r.data["waitOnlineMs"].as_u64().unwrap_or(0).min(60000)
+                    };
+                    let deadline = Instant::now() + Duration::from_millis(wait);
+                    let online = loop {
+                        let mut tx = self.write().await?;
+                        if let Some(hash) = auth {
+                            tx.external_api(
+                                &self.svc,
+                                hash,
+                                &Request {
+                                    op: Op::Mcp,
+                                    object: String::new(),
+                                    sub: String::new(),
+                                    data: Value::Null,
+                                },
+                            )
+                            .await?;
+                        }
+                        let online = self
+                            .svc
+                            .port
+                            .device(&mut tx, device)
+                            .await?
+                            .is_some_and(|d| d.online);
+                        tx.commit().await?;
+                        if online || v["ok"] != true || Instant::now() >= deadline {
+                            break online;
+                        }
+                        sleep(Duration::from_millis(250)).await;
+                    };
+                    if v["ok"] == true && v["detail"] == "已发送" {
+                        v["detail"] = json!(if online {
+                            "已唤醒"
+                        } else if wait == 0 {
+                            "已发送唤醒请求"
+                        } else {
+                            "设备尚未上线"
+                        });
+                        v["ok"] = json!(online || wait == 0)
+                    }
+                    v["online"] = json!(online);
+                    if r.op == Op::DeviceWake {
+                        v["deviceId"] = json!(device);
+                        v["status"] = json!(if online {
+                            "online"
+                        } else if v["detail"] == "该设备未配置远程唤醒" {
+                            "offline"
+                        } else {
+                            "sleeping"
+                        });
+                    }
+                }
+            }
+        }
+        Ok(reply)
+    }
+    async fn execute(&self, r: &Request, hash: Option<&str>) -> Result<ext::Response> {
+        let mut tx = self.write().await?;
+        let answer = match r.op {
+            Op::Pair => ext::Response::Json(tx.external_pair(&self.svc, &r.data).await?),
+            Op::Wake | Op::Sleep | Op::PairStatus | Op::PairStart | Op::Remove => {
+                tx.external_owner(&self.svc, r.op, &r.data).await?
+            }
+            _ => {
+                tx.external_api(&self.svc, hash.ok_or(CoreError::Forbidden)?, r)
+                    .await?
+            }
+        };
+        tx.commit().await?;
+        self.complete(r, hash, answer).await
+    }
+}
+fn ok(body: Value) -> Response {
+    legacy(LegacyResponse { status: 200, body })
+}
+fn render(out: ext::Response) -> Result<Response> {
+    Ok(match out {
+        ext::Response::Json(v) => ok(v),
+        ext::Response::File(f) => {
+            let mut response = f.bytes.into_response();
+            let h = response.headers_mut();
+            h.insert(
+                header::CACHE_CONTROL,
+                "no-store".parse().map_err(|_| CoreError::Internal)?,
+            );
+            h.insert(
+                header::CONTENT_TYPE,
+                if f.mime.is_empty() {
+                    "application/octet-stream"
+                } else {
+                    &f.mime
+                }
+                .parse()
+                .map_err(|_| CoreError::Internal)?,
+            );
+            h.insert(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename*=UTF-8''{}", path(&f.name))
+                    .parse()
+                    .map_err(|_| CoreError::Internal)?,
+            );
+            response
+        }
+        ext::Response::Pending(_) => return Err(CoreError::Internal),
+    })
+}
+fn auth(headers: &HeaderMap, op: Op) -> Result<Option<String>> {
+    let bearer = headers.get_all(header::AUTHORIZATION);
+    let key = headers.get_all("x-nexbot-signal-key");
+    if matches!(
+        op,
+        Op::PairStart | Op::PairStatus | Op::Wake | Op::Sleep | Op::Remove
+    ) {
+        return Ok(None);
+    }
+    if op == Op::Pair {
+        if bearer.iter().next().is_some() || key.iter().next().is_some() {
+            return Err(CoreError::Forbidden);
+        }
+        return Ok(None);
+    }
+    let signal = op == Op::Signal;
+    if (if signal {
+        bearer.iter().count()
+    } else {
+        key.iter().count()
+    }) != 0
+    {
+        return Err(CoreError::Forbidden);
+    }
+    let chosen = if signal { key } else { bearer };
+    if chosen.iter().count() > 1 {
+        return Err(CoreError::Forbidden);
+    }
+    authenticate(
+        chosen
+            .iter()
+            .next()
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or(""),
+        signal,
+    )
+    .map(Some)
+}
+#[allow(clippy::too_many_arguments)]
+async fn handle(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    route: MatchedPath,
+    method: Method,
+    headers: HeaderMap,
+    LegacyPath(params): LegacyPath<HashMap<String, String>>,
+    LegacyQuery(query): LegacyQuery<Value>,
+    body: BoundedBody,
+) -> std::result::Result<Response, ApiError> {
+    let op = routes::operation(route.as_str(), method.as_str())?;
+    let hash = auth(&headers, op)?;
+    let version = query
+        .get("expectedVersion")
+        .or_else(|| query.get("version"));
+    let skip = matches!(op, Op::Rotate | Op::Interrupt | Op::Reveal)
+        || op == Op::DeleteSecret && version.is_some();
+    let mut data = if method == Method::GET {
+        query.clone()
+    } else if skip {
+        json!({})
+    } else {
+        let raw = body.read().await?;
+        serde_json::from_str::<Value>(&String::from_utf8_lossy(&raw))
+            .ok()
+            .filter(Value::is_object)
+            .ok_or(CoreError::MalformedBody)?
+    };
+    if op == Op::DeleteSecret
+        && let Some(n) = version
+    {
+        data["expectedVersion"] = json!(core_domain::domains::routines::integer(n))
+    }
+    let port = state.service::<External>()?;
+    let key = state.service::<VaultKey>()?;
+    let run = Run {
+        state: &state,
+        ctx: &ctx,
+        fence: &fence,
+        svc: port.services(&key),
+    };
+    if op == Op::Signal {
+        return Ok(ok(run
+            .signal(&port, hash.as_deref().ok_or(CoreError::Forbidden)?, &data)
+            .await?));
+    }
+    let r = Request {
+        op,
+        object: params
+            .get("id")
+            .or_else(|| params.get("book"))
+            .cloned()
+            .unwrap_or_default(),
+        sub: params
+            .get("file")
+            .or_else(|| params.get("page"))
+            .cloned()
+            .unwrap_or_default(),
+        data,
+    };
+    let output = run.execute(&r, hash.as_deref()).await?;
+    if op == Op::Mcp {
+        let result = match mcp::request(&r.data) {
+            Ok(Rpc::Immediate(Some(reply))) => return Ok(ok(reply)),
+            Ok(Rpc::Immediate(None)) => {
+                return Ok((
+                    axum::http::StatusCode::ACCEPTED,
+                    [(header::CACHE_CONTROL, "no-store")],
+                )
+                    .into_response());
+            }
+            Ok(Rpc::Call(tool)) => match run.execute(&tool, hash.as_deref()).await {
+                Ok(ext::Response::Json(value)) => Ok(value),
+                Ok(_) => Err(CoreError::Internal),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        return Ok(ok(mcp::reply(&r.data, result)));
+    }
+    Ok(render(output)?)
+}
 
-pub const ROUTES: &[crate::http::Route] = &[];
+#[cfg(test)]
+mod tests;
