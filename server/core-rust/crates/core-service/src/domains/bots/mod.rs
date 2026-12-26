@@ -77,6 +77,9 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/bots/lifecycle/execute", Timeout::Normal, || {
         post(|s, c, f, i| command(s, c, f, i, Action::Execute))
     }),
+    Route::new("/api/bots/lifecycle/recheck", Timeout::Normal, || {
+        post(recheck)
+    }),
 ];
 fn user(ctx: &WorkspaceContext) -> Result<&str> {
     match ctx.principal() {
@@ -134,6 +137,35 @@ async fn operation(
         .await?;
     Ok(ok(json!(op)))
 }
+// A user may ask for another bounded set of read-only storage checks.
+// Omitting requestId scopes the check to independent avatar cleanups.
+async fn recheck(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    input: LegacyJson<Value>,
+) -> std::result::Result<Response, ApiError> {
+    user(&ctx)?;
+    let id = input
+        .value
+        .get("requestId")
+        .map(|v| text(v, 100))
+        .transpose()?;
+    let bots = state.service::<Bots>()?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    if !bots
+        .links
+        .authorize(&mut tx, Action::Status, None)
+        .await?
+        .owner
+    {
+        return Err(CoreError::Forbidden.into());
+    }
+    let scheduled = tx.recheck_bot_objects(id).await?;
+    tx.commit().await?;
+    Ok(ok(json!({"scheduled":scheduled})))
+}
+
 async fn command(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
@@ -265,17 +297,60 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
         }
         tokio::task::yield_now().await;
     }
+    // Check at most one unknown object per wakeup. Do not block unrelated
+    // sends on a missing or inconclusive storage receipt.
+    let mut tx = write().await?;
+    let probe = tx.claim_bot_probe().await?;
+    tx.commit().await?;
+    if let Some(probe) = probe {
+        let a = &probe.attempt;
+        if let Ok(Ok(result)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            bots.objects
+                .check_delete(&probe.key, &a.payload_ref, a.attempt_id),
+        )
+        .await
+            && result != Deleted::Unknown
+        {
+            let mut tx = write().await?;
+            tx.finish_bot_object(&probe, result).await?;
+            tx.commit().await?;
+        }
+        more = true;
+    }
     let mut tx = write().await?;
     if let Some(attempt) = tx.claim_bot_object().await? {
-        tx.commit().await?;
-        let mut tx = write().await?;
-        let claim = tx.start_bot_object(bots.links.as_ref(), attempt).await?;
+        let token = attempt.payload_ref.clone();
+        // No committed claim or reservation if the last reference check fails.
+        let claim = match tx.start_bot_object(bots.links.as_ref(), attempt).await {
+            Ok(claim) => claim,
+            Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+            Err(_) => {
+                drop(tx);
+                let mut retry = write().await?;
+                retry.defer_bot_check(&token).await?;
+                retry.commit().await?;
+                eprintln!("WARN: bots.lifecycle deferred object reference check");
+                return Ok(Some(Instant::now() + Duration::from_millis(5)));
+            }
+        };
         tx.commit().await?;
         if let Some(claim) = claim {
-            store.validate(&run.context, &run.fence).await?;
+            if let Err(error) = store.validate(&run.context, &run.fence).await {
+                if error != CoreError::StaleFence {
+                    let mut undo = write().await?;
+                    undo.finish_bot_object(&claim, Deleted::NotExecuted).await?;
+                    undo.commit().await?;
+                }
+                return Err(error);
+            }
             let result = tokio::time::timeout(
                 Duration::from_secs(30),
-                bots.objects.delete(&claim.key, &claim.attempt.payload_ref),
+                bots.objects.delete(
+                    &claim.key,
+                    &claim.attempt.payload_ref,
+                    claim.attempt.attempt_id,
+                ),
             )
             .await
             .ok()

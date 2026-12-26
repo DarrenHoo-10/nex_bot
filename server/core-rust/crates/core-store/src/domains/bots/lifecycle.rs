@@ -361,7 +361,7 @@ impl<M: Send> PgTx<M> {
          EXISTS(SELECT FROM app.bot_lifecycle_objects WHERE wid=o.wid AND operation_id=o.id),
          EXISTS(SELECT FROM app.bot_lifecycle_objects WHERE wid=o.wid AND operation_id=o.id AND enqueue_at>0)
          OR EXISTS(SELECT FROM app.bot_object_cleanup c JOIN app.outbox x ON x.wid=c.wid AND x.effect_key=c.effect_key
-          WHERE c.wid=o.wid AND c.operation_id=o.id AND (x.state IN ('unknown','failed') OR x.state='ready' AND x.attempts>0))
+          WHERE c.wid=o.wid AND c.operation_id=o.id AND (x.state IN ('unknown','failed') OR x.state='ready' AND (x.attempts>0 OR c.checks>0)))
         FROM app.bot_lifecycle_operations o WHERE wid=app.current_wid() AND id=$1")
         .bind(request).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"操作不存在"))?;
         let status = if phase == "done" && !pending {

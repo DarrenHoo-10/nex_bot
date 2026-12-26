@@ -189,9 +189,12 @@ SELECT control.protect('app.bot_object_reservations'),control.guard('app.bot_obj
 CREATE TABLE app.bot_object_cleanup(
     wid uuid REFERENCES control.workspace, token text, object_key text NOT NULL,
     operation_id text, effect_key text NOT NULL, PRIMARY KEY(wid,token),
+    checks integer NOT NULL DEFAULT 0 CHECK(checks BETWEEN 0 AND 5),
+    check_at timestamptz DEFAULT '-infinity',
     UNIQUE(wid,effect_key), FOREIGN KEY(wid,operation_id) REFERENCES app.bot_lifecycle_operations(wid,id)
 );
 SELECT control.protect('app.bot_object_cleanup'),control.guard('app.bot_object_cleanup');
+CREATE INDEX bot_cleanup_check ON app.bot_object_cleanup(wid,check_at,token) WHERE check_at IS NOT NULL;
 CREATE INDEX bot_cleanup_operation ON app.bot_object_cleanup(wid,operation_id);
 CREATE INDEX bot_reservation_token ON app.bot_object_reservations(wid,token);
 CREATE INDEX bot_avatar_key ON app.bot_avatar_objects(wid,object_key);

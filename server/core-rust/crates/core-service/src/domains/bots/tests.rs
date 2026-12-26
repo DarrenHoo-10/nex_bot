@@ -137,6 +137,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Default)]
 struct Partners {
     deletes: AtomicUsize,
+    probes: AtomicUsize,
+    confirmed: std::sync::atomic::AtomicBool,
     stages: AtomicUsize,
 }
 impl Links<PgWrite> for Partners {
@@ -180,15 +182,32 @@ impl Links<PgWrite> for Partners {
         key: &'a str,
         _: &'a str,
     ) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(key != "held") })
+        Box::pin(async move {
+            if key == "offline" {
+                return Err(CoreError::Busy);
+            }
+            Ok(key != "held")
+        })
     }
 }
 impl Objects for Partners {
-    fn delete<'a>(&'a self, key: &'a str, _: &'a str) -> Pending<'a, Deleted> {
+    fn check_delete<'a>(&'a self, _: &'a str, _: &'a str, _: Uuid) -> Pending<'a, Deleted> {
+        Box::pin(async move {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            if self.confirmed.load(Ordering::Relaxed) {
+                Ok(Deleted::Confirmed)
+            } else {
+                Err(CoreError::Timeout)
+            }
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str, _: &'a str, _: Uuid) -> Pending<'a, Deleted> {
         Box::pin(async move {
             assert_ne!(key, "held");
             let n = self.deletes.fetch_add(1, Ordering::Relaxed);
-            Ok(if n == 0 {
+            Ok(if key == "unknown" {
+                Deleted::Unknown
+            } else if n == 0 {
                 Deleted::NotExecuted
             } else {
                 Deleted::Confirmed
@@ -239,7 +258,7 @@ async fn profiles_avatars_skills_versions_and_archive() {
         let (state, ctx, fence, _) = state(&db).await;
         let app = crate::http::router(&[ROUTES], state.clone());
         let store = state.store().unwrap();
-        assert_eq!(ROUTES.len(), 13);
+        assert_eq!(ROUTES.len(), 14);
         let send = |path, data| post_json(&app, "owner", path, data);
         assert_eq!(post_json(&app, "", "/api/bots", json!({})).await.0, 401);
         let before = store.read(&ctx).await.unwrap().cursor().await.unwrap().0;
@@ -556,7 +575,7 @@ async fn avatar_objects_are_fenced_while_result_is_unknown() {
         let a = tx.claim_bot_object().await.unwrap().unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        let claim = tx
+        let mut claim = tx
             .start_bot_object(partners.as_ref(), a)
             .await
             .unwrap()
@@ -571,6 +590,18 @@ async fn avatar_objects_are_fenced_while_result_is_unknown() {
         tx.recover_bot_objects().await.unwrap();
         assert!(tx.claim_bot_object().await.unwrap().is_none());
         assert!(tx.attach_avatar_object(&next, "avatar").await.is_err());
+        let attempt=claim.attempt.attempt_id;
+        claim.attempt.attempt_id=Uuid::new_v4();
+        tx.finish_bot_object(&claim,Deleted::Confirmed).await.unwrap();
+        assert!(tx.guard_bot_object_reference("avatar").await.is_err());
+        claim.attempt.attempt_id=attempt;
+        tx.finish_bot_object(&claim,Deleted::NotExecuted).await.unwrap();
+        tx.finish_bot_object(&claim,Deleted::Confirmed).await.unwrap();
+        tx.attach_avatar_object(&next,"avatar").await.unwrap();
+        tx.commit().await.unwrap();
+        let outcome:(String,String)=sqlx::query_as("SELECT state,decision FROM app.outbox x JOIN control.effect_decision d USING(wid,effect_key)
+            WHERE d.attempt_id=$1").bind(attempt).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(outcome,("ready".into(),"ready".into()));
     })
     .await
 }
@@ -727,4 +758,76 @@ async fn bulk_changes_keep_per_child_counts_and_reject_a_retired_destination() {
         assert_eq!(count, 0);
     })
     .await;
+}
+
+#[tokio::test]
+async fn deletion_probes_stop_resume_and_release_only_after_evidence() {
+    isolated(|db| async move {
+        let (state,ctx,fence,partners)=state(&db).await;
+        let store=state.store().unwrap();
+        let app=crate::http::router(&[ROUTES], state.clone());
+        let tick=||jobs::Run{state:state.clone(),context:ctx.clone(),fence:fence.clone(),
+            phase:jobs::Phase::Tick,stop:Default::default()};
+        let avatar=upload(&app).await;
+        let other=upload(&app).await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.attach_avatar_object(&avatar,"unknown").await.unwrap();
+        tx.drop_avatar(&avatar,None).await.unwrap();
+        tx.commit().await.unwrap();
+        sweep(tick()).await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(tx.attach_avatar_object(&other,"unknown").await.is_err());
+        tx.attach_avatar_object(&other,"independent").await.unwrap();
+        tx.drop_avatar(&other,None).await.unwrap();
+        tx.commit().await.unwrap();
+        sweep(tick()).await.unwrap();
+        assert_eq!(partners.deletes.load(Ordering::Relaxed),2);
+        assert_eq!(partners.probes.load(Ordering::Relaxed),1);
+        sweep(tick()).await.unwrap();
+        assert_eq!(partners.probes.load(Ordering::Relaxed),1);
+        for _ in 1..5 {
+            db.seed(store,&ctx,&fence,"UPDATE app.bot_object_cleanup SET check_at=clock_timestamp() WHERE checks<5").await;
+            sweep(tick()).await.unwrap();
+        }
+        sweep(tick()).await.unwrap();
+        assert_eq!(partners.probes.load(Ordering::Relaxed),5);
+        let status:String=sqlx::query_scalar("SELECT state FROM app.outbox WHERE state='unknown' AND kind='bots.object.delete'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(status,"unknown");
+        let path="/api/bots/lifecycle/recheck";
+        assert_eq!(post_json(&app,"member",path,json!({})).await.0,403);
+        assert_eq!(post_json(&app,"owner",path,json!({})).await.1["scheduled"],1);
+        partners.confirmed.store(true,Ordering::Relaxed);
+        sweep(tick()).await.unwrap();
+        assert_eq!(partners.deletes.load(Ordering::Relaxed),2);
+        assert_eq!(partners.probes.load(Ordering::Relaxed),6);
+        let decision:(String,i64)=sqlx::query_as("SELECT decision,(SELECT count(*) FROM app.bot_object_reservations) FROM control.effect_decision")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(decision,("sent".into(),0));
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.guard_bot_object_reference("unknown").await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn unsent_and_definitely_unexecuted_deletes_leave_no_reservation() {
+    isolated(|db| async move {
+        let (state,ctx,fence,partners)=state(&db).await;
+        let store=state.store().unwrap();
+        let app=crate::http::router(&[ROUTES],state.clone());
+        for key in ["offline","not-executed"] {
+            let id=upload(&app).await;
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.attach_avatar_object(&id,key).await.unwrap();
+            tx.drop_avatar(&id,None).await.unwrap();
+            tx.commit().await.unwrap();
+            sweep(jobs::Run{state:state.clone(),context:ctx.clone(),fence:fence.clone(),
+                phase:jobs::Phase::Tick,stop:Default::default()}).await.unwrap();
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.guard_bot_object_reference(key).await.unwrap();
+        }
+        assert_eq!(partners.deletes.load(Ordering::Relaxed),1);
+        let rows:Vec<(String,i32)>=sqlx::query_as("SELECT state,attempts FROM app.outbox WHERE kind='bots.object.delete' ORDER BY attempts")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(rows,[("ready".into(),0),("ready".into(),1)]);
+    }).await;
 }

@@ -230,8 +230,9 @@ pub trait Links<W>: Send + Sync {
     fn approval_version<'a>(&'a self, tx: &'a mut W, bot: &'a str) -> Pending<'a, i64>;
     fn inspect<'a>(&'a self, tx: &'a mut W, bot: &'a str) -> Pending<'a, Impact>;
     fn clean<'a>(&'a self, tx: &'a mut W, page: Cleanup<'a>) -> Pending<'a, Page>;
-    /// D14 and D02 check every shared reference and reserve an unreferenced
-    /// object against new links until the delete has been reconciled.
+    /// Check all D14/D02 references while D06 holds the object lock. D06 owns
+    /// the only durable reservation. Writers must call guard_bot_object_reference
+    /// in the transaction that publishes a reference.
     fn reserve_object<'a>(
         &'a self,
         tx: &'a mut W,
@@ -239,13 +240,28 @@ pub trait Links<W>: Send + Sync {
         token: &'a str,
     ) -> Pending<'a, bool>;
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Deleted {
     Confirmed,
     NotExecuted,
     Unknown,
 }
 pub trait Objects: Send + Sync {
-    fn delete<'a>(&'a self, key: &'a str, operation: &'a str) -> Pending<'a, Deleted>;
+    fn delete<'a>(
+        &'a self,
+        key: &'a str,
+        operation: &'a str,
+        attempt: uuid::Uuid,
+    ) -> Pending<'a, Deleted>;
+    /// Read-only. Confirmed requires a matching receipt or verified absence of
+    /// this immutable key. NotExecuted needs positive evidence for this attempt.
+    /// A still-visible key, an offline store or a timeout alone are inconclusive.
+    fn check_delete<'a>(
+        &'a self,
+        key: &'a str,
+        operation: &'a str,
+        attempt: uuid::Uuid,
+    ) -> Pending<'a, Deleted>;
 }
 pub fn policy(data: &Value) -> Result<Value> {
     let tools = data["tools"]
