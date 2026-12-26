@@ -42,3 +42,23 @@ async fn workflow_transactions_queue_per_workspace() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn workflow_after_business_lock_names_the_table() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        tx.claim_due("fixture", 1).await.expect("lock outbox");
+        let panic = tokio::spawn(async move { tx.lock_workflow().await })
+            .await
+            .expect_err("late lock should panic")
+            .into_panic();
+        assert_eq!(
+            panic.downcast_ref::<String>().expect("diagnostic"),
+            "lock_workflow() must precede row locks on app.outbox"
+        );
+    })
+    .await;
+}
