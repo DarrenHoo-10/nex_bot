@@ -1,0 +1,263 @@
+use super::*;
+fn findings(a: &V) -> Vec<V> {
+    a["findings"].as_array().into_iter().flatten().take(100).filter_map(|v|{
+ let file=field(v,&["file"],500);let issue=field(v,&["issue"],2000);
+ if file.is_empty()||issue.is_empty(){return None}
+ let severity=field(v,&["severity"],32).to_lowercase();
+ Some(compact(json!({"file":file,"issue":issue,"line":v["line"].as_u64().filter(|n|*n>0),"severity":if severity.is_empty(){"medium"}else{&severity}})))
+ }).collect()
+}
+fn verdict(a: &V, parsed: &[V]) -> bool {
+    match s(a, "verdict") {
+        "pass" => a
+            .get("findings")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+        "fail" if !parsed.is_empty() => a["findings"].as_array().is_some_and(|items| {
+            items.len() == parsed.len()
+                && items.iter().zip(parsed).all(|(item, f)| {
+                    item.get("line")
+                        .is_none_or(|l| l.is_u64() && *l == f["line"])
+                        && item.get("severity").is_none_or(|v| {
+                            matches!(
+                                v.as_str().unwrap_or_default().to_lowercase().as_str(),
+                                "p0" | "p1" | "p2" | "p3" | "critical" | "high" | "medium" | "low"
+                            )
+                        })
+                })
+        }),
+        _ => false,
+    }
+}
+impl PgWrite {
+    pub(super) async fn team_report(&mut self, c: &Command<'_>) -> Result<V> {
+        let a = c.args();
+        let run = c.run_id();
+        let worker = s(&c.worker, "id");
+        if !matches!(s(&c.run, "status"), "active" | "paused") {
+            return Ok(fail("当前协作已结束，无需再汇报"));
+        }
+        let outcome = field(a, &["outcome"], 32).to_lowercase();
+        if !matches!(outcome.as_str(), "succeeded" | "failed") {
+            return Ok(fail(
+                "缺少或无效的 `--outcome`（必须为 `succeeded` 或 `failed`）",
+            ));
+        }
+        let text = field(a, &["body", "text", "brief", "summary"], 64000);
+        if text.is_empty() {
+            return Ok(fail(
+                "缺少汇报内容，请使用 `--file <路径>`、`--brief` 或 `--text`",
+            ));
+        }
+        let task = self.team_task(worker).await?;
+        let gate = self.team_gate(worker).await?;
+        let assign = s(&task, "assignment_id");
+        let task_id = s(&task, "id");
+        if assign.is_empty() {
+            return Ok(fail("没有找到待汇报的指派"));
+        }
+        if (!gate.is_null() || a.get("assignmentId").is_some()) && a["assignmentId"] != assign
+            || a.get("round").is_some_and(|n| *n != gate["round"])
+        {
+            return Ok(fail(
+                "指派编号缺失或已过期，请核对 nex task，禁止用新编号补交旧报告",
+            ));
+        }
+        if task["assignment_status"] == "reported" {
+            return Ok(success(
+                "本次指派已经汇报过，无需重复提交。请停下等待主会话安排。",
+                json!({"runId":run,"taskId":task_id,"idempotent":true}),
+            ));
+        }
+        if !matches!(s(&task, "assignment_status"), "running" | "starting") {
+            return Ok(fail(format!(
+                "当前指派状态为 {}，无法提交汇报",
+                s(&task, "assignment_status")
+            )));
+        }
+        let found = findings(a);
+        let reviewer = gate["reviewer"] == worker;
+        let ok = outcome == "succeeded";
+        if !gate.is_null() {
+            if reviewer && ok {
+                if !c.facts.synced {
+                    return Ok(retry("当前电脑的会话尚未同步，请稍后重试"));
+                }
+                let author = one!(
+                    self,
+                    "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND id=$1",
+                    s(&gate, "implementer")
+                );
+                let idle = c
+                    .facts
+                    .sessions
+                    .get(s(&author, "session_key"))
+                    .is_some_and(|v| v["state"] == "idle" && v["online"] == true);
+                if !c.facts.active
+                    || author["cwd"] != c.facts.cwd
+                    || !idle && gate["implementer_inputs"] == 0
+                {
+                    return Ok(fail(
+                        "无法确认审查目录或实现者仍在工作，请核对设备和会话后再审查",
+                    ));
+                }
+            }
+            let phase = gate["pending_phase"]
+                .as_str()
+                .unwrap_or_else(|| s(&gate, "phase"));
+            if !gate["action"].is_null()
+                || if reviewer {
+                    phase != "reviewing"
+                } else {
+                    !matches!(phase, "implementing" | "fixing")
+                }
+            {
+                return Ok(fail("当前阶段不接受该指派的报告"));
+            }
+            if reviewer && ok && !verdict(a, &found) {
+                return Ok(fail(
+                    "审查必须明确 --verdict pass 或 fail。pass 不得附问题，fail 必须提供有效的 --findings 数组（file、issue、可选 line 和 severity）。",
+                ));
+            }
+            if (!reviewer || !ok) && a.get("verdict").is_some() {
+                return Ok(fail("仅完成审查后可给出 --verdict"));
+            }
+            let queued = one!(
+                self,
+                "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND sender='lead' AND type='message' AND status IN ('pending','queued') AND read_at IS NULL AND coalesce(delivery_request_id,'') NOT LIKE 'team-steer:%' AND coalesce(hold_reason,'') NOT IN ('denied','cancelled','withdrawn') AND coalesce(payload_json::jsonb->>'deliveryMode','')<>'steer' LIMIT 1",
+                run,
+                format!("worker:{worker}")
+            );
+            if ok && c.run["status"] == "active" && !c.facts.automation_paused && queued == true {
+                return Ok(retry(
+                    "主会话还有排队的补充消息，请先用 nex inbox 读取并处理，再提交汇报。",
+                ));
+            }
+        }
+        let mut brief = field(a, &["brief", "summary"], 2000);
+        if brief.is_empty() {
+            brief = text
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(220)
+                .collect()
+        }
+        let files = strings(&a["files"], 100);
+        let mut result = compact(
+            json!({"outcome":outcome,"brief":brief,"summary":brief,"body":text,"files":files,"findings":found,"verdict":reviewer.then_some(&a["verdict"]),"callRequestId":c.request}),
+        );
+        exec!(
+            self,
+            "UPDATE app.cli_team_tasks SET status=$2,result=$3,updated_at=$4 WHERE wid=app.current_wid() AND id=$1",
+            task_id,
+            &outcome,
+            c.cipher.encrypt_json(&result)?,
+            c.now
+        );
+        exec!(
+            self,
+            "UPDATE app.cli_team_workers SET updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+            worker,
+            c.now
+        );
+        let review_result = if gate.is_null() {
+            None
+        } else {
+            result["phase"] = gate["phase"].clone();
+            result["round"] = gate["round"].clone();
+            result["version"] = gate["version_json"].clone();
+            Some(c.cipher.encrypt_json(&result)?)
+        };
+        if exec!(
+            self,
+            "UPDATE app.cli_team_dispatches SET status='reported',updated_at=$2,settled_at=$2,review_result=$3 WHERE wid=app.current_wid() AND id=$1 AND status IN ('running','starting')",
+            assign,
+            c.now,
+            review_result
+        ) != 1
+        {
+            return Err(CoreError::Conflict);
+        }
+        let mut notify = true;
+        if !gate.is_null() {
+            exec!(
+                self,
+                "UPDATE app.cli_team_mail SET read_at=coalesce(read_at,$3),status=CASE WHEN delivery_request_id LIKE 'team-steer:%' AND (status='queued' OR hold_reason='uncertain') THEN status ELSE 'read' END WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND status IN ('pending','queued','held')",
+                run,
+                format!("worker:{worker}"),
+                c.now
+            );
+            let (phase, action) = if !ok {
+                if reviewer {
+                    ("needs_decision", None)
+                } else {
+                    ("failed", None)
+                }
+            } else if !reviewer {
+                ("reviewing", Some("review"))
+            } else if a["verdict"] == "fail" {
+                if gate["round"].as_i64() >= gate["max_rounds"].as_i64() {
+                    ("needs_decision", None)
+                } else {
+                    ("fixing", Some("fix"))
+                }
+            } else if gate["implementer_inputs"] != 0 {
+                ("reviewing", Some("recheck"))
+            } else {
+                ("accepted", None)
+            };
+            let decide = phase == "needs_decision";
+            notify = matches!(phase, "failed" | "accepted" | "needs_decision");
+            exec!(
+                self,
+                "UPDATE app.cli_team_reviews SET phase=$2,action=$3,round=round+$4,decision_id=$5,decision_kind=$6,decision_reason=$7,pending_phase=NULL,stalled_at=NULL,updated_at=$8 WHERE wid=app.current_wid() AND implementer=$1",
+                s(&gate, "implementer"),
+                phase,
+                action,
+                i64::from(ok && !reviewer),
+                decide.then_some(assign),
+                decide.then_some(if ok { "fail" } else { "error" }),
+                if decide {
+                    Some(c.cipher.encrypt(&brief)?)
+                } else {
+                    None
+                },
+                c.now
+            );
+        }
+        let mut data = compact(
+            json!({"runId":run,"taskId":task_id,"assignmentId":(!gate.is_null()).then_some(assign),"outcome":outcome}),
+        );
+        if notify {
+            let mid=self.team_mail(c.cipher,run,json!({"sender":format!("worker:{worker}"),"recipient":"lead","type":"report","subject":task["title"],"body":text,"payload":compact(json!({"assignmentId":assign,"outcome":outcome,"workerId":worker,"workerName":c.worker["name"],"sourceSessionKey":c.key,"actorEngine":c.worker["engine"],"taskTitle":task["title"],"cardKind":if reviewer||!found.is_empty(){"review"}else{"report"},"brief":brief,"blocker":a["blocker"],"needsHelp":a["needsHelp"],"findings":found,"files":files,"callRequestId":c.request}))}),c.now).await?;
+            data["mailId"] = mid.into()
+        }
+        Ok(success(
+            format!("汇报已提交（{outcome}）。请停止并等待主会话后续安排，不要轮询。"),
+            data,
+        ))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strict_reviewer_verdict() {
+        for (a, valid) in [
+            (json!({"verdict":"pass"}), true),
+            (json!({"verdict":"pass","findings":[{}]}), false),
+            (json!({"verdict":"fail","findings":[]}), false),
+            (
+                json!({"verdict":"fail","findings":[{"file":"a","issue":"b","severity":"P1","line":5}]}),
+                true,
+            ),
+            (
+                json!({"verdict":"fail","findings":[{"file":"a","issue":"b","line":-1}]}),
+                false,
+            ),
+        ] {
+            assert_eq!(verdict(&a, &findings(&a)), valid)
+        }
+    }
+}

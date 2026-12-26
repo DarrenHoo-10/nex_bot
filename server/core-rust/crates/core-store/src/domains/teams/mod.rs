@@ -327,11 +327,19 @@ impl PgWrite {
             fail(error)
         } else {
             match cmd {
+                "task" => self.team_task_details(&c).await?,
+                "ask" | "note" | "escalate" => self.team_worker_message(&c).await?,
+                "inbox" | "pull" | "pull-ack" => self.team_inbox(&c).await?,
+                "send" | "reply" => self.team_lead_message(&c).await?,
+                "report" => self.team_report(&c).await?,
                 "start" => self.team_start(&c).await?,
                 "devices" | "wake" => self.team_devices(&c).await?,
                 _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
             }
         };
+        if matches!(cmd, "task" | "inbox") && result["ok"] == true {
+            self.team_changed(now).await?;
+        }
         if track {
             if result["data"]["retryable"] == true {
                 exec!(
@@ -351,5 +359,7 @@ impl PgWrite {
 }
 mod dispatch;
 mod effects;
+mod mail;
+mod report;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;

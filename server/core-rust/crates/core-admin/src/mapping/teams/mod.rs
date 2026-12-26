@@ -79,7 +79,7 @@ pub const TABLES: &[Mapping] = &[
             },
             Column {
                 nullable: true,
-                ..Column::new("progress_note", Kind::Text)
+                ..Column::new("progress_note", Kind::Ciphertext)
             },
             Column {
                 nullable: true,
@@ -403,7 +403,7 @@ pub const TABLES: &[Mapping] = &[
             },
             Column {
                 nullable: true,
-                ..Column::new("decision_reason", Kind::Text)
+                ..Column::new("decision_reason", Kind::Ciphertext)
             },
             Column {
                 nullable: true,

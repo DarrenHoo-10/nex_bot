@@ -12,7 +12,12 @@ impl Work {
     }
 }
 impl PgWrite {
-    pub(super) async fn stage(&mut self, cipher: &WorkspaceCipher, op: V, now: i64) -> Result<()> {
+    pub(super) async fn team_stage(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        op: V,
+        now: i64,
+    ) -> Result<()> {
         let key = EffectKey::new(TOPIC, s(&op, "id"), s(&op, "op"), 0)?;
         let payload = cipher.encrypt_json(&op)?;
         if exec!(
@@ -39,7 +44,7 @@ impl PgWrite {
         }
         Ok(())
     }
-    pub(super) async fn mail(
+    pub(super) async fn team_mail(
         &mut self,
         cipher: &WorkspaceCipher,
         run: &str,
@@ -61,7 +66,11 @@ impl PgWrite {
         } else {
             V::String(lead)
         };
-        let req = format!("team:{mid}");
+        let req = if m["mode"] == "steer" {
+            format!("team-steer:{mid}")
+        } else {
+            format!("team:{mid}")
+        };
         exec!(self,"INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,payload_json,status,reply_to,created_at,delivery_request_id)
  SELECT app.current_wid(),$1,$2,coalesce(max(seq),0)+1,$3,$4,$5,$6,$7,$8,'pending',$9,$10,$11 FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$2",
  &mid,run,s(&m,"sender"),recipient,s(&m,"type"),s(&m,"subject"),cipher.encrypt(s(&m,"body"))?,m.get("payload").map(V::to_string),m["replyTo"].as_str(),now,&req);
@@ -77,7 +86,7 @@ impl PgWrite {
             } else {
                 s(&m, "body")
             };
-            self.stage(cipher,json!({"op":"send","runId":run,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"mode":m["mode"],"payload":m["payload"]}),now).await?
+            self.team_stage(cipher,json!({"op":"send","runId":run,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"receipt":m["receipt"],"mode":m["mode"],"payload":m["payload"]}),now).await?
         }
         Ok(mid)
     }
@@ -196,12 +205,13 @@ impl PgWrite {
         let run = s(&op, "runId");
         let result = match s(&op, "op") {
             "start" => {
-                self.settle_start(cipher, &op, reply, uncertain, now)
+                self.team_settle_start(cipher, &op, reply, uncertain, now)
                     .await?
             }
             "wake" if ok && !uncertain => dispatch::wake_reply(&reply["device"], false),
             "send" => {
-                self.settle_mail(cipher, &op, reply, uncertain, now).await?;
+                self.team_settle_mail(cipher, &op, reply, uncertain, now)
+                    .await?;
                 reply.clone()
             }
             _ => reply.clone(),
@@ -226,7 +236,7 @@ impl PgWrite {
         }
         self.team_changed(now).await
     }
-    async fn settle_start(
+    async fn team_settle_start(
         &mut self,
         cipher: &WorkspaceCipher,
         op: &V,
@@ -257,7 +267,7 @@ impl PgWrite {
                 return Err(CoreError::Invalid);
             }
             if cancelled {
-                self.stage(cipher,json!({"op":"stop","id":format!("late:{dispatch}"),"sessionKey":key,"runId":run,"retire":true}),now).await?;
+                self.team_stage(cipher,json!({"op":"stop","id":format!("late:{dispatch}"),"sessionKey":key,"runId":run,"retire":true}),now).await?;
                 return Ok(fail(format!("工人 {name} 在启动期间已被停止")));
             }
             let bound = one!(
@@ -299,7 +309,7 @@ impl PgWrite {
                 now
             );
             let spec = cipher.decrypt(s(&row, "spec"))?;
-            self.mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":spec.as_str(),"payload":{"cardKind":"task","taskTitle":op["title"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
+            self.team_mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":spec.as_str(),"payload":{"cardKind":"task","taskTitle":op["title"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
             let mut data = op["data"].clone();
             data["sessionKey"] = key.into();
             data["cwd"] = cwd.into();
@@ -345,19 +355,19 @@ impl PgWrite {
             } else {
                 reply["error"].as_str().unwrap_or("启动失败")
             };
-            self.notice(cipher, run, &format!("工人 {name} 启动失败：{reason}"), now)
+            self.team_notice(cipher, run, &format!("工人 {name} 启动失败：{reason}"), now)
                 .await?;
         }
         Ok(reply.clone())
     }
-    pub(super) async fn notice(
+    pub(super) async fn team_notice(
         &mut self,
         cipher: &WorkspaceCipher,
         run: &str,
         text: &str,
         now: i64,
     ) -> Result<()> {
-        self.mail(
+        self.team_mail(
             cipher,
             run,
             json!({"type":"notice","subject":text,"body":text,"sender":"nex","recipient":"lead"}),
@@ -366,7 +376,7 @@ impl PgWrite {
         .await?;
         Ok(())
     }
-    async fn settle_mail(
+    async fn team_settle_mail(
         &mut self,
         cipher: &WorkspaceCipher,
         op: &V,
@@ -399,10 +409,10 @@ impl PgWrite {
             now
         );
         if changed == 0 && state == "queued" {
-            self.stage(cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":reply["outboxId"],"requestId":op["id"],"sessionKey":op["sessionKey"]}),now).await?;
+            self.team_stage(cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":reply["outboxId"],"requestId":op["id"],"sessionKey":op["sessionKey"]}),now).await?;
         }
         if changed > 0 && state == "held" && !op["workerId"].is_null() {
-            self.notice(
+            self.team_notice(
                 cipher,
                 s(op, "runId"),
                 if uncertain {

@@ -38,7 +38,8 @@ async fn handle(
     let mut tx = state.store()?.write(ctx, fence).await?;
     let mut result = tx.team_call(call, facts, &cipher).await?;
     tx.commit().await?;
-    if result["uncertain"] == true && matches!(call.command.as_str(), "start" | "wake" | "approve")
+    if result["uncertain"] == true
+        && matches!(call.command.as_str(), "start" | "wake" | "approve" | "send")
     {
         let _ = drain(state, ctx, fence, false).await;
         let mut tx = state.store()?.read(ctx).await?;

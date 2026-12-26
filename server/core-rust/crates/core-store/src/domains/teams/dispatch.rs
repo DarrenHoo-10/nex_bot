@@ -107,7 +107,7 @@ impl PgWrite {
             if target["online"] == true {
                 return Ok(wake_reply(target, true));
             }
-            self.stage(c.cipher,json!({"op":"wake","id":id(),"deviceId":target["id"],"name":target["name"],"receipt":c.receipt()}),c.now).await?;
+            self.team_stage(c.cipher,json!({"op":"wake","id":id(),"deviceId":target["id"],"name":target["name"],"receipt":c.receipt()}),c.now).await?;
             return Ok(unknown(&c.request));
         }
         let mut devices = Vec::new();
@@ -159,7 +159,7 @@ impl PgWrite {
         }
         Ok(success(lines.join("\n"), json!({"devices":devices})))
     }
-    pub(super) async fn reserve_worker(
+    pub(super) async fn team_reserve_worker(
         &mut self,
         run: &str,
         spec: &V,
@@ -347,7 +347,7 @@ impl PgWrite {
         let spec = compact(
             json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":a["model"],"effort":a["effort"],"role":a["role"],"account":a["account"],"goal":a["goal"],"brief":a["brief"]}),
         );
-        let (worker, name) = self.reserve_worker(&run, &spec, &title, c.now).await?;
+        let (worker, name) = self.team_reserve_worker(&run, &spec, &title, c.now).await?;
         let task = id();
         exec!(
             self,
@@ -372,7 +372,7 @@ impl PgWrite {
             r["deviceId"] = device.into();
             r["role"] = "审查".into();
             let (reviewer, _) = self
-                .reserve_worker(&run, &r, &format!("审查 · {title}"), c.now)
+                .team_reserve_worker(&run, &r, &format!("审查 · {title}"), c.now)
                 .await?;
             exec!(
                 self,
@@ -420,13 +420,13 @@ impl PgWrite {
                 data,
             ));
         }
-        self.launch(c.cipher,&worker,&task,json!({"data":data,"receipt":c.receipt(),"wake":d["status"]=="sleeping","native":c.call.native}),c.now).await?;
+        self.team_launch(c.cipher,&worker,&task,json!({"data":data,"receipt":c.receipt(),"wake":d["status"]=="sleeping","native":c.call.native}),c.now).await?;
         let mut res = unknown(&c.request);
         data["status"] = "unknown".into();
         res["data"] = data;
         Ok(res)
     }
-    pub(super) async fn launch(
+    pub(super) async fn team_launch(
         &mut self,
         cipher: &WorkspaceCipher,
         worker: &str,
@@ -465,7 +465,7 @@ impl PgWrite {
         op["spec"] = parse(&record, "launch_json");
         op["workerName"] = record["name"].clone();
         op["title"] = record["title"].clone();
-        self.stage(cipher, op, now).await
+        self.team_stage(cipher, op, now).await
     }
 }
 #[cfg(test)]
