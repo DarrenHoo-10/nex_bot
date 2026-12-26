@@ -59,6 +59,9 @@ impl Groups {
             // Follow only executions and their delegated work, never back
             // from a group to the owner's initiating conversation.
             let mut origins = Vec::new();
+            if tables.contains("group_conversations") {
+                origins.push("SELECT t.id,c.group_id FROM group_conversations c JOIN tasks t ON t.conversation_id=c.conversation_id");
+            }
             if tables.contains("group_task_origins") {
                 origins.push("SELECT task_id,group_id FROM group_task_origins WHERE execution=1");
             }
@@ -166,15 +169,10 @@ impl<'a> Sources<'a> {
             Option<String>,
             Option<String>,
         );
-        let rows:Vec<Evidence>=sqlx::query_as(
-          "SELECT m.id,m.task_id,m.deleted_ms IS NOT NULL,
-           m.content IN ('[已遗忘]','[已替换]') OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id),
-           i.id,CASE WHEN m.role IN ('user','peer') THEN m.content END
-           FROM app.message m JOIN app.conversations c ON c.id=$1 AND c.bot_id=m.bot_id
-           LEFT JOIN app.conversation_inputs i ON i.conversation_id=c.id AND m.source_key='agent-input:'||i.bot_id||':'||i.client_message_id
-           WHERE m.conversation_id=c.id OR (m.conversation_id IS NULL AND
-             (i.id IS NOT NULL OR EXISTS(SELECT FROM app.tasks t WHERE t.id=m.task_id AND t.conversation_id=c.id)))")
-            .bind(conv).fetch_all(&mut *conn).await?;
+        let rows: Vec<Evidence> = sqlx::query_as(include_str!("evidence.sql"))
+            .bind(conv)
+            .fetch_all(&mut *conn)
+            .await?;
         for (id, task, deleted, masked, input, body) in rows {
             if let Some(body) = body {
                 p.notices
@@ -314,6 +312,62 @@ impl<'a> Sources<'a> {
         }
         Ok(())
     }
+}
+
+// A verified copy must still compare equal on an interrupted import. Stage
+// only a cursor, never message bodies. Descendant tasks have no group binding.
+pub(super) async fn restart_group(conn: &mut PgConnection, conv: &str) -> Result<()> {
+    use core_domain::domains::groups::{defaults, rules};
+    let row: Option<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT g.id,g.rules,coalesce((SELECT rules FROM app.group_defaults WHERE id=1),'{}'),
+                greatest(0,m.external_join)
+         FROM app.group_conversations c JOIN app.native_groups g ON g.id=c.group_id
+         JOIN app.group_members m ON m.group_id=c.group_id AND m.bot_id=c.bot_id
+         WHERE c.conversation_id=$1",
+    )
+    .bind(conv)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((group, overrides, base, joined)) = row else {
+        return Ok(());
+    };
+    let decode = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| Error::Invalid);
+    let base = rules(Some(&decode(&base)?), &defaults()).map_err(|_| Error::Invalid)?;
+    let limit = rules(Some(&decode(&overrides)?), &base).map_err(|_| Error::Invalid)?["history"]
+        .as_i64()
+        .ok_or(Error::Invalid)?;
+    let floor: i64 = sqlx::query_scalar(
+        "SELECT greatest($2::bigint,min(seq)-1) FROM (
+            SELECT seq FROM app.group_messages WHERE group_id=$1 AND deleted_at IS NULL AND seq>$2
+            ORDER BY seq DESC LIMIT $3) recent",
+    )
+    .bind(&group)
+    .bind(joined)
+    .bind(limit)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO app.chat_group_restart(wid,conversation_id,group_id,through_seq)
+             VALUES(app.current_wid(),$1,$2,$3) ON CONFLICT DO NOTHING",
+    )
+    .bind(conv)
+    .bind(&group)
+    .bind(floor)
+    .execute(&mut *conn)
+    .await?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT group_id=$2 AND through_seq=$3 FROM app.chat_group_restart
+            WHERE conversation_id=$1",
+    )
+    .bind(conv)
+    .bind(group)
+    .bind(floor)
+    .fetch_one(conn)
+    .await?;
+    if !valid {
+        return Err(Error::Integrity);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

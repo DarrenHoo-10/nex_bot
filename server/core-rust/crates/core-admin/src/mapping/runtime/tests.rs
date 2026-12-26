@@ -72,6 +72,8 @@ async fn legacy_tables_and_handover_cut_resume_in_one_batch() {
         plan.seal=true;
         let replay=plan.run(&db.import,&files,|_|true).await.unwrap();
         assert_eq!(replay.inserted,0);
+        let workspace:String=sqlx::query_scalar("SELECT workspace_id FROM app.bots WHERE id='b'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(workspace,"personal");
         let row:(i64,String,String,i64)=sqlx::query_as("SELECT first_kept,summary_id,(SELECT result_summary FROM app.tasks),(SELECT count(*) FROM app.audit_records) FROM app.session_checkpoint").fetch_one(&db.admin).await.unwrap();
         assert_eq!(row,(2,"h".into(),"done".into(),1));
         let generated:(i64,i64)=sqlx::query_as("SELECT p.history_through,(e.payload->>'history_through')::bigint FROM app.runtime_handover_proof p
@@ -168,3 +170,5 @@ async fn legacy_deletion_forgotten_tasks_and_group_cleanup_do_not_restore_privat
 }
 
 mod recheck;
+
+mod scale;

@@ -104,6 +104,9 @@ impl PgWrite {
              UNION ALL SELECT conversation_id FROM app.tasks WHERE id=ANY($1)
              UNION ALL SELECT conversation_id FROM app.session_event WHERE source_ref=ANY($2)
              UNION ALL SELECT conversation_id FROM app.message WHERE id=ANY($3)
+             UNION ALL SELECT a.conversation_id FROM app.message m
+               JOIN app.assistant_conversations a ON a.bot_id=m.bot_id
+               WHERE m.id=ANY($3) AND m.conversation_id IS NULL AND m.task_id IS NULL
              UNION ALL SELECT conversation_id FROM app.chat_provenance WHERE task_id=ANY($1))
            SELECT ARRAY(SELECT id FROM app.conversations WHERE id IN (SELECT conversation_id FROM affected)
                ORDER BY id FOR UPDATE)",&tasks,&refs,&ids,closed);

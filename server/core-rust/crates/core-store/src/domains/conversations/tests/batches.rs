@@ -192,10 +192,16 @@ async fn single_deletion_with_large_copy_graph_and_concurrent_repeat() {
 }
 
 fn assert_indexed_events(plan: &Value) {
-    if plan["Relation Name"] == "session_event"
-        && plan["Actual Loops"].as_f64().unwrap_or_default() > 0.0
+    if matches!(
+        plan["Relation Name"].as_str(),
+        Some("session_event" | "chat_provenance")
+    ) && plan["Actual Loops"].as_f64().unwrap_or_default() > 0.0
     {
-        assert_ne!(plan["Node Type"], "Seq Scan", "session_event was scanned");
+        assert_ne!(
+            plan["Node Type"], "Seq Scan",
+            "{} was scanned",
+            plan["Relation Name"]
+        );
         let read = plan["Actual Rows"].as_f64().unwrap_or_default()
             + plan["Rows Removed by Filter"].as_f64().unwrap_or_default();
         assert!(read < 50.0, "unbounded session lookup {read}");
@@ -214,6 +220,11 @@ async fn ten_thousand_events_withdraw_one_using_indexes() {
         let first=send(&store,&c,&f,submission("origin","SECRET",None)).await.unwrap();
         let conv=&first.conversation_id;
         let mid=&first.message_id;
+        let task=first.task_id.as_ref().unwrap();
+        // Include a full provenance table so the plan checks the task lookup,
+        // not just the source reference. Only the first event belongs to task.
+        db.seed(&store,&c,&f,&format!("INSERT INTO app.tasks(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,status,created_at,deadline_at,ended_at)
+            VALUES(app.current_wid(),'retained','personal','fixture','b','{conv}','succeeded',100,102,101)")).await;
         for n in 0..100{
             if n%5==0 {store.renew(&c,&f).await.unwrap();}
             if n==10 || n==50 {
@@ -231,6 +242,9 @@ async fn ten_thousand_events_withdraw_one_using_indexes() {
               FROM generate_series({start},{end}) i;
               INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids)
                 SELECT app.current_wid(),'{conv}',i,'e'||i,'mock','{{}}' FROM generate_series({start},{end}) i;
+              INSERT INTO app.chat_provenance(wid,conversation_id,event_id,task_id)
+                SELECT app.current_wid(),'{conv}','e'||i,CASE WHEN i=1 THEN '{task}' ELSE 'retained' END
+                FROM generate_series({start},{end}) i;
             "#,end=start+99)).await;
         }
         db.seed(&store,&c,&f,"UPDATE app.session_branch SET head_id='e10000'").await;
@@ -259,6 +273,7 @@ async fn ten_thousand_events_withdraw_one_using_indexes() {
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(state,(9999,2,2));
         assert!(indexes.iter().any(|i|matches!(*i,"chat_source_ref"|"session_origin")));
+        assert!(indexes.contains(&"chat_evidence"));
         assert_indexed_events(root);
     }).await;
 }
@@ -299,5 +314,190 @@ async fn many_unowned_events_are_hidden_while_another_turn_is_accepted() {
             count(*) FILTER(WHERE payload::text LIKE '%FRESH%'),(SELECT count(*) FROM app.chat_erase_batch) FROM app.session_event")
            .fetch_one(&db.admin).await.unwrap();
         assert_eq!(state,(0,1,0));
+    }).await;
+}
+
+#[tokio::test]
+async fn twenty_thousand_events_allow_single_deletion_topic_removal_and_forgetting_all_bot_messages()
+ {
+    isolated(|db| async move {
+        let (store, c, f) = setup(&db).await;
+        let first=send(&store,&c,&f,submission("one","WITHDRAWN-FIRST",Some("new"))).await.unwrap();
+        let conv=&first.conversation_id;
+        db.seed(&store,&c,&f,&format!("UPDATE app.tasks SET status='succeeded',ended_at=created_at+1;
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id)
+            VALUES(app.current_wid(),'rest','personal','b','fixture',2,'assistant','message','WITHDRAWN','rest',5,'{conv}');
+            INSERT INTO app.tasks(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,status,created_at,deadline_at,ended_at)
+              VALUES(app.current_wid(),'history','personal','fixture','b','{conv}','succeeded',100,102,101);
+            UPDATE app.message SET task_id='history' WHERE id='rest';
+            UPDATE app.inbox SET next_seq=3 WHERE bot_id='b'")).await;
+        // Load exactly 20k events per topic, including SessionStart. Keep
+        // the second topic independent of the one-message withdrawal.
+        let other=send(&store,&c,&f,submission("two","WITHDRAWN-TOPIC",Some("new"))).await.unwrap();
+        for topic in [conv,&other.conversation_id] {
+            for start in (1..20_000).step_by(100) {
+                if start%500==1 {store.renew(&c,&f).await.unwrap();}
+                if matches!(start, 1001|5001|10001) {
+                    for table in ["session_event","chat_provenance","chat_unowned"] {
+                        sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
+                    }
+                }
+                db.seed(&store,&c,&f,&format!(r#"
+                    SET CONSTRAINTS ALL IMMEDIATE;
+                    INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref)
+                    SELECT app.current_wid(),'{topic}',i,'entry-'||i,CASE WHEN i=1 THEN
+                    (SELECT event_id FROM app.session_event WHERE conversation_id='{topic}' AND seq=0) ELSE 'entry-'||(i-1) END,
+                    1,'notice','{{"role":"user","content":[{{"type":"text","text":"WITHDRAWN"}}]}}',i,
+                    CASE WHEN i=1 THEN 'message:{mid}' END
+                    FROM generate_series({start},{end}) i;
+                    INSERT INTO app.chat_provenance(wid,conversation_id,event_id,task_id)
+                    SELECT app.current_wid(),'{topic}','entry-'||i,'history'
+                    FROM generate_series({start},{end}) i WHERE i>1 AND '{topic}'='{conv}'"#,
+                    mid=if topic==conv{&first.message_id}else{&other.message_id},end=(start+99).min(19999))).await;
+            }
+            db.seed(&store,&c,&f,&format!("UPDATE app.session_branch SET head_id='entry-19999' WHERE conversation_id='{topic}';
+                UPDATE app.session_checkpoint SET through=19999,branch_head='entry-19999' WHERE conversation_id='{topic}'")).await;
+        }
+        sqlx::query("ANALYZE app.session_event").execute(&db.admin).await.unwrap();
+        let mut peak=std::time::Duration::ZERO;
+        for action in ["single","topic","forget"] {
+            store.renew(&c,&f).await.unwrap();
+            let before=Instant::now();
+            let mut tx=store.write(&c,&f).await.unwrap();
+            match action {
+                "single"=>tx.revoke_chat("b",std::slice::from_ref(&first.message_id),true,&Local).await.unwrap(),
+                "topic"=>tx.delete_topic("b",&other.conversation_id,&Local).await.unwrap(),
+                _=>{
+                    let all:Vec<String>=sqlx::query_scalar("SELECT id FROM app.chat_visible WHERE bot_id='b' AND content<>'[已遗忘]'")
+                        .fetch_all(tx.connection()).await.unwrap();
+                    assert!(all.contains(&"rest".to_owned()));
+                    tx.revoke_chat("b",&all,false,&Local).await.unwrap()
+                }
+            };
+            tx.commit().await.unwrap();
+            let elapsed=before.elapsed();
+            eprintln!("D07 20000 {action} commit {elapsed:?}");
+            peak=peak.max(elapsed);
+            if action=="single" {
+                let keep:i64=sqlx::query_scalar("SELECT count(*) FROM app.session_event WHERE conversation_id=$1 AND kind='notice'")
+                    .bind(conv).fetch_one(&db.admin).await.unwrap();
+                assert_eq!(keep,19998);
+            }
+            if action=="topic" {
+                let closed:bool=sqlx::query_scalar("SELECT status='deleted' FROM app.conversations WHERE id=$1")
+                    .bind(&other.conversation_id).fetch_one(&db.admin).await.unwrap();
+                assert!(closed);
+            }
+        }
+        let hidden:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.chat_visible WHERE bot_id='b' AND content LIKE 'WITHDRAWN%')
+            AND EXISTS(SELECT FROM app.session_event WHERE kind='redaction' AND jsonb_array_length(payload->'event_ids')=19998)
+            AND EXISTS(SELECT FROM app.chat_erase_batch)").fetch_one(&db.admin).await.unwrap();
+        assert!(hidden);
+        let mut pages=0;
+        loop {
+            if pages%25==0 { store.renew(&c,&f).await.unwrap(); }
+            let before=Instant::now();
+            if !drain(&store,&c,&f).await { break }
+            peak=peak.max(before.elapsed());
+            pages+=1;
+            assert!(pages<700);
+        }
+        let clear:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%WITHDRAWN%')
+            AND NOT EXISTS(SELECT FROM app.message WHERE content LIKE 'WITHDRAWN%')
+            AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)").fetch_one(&db.admin).await.unwrap();
+        eprintln!("D07 20000 purge pages {pages} peak write {peak:?}");
+        assert!(clear && peak<std::time::Duration::from_secs(2));
+    }).await;
+}
+
+#[tokio::test]
+async fn forgetting_ten_thousand_bot_messages_fences_once_then_scrubs_in_pages() {
+    use std::time::Duration;
+    isolated(|db| async move {
+        let (store, c, f) = setup(&db).await;
+        let mut tx = store.write(&c, &f).await.unwrap();
+        let main = tx.main_conversation("b").await.unwrap();
+        let topic = tx.open_conversation("b", "Topic").await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&store, &c, &f, &format!("
+          INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+            VALUES(app.current_wid(),'{topic}','b','private','{{}}',1);
+          UPDATE app.inbox SET next_seq=10001 WHERE bot_id='b';
+          INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id,next_seq)
+            VALUES(app.current_wid(),'foreign','another','personal',2);
+          INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms)
+            VALUES(app.current_wid(),'other','personal','foreign','another',1,'user','message','UNRELATED','other',1);
+        ")).await;
+
+        // 5,000 legacy inbox messages, plus 2,500 task-backed pairs in a topic.
+        for start in (1..=10000).step_by(100) {
+            if start % 500 == 1 { store.renew(&c, &f).await.unwrap(); }
+            db.seed(&store,&c,&f,&format!("
+              INSERT INTO app.tasks(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,status,objective,created_at,deadline_at,ended_at)
+                SELECT app.current_wid(),'task-'||i,'personal','fixture','b','{topic}','succeeded','OLD',i,i+2,i+1
+                FROM generate_series({start},{end}) i WHERE i>5000 AND i%2=1;
+              INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id,task_id)
+                SELECT app.current_wid(),'old-'||i,'personal','b','fixture',i,
+                  CASE WHEN i%2=1 THEN 'user' ELSE 'assistant' END,'message','OLD-'||i,'src-'||i,i,
+                  CASE WHEN i>5000 THEN '{topic}' END,
+                  CASE WHEN i>5000 THEN 'task-'||(i-1+i%2) END
+                FROM generate_series({start},{end}) i;",end=start+99)).await;
+        }
+        for table in ["tasks","message"] {
+            sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
+        }
+        store.renew(&c,&f).await.unwrap();
+        let start = Instant::now();
+        let mut tx = store.write(&c,&f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let all: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM app.chat_visible WHERE bot_id='b' AND content<>'[已遗忘]'"
+        ).fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(all.len(), 10000);
+        tx.revoke_chat("b",&all,false,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let foreground = start.elapsed();
+        eprintln!("D07 10000 messages forget commit {foreground:?}");
+        assert!(foreground < Duration::from_secs(2));
+        let queue:(i64,i64,i64,i32)=sqlx::query_as(
+            "SELECT count(*) FILTER(WHERE kind='message'),count(*) FILTER(WHERE kind='task'),
+                    sum(cardinality(ids)) FILTER(WHERE kind='message'),max(cardinality(ids))
+             FROM app.chat_erase_batch WHERE NOT hard"
+        ).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(queue,(157,40,10000,64));
+        let fenced: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM app.chat_visible WHERE bot_id='b' AND content LIKE 'OLD-%')
+                AND (SELECT count(*) FROM app.message WHERE content LIKE 'OLD-%')=10000
+                AND (SELECT count(*) FROM app.message_deletion_jobs WHERE completed_at IS NULL)=1
+                AND (SELECT count(*) FROM app.memory_forgotten_tasks)=2500
+                AND (SELECT count(*) FROM app.session_checkpoint WHERE conversation_id IN ($1,$2) AND privacy_epoch>0)=2"
+        ).bind(&main).bind(&topic).fetch_one(&db.admin).await.unwrap();
+        assert!(fenced);
+
+        let mut peak = Duration::ZERO;
+        for page in 1..=queue.0+queue.1 {
+            if page%20==1 {store.renew(&c,&f).await.unwrap();}
+            let started = Instant::now();
+            assert!(drain(&store,&c,&f).await);
+            peak=peak.max(started.elapsed());
+            if page==1 {
+                let left:i64=sqlx::query_scalar("SELECT count(*) FROM app.message WHERE content LIKE 'OLD-%'")
+                    .fetch_one(&db.admin).await.unwrap();
+                assert_eq!(left,10000-64);
+                let fresh=send(&store,&c,&f,submission("after","NEW",None)).await.unwrap();
+                assert_eq!(fresh.conversation_id,main);
+            }
+        }
+        eprintln!("D07 10000 messages pages={} peak cleanup {peak:?}",queue.0+queue.1);
+        assert!(peak < Duration::from_secs(2));
+        let complete:bool=sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM app.chat_erase_batch)
+             AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)
+             AND (SELECT count(*) FROM app.message WHERE bot_id='b' AND content='[已遗忘]' AND deleted_ms IS NULL)=10000
+             AND NOT EXISTS(SELECT FROM app.tasks WHERE objective='OLD')
+             AND EXISTS(SELECT FROM app.chat_visible WHERE bot_id='b' AND content='NEW')
+             AND EXISTS(SELECT FROM app.chat_visible WHERE bot_id='foreign' AND content='UNRELATED')"
+        ).fetch_one(&db.admin).await.unwrap();
+        assert!(complete);
     }).await;
 }
