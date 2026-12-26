@@ -197,11 +197,14 @@ impl Sandbox {
     }
 }
 
+type ReceiptKey = (Uuid, u64, Step, Option<String>);
+type AppliedStep = (BTreeSet<Domain>, Option<String>);
+
 struct Node {
     root: PathBuf,
     supervisor_sha256: String,
     drills: Vec<Drill>,
-    applied: BTreeMap<(Uuid, u64, Step, Option<String>), (BTreeSet<Domain>, Option<String>)>,
+    applied: BTreeMap<ReceiptKey, AppliedStep>,
     accounts: BTreeSet<Uuid>,
     node_primary: bool,
     node_public: bool,
@@ -246,7 +249,7 @@ impl Node {
             held: false,
         }
     }
-    fn receipt_key(s: &State) -> (Uuid, u64, Step, Option<String>) {
+    fn receipt_key(s: &State) -> ReceiptKey {
         let policy = (s.next == Step::ResumeDomain).then(|| s.policy.clone()).flatten();
         (s.cut_id, s.epoch(), s.next, policy)
     }

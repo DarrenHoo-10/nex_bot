@@ -80,7 +80,10 @@ fn is_root() -> bool {
 }
 
 #[cfg(unix)]
-fn lookup_user(name: &str) -> Result<(u32, u32)> {
+type UnixOwner = (u32, u32);
+
+#[cfg(unix)]
+fn lookup_user(name: &str) -> Result<UnixOwner> {
     let user = nix::unistd::User::from_name(name)
         .map_err(|_| Failure::Permission)?
         .ok_or(Failure::Permission)?;
@@ -93,7 +96,7 @@ fn lookup_user(name: &str) -> Result<(u32, u32)> {
 }
 
 #[cfg(unix)]
-fn resolve_owners(dirs: &ProtectionDirs) -> Result<Option<((u32, u32), (u32, u32))>> {
+fn resolve_owners(dirs: &ProtectionDirs) -> Result<Option<(UnixOwner, UnixOwner)>> {
     if !is_root() {
         return Ok(None);
     }
@@ -116,7 +119,7 @@ fn verify_dir_owner(dir: &Path, uid: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn hand_over(dir: &Path, path: &Path, owner: (u32, u32)) -> Result<()> {
+fn hand_over(dir: &Path, path: &Path, owner: UnixOwner) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
     let file = OpenOptions::new()
         .read(true)
