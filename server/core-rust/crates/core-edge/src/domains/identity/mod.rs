@@ -90,7 +90,8 @@ pub struct Gateway {
     #[cfg(test)]
     fault: std::sync::atomic::AtomicU8,
     checking: Flights<Result<()>>,
-    callbacks: Flights<(bool, bool)>,
+    callbacks: Flights<Result<(bool, bool)>>,
+    exchanged: Mutex<HashMap<String, login::Exchanged>>,
     store: PgStore,
     ctx: WorkspaceContext,
     network: Network,
@@ -139,6 +140,7 @@ impl Gateway {
             bindings,
             checking: Mutex::default(),
             callbacks: Mutex::default(),
+            exchanged: Mutex::default(),
             checked: Mutex::default(),
             budgets: limits::Budgets::default(),
             choices: Mutex::default(),
@@ -338,10 +340,11 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
     name: "identity.maintenance",
     owner: http::jobs::Owner::Edge,
     schedule: http::jobs::Schedule::Every(std::time::Duration::from_secs(1)),
-    stop: http::jobs::Stop::Cancel,
+    stop: http::jobs::Stop::Drain(std::time::Duration::from_secs(12)),
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Arc<Gateway>>()?;
+            g.exchanged.lock().await.retain(|_, e| e.expires > now());
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
             let next = tx
                 .maintain_identity(matches!(&run.phase, http::jobs::Phase::Recover))

@@ -8,6 +8,27 @@ use core_wire::domains::identity::Choice;
 use provider::{APPLE, CHOICE, EXCHANGE, PASSWORD, SMS, SMS_LOGIN, Verified, word};
 use url::Url;
 
+// A successful one-time code exchange may outlive a contended local write.
+// Keep only an encrypted, challenge-bound result until a callback or poll
+// stores it. The provider call is never part of the retry.
+#[derive(Clone)]
+pub(super) struct Exchanged {
+    pub(super) expires: i64,
+    effect: String,
+    version: i64,
+    secret: String,
+}
+fn transient(e: &CoreError) -> bool {
+    matches!(
+        e,
+        CoreError::Busy | CoreError::StaleFence | CoreError::Timeout
+    )
+}
+enum Source {
+    New(Option<String>),
+    Browser(String),
+}
+
 fn pin(data: &Value) -> Result<&str> {
     data["code"]
         .as_str()
@@ -67,7 +88,7 @@ impl Gateway {
         &self,
         kind: &str,
         secret: Challenge,
-        state: Option<String>,
+        source: Source,
         lifetime: i64,
         ip: Option<IpAddr>,
         call: &Call,
@@ -79,13 +100,21 @@ impl Gateway {
             step: Uuid::new_v4().to_string(),
             kind: kind.into(),
             binding: hash(&binding),
-            state,
+            state: match &source {
+                Source::New(state) => state.clone(),
+                Source::Browser(_) => None,
+            },
             expires: now() + lifetime,
             secret,
             attempts: 0,
             version: 1,
         };
         let mut tx = self.write(call).await?;
+        if let Source::Browser(id) = source {
+            tx.lock_owner().await?;
+            tx.close_login(&id).await?;
+            tx.consume_login(&id).await?;
+        }
         tx.open_login(&p, &self.vault, &hash(&limits::ip_key(ip)))
             .await?;
         tx.commit().await?;
@@ -164,7 +193,14 @@ impl Gateway {
                     .append_pair("code_challenge_method", "S256")
                     .append_pair("redirect_uri", &redirect);
                 let info = self
-                    .open("browser", secret, Some(hash(&state)), 600_000, ip, call)
+                    .open(
+                        "browser",
+                        secret,
+                        Source::New(Some(hash(&state))),
+                        600_000,
+                        ip,
+                        call,
+                    )
                     .await?;
                 json!({"transactionId":info["transactionId"],"bindingToken":info["bindingToken"],"expiresAt":info["expiresAt"],"authorizeUrl":url.as_str(),"pollIntervalSeconds":2})
             }
@@ -176,7 +212,14 @@ impl Gateway {
                 secret.account = "apple".into();
                 secret.apple_nonce = Some(nonce.clone());
                 let mut info = self
-                    .open("apple_id_token", secret, None, 600_000, ip, call)
+                    .open(
+                        "apple_id_token",
+                        secret,
+                        Source::New(None),
+                        600_000,
+                        ip,
+                        call,
+                    )
                     .await?;
                 info["nonce"] = json!(nonce);
                 info
@@ -194,7 +237,7 @@ impl Gateway {
                 // Reserve a slot before spending SMS quota. No SQL
                 // transaction spans the provider request.
                 let mut info = self
-                    .open("sms_otp", secret, None, 600_000, ip, call)
+                    .open("sms_otp", secret, Source::New(None), 600_000, ip, call)
                     .await?;
                 let id = info["transactionId"].as_str().ok_or(CoreError::Internal)?;
                 let sent = match self
@@ -218,7 +261,7 @@ impl Gateway {
             }
             _ => {
                 secret.account = text(&data["account"], 254)?.into();
-                self.open("password", secret, None, 300_000, ip, call)
+                self.open("password", secret, Source::New(None), 300_000, ip, call)
                     .await?
             }
         };
@@ -245,8 +288,13 @@ impl Gateway {
         p.secret.nonce = token()?;
         p.secret.verifier = None;
         p.secret.upstream = None;
+        let source = if p.kind == "browser" {
+            Source::Browser(p.id)
+        } else {
+            Source::New(None)
+        };
         let mut info = self
-            .open("account_choice", p.secret, None, duration, ip, call)
+            .open("account_choice", p.secret, source, duration, ip, call)
             .await?;
         info["status"] = json!("choose_account");
         info["provider"] = json!(c.provider);
@@ -263,7 +311,6 @@ impl Gateway {
         let claim = match route {
             SMS_LOGIN => Some((p, 5)),
             CHOICE => Some((p, i64::MAX)),
-            EXCHANGE => Some((p, 1)),
             _ => None,
         };
         let mut acquired = None;
@@ -276,7 +323,7 @@ impl Gateway {
                 Ok(v)
             })
             .await;
-        if result.is_err()
+        if result.as_ref().is_err_and(|e| !transient(e))
             && let Some(u) = acquired
         {
             let _ = self.provider.revoke(&u).await;
@@ -292,7 +339,7 @@ impl Gateway {
         call: &Call,
     ) -> Result<Response> {
         let result = self.issue(p, u.clone(), origin, bootstrap, call).await;
-        if result.is_err() {
+        if result.as_ref().is_err_and(|e| !transient(e)) {
             let _ = self.provider.revoke(&u).await;
         }
         result
@@ -341,6 +388,10 @@ impl Gateway {
             let id = Uuid::new_v4().to_string();
             let expires = u.expires_at.min(now() + MONTH);
             let mut tx = self.write(call).await?;
+            tx.lock_owner().await?;
+            if p.kind == "browser" {
+                tx.close_login(&p.id).await?;
+            }
             tx.consume_login(&p.id).await?;
             if linking {
                 tx.link_owner(
@@ -422,7 +473,11 @@ impl Gateway {
                 subject: u.subject,
             };
             let mut tx = self.write(call).await?;
+            tx.lock_owner().await?;
             tx.require_available(target).await?;
+            if p.kind == "browser" {
+                tx.close_login(&p.id).await?;
+            }
             tx.consume_login(&p.id).await?;
             tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
                 .await?;
@@ -454,6 +509,16 @@ impl Gateway {
         let id = text(&data["transactionId"], 100)?;
         let binding = text(&data["bindingToken"], 100)?;
         let poll = path.ends_with("/poll");
+        let _poll = if poll {
+            Some(
+                self.exchange_lock(id)
+                    .await
+                    .try_lock_owned()
+                    .map_err(|_| CoreError::Busy)?,
+            )
+        } else {
+            None
+        };
         let step = if poll {
             None
         } else {
@@ -484,10 +549,12 @@ impl Gateway {
             if p.state.is_none() || p.kind != "browser" {
                 return Err(invalid_challenge());
             }
+            if p.attempts > 0 && p.secret.choice.is_none() && p.secret.upstream.is_none() {
+                self.save_exchange(&mut p, call).await?;
+            }
             if p.secret.choice.is_none() && p.secret.upstream.is_none() {
                 return Ok(reply(202, json!({"status":"pending"})));
             }
-            self.close(id, call).await?;
             let result = async {
                 if let Some(c) = p.secret.choice.take() {
                     return self.offer_choice(p, c, ip, call).await;
@@ -499,6 +566,7 @@ impl Gateway {
                 }
                 let user = match self.provider.status(&s).await {
                     Ok(user) if user.subject == s.subject => user,
+                    Err(e) if transient(&e) => return Err(e),
                     other => {
                         let _ = self.provider.revoke(&s).await;
                         return Err(other.err().unwrap_or(CoreError::Busy));
@@ -511,6 +579,7 @@ impl Gateway {
             }
             .await;
             return match result {
+                Err(e) if transient(&e) => Err(e),
                 Err(e) => Err(self.terminal(id, e, false, call).await?),
                 ok => ok,
             };
@@ -582,7 +651,9 @@ impl Gateway {
                     )))
             && let Err(e) = self.close(id, call).await
         {
-            if let Ok(Verified::Session(u)) = &result {
+            if !transient(&e)
+                && let Ok(Verified::Session(u)) = &result
+            {
                 let _ = self.provider.revoke(u).await;
             }
             return Err(e);
@@ -609,6 +680,9 @@ impl Gateway {
         callback: bool,
         call: &Call,
     ) -> Result<CoreError> {
+        if transient(&failure) {
+            return Ok(failure);
+        }
         let (status, message) = match failure {
             CoreError::Identity {
                 status, message, ..
@@ -625,9 +699,7 @@ impl Gateway {
             _ => (400, "登录未能完成，请重试".into()),
         };
         let mut tx = self.write(call).await?;
-        if callback {
-            tx.close_login(id).await?;
-        }
+        tx.close_login(id).await?;
         tx.terminal_login(id, status, &message).await?;
         tx.commit().await?;
         Ok(CoreError::Identity {
@@ -646,20 +718,59 @@ impl Gateway {
         if p.secret.choice.is_some() || p.secret.upstream.is_some() {
             return Ok(());
         }
-        if !p.configuration_valid || !word(code, 16, 256) {
+        if p.attempts == 0 && (!p.configuration_valid || !word(code, 16, 256)) {
             self.close(&p.id, call).await?;
             return Err(invalid_challenge());
         }
-        let payload = json!({"code":code,"codeVerifier":p.secret.verifier,"redirectUri":p.secret.redirect_uri});
-        match self.exchange_login(EXCHANGE, &p, &payload, ip, call).await {
-            Ok(Verified::Choice(c)) => p.secret.choice = Some(c),
-            Ok(Verified::Session(u)) => p.secret.upstream = Some(u),
-            Err(e) => {
-                return Err(self.terminal(&p.id, e, true, call).await?);
+        if p.attempts == 0 {
+            let payload = json!({"code":code,"codeVerifier":p.secret.verifier,"redirectUri":p.secret.redirect_uri});
+            let (effect, result) = match self
+                .send_interactive(
+                    EXCHANGE,
+                    &p.id,
+                    call,
+                    Some((&p, 1)),
+                    self.provider.login(EXCHANGE, &payload, ip),
+                )
+                .await
+            {
+                Ok(verified) => verified,
+                Err(e) => return Err(self.terminal(&p.id, e, true, call).await?),
+            };
+            match result {
+                Verified::Choice(c) => p.secret.choice = Some(c),
+                Verified::Session(u) => p.secret.upstream = Some(u),
             }
+            let secret = self.vault.seal(&p.secret)?;
+            self.exchanged.lock().await.insert(
+                p.id.clone(),
+                Exchanged {
+                    expires: p.expires,
+                    effect,
+                    version: p.version,
+                    secret,
+                },
+            );
+            p.version += 1;
         }
+        self.save_exchange(&mut p, call).await
+    }
+    async fn save_exchange(&self, p: &mut PendingLogin, call: &Call) -> Result<()> {
+        let saved = self
+            .exchanged
+            .lock()
+            .await
+            .get(&p.id)
+            .cloned()
+            .ok_or(CoreError::Busy)?;
+        if p.version != saved.version + 1 || saved.expires <= now() {
+            return Err(CoreError::Busy);
+        }
+        p.secret = self.vault.open(&saved.secret)?;
+        p.version = saved.version;
         let result = async {
             let mut tx = self.write(call).await?;
+            tx.lock_owner().await?;
             if let Some(u) = &p.secret.upstream {
                 match tx
                     .session_owner(&self.provider.base, &u.subject, self.network.primary)
@@ -670,11 +781,17 @@ impl Gateway {
                     Err(e) => return Err(e),
                 }
             }
-            tx.hold_login(&p, &self.vault).await?;
+            tx.hold_login(p, &self.vault).await?;
+            tx.confirm_browser_exchange(&saved.effect, &p.id, EXCHANGE)
+                .await?;
             tx.commit().await?;
             Ok(())
         }
         .await;
+        if result.as_ref().is_err_and(transient) {
+            return result;
+        }
+        self.exchanged.lock().await.remove(&p.id);
         if let Err(e) = result {
             if let Some(u) = &p.secret.upstream {
                 let _ = self.provider.revoke(u).await;
@@ -699,24 +816,32 @@ impl Gateway {
             let active = flight(&self.callbacks, &key).await;
             let result = active
                 .get_or_init(|| async {
-                    let Ok(mut read) = self.read().await else {
-                        return (false, false);
-                    };
-                    let Ok(p) = read
+                    let mut read = self.read().await?;
+                    let p = match read
                         .pending_login(None, Some(&key), &self.vault, None)
                         .await
-                    else {
-                        return (false, false);
+                    {
+                        Ok(p) => p,
+                        Err(e) if transient(&e) => return Err(e),
+                        Err(_) => return Ok((false, false)),
                     };
                     drop(read);
+                    let _guard = self
+                        .exchange_lock(&p.id)
+                        .await
+                        .try_lock_owned()
+                        .map_err(|_| CoreError::Busy)?;
                     let app = p.secret.app_return;
                     let code = get("code")
                         .filter(|_| get("error").is_none())
                         .unwrap_or_default();
-                    (self.redeem(p, &code, ip, call).await.is_ok(), app)
+                    match self.redeem(p, &code, ip, call).await {
+                        Err(e) if transient(&e) => Err(e),
+                        result => Ok((result.is_ok(), app)),
+                    }
                 })
                 .await;
-            (ok, app) = *result;
+            (ok, app) = result.clone()?;
         }
         let (title, note) = if binding {
             ("返回 NexBot", "请回到账号设置查看授权结果。")
