@@ -22,9 +22,13 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 mod auth;
+mod resolution;
+pub use resolution::{DeletionChecks, DeletionReceipt, DeletionVerifier};
+mod directory;
+pub use directory::DeviceDirectory;
 mod security;
 pub(crate) use security::LocalJson;
-pub use security::Security;
+pub use security::{Security, serve_public};
 mod protection;
 mod provider;
 pub use protection::ProtectionLog;
@@ -86,11 +90,13 @@ pub struct Gateway {
     #[cfg(test)]
     fault: std::sync::atomic::AtomicU8,
     checking: Flights<Result<()>>,
-    callbacks: Flights<(bool, bool)>,
+    callbacks: Flights<Result<(bool, bool)>>,
+    exchanged: Mutex<HashMap<String, login::Exchanged>>,
     store: PgStore,
     ctx: WorkspaceContext,
     network: Network,
     provider: ProviderClient,
+    phone_enabled: bool,
     vault: Vault,
     core_id: String,
     origin: String,
@@ -113,6 +119,7 @@ impl Gateway {
         let (core_id, origin) = public;
         let url = url::Url::parse(origin).map_err(|_| CoreError::Invalid)?;
         if !matches!(ctx.principal(), core_domain::access::Principal::Job(_))
+            || !bindings.protection.is_edge_writer(ctx.wid())
             || core_id.is_empty()
             || url.origin().ascii_serialization() != origin
             || !matches!(url.scheme(), "https" | "http")
@@ -128,6 +135,7 @@ impl Gateway {
             ctx,
             network,
             provider,
+            phone_enabled: std::env::var("NEXBOT_ENABLE_PHONE_LOGIN").as_deref() == Ok("1"),
             vault,
             core_id: core_id.into(),
             origin: origin.into(),
@@ -135,6 +143,7 @@ impl Gateway {
             bindings,
             checking: Mutex::default(),
             callbacks: Mutex::default(),
+            exchanged: Mutex::default(),
             checked: Mutex::default(),
             budgets: limits::Budgets::default(),
             choices: Mutex::default(),
@@ -191,31 +200,70 @@ impl Gateway {
         }
         Ok(config)
     }
-    // The edge principal has no privileges on business outboxes. Mark the
-    // operation sending before I/O. A cancelled future is recovered as unknown.
     async fn external<T>(
         &self,
         kind: &str,
         reference: &str,
         call: &Call,
+        claim: Option<(&PendingLogin, i64)>,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        let (id, value) = self
+            .send_interactive(kind, reference, call, claim, work)
+            .await?;
+        // A provider acknowledgement is an audit record only. It is never
+        // consulted to skip business processing on a later login.
+        let mut tx = self.write(call).await?;
+        tx.finish_identity_effect(&id, "done").await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+    async fn send_interactive<T>(
+        &self,
+        kind: &str,
+        reference: &str,
+        call: &Call,
+        claim: Option<(&PendingLogin, i64)>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<(String, T)> {
         let id = Uuid::new_v4().to_string();
         let mut tx = self.write(call).await?;
-        tx.start_identity_effect(&id, kind, reference).await?;
-        tx.commit().await?;
-        let result = work.await;
-        let state = match &result {
-            Ok(_) => "done",
-            Err(CoreError::Identity {
+        if let Some((p, max)) = claim {
+            tx.claim_login(p, max).await?;
+        }
+        tx.begin_interactive(&id, kind, reference).await?;
+        if let Err(e) = tx.commit().await {
+            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            return Err(e);
+        }
+        if let Err(e) = call.check().and_then(|_| self.fault(14)) {
+            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            return Err(e);
+        }
+        let failure = match work.await {
+            Ok(value) => return Ok((id, value)),
+            Err(e) => e,
+        };
+        if matches!(
+            failure,
+            CoreError::Identity {
+                code: Some("not_dispatched"),
+                ..
+            }
+        ) {
+            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            return Err(provider::unreachable());
+        }
+        let state = match &failure {
+            CoreError::Identity {
                 status: 400..=499, ..
-            }) => "failed",
-            Err(_) => "unknown",
+            } => "failed",
+            _ => "unknown",
         };
         let mut tx = self.write(call).await?;
         tx.finish_identity_effect(&id, state).await?;
         tx.commit().await?;
-        result
+        Err(failure)
     }
 }
 
@@ -238,6 +286,7 @@ pub const ROUTES: &[Route] = &[
     login_route("/api/auth/start"),
     login_route("/api/auth/respond"),
     login_route("/api/auth/poll"),
+    login_route("/api/auth/email/continue"),
     login_route("/api/auth/register"),
     login_route("/api/auth/register/code"),
     login_route("/api/auth/refresh"),
@@ -279,12 +328,16 @@ pub const PROXY_ROUTES: &[Route] = &[
     Route::new("/hooks/github/{monitor}", Timeout::Normal, || {
         any(routes::proxy)
     })
-    .public(),
-    Route::new("/feishu/s/{token}", Timeout::Normal, || any(routes::proxy)).public(),
+    .public()
+    .errors(http::errors::github),
+    Route::new("/feishu/s/{*token}", Timeout::Normal, || any(routes::proxy)).public(),
+    Route::new("/feishu/s/", Timeout::Normal, || any(routes::proxy)).public(),
     Route::new("/api/{*path}", Timeout::Long, || any(routes::proxy)).public(),
 ];
-pub const INTERNAL_ROUTES: &[Route] =
-    &[Route::new(CHECK, Timeout::Normal, || post(auth::check)).authenticate_only()];
+pub const INTERNAL_ROUTES: &[Route] = &[
+    Route::new(CHECK, Timeout::Normal, || post(auth::check)).authenticate_only(),
+    Route::new(DIRECTORY, Timeout::Normal, || post(directory::command)).authenticate_only(),
+];
 pub const PUBLIC_SECURITY: Option<crate::PublicSecurity> = Some(security::layer);
 
 pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
@@ -295,6 +348,7 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Arc<Gateway>>()?;
+            g.exchanged.lock().await.retain(|_, e| e.expires > now());
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
             let next = tx
                 .maintain_identity(matches!(&run.phase, http::jobs::Phase::Recover))
@@ -305,6 +359,18 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 tx.finish_revoke(&id, result).await?;
                 tx.commit().await?;
+            }
+            if let Ok(checks) = run.state.service::<DeletionVerifier>() {
+                let call = Call {
+                    cancel: run.stop.child_token(),
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                };
+                // A failed receipt query never holds up unrelated deliveries.
+                let _ = tokio::time::timeout_at(
+                    call.deadline,
+                    g.check_deletion(checks.0.as_ref(), &call),
+                )
+                .await;
             }
             dispatch_changes(run).await
         })
@@ -335,9 +401,16 @@ impl Gateway {
 }
 async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::Instant>> {
     let g = run.state.service::<Arc<Gateway>>()?;
+    // A legacy backend hosts independent workspaces. A failed probe only
+    // defers its own ordered queue, never the entire Node transport.
+    let mut unavailable = Vec::new();
+    let mut unavailable_legacy = Vec::new();
     for _ in 0..32 {
         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-        let Some(change) = tx.claim_identity_change().await? else {
+        let Some((change, target)) = tx
+            .claim_available_change(&unavailable, &unavailable_legacy)
+            .await?
+        else {
             break;
         };
         tx.commit().await?;
@@ -347,10 +420,26 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
         };
         let result = tokio::time::timeout_at(call.deadline, g.deliver_change(&change, &call)).await;
         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-        if matches!(result, Ok(Ok(()))) {
-            tx.finish_identity_effect(&change.id, "done").await?;
-        } else {
-            tx.retry_change(&change.id).await?;
+        match result.unwrap_or(Err(CoreError::Timeout)) {
+            Ok(()) => tx.finish_identity_effect(&change.id, "done").await?,
+            Err(error) => {
+                let rejection = Rejection::from_error(&error);
+                if rejection.is_none() {
+                    let kinds: &[&str] = match change.kind.as_str() {
+                        "legacy_logout" | "legacy_hold" => {
+                            if let Some(wid) = target {
+                                unavailable_legacy.push(wid);
+                            }
+                            &[]
+                        }
+                        "rotation_log" => &["rotation_log"],
+                        "isolate" | "deleted" => &["isolate", "deleted"],
+                        _ => &["login", "revoked", "rotated", "profile"],
+                    };
+                    unavailable.extend_from_slice(kinds);
+                }
+                tx.retry_change(&change.id, rejection).await?;
+            }
         }
         tx.commit().await?;
     }

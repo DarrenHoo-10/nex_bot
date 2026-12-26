@@ -141,6 +141,9 @@ impl PgWrite {
             .map_err(db_error)?
             .rows_affected();
         if n != 1 {
+            if self.has_live_session(None, Some(&s.id)).await? {
+                return Err(CoreError::Busy);
+            }
             return Err(CoreError::Unauthorized);
         }
         self.flags(internal).await
@@ -220,6 +223,7 @@ impl PgWrite {
         if row.0.is_some() {
             return Ok(());
         }
+        self.discard_refresh(&row.1, row.2 as u64).await?;
         self.block_credential(&row.1, row.2 as u64).await?;
         let sql = "UPDATE control.user_sessions SET revoked_at=$3,version=version+1
                    WHERE wid=$1 AND id=$2";
@@ -232,18 +236,15 @@ impl PgWrite {
             .map_err(db_error)?;
         self.queue_identity("revoked", id).await?;
         if let (Some(reference), Some(cipher)) = (row.3, row.4) {
-            let prev: Upstream = vault.open(&cipher)?;
-            if keep == Some(prev.cookie.as_str()) {
-                sqlx::query("DELETE FROM control.identity_secrets WHERE wid=$1 AND id=$2")
-                    .bind(w)
-                    .bind(reference)
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-            } else {
-                let sql = "INSERT INTO control.identity_revocations(wid,session_id,secret_ref,next_attempt_at,expires_at)
-                           VALUES($1,$2,$3,$4,$5)
-                           ON CONFLICT DO NOTHING";
+            let prev = vault.open::<Upstream>(&cipher);
+            if prev.is_err() {
+                eprintln!("WARN: discarded damaged identity secret during local revocation");
+            }
+            if let Ok(prev) = prev
+                && keep != Some(prev.cookie.as_str())
+            {
+                let sql="INSERT INTO control.identity_revocations(wid,session_id,secret_ref,next_attempt_at,expires_at)
+                   VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING";
                 sqlx::query(sql)
                     .bind(w)
                     .bind(id)
@@ -253,9 +254,28 @@ impl PgWrite {
                     .execute(self.connection())
                     .await
                     .map_err(db_error)?;
+            } else {
+                sqlx::query("DELETE FROM control.identity_secrets WHERE wid=$1 AND id=$2")
+                    .bind(w)
+                    .bind(reference)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
             }
         }
         Ok(())
+    }
+    async fn discard_refresh(&mut self, digest: &str, version: u64) -> Result<()> {
+        let old:Option<String>=sqlx::query_scalar("DELETE FROM control.refresh_receipt WHERE wid=$1 AND previous=$2 RETURNING replacement")
+            .bind(self.context().wid()).bind(digest).fetch_optional(self.connection()).await.map_err(db_error)?;
+        if let Some(next) = old {
+            self.block_credential(&next, version + 1).await?;
+        }
+        Ok(())
+    }
+    pub async fn logout_session_id(&mut self, digest: &str) -> Result<Option<String>> {
+        sqlx::query_scalar("SELECT id FROM control.user_sessions WHERE wid=$1 AND token_hash=$2 AND protocol='native-v1' AND revoked_at IS NULL AND expires_at>$3")
+            .bind(self.context().wid()).bind(digest).bind(now()).fetch_optional(self.connection()).await.map_err(db_error)
     }
     pub async fn sync_name(&mut self, display: Option<&str>, mail: Option<&str>) -> Result<()> {
         let w = self.context().wid();
@@ -414,10 +434,16 @@ impl PgWrite {
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
+        let Some(version) = hashes.iter().map(|(_, v)| *v).max() else {
+            return Err(error(404, "客户端会话不存在"));
+        };
         for (h, v) in hashes {
-            self.block_credential(&h, v as u64).await?
+            self.discard_refresh(&h, v as u64).await?;
+            self.block_credential(&h, v as u64).await?;
         }
-        Ok(())
+        let reference =
+            serde_json::to_string(&(owner.wid, id, version)).map_err(|_| CoreError::Internal)?;
+        self.queue_identity("legacy_logout", &reference).await
     }
 }
 impl<M: Send> PgTx<M> {
@@ -442,23 +468,51 @@ impl PgWrite {
     pub async fn claim_identity_change(
         &mut self,
     ) -> Result<Option<core_domain::domains::identity::Change>> {
-        let sql = "SELECT f.id,f.kind,f.ref,s.version,c.client_instance_hash FROM control.identity_effect f
+        Ok(self
+            .claim_available_change(&[], &[])
+            .await?
+            .map(|(change, _)| change))
+    }
+    pub async fn claim_available_change(
+        &mut self,
+        unavailable: &[&str],
+        unavailable_legacy: &[Uuid],
+    ) -> Result<Option<(core_domain::domains::identity::Change, Option<Uuid>)>> {
+        let sql = "SELECT f.id,f.kind,f.ref,s.version,c.client_instance_hash,f.legacy_target FROM control.identity_effect f
                    LEFT JOIN control.user_sessions s ON f.wid=s.wid AND s.id=f.ref
                    LEFT JOIN control.client_sessions c ON c.wid=s.wid AND c.session_id=s.id
-                   WHERE f.wid=$1 AND f.state='ready' AND f.due_ms<=$2 AND f.kind IN ('legacy_logout','rotation_log','legacy_hold','login','revoked','rotated','deleted','isolate','profile')
-                   ORDER BY f.updated_at, CASE f.kind WHEN 'revoked' THEN 0 WHEN 'isolate' THEN 0 ELSE 1 END,f.id LIMIT 1
+                   WHERE f.wid=$1 AND f.state='ready' AND NOT f.paused AND f.due_ms<=$2 AND f.kind IN ('legacy_logout','rotation_log','legacy_hold','login','revoked','rotated','deleted','isolate','profile')
+                   AND NOT (f.kind = ANY($3::text[]))
+                   AND (f.legacy_target IS NULL OR (
+                     NOT (f.legacy_target=ANY($4::uuid[]))
+                     AND NOT EXISTS (SELECT FROM control.identity_effect older
+                        WHERE older.wid=f.wid AND older.legacy_target=f.legacy_target
+                        AND older.legacy_target IS NOT NULL AND older.state IN ('ready','sending','unknown')
+                        AND older.queue_no<f.queue_no)))
+                   ORDER BY f.queue_no LIMIT 1
                    FOR UPDATE OF f SKIP LOCKED";
-        let row = sqlx::query_as::<_, (String, String, String, Option<i64>, Option<String>)>(sql)
-            .bind(self.context().wid())
-            .bind(now())
-            .fetch_optional(self.connection())
-            .await
-            .map_err(db_error)?;
-        let Some((id, kind, reference, session_version, instance)) = row else {
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                Option<i64>,
+                Option<String>,
+                Option<Uuid>,
+            ),
+        >(sql)
+        .bind(self.context().wid())
+        .bind(now())
+        .bind(unavailable)
+        .bind(unavailable_legacy)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((id, kind, reference, session_version, instance, target)) = row else {
             return Ok(None);
         };
-        let sql =
-            "UPDATE control.identity_effect SET state='sending',updated_at=$3,attempts=attempts+1
+        let sql = "UPDATE control.identity_effect SET state='sending',updated_at=$3
                    WHERE wid=$1 AND id=$2";
         sqlx::query(sql)
             .bind(self.context().wid())
@@ -467,13 +521,35 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        Ok(Some(core_domain::domains::identity::Change {
-            id,
-            kind,
-            reference,
-            session_version,
-            instance,
-        }))
+        // Rotation effect keys include the preceding version for deduplication.
+        // Session IDs themselves may contain colons.
+        let reference = if kind == "rotated" {
+            reference
+                .rsplit_once(':')
+                .filter(|(_, v)| v.parse::<u64>().is_ok())
+                .map(|(sid, _)| sid.to_owned())
+                .unwrap_or(reference)
+        } else {
+            reference
+        };
+        let facts = if matches!(kind.as_str(), "login" | "rotated" | "revoked") {
+            self.session_facts(&reference).await?
+        } else {
+            None
+        };
+        let session_version = facts.as_ref().map(|f| f.version).or(session_version);
+        let instance = facts.as_ref().and_then(|f| f.machine.clone()).or(instance);
+        Ok(Some((
+            core_domain::domains::identity::Change {
+                facts,
+                id,
+                kind,
+                reference,
+                session_version,
+                instance,
+            },
+            target,
+        )))
     }
 }
 

@@ -11,5 +11,8 @@ pub struct Command {
 }
 
 pub fn commands() -> impl Iterator<Item = &'static Command> {
-    import::COMMANDS.iter().chain(switch::COMMANDS)
+    import::COMMANDS
+        .iter()
+        .chain(switch::COMMANDS)
+        .chain(mapping::identity::COMMANDS)
 }

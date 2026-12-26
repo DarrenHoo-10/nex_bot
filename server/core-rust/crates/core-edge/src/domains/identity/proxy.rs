@@ -4,7 +4,7 @@ use axum::body::Bytes;
 use axum::{
     body::Body,
     extract::Request,
-    http::{HeaderMap, HeaderValue, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, Uri, header},
 };
 use core_wire::{
     domains::identity::{ENVELOPE, SIGNATURE},
@@ -217,7 +217,14 @@ fn strip(h: &mut HeaderMap) {
     for n in hop {
         if !matches!(
             n.to_ascii_lowercase().as_str(),
-            "host" | "authorization" | "cookie" | "content-length"
+            "host"
+                | "authorization"
+                | "cookie"
+                | "content-length"
+                | "content-security-policy"
+                | "referrer-policy"
+                | "content-type"
+                | "x-content-type-options"
         ) {
             h.remove(n);
         }
@@ -247,6 +254,91 @@ fn strip(h: &mut HeaderMap) {
         h.remove(n);
     }
 }
+#[derive(Default)]
+struct Templates(HashMap<Method, matchit::Router<&'static str>>);
+#[test]
+fn static_siblings_only_win_for_their_registered_methods() {
+    let routes = Templates::new(&[
+        ("POST", "/api/ext/v1/cli/sessions/start"),
+        ("GET", "/api/ext/v1/cli/sessions/{id}"),
+        ("GET", "/api/ext/v1/memory/recall"),
+        ("GET", "/api/ext/v1/memory/{id}"),
+        ("PATCH", "/api/ext/v1/memory/{id}"),
+        ("POST", "/api/ext/v1/secrets/request"),
+        ("PATCH", "/api/ext/v1/secrets/{id}"),
+        ("DELETE", "/api/ext/v1/secrets/{id}"),
+        ("POST", "/api/attachments/archive"),
+        ("GET", "/api/attachments/{id}"),
+    ])
+    .unwrap();
+    for (method, path, template, other) in [
+        (
+            Method::GET,
+            "/api/ext/v1/cli/sessions/start",
+            "/api/ext/v1/cli/sessions/{id}",
+            Method::POST,
+        ),
+        (
+            Method::PATCH,
+            "/api/ext/v1/memory/recall",
+            "/api/ext/v1/memory/{id}",
+            Method::GET,
+        ),
+        (
+            Method::PATCH,
+            "/api/ext/v1/secrets/request",
+            "/api/ext/v1/secrets/{id}",
+            Method::POST,
+        ),
+        (
+            Method::DELETE,
+            "/api/ext/v1/secrets/request",
+            "/api/ext/v1/secrets/{id}",
+            Method::POST,
+        ),
+        (
+            Method::GET,
+            "/api/attachments/archive",
+            "/api/attachments/{id}",
+            Method::POST,
+        ),
+    ] {
+        assert_eq!(routes.resolve(&method, path), template);
+        assert_eq!(routes.resolve(&other, path), path);
+        assert_eq!(routes.resolve(&Method::PUT, path), path);
+    }
+    assert_eq!(
+        routes.resolve(&Method::HEAD, "/api/attachments/archive"),
+        "/api/attachments/{id}"
+    );
+}
+impl Templates {
+    fn new(routes: &[(&'static str, &'static str)]) -> Result<Self> {
+        let mut templates = Self::default();
+        for &(method, path) in routes {
+            let method = Method::from_bytes(method.as_bytes()).map_err(|_| CoreError::Invalid)?;
+            templates
+                .0
+                .entry(method)
+                .or_default()
+                .insert(path, path)
+                .map_err(|_| CoreError::Invalid)?;
+        }
+        Ok(templates)
+    }
+    fn resolve<'a>(&self, method: &Method, path: &'a str) -> &'a str {
+        let lookup = |m: &Method| self.0.get(m)?.at(path).ok().map(|matched| *matched.value);
+        lookup(method)
+            .or_else(|| {
+                if method == Method::HEAD {
+                    lookup(&Method::GET)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(path)
+    }
+}
 pub struct Network {
     pub primary: Uuid,
     pub epoch: u64,
@@ -255,11 +347,11 @@ pub struct Network {
     pub workspace: Backend,
     pub node: Backend,
     pub return_key: Key,
-    templates: matchit::Router<&'static str>,
+    templates: Templates,
 }
 impl Network {
-    /// Static API paths need no catalogue. Parameterized paths must use W's
-    /// registered templates, never a template supplied in a client header.
+    /// Register W's (method, template) pairs, including static siblings.
+    /// Resolve the method before path specificity when signing the route.
     pub fn new(
         primary: Uuid,
         epoch: u64,
@@ -267,7 +359,7 @@ impl Network {
         workspace: Backend,
         node: Backend,
         return_key: Key,
-        paths: &[&'static str],
+        routes: &[(&'static str, &'static str)],
     ) -> Result<Self> {
         if workspace.key.same_as(&node.key)
             || workspace.key.same_as(&return_key)
@@ -278,12 +370,7 @@ impl Network {
         {
             return Err(CoreError::Invalid);
         }
-        let mut templates = matchit::Router::new();
-        for &path in paths {
-            templates
-                .insert(path, path)
-                .map_err(|_| CoreError::Invalid)?;
-        }
+        let templates = Templates::new(routes)?;
         Ok(Self {
             primary,
             epoch,
@@ -338,7 +425,7 @@ impl Network {
         {
             return Err(CoreError::Invalid);
         }
-        let template = self.templates.at(path).map(|m| *m.value).unwrap_or(path);
+        let template = self.templates.resolve(&parts.method, path);
 
         let backend = match target.target {
             Target::Workspace => &self.workspace,
@@ -365,6 +452,19 @@ impl Network {
         {
             let (salt, uri) = env.nonce.split_once('.').ok_or(CoreError::Internal)?;
             env.nonce = format!("{salt}~{kind}~{digest}~{version}.{uri}");
+        }
+        if target.target == Target::Workspace
+            && let Check::Session { digest, .. } = check
+            && parts.headers.get_all(header::AUTHORIZATION).iter().count() == 1
+            && parts
+                .headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .is_some_and(|token| hash(token) == *digest)
+        {
+            let (salt, uri) = env.nonce.split_once('.').ok_or(CoreError::Internal)?;
+            env.nonce = format!("{salt}~native.{uri}");
         }
         let (raw, sig) = backend.key.sign(&env)?.encode();
         let mut out = Request::builder()
@@ -440,7 +540,7 @@ impl Network {
             if let Some(s) = cookie {
                 h.insert(
                     header::COOKIE,
-                    HeaderValue::from_str(&s).map_err(|_| CoreError::Unauthorized)?,
+                    HeaderValue::from_str(&s).map_err(|_| CoreError::Busy)?,
                 );
             }
         }
