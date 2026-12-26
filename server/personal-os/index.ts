@@ -302,6 +302,7 @@ export async function createPersonalApp(options: AppOptions) {
   const reminders = new KnowledgeReminders(store, bookshelf, agents);
   if (push) push.allowReminder = (botId, source) => reminders.canNotify(botId, source);
   runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
+  runtime.memory.personal.composeWorkspace = (botIds, signal) => bookshelf.composer.processWorkspace(botIds, signal);
   // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
   // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
   const bridge = options.isAdmin === false ? undefined : bridgeFromEnvironment();

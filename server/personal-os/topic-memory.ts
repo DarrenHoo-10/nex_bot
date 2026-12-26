@@ -360,6 +360,19 @@ export class TopicMemory {
   /** Topic index lines that do not fit are retried after WAITING_RETRY_MS; avoid rescanning while unchanged. */
   private readonly idleIndex = new Map<string, { changes: number; version: unknown; retryAt: number }>();
 
+  /** Earliest future timestamp when an unchanged bot's topic index may become due again (Infinity until DB changes). */
+  nextIndexDueAt(botId: string): number {
+    let next = Infinity;
+    const idle = this.idleIndex.get(botId);
+    if (idle && idle.retryAt < next) next = idle.retryAt;
+    const state = this.store.get('SELECT core_patched_at,facts_since_patch FROM assistant_topic_state WHERE bot_id=?', botId);
+    if (state && Number(state.facts_since_patch) >= CORE_PATCH_FACTS) {
+      const patchAt = Number(state.core_patched_at) + CORE_PATCH_INTERVAL_MS;
+      if (patchAt < next) next = patchAt;
+    }
+    return next;
+  }
+
   trimOrder(botId: string, lines: CoreTopic[]): CoreTopic[] {
     const rows = new Map(this.store.all("SELECT * FROM assistant_memories WHERE kind='topic' AND status='active' AND (bot_id=? OR id IN (SELECT value FROM json_each(?)))", botId, JSON.stringify(this.memory.access.readable(botId))).map((row) => [`memory:${row.id}`, row]));
     const containers = new Set(this.store.all("SELECT topic_id FROM assistant_topics WHERE role='container'").map((row) => `memory:${row.topic_id}`));
