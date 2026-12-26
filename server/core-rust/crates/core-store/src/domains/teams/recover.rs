@@ -16,6 +16,7 @@ impl PgWrite {
         if !facts.synced {
             return Ok(n == 50);
         }
+        let more_bots = self.team_expire_bots(facts, now).await?;
         let due = rows!(
             self,
             "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND status IN ('active','paused') AND next_check<=$1 ORDER BY next_check,legacy_seq LIMIT 4 FOR UPDATE SKIP LOCKED",
@@ -45,7 +46,7 @@ impl PgWrite {
                 now + if result.is_err() { 30000 } else { 5000 }
             );
         }
-        Ok(due.len() == 4 || n == 50)
+        Ok(more_bots || due.len() == 4 || n == 50)
     }
     async fn team_resume_run(
         &mut self,

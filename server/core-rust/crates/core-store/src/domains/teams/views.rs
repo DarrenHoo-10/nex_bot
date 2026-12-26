@@ -33,10 +33,10 @@ pub(super) fn account(d: &V, e: &str, wanted: &str) -> std::result::Result<Optio
         .filter(|a| a["engine"] == e);
     let item = all.clone().find(|a| a["id"] == wanted).or_else(|| {
         all.filter(|a| s(a, "name").to_lowercase() == wanted.to_lowercase())
-            .max_by_key(|a| a["team"] == true)
+            .max_by_key(|a| a["team"] == true || a["isDefault"] == true)
     });
     match item {
-        Some(a) if a["team"] == true => Ok(Some(s(a, "id").into())),
+        Some(a) if a["team"] == true || a["isDefault"] == true => Ok(Some(s(a, "id").into())),
         Some(_) => Err(format!(
             "「{wanted}」没有开启「允许协作使用」。请让用户在该电脑的账号管理里开启，不要改用其他方式启动。"
         )),
@@ -106,7 +106,7 @@ fn catalog(c: &Command<'_>, cfg: &V, max: i64) -> V {
             entry["permissions"] = json!(["full"]);
             entry["defaultPermission"] = "full".into();
             if enabled {
-                entry["accounts"]=d["accounts"].as_array().into_iter().flatten().filter(|x|x["engine"]==e&&x["team"]==true).map(|x|compact(json!({"name":x["name"],"default":(x["isDefault"]==true).then_some(true),"api":x["apiHost"],"model":x["model"]}))).collect()
+                entry["accounts"]=d["accounts"].as_array().into_iter().flatten().filter(|x|x["engine"]==e&&(x["team"]==true||x["isDefault"]==true)).map(|x|compact(json!({"name":x["name"],"default":(x["isDefault"]==true).then_some(true),"api":x["apiHost"],"model":x["model"]}))).collect()
             }
         }
         let mut names = vec![];
@@ -356,6 +356,16 @@ impl<M> PgTx<M> {
                     ))
                 }
             }
+        }
+        if unread.as_i64().unwrap_or_default() > 0 {
+            lines.push(format!("未读消息：{unread} 条，运行 `nex inbox` 读取。"))
+        } else if v["workers"]
+            .as_array()
+            .is_some_and(|ws| ws.iter().any(|w| w["phase"] == "needs_decision"))
+        {
+            lines.push("请先裁决待处理的审查。".into())
+        } else if matches!(s(&v, "status"), "active" | "paused") {
+            lines.push(if c.call.native{"下一步：若还有活跃工人，结束本轮（启用钩子时下轮自动附带汇报，否则请运行 `nex inbox` 查看）；若全部已汇报，整理交付后运行 `nex done --file <摘要>`。"}else{"下一步：若还有活跃工人，结束本轮等待回报；若全部已汇报，整理交付后运行 `nex done --file <摘要>`。"}.into())
         }
         Ok(success(lines.join("\n"), json!({"run":v,"unread":unread})))
     }

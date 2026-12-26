@@ -262,141 +262,144 @@ pub const TABLES: &[Mapping] = &[
             Column::new("created_at", Kind::Integer),
         ],
     ),
-    Mapping::copy(
-        "bot_cli_dispatches",
-        "app.bot_cli_dispatches",
-        &["id"],
-        &[
-            Column::new("id", Kind::Text),
-            Column::new("bot_id", Kind::Text),
-            Column::new("session_key", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("conversation_id", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("session_id", Kind::Text)
-            },
-            Column::new("title", Kind::Text),
-            Column::new("done_when_json", Kind::Text),
-            Column::new("status", Kind::Text),
-            Column::new("rework_count", Kind::Integer),
-            Column::new("after_turn", Kind::Integer),
-            Column {
-                nullable: true,
-                ..Column::new("base_turn", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("base_ended_at", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("prompt_hash", Kind::Text)
-            },
-            Column::new("sent_at", Kind::Integer),
-            Column {
-                nullable: true,
-                ..Column::new("result_turn", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("result_reason", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("result_error", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("result_text", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("question", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("delivered_at", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("delivery_task_id", Kind::Text)
-            },
-            Column::new("delivery_attempts", Kind::Integer),
-            Column::new("created_at", Kind::Integer),
-            Column::new("updated_at", Kind::Integer),
-            Column::new("checks_json", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("team_runs_json", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("git_base", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("git_changes_json", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("question_id", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("options_json", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("answered_id", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("answer_text", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("answer_at", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("answer_ref", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("relay_json", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("result_at", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("group_id", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("group_root_id", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("group_message_id", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("shots_dir", Kind::Text)
-            },
-            Column::new("shots_off", Kind::Integer),
-            Column::new("shots_tasks_json", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("shots_json", Kind::Text)
-            },
-            Column::legacy_seq(),
-        ],
-    ),
+    Mapping {
+        defaults: &["next_check"],
+        ..Mapping::copy(
+            "bot_cli_dispatches",
+            "app.bot_cli_dispatches",
+            &["id"],
+            &[
+                Column::new("id", Kind::Text),
+                Column::new("bot_id", Kind::Text),
+                Column::new("session_key", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("conversation_id", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("session_id", Kind::Text)
+                },
+                Column::new("title", Kind::Text),
+                Column::new("done_when_json", Kind::Text),
+                Column::new("status", Kind::Text),
+                Column::new("rework_count", Kind::Integer),
+                Column::new("after_turn", Kind::Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("base_turn", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("base_ended_at", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("prompt_hash", Kind::Text)
+                },
+                Column::new("sent_at", Kind::Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("result_turn", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("result_reason", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("result_error", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("result_text", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("question", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("delivered_at", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("delivery_task_id", Kind::Text)
+                },
+                Column::new("delivery_attempts", Kind::Integer),
+                Column::new("created_at", Kind::Integer),
+                Column::new("updated_at", Kind::Integer),
+                Column::new("checks_json", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("team_runs_json", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("git_base", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("git_changes_json", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("question_id", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("options_json", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("answered_id", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("answer_text", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("answer_at", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("answer_ref", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("relay_json", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("result_at", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("group_id", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("group_root_id", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("group_message_id", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("shots_dir", Kind::Text)
+                },
+                Column::new("shots_off", Kind::Integer),
+                Column::new("shots_tasks_json", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("shots_json", Kind::Text)
+                },
+                Column::legacy_seq(),
+            ],
+        )
+    },
     Mapping::copy(
         "cli_team_reviews",
         "app.cli_team_reviews",

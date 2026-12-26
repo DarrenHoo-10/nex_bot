@@ -153,6 +153,68 @@ impl PgRead {
     }
 }
 impl PgWrite {
+    /// The destination calls this when the exact input has drained, even when
+    /// the bot stopped without issuing another cli.send.
+    pub async fn team_answer_completed(&mut self, bot: &str, reference: &str) -> Result<()> {
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        if exec!(
+            self,
+            "UPDATE app.bot_cli_dispatches SET answer_ref=NULL,updated_at=$3 WHERE wid=app.current_wid() AND bot_id=$1 AND answer_ref=$2 AND status='needs_user'",
+            bot,
+            reference,
+            now
+        ) > 0
+        {
+            self.team_changed(now).await?
+        }
+        Ok(())
+    }
+    pub(super) async fn team_expire_bots(&mut self, facts: &Snapshot, now: i64) -> Result<bool> {
+        let list = rows!(
+            self,
+            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d WHERE d.wid=app.current_wid() AND d.next_check<=$1 AND ((d.status='running' AND d.updated_at<=$1-1800000) OR (d.status='reviewing' AND d.updated_at<=$1-7200000)) ORDER BY d.next_check,d.legacy_seq LIMIT 10 FOR UPDATE SKIP LOCKED",
+            now
+        );
+        for d in &list {
+            let session = facts.sessions.get(s(d, "session_key")).unwrap_or(&V::Null);
+            let key = s(d, "id");
+            let skip = if d["status"] == "reviewing" {
+                one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND status IN ('queued','running','awaiting_approval','paused','needs_reconciliation','cancelling') LIMIT 1",
+                    s(d, "bot_id")
+                ) == true
+            } else {
+                let online = session["online"] == true;
+                (online && matches!(s(session, "state"), "waiting" | "running"))
+                    || (!online && d["updated_at"].as_i64().unwrap_or(now) > now - 86400000)
+                    || one!(
+                        self,
+                        "SELECT to_jsonb(true) FROM app.cli_team_runs WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused') LIMIT 1",
+                        s(d, "session_key")
+                    ) == true
+            };
+            if skip {
+                exec!(
+                    self,
+                    "UPDATE app.bot_cli_dispatches SET next_check=$2 WHERE wid=app.current_wid() AND id=$1",
+                    key,
+                    now + 60000
+                );
+            } else {
+                exec!(
+                    self,
+                    "UPDATE app.bot_cli_dispatches SET status='cancelled',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                    key,
+                    now
+                );
+                self.team_changed(now).await?
+            }
+        }
+        Ok(list.len() == 10)
+    }
+
     pub async fn team_bot_command(
         &mut self,
         cipher: &WorkspaceCipher,
@@ -287,7 +349,7 @@ impl PgWrite {
             || !panel::valid_key(session)
             || one!(
                 self,
-                "SELECT to_jsonb(true) FROM app.conversations c JOIN app.bots b ON (c.wid,c.bot_id)=(b.wid,b.id) WHERE c.wid=app.current_wid() AND c.id=$1 AND b.id=$2 AND b.status='active' AND b.owner_user_id='local-owner'",
+                "SELECT to_jsonb(true) FROM app.conversations c JOIN app.bots b ON (c.wid,c.bot_id)=(b.wid,b.id) WHERE c.wid=app.current_wid() AND c.id=$1 AND c.status='open' AND b.id=$2 AND b.status='active' AND b.owner_user_id='local-owner'",
                 conversation,
                 bot
             ) != true

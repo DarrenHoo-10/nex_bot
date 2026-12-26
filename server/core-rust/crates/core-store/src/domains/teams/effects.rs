@@ -53,7 +53,7 @@ impl PgWrite {
     ) -> Result<String> {
         let mid = id();
         // seq is a per-run cursor. Take the run lock even for inserts from recovery.
-        let lead:String=sqlx::query_scalar("SELECT lead_key FROM app.cli_team_runs WHERE wid=app.current_wid() AND id=$1 FOR UPDATE").bind(run).fetch_one(self.connection()).await.map_err(db_error)?;
+        let (lead,pull):(String,bool)=sqlx::query_as("SELECT lead_key,coalesce(limits_json::jsonb->>'leadPull'='true',false) FROM app.cli_team_runs WHERE wid=app.current_wid() AND id=$1 FOR UPDATE").bind(run).fetch_one(self.connection()).await.map_err(db_error)?;
         let recipient = s(&m, "recipient");
         let w = recipient.strip_prefix("worker:");
         let target = if let Some(worker) = w {
@@ -80,13 +80,19 @@ impl PgWrite {
             run,
             now
         );
-        if !target.is_null() {
+        if recipient == "lead" && pull {
+            exec!(
+                self,
+                "UPDATE app.cli_team_mail SET hold_reason='pull',delivery_request_id=NULL WHERE wid=app.current_wid() AND id=$1",
+                &mid
+            );
+        } else if !target.is_null() {
             let text = if m["type"] == "task" {
                 "[NexAgent] The lead assigned you a task. Run `nex task` and follow it."
             } else {
                 s(&m, "body")
             };
-            self.team_stage(cipher,json!({"op":"send","runId":run,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"receipt":m["receipt"],"mode":m["mode"],"payload":m["payload"]}),now).await?
+            self.team_stage(cipher,json!({"op":"send","runId":run,"id":req,"mailId":mid,"sessionKey":target,"workerId":w,"text":text,"receipt":m["receipt"],"mode":m["mode"],"taskId":m["taskId"],"follow":m["follow"],"previous":m["previous"],"idle":m["idle"],"payload":m["payload"]}),now).await?
         }
         Ok(mid)
     }
@@ -137,7 +143,7 @@ impl PgWrite {
                 );
                 let closed = one!(
                     self,
-                    "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id=$1 AND status<>'pending'",
+                    "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id=$1 AND (status<>'pending' OR hold_reason='pull')",
                     s(&op, "mailId")
                 );
                 if paused || state != "active" || stopped == true || closed == true {
@@ -156,6 +162,13 @@ impl PgWrite {
                         a.attempt_id,
                         next
                     );
+                    if next == "cancelled" {
+                        exec!(
+                            self,
+                            "DELETE FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1",
+                            key.as_str()
+                        );
+                    }
                     return Ok(None);
                 }
             }
@@ -196,7 +209,24 @@ impl PgWrite {
             )
             .await?;
         } else if uncertain {
-            return Ok(());
+            // A crash after committing 'sending' can bypass the initial settlement.
+            // Surface the first unknown once, while continuing read-only lookups.
+            let first = match s(&op, "op") {
+                "start" | "wake-start" => one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND id=$1 AND status='starting'",
+                    s(&op, "assignmentId")
+                ),
+                "send" if reply["status"] != "queued" => one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id=$1 AND status IN ('pending','queued') AND read_at IS NULL",
+                    s(&op, "mailId")
+                ),
+                _ => V::Null,
+            };
+            if first != true {
+                return Ok(());
+            }
         } else {
             self.reconcile(
                 &job.key,
@@ -235,11 +265,64 @@ impl PgWrite {
                 self.team_settle_start(cipher, &op, reply, uncertain, now)
                     .await?
             }
+            "approve" if ok && !uncertain => {
+                let name = s(&op, "workerName");
+                let msg = if op["decision"] == "escalate" {
+                    format!(
+                        "已将 {name} 的审批请求（{}）转交给用户处理。请结束本轮等待用户审批。",
+                        s(&op, "tool")
+                    )
+                } else {
+                    format!(
+                        "已{} {name} 的权限请求（{}）。请结束本轮等待工人继续执行并汇报。",
+                        if op["decision"] == "allow" {
+                            "允许"
+                        } else {
+                            "拒绝"
+                        },
+                        s(&op, "tool")
+                    )
+                };
+                success(
+                    msg,
+                    json!({"requestId":op["requestId"],"worker":name,"decision":op["decision"]}),
+                )
+            }
             "wake" if ok && !uncertain => dispatch::wake_reply(&reply["device"], false),
             "send" => {
                 self.team_settle_mail(cipher, &op, reply, uncertain, now)
                     .await?;
-                reply.clone()
+                if op["mode"] == "steer" && ok && !uncertain {
+                    let name = s(&op["payload"], "workerName");
+                    let follow = op["follow"] == true;
+                    let worker = s(&op, "workerId");
+                    if follow {
+                        let task = self.team_task(worker).await?;
+                        if task["assignment_id"] == op["previous"]
+                            && task["assignment_status"] == "reported"
+                            && self.team_member(worker).await?["status"] == "active"
+                        {
+                            self.team_follow_up(cipher, &task, worker, s(&op, "text"), now)
+                                .await?;
+                        }
+                    }
+                    let msg = if op["idle"] == true {
+                        format!(
+                            "{name} 当前空闲，已直接投递{}。请结束本轮等待对方汇报，不要轮询。",
+                            if follow { "跟进任务" } else { "消息" }
+                        )
+                    } else {
+                        format!(
+                            "已向运行中的 {name} 发送直接引导。请结束本轮等待对方汇报，不要轮询。"
+                        )
+                    };
+                    success(
+                        msg,
+                        json!({"runId":run,"taskId":op["taskId"],"mailId":op["mailId"],"worker":name,"followUp":follow,"mode":"steer","delivered":true}),
+                    )
+                } else {
+                    reply.clone()
+                }
             }
             _ => reply.clone(),
         };
@@ -487,6 +570,23 @@ impl PgWrite {
         }
         if changed == 0 && state == "queued" {
             self.team_stage(cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":reply["outboxId"],"requestId":op["id"],"sessionKey":op["sessionKey"]}),now).await?;
+        }
+        if changed > 0 && op["payload"]["cardKind"] == "task" && !op["workerId"].is_null() {
+            if state == "held" {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_tasks t SET status='blocked',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status='running' AND EXISTS(SELECT FROM app.cli_team_dispatches d WHERE d.wid=t.wid AND d.task_id=t.id AND d.status='running')",
+                    s(op, "workerId"),
+                    now
+                );
+            } else if delivered {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_tasks t SET status='running',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status='blocked' AND EXISTS(SELECT FROM app.cli_team_dispatches d WHERE d.wid=t.wid AND d.task_id=t.id AND d.status='running')",
+                    s(op, "workerId"),
+                    now
+                );
+            }
         }
         if changed > 0 && state == "held" && !op["workerId"].is_null() {
             self.team_notice(

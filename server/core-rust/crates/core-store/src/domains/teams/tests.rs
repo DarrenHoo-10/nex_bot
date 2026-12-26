@@ -137,6 +137,61 @@ async fn dispatch_replay_and_late_receipt() {
         let res = submit().await;
         assert_eq!(res["data"]["sessionKey"], "dev:pi:worker");
         assert_eq!(res["data"]["taskId"], a["data"]["taskId"]);
+        let mut worker = Snapshot {
+            device: "dev".into(),
+            key: "dev:pi:worker".into(),
+            current_link: true,
+            active: true,
+            synced: true,
+            managed: true,
+            ..Default::default()
+        };
+        let mut request = frame.clone();
+        request.r#ref = Some("pi:worker".into());
+        request.request_id = Some("read-1".into());
+        request.command = "task".into();
+        request.args = json!({"taskId":res["data"]["taskId"]});
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let task = tx.team_call(&request, &worker, &cipher).await.unwrap();
+        assert_eq!(task["data"]["spec"], "synthetic");
+        tx.commit().await.unwrap();
+        request.command = "ask".into();
+        request.request_id = Some("question".into());
+        request.args = json!({"text":"choose","options":["a","b"]});
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let question = tx.team_call(&request, &worker, &cipher).await.unwrap();
+        assert_eq!(question["ok"], true);
+        assert_eq!(
+            tx.team_call(&request, &worker, &cipher).await.unwrap(),
+            question
+        );
+        tx.commit().await.unwrap();
+        request.command = "report".into();
+        request.request_id = Some("report-1".into());
+        request.args = json!({"outcome":"succeeded","brief":"delivered"});
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let report = tx.team_call(&request, &worker, &cipher).await.unwrap();
+        assert_eq!(report["ok"], true);
+        tx.commit().await.unwrap();
+        let mut stop = frame.clone();
+        stop.command = "stop".into();
+        stop.request_id = Some("stop-1".into());
+        stop.args = json!({"worker":"pi-1"});
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let stopped = tx.team_call(&stop, &facts, &cipher).await.unwrap();
+        assert_eq!(stopped["data"]["status"], "stopped");
+        tx.commit().await.unwrap();
+        worker.active = false;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(
+            tx.team_call(&request, &worker, &cipher).await.unwrap(),
+            report
+        );
+        let w = tx
+            .team_worker(s(&res["data"], "runId"), "pi-1")
+            .await
+            .unwrap();
+        assert_eq!(tx.team_dependency(&w).await.unwrap(), "accepted");
     }
     isolated(scenario).await
 }

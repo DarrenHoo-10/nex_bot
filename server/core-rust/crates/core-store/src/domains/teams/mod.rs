@@ -314,11 +314,28 @@ impl PgWrite {
                 ));
             }
         }
-        let run = if worker.is_null() {
+        let mut run = if worker.is_null() {
             self.team_run(&key).await?
         } else {
             worker["run"].clone()
         };
+        if run.is_null() && cmd == "inbox" {
+            run = one!(
+                self,
+                "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 ORDER BY created_at DESC, legacy_seq DESC LIMIT 1",
+                &key
+            )
+        }
+        if worker.is_null()
+            && matches!(s(&run, "status"), "active" | "paused")
+            && matches!(cmd, "pull" | "pull-ack")
+        {
+            exec!(
+                self,
+                "UPDATE app.cli_team_mail SET hold_reason='pull' WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND status='pending' AND hold_reason IS NULL AND outbox_id IS NULL AND delivered_at IS NULL AND read_at IS NULL",
+                s(&run, "id")
+            );
+        }
         let now = self.team_time().await?;
         if track {
             exec!(

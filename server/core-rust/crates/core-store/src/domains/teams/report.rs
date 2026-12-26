@@ -133,6 +133,9 @@ impl PgWrite {
                 ));
             }
         }
+        if let Some(error) = self.team_mail_budget(c, gate.is_null() || !ok).await? {
+            return Ok(error);
+        }
         let mut brief = field(a, &["brief", "summary"], 2000);
         if brief.is_empty() {
             brief = text
@@ -189,7 +192,10 @@ impl PgWrite {
                 format!("worker:{worker}"),
                 c.now
             );
-            let (phase, action) = if !ok {
+            let pending = !gate["pending_phase"].is_null() && ok && !reviewer;
+            let (phase, action) = if pending {
+                ("needs_decision", None)
+            } else if !ok {
                 if reviewer {
                     ("needs_decision", None)
                 } else {
@@ -218,8 +224,10 @@ impl PgWrite {
                 action,
                 i64::from(ok && !reviewer),
                 decide.then_some(assign),
-                decide.then_some(if ok { "fail" } else { "error" }),
-                if decide {
+                decide.then_some(if ok && !pending { "fail" } else { "error" }),
+                if pending {
+                    gate["decision_reason"].as_str().map(str::to_owned)
+                } else if decide {
                     Some(c.cipher.encrypt(&brief)?)
                 } else {
                     None

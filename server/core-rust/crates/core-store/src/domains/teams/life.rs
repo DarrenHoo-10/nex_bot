@@ -189,7 +189,7 @@ impl PgWrite {
                 }
                 return Ok(fail("该请求已交给用户本人处理"));
             }
-            self.team_stage(c.cipher,json!({"op":"approve","runId":run,"workerId":w["id"],"workerName":w["name"],"id":format!("approve:{req}"),"requestId":req,"sessionKey":w["session_key"],"decision":decision,"reason":field(a,&["reason","message"],1000),"always":a["always"]==true,"receipt":c.receipt()}),c.now).await?;
+            self.team_stage(c.cipher,json!({"op":"approve","runId":run,"workerId":w["id"],"workerName":w["name"],"id":format!("approve:{req}"),"requestId":req,"sessionKey":w["session_key"],"decision":decision,"tool":pending["tool"],"reason":field(a,&["reason","message"],1000),"always":a["always"]==true,"receipt":c.receipt()}),c.now).await?;
             return Ok(unknown(&c.request));
         }
         Ok(fail(format!("找不到属于当前协作的待审批请求：{req}")))

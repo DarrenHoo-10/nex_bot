@@ -11,7 +11,8 @@ pub(super) fn select<'a>(
             .ok_or("电脑离线");
     };
     let value = arg.as_str().unwrap_or_default().trim();
-    if value.is_empty() || value.chars().any(char::is_control) {
+    if value.is_empty() || value.encode_utf16().count() > 200 || value.chars().any(char::is_control)
+    {
         return Err("请用 nex devices 查看设备名称或 ID");
     }
     let chosen = if let Some(device) = facts.devices.iter().find(|v| v["id"] == value) {
@@ -264,8 +265,9 @@ impl PgWrite {
             return Ok(retry("目标设备正在同步状态，请稍后重试"));
         }
         for e in std::iter::once(engine.as_str()).chain(review.iter().map(|v| s(v, "engine"))) {
+            let display = views::label(e);
             if !strings(&cfg["enabledEngines"], 4).iter().any(|x| x == e) {
-                return Ok(fail(format!("{e} 已在协作设置中停用")));
+                return Ok(fail(format!("{display} 已在协作设置中停用")));
             }
             if d["online"] == true && !strings(&d["engines"], 4).iter().any(|x| x == e) {
                 return Ok(fail(format!("目标电脑未安装 {e}")));
@@ -294,7 +296,10 @@ impl PgWrite {
         let mut limits = parse(&c.run, "limits_json");
         if c.run.is_null() {
             limits = cfg["limits"].clone();
-            limits["maxWorkers"] = cfg["maxWorkers"].clone()
+            limits["maxWorkers"] = cfg["maxWorkers"].clone();
+            if c.call.native {
+                limits["leadPull"] = true.into()
+            }
         }
         let max = limits["maxWorkers"].as_i64().unwrap_or(5).clamp(1, 20);
         let (occupied,failed):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE w.status NOT IN ('failed','stopped') OR EXISTS(SELECT FROM app.cli_team_reviews g WHERE (g.wid,g.run_id)=(w.wid,w.run_id) AND w.id IN(g.implementer,g.reviewer) AND g.phase NOT IN ('accepted','failed','cancelled'))),count(*) FILTER(WHERE w.status='failed') FROM app.cli_team_workers w WHERE w.wid=app.current_wid() AND w.run_id=$1").bind(c.run_id()).fetch_one(self.connection()).await.map_err(db_error)?;
