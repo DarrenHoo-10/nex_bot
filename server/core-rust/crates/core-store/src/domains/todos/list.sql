@@ -23,5 +23,5 @@ SELECT json_build_object(
 FROM app.todos t
 LEFT JOIN app.tasks k ON k.wid=t.wid AND k.id=t.task_id
 LEFT JOIN app.memory_forgotten_tasks f ON f.wid=t.wid AND f.task_id=t.task_id
-WHERE t.wid=$1 AND t.workspace_id='personal' AND t.owner_user_id=$2 AND t.deleted_at IS NULL
+WHERE t.wid=$1 AND t.workspace_id='personal' AND t.owner_user_id=$2 AND t.deleted_at IS NULL AND ($4::text IS NULL OR t.id=$4)
 ORDER BY t.created_at DESC

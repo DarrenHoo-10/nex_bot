@@ -1,0 +1,633 @@
+use super::*;
+use axum::{
+    http::Uri,
+    response::{Html, IntoResponse},
+};
+use core_domain::access::Session;
+use core_wire::domains::identity::Choice;
+use provider::{APPLE, CHOICE, EXCHANGE, PASSWORD, SMS, SMS_LOGIN, Verified, word};
+use url::Url;
+
+fn pin(data: &Value) -> Result<&str> {
+    data["code"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or(error(400, "请输入 6 位验证码"))
+}
+fn password(v: &Value) -> Result<&str> {
+    v.as_str()
+        .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 4096)
+        .ok_or(error(400, "请输入有效密码"))
+}
+fn apple(data: &Value, p: &PendingLogin) -> Result<Value> {
+    let field = |name: &str, max| {
+        data[name]
+            .as_str()
+            .filter(|s| !s.contains(['\r', '\n', '\0']) && s.encode_utf16().count() <= max)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let identity = field("identityToken", 8192)
+        .filter(|t| t.split('.').count() == 3 && t.split('.').all(|s| word(s, 1, 8192)))
+        .ok_or(error(400, "Apple 登录结果无效，请重试"))?;
+    let mut out = json!({"identityToken":identity,"nonce":p.secret.apple_nonce.as_ref().ok_or_else(invalid_challenge)?});
+    for (key, max) in [
+        ("authorizationCode", 1024),
+        ("givenName", 80),
+        ("familyName", 80),
+    ] {
+        if let Some(s) = field(key, max) {
+            out[key] = json!(s)
+        }
+    }
+    Ok(out)
+}
+fn selection(data: &Value, p: &PendingLogin) -> Result<Value> {
+    let choice = p
+        .secret
+        .choice
+        .as_ref()
+        .filter(|c| c.expires_at > now())
+        .ok_or(error(410, "验证已失效，请重新登录"))?;
+    match data["choice"].as_str() {
+        Some("register") => Ok(json!({"ticket":choice.ticket,"choice":"register"})),
+        Some("link")
+            if text(&data["email"], 254).is_ok() && password(&data["password"]).is_ok() =>
+        {
+            Ok(
+                json!({"ticket":choice.ticket,"choice":"link","email":text(&data["email"],254)?,"password":data["password"]}),
+            )
+        }
+        _ => Err(error(400, "请选择注册或输入原邮箱和密码")),
+    }
+}
+impl Gateway {
+    async fn open(
+        &self,
+        kind: &str,
+        secret: Challenge,
+        state: Option<String>,
+        lifetime: i64,
+        ip: Option<IpAddr>,
+        call: &Call,
+    ) -> Result<Value> {
+        let binding = token()?;
+        let p = PendingLogin {
+            id: Uuid::new_v4().to_string(),
+            step: Uuid::new_v4().to_string(),
+            kind: kind.into(),
+            binding: hash(&binding),
+            state,
+            expires: now() + lifetime,
+            secret,
+            attempts: 0,
+            version: 1,
+        };
+        let mut tx = self.write(call).await?;
+        tx.open_login(&p, &self.vault, &hash(&format!("{ip:?}")))
+            .await?;
+        tx.commit().await?;
+        Ok(
+            json!({"transactionId":p.id,"bindingToken":binding,"stepId":p.step,"challenge":kind,"expiresAt":p.expires}),
+        )
+    }
+    async fn start(
+        &self,
+        data: Value,
+        config: Provider,
+        client: ClientRequest<'_>,
+        call: &Call,
+    ) -> Result<Response> {
+        let ip = client.ip;
+        let method = data["method"]
+            .as_str()
+            .filter(|s| matches!(*s, "apple" | "browser" | "sms"))
+            .unwrap_or("password");
+        let mut secret = Challenge {
+            name: if data["name"].is_null() {
+                "这台设备"
+            } else {
+                text(&data["name"], 80)?
+            }
+            .into(),
+            instance_hash: data["clientInstanceId"]
+                .as_str()
+                .filter(|s| {
+                    s.len() == 36
+                        && Uuid::parse_str(s).is_ok_and(|id| {
+                            id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
+                        })
+                })
+                .map(|s| hash(&s.to_lowercase())),
+            account: String::new(),
+            nonce: token()?,
+            version: config.version,
+            purpose: if config.connected { "login" } else { "link" }.into(),
+            operator: (!config.connected).then(|| "desktop-owner".into()),
+            method: Some(method.into()),
+            provider: None,
+            verifier: None,
+            redirect_uri: None,
+            app_return: false,
+            upstream: None,
+            apple_nonce: None,
+            choice: None,
+        };
+        let out = match method {
+            "browser" => {
+                if !self.provider.attested() {
+                    return Err(error(503, "该登录方式暂未开放"));
+                }
+                let name = data["provider"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "google" | "apple"))
+                    .ok_or(error(400, "请选择登录方式"))?;
+                if self.provider.offers().await[name] != true {
+                    return Err(error(503, "该登录方式暂未开放"));
+                }
+                let state = token()?;
+                let verifier = token()?;
+                let redirect = format!("{}/api/auth/callback", client.origin);
+                secret.account = name.into();
+                secret.provider = Some(name.into());
+                secret.verifier = Some(verifier.clone());
+                secret.redirect_uri = Some(redirect.clone());
+                secret.app_return = data["appReturn"] == true;
+                let mut url = Url::parse(&format!("{}/nexbot/authorize", config.base))
+                    .map_err(|_| CoreError::Internal)?;
+                url.query_pairs_mut()
+                    .append_pair("provider", name)
+                    .append_pair("state", &state)
+                    .append_pair("code_challenge", &challenge(&verifier))
+                    .append_pair("code_challenge_method", "S256")
+                    .append_pair("redirect_uri", &redirect);
+                let info = self
+                    .open("browser", secret, Some(hash(&state)), 600_000, ip, call)
+                    .await?;
+                json!({"transactionId":info["transactionId"],"bindingToken":info["bindingToken"],"expiresAt":info["expiresAt"],"authorizeUrl":url.as_str(),"pollIntervalSeconds":2})
+            }
+            "apple" => {
+                if self.provider.offers().await["appleNative"] != true {
+                    return Err(error(503, "Apple 登录暂未开放"));
+                }
+                let nonce = token()?;
+                secret.account = "apple".into();
+                secret.apple_nonce = Some(nonce.clone());
+                let mut info = self
+                    .open("apple_id_token", secret, None, 600_000, ip, call)
+                    .await?;
+                info["nonce"] = json!(nonce);
+                info
+            }
+            "sms" => {
+                if !self.provider.attested() {
+                    return Err(error(503, "手机号登录暂未开放"));
+                }
+                let phone = data["account"].as_str().unwrap_or_default().trim();
+                if !regex::Regex::new(r"^\+?[0-9][0-9 ()-]{5,30}$").is_ok_and(|r| r.is_match(phone))
+                {
+                    return Err(error(400, "请输入有效的手机号"));
+                }
+                secret.account = phone.into();
+                let sent = self
+                    .external(
+                        SMS,
+                        "sms",
+                        call,
+                        self.provider.action(SMS, &json!({"phone":phone}), None, ip),
+                    )
+                    .await?;
+                let mut info = self
+                    .open("sms_otp", secret, None, 600_000, ip, call)
+                    .await?;
+                info["resendAfterSeconds"] = sent["resendAfterSeconds"].clone();
+                info
+            }
+            _ => {
+                secret.account = text(&data["account"], 254)?.into();
+                self.open("password", secret, None, 300_000, ip, call)
+                    .await?
+            }
+        };
+        Ok(reply(200, out))
+    }
+    async fn offer_choice(
+        &self,
+        mut p: PendingLogin,
+        c: Choice,
+        ip: Option<IpAddr>,
+        call: &Call,
+    ) -> Result<Response> {
+        let expected = if p.secret.method.as_deref() == Some("sms") {
+            "phone"
+        } else {
+            p.secret.provider.as_deref().unwrap_or("apple")
+        };
+        let duration = c.expires_at.saturating_sub(now()).min(600_000);
+        if c.provider != expected || duration < 1000 || p.expires <= now() {
+            return Err(error(410, "验证已失效，请重新登录"));
+        }
+        p.secret.account = c.provider.clone();
+        p.secret.choice = Some(c.clone());
+        p.secret.nonce = token()?;
+        p.secret.verifier = None;
+        p.secret.upstream = None;
+        let mut info = self
+            .open("account_choice", p.secret, None, duration, ip, call)
+            .await?;
+        info["status"] = json!("choose_account");
+        info["provider"] = json!(c.provider);
+        Ok(reply(200, info))
+    }
+    async fn finish(
+        &self,
+        p: PendingLogin,
+        u: Upstream,
+        origin: &str,
+        bootstrap: Option<&str>,
+        call: &Call,
+    ) -> Result<Response> {
+        let cfg = self.configuration().await?;
+        let linking = p.secret.purpose == "link";
+        if cfg.connected == linking
+            || cfg.version != p.secret.version
+            || p.expires <= now()
+            || u.expires_at <= now()
+        {
+            return Err(error(409, "登录事务已失效，请重新登录"));
+        }
+        let primary = self.network.primary;
+        let target = if linking {
+            primary
+        } else {
+            self.read()
+                .await?
+                .session_owner(&cfg.base, &u.subject, primary)
+                .await?
+        };
+        self.bindings.protection.check(&target.to_string())?;
+        let instance = p.secret.instance_hash.as_deref();
+        let login = if target == primary {
+            let device = self.bindings.devices.login(instance, call).await?;
+            let token = token()?;
+            let id = Uuid::new_v4().to_string();
+            let expires = u.expires_at.min(now() + MONTH);
+            let mut tx = self.write(call).await?;
+            tx.consume_login(&p.id).await?;
+            if linking {
+                tx.link_owner(
+                    bootstrap.ok_or(CoreError::Forbidden)?,
+                    &cfg,
+                    &u.subject,
+                    &self.vault,
+                )
+                .await?;
+            }
+            tx.issue_session(Issue {
+                primary,
+                upstream: &u,
+                issuer: &cfg.base,
+                config_version: cfg.version + i64::from(linking),
+                name: &p.secret.name,
+                instance,
+                device,
+                vault: &self.vault,
+                expires,
+                id: &id,
+                digest: &hash(&token),
+            })
+            .await?;
+            self.protected_commit(tx).await?;
+            Login {
+                token,
+                session_id: id,
+                expires_at: expires,
+                core_id: self.core_id.clone(),
+                protocol: "native-v1".into(),
+                version: 1,
+            }
+        } else if self.network.legacy.contains(&target) {
+            let grant = LegacyGrant {
+                id: &p.id,
+                target,
+                upstream: &u,
+                instance,
+                name: &p.secret.name,
+            };
+            let login = self
+                .external(
+                    "accept",
+                    &p.id,
+                    call,
+                    self.bindings.legacy.accept(grant, call),
+                )
+                .await?;
+            if login.core_id != self.core_id
+                || login.protocol != "native-v1"
+                || login.session_id.is_empty()
+                || login.token.is_empty()
+                || login.expires_at > u.expires_at
+            {
+                return Err(CoreError::Forbidden);
+            }
+            let locator = Locator {
+                wid: target,
+                session: Session {
+                    id: login.session_id.clone(),
+                    version: 1,
+                },
+                issuer: cfg.base,
+                subject: u.subject,
+            };
+            let mut tx = self.write(call).await?;
+            tx.consume_login(&p.id).await?;
+            tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
+                .await?;
+            tx.commit().await?;
+            login
+        } else {
+            return Err(CoreError::Forbidden);
+        };
+        self.logged_in(login, origin)
+    }
+    async fn close(&self, id: &str, call: &Call) -> Result<()> {
+        let mut tx = self.write(call).await?;
+        tx.close_login(id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(super) async fn login(
+        &self,
+        path: &str,
+        data: Value,
+        config: Provider,
+        client: ClientRequest<'_>,
+        bootstrap: Option<&str>,
+        call: &Call,
+    ) -> Result<Response> {
+        let ip = client.ip;
+        if path.ends_with("/start") {
+            return self.start(data, config, client, call).await;
+        }
+        let id = text(&data["transactionId"], 100)?;
+        let binding = text(&data["bindingToken"], 100)?;
+        let poll = path.ends_with("/poll");
+        let step = if poll {
+            None
+        } else {
+            Some(text(&data["stepId"], 100)?)
+        };
+        if poll {
+            self.budget(format!("txn:{}", hash(id)), 60, "轮询请求过多，请稍后重试")
+                .await?
+        }
+        let mut p = self
+            .read()
+            .await?
+            .pending_login(
+                Some(id),
+                None,
+                &self.vault,
+                poll.then_some(hash(binding).as_str()),
+            )
+            .await?;
+        if p.secret.purpose == "link"
+            && (bootstrap.is_none()
+                || p.secret.operator.as_deref() != Some("desktop-owner")
+                || p.kind != "password"
+                || config.connected)
+        {
+            return Err(error(403, "关联操作的本机登录已失效"));
+        }
+        if hash(binding) != p.binding {
+            return Err(invalid_challenge());
+        }
+        if poll {
+            if p.state.is_none() || p.kind != "browser" {
+                return Err(invalid_challenge());
+            }
+            if p.secret.choice.is_none() && p.secret.upstream.is_none() {
+                return Ok(reply(202, json!({"status":"pending"})));
+            }
+            self.close(id, call).await?;
+            let result = async {
+                if let Some(c) = p.secret.choice.take() {
+                    return self.offer_choice(p, c, ip, call).await;
+                }
+                let mut s = p.secret.upstream.take().ok_or_else(invalid_challenge)?;
+                let user = self.provider.status(&s).await?;
+                if user.subject != s.subject {
+                    return Err(error(410, "该账号已注销，请重新注册"));
+                }
+                s.display_name = user.display;
+                s.email = user.email.or(s.email);
+                s.is_internal = user.is_internal;
+                self.finish(p, s, client.origin, None, call).await
+            }
+            .await;
+            return match result {
+                Err(e) => Err(self.terminal(id, e, false, call).await?),
+                ok => ok,
+            };
+        }
+        if step != Some(p.step.as_str()) {
+            return Err(invalid_challenge());
+        }
+        let (route, payload) = match p.kind.as_str() {
+            "password" => (
+                PASSWORD,
+                json!({"email":p.secret.account,"password":password(&data["password"])?}),
+            ),
+            "apple_id_token" => (APPLE, apple(&data, &p)?),
+            "account_choice" => (CHOICE, selection(&data, &p)?),
+            "sms_otp" => (
+                SMS_LOGIN,
+                json!({"phone":p.secret.account,"code":pin(&data)?}),
+            ),
+            _ => return Err(error(400, "该登录事务不接受这个步骤")),
+        };
+        // A choice can be retried after a definite refusal, but cannot be
+        // submitted twice while the first credential exchange is in flight.
+        let lock = if route == CHOICE {
+            let mut pending = self.choices.lock().await;
+            pending.retain(|_, v| v.strong_count() > 0);
+            let lock = pending
+                .get(id)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_else(|| Arc::new(Mutex::new(())));
+            pending.insert(id.to_owned(), Arc::downgrade(&lock));
+            Some(lock)
+        } else {
+            None
+        };
+        let _guard = lock
+            .map(|m| {
+                m.try_lock_owned()
+                    .map_err(|_| error(429, "正在处理账号选择，请稍候"))
+            })
+            .transpose()?;
+        let retryable = matches!(route, SMS_LOGIN | CHOICE);
+        if retryable {
+            if route == SMS_LOGIN && p.attempts >= 5 {
+                self.close(id, call).await?;
+                return Err(error(401, "验证码错误次数过多，请重新获取"));
+            }
+            let mut tx = self.write(call).await?;
+            tx.claim_login(&p, if route == SMS_LOGIN { 5 } else { i64::MAX })
+                .await?;
+            tx.commit().await?;
+        } else {
+            self.close(id, call).await?
+        }
+        let result = self
+            .external(route, id, call, self.provider.login(route, &payload, ip))
+            .await;
+        if retryable
+            && (result.is_ok()
+                || matches!(
+                    &result,
+                    Err(CoreError::Identity {
+                        status: 409 | 410,
+                        ..
+                    })
+                )
+                || (route == SMS_LOGIN && p.attempts >= 4))
+        {
+            self.close(id, call).await?
+        }
+        match result? {
+            Verified::Choice(c) => self.offer_choice(p, c, ip, call).await,
+            Verified::Session(mut u) => {
+                if u.email.is_none() {
+                    u.email = payload["email"]
+                        .as_str()
+                        .filter(|v| email(v))
+                        .map(str::to_owned)
+                }
+                self.finish(p, u, client.origin, bootstrap, call).await
+            }
+        }
+    }
+    // A browser client stops polling only on a terminal 4xx. Preserve
+    // the classified result across retries and process restarts.
+    async fn terminal(
+        &self,
+        id: &str,
+        failure: CoreError,
+        callback: bool,
+        call: &Call,
+    ) -> Result<CoreError> {
+        let (status, message) = match failure {
+            CoreError::Identity {
+                status, message, ..
+            } => {
+                let status = match status {
+                    400 | 401 | 403 | 409 | 410 => status,
+                    _ if callback => 401,
+                    503 | 429 => 409,
+                    _ => 400,
+                };
+                (status, message)
+            }
+            _ if callback => (401, "登录验证失败，请稍后重试".into()),
+            _ => (400, "登录未能完成，请重试".into()),
+        };
+        let mut tx = self.write(call).await?;
+        if callback {
+            tx.close_login(id).await?;
+        }
+        tx.terminal_login(id, status, &message).await?;
+        tx.commit().await?;
+        Ok(CoreError::Identity {
+            status,
+            message,
+            code: None,
+        })
+    }
+    async fn redeem(
+        &self,
+        mut p: PendingLogin,
+        code: &str,
+        ip: Option<IpAddr>,
+        call: &Call,
+    ) -> Result<()> {
+        if p.secret.choice.is_some() || p.secret.upstream.is_some() {
+            return Ok(());
+        }
+        if !word(code, 16, 256) {
+            self.close(&p.id, call).await?;
+            return Err(invalid_challenge());
+        }
+        let mut tx = self.write(call).await?;
+        tx.claim_login(&p, 1).await?;
+        tx.commit().await?;
+        let payload = json!({"code":code,"codeVerifier":p.secret.verifier,"redirectUri":p.secret.redirect_uri});
+        match self
+            .external(
+                EXCHANGE,
+                &p.id,
+                call,
+                self.provider.login(EXCHANGE, &payload, ip),
+            )
+            .await
+        {
+            Ok(Verified::Choice(c)) => p.secret.choice = Some(c),
+            Ok(Verified::Session(u)) => p.secret.upstream = Some(u),
+            Err(e) => {
+                return Err(self.terminal(&p.id, e, true, call).await?);
+            }
+        }
+        let mut tx = self.write(call).await?;
+        tx.hold_login(&p, &self.vault).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(super) async fn callback(
+        &self,
+        uri: &Uri,
+        ip: Option<IpAddr>,
+        call: &Call,
+    ) -> Result<Response> {
+        let q = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
+        let get = |k: &str| q.clone().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+        let binding = get("binding").is_some();
+        let mut app = binding && get("app").as_deref() == Some("1");
+        let mut ok = false;
+        if !binding && let Some(state) = get("state").filter(|s| word(s, 43, 43)) {
+            let pending = self
+                .read()
+                .await?
+                .pending_login(None, Some(&hash(&state)), &self.vault, None)
+                .await;
+            if let Ok(p) = pending {
+                app = p.secret.app_return;
+                let code = get("code")
+                    .filter(|_| get("error").is_none())
+                    .unwrap_or_default();
+                ok = self.redeem(p, &code, ip, call).await.is_ok();
+            }
+        }
+        let (title, note) = if binding {
+            ("返回 NexBot", "请回到账号设置查看授权结果。")
+        } else if ok {
+            ("授权完成", "请返回 NexBot 继续。")
+        } else {
+            ("登录未完成", "请回到 NexBot 重新登录。")
+        };
+        let refresh = if app {
+            r#"<meta http-equiv="refresh" content="0;url=nexbot://auth/complete">"#
+        } else {
+            ""
+        };
+        let link = if app {
+            r#"<p><a href="nexbot://auth/complete">返回 NexBot</a></p>"#
+        } else {
+            ""
+        };
+        let html = format!(
+            r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{refresh}<title>{title} · NexBot</title><body style="font:16px system-ui;margin:80px auto;padding:24px;max-width:420px"><h1>{title}</h1><p>{note}</p>{link}</body></html>"#
+        );
+        Ok(([("cache-control","no-store"),("referrer-policy","no-referrer"),("x-frame-options","DENY"),("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")],Html(html)).into_response())
+    }
+}

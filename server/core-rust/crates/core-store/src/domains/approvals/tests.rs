@@ -1,0 +1,474 @@
+use super::*;
+use crate::{
+    Store,
+    postgres::{
+        Outcome,
+        fixture::{call, isolated},
+    },
+    test_support::workspace,
+};
+use std::sync::atomic::{AtomicI64, Ordering};
+
+struct Fixture(AtomicI64);
+fn facts() -> Call {
+    Call {
+        bot: "b".into(),
+        tool: "device.exec".into(),
+        args: json!({"action":"device.exec","deviceId":"dev"}),
+        argument_hash: "a".repeat(64),
+        policy: 1,
+        resource: 4,
+        live: true,
+        device: true,
+        local_snapshot: Some(4),
+        local_active: Some(4),
+        mismatch: false,
+        remember_disabled: false,
+    }
+}
+impl Runtime<PgWrite> for Fixture {
+    fn lock_call<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: bool) -> Pending<'a, Call> {
+        Box::pin(async { Ok(facts()) })
+    }
+    fn apply<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        call: &'a str,
+        d: &'a Decision<'a>,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let key = EffectKey::new("device", call, "dev", 0)?;
+            if d.allow {
+                tx.consume_approval(
+                    call,
+                    &facts(),
+                    Some(Effect {
+                        wid: tx.context().wid(),
+                        key,
+                        kind: "device".into(),
+                        payload_ref: call.to_string(),
+                        due_ms: 1,
+                    }),
+                )
+                .await?
+            }
+            Ok(())
+        })
+    }
+    fn expired<'a>(&'a self, _: &'a mut PgWrite, call: &'a str) -> Pending<'a, ()> {
+        Box::pin(async move {
+            assert_eq!(call, "expired");
+            Ok(())
+        })
+    }
+    fn audit<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        action: &'static str,
+        _: &'a str,
+        details: Value,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            assert!(!details.to_string().contains("sensitive"));
+            assert!(matches!(
+                action,
+                "approval.decide" | "approval.rule.revoke" | "auto-approval.settings"
+            ));
+            Ok(())
+        })
+    }
+}
+impl Reviewer<PgWrite> for Fixture {
+    fn resolve<'a>(&'a self, _: &'a mut PgWrite, _: &'a Value) -> Pending<'a, Option<Model>> {
+        Box::pin(async {
+            Ok(Some(Model {
+                connection_id: "c".into(),
+                model: "m".into(),
+                version: 1,
+                context_window: 65536,
+                max_output: 1024,
+            }))
+        })
+    }
+    fn current<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        id: &'a str,
+    ) -> Pending<'a, Option<Review>> {
+        Box::pin(async move {
+            Ok(Some(Review {
+                id: id.into(),
+                source: "NexBot".into(),
+                tool: "device.exec".into(),
+                summary: facts().args.to_string(),
+                detail: None,
+                expires: if id.starts_with("expired:") {
+                    1
+                } else {
+                    9007199254740991
+                },
+                origin: Origin::Bot {
+                    hash: "a".repeat(64),
+                    last_input: Some(self.0.load(Ordering::Relaxed)),
+                    app_only: false,
+                },
+                context: if self.0.load(Ordering::Relaxed) == 42 {
+                    json!({"input":"YWJjZA=="})
+                } else {
+                    json!({"bot":"b"})
+                },
+            }))
+        })
+    }
+    fn apply_cli<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a Review,
+        _: &'a Verdict,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
+const SEED: &str =
+    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');";
+#[tokio::test]
+async fn click_race_revocation_expiry_and_interrupted_device() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        assert!(owner(&ctx).is_err());
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        assert!(db.other.write(&ctx, &f).await.is_err());
+        db.seed(&store, &ctx, &f, SEED).await;
+        let port = Fixture(AtomicI64::new(0));
+        let hash = "a".repeat(64);
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        let id = tx
+            .propose_approval("call", &hash, 1)
+            .await
+            .expect("propose");
+        tx.commit().await.expect("save");
+        let click = async |via| {
+            let d = Decision {
+                id: &id,
+                hash: &hash,
+                session: "s",
+                discuss: false,
+                allow: true,
+                remember: true,
+                via,
+            };
+            let mut tx = store.write(&ctx, &f).await?;
+            tx.decide_approval(&port, &d).await?;
+            tx.commit().await?;
+            Ok::<(), CoreError>(())
+        };
+        let (a, b) = tokio::join!(click(Via::Owner), click(Via::Channel));
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert!(click(Via::Owner).await.is_err());
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        let rule = tx
+            .approval_rule(&facts())
+            .await
+            .expect("match")
+            .expect("rule");
+        let mut stale = facts();
+        stale.local_active = None;
+        assert!(
+            tx.approval_rule(&stale)
+                .await
+                .expect("device authorization revoked")
+                .is_none()
+        );
+        tx.revoke_rule(&port, &rule, "b").await.expect("revoke");
+        assert!(tx.approval_rule(&facts()).await.expect("absent").is_none());
+        let cancelled = tx.propose_approval("cancel", &hash, 1).await.expect("card");
+        assert!(tx.cancel_approval("cancel").await.expect("cancel"));
+        assert!(
+            tx.decide_approval(
+                &port,
+                &Decision {
+                    id: &cancelled,
+                    hash: &hash,
+                    allow: true,
+                    session: "s",
+                    remember: false,
+                    discuss: false,
+                    via: Via::Owner
+                }
+            )
+            .await
+            .is_err()
+        );
+        let mut attempts = tx.claim_due("device", 5).await.expect("due");
+        assert_eq!(attempts.len(), 1);
+        let a = attempts.remove(0);
+        tx.commit().await.expect("claim");
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        tx.sending(&a).await.expect("sending");
+        tx.commit().await.expect("sent");
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        tx.finish(&a, Outcome::Unknown).await.expect("uncertain");
+        tx.commit().await.expect("save");
+        db.seed(&store,&ctx,&f,"INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
+            VALUES(app.current_wid(),'late','expired','personal','local-owner',repeat('a',64),1,'pending',1,2)").await;
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1").bind(db.wid).execute(&db.admin).await.expect("expire");
+        let fresh = db.fresh_store().await;
+        let f = ctx.claim(&fresh, &call()).await.expect("takeover");
+        let mut tx = fresh.write(&ctx, &f).await.expect("write");
+        assert_eq!(
+            tx.interrupted_device("call", &a.key)
+                .await
+                .expect("explain")["outcome"],
+            "interrupted"
+        );
+        assert!(
+            tx.claim_due("device", 1)
+                .await
+                .expect("no retry")
+                .is_empty()
+        );
+        assert!(
+            tx.consume_approval(
+                "call",
+                &facts(),
+                Some(Effect {
+                    wid: db.wid,
+                    key: a.key.clone(),
+                    kind: "device".into(),
+                    payload_ref: "call".into(),
+                    due_ms: 1
+                })
+            )
+            .await
+            .is_err()
+        );
+        let d = Decision {
+            id: "late",
+            hash: &hash,
+            session: "s",
+            discuss: false,
+            allow: true,
+            remember: false,
+            via: Via::Owner,
+        };
+        assert!(tx.decide_approval(&port, &d).await.is_err());
+        tx.expire_approvals(&port).await.expect("expire");
+        assert!(tx.pending_approvals().await.expect("list").is_empty());
+        tx.commit().await.expect("finish");
+    }
+    isolated(scenario).await;
+}
+#[tokio::test]
+async fn model_rechecks_input_watermark_and_consumes_once() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        let key = VaultKey::from_root(&[42; 32], None).expect("key");
+        let p = Fixture(AtomicI64::new(0));
+        let auto = Auto {
+            key: &key,
+            runtime: &p,
+            reviewer: &p,
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        let s = json!({"enabled":true,"script":"  test\r\nrules ","selection":null,"version":0});
+        let settings = tx.save_approval_config(&auto, &s).await.expect("settings");
+        assert_eq!(settings["script"], "test\nrules");
+        assert!(tx.save_approval_config(&auto, &s).await.is_err());
+        tx.commit().await.expect("saved");
+        for changed in [true, false] {
+            let mut tx = store.write(&ctx, &f).await.expect("write");
+            let call_id = if changed { "changed" } else { "current" };
+            let id = tx
+                .propose_approval(call_id, &"a".repeat(64), 1)
+                .await
+                .expect("card");
+            let r = p
+                .current(&mut tx, "NexBot", &id)
+                .await
+                .expect("context")
+                .expect("open");
+            assert_eq!(
+                tx.queue_review(&auto, &r).await.expect("queue"),
+                Gate::Review
+            );
+            tx.commit().await.expect("save");
+            let mut tx = store.write(&ctx, &f).await.expect("write");
+            let a = tx.claim_due(REVIEW, 1).await.expect("claim").remove(0);
+            tx.commit().await.expect("ack");
+            let mut tx = store.write(&ctx, &f).await.expect("write");
+            let job = tx
+                .start_review(&auto, &a)
+                .await
+                .expect("send")
+                .expect("prompt");
+            tx.commit().await.expect("ack");
+            if changed {
+                p.0.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut tx = store.write(&ctx, &f).await.expect("write");
+            let result = Completion {
+                output: r#"{"decision":"allow","reason":"ok"}"#.into(),
+                input: 2,
+                output_tokens: 1,
+                cache_read: 0,
+                cache_write: 0,
+            };
+            tx.complete_review(&auto, &a, &job, Some(&result))
+                .await
+                .expect("complete");
+            let history = tx.approval_history(&key).await.expect("history");
+            assert_eq!(
+                history[0]["decision"],
+                if changed { "ask" } else { "allow" }
+            );
+            assert!(tx.approval_rule(&facts()).await.expect("rule").is_none());
+            tx.commit().await.expect("commit");
+        }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn encoded_vault_material_never_leaves_the_outbox() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        let key = VaultKey::from_root(&[42; 32], None).expect("key");
+        let p = Fixture(AtomicI64::new(42));
+        let auto = Auto {
+            key: &key,
+            runtime: &p,
+            reviewer: &p,
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        let s = json!({"enabled":true,"script":"","selection":null,"version":0});
+        tx.save_approval_config(&auto, &s).await.expect("config");
+        let body = json!({"scene":"example","form":{"fields":[{"type":"password","label":"PIN","key":"p"}]},"values":{"p":"abcd"}});
+        tx.vault_create(
+            &key,
+            &body,
+            "user",
+            &crate::domains::vault::Audit::app("user", None),
+        )
+        .await
+        .expect("secret");
+        let id = tx
+            .propose_approval("sensitive", &"a".repeat(64), 1)
+            .await
+            .expect("card");
+        let r = p
+            .current(&mut tx, "NexBot", &id)
+            .await
+            .expect("context")
+            .expect("open");
+        tx.queue_review(&auto, &r).await.expect("queue");
+        tx.commit().await.expect("saved");
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        let attempt = tx.claim_due(REVIEW, 1).await.expect("claim").remove(0);
+        tx.commit().await.expect("claim");
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        assert!(
+            tx.start_review(&auto, &attempt)
+                .await
+                .expect("check")
+                .is_none()
+        );
+        assert_eq!(
+            tx.approval_hint(&key, "NexBot", &id)
+                .await
+                .expect("hint")
+                .as_deref(),
+            Some("包含敏感信息")
+        );
+        assert_eq!(tx.pending_approvals().await.expect("owner").len(), 1);
+        tx.commit().await.expect("release");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn sparse_approval_history_retains_the_last_hundred_requests() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let key = VaultKey::from_root(&[42; 32], None).expect("key");
+        let p = Fixture(AtomicI64::new(0));
+        let auto = Auto {
+            key: &key,
+            runtime: &p,
+            reviewer: &p,
+        };
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        tx.save_approval_config(
+            &auto,
+            &json!({"enabled":true,"script":"","selection":null,"version":0}),
+        )
+        .await
+        .expect("config");
+        let body = key.encrypt(b"{}").expect("history");
+        // Interleaved gaps simulate deleted history or numbers consumed by other workspaces.
+        sqlx::query(
+            "INSERT INTO app.auto_approval_log(wid,source,request_id,created_at,body)
+            SELECT $1,'NexBot',n::text,1,$2 FROM generate_series(1,200) AS history(n) ORDER BY history.n",
+        )
+        .bind(db.wid)
+        .bind(body)
+        .execute(tx.connection())
+        .await
+        .expect("seed");
+        sqlx::query("DELETE FROM app.auto_approval_log WHERE wid=$1 AND request_id::int%2=0")
+            .bind(db.wid)
+            .execute(tx.connection())
+            .await
+            .expect("gaps");
+        tx.commit().await.expect("save");
+        let record = async |id: &str| {
+            let mut tx = store.write(&ctx, &fence).await?;
+            let r = p.current(&mut tx, "NexBot", id).await?.expect("context");
+            assert!(matches!(tx.queue_review(&auto, &r).await?, Gate::Ask(_)));
+            tx.commit().await
+        };
+        let (one, two) = tokio::join!(record("expired:a"), record("expired:b"));
+        one.expect("first request");
+        two.expect("second request");
+        record("expired:a").await.expect("same request");
+        let mut tx = store.write(&ctx, &fence).await.expect("read");
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT request_id FROM app.auto_approval_log WHERE wid=$1 ORDER BY id",
+        )
+        .bind(db.wid)
+        .fetch_all(tx.connection())
+        .await
+        .expect("retained");
+        assert_eq!(ids.len(), 100);
+        assert_eq!(
+            ids[..98],
+            (5..200)
+                .step_by(2)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(ids[98..].contains(&"expired:a".to_owned()));
+        assert!(ids[98..].contains(&"expired:b".to_owned()));
+        let history = tx.approval_history(&key).await.expect("history");
+        assert_eq!(history.len(), 100);
+        assert!(
+            history
+                .windows(2)
+                .all(|rows| rows[0]["id"].as_i64() > rows[1]["id"].as_i64())
+        );
+        tx.commit().await.expect("done");
+    }
+    isolated(scenario).await;
+}

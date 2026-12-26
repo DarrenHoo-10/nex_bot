@@ -8,6 +8,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
 core-domain = { path = "../core-domain" }
 core-wire = { path = "../core-wire" }
 core-store = { path = "../core-store" }

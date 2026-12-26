@@ -16,7 +16,7 @@ Cargo 2024 工作区。公共入口 G 为 `core-edge`，工作区服务 W 为 `c
 
 | 组 | 目录与进程 |
 |---|---|
-| 1 | `core-store/src/postgres/`、`core-admin/src/import/`、`migrations/`。迁移 0001–0006 和接入说明见下文 |
+| 1 | `core-store/src/postgres/`、`core-admin/src/import/`、`migrations/`。迁移 0001–0006、0010 和接入说明见下文 |
 | 2 | D01 `public_assets` G、D02 `identity` G/W |
 | 3 | D06 `bots` W、D07 `conversations` W、D08 `runtime` W、D15 `models` W，另管 `core-runner/src/supervisor/` |
 | 4 | D03 `sync_push` G/W、D04 `devices` W、D05 `dictation` G/W、D14 `attachments` W |
@@ -39,6 +39,24 @@ G 组合根分别创建 `public_state` 和 `internal_state`，**必须注入不�
 组合根用 `AppState::new(shutdown, config, store, auth)` 注入 `EdgeState` 或 `WorkspaceState`。`RequestAuth::authorize(route, parts, call)` 只能访问请求头、方法、URI 和扩展。G 丢弃外来 `x-request-id`，签发时从 `parts.extensions.get::<RequestId>()` 取新 UUID。W 的授权适配器取出原始信封和签名，调用 `verifier.check(SignedEnvelope { raw, signature }, parts.method.as_str(), route, call).await`。`route` 是本次匹配的 `RouteId`，信封内 `route` 为 `GET /api/things/{id}` 这样的“方法 空格 模板”。
 
 `GrantVerifier::verify(request, call)` 必须对 `request.signed.raw` 和 `request.signed.signature` 验签，再核对本地目标、nonce、撤销与实时权限。用目录事实调用 `request.grant(destination, principal, capabilities, cut_epoch, session)`。用户传 `Some(Session { id, version })`，设备、外部 Bot、无会话回调分别用 `Principal::Device`、`ExternalBot`、`Callback` 和 `None`。公共校验拒绝会话字段缺半、空 ID、版本不符或主体类型不符。成功后 `ctx.session()` 保留会话，W 的 `Required<RequestId>` 与响应头沿用已验证的 `ctx.request_id()`。不得从客户端头直接构造上下文或写权。
+
+### 旧版请求摘要
+
+各域必须统一使用 `core_domain::legacy_digest`，禁止各自实现排序或数字格式化。先复现旧调用点的选字段、去重、数组顺序和文本处理，再按旧代码选择输入。
+
+- `hash(text)` 按 UTF-8 取 SHA-256 小写十六进制。普通 Bot 消息直接传处理后的正文。需要二进制收据时对同一段原文调用 `RequestHash::of(text.as_bytes())`，避免重复哈希。
+- 旧版 `hash(canonical(...))` 用 `hash(&canonical(&value))`。默认固定 `en-US`，与旧服务一致。其他排序环境可显式指定，如 `canonical_with_locale(&value, Locale::ZhCn)`。
+- 工作区启用 `serde_json/preserve_order`，从原始 JSON 解析的 `Value` 保留插入顺序，`localeCompare` 相等的不同键也能按原序处理。JSONB 读回后无法恢复这个顺序。旧版 `hash(JSON.stringify(...))` 用 `serde_json::from_slice::<JsValue>(raw)?` 解析原文，取 `json_stringify(&value)` 后再哈希，仅提前排列整数索引键。
+
+显式 `undefined` 用 `JsValue::Undefined` 构造，旧版 canonical 用 `value.canonical(locale)`。两种编码的根值为 `undefined` 时返回 `None`，不可当成缺字段、`null` 或空串。数字按 JS 双精度舍入，超安全整数可能合并。孤立 UTF-16 代理项和溢出数字在 JSON 解析时拒绝。见[可执行示例](crates/core-domain/src/legacy_digest.rs)。用完整 ICU 的 Node 24 运行 `node scripts/generate-legacy-digest.mjs` 可从旧版生成固定对照样本。
+
+### 旧版工作区密文
+
+各域共用 `core_domain::legacy_crypto::WorkspaceCipher`。主工作区用 `WorkspaceCipher::from_root(root, None)?`，其他工作区传 `Some(directory)`，其中 `directory` 是服务端记录的旧目录键（64 位小写十六进制）。只收到已派生密钥的工作进程用 `from_workspace_key(key)?`，避免再次派生。密钥加载、签名和领域数据校验由调用方负责。
+
+`encrypt` 和 `decrypt` 处理旧版 UTF-8 文本，附件沿用原 Base64 文本。JSON 信封可用 `encrypt_json` 和 `decrypt_json`。解密结果中的版本、条目 ID 等仍须校验。`verify` 仅验证密文认证与 UTF-8，不返回明文。调用方负责清理输入密钥和反序列化后的敏感字段。
+
+固定样本来自 `node scripts/legacy-crypto.mjs --generate`，使用合成密钥和旧版随机 IV。保留旧 TypeScript 源码且安装 Node 24 时，用 `cargo test -p core-domain --test legacy_crypto -- --include-ignored` 额外验证旧版读取本次 Rust 输出并重新加密。
 
 ### 服务、提取器和后台任务
 
@@ -195,6 +213,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
 ### 事务和任务
 
 - 仓库只在 core-store 内对 `PgTx<M: Send>` 添加读方法，对 `PgWrite` 添加写方法。查询用 `self.connection()`，显式绑定 `self.context().wid()`。SQLx 错误经 `postgres::db_error` 脱敏。跨域传同一个 `&mut PgWrite`，由最外层依次 reserve_input、调用各域、complete_input、append_event（已有触发器时省略）、enqueue、commit、ACK。事务内不等网络。
+- **加锁顺序**：同时涉及任务状态和业务记录的事务（开始、结束、停止、恢复、归档、转交，以及归档或删除 Bot），第一句先调用 `tx.lock_workflow().await?`，之后才能锁行或写入。同一工作区里这类事务依次执行，和旧版单线程一致，不同工作区互不影响。重复调用无额外开销，跨域函数各自调用即可。测试里在锁过 `app` 表的行之后才首次调用会直接报错。流式写入、单域编辑和只读查询不用它，拿着它时不等网络。排队最多 1.5 秒，超时返回 `Busy`，后台任务下一轮重试。各域不再另设工作区级咨询锁。
 - `tx.notify_on_commit("todos")` 在提交成功后唤醒 `state.store()?.subscribe()` 的本进程订阅者。按 wid 过滤，通知丢失或滞后时重读数据库。跨进程副作用靠带稳定键的 outbox 和回执恢复。
 
 ## PostgreSQL 17
@@ -209,6 +228,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
 | 0004 | 领取、续约、写权守卫、不可变回执、事件函数、最小权限配置 |
 | 0005 | 入口身份、撤销、路由和共享回执，导入批次、检查点、序号水位与封存 |
 | 0006 | 规范会话事件、分支、检查点与待决工具 |
+| 0010 | 旧库写入顺序，每张挂接表一个跨工作区共享序列，封存时仅向前推进 |
 
 运维预建互不继承、无所有权或额外授权的登录名，登记 workspace 与 authority。迁移所有者调用 `SELECT control.provision($1,$2,$3)`，三个参数依次为 wid、登录名、用途。每个登录名只能绑定一个 wid 和用途。runtime 读写业务表，shadow 只读，import 只在 IMPORTING 阶段装载，edge 仅访问公共控制面。G 使用独立公共资源 wid，路由中的 target_wid 不授予业务访问权。新表执行 `control.protect` 和 `control.guard`，再重跑 provision。切换记录、进程存活通道与角色创建由运维控制器维护。不得把高权连接传给应用。激活 W 前必须装入 app.sync_head，恢复源游标、隐私代次和修订号。
 
@@ -294,13 +314,102 @@ pub async fn load(
 
 - 只读冻结的 SQLite Backup API 副本。规范化父目录后拒绝末段链接、非常规文件和带 `-wal` 或 `-journal` 的快照。先检查完整性、源外键和列清单。SQLite 内部表由内核处理，sqlite_sequence 参与序号水位核验。其他表缺任何一张都会失败。
 - Copy 是默认处置。FTS 虚表及每张影子表逐个用 `Mapping::omit(name, Disposition::Rebuild)` 登记，实际重建由对应域完成。Skip 明确排除。Archive 必须提供真实归档目标和列映射。Split 为同一源表声明多项映射，Merge 为多个来源声明同一目标，均用 `Mapping { disposition: …, ..Mapping::copy(…) }` 设置。合并必须通过源键或派生列避免目标主键碰撞。
-- keys 按 SQLite 主键顺序，确实无主键时使用 `&["rowid"]` 并映射或显式忽略 rowid。逐列声明 source、target、nullable 和 convert，`ignored` 列出省略的源列，`defaults` 声明由 PG 默认值补齐的目标列。filter 和 `Column::derived` 用原始源列名取值，validate 按转换后的目标列名取值。空键、重复键、无效 UTF-8、文本 NUL、非有限数均阻断。
-- Integer 默认限制 JS 安全范围，InternalI64 仅供内部计数，Int4 校验 32 位范围。Boolean 只收 0/1，Jsonb 接收 JSON 文本，Uuid 接收 UUID 字符串，Timestamptz 接收 Unix 毫秒或 RFC3339，TextArray 接收 JSON 字符串数组。Ciphertext 禁止转换，空表或全 NULL 仍须配置 Secrets。根钥、派生密钥及解密缓冲区使用 zeroize 清理。
+- keys 按 SQLite 主键顺序，确实无主键时使用 `&["rowid"]` 并映射或显式忽略 rowid。逐列声明 source、target、nullable 和 convert，`ignored` 列出省略的源列，`defaults` 声明由 PG 默认值补齐的目标列。filter 和 `Column::derived` 用原始源列名取值，validate 按转换后的目标列名取值。NULL 键、重复键、无效 UTF-8、文本 NUL、非有限数均阻断。空字符串和空字节串是有效分页键，业务限制交给 `validate` 和目标约束。
+- Integer 默认限制 JS 安全范围，InternalI64 仅供内部计数，Int4 校验 32 位范围。Boolean 只收 0/1，Jsonb 保留源 JSON 的十进制数字，用 PG 的 `jsonb::text` 统一规范化预期值和反读值，Uuid 接收 UUID 字符串，Timestamptz 接收 Unix 毫秒或 RFC3339，TextArray 接收 JSON 字符串数组。密文列均禁止 convert 和 derive，空表或全 NULL 仍须配置 Secrets。非空密文在过滤前逐条验证可解性。根钥、派生密钥及解密缓冲区使用 zeroize 清理。
 - 目标默认 app，也可指定 control 公共业务表。只向当前 IMPORTING 区开放公共导入，写入还要匹配未封存批次。框架注入 wid，按 PG 实际主键反读，支持仅含 wid 的头表。首次块不忽略冲突，按类型、长度和 NULL 计算摘要校验。报告的 mappings 逐项列出快照编号、来源、去向、处置、忽略列、默认列、扫描行数和过滤行数，不含数据内容。
-- 普通表按依赖顺序导入，每页与检查点原子提交。遇到第一个带可延迟外键的目标后，将该表和余下表放进同一事务，允许跨块和跨表前向引用。全部装入后按目标合计行数、核对孤儿、最大序号和水位，最终检查延迟约束并提交。导入事务上限 300 秒。已提交的普通块支持断点重跑，延迟组失败则整组重做。
-- 批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换或校验规则时升级版本。相同计划重跑复查已提交块，核验完成才用 `seal=true` 封存。脏批由运维清理重建。
+- 按 PG 目标外键跨快照排序，父表在前。多张表互相引用或单表自引用时，每个强连通分量单独开事务。组内先满足不可延迟的依赖，剩下的环必须能延迟。组末立即执行 `SET CONSTRAINTS ALL IMMEDIATE` 并提交。其他表逐页与检查点原子提交，即使外键可延迟也一样。每次运行独占一条连接，每个有数据的目标最多创建一张临时表，分块清空复用，运行结束或取消时关闭连接。
+- 每笔事务默认上限 300 秒。可用 `plan.run_with_cycle_timeout(pool, &files, 600, |_| true).await` 将每个循环组的事务上限改为 600 秒，普通页与核对事务保持 300 秒。配置单位为秒，范围 1 到 2,147,483。
+- 同一工作区只允许一次导入。进程内先检查占用，再用专用 PG 连接获取会话级非阻塞锁，冲突返回 `Error::AlreadyRunning`（已有导入在运行）。JSONB 源值含不支持的 Unicode 零字符或数值超出范围时，`Error::InvalidSource` 仅报告源表和列，不包含字段内容。
+- 装载提交后，在独立事务中逐页按主键反读，对比检查点的源摘要和预期目标摘要。再逐表核对总数、孤儿、最大序号与水位。`inserted` 为本次新增行数，`checked` 为已反读核对行数，`verified_tables` 为已完成汇总核对的目标数。
+- `progress` 在普通页、循环组提交后以及每个核对页、目标汇总完成后调用。返回 false 后可用相同计划续做，已提交块只复核，未提交的循环组整组重做。重跑会重新核对所有页，全部通过才允许 `seal=true` 封存。批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换、校验规则或摘要格式时升级版本。脏批由运维清理重建。
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
+
+### 保留 SQLite 写入顺序
+
+冻结写入后用 SQLite Backup API 直接生成一致副本，关闭副本再导入。同时保留 `sqlite_sequence` 和使用旧行号的分页、删除及迁移进度。普通表的隐式行号可能因 `VACUUM` 改变，取快照前后不要做 `VACUUM`、`VACUUM INTO`、导出重建、补列或重新插入。已重排的副本无法从主键或时间戳推回原行号。
+
+有主键的表继续按原主键翻页，另加 `Column::legacy_seq()`，等价于把源 `rowid` 以 InternalI64 映射到目标 `legacy_seq`。无主键才用 `&["rowid"]` 翻页。声明隐式行号时，WITHOUT ROWID 表或含同名列的表（忽略大小写）会在预检时返回 `Error::Mapping`。原始行号可以为零或负数。对外暴露的游标仍由领域检查 JS 安全范围。
+
+```rust
+use core_admin::import::{Column, Kind, Mapping};
+
+const NOTES: Mapping = Mapping::copy("notes", "app.notes", &["id"], &[
+    Column::new("id", Kind::Text),
+    Column::new("body", Kind::Text),
+    Column::legacy_seq(),
+]);
+```
+
+`legacy_seq` 自动把对应源列登记为 `Mapping.sequence` 的水位来源。也可显式指定 `sequence: Some("rowid")`。对于已经命名的 INTEGER PRIMARY KEY AUTOINCREMENT，直接用该列名和对应整数映射。每个目标只有一个水位来源，水位列必须是不可空、未转换的 Integer 或 InternalI64。按目标反读核对每页及实装最大值，再取过滤前源最大值、sqlite_sequence 和 0 三者的最大值加一。导入上限为 `next_seq ≤ 1,000,000,000,000`，预检和 PG 均限制，给后续增长留出 JS 安全整数余量。修改映射时升级计划版本。
+
+0010 为每个目标表维护一个共享 PostgreSQL 序列。所有工作区共用，**单个工作区内的号码不连续**，还会因回滚和冲突留空号。不要用编号差计算数量。例如保留最近 100 条审批日志应在 wid 范围内按 id 倒序删除 OFFSET 100 之后的行，不能用 max(id)-100。跨区共享会使外露编号的差值反映其他区取号或水位跳变，不能据此推断单区业务量。
+
+迁移所有者使用唯一入口 `control.attach_legacy_seq(目标表,列名,允许换号)`。第三参数默认 false。适用于受保护的普通 app 表。列必须为 bigint NOT NULL，**不得设默认值或使用 identity**，须有 (wid,列) 主键或唯一约束。先执行 protect、guard，再挂接，最后按上文重跑 provision。禁止自行创建序列或手写行触发器。
+
+```sql
+CREATE TABLE app.notes (
+  wid uuid NOT NULL, id text NOT NULL, body text NOT NULL,
+  legacy_seq bigint NOT NULL, PRIMARY KEY(wid,id), UNIQUE(wid,legacy_seq)
+);
+SELECT control.protect('app.notes'), control.guard('app.notes');
+SELECT control.attach_legacy_seq('app.notes','legacy_seq');
+
+-- 已绑定写权的业务事务中
+INSERT INTO app.notes(wid,id,body) VALUES(app.current_wid(),$1,$2)
+  ON CONFLICT (wid,id) DO UPDATE SET body=excluded.body
+  RETURNING legacy_seq;
+```
+
+- 命名键按实际列调用，例如 `SELECT control.attach_legacy_seq('app.group_messages','seq')`。agent_topic_inputs 用 position，auto_approval_log 和 cli_agent_spans 用 id。0010 已挂接 todo_events.id。sync_events 仍用同步头，不挂接此机制。
+- 空工作区无需初始化。导入显式写原号，封存先核验水位列、登记、守卫和触发器。最后才对每张表短暂互斥，序列只前进不回拨。重复挂接、同一批次重复调用 finish_batch 和新切换代次重新封存均不会重置序列。封存过的批次不可重新装载。切回后再切须由控制器建立新代次，另行准备好空目标。
+- 运行角色省略序号列，**不得用 `max(列)+1` 自行取号**，并发时会撞键。**不得在 ON CONFLICT 中写 `列=excluded.列`**，该值已在插入前分配，更新旧行会被拒绝。默认禁止改号和置 NULL。仅 feishu_chat_history 调用 `control.attach_legacy_seq('app.feishu_chat_history','legacy_seq',true)`，冲突更新时显式赋 NULL 让触发器换号，旧端删除副作用另行处理。
+- **排序**。附件显示、标注、同时间最近一条、固定快照分页可直接用 legacy_seq 破同值。取号次序不保证提交次序，先取 2 的事务可能晚于取 3 的事务提交。
+- **增量游标**。若读者记下 3 并继续查 `legacy_seq > 3`，会漏掉迟到的 2。所有写者必须在同一写事务中先锁定覆盖该游标范围的同一条稳定所属行，再插入并持锁至提交。例如每个用户独立消费时先执行 `SELECT id FROM app.users WHERE wid=app.current_wid() AND id=$1 FOR UPDATE` 并确认命中。跨用户的工作区游标需要同一工作区级锁，不能各锁不同会话。同步事件继续使用原有同步头与提交发布机制。
+
+### 按旧表的空串含义选择密文类型
+
+| 声明 | 源列为 `''` 时的处理 |
+|---|---|
+| `Kind::Ciphertext` | 普通密文。即使设置 nullable 或过滤掉该行也会拒绝空串。 |
+| `Kind::OptionalCiphertext` | 空串表示没有值，如 `auto_approval_settings.script` 使用默认脚本。filter 仍看到原始空串，可以丢弃该行。保留行时须声明 `nullable: true` 并写入可空目标列，validate 看到 NULL。 |
+| `Kind::OffloadableCiphertext` | 空串表示整文件密文已转存，原样保留。摘要必须为 64 位十六进制 SHA-256。聊天附件通过 attachment_objects 关联，CLI 图片从本行读取。 |
+
+对象键不能为空、首尾不能有空白，键和 ETag 均不能含控制字符。对象键和摘要列必须实际映射，不能放进 ignored。跨表时关联表必须导入且恰好匹配一行。对象路径归属和远端对象内容由领域核对。
+
+CLI 直传还会在同一列保存 `oss-gcm-v1:` 加密钥密文。只有下面显式声明 `envelope_prefix` 的列允许这种格式。验证时剥去前缀解密，存储和反读时保留全文。此时 ciphertext_hash 为非空 ETag，原样保留双引号。这条规则只用于带前缀的行。常规非空 Base64 密文仍逐条验证。普通可空密文使用 `Kind::Ciphertext` 加 `nullable: true`。
+
+只有长度为零的文本是空串。SQL NULL 仍按 nullable 处理，空白文本必须通过密文校验。核对阶段按映射统计 `absent_ciphertext_rows`，一行中任意数量的 OptionalCiphertext 空串计一次，含被过滤的行。报告总数是各映射的行数之和。SQL NULL、已转存对象和加密后的空明文均不计入。重跑重新统计，切换前请按来源和目标对照各项计数。
+
+```rust
+use core_admin::import::{Column, Kind, ObjectLookup};
+
+// 脚本分表的 filter 排除原始空串。若保留原行，使用可空列。
+const SCRIPT: Column = Column::new("script", Kind::OptionalCiphertext);
+const NULLABLE_SCRIPT: Column = Column { nullable: true, ..SCRIPT };
+const CLI_IMAGE: Column = Column {
+    envelope_prefix: Some("oss-gcm-v1:"),
+    ..Column::new("ciphertext", Kind::OffloadableCiphertext {
+        object_key: "object_key",
+        ciphertext_hash: "ciphertext_hash",
+        lookup: None,
+    })
+};
+const CHAT_FILE: Column = Column::new("ciphertext", Kind::OffloadableCiphertext {
+    object_key: "object_key",
+    ciphertext_hash: "ciphertext_hash",
+    lookup: Some(ObjectLookup {
+        table: "attachment_objects", local_key: "id", foreign_key: "attachment_id",
+    }),
+});
+```
+
+### 真实结构兼容性检查
+
+在下文的隔离测试库环境中，准备 Node 24 和仓库依赖，运行 `cargo test -p core-admin real_schema_inventory -- --ignored --nocapture`。夹具调用当前 `createWorkspaceService` 和 `ProjectionStore` 在临时目录建库，输出表种类、列类型、主键序号、外键和循环组。按实际结构生成测试用 PG 表和映射，检查合成数据装载中断、续做、核对中断、重跑及封存。各域的正式映射和 OSS 对象另行验收。
+
+- 可将 `CORE_RUST_COVERAGE_FILE` 指向本地覆盖清单，与 27 域逻辑表名逐项比对。
+- 默认生成 4096 行投影。设置 `CORE_RUST_PROBE_ROWS=122880` 和 `CORE_RUST_PROBE_UNINTERRUPTED=1` 可直接计时约 1 GB 的连续装载与核对。输出的 test_pid 可用于采集导入进程峰值工作集。
 
 ## 静态检查
 

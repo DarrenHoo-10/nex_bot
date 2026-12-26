@@ -1,1 +1,145 @@
-//! D02 · identity (group 2).
+//! Shared identity protocol. The master vault and transport keys are unrelated.
+mod crypto;
+use crate::{CoreError, Result, access::Session, ports::Call};
+use core_wire::domains::identity::{Client, Login, Upstream};
+pub use crypto::*;
+use serde_json::Value;
+use std::{collections::BTreeSet, future::Future, pin::Pin};
+use uuid::Uuid;
+
+pub const MONTH: i64 = 30 * 86_400_000;
+pub fn now() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+pub fn error(status: u16, message: &'static str) -> CoreError {
+    CoreError::Identity {
+        status,
+        message: message.into(),
+        code: None,
+    }
+}
+pub fn expired() -> CoreError {
+    error(401, "登录已失效，请重新登录")
+}
+pub fn invalid_challenge() -> CoreError {
+    error(401, "登录事务无效或已过期，请重新登录")
+}
+pub fn text(value: &Value, max: usize) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|s| s.encode_utf16().count() <= max)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(error(400, "请输入有效内容（长度超出限制或为空）"))
+}
+pub fn email(s: &str) -> bool {
+    let s = s.trim();
+    s.encode_utf16().count() <= 254
+        && !s.chars().any(|c| c.is_ascii_control())
+        && regex::Regex::new(
+            r"^[^\s@]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$",
+        )
+        .is_ok_and(|r| r.is_match(s))
+}
+pub fn default_name(display: &str, mail: &str) -> String {
+    let display = display.trim();
+    let candidate = if email(display) {
+        display.split('@').next()
+    } else if !display.is_empty() && !display.eq_ignore_ascii_case("owner") {
+        Some(display)
+    } else if email(mail) {
+        mail.trim().split('@').next()
+    } else {
+        None
+    };
+    let cleaned = candidate
+        .unwrap_or_default()
+        .replace(|c: char| c.is_ascii_control(), " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name = cleaned.chars().take(32).collect::<String>();
+    if name.trim().is_empty() {
+        "NexorAI 用户".into()
+    } else {
+        name.trim().into()
+    }
+}
+pub fn nickname(value: &Value) -> Result<&str> {
+    let s = value.as_str().ok_or(error(400, "请输入有效昵称"))?;
+    if s.chars().any(|c| c.is_ascii_control()) {
+        return Err(error(400, "昵称不能包含换行或控制字符"));
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(error(400, "昵称不能为空"));
+    }
+    if s.chars().count() > 32 {
+        return Err(error(400, "昵称不能超过 32 个字符"));
+    }
+    Ok(s)
+}
+
+pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+/// D04 supplies the live device projection. A missing projection cannot be
+/// treated as an empty device list during eviction.
+pub trait Devices: Send + Sync {
+    fn list<'a>(
+        &'a self,
+        clients: &'a [Client],
+        current: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, Value>;
+    fn login<'a>(
+        &'a self,
+        instance: Option<&'a str>,
+        call: &'a Call,
+    ) -> Pending<'a, DeviceSnapshot>;
+}
+pub struct DeviceSnapshot {
+    pub online: BTreeSet<String>,
+    pub name: Option<String>,
+}
+pub struct LegacyGrant<'a> {
+    pub id: &'a str,
+    pub target: Uuid,
+    pub upstream: &'a Upstream,
+    pub instance: Option<&'a str>,
+    pub name: &'a str,
+}
+/// Only the legacy session authority may consume a grant. The grant id must
+/// be committed with the SQLite receipt before returning.
+pub trait LegacyAccounts: Send + Sync {
+    fn accept<'a>(&'a self, grant: LegacyGrant<'a>, call: &'a Call) -> Pending<'a, Login>;
+    /// N revalidates the original credential and the exact session before
+    /// granting G permission to block a different client or isolate an account.
+    fn prepare_revoke<'a>(
+        &'a self,
+        wid: Uuid,
+        session: &'a Session,
+        token: &'a str,
+        client: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, ()>;
+    fn prepare_delete<'a>(
+        &'a self,
+        id: Uuid,
+        wid: Uuid,
+        session: &'a Session,
+        token: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, Upstream>;
+}
+
+/// G publishes committed references. Consumers use (wid, id) for durable
+/// deduplication and acknowledge only after committing the W/N transaction.
+pub struct Change {
+    pub id: String,
+    pub kind: String,
+    pub reference: String,
+    pub session_version: Option<i64>,
+    pub instance: Option<String>,
+}
+pub trait IdentityChanges: Send + Sync {
+    fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()>;
+}
