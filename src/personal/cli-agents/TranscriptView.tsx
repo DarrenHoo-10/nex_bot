@@ -52,6 +52,25 @@ const EMPTY_BLOCKS: readonly Block[] = [];
 const EMPTY_PAGE_MAP = new Map<string, string[]>();
 const EMPTY_TRANSCRIPT: TranscriptSyncState = { items: [], epoch: 0, more: false };
 
+/** Computes the clamped scrollTop inside `scroller` needed to align `target` without scrolling ancestor containers. */
+function scrollTopForChild(scroller: HTMLElement, target: Element, block: "start" | "center"): number {
+  const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const scrollerRect = scroller.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  const offset = block === "center"
+    ? targetRect.top - scrollerRect.top - (scrollerRect.height - targetRect.height) / 2
+    : targetRect.top - scrollerRect.top;
+  return Math.max(0, Math.min(maxTop, scroller.scrollTop + offset));
+}
+
+function scrollScrollerTo(scroller: HTMLElement, top: number, behavior: ScrollBehavior = "smooth"): void {
+  if (typeof scroller.scrollTo === "function") {
+    scroller.scrollTo({ top, behavior });
+  } else {
+    scroller.scrollTop = top;
+  }
+}
+
 /** Rightmost index in a vertically sorted turn list with `topAt(i) <= threshold` (or `0` when all are below).
  * Checks around `hint` first so steady scrolling measures only 1–3 turns instead of the full transcript. */
 export function findActiveTurnIndex(
@@ -739,6 +758,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     onScrollPillChangeRef.current?.(showScrollPill);
   }, [showScrollPill]);
   useEffect(() => () => { onScrollPillChangeRef.current?.(false); }, []);
+  const scheduleSyncActiveTurnRef = useRef<() => void>(() => {});
   const scheduleActiveTurnOnResizeRef = useRef<(viewportChanged: boolean, following: boolean) => void>(() => {});
   const scroll = useTranscriptScroll({
     scrollRef,
@@ -746,6 +766,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     observeKey: paneVisible && !hidden ? sessionKey : null,
     pillShowDistance: compact ? 280 : SCROLL_TO_BOTTOM_THRESHOLD,
     pillHideDistance: compact ? 120 : SCROLL_TO_BOTTOM_HIDE_THRESHOLD,
+    onFollowingChange: (following) => { if (following) scheduleSyncActiveTurnRef.current(); },
     onPillChange: setShowScrollPill,
     onResize: ({ viewportChanged, following }) => scheduleActiveTurnOnResizeRef.current(viewportChanged, following),
   });
@@ -1313,7 +1334,6 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   activeTurnIdRef.current = activeTurnId;
   const hasTimelineRef = useRef(false);
   const turnNodesDirtyRef = useRef(false);
-  const scheduleSyncActiveTurnRef = useRef<() => void>(() => {});
   const registerTurnNode = useCallback((id: string, node: HTMLElement | null) => {
     const nodes = turnNodesRef.current;
     if (node) {
@@ -1357,6 +1377,19 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       return;
     }
     const scrollerTop = scroller.getBoundingClientRect().top;
+    const scrollerBottom = scrollerTop + scroller.clientHeight;
+    // While following the tail (after sending a message or scrolling to the bottom), highlight
+    // the latest turn as soon as it is visible in the viewport instead of staying on the
+    // previous turn when the newest reply is shorter than the viewport.
+    if (scroll.followingRef.current && scroller.clientHeight > 0) {
+      const lastIndex = entries.length - 1;
+      if (entries[lastIndex]!.node.getBoundingClientRect().top < scrollerBottom) {
+        lastActiveIndexRef.current = lastIndex;
+        const latest = entries[lastIndex]!.id;
+        setActiveTurnId((prev) => (prev === latest ? prev : latest));
+        return;
+      }
+    }
     const threshold = scrollerTop + Math.min(140, Math.max(72, scroller.clientHeight * 0.25));
     const hint = lastActiveIndexRef.current >= 0
       ? lastActiveIndexRef.current
@@ -1413,17 +1446,26 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (!scroller) return;
     const node = turnNodesRef.current.get(turnId);
     if (!node || !node.isConnected) return;
-    scroll.detach();
+    const targetIndex = orderedTurnNodesRef.current.findIndex((entry) => entry.id === turnId);
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const targetTop = scrollTopForChild(scroller, node, "start");
+    const isLastTurn = prevOrderedTurnIdsRef.current.ids.at(-1) === turnId;
+    // Scroll only the transcript container (never scrollIntoView into outer wrappers/WebView).
+    if (isLastTurn && maxTop - targetTop <= 4) {
+      scroll.pinToBottom("smooth");
+    } else {
+      scroll.detach();
+      scrollScrollerTo(scroller, targetTop, "smooth");
+    }
     setActiveTurnId(turnId);
-    lastActiveIndexRef.current = orderedTurnNodesRef.current.findIndex((entry) => entry.id === turnId);
-    node.scrollIntoView({ behavior: "smooth", block: "start" });
+    lastActiveIndexRef.current = targetIndex;
     setFlashTurnId(turnId);
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     flashTimerRef.current = window.setTimeout(() => {
       setFlashTurnId((prev) => (prev === turnId ? null : prev));
       flashTimerRef.current = null;
     }, 1200);
-  }, [scroll.detach]);
+  }, [scroll.detach, scroll.pinToBottom]);
 
   const autoLoads = useRef(0);
   useEffect(() => {
@@ -1839,7 +1881,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (activeId && (last.id !== activeId || last.nav !== findNavNonce || last.query !== findQuery)) {
         lastScrolledFindRef.current = { id: activeId, nav: findNavNonce, query: findQuery };
         scroll.detach();
-        (anchor ?? activeEl)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+        const target = anchor ?? activeEl;
+        if (target) scrollScrollerTo(scroller, scrollTopForChild(scroller, target, "center"), "smooth");
       }
     });
     return () => cancelAnimationFrame(raf);
