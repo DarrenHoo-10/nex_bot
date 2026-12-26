@@ -28,6 +28,7 @@ pub async fn team_frame(
 ) -> Value {
     match handle(state,ctx,fence,call,facts).await{
  Ok(v)=>call.reply(&v),
+ Err(error) if core_domain::domains::teams::read_only(&call.command)=>call.reply(&json!({"ok":false,"error":error.public().message})),
  Err(_)=>call.reply(&json!({"ok":false,"status":"unknown","uncertain":true,"error":format!("持久幂等收据不可用（requestId: {}），已拒绝执行写入；请稍后运行 `nex status` 核对。",call.request().unwrap_or_default())}))
  }
 }
@@ -39,6 +40,14 @@ async fn handle(
     facts: &Snapshot,
 ) -> Result<Value> {
     let cipher = state.service::<WorkspaceCipher>()?;
+    if core_domain::domains::teams::read_only(&call.command) {
+        return state
+            .store()?
+            .read(ctx)
+            .await?
+            .team_read(call, facts, &cipher, fence.owner_boot())
+            .await;
+    }
     let mut refreshed;
     let facts = if call.command == "decide"
         && call.args["decision"] == "accept"

@@ -234,23 +234,15 @@ impl PgWrite {
         facts: &Snapshot,
         cipher: &WorkspaceCipher,
     ) -> Result<V> {
-        self.lock_workflow().await?;
-        let Principal::Device(device) = self.context().principal().clone() else {
-            return Err(CoreError::Forbidden);
-        };
-        if !call.valid() || device != facts.device {
+        if read_only(&call.command) {
             return Err(CoreError::Invalid);
         }
-        if call.command == "open" {
-            return Ok(fail("nex open 已移除，请用 nex start（跨设备加 --device）"));
+        if let Some(v) = team_identity(self.context().principal(), call, facts)? {
+            return Ok(v);
         }
-        let Some(reference) = call.r#ref.as_deref() else {
-            return Ok(fail("无法确认调用会话身份，请在活跃会话内执行协作命令"));
-        };
-        let key = format!("{device}:{reference}");
-        if key != facts.key || !facts.current_link {
-            return Err(CoreError::Forbidden);
-        }
+        self.lock_workflow().await?;
+        let key = facts.key.clone();
+        let device = facts.device.clone();
         let cmd = call.command.as_str();
         let req = call.request().unwrap_or_else(|| call.call_id.clone());
         let track = mutating(cmd);
@@ -276,65 +268,17 @@ impl PgWrite {
                 return Ok(stored(&cache, &req));
             }
         }
-        let task = if matches!(cmd, "task" | "report") {
-            call.args.get("taskId")
-        } else {
-            None
+        let (worker, run) = match self.team_actor(call, facts).await? {
+            Ok(v) => v,
+            Err(v) => return Ok(v),
         };
-        let matches=rows!(self,"SELECT to_jsonb(w)||jsonb_build_object('live',r.status IN ('active','paused'),'run',to_jsonb(r)) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
- WHERE w.wid=app.current_wid() AND w.session_key=$1 AND ($2::text IS NULL OR EXISTS(SELECT FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id,t.run_id,t.id)=(w.wid,w.id,r.id,$2)))
- ORDER BY (r.status IN ('active','paused')) DESC,w.created_at DESC,w.legacy_seq DESC LIMIT 2",&key,task.and_then(V::as_str));
-        let worker = matches.first().cloned().unwrap_or_default();
-        if matches.get(1).is_some_and(|v| v["live"] == true)
-            || task.is_some() && worker["live"] != true
-        {
-            return Ok(fail("无法确定当前工人任务，请确认 taskId"));
-        }
-        if !worker["review_replaced_by"].is_null() {
-            return Ok(fail("本次审查已改派，请勿继续执行"));
-        }
-        if call.native && !worker.is_null() {
-            return Ok(fail("协作工人不能通过原生入口执行协作命令"));
-        }
-        if worker.is_null() {
-            if !facts.synced {
-                return Ok(retry("当前电脑的会话尚未同步，请稍后重试"));
-            }
-            if facts.detached_worker {
-                return Ok(fail("工人不能执行主会话命令"));
-            }
-            if call.native {
-                if !facts.active {
-                    return Ok(fail("未在当前设备同步到该活跃原生会话，或会话已停止/归档"));
-                }
-                if facts.managed {
-                    return Ok(fail("托管会话不能通过原生入口执行协作命令"));
-                }
-            } else if !facts.active || !facts.managed {
-                return Ok(fail(
-                    "只能在活跃的 NexBot 托管会话中执行该命令；原生会话请通过原生入口调用",
-                ));
-            }
-        }
-        let mut run = if worker.is_null() {
-            self.team_run(&key).await?
-        } else {
-            worker["run"].clone()
-        };
-        if run.is_null() && cmd == "inbox" {
-            run = one!(
-                self,
-                "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 ORDER BY created_at DESC, legacy_seq DESC LIMIT 1",
-                &key
-            )
-        }
         if worker.is_null()
             && !facts
                 .sessions
                 .get(&key)
                 .is_some_and(|d| d["pushable"] == true)
             && matches!(s(&run, "status"), "active" | "paused")
-            && matches!(cmd, "pull" | "pull-ack")
+            && cmd == "pull-ack"
         {
             exec!(
                 self,
@@ -390,32 +334,18 @@ impl PgWrite {
                 "decide" => self.team_decide(&c).await?,
                 "task" => self.team_task_details(&c).await?,
                 "ask" | "note" | "escalate" => self.team_worker_message(&c).await?,
-                "pull" => self.team_pull(&c).await?,
                 "inbox" | "pull-ack" => self.team_inbox(&c).await?,
                 "send" | "reply" => self.team_lead_message(&c).await?,
                 "report" => self.team_report(&c).await?,
                 "start" => self.team_start(&c).await?,
-                "guide" | "models" | "agents" | "read" | "status" => self.team_query(&c).await?,
-                "devices" | "wake" => self.team_devices(&c).await?,
+                "wake" => self.team_devices(&c).await?,
                 _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
             }
         };
-        if result["ok"] == true
-            && c.worker.is_null()
-            && (matches!(cmd, "guide" | "agents") || (cmd == "start" && c.run.is_null()))
-        {
+        if result["ok"] == true && c.worker.is_null() && cmd == "start" && c.run.is_null() {
             self.team_script(&c.key, cmd, &mut result, now).await?;
         }
-        if call.native && result["ok"] == true && !matches!(cmd, "inbox" | "pull" | "pull-ack") {
-            let pending=one!(self,"SELECT to_jsonb(count(*)) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND status='pending' AND read_at IS NULL",c.run_id()).as_i64().unwrap_or_default();
-            if pending > 0 {
-                let text = s(&result, "text");
-                result["text"] =
-                    format!("{text}\n\n另有 {pending} 条待拉取汇报，运行 `nex inbox` 查看。")
-                        .into();
-                result["data"]["unread"] = pending.into()
-            }
-        }
+        self.team_pending_hint(&c, &mut result).await?;
         if matches!(cmd, "task" | "inbox") && result["ok"] == true {
             self.team_changed(now).await?;
         }
@@ -436,6 +366,166 @@ impl PgWrite {
         Ok(result)
     }
 }
+fn team_identity(principal: &Principal, call: &TeamCall, facts: &Snapshot) -> Result<Option<V>> {
+    let Principal::Device(device) = principal.clone() else {
+        return Err(CoreError::Forbidden);
+    };
+    if !call.valid() || device != facts.device {
+        return Err(CoreError::Invalid);
+    }
+    if call.command == "open" {
+        return Ok(Some(fail(
+            "nex open 已移除，请用 nex start（跨设备加 --device）",
+        )));
+    }
+    let Some(reference) = call.r#ref.as_deref() else {
+        return Ok(Some(fail(
+            "无法确认调用会话身份，请在活跃会话内执行协作命令",
+        )));
+    };
+    let key = format!("{device}:{reference}");
+    if key != facts.key || !facts.current_link {
+        return Err(CoreError::Forbidden);
+    }
+
+    Ok(None)
+}
+impl<M> PgTx<M> {
+    async fn team_actor(
+        &mut self,
+        call: &TeamCall,
+        facts: &Snapshot,
+    ) -> Result<std::result::Result<(V, V), V>> {
+        let cmd = call.command.as_str();
+        let key = facts.key.as_str();
+        let task = if matches!(cmd, "task" | "report") {
+            call.args.get("taskId")
+        } else {
+            None
+        };
+        let matches=rows!(self,"SELECT to_jsonb(w)||jsonb_build_object('live',r.status IN ('active','paused'),'run',to_jsonb(r)) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
+ WHERE w.wid=app.current_wid() AND w.session_key=$1 AND ($2::text IS NULL OR EXISTS(SELECT FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id,t.run_id,t.id)=(w.wid,w.id,r.id,$2)))
+ ORDER BY (r.status IN ('active','paused')) DESC,w.created_at DESC,w.legacy_seq DESC LIMIT 2",key,task.and_then(V::as_str));
+        let worker = matches.first().cloned().unwrap_or_default();
+        if matches.get(1).is_some_and(|v| v["live"] == true)
+            || task.is_some() && worker["live"] != true
+        {
+            return Ok(Err(fail("无法确定当前工人任务，请确认 taskId")));
+        }
+        if !worker["review_replaced_by"].is_null() {
+            return Ok(Err(fail("本次审查已改派，请勿继续执行")));
+        }
+        if call.native && !worker.is_null() {
+            return Ok(Err(fail("协作工人不能通过原生入口执行协作命令")));
+        }
+        if worker.is_null() {
+            if !facts.synced {
+                return Ok(Err(retry("当前电脑的会话尚未同步，请稍后重试")));
+            }
+            if facts.detached_worker {
+                return Ok(Err(fail("工人不能执行主会话命令")));
+            }
+            if call.native {
+                if !facts.active {
+                    return Ok(Err(fail(
+                        "未在当前设备同步到该活跃原生会话，或会话已停止/归档",
+                    )));
+                }
+                if facts.managed {
+                    return Ok(Err(fail("托管会话不能通过原生入口执行协作命令")));
+                }
+            } else if !facts.active || !facts.managed {
+                return Ok(Err(fail(
+                    "只能在活跃的 NexBot 托管会话中执行该命令；原生会话请通过原生入口调用",
+                )));
+            }
+        }
+        let mut run = if worker.is_null() {
+            self.team_run(key).await?
+        } else {
+            worker["run"].clone()
+        };
+        if run.is_null() && cmd == "inbox" {
+            run = one!(
+                self,
+                "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 ORDER BY created_at DESC, legacy_seq DESC LIMIT 1",
+                key
+            )
+        }
+
+        Ok(Ok((worker, run)))
+    }
+    async fn team_pending_hint(&mut self, c: &Command<'_>, result: &mut V) -> Result<()> {
+        let call = c.call;
+        let cmd = call.command.as_str();
+        if call.native && result["ok"] == true && !matches!(cmd, "inbox" | "pull" | "pull-ack") {
+            let pending=one!(self,"SELECT to_jsonb(count(*)) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND status='pending' AND read_at IS NULL",c.run_id()).as_i64().unwrap_or_default();
+            if pending > 0 {
+                let text = s(&result, "text");
+                result["text"] =
+                    format!("{text}\n\n另有 {pending} 条待拉取汇报，运行 `nex inbox` 查看。")
+                        .into();
+                result["data"]["unread"] = pending.into()
+            }
+        }
+
+        Ok(())
+    }
+}
+impl PgRead {
+    pub async fn team_read(
+        &mut self,
+        call: &TeamCall,
+        facts: &Snapshot,
+        cipher: &WorkspaceCipher,
+        boot: Uuid,
+    ) -> Result<V> {
+        if !read_only(&call.command) {
+            return Err(CoreError::Invalid);
+        }
+        if let Some(v) = team_identity(self.context().principal(), call, facts)? {
+            return Ok(v);
+        }
+        let cmd = call.command.as_str();
+        let (worker, run) = match self.team_actor(call, facts).await? {
+            Ok(v) => v,
+            Err(v) => return Ok(v),
+        };
+        let key = facts.key.clone();
+        let device = facts.device.clone();
+        let req = call.request().unwrap_or_else(|| call.call_id.clone());
+        let now = self.team_time().await?;
+        let c = Command {
+            call,
+            key,
+            device,
+            request: req,
+            retry: None,
+            worker,
+            run,
+            now,
+            cipher,
+            facts,
+        };
+
+        if let Some(error) = deny(cmd, !c.worker.is_null(), call.native) {
+            return Ok(fail(error));
+        }
+        let mut result = match cmd {
+            "devices" => dispatch::devices(&c)?,
+            "pull" => self.team_pull(&c).await?,
+            "guide" | "models" | "agents" | "read" | "status" => self.team_query(&c).await?,
+            _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
+        };
+        if result["ok"] == true && c.worker.is_null() && matches!(cmd, "guide" | "agents") {
+            self.team_read_script(boot, &c.key, cmd, &mut result)
+                .await?;
+        }
+        self.team_pending_hint(&c, &mut result).await?;
+        Ok(result)
+    }
+}
+
 mod approvals;
 mod batch;
 mod bot_approvals;

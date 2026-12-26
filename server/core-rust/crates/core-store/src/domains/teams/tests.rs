@@ -308,3 +308,82 @@ async fn holds_are_once_only_and_transfer_on_timeout() {
  tx.commit().await.unwrap();
  }).await
 }
+#[tokio::test]
+async fn queries_bypass_workflow_and_native_pull_waits_for_ack() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+ INSERT INTO app.cli_team_settings(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,'{"script":"example"}',1);
+ INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at) VALUES(app.current_wid(),'r','dev:pi:lead','dev','work','/src','{"leadPull":true}','active',1,1);"#).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let mid=tx.team_mail(&cipher,"r",json!({"recipient":"lead","sender":"nex","type":"notice","subject":"notice","body":"preview"}),1).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut writer = store.write(&ctx, &fence).await.unwrap();
+        writer.lock_workflow().await.unwrap();
+        let mut facts = Snapshot {
+            device: "dev".into(),
+            key: "dev:pi:lead".into(),
+            current_link: true,
+            active: true,
+            synced: true,
+            managed: true,
+            devices: vec![json!({"id":"dev","status":"online","online":true,"engines":["pi"]})],
+            ..Default::default()
+        };
+        let mut frame = TeamCall {
+            kind: "cli.team.call".into(),
+            call_id: "q".into(),
+            request_id: Some("test".into()),
+            r#ref: Some("pi:lead".into()),
+            command: "guide".into(),
+            args: json!({}),
+            native: false,
+        };
+        let mut read = store.read(&ctx).await.unwrap();
+        let first = read
+            .team_read(&frame, &facts, &cipher, fence.owner_boot())
+            .await
+            .unwrap();
+        assert_eq!(first["data"]["script"], "example");
+        let second = read
+            .team_read(&frame, &facts, &cipher, fence.owner_boot())
+            .await
+            .unwrap();
+        assert!(second["data"]["script"].is_null());
+        for cmd in ["devices", "agents", "models", "status", "read", "pull"] {
+            frame.command = cmd.into();
+            frame.native = cmd == "pull";
+            facts.managed = !frame.native;
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                read.team_read(&frame, &facts, &cipher, fence.owner_boot()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if cmd == "pull" {
+                assert!(s(&reply, "text").contains("preview"))
+            }
+        }
+        let count:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM app.cli_team_effects)+(SELECT count(*) FROM app.cli_team_scripts)+(SELECT count(*) FROM app.cli_team_call_receipts)+(SELECT count(*) FROM app.cli_team_mail WHERE status<>'pending')").fetch_one(read.connection()).await.unwrap();
+        assert_eq!(count, 0);
+        frame.command = "pull-ack".into();
+        frame.args = json!({"runId":"r","ids":[mid]});
+        assert!(
+            read.team_read(&frame, &facts, &cipher, fence.owner_boot())
+                .await
+                .is_err()
+        );
+        drop(read);
+        assert_eq!(
+            writer.team_call(&frame, &facts, &cipher).await.unwrap()["data"]["acked"],
+            1
+        );
+        writer.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}

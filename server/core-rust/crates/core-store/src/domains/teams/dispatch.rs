@@ -98,6 +98,57 @@ fn remote(platform: &str, cwd: &str) -> bool {
                 cwd.starts_with('/')
             })
 }
+pub(super) fn devices(c: &Command<'_>) -> Result<V> {
+    let mut devices = Vec::new();
+    let mut lines = Vec::new();
+    for d in &c.facts.devices {
+        if !matches!(s(d, "status"), "online" | "sleeping") {
+            continue;
+        }
+        let current = d["id"] == c.device;
+        let mut row = json!({"id":d["id"],"name":d["name"],"platform":d["platform"],"current":current,"online":d["online"],"status":d["status"],"engines":d["engines"]});
+        for k in ["wakeable", "needsUpgrade"] {
+            if d[k] == true {
+                row[k] = true.into()
+            }
+        }
+        let prefix = format!("{} ({}) · {}", d["name"], s(d, "id"), s(d, "platform"));
+        let engines = strings(&d["engines"], 4).join("、");
+        lines.push(if d["status"] == "sleeping" {
+            if !d["wakeState"].is_null() {
+                row["wakeState"] = d["wakeState"].clone()
+            }
+            let label = if d["wakeState"] == "waking" {
+                "唤醒中"
+            } else {
+                "休眠（可唤醒）"
+            };
+            let cached = if engines.is_empty() {
+                "唤醒后核对可用工具".into()
+            } else {
+                format!("上次可用：{engines}")
+            };
+            format!(
+                "{prefix} · {label} · {cached} · 用 `nex wake` 或 `nex start --device` 按需唤醒"
+            )
+        } else {
+            format!(
+                "{prefix}{} · 在线 · {}",
+                if current { " · 本机" } else { "" },
+                if d["needsUpgrade"] == true {
+                    "需升级"
+                } else if engines.is_empty() {
+                    "无可用工具"
+                } else {
+                    &engines
+                }
+            )
+        });
+        devices.push(row)
+    }
+    Ok(success(lines.join("\n"), json!({"devices":devices})))
+}
+
 impl PgWrite {
     pub(super) async fn team_devices(&mut self, c: &Command<'_>) -> Result<V> {
         if c.call.command == "wake" {
@@ -116,54 +167,7 @@ impl PgWrite {
             self.team_stage(c.cipher,json!({"op":"wake","id":id(),"deviceId":target["id"],"name":target["name"],"receipt":c.receipt()}),c.now).await?;
             return Ok(unknown(&c.request));
         }
-        let mut devices = Vec::new();
-        let mut lines = Vec::new();
-        for d in &c.facts.devices {
-            if !matches!(s(d, "status"), "online" | "sleeping") {
-                continue;
-            }
-            let current = d["id"] == c.device;
-            let mut row = json!({"id":d["id"],"name":d["name"],"platform":d["platform"],"current":current,"online":d["online"],"status":d["status"],"engines":d["engines"]});
-            for k in ["wakeable", "needsUpgrade"] {
-                if d[k] == true {
-                    row[k] = true.into()
-                }
-            }
-            let prefix = format!("{} ({}) · {}", d["name"], s(d, "id"), s(d, "platform"));
-            let engines = strings(&d["engines"], 4).join("、");
-            lines.push(if d["status"] == "sleeping" {
-                if !d["wakeState"].is_null() {
-                    row["wakeState"] = d["wakeState"].clone()
-                }
-                let label = if d["wakeState"] == "waking" {
-                    "唤醒中"
-                } else {
-                    "休眠（可唤醒）"
-                };
-                let cached = if engines.is_empty() {
-                    "唤醒后核对可用工具".into()
-                } else {
-                    format!("上次可用：{engines}")
-                };
-                format!(
-                    "{prefix} · {label} · {cached} · 用 `nex wake` 或 `nex start --device` 按需唤醒"
-                )
-            } else {
-                format!(
-                    "{prefix}{} · 在线 · {}",
-                    if current { " · 本机" } else { "" },
-                    if d["needsUpgrade"] == true {
-                        "需升级"
-                    } else if engines.is_empty() {
-                        "无可用工具"
-                    } else {
-                        &engines
-                    }
-                )
-            });
-            devices.push(row)
-        }
-        Ok(success(lines.join("\n"), json!({"devices":devices})))
+        devices(c)
     }
     pub(super) async fn team_reserve_worker(
         &mut self,

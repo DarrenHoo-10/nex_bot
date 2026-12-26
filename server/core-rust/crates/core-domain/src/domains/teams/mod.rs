@@ -79,6 +79,11 @@ pub fn valid_model(model: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._@:/-[]".contains(&b))
 }
+/// `task` and `inbox` consume messages. Native `pull` only previews them
+/// until a separate `pull-ack` commits. Unknown commands never take a lock.
+pub fn read_only(cmd: &str) -> bool {
+    !mutating(cmd) && !matches!(cmd, "task" | "inbox")
+}
 pub fn mutating(command: &str) -> bool {
     matches!(
         command,

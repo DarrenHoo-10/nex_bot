@@ -7,6 +7,65 @@ fn block(script: &str) -> String {
         script.trim()
     )
 }
+// Read-only DCP commands have no writer grant. Remember just their digests
+// within this process boot. A start is still marked in its business transaction.
+fn observed(wid: Uuid, boot: Uuid, lead: &str, digest: &str, record: bool) -> Result<bool> {
+    use std::{collections::VecDeque, sync::Mutex};
+    type Script = (Uuid, Uuid, String, String);
+    static SEEN: Mutex<VecDeque<Script>> = Mutex::new(VecDeque::new());
+    let mut entries = SEEN.lock().map_err(|_| CoreError::Internal)?;
+    let pos = entries
+        .iter()
+        .position(|(w, b, k, _)| *w == wid && *b == boot && k == lead);
+    let same = pos.is_some_and(|i| entries[i].3 == digest);
+    if record {
+        if let Some(i) = pos {
+            entries.remove(i);
+        }
+        entries.push_front((wid, boot, lead.into(), digest.into()));
+        entries.truncate(500);
+    }
+    Ok(same)
+}
+fn render(script: &str, cmd: &str, result: &mut V, changed: bool) {
+    if cmd == "guide" {
+        let prefix = if changed {
+            result["data"]["script"] = script.into();
+            block(script)
+        } else {
+            "## 用户协作配置脚本\n（已在本会话注入且未变更，请继续沿用。）".into()
+        };
+        result["text"] = format!("{prefix}\n\n{}", s(result, "text").trim_start()).into();
+    } else if changed {
+        result["text"] = format!("{}\n\n{}", s(result, "text"), block(script)).into()
+    }
+}
+impl PgRead {
+    pub(super) async fn team_read_script(
+        &mut self,
+        boot: Uuid,
+        lead: &str,
+        cmd: &str,
+        result: &mut V,
+    ) -> Result<()> {
+        let cfg = self.team_settings().await?;
+        let script = s(&cfg, "script").trim();
+        if script.is_empty() || lead.is_empty() {
+            return Ok(());
+        }
+        let digest = hash(script);
+        let persisted = one!(
+            self,
+            "SELECT to_jsonb(true) FROM app.cli_team_scripts WHERE wid=app.current_wid() AND lead_key=$1 AND boot=$2 AND script_hash=$3",
+            lead,
+            boot,
+            &digest
+        );
+        let seen = observed(self.context().wid(), boot, lead, &digest, true)?;
+        render(script, cmd, result, !seen && persisted != true);
+        Ok(())
+    }
+}
 impl PgWrite {
     // Only a digest leaves settings. Bind it to the writer boot just like the
     // previous scheduler's in-memory map, so the first post-restart call reinjects.
@@ -31,17 +90,8 @@ impl PgWrite {
             exec!(self,"DELETE FROM app.cli_team_scripts WHERE wid=app.current_wid() AND lead_key IN
  (SELECT lead_key FROM app.cli_team_scripts WHERE wid=app.current_wid() ORDER BY seen_at DESC,lead_key DESC LIMIT 1 OFFSET 500)");
         }
-        if cmd == "guide" {
-            let prefix = if changed {
-                result["data"]["script"] = script.into();
-                block(script)
-            } else {
-                "## 用户协作配置脚本\n（已在本会话注入且未变更，请继续沿用。）".into()
-            };
-            result["text"] = format!("{prefix}\n\n{}", s(result, "text").trim_start()).into();
-        } else if changed {
-            result["text"] = format!("{}\n\n{}", s(result, "text"), block(script)).into()
-        }
+        let seen = observed(self.context().wid(), boot, lead, &hash(script), false)?;
+        render(script, cmd, result, changed && !seen);
         Ok(())
     }
 }

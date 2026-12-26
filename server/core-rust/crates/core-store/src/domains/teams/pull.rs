@@ -145,7 +145,7 @@ fn render(items: &[V]) -> (String, Vec<V>) {
     text.push_str(FOOTER);
     (text, ids)
 }
-impl PgWrite {
+impl PgRead {
     pub(super) async fn team_pull(&mut self, c: &Command<'_>) -> Result<V> {
         let mut messages = vec![];
         if !c.run.is_null()
@@ -158,7 +158,7 @@ impl PgWrite {
         {
             for m in rows!(self,"SELECT to_jsonb(m)||jsonb_build_object('label',CASE m.sender WHEN 'lead' THEN '主会话' WHEN 'nex' THEN 'NexAgent' ELSE coalesce(w.name,m.sender) END)
  FROM app.cli_team_mail m LEFT JOIN app.cli_team_workers w ON (w.wid,w.run_id)=(m.wid,m.run_id) AND w.id=substring(m.sender FROM 8) AND m.sender LIKE 'worker:%'
- WHERE m.wid=app.current_wid() AND m.run_id=$1 AND m.recipient='lead' AND m.status='pending' AND m.hold_reason='pull' AND m.outbox_id IS NULL AND m.delivered_at IS NULL AND m.read_at IS NULL ORDER BY m.seq LIMIT 50",c.run_id()){
+ WHERE m.wid=app.current_wid() AND m.run_id=$1 AND m.recipient='lead' AND m.status='pending' AND (m.hold_reason='pull' OR (m.hold_reason IS NULL AND NOT EXISTS(SELECT FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key) WHERE e.wid=m.wid AND e.mail_id=m.id AND o.state IN ('sending','unknown')))) AND m.outbox_id IS NULL AND m.delivered_at IS NULL AND m.read_at IS NULL ORDER BY m.seq LIMIT 50",c.run_id()){
  let body=c.cipher.decrypt(s(&m,"body"))?;
  messages.push(json!({"id":m["id"],"type":m["type"],"sender":m["label"],"subject":m["subject"],"body":body.as_str(),"payload":parse(&m,"payload_json")}))
  }
