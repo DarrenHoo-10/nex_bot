@@ -21,6 +21,8 @@ use core_wire::{
     public::RouteId,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+mod write;
+
 const KEY: &str = "d:pi:n";
 
 struct Identity(Uuid, Principal);

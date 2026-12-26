@@ -217,8 +217,7 @@ impl Hub {
         Ok(())
     }
     fn card_current(&self, card: &NexApproval) -> bool {
-        self.nex_stamp(&card.key, card.socket)
-            .is_some_and(|s| s.0 == card.generation)
+        self.is_current(&card.key, card.socket, card.generation)
     }
     async fn confirm_nex(
         &self,
@@ -376,6 +375,11 @@ fn valid_tool(command: Command, tool: &str) -> bool {
     }
 }
 impl LiveSessions for Hub {
+    fn is_current(&self, key: &str, socket: Uuid, generation: Uuid) -> bool {
+        self.nex_stamp(key, socket)
+            .is_some_and(|(current, _, _)| current == generation)
+    }
+
     fn lookup<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
