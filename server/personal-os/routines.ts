@@ -324,6 +324,7 @@ export class RoutineModule {
   }
   tick(at = now()) {
     if (this.agents.runtime.closing) return;
+    const before = this.store.totalChanges;
     this.store.transaction(() => {
       for (const routine of this.store.all("SELECT * FROM agent_routines WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND deleted_at IS NULL AND enabled=1 AND next_due_at<=?", at)) {
         let due = Number(routine.next_due_at);
@@ -403,6 +404,7 @@ export class RoutineModule {
          AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=t.id)
          AND NOT EXISTS(SELECT 1 FROM agent_messages m WHERE m.task_id=t.id AND (m.source_key='routine-report:'||t.id OR m.source_key LIKE 'answer:%' OR m.source_key LIKE 'error:%'))`,
     )) this.agents.reportRoutine(String(task.id));
-    this.agents.runtime.startRecovered(); this.agents.runtime.changed();
+    this.agents.runtime.startRecovered();
+    if (this.store.totalChanges !== before) this.agents.runtime.changed();
   }
 }
