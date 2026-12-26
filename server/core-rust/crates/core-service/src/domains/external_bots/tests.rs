@@ -173,7 +173,7 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
             signals: Signals::default(),
         });
         let key = state.service::<VaultKey>().expect("key");
-        let encrypted = key.encrypt(b"fixture").expect("synthetic");
+        let encrypted = key.encrypt("fixture").expect("synthetic");
         db.seed(&store,&ctx,&f,&format!("UPDATE app.external_bots SET wake_status='active',wake_url='https://fixture.example/notify',wake_secret_enc='{encrypted}' WHERE wid=app.current_wid()")).await;
         let owner = context(db.wid, Principal::User("local-owner".into())).await;
         let ext = state.service::<External>().expect("port");

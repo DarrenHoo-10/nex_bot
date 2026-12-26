@@ -41,6 +41,7 @@ impl PgWrite {
         content: &str,
         source: &str,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         trusted(self.context())?;
         if !(source.starts_with("secret-submit:") || source.starts_with("secret-dismiss:")) {
             return Err(CoreError::Forbidden);
@@ -54,6 +55,7 @@ impl PgWrite {
         content: &str,
         client: &str,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         owner(self, "无权发送消息")?;
         let source = format!("agent-input:{bot}:{client}");
         let msg = self
@@ -214,6 +216,7 @@ impl PgWrite {
         call: &str,
         target: &str,
     ) -> Result<Option<Value>> {
+        self.lock_workflow().await?;
         trusted(self.context())?;
         let wid = self.context().wid();
         let reply:Option<String>=sqlx::query_scalar("SELECT reply_id FROM app.external_bot_delegations WHERE wid=$1 AND call_id=$2 AND bot_id=$3 AND closed_at IS NULL AND reply_id IS NOT NULL FOR UPDATE")

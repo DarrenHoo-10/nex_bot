@@ -63,13 +63,7 @@ impl PgWrite {
             .map_err(db_error)
     }
     async fn ext_lock(&mut self) -> Result<i64> {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('external:'||$1::uuid::text,0))",
-        )
-        .bind(self.context().wid())
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
+        self.lock_workflow().await?;
         self.external_now().await
     }
     async fn ext_row(&mut self, bot: &str) -> Result<Option<Value>> {
@@ -165,7 +159,7 @@ impl PgWrite {
         if !matches!(self.context().principal(), Principal::Job(_)) {
             return Err(CoreError::Forbidden);
         }
-        self.ext_lock().await?;
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let uncertain=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND kind IN ('external.wake','groups.external') AND state NOT IN ('sent','failed'))
  OR EXISTS(SELECT FROM app.external_holds WHERE wid=$1 AND (state->>'unknown'='true' OR state->>'release'='true' OR jsonb_typeof(state->'pending')='object'))").bind(wid).fetch_one(self.connection()).await.map_err(db_error)?;

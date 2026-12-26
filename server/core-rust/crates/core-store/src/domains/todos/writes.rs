@@ -49,12 +49,8 @@ impl<M: Send> PgTx<M> {
 
 impl PgWrite {
     // Serialize initial creation and publication of the workspace event cursor.
-    pub(in crate::domains) async fn todo_lock(&mut self) -> Result<i64> {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('todos:'||$1::uuid::text,0))")
-            .bind(self.context().wid())
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+    async fn todo_lock(&mut self) -> Result<i64> {
+        self.lock_workflow().await?;
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
@@ -377,7 +373,7 @@ impl PgWrite {
         if origin == Some("job") {
             return Ok(0);
         }
-        self.todo_lock().await?;
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let Some((status, ended)) = sqlx::query_as::<_, (String, i64)>(
             "SELECT status,ended_at FROM app.tasks

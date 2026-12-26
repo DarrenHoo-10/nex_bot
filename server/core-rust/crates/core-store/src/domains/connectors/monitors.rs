@@ -109,10 +109,7 @@ impl PgWrite {
                 } else {
                     None
                 };
-                let encrypted = secret
-                    .as_ref()
-                    .map(|s| svc.key.encrypt(s.as_bytes()))
-                    .transpose()?;
+                let encrypted = secret.as_ref().map(|s| svc.key.encrypt(s)).transpose()?;
                 sqlx::query("INSERT INTO app.personal_connector_monitors AS m(wid,id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,ignore_branches_json,delivery,interval_seconds,secret_enc,created_at)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(wid,id) DO UPDATE SET connector_id=$3,bot_id=$4,name=$5,repos_json=$6,ci_mode=$7,muted_repos_json=$8,ignore_branches_json=$9,delivery=$10,interval_seconds=$11,secret_enc=coalesce($12,m.secret_enc),version=m.version+1")
  .bind(wid).bind(&mid).bind(connector).bind(bot).bind(name).bind(json!(repos).to_string()).bind(ci).bind(json!(muted).to_string()).bind(json!(branches).to_string()).bind(mode).bind(interval).bind(encrypted).bind(now).execute(self.connection()).await.map_err(db_error)?;
@@ -138,14 +135,30 @@ impl PgWrite {
         }
         Ok(json!({"ok":true}))
     }
+}
+
+impl<M: Send> crate::postgres::PgTx<M> {
     pub async fn monitor_history(&mut self, connector: &str, mid: &str) -> Result<Vec<Value>> {
         core_domain::domains::routines::trusted(self.context())?;
-        if self.monitor_row(mid).await?["connector_id"] != connector {
+        // Verify ownership and read the bounded history in the same snapshot.
+        // A lookup must not take the configuration row ahead of a workflow.
+        let (owner,rows):(String,Vec<Value>)=sqlx::query_as(
+            "SELECT m.connector_id, ARRAY(
+               SELECT jsonb_build_object('kind',d.kind,'summary',d.summary,'recordedAt',d.delivered_at)
+               FROM app.personal_connector_deliveries d
+               WHERE d.wid=m.wid AND d.monitor_id=m.id AND m.connector_id=$3
+               ORDER BY d.delivered_at DESC,d.legacy_seq DESC LIMIT 50)
+             FROM app.personal_connector_monitors m WHERE m.wid=$1 AND m.id=$2"
+        ).bind(self.context().wid()).bind(mid).bind(connector)
+        .fetch_optional(self.connection()).await.map_err(db_error)?
+        .ok_or_else(||invalid("监视配置不存在"))?;
+        if owner != connector {
             return Err(invalid("监视不属于此连接器"));
         }
-        sqlx::query_scalar("SELECT jsonb_build_object('kind',kind,'summary',summary,'recordedAt',delivered_at) FROM app.personal_connector_deliveries WHERE wid=$1 AND monitor_id=$2 ORDER BY delivered_at DESC,legacy_seq DESC LIMIT 50")
- .bind(self.context().wid()).bind(mid).fetch_all(self.connection()).await.map_err(db_error)
+        Ok(rows)
     }
+}
+impl PgWrite {
     async fn record_delivery(
         &mut self,
         mid: &str,
@@ -213,6 +226,8 @@ impl PgWrite {
         }
         Ok(())
     }
+}
+impl<M: Send> crate::postgres::PgTx<M> {
     pub async fn known_hook(&mut self, id: &str) -> Result<bool> {
         if !matches!(self.context().principal(),Principal::Callback(s) if s==&format!("github.hook:{id}"))
         {
@@ -221,6 +236,8 @@ impl PgWrite {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.personal_connector_monitors m JOIN app.personal_connectors c ON (m.wid,m.connector_id)=(c.wid,c.id) WHERE m.wid=$1 AND m.id=$2 AND m.enabled=1 AND m.secret_enc IS NOT NULL AND c.enabled=1 AND c.provider='github' AND c.credential IS NOT NULL)")
  .bind(self.context().wid()).bind(id).fetch_one(self.connection()).await.map_err(db_error)
     }
+}
+impl PgWrite {
     pub async fn github_hook(
         &mut self,
         svc: &Services<'_>,
@@ -233,7 +250,7 @@ impl PgWrite {
         }
         let row = self.monitor_row(mid).await?;
         let m = monitor::view(&row);
-        let p = match monitor::payload(h, &svc.key.decrypt(get(&row, "secret_enc")?)?) {
+        let p = match monitor::payload(h, svc.key.decrypt(get(&row, "secret_enc")?)?.as_bytes()) {
             Ok(p) => p,
             Err(reason) => return Ok(Err(reason)),
         };

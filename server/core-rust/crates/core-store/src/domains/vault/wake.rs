@@ -58,12 +58,8 @@ impl PgWrite {
     }
     /// Port only routes to an internal inbox or prepares an outbox destination. No network I/O here.
     pub async fn vault_drain(&mut self, port: &dyn vault::Wake<PgWrite>) -> Result<i64> {
+        let now = self.vault_lock().await?;
         let wid = self.context().wid();
-        let now: i64 =
-            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
-                .fetch_one(self.connection())
-                .await
-                .map_err(db_error)?;
         let rows: Vec<Value> = sqlx::query_scalar(
             "SELECT to_jsonb(w)-'wid' FROM app.vault_wakeups w WHERE wid=$1 AND status='pending'
             AND next_at<=$2 ORDER BY next_at,created_at,request_id LIMIT 50 FOR UPDATE SKIP LOCKED",
