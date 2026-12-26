@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CLAUDE_SETTING_DRAFT_HINT, type CliOp, type CliOpArgs, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./bridge.ts";
+import type { DaemonPeer } from "./codex-daemon.ts";
 import { sealCliFile } from "../cli-oss.ts";
 import { FakeHc, type FakeTerminal } from "./fake-hc.ts";
 import { HcError } from "./hc.ts";
@@ -2213,22 +2214,252 @@ describe("Claude hooks and turn ends", () => {
     expect(turns(t)).toHaveLength(0);
   });
 
-  it("reports Codex turn ends and aborts from the rollout of a session in a nex_bot terminal", async () => {
+  it("reports Codex completion, interruption and terminal failure once each from a managed rollout", async () => {
     const file = codexRollout(XID(1), "codex turns");
     const t = hooked();
     await t.start();
     await t.call("continue", { ref: `codex:${XID(1)}` });
     await new Promise((resolve) => setTimeout(resolve, 250));
-    const line = (type: string, at: number) => JSON.stringify({ timestamp: new Date(at).toISOString(), type: "event_msg", payload: { type, turn_id: `t-${at}` } }) + "\n";
+    const line = (type: string, at: number, error?: unknown) => JSON.stringify({ timestamp: new Date(at).toISOString(), type: "event_msg", payload: { type, turn_id: `t-${at}`, error } }) + "\n";
     const now = Date.now();
     appendFileSync(file, line("task_started", now) + line("task_complete", now + 1000));
     await until(() => turns(t).length === 1);
     appendFileSync(file, line("task_started", now + 2000) + line("turn_aborted", now + 3000));
     await until(() => turns(t).length === 2);
+    const error = { message: "failed to load workspace requirements: invalid data", codex_error_info: "other" };
+    appendFileSync(file, line("task_started", now + 4000) + line("stream_error", now + 4100, error)
+      + line("task_complete", now + 5000, error) + line("task_started", now + 6000) + line("task_complete", now + 7000));
+    await until(() => turns(t).length >= 4);
     expect(turns(t)).toMatchObject([
       { ref: `codex:${XID(1)}`, turn: 1, reason: "end", endedAt: now + 1000 },
       { ref: `codex:${XID(1)}`, turn: 2, reason: "interrupted", endedAt: now + 3000 },
+      { ref: `codex:${XID(1)}`, turn: 3, reason: "error", endedAt: now + 5000, error: "Codex 无法加载工作区要求" },
+      { ref: `codex:${XID(1)}`, turn: 4, reason: "end", endedAt: now + 7000 },
     ]);
+  });
+
+  it("catches fast Codex startup failures before rollout discovery without replaying old history on resume or restore", async () => {
+    let clock = Date.now();
+    const error = { message: "failed to load workspace requirements: invalid data", codex_error_info: "other" };
+    const line = (type: string, at: number, turnId: string, err?: unknown) =>
+      JSON.stringify({ timestamp: new Date(at).toISOString(), type: "event_msg", payload: { type, turn_id: turnId, last_agent_message: null, error: err } }) + "\n";
+
+    // Resumed session with an older failure in its rollout must not replay history.
+    const resumedFile = codexRollout(XID(2), "resumed", 120_000);
+    appendFileSync(resumedFile, line("task_started", clock - 65_000, "old-1") + line("task_complete", clock - 60_000, "old-1", error));
+    let fastFile = "";
+    const t = hooked({
+      now: () => clock,
+      readerPollMs: 25,
+      prepareCodexThread: async ({ cwd }) => {
+        fastFile = codexRollout(XID(3), "", 0, cwd);
+        return XID(3);
+      },
+    });
+    await t.start();
+    clock += 5_000;
+    await t.call("continue", { ref: `codex:${XID(2)}` });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(turns(t)).toEqual([]);
+
+    // Restored terminal with registeredAt=0 must fall back to observeErrorsSince rather than epoch 0.
+    const internals = t.bridge as unknown as {
+      terminals: Map<string, { registeredAt: number }>;
+      codexTails: Map<string, { reader: { close(): void; poll(): Promise<void> } }>;
+    };
+    t.bridge.unlink();
+    for (const info of internals.terminals.values()) info.registeredAt = 0;
+    for (const tail of internals.codexTails.values()) tail.reader.close();
+    internals.codexTails.clear();
+    // Reconnecting with no existing tail creates the reader and polls immediately.
+    t.bridge.link(t.link);
+    const restored = `codex:${XID(2)}`;
+    await until(() => internals.codexTails.has(restored));
+    await internals.codexTails.get(restored)!.reader.poll();
+    expect(turns(t)).toEqual([]);
+
+    // Fast startup failure written during launch before syncCodexTails attaches (even after clock advances) is caught.
+    let failedAt = 0;
+    hc.onRun = () => {
+      failedAt = clock + 10;
+      appendFileSync(fastFile, line("task_complete", failedAt, "fast-1", error));
+      clock += 10_000;
+    };
+    const started = await t.call("start", { engine: "codex", cwd: workDir });
+    expect(started.ok).toBe(true);
+    await until(() => turns(t).length === 1);
+    expect(turns(t)).toMatchObject([
+      { ref: `codex:${XID(3)}`, turn: 1, reason: "error", endedAt: failedAt, error: "Codex 无法加载工作区要求" },
+    ]);
+  });
+
+  it("recovers Codex failures across v2 format-switch resets and reconnects without firing stale errors on a newer turn", async () => {
+    const file = codexRollout(XID(4), "codex reset", 60_000);
+    const t = hooked({ readerPollMs: 25 });
+    await t.start();
+    await t.call("continue", { ref: `codex:${XID(4)}` });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const now = Date.now();
+    const workspaceError = { message: "failed to load workspace requirements: invalid data", codex_error_info: "other" };
+    // Format switch (item_completed) + task_complete(error) + trailing non-turn compacted notice in one batch.
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          timestamp: new Date(now + 50).toISOString(),
+          type: "event_msg",
+          payload: { type: "item_completed", item: { type: "AgentMessage", id: "a-1", text: "starting", phase: "commentary" } },
+        }),
+        JSON.stringify({
+          timestamp: new Date(now + 100).toISOString(),
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "reset-1", last_agent_message: null, error: workspaceError },
+        }),
+        JSON.stringify({ timestamp: new Date(now + 110).toISOString(), type: "compacted", payload: { message: "" } }),
+      ].join("\n") + "\n",
+    );
+    await until(() => turns(t).length === 1);
+    expect(turns(t)[0]).toMatchObject({
+      ref: `codex:${XID(4)}`,
+      turn: 1,
+      reason: "error",
+      endedAt: now + 100,
+      error: "Codex 无法加载工作区要求",
+    });
+
+    // Offline failure during a dropped link is recovered once on reconnect.
+    t.bridge.unlink();
+    appendFileSync(
+      file,
+      JSON.stringify({
+        timestamp: new Date(now + 500).toISOString(),
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          turn_id: "offline-1",
+          last_agent_message: null,
+          error: { message: "sandbox timed out 500", codex_error_info: "sandbox_error" },
+        },
+      }) + "\n",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(turns(t)).toHaveLength(1);
+    t.bridge.link(t.link);
+    await until(() => turns(t).length === 2);
+    expect(turns(t)[1]).toMatchObject({
+      ref: `codex:${XID(4)}`,
+      turn: 2,
+      reason: "error",
+      endedAt: now + 500,
+      error: "Codex 沙箱执行失败",
+    });
+
+    // An older offline failure superseded by a newly started turn must not fire on reconnect.
+    t.bridge.unlink();
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          timestamp: new Date(now + 800).toISOString(),
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "superseded-err", last_agent_message: null, error: workspaceError },
+        }),
+        JSON.stringify({
+          timestamp: new Date(now + 900).toISOString(),
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "active-next" },
+        }),
+      ].join("\n") + "\n",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    t.bridge.link(t.link);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(turns(t)).toHaveLength(2);
+  });
+
+  it("lets a rollout supply specific error details ahead of a detail-less daemon failure and falls back when rollout stays silent", async () => {
+    const file = codexRollout(XID(5), "daemon race", 60_000);
+    let onLine: (line: string) => void = () => {};
+    let onClose: () => void = () => {};
+    let daemonReady = false;
+    let closed = false;
+    const push = (message: Record<string, unknown>) => onLine(JSON.stringify(message));
+    const peer: DaemonPeer = {
+      send: (raw) => {
+        if (closed) return false;
+        const msg = JSON.parse(raw) as { id?: number; method?: string };
+        if (msg.id !== undefined) {
+          const result = msg.method === "thread/loaded/list" ? { data: [XID(5)], nextCursor: null } : {};
+          if (msg.method === "initialize") daemonReady = true;
+          queueMicrotask(() => push({ id: msg.id, result }));
+        }
+        return true;
+      },
+      close: () => {
+        if (closed) return;
+        closed = true;
+        onClose();
+      },
+      onLine: (listener) => void (onLine = listener),
+      onClose: (listener) => void (onClose = listener),
+    };
+
+    const t = hooked({
+      readerPollMs: 25,
+      codexDaemonDetailGraceMs: 120,
+      codexDaemon: { connect: async () => peer, detect: async () => true, listEveryMs: 0 },
+    });
+    await t.start();
+    await t.call("continue", { ref: `codex:${XID(5)}` });
+    await until(() => daemonReady);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    // Daemon reports status=failed without error detail first; rollout provides specific reason at a different timestamp.
+    push({ method: "turn/completed", params: { threadId: XID(5), turn: { id: "race-1", status: "failed" } } });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const rolloutTs = Date.now() - 50;
+    appendFileSync(
+      file,
+      JSON.stringify({
+        timestamp: new Date(rolloutTs).toISOString(),
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          turn_id: "race-1",
+          last_agent_message: null,
+          error: { message: "failed to load workspace requirements: invalid data", codex_error_info: "other" },
+        },
+      }) + "\n",
+    );
+    await until(() => turns(t).length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(turns(t)).toHaveLength(1);
+    expect(turns(t)[0]).toMatchObject({
+      ref: `codex:${XID(5)}`,
+      turn: 1,
+      reason: "error",
+      endedAt: rolloutTs,
+      error: "Codex 无法加载工作区要求",
+    });
+
+    // When rollout writes no failure record, the detail-less daemon failure still reports after the grace window.
+    push({ method: "turn/completed", params: { threadId: XID(5), turn: { id: "race-2", status: "failed" } } });
+    await until(() => turns(t).length === 2);
+    expect(turns(t)[1]).toMatchObject({
+      ref: `codex:${XID(5)}`,
+      turn: 2,
+      reason: "error",
+      error: "Codex 执行失败",
+    });
+
+    // A boundary without a diagnostic must not downgrade a known failure.
+    push({ method: "turn/completed", params: { threadId: XID(5), turn: { id: "race-3", status: "failed" } } });
+    appendFileSync(file, JSON.stringify({
+      timestamp: new Date().toISOString(), type: "event_msg", payload: { type: "task_complete", turn_id: "race-3" },
+    }) + "\n");
+    await until(() => turns(t).length === 3);
+    expect(turns(t)[2]).toMatchObject({ turn: 3, reason: "error", error: "Codex 执行失败" });
   });
 });
 

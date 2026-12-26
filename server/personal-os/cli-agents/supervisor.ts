@@ -124,7 +124,7 @@ export const BOUNDARY_RE =
   /push|deploy|部署|发布|上线|merge|合并|发消息|回复|评论|发送|删除|购买|付费|续费|充值|生产|production|publish|release|delete|purchase|payment|\bprod\b/i;
 
 const NON_TRANSIENT_RE =
-  /unauthori[sz]ed|\b40[01234]\b|invalid[\s_-]?api[\s_-]?key|invalid[\s_-]?request(?:_error)?|bad request|model[\s_-]?not[\s_-]?found|authentication|credit balance|billing|insufficient|prompt is too long|context (?:length|window)|content policy|permission denied|余额|欠费|鉴权|认证|无效|上下文/i;
+  /unauthori[sz]ed|\b40[01234]\b|invalid[\s_-]?api[\s_-]?key|invalid[\s_-]?request(?:_error)?|bad request|model[\s_-]?not[\s_-]?found|authentication|credit balance|billing|insufficient|prompt is too long|context (?:length|window)|content policy|permission denied|拒绝了当前网络|检查代理|余额|欠费|鉴权|认证|无效|上下文/i;
 const TRANSIENT_RE =
   /overloaded|rate[\s_-]?limit|too many requests|\b429\b|\b5\d\d\b|timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|EAI_AGAIN|network|socket|fetch failed|premature close|stream disconnected|\bterminated\b|connection (?:error|reset|closed|lost)|temporar|unavailable|bad gateway|gateway timeout|service error|internal server error|server error|限流|频率|超时|网络|连接|暂时|繁忙|过载/i;
 const RATE_LIMIT_RE = /rate[\s_-]?limit|too many requests|\b429\b|限流|频率/i;

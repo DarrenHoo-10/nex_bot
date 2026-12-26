@@ -967,15 +967,24 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.msgs.filter((message) => message.type === "cli.op" && message.op === "start" && message.args.accountId === "acc_decoy2")).toHaveLength(0);
   });
 
-  it("fails a worker on an API error without nudging or releasing dependencies", async () => {
+  it.each([
+    ["claude", "模型服务的密钥无效或没有权限"],
+    ["codex", "Codex 无法加载工作区要求"],
+  ])("fails a %s worker and notifies the lead without nudging or releasing dependencies", async (agent, error) => {
     const { f, dev, leadRef } = await launchFixture();
-    const start = await dev.teamCall(leadRef, "start", { agent: "claude", title: "实现", body: "修复问题" });
+    const start = await dev.teamCall(leadRef, "start", { agent, title: "实现", body: "修复问题" });
     const ref = dev.started[0].ref as CliSessionRef;
     await until(() => dev.sentTexts.some(t => t.ref === ref));
     await dev.teamCall(leadRef, "start", { agent: "agy", title: "下游", body: "核对", after: start.data.worker });
-    dev.send({ type: "cli.turn", ref, turn: 1, endedAt: Date.now(), reason: "error", error: "模型服务的密钥无效或没有权限" });
+    const failure = { type: "cli.turn", ref, turn: 1, endedAt: Date.now(), reason: "error", error };
+    dev.send(failure);
+    dev.send(failure);
     const { store } = f.app;
     await until(() => store.get("SELECT status FROM cli_team_tasks WHERE title='实现'")?.status === "failed");
+    expect(f.app.cliTeams.runView(start.data.runId)?.workers.find(w => w.name === start.data.worker)?.status).toBe("failed");
+    await until(() => dev.sentTexts.some(t => t.ref === leadRef && t.text.includes(error)), "lead notified of failure");
+    expect(store.all("SELECT id FROM cli_team_mail WHERE recipient='lead' AND type='escalation' AND subject=?",
+      `${start.data.worker} 执行失败`)).toHaveLength(1);
     expect(store.get("SELECT status FROM cli_team_tasks WHERE title='下游'")?.status).toBe("blocked");
     expect(store.get("SELECT status,nudged_turn FROM cli_team_dispatches WHERE status='failed'")).toMatchObject({ nudged_turn: null });
     expect(dev.started).toHaveLength(1);
@@ -1312,6 +1321,596 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect((await dev.teamCall(leadRef, "decide", { ...args, decision: "extend" })).ok).toBe(false);
     expect(f.app.cliTeams.runView(runId)?.workers[0].phase).toBe(decision === "accept" ? "accepted" : "cancelled");
     expect(dev.started).toHaveLength(2);
+  });
+
+  async function codexSteerFixture(options?: {
+    beforeSteer?: (ctx: {
+      dev: FakeDevice;
+      key: string;
+      ref: CliSessionRef;
+      at: number;
+      cliHub: Awaited<ReturnType<typeof launchFixture>>["f"]["app"]["cliHub"];
+      workbench: Awaited<ReturnType<typeof launchFixture>>["f"]["app"]["cliWorkbench"];
+      store: Awaited<ReturnType<typeof launchFixture>>["f"]["app"]["store"];
+      announce: (state: "running" | "idle", lastActivityAt?: number) => void;
+    }) => Promise<void> | void;
+  }) {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams, cliHub, store } = f.app;
+    const { worker } = (await dev.teamCall(leadRef, "start", {
+      agent: "codex", title: "实现", body: "原任务", review: "agy",
+    })).data;
+    const ref = dev.started[0].ref as CliSessionRef;
+    const key = `${dev.id}:${ref}`;
+    await until(() => dev.sentTexts.some(t => t.ref === ref));
+    const { assignmentId } = (await dev.teamCall(ref, "task")).data;
+    const at = Date.now() - 60_000; // the device clock is behind Core's
+    const announce = (state: "running" | "idle", lastActivityAt = at) => dev.sessions([{
+      engine: "codex", nativeId: ref.split(":")[1], configDir: "C:/cfg", cwd: dev.started[0].cwd,
+      title: "实现", state, liveIn: "nexbot", sendVia: "terminal", terminal: "hc://worker", lastActivityAt,
+    }]);
+    announce("running");
+    await until(() => cliHub.session(key)?.state === "running");
+    const original = dev.onOp;
+    const reads: string[] = [];
+    const steers: string[] = [];
+    let read: () => ReturnType<typeof dev.onOp> = () => ({ ok: false, error: { code: "unknown" } });
+    dev.onOp = message => {
+      if (message.op === "steer" && message.args.ref === ref) {
+        steers.push(message.args.text);
+        return { ok: false, error: { code: "unknown" } };
+      }
+      if (message.op === "read" && message.args.ref === ref && message.args.view === "conversation") {
+        reads.push(message.opId);
+        return read();
+      }
+      return original(message);
+    };
+    if (options?.beforeSteer) {
+      await options.beforeSteer({ dev, key, ref, at, cliHub, workbench: f.app.cliWorkbench, store, announce });
+    }
+    const args = { worker, mode: "steer", body: "补充同一条要求" };
+    const steer = (requestId = "req-codex-steer-1") => dev.teamCall(leadRef, "send", args, requestId);
+    const result = await steer();
+    expect(result).toMatchObject({ ok: false, status: "unknown", uncertain: true });
+    const mailId = result.data.mailId;
+    const outbox = () => store.get("SELECT * FROM cli_agent_outbox WHERE request_id=?", `team-steer:${mailId}`)!;
+    const mail = () => store.get("SELECT * FROM cli_team_mail WHERE id=?", mailId)!;
+    const notices = () => store.all("SELECT * FROM cli_team_mail WHERE recipient='lead' AND type='notice' AND reply_to=?", mailId);
+    const report = () => dev.teamCall(ref, "report", { ...completed, assignmentId }, "req-codex-report-1");
+    const page = (nativeComplete: boolean, text?: string, endedAt = at + 100) => ({ ok: true, result: {
+      view: "conversation", more: true, items: [
+        { kind: "user", id: "prompt", turnId: "t", ts: at - 100, text: "原任务", turnInfo: {
+          state: "ended", startedAt: at - 100, endedAt, nativeComplete, hasDetails: true, revision: "r1",
+        } },
+        ...(text ? [{ kind: "user", id: "input", turnId: "t", ts: at + 10, text }] : []),
+        { kind: "assistant", id: "echo", turnId: "t", ts: at + 50, text: steers[0] },
+      ],
+    } });
+    const end = (endedAt = at + 100, turn = 1) => {
+      dev.send({ type: "cli.turn", ref, turn, endedAt, reason: "end" });
+      announce("idle");
+    };
+    return { dev, leadRef, key, ref, worker, at, announce, cliHub, cliTeams, store, outbox, mail, notices, report, steer, reads, steers, end, page,
+      runId: String(mail().run_id),
+      assignmentId: String(assignmentId),
+      workbench: f.app.cliWorkbench,
+      onRead: (handler: typeof read) => { read = handler; } };
+  }
+
+  function stripSteerAnchor(s: Awaited<ReturnType<typeof codexSteerFixture>>): string {
+    const m = s.mail();
+    const payload = JSON.parse(String(m.payload_json)) as Record<string, unknown>;
+    delete payload.steerActivityAt;
+    delete payload.previousEnd;
+    s.store.run("UPDATE cli_team_mail SET payload_json=? WHERE id=?", JSON.stringify(payload), m.id);
+    const o = s.outbox();
+    const body = JSON.parse(s.store.decrypt(String(o.body))) as Record<string, unknown>;
+    const legacyText = `<!-- nexagent-team:{"kind":"followup"} -->\n补充同一条要求`;
+    s.store.run("UPDATE cli_agent_outbox SET body=? WHERE id=?", s.store.encrypt(JSON.stringify({ ...body, text: legacyText })), o.id);
+    return legacyText;
+  }
+
+  it.each(["missing", "previous cleanup", "confirmed", "late receipt"] as const)(
+    "reconciles an uncertain Codex team steer before starting the reviewer (%s)", async scenario => {
+      const s = await codexSteerFixture();
+      expect((await s.report()).ok).toBe(true);
+      expect(s.dev.started).toHaveLength(1);
+      expect(s.outbox().status).toBe("uncertain");
+      expect(s.reads).toHaveLength(0);
+      if (scenario === "previous cleanup") {
+        s.store.run("UPDATE cli_team_mail SET status='read',read_at=? WHERE id=?", Date.now(), s.mail().id);
+        s.cliTeams.recover();
+      }
+      s.onRead(() => s.page(false));
+      s.end();
+      await until(() => s.reads.length > 0);
+      expect(s.outbox().status).toBe("uncertain");
+      expect(s.notices()).toHaveLength(0);
+      if (scenario === "late receipt") {
+        s.dev.send({ type: "cli.reply", opId: s.outbox().op_id, ok: true, result: { accepted: true, delivery: "confirmed" } });
+      } else {
+        s.onRead(() => s.page(true, scenario === "confirmed" ? s.steers[0] : undefined));
+      }
+      await until(() => s.dev.started[1] && s.dev.sentTexts.some(t => t.ref === s.dev.started[1].ref), "AGY review started");
+      expect(s.dev.started[1].engine).toBe("agy");
+      const delivered = scenario === "confirmed" || scenario === "late receipt";
+      expect(s.outbox().status).toBe(delivered ? "confirmed" : "withdrawn");
+      expect(s.mail().hold_reason).toBe(delivered ? null : "steer_undelivered");
+      expect(s.mail().delivered_at !== null).toBe(delivered);
+      s.cliTeams.recover();
+      expect(await s.steer()).toMatchObject({ ok: delivered, data: { delivered } });
+      expect(s.notices()).toHaveLength(delivered ? 0 : 1);
+      expect(s.steers).toHaveLength(1);
+      expect(s.dev.sentTexts.filter(t => t.ref === s.ref)).toHaveLength(1);
+    },
+  );
+
+  it("keeps a missing transcript uncertain after a witnessed end but lets review proceed after the grace period", async () => {
+    const s = await codexSteerFixture();
+    expect((await s.report()).ok).toBe(true);
+    s.end();
+    await until(() => s.reads.length > 0);
+    expect(s.outbox().status).toBe("uncertain");
+    (s.cliTeams as unknown as { clock: () => number }).clock = () => Date.now() + 31_000;
+    s.cliTeams.scheduleDeliveryScan();
+    await until(() => s.dev.started.length === 2);
+    expect(s.mail()).toMatchObject({ hold_reason: "steer_unverified", delivered_at: null });
+    expect(s.notices()).toHaveLength(1);
+    expect(await s.steer()).toMatchObject({ status: "unknown", uncertain: true });
+    expect(s.steers).toHaveLength(1);
+  });
+
+  it("matches identical steers independently and never clears a human's uncertain entry or pause", async () => {
+    const s = await codexSteerFixture();
+    const second = await s.steer("req-codex-steer-2");
+    expect(second.status).toBe("unknown");
+    const human = await s.workbench.submit("owner", s.key, {
+      delivery: "steer", text: "另一个要求", clientMessageId: "human", requestId: "team-steer:lookalike",
+    });
+    expect(human.status).toBe("uncertain");
+    s.store.run("UPDATE cli_agent_queue_state SET paused=1, pause_reason='uncertain' WHERE workbench_id=?", s.outbox().workbench_id);
+    s.onRead(() => s.page(true, s.steers[1]));
+    expect((await s.report()).ok).toBe(true);
+    s.end();
+    await until(() => s.outbox().status === "withdrawn");
+    expect(s.notices()).toHaveLength(1);
+    expect(await s.steer("req-codex-steer-2")).toMatchObject({ ok: true, data: { delivered: true } });
+    expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({
+      paused: true, pauseReason: "uncertain", entries: [{ id: human.messageId, status: "uncertain" }],
+    });
+    expect(s.dev.started).toHaveLength(1);
+  });
+
+  it("delivers the next queued supplement after the steer expires without resending the steer", async () => {
+    const s = await codexSteerFixture();
+    const queued = await s.dev.teamCall(s.leadRef, "send", { worker: s.worker, mode: "queue", body: "请核对结果" });
+    expect(queued.ok).toBe(true);
+    s.onRead(() => s.page(true));
+    s.end();
+    await until(() => s.store.get("SELECT status FROM cli_team_mail WHERE id=?", queued.data.mailId)?.status === "delivered");
+    expect(s.outbox().status).toBe("withdrawn");
+    expect(s.dev.sentTexts.filter(t => t.ref === s.ref && t.text.includes("请核对结果"))).toHaveLength(1);
+    expect(s.steers).toHaveLength(1);
+  });
+
+  it("does not lose queued supplements on report, and a worker pull counts as delivery", async () => {
+    const s = await codexSteerFixture();
+    for (const body of ["可以验证", "请补结果"]) {
+      expect((await s.dev.teamCall(s.leadRef, "send", { worker: s.worker, mode: "queue", body })).ok).toBe(true);
+    }
+    expect(await s.report()).toMatchObject({ ok: false, data: { retryable: true } });
+    const inbox = await s.dev.teamCall(s.ref, "inbox");
+    expect(inbox.data.messages.map((m: { body: string }) => m.body)).toEqual(["补充同一条要求", "可以验证", "请补结果"]);
+    expect((await s.report()).ok).toBe(true);
+    s.end();
+    await until(() => s.dev.started.length === 2);
+    expect(s.outbox().status).toBe("confirmed");
+    expect(s.notices()).toHaveLength(0);
+    expect(s.steers).toHaveLength(1);
+  });
+
+  it("handles legacy anchorless Codex steers without cross-clock or text misattribution and expires unverified after same-clock turn end", async () => {
+    const s = await codexSteerFixture({
+      beforeSteer: async ({ dev, key, ref, at, cliHub, announce }) => {
+        dev.send({ type: "cli.turn", ref, turn: 1, endedAt: at - 500, reason: "end" });
+        await until(() => cliHub.lastTurn(key)?.endedAt === at - 500, "prior turn recorded");
+        announce("running", at);
+        await until(() => cliHub.session(key)?.lastActivityAt === at, "turn 2 running");
+      },
+    });
+    const legacyText = stripSteerAnchor(s);
+    const op = s.store.get("SELECT created_at FROM cli_agent_ops WHERE id=?", s.outbox().op_id)!;
+    const sentAt = Number(op.created_at);
+    // Keep prior turn's Core timestamp strictly before `sent_at` so stale end cannot release the steer.
+    s.store.run("UPDATE cli_session_attention SET turn_ended_at=? WHERE session_key=?", sentAt - 5_000, s.key);
+    // Even if device transcript is ahead of Core's clock and contains identical text, anchorless rows never confirm or deny from transcript.
+    s.onRead(() => s.page(true, legacyText, Date.now() + 60_000));
+    expect((await s.report()).ok).toBe(true);
+    (s.cliTeams as unknown as { clock: () => number }).clock = () => Date.now() + 31_000;
+    s.announce("idle");
+    await until(() => s.reads.length > 0, "legacy transcript read");
+    await wait(40);
+    expect(s.outbox().status).toBe("uncertain");
+    expect(s.notices()).toHaveLength(0);
+    expect(s.dev.started).toHaveLength(1);
+
+    // Witness a fresh turn end on Core's clock; still wait out the grace window before retiring as unverified.
+    (s.cliTeams as unknown as { clock: () => number }).clock = Date.now;
+    s.dev.send({ type: "cli.turn", ref: s.ref, turn: 2, endedAt: s.at + 100, reason: "end" });
+    await until(() => Number(s.store.get("SELECT turn_device_ended_at FROM cli_session_attention WHERE session_key=?", s.key)?.turn_device_ended_at) === s.at + 100);
+    await wait(40);
+    expect(s.outbox().status).toBe("uncertain");
+
+    (s.cliTeams as unknown as { clock: () => number }).clock = () => Date.now() + 31_000;
+    s.cliTeams.scheduleDeliveryScan();
+    await until(() => s.dev.started.length === 2, "legacy unverified unblocks review");
+    expect(s.outbox().status).toBe("withdrawn");
+    expect(s.mail()).toMatchObject({ hold_reason: "steer_unverified", delivered_at: null });
+    expect(s.notices()).toHaveLength(1);
+    expect(await s.steer()).toMatchObject({ status: "unknown", uncertain: true });
+    expect(s.steers).toHaveLength(1);
+  });
+
+  it.each(["pull", "late op"] as const)(
+    "confirms legacy anchorless Codex steers via real pull or late op receipt (%s)", async mode => {
+      const s = await codexSteerFixture();
+      stripSteerAnchor(s);
+      if (mode === "pull") {
+        expect((await s.dev.teamCall(s.ref, "inbox")).ok).toBe(true);
+        expect(s.mail().delivered_at).not.toBeNull();
+        expect((await s.report()).ok).toBe(true);
+        s.end();
+      } else {
+        expect((await s.report()).ok).toBe(true);
+        s.end();
+        s.dev.send({ type: "cli.reply", opId: s.outbox().op_id, ok: true, result: { accepted: true, delivery: "confirmed" } });
+      }
+      await until(() => s.dev.started.length === 2, `legacy ${mode} confirmed`);
+      expect(s.outbox().status).toBe("confirmed");
+      expect(s.mail().delivered_at).not.toBeNull();
+      expect(s.notices()).toHaveLength(0);
+      expect(await s.steer()).toMatchObject({ ok: true, data: { delivered: true } });
+    },
+  );
+
+  it.each(["pull late fail", "pull late fail recover", "cleanup late fail", "cleanup late success", "cleanup withdrawn"] as const)(
+    "reconciles read steer rows bound to outbox across late settlement, withdraw, and recovery (%s)", async scenario => {
+      const s = await codexSteerFixture();
+      const isPull = scenario.startsWith("pull");
+      if (isPull) {
+        expect((await s.dev.teamCall(s.ref, "inbox")).ok).toBe(true);
+        // Simulate worker pull winning the race before submit wrote outbox_id / hold_reason.
+        s.store.run("UPDATE cli_team_mail SET outbox_id=NULL, hold_reason=NULL WHERE id=?", s.mail().id);
+        expect(s.mail()).toMatchObject({ status: "read" });
+        expect(s.mail().delivered_at).not.toBeNull();
+        expect((await s.report()).ok).toBe(true);
+      } else {
+        expect((await s.report()).ok).toBe(true);
+        // Simulate legacy report cleanup marking read without delivered_at, outbox_id, or hold_reason.
+        s.store.run("UPDATE cli_team_mail SET status='read', read_at=?, delivered_at=NULL, outbox_id=NULL, hold_reason=NULL WHERE id=?", Date.now(), s.mail().id);
+        expect(await s.steer()).toMatchObject({ ok: false, status: "unknown", uncertain: true });
+      }
+
+      if (scenario === "pull late fail") {
+        s.dev.send({ type: "cli.reply", opId: s.outbox().op_id, ok: false, error: { code: "turn_changed" } });
+        await until(() => s.outbox().status === "withdrawn", "failed outbox withdrawn for pulled read steer");
+        expect(s.workbench.queueForSessionKey(s.key)?.paused ?? false).toBe(false);
+        expect(s.mail().delivered_at).not.toBeNull();
+        expect(s.mail().hold_reason).toBeNull();
+        expect(s.notices()).toHaveLength(0);
+        expect(await s.steer()).toMatchObject({ ok: true, data: { delivered: true } });
+      } else if (scenario === "pull late fail recover") {
+        s.store.run("UPDATE cli_agent_ops SET status='failed', error_code='turn_changed' WHERE id=?", s.outbox().op_id);
+        s.workbench.reconcileUncertainForSession(s.key);
+        expect(s.outbox().status).toBe("failed");
+        expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({ paused: true, pauseReason: "failed" });
+        s.cliTeams.recover();
+        expect(s.outbox().status).toBe("withdrawn");
+        expect(s.workbench.queueForSessionKey(s.key)?.paused ?? false).toBe(false);
+        expect(s.mail().delivered_at).not.toBeNull();
+        expect(s.mail().hold_reason).toBeNull();
+        expect(s.notices()).toHaveLength(0);
+        expect(await s.steer()).toMatchObject({ ok: true, data: { delivered: true } });
+      } else if (scenario === "cleanup late fail") {
+        s.dev.send({ type: "cli.reply", opId: s.outbox().op_id, ok: false, error: { code: "turn_changed" } });
+        await until(() => s.outbox().status === "withdrawn", "failed outbox withdrawn for cleanup read steer");
+        expect(s.workbench.queueForSessionKey(s.key)?.paused ?? false).toBe(false);
+        expect(s.mail()).toMatchObject({ status: "read", delivered_at: null, hold_reason: "turn_changed" });
+        expect(s.notices()).toHaveLength(1);
+        const receipt = await s.steer();
+        expect(receipt).toMatchObject({ ok: false, data: { mode: "steer" } });
+        expect(receipt.status).toBeUndefined();
+      } else if (scenario === "cleanup late success") {
+        s.dev.send({ type: "cli.reply", opId: s.outbox().op_id, ok: true, result: { accepted: true, delivery: "confirmed" } });
+        await until(() => s.mail().delivered_at !== null, "cleanup read steer reconciled on late success");
+        expect(s.outbox().status).toBe("confirmed");
+        expect(s.mail()).toMatchObject({ status: "read", hold_reason: null, outbox_id: s.outbox().id });
+        expect(s.notices()).toHaveLength(0);
+        expect(await s.steer()).toMatchObject({ ok: true, data: { delivered: true } });
+      } else {
+        s.workbench.withdrawEntry({ entryId: String(s.outbox().id), expectedVersion: Number(s.outbox().version) });
+        s.cliTeams.scheduleDeliveryScan();
+        await until(() => s.mail().hold_reason === "withdrawn", "cleanup read steer settled on withdraw");
+        expect(s.mail()).toMatchObject({ status: "read", delivered_at: null, outbox_id: null });
+        const receipt = await s.steer();
+        expect(receipt).toMatchObject({ ok: false, data: { mode: "steer" } });
+        expect(receipt.status).toBeUndefined();
+      }
+
+      s.end();
+      await until(() => s.dev.started.length === 2, `review started after ${scenario}`);
+      expect(s.steers).toHaveLength(1);
+    },
+  );
+
+  it("rejects stale Codex steer when cli.turn precedes idle, ignores prior turn ends, and settles cli.turn between mail and op creation", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams, cliHub, store } = f.app;
+    const { worker } = (await dev.teamCall(leadRef, "start", {
+      agent: "codex", title: "实现", body: "原任务", review: "agy",
+    })).data;
+    const ref = dev.started[0].ref as CliSessionRef;
+    const key = `${dev.id}:${ref}`;
+    await until(() => dev.sentTexts.some(t => t.ref === ref));
+    const at = Date.now() - 60_000;
+    const announce = (state: "running" | "idle", lastActivityAt = at) => dev.sessions([{
+      engine: "codex", nativeId: ref.split(":")[1], configDir: "C:/cfg", cwd: dev.started[0].cwd,
+      title: "实现", state, liveIn: "nexbot", sendVia: "terminal", terminal: "hc://worker", lastActivityAt,
+    }]);
+    announce("running", at);
+    await until(() => cliHub.session(key)?.state === "running");
+
+    const original = dev.onOp;
+    const reads: string[] = [];
+    const steers: string[] = [];
+    let read: () => ReturnType<typeof dev.onOp> = () => ({ ok: false, error: { code: "unknown" } });
+    dev.onOp = message => {
+      if (message.op === "steer" && message.args.ref === ref) {
+        steers.push(message.args.text);
+        return { ok: false, error: { code: "unknown" } };
+      }
+      if (message.op === "read" && message.args.ref === ref && message.args.view === "conversation") {
+        reads.push(message.opId);
+        return read();
+      }
+      return original(message);
+    };
+
+    // 1. cli.turn arrives before sessions(idle): session still says running, but steer must be rejected as stale.
+    dev.send({ type: "cli.turn", ref, turn: 1, endedAt: at + 100, reason: "end" });
+    await until(() => cliHub.lastTurn(key)?.endedAt === at + 100, "turn 1 ended before idle");
+    const stale = await dev.teamCall(leadRef, "send", { worker, mode: "steer", body: "过期引导" }, "req-codex-stale-turn");
+    expect(stale.ok).toBe(false);
+    expect(String(stale.error)).toContain("消息未入队");
+    expect(steers).toHaveLength(0);
+    expect(store.all("SELECT id FROM cli_team_mail WHERE delivery_request_id LIKE 'team-steer:%'")).toHaveLength(0);
+
+    // 2. Turn 2 runs with newer device activity: Turn 1's stale end must never release Turn 2's steer.
+    const turn2At = at + 500;
+    announce("running", turn2At);
+    await until(() => cliHub.session(key)?.lastActivityAt === turn2At, "turn 2 active");
+    const turn2Steer = await dev.teamCall(leadRef, "send", { worker, mode: "steer", body: "第二轮引导" }, "req-codex-turn2-steer");
+    expect(turn2Steer).toMatchObject({ ok: false, status: "unknown", uncertain: true });
+    const mailId = String(turn2Steer.data.mailId);
+    const outbox = () => store.get("SELECT * FROM cli_agent_outbox WHERE request_id=?", `team-steer:${mailId}`)!;
+    const mail = () => store.get("SELECT * FROM cli_team_mail WHERE id=?", mailId)!;
+    expect(JSON.parse(String(mail().payload_json))).toMatchObject({ steerActivityAt: turn2At, previousEnd: at + 100 });
+
+    read = () => ({ ok: true, result: {
+      view: "conversation", more: false, items: [
+        { kind: "user", id: "p1", turnId: "t1", ts: at - 100, text: "原任务", turnInfo: {
+          state: "ended", startedAt: at - 100, endedAt: at + 100, nativeComplete: true, hasDetails: false, revision: "r1",
+        } },
+      ],
+    } });
+    (cliTeams as unknown as { clock: () => number }).clock = () => Date.now() + 31_000;
+    announce("idle", turn2At);
+    await until(() => reads.length > 0, "stale-turn read attempted");
+    await wait(40);
+    expect(outbox().status).toBe("uncertain");
+    expect(store.all("SELECT id FROM cli_team_mail WHERE recipient='lead' AND type='notice' AND reply_to=?", mailId)).toHaveLength(0);
+
+    // 3. Turn 2 ends in the window between mail creation and op creation (`mail.created_at <= turn_ended_at < op.created_at`).
+    read = () => ({ ok: false, error: { code: "unknown" } });
+    (cliTeams as unknown as { clock: () => number }).clock = Date.now;
+    dev.send({ type: "cli.turn", ref, turn: 2, endedAt: turn2At + 100, reason: "end" });
+    await until(() => Number(store.get("SELECT turn_device_ended_at FROM cli_session_attention WHERE session_key=?", key)?.turn_device_ended_at) === turn2At + 100);
+    const endAt = Number(store.get("SELECT turn_ended_at FROM cli_session_attention WHERE session_key=?", key)!.turn_ended_at);
+    store.run("UPDATE cli_team_mail SET created_at=? WHERE id=?", endAt - 10, mailId);
+    store.run("UPDATE cli_agent_ops SET created_at=? WHERE id=?", endAt + 10, outbox().op_id);
+    (cliTeams as unknown as { clock: () => number }).clock = () => endAt + 31_000;
+    cliTeams.scheduleDeliveryScan();
+    await until(() => outbox().status === "withdrawn", "window between mail and op settled unverified");
+    expect(mail()).toMatchObject({ hold_reason: "steer_unverified", delivered_at: null });
+    expect(store.all("SELECT id FROM cli_team_mail WHERE recipient='lead' AND type='notice' AND reply_to=?", mailId)).toHaveLength(1);
+  });
+
+  it("retries Codex steer reconciliation promptly when turn changes during an async transcript read", async () => {
+    const s = await codexSteerFixture();
+    expect((await s.report()).ok).toBe(true);
+    // Use an old read row so reconcileQueuedMailsForSession will not keep a fallback retry timer;
+    // the retry after an in-flight turn change must come directly from reconcileCodexSteers / redeliver.
+    s.store.run("UPDATE cli_team_mail SET status='read', read_at=?, created_at=? WHERE id=?", Date.now(), Date.now() - 20 * 60_000, s.mail().id);
+    let releaseFirstRead!: () => void;
+    const firstReadGate = new Promise<void>(resolve => { releaseFirstRead = resolve; });
+    let readAttempt = 0;
+    s.onRead(() => {
+      readAttempt += 1;
+      if (readAttempt === 1) {
+        return firstReadGate.then(() => s.page(true, s.steers[0]));
+      }
+      return s.page(true, s.steers[0]);
+    });
+    s.announce("idle");
+    await until(() => s.reads.length === 1, "first async read in flight");
+    s.dev.send({ type: "cli.turn", ref: s.ref, turn: 1, endedAt: s.at + 100, reason: "end" });
+    await until(() => s.cliHub.lastTurn(s.key)?.turn === 1, "turn changed while read awaited");
+    await wait(30);
+    releaseFirstRead();
+    await until(() => s.reads.length >= 2 && s.dev.started.length === 2, "retried without waiting for 60s sweep");
+    expect(s.outbox().status).toBe("confirmed");
+    expect(s.mail().delivered_at).not.toBeNull();
+    expect(s.notices()).toHaveLength(0);
+  });
+
+  it("protects unread queued supplements on report, ignores withdrawn queued items, and withdraws unsent outbox after pull", async () => {
+    const s = await codexSteerFixture();
+    const qWithdrawn = await s.dev.teamCall(s.leadRef, "send", { worker: s.worker, mode: "queue", body: "已撤回的补充" });
+    const qQueued = await s.dev.teamCall(s.leadRef, "send", { worker: s.worker, mode: "queue", body: "已认领的补充" });
+    expect(qWithdrawn.ok).toBe(true);
+    expect(qQueued.ok).toBe(true);
+    const withdrawnMailId = String(qWithdrawn.data.mailId);
+    const queuedMailId = String(qQueued.data.mailId);
+    const wbId = String(s.outbox().workbench_id);
+    const ts = Date.now();
+    s.store.insert("cli_agent_outbox", {
+      id: "ob-q-withdrawn-1", workbench_id: wbId, session_key: s.key, seq: 50,
+      client_message_id: `team-mail:${withdrawnMailId}`, request_id: `team-mail:${withdrawnMailId}`,
+      body: s.store.encrypt(JSON.stringify({ text: "已撤回的补充", actor: `team:${s.runId}:worker` })),
+      revises_message_id: null, delivery: "send", status: "withdrawn", error_code: null,
+      op_id: null, version: 2, created_at: ts, updated_at: ts,
+    });
+    s.store.run("UPDATE cli_team_mail SET status='queued', delivery_request_id=?, outbox_id=NULL WHERE id=?", `team-mail:${withdrawnMailId}`, withdrawnMailId);
+    s.store.insert("cli_agent_outbox", {
+      id: "ob-q-pending-1", workbench_id: wbId, session_key: s.key, seq: 51,
+      client_message_id: `team-mail:${queuedMailId}`, request_id: `team-mail:${queuedMailId}`,
+      body: s.store.encrypt(JSON.stringify({ text: "已认领的补充", actor: `team:${s.runId}:worker` })),
+      revises_message_id: null, delivery: "send", status: "pending", error_code: null,
+      op_id: null, version: 1, created_at: ts, updated_at: ts,
+    });
+    s.store.run("UPDATE cli_team_mail SET status='queued', delivery_request_id=?, outbox_id=? WHERE id=?", `team-mail:${queuedMailId}`, "ob-q-pending-1", queuedMailId);
+    s.store.run("UPDATE cli_agent_queue_state SET next_seq=52 WHERE workbench_id=?", wbId);
+
+    expect(await s.report()).toMatchObject({ ok: false, data: { retryable: true } });
+    expect(s.store.get("SELECT status, hold_reason, delivered_at FROM cli_team_mail WHERE id=?", withdrawnMailId))
+      .toEqual({ status: "read", hold_reason: "withdrawn", delivered_at: null });
+    expect(s.store.get("SELECT status, read_at FROM cli_team_mail WHERE id=?", queuedMailId))
+      .toEqual({ status: "queued", read_at: null });
+
+    const inbox = await s.dev.teamCall(s.ref, "inbox");
+    expect(inbox.data.messages.map((m: { body: string }) => m.body)).toEqual(["补充同一条要求", "已认领的补充"]);
+    expect(s.store.get("SELECT status, delivered_at FROM cli_team_mail WHERE id=?", queuedMailId)?.delivered_at).not.toBeNull();
+    expect(s.store.get("SELECT status FROM cli_agent_outbox WHERE id='ob-q-pending-1'")?.status).toBe("withdrawn");
+
+    expect((await s.report()).ok).toBe(true);
+    s.end();
+    await until(() => s.dev.started.length === 2, "review started after queued supplement pulled");
+    expect(s.outbox().status).toBe("confirmed");
+    expect(s.dev.sentTexts.filter(t => t.ref === s.ref && t.text.includes("已认领的补充"))).toHaveLength(0);
+    expect(s.notices()).toHaveLength(0);
+    expect(s.steers).toHaveLength(1);
+  });
+
+  it.each(["before", "after"])("keeps human input queued %s an unverified Codex steer paused", async order => {
+    let humanPendingId = "";
+    const s = await codexSteerFixture({
+      beforeSteer: async ({ workbench, key }) => {
+        if (order !== "before") return;
+        const pending = await workbench.submit("owner", key, {
+          delivery: "queue", text: "人工后续排队", clientMessageId: "human-q-unverified", requestId: "req-human-q-unverified",
+        });
+        expect(pending.status).toBe("pending");
+        humanPendingId = pending.messageId;
+      },
+    });
+    if (order === "after") {
+      expect(s.workbench.queueForSessionKey(s.key)?.paused).toBe(false);
+      const pending = await s.workbench.submit("owner", s.key, {
+        delivery: "queue", text: "人工后续排队", clientMessageId: "human-q-later", requestId: "req-human-q-later",
+      });
+      humanPendingId = pending.messageId;
+    }
+    expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+    expect((await s.report()).ok).toBe(true);
+    s.end();
+    await until(() => s.reads.length > 0);
+    (s.cliTeams as unknown as { clock: () => number }).clock = () => Date.now() + 31_000;
+    s.cliTeams.scheduleDeliveryScan();
+    await until(() => s.mail().hold_reason === "steer_unverified", "steer expired unverified");
+    await wait(50);
+    expect(s.outbox().status).toBe("withdrawn");
+    expect(s.mail()).toMatchObject({ hold_reason: "steer_unverified", delivered_at: null });
+    expect(s.notices()).toHaveLength(1);
+    expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({
+      paused: true, pauseReason: "uncertain", entries: [{ id: humanPendingId, status: "pending" }],
+    });
+    expect(s.dev.sentTexts.some(t => t.ref === s.ref && t.text.includes("人工后续排队"))).toBe(false);
+    expect(s.dev.started).toHaveLength(1);
+  });
+
+  it("lifts a team pause after an inbox pull races submit and a late success lacks delivery metadata", async () => {
+    const s = await codexSteerFixture({
+      beforeSteer: ({ dev, ref }) => {
+        const original = dev.onOp;
+        dev.onOp = async message => {
+          if (message.op === "steer" && message.args.ref === ref) await dev.teamCall(ref, "inbox");
+          return original(message);
+        };
+      },
+    });
+    expect(s.mail()).toMatchObject({ status: "read", hold_reason: "uncertain", outbox_id: s.outbox().id });
+    expect(s.mail().delivered_at).not.toBeNull();
+    const pending = await s.workbench.submit("owner", s.key, {
+      delivery: "queue", text: "确认后再发", clientMessageId: "human-q-pull", requestId: "req-human-q-pull",
+    });
+    expect(s.workbench.queueForSessionKey(s.key)?.paused).toBe(true);
+    s.dev.send({ type: "cli.reply", opId: s.outbox().op_id, ok: true, result: { accepted: true } });
+    await until(() => s.outbox().status === "sent" && !s.workbench.queueForSessionKey(s.key)?.paused, "settled after pull");
+    expect(s.mail()).toMatchObject({ status: "read", hold_reason: null });
+    expect(s.notices()).toHaveLength(0);
+    expect(s.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", pending.messageId)?.status).toBe("pending");
+    s.end();
+    await until(() => s.dev.sentTexts.some(t => t.ref === s.ref && t.text === "确认后再发"));
+    expect(s.steers).toHaveLength(1);
+  });
+
+  it("never clears a preserved human unconfirmed-sent pause on team steer confirmation, clearTeamPause, or late failed cleanup", async () => {
+    const s = await codexSteerFixture();
+    const humanPending = await s.workbench.submit("owner", s.key, {
+      delivery: "queue", text: "人工待确认后排队", clientMessageId: "human-q-retained", requestId: "req-human-q-retained",
+    });
+    expect(humanPending.status).toBe("pending");
+    const humanSent = await s.workbench.submit("owner", s.key, {
+      delivery: "steer", text: "人工先发引导", clientMessageId: "human-s-retained", requestId: "req-human-s-retained",
+    });
+    expect(humanSent.status).toBe("uncertain");
+    expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+
+    // Late unconfirmed success moves human steer to `sent` and deliberately retains the `uncertain` pause for `humanPending`.
+    s.dev.send({ type: "cli.reply", opId: humanSent.operationId, ok: true, result: { accepted: true } });
+    await until(() => s.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", humanSent.messageId)?.status === "sent", "human steer moved to unconfirmed sent");
+    expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+
+    // Late failed team steer temporarily pauses as `failed`, then team cleanup withdraws it:
+    // the preserved human `uncertain` pause must be restored rather than unpaused/pumped.
+    s.dev.send({ type: "cli.reply", opId: s.outbox().op_id, ok: false, error: { code: "turn_changed" } });
+    await until(() => s.outbox().status === "withdrawn", "failed team steer withdrawn");
+    await wait(40);
+    expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+    expect(s.workbench.clearTeamPause(s.key, "uncertain")).toBe(false);
+    expect(s.workbench.clearTeamPause(s.key, "failed")).toBe(false);
+    expect(s.dev.sentTexts.some(t => t.ref === s.ref && t.text.includes("人工待确认后排队"))).toBe(false);
+
+    // A second team steer confirmed via transcript reconciliation must also keep the preserved human pause intact.
+    const second = await s.steer("req-codex-steer-retained-2");
+    expect(second.status).toBe("unknown");
+    const secondMailId = String(second.data.mailId);
+    const secondText = s.steers.at(-1)!;
+    s.onRead(() => s.page(true, secondText));
+    s.end();
+    await until(
+      () => s.store.get("SELECT status FROM cli_agent_outbox WHERE request_id=?", `team-steer:${secondMailId}`)?.status === "confirmed",
+      "second team steer confirmed",
+    );
+    await wait(40);
+    expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+    expect(s.dev.sentTexts.some(t => t.ref === s.ref && t.text.includes("人工待确认后排队"))).toBe(false);
+
+    // Explicit human resume clears the preserved pause and dispatches `humanPending`.
+    s.workbench.resume("owner", s.key);
+    await until(() => s.dev.sentTexts.some(t => t.ref === s.ref && t.text.includes("人工待确认后排队")), "human pending dispatched after resume");
+    expect(s.workbench.queueForSessionKey(s.key)?.paused).toBe(false);
   });
 
   it("resets the stall clock offline and escalates an online stopped reviewer without blocking dependents", async () => {

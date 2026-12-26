@@ -12,7 +12,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { codexPrompt, emptyCodexTitle, isNexAgentCodexTitle, type CodexPrompt } from "./codex-title.ts";
 import { CLI_LIMITS, MAX_SESSIONS, PAGE_SIZE, isCliNativeId, type CliItem } from "../../../shared/cli-agents.ts";
-import { clipUnits, codexThreadItemToItems, imageLocator, itemHasImage, type LedgerToolInputs, type TranscriptImage, type LocalSession } from "./items.ts";
+import { CODEX_TURN_FAILURE, clipUnits, codexFailureNotice, codexThreadItemToItems, codexTurnFailure, imageLocator, itemHasImage, type LedgerToolInputs, type TranscriptImage, type LocalSession } from "./items.ts";
 
 const DAY_MS = 86_400_000;
 const TITLE_CHARS = 60;
@@ -88,6 +88,16 @@ function epochMs(value: unknown): number | undefined {
 function sourceOf(value: unknown): unknown {
   const raw = text(value);
   if (!raw || !raw.trim().startsWith("{")) return raw;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return raw;
+  }
+}
+
+function jsonOf(value: unknown): unknown {
+  const raw = text(value);
+  if (!raw) return undefined;
   try {
     return JSON.parse(raw) as unknown;
   } catch {
@@ -369,11 +379,11 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
   if (turnCols.has("turn_id")) {
     // Jump to the anchor's turn when possible. Still match the emitted id
     // below: markers are synthetic, and older schemas may supply an id in JSON.
-    const anchorTurn = before && (text(anchor?.turn_id) ?? /^(.*):(?:started|ended|aborted)$/.exec(before)?.[1]);
+    const anchorTurn = before && (text(anchor?.turn_id) ?? /^(.*):(?:started|ended|aborted|codex-turn-error)$/.exec(before)?.[1]);
     const ordinal = turnCols.has("rollout_ordinal") ? "COALESCE(rollout_ordinal,-1)" : "rowid";
     const boundary = anchorTurn && db.prepare(`SELECT ${ordinal} AS ord,turn_id FROM thread_turns WHERE thread_id=? AND turn_id=?`).get(threadId, anchorTurn);
     const seqOrd = turnCols.has("rollout_ordinal") ? "COALESCE(rollout_ordinal,rowid)" : "rowid";
-    const turns = db.prepare(`SELECT ${seqOrd} AS _ord, turn_id, ${["status", "started_at", "completed_at"].map(k => optional(turnCols, k)).join(", ")} FROM thread_turns WHERE thread_id=? ${boundary ? `AND (${ordinal},turn_id)<=(?,?)` : ""} ORDER BY ${order(turnCols, "turn_id")}`);
+    const turns = db.prepare(`SELECT ${seqOrd} AS _ord, turn_id, ${["status", "started_at", "completed_at", "error_json"].map(k => optional(turnCols, k)).join(", ")} FROM thread_turns WHERE thread_id=? ${boundary ? `AND (${ordinal},turn_id)<=(?,?)` : ""} ORDER BY ${order(turnCols, "turn_id")}`);
     for (const turn of turns.iterate(threadId, ...(boundary ? [boundary.ord, boundary.turn_id] : []))) {
       const turnId = text(turn.turn_id);
       if (!turnId) continue;
@@ -381,7 +391,14 @@ function* historyBackwards(db: DatabaseSync, threadId: string, before?: string, 
       const turnBase = (turnOrd + 1) * 1_000_000;
       const start = epochMs(turn.started_at) ?? 0;
       const phase = turn.status === "interrupted" ? "aborted" : turn.status === "completed" || turn.status === "failed" ? "ended" : null;
-      if (phase) yield { kind: "turn", id: `${turnId}:${phase}`, ts: epochMs(turn.completed_at) ?? start, phase, seq: turnBase + 999_999 };
+      const end = epochMs(turn.completed_at) ?? start;
+      if (phase) yield { kind: "turn", id: `${turnId}:${phase}`, ts: end, phase, seq: turnBase + 999_999 };
+      const failure = turn.status === "completed" || turn.status === "failed"
+        ? (codexTurnFailure(jsonOf(turn.error_json)) ?? (turn.status === "failed" ? CODEX_TURN_FAILURE : undefined))
+        : undefined;
+      if (failure) {
+        yield { ...codexFailureNotice(turnId, end, failure), seq: turnBase + 999_998 };
+      }
       if (itemCols.has("turn_id") && before !== `${turnId}:started`) yield* mapped(turnId, start, turnBase);
       yield { kind: "turn", id: `${turnId}:started`, ts: start, phase: "started", seq: turnBase };
     }

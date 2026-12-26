@@ -161,6 +161,10 @@ describe("rules", () => {
     expect(classifyError("API Error: 400 invalid_request_error")).toBe("other");
     expect(classifyError("API error")).toBe("other");
     expect(classifyError("prompt is too long: 250000 tokens")).toBe("other");
+    expect(classifyError("模型服务拒绝了当前网络，请检查代理")).toBe("other");
+    expect(classifyError("Codex 无法加载工作区要求")).toBe("other");
+    expect(classifyError("Codex 沙箱执行失败")).toBe("other");
+    expect(classifyError("Codex 执行失败")).toBe("other");
     expect(classifyError("something strange")).toBe("other");
     expect(classifyError(undefined)).toBe("other");
   });
