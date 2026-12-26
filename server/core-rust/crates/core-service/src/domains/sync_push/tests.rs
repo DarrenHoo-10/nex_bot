@@ -938,3 +938,240 @@ async fn preflight_never_records_an_apns_failure() {
     }
     isolated(run).await
 }
+
+async fn open_sse(
+    db: &core_store::postgres::fixture::Database,
+    access: Option<Arc<dyn Access>>,
+) -> (
+    core_store::postgres::PgStore,
+    Arc<Sync>,
+    axum::body::BodyDataStream,
+) {
+    let (ctx, _) = workspace(db.wid, 1);
+    let store = db.store().await;
+    let fence = ctx.claim(&store, &call()).await.unwrap();
+    db.seed(
+        &store,
+        &ctx,
+        &fence,
+        "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+    )
+    .await;
+    let mut service = fixture_sync(ctx.clone());
+    if let Some(access) = access {
+        service.access = access;
+    }
+    let app = AppState::new(
+        Default::default(),
+        http::Config {
+            core_id: "public".into(),
+            now: std::time::SystemTime::now,
+        },
+        store.clone(),
+        Arc::new(Sample(ctx)),
+    )
+    .with_service(service);
+    let sync = app.service::<Sync>().unwrap();
+    let response = http::router(&[ROUTES], app)
+        .oneshot(
+            Request::get("/api/events?bot=b&incremental=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut frames = response.into_body().into_data_stream();
+    assert!(frames.next().await.unwrap().unwrap().starts_with(b"id: "));
+    (store, sync, frames)
+}
+
+#[tokio::test]
+async fn sse_heartbeat_precedes_stale_delta_even_before_timer_driver_runs() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let (store, sync, mut frames) = open_sse(&db, None).await;
+        tokio::task::yield_now().await;
+        let delta = Delta {
+            task_id: "t".into(),
+            offset: 0,
+            text: "stale".into(),
+        };
+        sync.streams.publish(db.wid, "b", "c", false, false, &delta);
+        let real = std::time::Instant::now();
+        let before = tokio::time::Instant::now();
+        tokio::time::pause();
+        // advance updates Instant before yielding. Poll the stream in that
+        // gap, so the timer driver cannot have fired the heartbeat yet.
+        let mut jump = std::pin::pin!(tokio::time::advance(Duration::from_secs(16)));
+        assert!(futures_util::poll!(&mut jump).is_pending());
+        tokio::time::resume();
+        assert!(before.elapsed() >= Duration::from_secs(16));
+        let heartbeat = frames.next().await;
+        let remaining:f64=sqlx::query_scalar("SELECT extract(epoch FROM lease_until-clock_timestamp())::float8 FROM control.lease WHERE wid=$1")
+            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        eprintln!(
+            "D03 after virtual jump: real={:?} lease={remaining:.3}s heartbeat={}",
+            real.elapsed(),
+            heartbeat.is_some()
+        );
+        assert!(remaining > 0. && !store.revoked().is_cancelled());
+        assert!(
+            heartbeat
+                .expect("missed due heartbeat")
+                .unwrap()
+                .starts_with(b"id: ")
+        );
+        assert!(frames.next().await.is_none());
+    }
+    isolated(run).await
+}
+
+#[derive(Default)]
+struct AccessProbe {
+    checks: AtomicUsize,
+    retry: tokio::sync::Notify,
+    responses: Vec<core_domain::Result<()>>,
+}
+impl Access for AccessProbe {
+    fn verify<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'a str,
+        _: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, Client> {
+        Box::pin(async move {
+            let n = self.checks.fetch_add(1, Ordering::SeqCst);
+            if n == 2 {
+                self.retry.notify_one();
+            }
+            if n > 0
+                && let Some(result) = self.responses.get(n - 1)
+            {
+                result.clone()?;
+            }
+            Ok(client())
+        })
+    }
+}
+
+#[tokio::test]
+async fn sse_temporary_pg_lock_rechecks_before_refresh() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let access = Arc::new(AccessProbe::default());
+        let (store, sync, mut frames) = open_sse(&db, Some(access.clone())).await;
+        let mut blocker = db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.sync_head IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        sync.streams.notify_change(db.wid);
+        let read = async {
+            tokio::select! {
+                ()=access.retry.notified()=>{},
+                early=frames.next()=>panic!("refresh ended before retry after {:?}, eof={}", start.elapsed(),early.is_none())
+            }
+            blocker.rollback().await.unwrap();
+            frames.next().await.unwrap().unwrap()
+        };
+        let next = tokio::time::timeout(Duration::from_secs(3), read)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&next).contains(r#""revision":1"#));
+        assert!(!store.revoked().is_cancelled());
+        eprintln!(
+            "D03 temporary PG lock cleared in {:?}, checks={}",
+            start.elapsed(),
+            access.checks.load(Ordering::SeqCst)
+        );
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn sse_retries_same_packet_but_never_sends_after_denial() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let access = Arc::new(AccessProbe {
+            checks: AtomicUsize::new(0),
+            retry: Default::default(),
+            responses: vec![
+                Err(CoreError::Busy),
+                Err(CoreError::Timeout),
+                Ok(()),
+                Err(CoreError::Internal),
+                Err(CoreError::Forbidden),
+            ],
+        });
+        let (_, sync, mut frames) = open_sse(&db, Some(access.clone())).await;
+        let delta = |offset| {
+            sync.streams.publish(
+                db.wid,
+                "b",
+                "c",
+                false,
+                false,
+                &Delta {
+                    task_id: "t".into(),
+                    offset,
+                    text: "data".into(),
+                },
+            )
+        };
+        delta(0);
+        delta(4);
+        let first = frames.next().await.unwrap().unwrap();
+        assert!(first.starts_with(b"event: delta\n"));
+        assert!(String::from_utf8_lossy(&first).contains(r#""offset":0"#));
+        assert_eq!(access.checks.load(Ordering::SeqCst), 4);
+        let last = frames.next().await.unwrap().unwrap();
+        assert_eq!(&last[..], b"event: revoked\ndata: {}\n\n");
+        assert!(frames.next().await.is_none());
+        assert_eq!(access.checks.load(Ordering::SeqCst), 6);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn sse_real_expiry_fences_the_stream_without_retry() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let access = Arc::new(AccessProbe::default());
+        let (store, sync, mut frames) = open_sse(&db, Some(access.clone())).await;
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
+            .bind(db.wid).execute(&db.admin).await.unwrap();
+        sync.streams.notify_change(db.wid);
+        assert!(frames.next().await.is_none());
+        assert!(store.revoked().is_cancelled());
+        assert_eq!(access.checks.load(Ordering::SeqCst), 2);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn sse_retry_budget_is_bounded_and_revocation_interrupts_backoff() {
+    async fn run(db: core_store::postgres::fixture::Database, revoke: bool) {
+        let access = Arc::new(AccessProbe {
+            responses: vec![Err(CoreError::Busy); 3],
+            ..Default::default()
+        });
+        let (_, sync, mut frames) = open_sse(&db, Some(access.clone())).await;
+        sync.streams.notify_change(db.wid);
+        if revoke {
+            tokio::select! {
+                ()=access.retry.notified()=>sync.streams.revoke(db.wid,"fixture"),
+                _=frames.next()=>panic!("unexpected delivery while verification is unavailable"),
+            }
+            assert_eq!(
+                &frames.next().await.unwrap().unwrap()[..],
+                b"event: revoked\ndata: {}\n\n"
+            );
+        }
+        assert!(frames.next().await.is_none());
+        assert_eq!(
+            access.checks.load(Ordering::SeqCst),
+            if revoke { 3 } else { 4 }
+        );
+    }
+    isolated(|db| run(db, true)).await;
+    isolated(|db| run(db, false)).await;
+}

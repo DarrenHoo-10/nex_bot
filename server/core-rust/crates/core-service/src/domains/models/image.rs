@@ -75,12 +75,7 @@ impl Models {
         if model != "gpt-image" && !model.starts_with("gpt-image-") {
             body["response_format"] = json!("b64_json")
         }
-        let base = network::endpoint(&json!(c.endpoint), &account.network, network::Purpose::List)?;
-        let url = Url::parse(&format!(
-            "{}/images/generations",
-            base.strip_suffix("/images/generations").unwrap_or(&base)
-        ))
-        .map_err(|_| CoreError::Invalid)?;
+        let url = generation_url(&c.endpoint, &account.network)?;
         let secret = c.key(&self.cipher)?;
         let attempt = request.begin(tx, "models.image", operation, 200).await?;
         let result = request
@@ -118,13 +113,51 @@ impl Models {
         })
     }
 }
+fn generation_url(endpoint: &str, network: &Network) -> Result<Url> {
+    let base = network::endpoint(&json!(endpoint), network, network::Purpose::Image)?;
+    Url::parse(&format!(
+        "{}/images/generations",
+        base.strip_suffix("/images/generations").unwrap_or(&base)
+    ))
+    .map_err(|_| CoreError::Invalid)
+}
+
+#[cfg(test)]
+#[test]
+fn image_addresses_block_zero_and_link_local_before_starting_io() {
+    for policy in [Network::Local, Network::Public { exceptions: vec![] }] {
+        for host in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "0.0.0.0",
+            "0.99.1.2",
+            "[::ffff:169.254.0.1]",
+            "[::ffff:0.1.2.3]",
+            "0xa9fe0001",
+            "169.254.1.2..",
+        ] {
+            assert!(
+                generation_url(&format!("https://{host}"), &policy).is_err(),
+                "{host}"
+            );
+        }
+    }
+    for url in [
+        "https://10.0.0.1",
+        "https://169.253.0.1",
+        "http://127.0.0.1:3000",
+    ] {
+        assert!(generation_url(url, &Network::Local).is_ok());
+    }
+}
+
 async fn fetch(
     url: Url,
     network: &Network,
     secret: &str,
     body: Value,
 ) -> Result<(Vec<u8>, &'static str)> {
-    let http = provider::client(network, &url).await?;
+    let http = provider::client(network, &url, network::Purpose::Image).await?;
     let response = http
         .post(url)
         .bearer_auth(secret)

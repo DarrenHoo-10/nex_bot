@@ -1,0 +1,222 @@
+use super::{Value, Values};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const HIDDEN: &str = "[已隐藏]";
+
+/// Trusted protocol tokens only. Values are exempt only under the specified key.
+#[derive(Default)]
+pub struct MaskKeep<'a> {
+    pub keys: BTreeSet<&'a str>,
+    pub values: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+/// Secret bytes live only in zeroizing buffers. The search index stores offsets,
+/// never copies of credentials. Matches are leftmost-longest in the original text.
+#[derive(Default)]
+pub struct Masks {
+    patterns: Vec<Zeroizing<String>>,
+    order: OnceLock<Vec<usize>>,
+}
+impl Masks {
+    pub fn include(&mut self, values: &Values) {
+        use base64::{
+            Engine,
+            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        };
+        use std::fmt::Write;
+        self.order.take();
+        for s in values.0.values() {
+            if s.encode_utf16().count() < 4 {
+                continue;
+            }
+            self.patterns.push(Zeroizing::new(s.clone()));
+            let mut uri = Zeroizing::new(String::with_capacity(s.len() * 3));
+            for b in s.bytes() {
+                if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                    uri.push(char::from(b))
+                } else {
+                    let _ = write!(&mut *uri, "%{b:02X}");
+                }
+            }
+            if *uri != *s {
+                self.patterns.push(uri)
+            }
+            self.patterns.push(Zeroizing::new(STANDARD.encode(s)));
+            self.patterns
+                .push(Zeroizing::new(URL_SAFE_NO_PAD.encode(s)));
+            if let Ok(escaped) = serde_json::to_string(s) {
+                let escaped = Zeroizing::new(escaped);
+                if &escaped[1..escaped.len() - 1] != s {
+                    self.patterns
+                        .push(Zeroizing::new(escaped[1..escaped.len() - 1].to_owned()))
+                }
+            }
+        }
+    }
+
+    fn sorted(&self) -> &[usize] {
+        self.order.get_or_init(|| {
+            let mut order = (0..self.patterns.len()).collect::<Vec<_>>();
+            order.sort_unstable_by_key(|&i| self.patterns[i].as_str());
+            order.dedup_by_key(|i| self.patterns[*i].as_str());
+            order
+        })
+    }
+    // Narrow to the contiguous range with this prefix. None means the end
+    // of a chunk could still extend into a longer match.
+    fn prefix(&self, tail: &str, final_chunk: bool) -> Option<usize> {
+        let mut candidates = self.sorted();
+        let mut best = 0;
+        for (n, b) in tail.bytes().enumerate() {
+            let byte = |i: &usize| self.patterns[*i].as_bytes()[n];
+            candidates = &candidates[candidates.partition_point(|i| byte(i) < b)..];
+            candidates = &candidates[..candidates.partition_point(|i| byte(i) == b)];
+            if let Some(&i) = candidates.first()
+                && self.patterns[i].len() == n + 1
+            {
+                best = n + 1;
+                candidates = &candidates[1..];
+            }
+            if candidates.is_empty() {
+                return Some(best);
+            }
+        }
+        (final_chunk || candidates.is_empty()).then_some(best)
+    }
+    pub fn contains(&self, text: &str) -> bool {
+        !self.patterns.is_empty()
+            && text
+                .char_indices()
+                .any(|(i, _)| self.prefix(&text[i..], true).is_some_and(|n| n > 0))
+    }
+    fn scan(&self, text: &str, final_chunk: bool, count: &mut usize) -> (String, usize) {
+        if self.patterns.is_empty() {
+            return (text.to_owned(), text.len());
+        }
+        let mut out = String::new();
+        let mut pos = 0;
+        let mut start = 0;
+        while let Some(c) = text[pos..].chars().next() {
+            let Some(n) = self.prefix(&text[pos..], final_chunk) else {
+                break;
+            };
+            if n == 0 {
+                pos += c.len_utf8();
+                continue;
+            }
+            out.push_str(&text[start..pos]);
+            out.push_str(HIDDEN);
+            *count += 1;
+            pos += n;
+            start = pos;
+        }
+        out.push_str(&text[start..pos]);
+        (out, pos)
+    }
+    pub fn redact(&self, text: &str) -> String {
+        self.scan(text, true, &mut 0).0
+    }
+    pub fn stream(&self) -> StreamMasker<'_> {
+        StreamMasker {
+            masks: self,
+            tail: Zeroizing::default(),
+            count: 0,
+        }
+    }
+    pub fn mask_deep(&self, value: &Value) -> (Value, usize) {
+        self.mask_deep_with(value, &MaskKeep::default())
+    }
+    pub fn mask_deep_with(&self, value: &Value, keep: &MaskKeep<'_>) -> (Value, usize) {
+        let mut count = 0;
+        let masked = if self.patterns.is_empty() {
+            value.clone()
+        } else {
+            self.walk(value, keep, 0, &mut count)
+        };
+        (masked, count)
+    }
+    fn walk(&self, v: &Value, keep: &MaskKeep<'_>, depth: usize, count: &mut usize) -> Value {
+        match v {
+            Value::String(s) => Value::String(self.scan(s, true, count).0),
+            Value::Object(_) | Value::Array(_) if depth > 48 => {
+                *count += 1;
+                Value::String("[已隐藏：层级过深]".into())
+            }
+            Value::Array(a) => Value::Array(
+                a.iter()
+                    .map(|x| self.walk(x, keep, depth + 1, count))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, child) in map {
+                    let mut name = if keep.keys.contains(key.as_str()) {
+                        key.clone()
+                    } else {
+                        self.scan(key, true, count).0
+                    };
+                    if out.contains_key(&name) {
+                        let base = name;
+                        let mut n = 2;
+                        loop {
+                            name = format!("{base}#{n}");
+                            if !out.contains_key(&name) {
+                                break;
+                            }
+                            n += 1;
+                        }
+                    }
+                    let value = if child.as_str().is_some_and(|s| {
+                        keep.values
+                            .get(key.as_str())
+                            .is_some_and(|allowed| allowed.contains(s))
+                    }) {
+                        child.clone()
+                    } else {
+                        self.walk(child, keep, depth + 1, count)
+                    };
+                    out.insert(name, value);
+                }
+                Value::Object(out)
+            }
+            _ => v.clone(),
+        }
+    }
+}
+
+/// Flush only on a clean EOF. On truncation discard the unfinished prefix.
+pub struct StreamMasker<'a> {
+    masks: &'a Masks,
+    tail: Zeroizing<String>,
+    pub count: usize,
+}
+impl StreamMasker<'_> {
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let mut combined = Zeroizing::new(String::with_capacity(self.tail.len() + chunk.len()));
+        combined.push_str(&self.tail);
+        combined.push_str(chunk);
+        let (out, used) = self.masks.scan(&combined, false, &mut self.count);
+        self.tail.zeroize();
+        self.tail.push_str(&combined[used..]);
+        out
+    }
+    pub fn flush(&mut self) -> String {
+        let out = self.masks.scan(&self.tail, true, &mut self.count).0;
+        self.discard();
+        out
+    }
+    pub fn discard(&mut self) {
+        self.tail.zeroize()
+    }
+    /// Re-feed the un-emitted tail when rotating masks. Never send the tail to a client.
+    pub fn take_buffer(&mut self) -> Zeroizing<String> {
+        std::mem::take(&mut self.tail)
+    }
+}
