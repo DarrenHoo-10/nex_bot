@@ -2,7 +2,12 @@ use super::*;
 use crate::http::jobs::{Job, Owner, Run, Schedule, Stop};
 use core_domain::domains::library::work::*;
 use core_store::domains::library::{EmbeddingResult, PageOutcome, Ticket};
+use std::{
+    collections::HashSet,
+    sync::{LazyLock, Mutex},
+};
 use tokio::time::Instant;
+use uuid::Uuid;
 pub struct Workers(pub Box<dyn Organizer<PgWrite>>);
 pub const JOBS: &[Job] = &[
     Job {
@@ -37,6 +42,30 @@ pub const JOBS: &[Job] = &[
 fn next(again: bool) -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(if again { 0 } else { 30 }))
 }
+// The workspace fence admits one Core. Foreground and recovery calls
+// within it share a short-lived slot per source ticket. No SQL connection
+// or mutex is held while the provider runs. Dropping the future releases it.
+struct IndexSlot((Uuid, Uuid));
+static ACTIVE_INDEX: LazyLock<Mutex<HashSet<(Uuid, Uuid)>>> = LazyLock::new(Mutex::default);
+impl IndexSlot {
+    fn take(wid: Uuid, ticket: Uuid) -> Option<Self> {
+        let key = (wid, ticket);
+        ACTIVE_INDEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+            .then(|| Self(key))
+    }
+}
+impl Drop for IndexSlot {
+    fn drop(&mut self) {
+        ACTIVE_INDEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 async fn process(
     state: &AppState,
     svc: &Services,
@@ -45,9 +74,40 @@ async fn process(
     t: &Ticket,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    let Some(_slot) = IndexSlot::take(ctx.wid(), t.token) else {
+        return Ok(());
+    };
+    let mut ticket = t.clone();
+    let result = process_ticket(state, svc, ctx, fence, &mut ticket, stop).await;
+    match result {
+        Ok(()) | Err(CoreError::StaleFence | CoreError::Forbidden | CoreError::Unauthorized) => {
+            result
+        }
+        Err(err) => {
+            // Only the failed step is delayed. A registration that actually
+            // committed despite a lost ACK already advanced or removed it.
+            let mut tx = state.store()?.write(ctx, fence).await?;
+            tx.library_retry(&ticket, now(state)?).await?;
+            tx.commit().await?;
+            match err {
+                CoreError::UnknownEffect => Err(CoreError::Busy),
+                other => Err(other),
+            }
+        }
+    }
+}
+
+async fn process_ticket(
+    state: &AppState,
+    svc: &Services,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+    t: &mut Ticket,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
     let store = state.store()?;
     let mut tx = store.read(ctx).await?;
-    if !tx.library_current(t).await? {
+    if stop.is_cancelled() || !tx.library_current(t, now(state)?).await? {
         return Ok(());
     }
     let source = tx.library_index_view(&*svc.reader, t).await?;
@@ -94,49 +154,44 @@ async fn process(
         return Ok(());
     }
 
-    let mut ticket = t.clone();
     let batches = before.chunks(64);
     let count = batches.len();
     for (index, batch) in batches.enumerate() {
         let texts = batch.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
-        let mut tx = store.write(ctx, fence).await?;
-        if !tx.library_begin_embedding(&ticket, now(state)?).await? || stop.is_cancelled() {
-            // No provider call has started. Dropping this transaction also
-            // releases the candidate on a shutdown before dispatch.
+        if stop.is_cancelled()
+            || !store
+                .read(ctx)
+                .await?
+                .library_current(t, now(state)?)
+                .await?
+        {
             return Ok(());
         }
-        tx.commit().await?;
-        let vectors = match svc.retrieval.embed(&texts).await {
-            Ok(Some(vectors)) => vectors,
-            Err(e @ (CoreError::UnknownEffect | CoreError::Timeout | CoreError::Internal)) => {
-                return Err(e);
-            }
-            not_sent => {
-                // No provider or a definite refusal. Only the reserved step
-                // is released. Earlier successful batches remain committed.
-                let mut tx = store.write(ctx, fence).await?;
-                tx.library_embedding_not_sent(&ticket, now(state)?).await?;
-                tx.commit().await?;
-                return not_sent.map(|_| ());
-            }
+        store.validate(ctx, fence).await?;
+        if stop.is_cancelled() {
+            return Ok(());
+        }
+        let Some(vectors) = svc.retrieval.embed(&texts).await? else {
+            let mut tx = store.write(ctx, fence).await?;
+            tx.library_retry(t, now(state)?).await?;
+            tx.commit().await?;
+            return Ok(());
         };
         // Re-read authorized D27 lines after the wait. The ticket CAS inside
         // registration protects the gap between this read and every retry.
         let mut read = store.read(ctx).await?;
-        let current = read.library_index_view(&*svc.reader, &ticket).await?;
+        let current = read.library_index_view(&*svc.reader, t).await?;
         drop(read);
         let stale =
             current.is_none_or(|live| live.version != source.version || live.lines != source.lines);
-        let result =
-            EmbeddingResult::new(&ticket, batch, &vectors, now(state)?, index + 1 == count)?;
+        let result = EmbeddingResult::new(t, batch, &vectors, now(state)?, index + 1 == count)?;
         if stale {
-            // A definite response to a retired revision must not remain an
-            // uncertain charge. Discard only this batch, never its successor.
+            // Discard only this retired batch, never its successor.
             store.register_result(ctx, fence, &result.discard()).await?;
             return Ok(());
         }
         store.register_result(ctx, fence, &result).await?;
-        ticket.step += 1;
+        t.step += 1;
     }
     Ok(())
 }
@@ -170,12 +225,6 @@ async fn index(r: Run) -> Result<Option<Instant>> {
             if matches!(e, CoreError::StaleFence | CoreError::Forbidden) {
                 return Err(e);
             }
-            if matches!(e, CoreError::UnknownEffect | CoreError::Timeout) {
-                continue;
-            }
-            let mut tx = store.write(&r.context, &r.fence).await?;
-            tx.library_retry(t, now(&r.state)?).await?;
-            tx.commit().await?;
         }
     }
     // A failed comparison must not prevent unrelated foreground work.

@@ -176,7 +176,7 @@ impl PgWrite {
             "note"
         };
         if missing {
-            // Respect all pending, in-flight and owner-closed steps.
+            // Preserve foreground work and its current backoff.
             totals.queued+=sqlx::query("INSERT INTO app.library_work(wid,kind,ref,due_at)
                 SELECT $1,$2,$3,1 WHERE NOT EXISTS (
                     SELECT FROM app.library_work WHERE wid=$1 AND ref=$3 AND kind IN ('document','backfill','note'))

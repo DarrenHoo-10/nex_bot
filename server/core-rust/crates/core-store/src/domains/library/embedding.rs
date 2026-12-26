@@ -13,42 +13,6 @@ impl Ticket {
     }
 }
 
-impl PgWrite {
-    /// Only reserve after all local preparation. The caller commits immediately
-    /// before calling the provider. Only this step can release the reservation.
-    pub async fn library_begin_embedding(&mut self, t: &Ticket, at: i64) -> Result<bool> {
-        self.library_lock().await?;
-        let flight = json!({"key":t.batch_key(),"started":at,"offset":t.step,"pages":[]});
-        let n = sqlx::query(
-            "UPDATE app.library_work SET embedding=$6,due_at=9223372036854775807
-            WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5
-              AND embedding IS NULL AND due_at<>9223372036854775807",
-        )
-        .bind(self.context().wid())
-        .bind(&t.kind)
-        .bind(&t.id)
-        .bind(t.token)
-        .bind(t.step)
-        .bind(flight)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
-        Ok(n.rows_affected() == 1)
-    }
-
-    /// The provider explicitly did not take this request. No timeout or
-    /// unconfirmed delivery may take this path.
-    pub async fn library_embedding_not_sent(&mut self, t: &Ticket, at: i64) -> Result<()> {
-        self.library_lock().await?;
-        sqlx::query("UPDATE app.library_work SET embedding=NULL,step=step+1,
-                failures=failures+1,due_at=$3+least(3600000,1000*(1::bigint<<least(12,failures)::int))
-            WHERE wid=$1 AND embedding->>'key'=$2")
-            .bind(self.context().wid()).bind(t.batch_key()).bind(at)
-            .execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
-    }
-}
-
 /// No adapter or external I/O is reachable during database retries.
 pub struct EmbeddingResult<'a> {
     ticket: &'a Ticket,
@@ -122,12 +86,12 @@ impl Registration for EmbeddingResult<'_> {
             };
         }
         // This compare-and-set is also the final authorization check. Source
-        // invalidation, owner closure and the next step all retire this key.
+        // invalidation, backoff and the next step all retire this key.
         let sql = if self.last {
-            "DELETE FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding->>'key'=$6"
+            "DELETE FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5"
         } else {
-            "UPDATE app.library_work SET step=step+1,embedding=NULL,due_at=0,failures=0
-             WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding->>'key'=$6"
+            "UPDATE app.library_work SET step=step+1,due_at=0,failures=0
+             WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5"
         };
         let n = sqlx::query(sql)
             .bind(tx.context().wid())
@@ -135,7 +99,6 @@ impl Registration for EmbeddingResult<'_> {
             .bind(&t.id)
             .bind(t.token)
             .bind(t.step)
-            .bind(key)
             .execute(tx.connection())
             .await
             .map_err(db_error)?;

@@ -246,7 +246,7 @@ async fn imported_index_resumes_only_differences_and_audits_once() {
 }
 
 #[tokio::test]
-async fn scan_preserves_matching_models_and_never_reopens_reserved_or_closed_work() {
+async fn scan_preserves_matching_models_and_recomputes_old_parked_batches() {
     isolated(|db| async move {
         let (state, m, ctx, fence) = start(&db).await;
         let store = state.store().unwrap();
@@ -266,9 +266,9 @@ async fn scan_preserves_matching_models_and_never_reopens_reserved_or_closed_wor
             (app.current_wid(),'note',3,'a',1,decode('0000803f','hex'),'old'),
             (app.current_wid(),'note',3,'z',1,decode('0000403f','hex'),'{}'),
             (app.current_wid(),'note',9,'z',1,decode('0000803f','hex'),'extra');
-            INSERT INTO app.library_work(wid,kind,ref,due_at,embedding) VALUES
-            (app.current_wid(),'note','closed',9223372036854775807,NULL),
-            (app.current_wid(),'note','flight',9223372036854775807,'{{\"key\":\"pending\"}}')",
+            INSERT INTO app.library_work(wid,kind,ref,due_at) VALUES
+            (app.current_wid(),'note','closed',9223372036854775807),
+            (app.current_wid(),'note','flight',9223372036854775807)",
                 hash("可检索首行")
             ),
         )
@@ -277,7 +277,7 @@ async fn scan_preserves_matching_models_and_never_reopens_reserved_or_closed_wor
         run(&state, &ctx, &fence, Phase::Tick).await;
         let state_counts: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM app.library_work WHERE due_at=9223372036854775807),
-             (SELECT count(*) FROM app.library_work WHERE embedding->>'key'='pending'),
+             (SELECT count(DISTINCT document_id) FROM app.matter_vectors WHERE document_id IN ('flight','closed')),
              (SELECT count(*) FROM app.matter_vectors WHERE document_id='note'),
              (SELECT count(*) FROM app.matter_vectors WHERE model='z' AND piece=3
                 AND vector=decode('0000403f','hex'))",
@@ -285,12 +285,12 @@ async fn scan_preserves_matching_models_and_never_reopens_reserved_or_closed_wor
         .fetch_one(&db.admin)
         .await
         .unwrap();
-        assert_eq!(state_counts, (2, 1, 4, 1));
+        assert_eq!(state_counts, (0, 2, 4, 1));
         assert_eq!(
-            m.6.lock().unwrap().embedded,
+            &m.6.lock().unwrap().embedded[8..],
             ["合成笔记\n合成别名\n可检索首行", "合成笔记", "合成别名"]
         );
-        assert_eq!(m.2.load(Ordering::SeqCst), 1);
+        assert_eq!(m.2.load(Ordering::SeqCst), 3);
     })
     .await;
 }

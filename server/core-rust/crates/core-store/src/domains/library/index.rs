@@ -64,12 +64,26 @@ impl<M: Send> PgTx<M> {
             document: None,
         }))
     }
-    pub async fn library_current(&mut self, t: &Ticket) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807)")
-            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(t.step).fetch_one(self.connection()).await.map_err(db_error)
+    pub async fn library_current(&mut self, t: &Ticket, at: i64) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND (due_at<=$6 OR due_at=9223372036854775807))")
+            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(t.step).bind(at).fetch_one(self.connection()).await.map_err(db_error)
     }
     pub async fn library_due(&mut self, now: i64) -> Result<Vec<Ticket>> {
-        let rows=sqlx::query_as::<_,(String,String,Uuid,i64)>("SELECT kind,ref,ticket,step FROM app.library_work WHERE wid=$1 AND due_at<=$2 AND due_at<>9223372036854775807 ORDER BY due_at,kind,ref LIMIT 16").bind(self.context().wid()).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        // Old installations parked requests at i64::MAX. Recover them
+        // alongside normal work using the existing due index.
+        let rows = sqlx::query_as::<_, (String, String, Uuid, i64)>(
+            "(SELECT kind,ref,ticket,step FROM app.library_work WHERE wid=$1
+                AND due_at=9223372036854775807 ORDER BY kind,ref LIMIT 8)
+             UNION ALL
+             (SELECT kind,ref,ticket,step FROM app.library_work WHERE wid=$1
+                AND due_at<=$2 AND due_at<9223372036854775807 ORDER BY due_at,kind,ref LIMIT 16)
+             LIMIT 16",
+        )
+        .bind(self.context().wid())
+        .bind(now)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
         Ok(rows
             .into_iter()
             .map(|(kind, id, token, step)| Ticket {
@@ -116,7 +130,7 @@ impl<M: Send> PgTx<M> {
 }
 impl PgWrite {
     pub async fn library_current_locked(&mut self, t: &Ticket) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807 FOR UPDATE)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 FOR UPDATE)")
             .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(t.step).fetch_one(self.connection()).await.map_err(db_error)
     }
     /// Retire a locked set in a constant number of statements. Each
@@ -222,7 +236,7 @@ impl PgWrite {
         let wid = self.context().wid();
         let n = sqlx::query(
             "DELETE FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4
-               AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807",
+               AND step=$5",
         )
         .bind(wid)
         .bind(&t.kind)
@@ -283,7 +297,7 @@ impl PgWrite {
     }
     pub async fn library_retry(&mut self, t: &Ticket, now: i64) -> Result<()> {
         self.lock_workflow().await?;
-        sqlx::query("UPDATE app.library_work SET failures=failures+1,due_at=$5+least(3600000,1000*(1::bigint<<least(12,failures)::int)) WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$6 AND embedding IS NULL AND due_at<>9223372036854775807").bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(now).bind(t.step).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE app.library_work SET step=step+1,failures=failures+1,due_at=$5+least(3600000,1000*(1::bigint<<least(12,failures)::int)) WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$6").bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(now).bind(t.step).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
 }

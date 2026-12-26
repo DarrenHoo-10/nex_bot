@@ -755,12 +755,15 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
             .await
             .unwrap()
             .unwrap();
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert!(tx.library_begin_embedding(&ticket, 1).await.unwrap());
-        tx.commit().await.unwrap();
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert!(!tx.library_begin_embedding(&ticket, 2).await.unwrap());
-        tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .library_current(&ticket, 1)
+                .await
+                .unwrap()
+        );
         let lines = [work::Line {
             chunk: -1,
             line: 0,
@@ -809,9 +812,15 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
             .unwrap()
             .unwrap();
         assert_eq!(next.step, 1);
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert!(tx.library_begin_embedding(&next, 5).await.unwrap());
-        tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .library_current(&next, 5)
+                .await
+                .unwrap()
+        );
         store.register_result(&ctx, &fence, &first).await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.library_lock().await.unwrap();
@@ -833,9 +842,15 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
             .unwrap();
         assert_ne!(current.token, ticket.token);
         assert_eq!(current.step, 0);
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert!(tx.library_begin_embedding(&current, 7).await.unwrap());
-        tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .library_current(&current, 7)
+                .await
+                .unwrap()
+        );
         let last = EmbeddingResult::new(&current, &lines, &other, 8, true).unwrap();
         store.register_result(&ctx, &fence, &last).await.unwrap();
         store.register_result(&ctx, &fence, &last).await.unwrap();

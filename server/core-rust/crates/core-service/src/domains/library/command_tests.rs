@@ -844,7 +844,7 @@ async fn offline_embedding_does_not_block_catalog_or_shadow_reads() {
 }
 
 #[tokio::test]
-async fn embedding_registration_exhaustion_preserves_the_batch_for_owner_closure() {
+async fn embedding_registration_exhaustion_recomputes_after_backoff_without_owner_action() {
     isolated(|db| async move {
         let (state,m,ctx,fence)=setup(&db).await;
         let args=json!({"title":"一次","slug":"first","body":"合成测试"});
@@ -853,56 +853,102 @@ async fn embedding_registration_exhaustion_preserves_the_batch_for_owner_closure
         let store=state.store().unwrap();
         let svc=state.service::<Services>().unwrap();
         m.4.store(true,Ordering::SeqCst);
-        // A real PostgreSQL lock error after the receipt and ticket writes.
-        // Every failed transaction must roll both changes back.
-        sqlx::raw_sql("CREATE FUNCTION app.fixture_busy_index() RETURNS trigger LANGUAGE plpgsql AS $$
-          BEGIN RAISE EXCEPTION 'busy' USING ERRCODE='55P03'; END $$;
+        sqlx::raw_sql("CREATE SEQUENCE app.busy_calls;
+          CREATE FUNCTION app.fixture_busy_index() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+          BEGIN
+            IF nextval('app.busy_calls')<=6 THEN RAISE EXCEPTION 'busy' USING ERRCODE='55P03'; END IF;
+            RETURN NEW;
+          END $$;
           CREATE TRIGGER fixture_busy BEFORE INSERT ON app.matter_vectors FOR EACH ROW EXECUTE FUNCTION app.fixture_busy_index();")
             .execute(&db.admin).await.unwrap();
         let old=store.read(&ctx).await.unwrap().library_ticket(id).await.unwrap().unwrap();
-        assert_eq!(worker::sync_page(&state,&svc,&ctx,&fence,id).await,Err(CoreError::UnknownEffect));
+        let key=hash(&json!(["library.index", old.kind,old.id,old.token,old.step]).to_string());
+        assert_eq!(worker::sync_page(&state,&svc,&ctx,&fence,id).await,Err(CoreError::Busy));
         assert_eq!(m.2.load(Ordering::SeqCst),1);
-        let counts=||sqlx::query_as::<_,(i64,i64,i64)>("SELECT
+        let counters=||sqlx::query_as::<_,(i64,i64,i64)>("SELECT
             (SELECT count(*) FROM app.inbound_receipt WHERE source='library.index'),
-            (SELECT count(*) FROM app.library_work WHERE embedding IS NOT NULL),
+            (SELECT count(*) FROM app.library_work),
             (SELECT count(*) FROM app.library_closed WHERE kind='index')").fetch_one(&db.admin);
-        assert_eq!(counts().await.unwrap(),(0,1,0));
-        sqlx::query("DROP TRIGGER fixture_busy ON app.matter_vectors").execute(&db.admin).await.unwrap();
+        assert_eq!(counters().await.unwrap(),(0,1,0));
+        let calls:i64=sqlx::query_scalar("SELECT last_value FROM app.busy_calls").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(calls,4);
+        let due:i64=sqlx::query_scalar("SELECT due_at FROM app.library_work").fetch_one(&db.admin).await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        assert!(read.library_due(due-1).await.unwrap().is_empty());
+        assert_eq!(read.library_due(due).await.unwrap().len(),1);
+        drop(read);
         let restarted=app(db.wid,store.clone(),&m);
-        worker::sync_page(&restarted,&svc,&ctx,&fence,id).await.unwrap();
-        assert_eq!(m.2.load(Ordering::SeqCst),1);
-        let writer=crate::http::router(&[ROUTES],restarted);
+        let writer=crate::http::router(&[ROUTES],restarted.clone());
         assert_eq!(send(&writer,"owner","/unknown",Value::Null).await.1["items"],json!([]));
-        db.seed(store,&ctx,&fence,"UPDATE app.library_work SET embedding=jsonb_set(embedding,'{started}','1')").await;
-        let list=send(&writer,"owner","/unknown",Value::Null).await.1;
-        let item=&list["items"][0];
-        assert_eq!(item["kind"],"index","{list}");
-        assert!(!list.to_string().contains("合成测试"));
-        let args=json!({"title":"独立","slug":"second","body":"其他书"});
-        let other=Commands.execute(&state,&ctx,&fence,command("kb.create-book","second",&args)).await.unwrap();
-        let another=string(&other.data["indexPage"]["id"]);
-        let due=store.read(&ctx).await.unwrap().library_due(i64::MAX).await.unwrap();
-        assert_eq!(due.len(),1);
-        assert_eq!(due[0].id,another);
-        worker::sync_page(&state,&svc,&ctx,&fence,another).await.unwrap();
-        assert_eq!(counts().await.unwrap(),(1,1,0));
-        let close=json!({"key":item["key"],"confirmed":true});
-        for _ in 0..2 {
-            assert_eq!(send(&writer,"owner","/close-unknown",close.clone()).await.0,200);
-        }
-        assert_eq!(counts().await.unwrap(),(1,0,1));
-        worker::sync_page(&state,&svc,&ctx,&fence,id).await.unwrap();
+        assert_eq!(send(&writer,"owner","/close-unknown",json!({"key":key,"confirmed":true})).await.0,404);
+        db.seed(store,&ctx,&fence,"UPDATE app.library_work SET due_at=0").await;
+        worker::sync_page(&restarted,&svc,&ctx,&fence,id).await.unwrap();
+        // Two more busy registrations and then success, using the same
+        // recalculated vector batch in process.
         assert_eq!(m.2.load(Ordering::SeqCst),2);
+        assert_eq!(counters().await.unwrap(),(1,0,0));
         let lines=[work::Line{chunk:-1,line:0,text:"合成测试".into()}];
         let vectors=[Vector{model:"m".into(),values:vec![1.0]}];
         let late=core_store::domains::library::EmbeddingResult::new(&old,&lines,&vectors,1,true).unwrap();
         assert_eq!(store.register_result(&ctx,&fence,&late).await,Err(CoreError::Conflict));
-        assert_eq!(counts().await.unwrap(),(1,0,1));
     }).await
 }
 
 #[tokio::test]
-async fn embedding_batches_resume_only_missing_lines_and_release_unsent_claims() {
+async fn overlapping_embedding_and_interrupted_process_leave_no_persistent_slot() {
+    isolated(|db| async move {
+        let (state, m, ctx, fence) = setup(&db).await;
+        let args = json!({"title":"工作票","slug":"first","body":"样本"});
+        let created = Commands
+            .execute(
+                &state,
+                &ctx,
+                &fence,
+                command("kb.create-book", "first", &args),
+            )
+            .await
+            .unwrap();
+        let id = string(&created.data["indexPage"]["id"]);
+        let svc = state.service::<Services>().unwrap();
+        let store = state.store().unwrap();
+        m.4.store(true, Ordering::SeqCst);
+        let started = Arc::new(tokio::sync::Notify::new());
+        m.6.lock().unwrap().embed_gate =
+            Some((started.clone(), Arc::new(tokio::sync::Notify::new())));
+        {
+            let first = worker::sync_page(&state, &svc, &ctx, &fence, id);
+            tokio::pin!(first);
+            tokio::select! {
+                result=&mut first=>panic!("provider should still be in flight: {result:?}"),
+                _=started.notified()=>{}
+            }
+            worker::sync_page(&state, &svc, &ctx, &fence, id)
+                .await
+                .unwrap();
+            assert_eq!(m.2.load(Ordering::SeqCst), 1);
+        }
+        let restarted = app(db.wid, store.clone(), &m);
+        let svc = restarted.service::<Services>().unwrap();
+        worker::sync_page(&restarted, &svc, &ctx, &fence, id)
+            .await
+            .unwrap();
+        assert_eq!(m.2.load(Ordering::SeqCst), 2);
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .library_ticket(id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn embedding_batches_resume_only_missing_lines_and_back_off_across_failures() {
     isolated(|db| async move {
         let (state, m, ctx, fence) = setup(&db).await;
         let body = (0..76)
@@ -932,11 +978,34 @@ async fn embedding_batches_resume_only_missing_lines_and_release_unsent_claims()
             .await
             .unwrap();
         let pending: (bool, i64, i64) =
-            sqlx::query_as("SELECT embedding IS NULL,failures,step FROM app.library_work")
+            sqlx::query_as("SELECT due_at>0,failures,step FROM app.library_work")
                 .fetch_one(&db.admin)
                 .await
                 .unwrap();
         assert_eq!(pending, (true, 1, 1));
+        worker::sync_page(&state, &svc, &ctx, &fence, id)
+            .await
+            .unwrap();
+        assert_eq!(m.2.load(Ordering::SeqCst), 1);
+        let first: i64 = sqlx::query_scalar("SELECT due_at FROM app.library_work")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        db.seed(store, &ctx, &fence, "UPDATE app.library_work SET due_at=0")
+            .await;
+        m.5.store(true, Ordering::SeqCst);
+        assert_eq!(
+            worker::sync_page(&state, &svc, &ctx, &fence, id).await,
+            Err(CoreError::Timeout)
+        );
+        let next: i64 = sqlx::query_scalar("SELECT due_at FROM app.library_work WHERE failures=2")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert!(next >= first + 1000);
+        m.5.store(false, Ordering::SeqCst);
+        db.seed(store, &ctx, &fence, "UPDATE app.library_work SET due_at=0")
+            .await;
         m.4.store(true, Ordering::SeqCst);
         worker::sync_page(&state, &svc, &ctx, &fence, id)
             .await
@@ -948,7 +1017,7 @@ async fn embedding_batches_resume_only_missing_lines_and_release_unsent_claims()
         .await
         .unwrap();
         assert!(receipts >= 2);
-        assert_eq!(m.2.load(Ordering::SeqCst) as i64, receipts + 1);
+        assert_eq!(m.2.load(Ordering::SeqCst) as i64, receipts + 2);
         assert!(
             store
                 .read(&ctx)
