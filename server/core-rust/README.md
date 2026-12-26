@@ -40,6 +40,24 @@ G 组合根分别创建 `public_state` 和 `internal_state`，**必须注入不�
 
 `GrantVerifier::verify(request, call)` 必须对 `request.signed.raw` 和 `request.signed.signature` 验签，再核对本地目标、nonce、撤销与实时权限。用目录事实调用 `request.grant(destination, principal, capabilities, cut_epoch, session)`。用户传 `Some(Session { id, version })`，设备、外部 Bot、无会话回调分别用 `Principal::Device`、`ExternalBot`、`Callback` 和 `None`。公共校验拒绝会话字段缺半、空 ID、版本不符或主体类型不符。成功后 `ctx.session()` 保留会话，W 的 `Required<RequestId>` 与响应头沿用已验证的 `ctx.request_id()`。不得从客户端头直接构造上下文或写权。
 
+### 旧版请求摘要
+
+各域必须统一使用 `core_domain::legacy_digest`，禁止各自实现排序或数字格式化。先复现旧调用点的选字段、去重、数组顺序和文本处理，再按旧代码选择输入。
+
+- `hash(text)` 按 UTF-8 取 SHA-256 小写十六进制。普通 Bot 消息直接传处理后的正文。需要二进制收据时对同一段原文调用 `RequestHash::of(text.as_bytes())`，避免重复哈希。
+- 旧版 `hash(canonical(...))` 用 `hash(&canonical(&value))`。默认固定 `en-US`，与旧服务一致。其他排序环境可显式指定，如 `canonical_with_locale(&value, Locale::ZhCn)`。
+- 工作区启用 `serde_json/preserve_order`，从原始 JSON 解析的 `Value` 保留插入顺序，`localeCompare` 相等的不同键也能按原序处理。JSONB 读回后无法恢复这个顺序。旧版 `hash(JSON.stringify(...))` 用 `serde_json::from_slice::<JsValue>(raw)?` 解析原文，取 `json_stringify(&value)` 后再哈希，仅提前排列整数索引键。
+
+显式 `undefined` 用 `JsValue::Undefined` 构造，旧版 canonical 用 `value.canonical(locale)`。两种编码的根值为 `undefined` 时返回 `None`，不可当成缺字段、`null` 或空串。数字按 JS 双精度舍入，超安全整数可能合并。孤立 UTF-16 代理项和溢出数字在 JSON 解析时拒绝。见[可执行示例](crates/core-domain/src/legacy_digest.rs)。用完整 ICU 的 Node 24 运行 `node scripts/generate-legacy-digest.mjs` 可从旧版生成固定对照样本。
+
+### 旧版工作区密文
+
+各域共用 `core_domain::legacy_crypto::WorkspaceCipher`。主工作区用 `WorkspaceCipher::from_root(root, None)?`，其他工作区传 `Some(directory)`，其中 `directory` 是服务端记录的旧目录键（64 位小写十六进制）。只收到已派生密钥的工作进程用 `from_workspace_key(key)?`，避免再次派生。密钥加载、签名和领域数据校验由调用方负责。
+
+`encrypt` 和 `decrypt` 处理旧版 UTF-8 文本，附件沿用原 Base64 文本。JSON 信封可用 `encrypt_json` 和 `decrypt_json`。解密结果中的版本、条目 ID 等仍须校验。`verify` 仅验证密文认证与 UTF-8，不返回明文。调用方负责清理输入密钥和反序列化后的敏感字段。
+
+固定样本来自 `node scripts/legacy-crypto.mjs --generate`，使用合成密钥和旧版随机 IV。保留旧 TypeScript 源码且安装 Node 24 时，用 `cargo test -p core-domain --test legacy_crypto -- --include-ignored` 额外验证旧版读取本次 Rust 输出并重新加密。
+
 ### 服务、提取器和后台任务
 
 在克隆状态、组装路由前，用 `state.with_service(Source("example"))` 注册具体类型。路由和后台任务通过 `state.service::<Source>()?` 取得同一个 `Arc<Source>`。相同类型后注册覆盖前者，需要多个同类客户端时用不同包装类型。缺失的服务返回 `CoreError::MissingService`，服务端记录类型，客户端收到脱敏的 500。
