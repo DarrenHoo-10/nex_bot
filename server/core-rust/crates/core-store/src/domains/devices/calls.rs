@@ -5,7 +5,7 @@ use crate::{
     postgres::{Attempt, Decision, Outcome},
 };
 use core_wire::domains::devices::Outstanding;
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 
 const DEVICE_WRITE_CONFLICTS:&str = "SELECT d.read_only,t.tool_name,t.arguments_json::jsonb->>'operation'
  FROM app.device_calls c LEFT JOIN app.device_dispatch d USING(wid,id)
@@ -23,10 +23,52 @@ impl PgWrite {
             wid: self.context().wid(),
             kind: kind.into(),
             key,
-            payload_ref: op.into(),
+            payload_ref: if matches!(kind, "device.call" | "device.cancel") {
+                op.into()
+            } else {
+                hash(device)
+            },
             due_ms: now_ms(),
         })
         .await
+    }
+    /// A new explicit operation supersedes only earlier unresolved attempts
+    /// of the same kind and target. The old key is permanently non-sendable.
+    pub async fn retire_device_effects(
+        &mut self,
+        kind: &str,
+        target: &str,
+        except: &EffectKey,
+    ) -> Result<()> {
+        if !matches!(
+            kind,
+            "device.wake"
+                | "device.upgrade"
+                | "device.rename"
+                | "device.logout"
+                | "device.node"
+                | "device.collector"
+        ) {
+            return Err(CoreError::Invalid);
+        }
+        let wid = self.context().wid();
+        let scope = hash(target);
+        let evidence = hash(except.as_str());
+        sqlx::query("SELECT control.reconcile_effect(effect_key,attempt_id,'device-superseded',$5,'cancelled',NULL)
+          FROM (SELECT effect_key,attempt_id FROM app.outbox WHERE wid=$1 AND kind=$2 AND payload_ref=$3
+          AND state='unknown' AND effect_key<>$4 AND kind IN ('device.wake','device.upgrade','device.logout','device.rename','device.node','device.collector')
+          ORDER BY effect_key LIMIT 32 FOR UPDATE SKIP LOCKED) previous")
+          .bind(wid).bind(kind).bind(scope).bind(except.as_str()).bind(evidence).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn release_device_claim(&mut self, attempt: &Attempt) -> Result<()> {
+        let wid = self.context().wid();
+        let epoch = self.fence().epoch() as i64;
+        sqlx::query("UPDATE app.outbox SET state='ready',claim_epoch=NULL,attempt_id=NULL,claim_until=NULL
+          WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND claim_epoch=$4 AND kind LIKE 'device.%' AND state='claimed'")
+          .bind(wid).bind(attempt.key.as_str()).bind(attempt.attempt_id).bind(epoch)
+          .execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
     }
     pub async fn device_claim(&mut self, key: &EffectKey) -> Result<Attempt> {
         let w = self.context().wid();
@@ -83,7 +125,6 @@ impl PgWrite {
         link: &Link,
         attempt: &Attempt,
         op: &Operation,
-        reconciled: &HashSet<String>,
     ) -> Result<i64> {
         self.lock_workflow().await?;
         if op.device != link.device
@@ -130,9 +171,21 @@ impl PgWrite {
         {
             return Err(bad("请更新客户端后再使用密钥"));
         }
-        let busy=sqlx::query_as::<_,(String,String)>("SELECT id,status FROM app.device_calls WHERE wid=$1 AND device_id=$2 AND status IN ('delivered','running','unknown') ORDER BY created_at")
- .bind(w).bind(&op.device).fetch_all(self.connection()).await.map_err(db_error)?;
-        for (id, status) in busy {
+        // A fresh read cannot repeat an earlier write. Only the original
+        // call id, actual in-flight work and new mutations need a fence.
+        let busy = sqlx::query_as::<_, (String, String)>(
+            "SELECT id,status FROM app.device_calls
+            WHERE wid=$1 AND device_id=$2 AND (status IN ('delivered','running')
+              OR status='unknown' AND (NOT $3 OR id=$4)) ORDER BY created_at,id LIMIT 1",
+        )
+        .bind(w)
+        .bind(&op.device)
+        .bind(op.read_only())
+        .bind(&op.id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if let Some((id, status)) = busy {
             if id == op.id {
                 return Err(bad(
                     "设备执行结果未知，不会自动重试。请重连原设备，或在设备页移除它。",
@@ -141,9 +194,7 @@ impl PgWrite {
             if status != "unknown" {
                 return Err(bad("设备仍在执行上一项调用，请稍后重试"));
             }
-            if !op.read_only() || !reconciled.contains(&id) {
-                return Err(bad("有一次操作结果未知。请重连原设备，或在设备页移除它。"));
-            }
+            return Err(bad("有一次操作结果未知。请重连原设备，或在设备页移除它。"));
         }
         if !op.read_only() {
             // The workspace workflow lock also serializes changes of target.
@@ -477,6 +528,21 @@ impl PgWrite {
         self.device_outcome("device.upgrade", device, id, Some("device-status"))
             .await
     }
+    /// No transport claimed this cancellation. The interrupted operation
+    /// still needs its own receipt and reconnect will read the task status.
+    pub async fn drop_unsent_cancel(&mut self, key: &EffectKey) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query(
+            "UPDATE app.outbox SET state='cancelled' WHERE wid=$1 AND effect_key=$2
+            AND kind='device.cancel' AND state='ready'",
+        )
+        .bind(w)
+        .bind(key.as_str())
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
     pub async fn cancel_device_task(
         &mut self,
         task: &str,
@@ -531,6 +597,12 @@ impl PgWrite {
         let at = now_ms();
         let epoch = self.fence().epoch() as i64;
         self.recover_effects().await?;
+        // A crash between committing task cancellation and finding a live
+        // socket must not leave an orphan ready item. Never re-send it.
+        let retired=sqlx::query("UPDATE app.outbox SET state='cancelled' WHERE wid=$1 AND effect_key IN (
+            SELECT effect_key FROM app.outbox WHERE wid=$1 AND kind='device.cancel' AND state='ready'
+             AND due_at<clock_timestamp()-interval '2 minutes' ORDER BY due_at,effect_key LIMIT 32 FOR UPDATE SKIP LOCKED)")
+             .bind(w).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         let calls = sqlx::query_scalar::<_, String>(
             "SELECT c.id FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id)
            WHERE c.wid=$1 AND c.status IN ('delivered','running') AND c.recovery_after<=$2
@@ -586,7 +658,7 @@ impl PgWrite {
             WHERE p.wid=l.wid AND p.device_id=l.device_id AND p.task_id=l.task_id AND c.status IN ('delivered','running','unknown'))
           ORDER BY l.device_id,l.resource LIMIT 128 FOR UPDATE SKIP LOCKED)")
           .bind(w).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        Ok(more || inserted == 32 || expired == 128 || leases == 128)
+        Ok(more || retired == 32 || inserted == 32 || expired == 128 || leases == 128)
     }
 }
 impl<M: Send> PgTx<M> {
@@ -612,22 +684,43 @@ impl<M: Send> PgTx<M> {
             AND ($4::text IS NULL OR r.device_id=$4) AND ($5::bigint IS NULL OR (r.recorded_at,r.call_id)>($5,$6))
             ORDER BY r.recorded_at,r.call_id LIMIT 100")
             .bind(w).bind(&owner.workspace).bind(&owner.user).bind(device).bind(after.map(|a|a.0)).bind(after.map(|a|a.1)).fetch_all(self.connection()).await.map_err(db_error)?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(ReceiptReview {
-                    device: row.try_get("device_id").map_err(db_error)?,
-                    call: row.try_get("call_id").map_err(db_error)?,
-                    argument_hash: row.try_get("argument_hash").map_err(db_error)?,
-                    wire_hash: row.try_get("wire_hash").map_err(db_error)?,
-                    source_cut: row.try_get("source_cut").map_err(db_error)?,
-                    source_epoch: row.try_get("source_epoch").map_err(db_error)?,
-                    recorded_at: row.try_get("recorded_at").map_err(db_error)?,
-                })
-            })
-            .collect()
+        rows.into_iter().map(receipt_review).collect()
     }
 }
+fn receipt_review(row: PgRow) -> Result<ReceiptReview> {
+    Ok(ReceiptReview {
+        device: row.try_get("device_id").map_err(db_error)?,
+        call: row.try_get("call_id").map_err(db_error)?,
+        argument_hash: row.try_get("argument_hash").map_err(db_error)?,
+        wire_hash: row.try_get("wire_hash").map_err(db_error)?,
+        source_cut: row.try_get("source_cut").map_err(db_error)?,
+        source_epoch: row.try_get("source_epoch").map_err(db_error)?,
+        recorded_at: row.try_get("recorded_at").map_err(db_error)?,
+    })
+}
 impl PgWrite {
+    pub async fn close_unsent_device_call(
+        &mut self,
+        owner: &Owner,
+        device: &str,
+        id: &str,
+        runtime: &dyn Runtime<PgWrite>,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        let wid = self.context().wid();
+        let review=sqlx::query("SELECT * FROM app.device_receipt_reviews WHERE wid=$1 AND call_id=$2 AND device_id=$3 AND decision IS NULL AND wire_hash IS NULL")
+            .bind(wid).bind(id).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some(row) = review else { return Ok(()) };
+        let review = receipt_review(row)?;
+        self.resolve_device_review(
+            owner,
+            &review,
+            Resolution::NotExecuted,
+            "control frame not submitted",
+            runtime,
+        )
+        .await
+    }
     /// Called after owner-initiated revoke, under the same workflow lock.
     /// Unsolicited disconnects and device-initiated revocation never count as evidence.
     pub async fn close_removed_device(
@@ -649,6 +742,14 @@ impl PgWrite {
         }
         self.mark_interrupted(Some(device), None, true, runtime)
             .await?;
+        let evidence = operation_key(
+            "device.remove",
+            &self.context().request_id().to_string(),
+            device,
+        )?;
+        for kind in ["device.wake", "device.upgrade", "device.collector"] {
+            self.retire_device_effects(kind, device, &evidence).await?;
+        }
         loop {
             self.register_device_reviews(Some(device), None, 100)
                 .await?;

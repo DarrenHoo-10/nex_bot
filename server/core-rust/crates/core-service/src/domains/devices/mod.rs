@@ -42,7 +42,7 @@ use core_wire::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -153,7 +153,6 @@ struct Live {
     info: Option<Value>,
     telemetry: Option<Value>,
     history: Vec<f64>,
-    unknown: HashSet<String>,
     pending: HashMap<String, oneshot::Sender<Result<Value>>>,
 }
 impl Connection {
@@ -309,6 +308,27 @@ impl Request<'_> {
         self.call.check()?;
         self.app.store()?.write(self.ctx, self.fence).await
     }
+    async fn check_before_send(&self, attempt: &core_store::postgres::Attempt) -> Result<()> {
+        let store = self.app.store()?;
+        if let Err(e) = store
+            .validate(self.ctx, self.fence)
+            .await
+            .and_then(|()| self.call.check())
+        {
+            // Still before the first external poll. Never downgrade an
+            // already-fenced writer, and never guess after transport entry.
+            let mut tx = store.write(self.ctx, self.fence).await?;
+            let outcome = if attempt.kind == "device.directory" {
+                Outcome::RetryNotExecuted
+            } else {
+                Outcome::Failed
+            };
+            tx.finish(attempt, outcome).await?;
+            tx.commit().await?;
+            return Err(e);
+        }
+        Ok(())
+    }
     async fn auxiliary(&self, kind: &str, target: &str, op: Auxiliary) -> Result<Value> {
         let mut tx = self.write().await?;
         let operation = if kind == "device.collector" {
@@ -319,14 +339,12 @@ impl Request<'_> {
         let key = tx
             .device_intent(kind, &operation.to_string(), target)
             .await?;
-        tx.commit().await?;
-        let mut tx = self.write().await?;
+        tx.retire_device_effects(kind, target, &key).await?;
         let attempt = tx.device_claim(&key).await?;
-        tx.commit().await?;
-        let mut tx = self.write().await?;
+        self.call.check()?;
         tx.sending(&attempt).await?;
         tx.commit().await?;
-        self.app.store()?.validate(self.ctx, self.fence).await?;
+        self.check_before_send(&attempt).await?;
         let result = timeout_at(
             self.call.deadline,
             self.g

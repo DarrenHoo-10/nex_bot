@@ -220,7 +220,7 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
     let refresh = input["refresh"] == true;
     let current = current(d.upgrade.clone(), refresh && !start);
     let busy = current.as_ref().is_some_and(active);
-    if d.upgrade != current {
+    if start && d.upgrade != current {
         let mut tx = r.write().await?;
         tx.lock_workflow().await?;
         if tx
@@ -359,6 +359,7 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
         frame["confirmDefaultProfileFor"] = json!(confirm)
     }
     let key = tx.device_intent("device.upgrade", &request, id).await?;
+    tx.retire_device_effects("device.upgrade", id, &key).await?;
     tx.device_upgrade(id, Some(&state)).await?;
     let a = tx.device_claim(&key).await?;
     tx.sending(&a).await?;

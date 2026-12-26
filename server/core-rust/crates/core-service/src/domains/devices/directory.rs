@@ -52,8 +52,7 @@ impl Request<'_> {
             return Ok(false);
         };
         tx.commit().await?;
-        self.app.store()?.validate(self.ctx, self.fence).await?;
-        self.call.check()?;
+        self.check_before_send(&attempt).await?;
         let result = timeout_at(
             self.call.deadline,
             self.g
@@ -109,16 +108,22 @@ impl Request<'_> {
         )
         .await
         else {
+            let mut tx = self.app.store()?.write(self.ctx, self.fence).await?;
+            tx.defer_directory_probe(&key, attempt).await?;
+            tx.commit().await?;
             return Ok(());
         };
         let mut tx = self.write().await?;
         let decision = if applied {
             Decision::ConfirmedSent("directory")
         } else {
-            Decision::ConfirmedNotExecuted { retry: true }
+            Decision::ConfirmedNotExecuted {
+                retry: tx.directory_can_retry(&key, attempt).await?,
+            }
         };
         tx.reconcile(&key, attempt, "device-directory", key.as_str(), decision)
             .await?;
+        tx.clear_directory_probe(&key, attempt).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -469,9 +469,7 @@ async fn lost_ack_restart_and_late_receipt() {
         let a = tx.device_claim(&key).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.begin_device_call(&link, &a, &op, &HashSet::new())
-            .await
-            .unwrap();
+        tx.begin_device_call(&link, &a, &op).await.unwrap();
         tx.commit().await.unwrap();
         sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE boot IS NOT NULL").execute(&db.admin).await.unwrap();
         let next = db.fresh_store().await;
@@ -932,6 +930,16 @@ async fn wake_requires_owned_binding_and_never_replays_unknown() {
             .await
             .unwrap();
         assert_eq!(failed.detail, "唤醒冷却中，请稍后重试");
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Cancelled)
+        );
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.revoke_device(&owner(), &id, &Value::Null).await.unwrap();
         tx.commit().await.unwrap();
@@ -978,9 +986,7 @@ async fn recovery_does_not_roll_back_other_devices() {
             let attempt = tx.device_claim(&key).await.unwrap();
             tx.commit().await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.begin_device_call(&link, &attempt, &op, &HashSet::new())
-                .await
-                .unwrap();
+            tx.begin_device_call(&link, &attempt, &op).await.unwrap();
             tx.commit().await.unwrap();
             devices.push(fixture);
         }
@@ -1149,9 +1155,7 @@ async fn pending_call(
     let mut tx = store.write(ctx, f).await.unwrap();
     tx.lock_workflow().await.unwrap();
     let attempt = tx.device_claim(&key).await.unwrap();
-    tx.begin_device_call(&link, &attempt, &op, &HashSet::new())
-        .await
-        .unwrap();
+    tx.begin_device_call(&link, &attempt, &op).await.unwrap();
     tx.commit().await.unwrap();
     (fixture, link)
 }
@@ -1414,7 +1418,7 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
         tx.commit().await.unwrap();
         db.seed(&store,&ctx,&f,"UPDATE app.device_dispatch SET read_only=false WHERE id='removed';
             INSERT INTO app.device_resource_leases SELECT wid,device_id,'screen',task_id,1 FROM app.device_dispatch WHERE id='removed'").await;
-        let attempt = async |target: &Link, write: bool, conversation: &str, reconciled: bool| {
+        let attempt = async |target: &Link, write: bool, conversation: &str| {
             let mut tx = store.write(&ctx, &f).await.unwrap();
             tx.lock_workflow().await.unwrap();
             let mut op = fixture.prepare(&mut tx, "new-operation").await.unwrap();
@@ -1429,19 +1433,15 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
                 .await
                 .unwrap();
             let a = tx.device_claim(&k).await.unwrap();
-            let mut known = HashSet::new();
-            if reconciled {
-                known.insert(String::from("removed"));
-            }
-            tx.begin_device_call(target, &a, &op, &known).await
+            tx.begin_device_call(target, &a, &op).await
         };
-        assert!(attempt(&link, false, "c", false).await.is_err());
-        attempt(&link, false, "c", true).await.unwrap();
-        assert!(attempt(&link, true, "c", true).await.is_err());
-        attempt(&other, false, "c", false).await.unwrap();
-        attempt(&other, true, "unrelated", false).await.unwrap();
+        // Read-only inspection remains available even with an offline journal.
+        attempt(&link, false, "c").await.unwrap();
+        assert!(attempt(&link, true, "c").await.is_err());
+        attempt(&other, false, "c").await.unwrap();
+        attempt(&other, true, "unrelated").await.unwrap();
         assert!(
-            matches!(attempt(&other,true,"c",false).await,Err(CoreError::Legacy{message,..}) if message.contains("重连原设备") && message.contains("设备页移除"))
+            matches!(attempt(&other,true,"c").await,Err(CoreError::Legacy{message,..}) if message.contains("重连原设备") && message.contains("设备页移除"))
         );
         let g = app.service::<Gateway>().unwrap();
         let r = Request {
@@ -1467,7 +1467,7 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
                 .unwrap(),
             Some(EffectState::Cancelled)
         );
-        attempt(&other, true, "c", false).await.unwrap();
+        attempt(&other, true, "c").await.unwrap();
     }
     isolated(run).await
 }
@@ -1677,8 +1677,9 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
                 .device_effect(&first.link.device, "blocked")
                 .await
                 .unwrap(),
-            Some(EffectState::Unknown)
+            None
         );
+        let (_, offline) = pending_call(&store, &ctx, &f, &"c".repeat(64), "offline").await;
         let (_, other) = pending_call(&store, &ctx, &f, &"b".repeat(64), "other").await;
         let (second, mut rx) = connection(other);
         gateway
@@ -1692,6 +1693,89 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
         assert_eq!(frame["type"], "cancel");
         assert_eq!(frame["callId"], "other");
         assert!(rx.try_recv().is_err());
+        use core_store::{ReadTx, domains::devices::operation_key};
+        let mut read = store.read(&ctx).await.unwrap();
+        let cancel = operation_key("device.cancel", "offline", &offline.device).unwrap();
+        assert_eq!(
+            read.effect_state(&cancel).await.unwrap(),
+            Some(EffectState::Cancelled)
+        );
+        assert_eq!(
+            read.device_effect(&offline.device, "offline")
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+        assert!(
+            read.pending_device_reviews(&owner())
+                .await
+                .unwrap()
+                .iter()
+                .any(|review| review.call == "offline" && review.device == offline.device)
+        );
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn interrupted_cancel_delivery_retires_only_the_orphan_intent() {
+    async fn run(db: Database) {
+        use core_store::ReadTx;
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (fixture, link) = pending_call(&store, &ctx, &f, &"a".repeat(64), "lost").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        // Simulate a cancellation committed before a crash. The outbox
+        // guard intentionally forbids editing the age of a ready row.
+        let key = &tx
+            .enqueue(core_store::events::Effect {
+                wid: db.wid,
+                key: core_store::domains::devices::operation_key(
+                    "device.cancel",
+                    "lost",
+                    &link.device,
+                )
+                .unwrap(),
+                kind: "device.cancel".into(),
+                payload_ref: "lost".into(),
+                due_ms: now_ms() - 180_000,
+            })
+            .await
+            .unwrap();
+        tx.cancel_device_task("task", &fixture).await.unwrap();
+        let fresh = tx
+            .device_intent("device.cancel", "fresh", &link.device)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.sweep_devices(true, &fixture).await.unwrap();
+        assert_eq!(
+            tx.effect_state(&fresh).await.unwrap(),
+            Some(EffectState::Ready)
+        );
+        assert!(
+            tx.cancel_device_task("task", &fixture)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.effect_state(key).await.unwrap(),
+            Some(EffectState::Cancelled)
+        );
+        assert_eq!(
+            read.device_effect(&link.device, "lost").await.unwrap(),
+            Some(EffectState::Unknown)
+        );
+        let reviews = read.pending_device_reviews(&owner()).await.unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].call, "lost");
     }
     isolated(run).await
 }
@@ -1938,6 +2022,62 @@ async fn active_grants_and_unknown_calls_use_partial_indexes() {
             assert!(plan.contains(index), "{plan}");
         }
         drop(tx); // EXPLAIN ANALYZE actually performs the UPDATE.
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn directory_probe_parks_after_eight_failures_until_owner_updates_device() {
+    async fn run(db: Database) {
+        use core_store::ReadTx;
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let link = attach(&mut tx, &"c".repeat(64)).await;
+        let (a, _) = tx
+            .take_directory(Some(&link.device))
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.finish(&a, Outcome::Unknown).await.unwrap();
+        tx.commit().await.unwrap();
+        for i in 1..=8 {
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            assert!(tx.next_directory_probe("").await.unwrap().is_some());
+            tx.defer_directory_probe(&a.key, a.attempt_id)
+                .await
+                .unwrap();
+            assert!(tx.next_directory_probe("").await.unwrap().is_none());
+            tx.commit().await.unwrap();
+            let (checks,delay):(i32,f64)=sqlx::query_as("SELECT checks,extract(epoch FROM next_check-clock_timestamp())::float8 FROM app.device_directory_probe").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(checks, i);
+            let target = f64::from(5 << (i - 1));
+            assert!((target - 2.0..=target).contains(&delay));
+            db.seed(&store,&ctx,&f,"UPDATE app.device_directory_probe SET next_check=clock_timestamp()-interval '1 minute'").await;
+        }
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        assert!(tx.next_directory_probe("").await.unwrap().is_none());
+        assert!(tx.take_directory(None).await.unwrap().is_none());
+        tx.rename_device(&link.device, "renamed").await.unwrap();
+        assert_eq!(
+            tx.next_directory_probe("")
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .as_str(),
+            a.key.as_str()
+        );
+        assert_eq!(
+            tx.effect_state(&a.key).await.unwrap(),
+            Some(EffectState::Unknown)
+        );
+        tx.commit().await.unwrap();
     }
     isolated(run).await
 }
