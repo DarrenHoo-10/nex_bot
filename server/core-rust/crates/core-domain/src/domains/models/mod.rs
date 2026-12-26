@@ -1,1 +1,128 @@
-//! D15 · models (group 3).
+//! D15 model selection and compatibility rules, independent of the provider transport.
+pub mod limits;
+pub mod network;
+mod select;
+use crate::{CoreError, Result};
+pub use core_wire::domains::models::{Directory, Manual, Selection};
+pub use select::*;
+use serde_json::Value;
+use std::{borrow::Cow, future::Future, pin::Pin};
+
+pub const EFFORT: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub fn fail(message: impl Into<Cow<'static, str>>) -> CoreError {
+    error(400, message)
+}
+pub fn error(status: u16, message: impl Into<Cow<'static, str>>) -> CoreError {
+    CoreError::Legacy {
+        status,
+        message: message.into(),
+        code: None,
+    }
+}
+pub fn text(v: &Value, max: usize) -> Result<&str> {
+    v.as_str()
+        .filter(|s| s.encode_utf16().count() <= max)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail("请输入有效内容（长度超出限制或为空）"))
+}
+pub fn choice(v: &Value) -> Result<Option<&str>> {
+    v.get("reasoning")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|s| *s == "off" || EFFORT.contains(s))
+                .ok_or_else(|| fail("思考强度无效"))
+        })
+        .transpose()
+}
+pub fn list(v: &Value, images: bool) -> Result<Option<Vec<String>>> {
+    if v.get("models") == Some(&Value::Null) && !images {
+        return Ok(None);
+    }
+    let bad = || {
+        fail(if images {
+            "生图模型选择无效"
+        } else {
+            "显示模型列表无效"
+        })
+    };
+    let array = v["models"]
+        .as_array()
+        .filter(|a| a.len() <= if images { 100 } else { 10000 })
+        .ok_or_else(bad)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut output = Vec::new();
+    for item in array {
+        let m = text(item, 200).map_err(|_| bad())?;
+        if seen.insert(m) {
+            output.push(m.to_owned())
+        }
+    }
+    Ok(Some(output))
+}
+pub fn version(v: &Value, n: i64) -> bool {
+    v.as_f64() == Some(n as f64)
+}
+pub fn now() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+/// All hooks receive the same scoped transaction. D02 must recheck the session,
+/// owner, account flags and any deleted bot before returning network policy.
+pub trait Links<W>: Send + Sync {
+    fn authorize<'a>(&'a self, tx: &'a mut W, bot: Option<&'a str>) -> Pending<'a, Account>;
+    fn running<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, bool>;
+    /// D06: None as old assigns active, unbound, non-external bots.
+    fn reassign<'a>(
+        &'a self,
+        tx: &'a mut W,
+        old: Option<&'a str>,
+        new: Option<&'a str>,
+    ) -> Pending<'a, ()>;
+    fn changed<'a>(&'a self, tx: &'a mut W, change: Change<'a>) -> Pending<'a, ()>;
+}
+pub struct Change<'a> {
+    pub audit: Option<(&'static str, &'a str, Value)>,
+    /// None: no CLI update, Some(None): legacy default, Some(Some(id)): this provider.
+    pub summary: Option<Option<&'a str>>,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Account {
+    pub owner: bool,
+    pub network: network::Network,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Config,
+    Save,
+    Default,
+    Remove,
+    Options,
+    Visibility,
+    Images,
+    Limits,
+    Refresh,
+    List,
+    Retired,
+}
+impl Action {
+    pub fn check(self, owner: bool) -> Result<()> {
+        use Action::*;
+        if owner || matches!(self, Config | Retired) {
+            return Ok(());
+        }
+        Err(error(
+            403,
+            match self {
+                Images => "此账号没有修改模型选择的权限",
+                Limits | Refresh => "此账号没有读取模型配置的权限",
+                List => "此账号没有读取模型列表的权限",
+                _ => "此账号没有修改模型配置的权限",
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;
