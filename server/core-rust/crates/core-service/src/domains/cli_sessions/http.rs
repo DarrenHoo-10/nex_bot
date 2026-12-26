@@ -166,20 +166,26 @@ impl Hub {
         Ok(())
     }
     pub(super) async fn devices(&self, ctx: &WorkspaceContext) -> Result<Vec<Value>> {
-        let devices = self
-            .0
-            .store
-            .read(ctx)
-            .await?
-            .devices(&self.gateway()?.owner, None)
-            .await?;
         let g = self.gateway()?;
-        let mut tx = self.0.store.read(ctx).await?;
+        let mut read = self.0.store.read(ctx).await?;
+        let devices = read.devices(&g.owner, None).await?;
+        let ids = devices
+            .iter()
+            .filter(|d| d.status == "bound" && d.platform != "android")
+            .map(|d| d.id.clone())
+            .collect::<Vec<_>>();
+        let wake = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            g.ports.wake.info(&mut read, &ids).await?
+        };
+        let links = self.links()?;
         let mut views = vec![];
         for d in devices.into_iter().filter(|d| d.status == "bound") {
-            let l = self.links()?.get(&d.id).map(|l| l.cap.clone());
-            let mut v = json!({"id":d.id,"name":d.name,"online":l.is_some(),"cliAgents":l});
-            if l.is_none() && g.ports.views.wakeable(&mut tx, &d.id).await? {
+            let l = links.get(&d.id);
+            let mut v =
+                json!({"id":d.id,"name":d.name,"online":l.is_some(),"cliAgents":l.map(|l|&l.cap)});
+            if l.is_none() && wake.get(&d.id).is_some_and(|w| w.wakeable) {
                 v["wakeable"] = json!(true)
             }
             views.push(v)

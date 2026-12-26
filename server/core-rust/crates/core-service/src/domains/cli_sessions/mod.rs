@@ -239,9 +239,11 @@ impl Hub {
         let g = self.gateway()?;
         if !g
             .ports
-            .views
-            .wakeable(&mut self.0.store.read(ctx).await?, device)
+            .wake
+            .info(&mut self.0.store.read(ctx).await?, &[device.to_owned()])
             .await?
+            .get(device)
+            .is_some_and(|w| w.wakeable)
         {
             return Ok(());
         }
