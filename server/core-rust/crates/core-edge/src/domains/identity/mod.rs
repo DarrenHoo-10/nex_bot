@@ -22,6 +22,8 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 mod auth;
+mod directory;
+pub use directory::DeviceDirectory;
 mod security;
 pub(crate) use security::LocalJson;
 pub use security::{Security, serve_public};
@@ -285,8 +287,10 @@ pub const PROXY_ROUTES: &[Route] = &[
     Route::new("/feishu/s/", Timeout::Normal, || any(routes::proxy)).public(),
     Route::new("/api/{*path}", Timeout::Long, || any(routes::proxy)).public(),
 ];
-pub const INTERNAL_ROUTES: &[Route] =
-    &[Route::new(CHECK, Timeout::Normal, || post(auth::check)).authenticate_only()];
+pub const INTERNAL_ROUTES: &[Route] = &[
+    Route::new(CHECK, Timeout::Normal, || post(auth::check)).authenticate_only(),
+    Route::new(DIRECTORY, Timeout::Normal, || post(directory::command)).authenticate_only(),
+];
 pub const PUBLIC_SECURITY: Option<crate::PublicSecurity> = Some(security::layer);
 
 pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {

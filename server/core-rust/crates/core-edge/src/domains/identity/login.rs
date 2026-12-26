@@ -604,13 +604,13 @@ impl Gateway {
             } => {
                 let status = match status {
                     400 | 401 | 403 | 409 | 410 => status,
-                    _ if callback => 401,
+                    _ if callback => 503,
                     503 | 429 => 409,
                     _ => 400,
                 };
                 (status, message)
             }
-            _ if callback => (401, "登录验证失败，请稍后重试".into()),
+            _ if callback => (503, "登录验证失败，请稍后重试".into()),
             _ => (400, "登录未能完成，请重试".into()),
         };
         let mut tx = self.write(call).await?;

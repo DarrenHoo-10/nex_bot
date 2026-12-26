@@ -373,6 +373,19 @@ impl Network {
             let (salt, uri) = env.nonce.split_once('.').ok_or(CoreError::Internal)?;
             env.nonce = format!("{salt}~{kind}~{digest}~{version}.{uri}");
         }
+        if target.target == Target::Workspace
+            && let Check::Session { digest, .. } = check
+            && parts.headers.get_all(header::AUTHORIZATION).iter().count() == 1
+            && parts
+                .headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .is_some_and(|token| hash(token) == *digest)
+        {
+            let (salt, uri) = env.nonce.split_once('.').ok_or(CoreError::Internal)?;
+            env.nonce = format!("{salt}~native.{uri}");
+        }
         let (raw, sig) = backend.key.sign(&env)?.encode();
         let mut out = Request::builder()
             .method(parts.method)
@@ -447,7 +460,7 @@ impl Network {
             if let Some(s) = cookie {
                 h.insert(
                     header::COOKIE,
-                    HeaderValue::from_str(&s).map_err(|_| CoreError::Unauthorized)?,
+                    HeaderValue::from_str(&s).map_err(|_| CoreError::Busy)?,
                 );
             }
         }

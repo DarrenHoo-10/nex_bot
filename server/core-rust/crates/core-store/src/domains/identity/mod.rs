@@ -10,7 +10,12 @@ use core_wire::{
 };
 use serde_json::Value;
 use uuid::Uuid;
+mod ports;
+mod projection;
+pub use ports::*;
 mod challenges;
+mod directory;
+mod links;
 mod recovery;
 pub use recovery::Receipt;
 mod resources;
@@ -362,7 +367,7 @@ impl PgWrite {
             .fetch_optional(self.connection())
             .await
             .map_err(db_error)?
-            .ok_or(CoreError::Unauthorized)?;
+            .ok_or(CoreError::Busy)?;
         Ok(())
     }
     pub async fn identity_rename(&mut self, s: &Session, value: &Value) -> Result<Profile> {

@@ -493,7 +493,26 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
+        // Rotation effect keys include the preceding version for deduplication.
+        // Session IDs themselves may contain colons.
+        let reference = if kind == "rotated" {
+            reference
+                .rsplit_once(':')
+                .filter(|(_, v)| v.parse::<u64>().is_ok())
+                .map(|(sid, _)| sid.to_owned())
+                .unwrap_or(reference)
+        } else {
+            reference
+        };
+        let facts = if matches!(kind.as_str(), "login" | "rotated" | "revoked") {
+            self.session_facts(&reference).await?
+        } else {
+            None
+        };
+        let session_version = facts.as_ref().map(|f| f.version).or(session_version);
+        let instance = facts.as_ref().and_then(|f| f.machine.clone()).or(instance);
         Ok(Some(core_domain::domains::identity::Change {
+            facts,
             id,
             kind,
             reference,

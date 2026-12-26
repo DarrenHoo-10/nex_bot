@@ -164,12 +164,65 @@ pub trait LegacyAccounts: Send + Sync {
 
 /// G publishes committed references. Consumers use (wid, id) for durable
 /// deduplication and acknowledge only after committing the W/N transaction.
+/// Scoped projection carried only by the private G -> W channel.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Facts {
+    pub session: String,
+    pub version: i64,
+    pub expires: i64,
+    pub revoked: Option<i64>,
+    pub name: Option<String>,
+    pub machine: Option<String>,
+    pub internal: bool,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Change {
+    pub facts: Option<Facts>,
     pub id: String,
     pub kind: String,
     pub reference: String,
     pub session_version: Option<i64>,
     pub instance: Option<String>,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct CallbackRoute {
+    pub kind: String,
+    pub digest: String,
+    pub principal: String,
+    pub version: i64,
+    pub expires: i64,
+}
+pub const DIRECTORY: &str = "/internal/identity/directory";
+pub const CHANGES: &str = "/internal/identity/changes";
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum DirectoryOp {
+    Device {
+        key: String,
+        device: String,
+        version: i64,
+        digest: Option<String>,
+    },
+    Applied {
+        key: String,
+    },
+    Callback(CallbackRoute),
+    Rename {
+        session: Option<String>,
+        machine: Option<String>,
+        name: String,
+    },
+    Revoke {
+        session: String,
+    },
+}
+pub trait CallbackSink: Send + Sync {
+    fn publish<'a>(
+        &'a self,
+        target: Uuid,
+        epoch: u64,
+        route: &'a CallbackRoute,
+        call: &'a Call,
+    ) -> Pending<'a, ()>;
 }
 pub trait IdentityChanges: Send + Sync {
     fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()>;

@@ -65,8 +65,8 @@ impl<M: Send> PgTx<M> {
                     if let Some(msg) = step["errorMessage"].as_str().filter(|s| !s.is_empty()) {
                         let code = step["errorStatus"]
                             .as_u64()
-                            .filter(|s| matches!(s, 400 | 401 | 403 | 409 | 410))
-                            .unwrap_or(401);
+                            .filter(|s| matches!(s, 400 | 401 | 403 | 409 | 410 | 503))
+                            .unwrap_or(503);
                         return Err(CoreError::Identity {
                             status: code as u16,
                             message: msg.to_owned().into(),
@@ -80,8 +80,9 @@ impl<M: Send> PgTx<M> {
         if status != "pending" || expires <= now() {
             return Err(invalid_challenge());
         }
-        let secret: Challenge =
-            vault.open(&cipher.ok_or(error(401, "登录事务已失效，请重新登录"))?)?;
+        let secret: Challenge = vault
+            .open(&cipher.ok_or(CoreError::Busy)?)
+            .map_err(|_| CoreError::Busy)?;
         let configuration_valid = hash(&secret.nonce) == nonce
             && matches!(secret.purpose.as_str(), "login" | "link")
             && self.provider().await?.version == secret.version;

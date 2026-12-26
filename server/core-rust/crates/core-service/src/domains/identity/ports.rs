@@ -1,0 +1,170 @@
+use super::*;
+use crate::{
+    domains::devices::Gateway,
+    http::{AppState, jobs},
+};
+use core_domain::{
+    access::WriteFence,
+    domains::{
+        connectors::Runtime,
+        devices::{Identity, Login, ReceiptReview, Resolution},
+    },
+};
+use core_store::postgres::PgWrite;
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
+
+pub struct DeviceIdentity {
+    pub auth: Arc<WorkspaceAuth>,
+    pub local_node: bool,
+    pub platform: Option<String>,
+}
+impl Identity for DeviceIdentity {
+    fn owner<'a>(&'a self, ctx: &'a WorkspaceContext, call: &'a Call) -> Pending<'a, Login> {
+        Box::pin(async move {
+            self.auth.recheck(ctx, call).await?;
+            self.auth
+                .store
+                .read(ctx)
+                .await?
+                .verified_login(self.local_node, self.platform.clone())
+                .await
+        })
+    }
+    fn phone_active<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        session: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move {
+            call.check()?;
+            if ctx.wid() != self.auth.wid || ctx.cut_epoch() != self.auth.epoch {
+                return Err(CoreError::Forbidden);
+            }
+            let Some(version) = self
+                .auth
+                .store
+                .read(ctx)
+                .await?
+                .projected_version(session)
+                .await?
+            else {
+                return Ok(false);
+            };
+            let back = envelope(
+                RouteTarget {
+                    wid: ctx.wid(),
+                    target: Target::Workspace,
+                },
+                ctx.cut_epoch(),
+                ctx.request_id(),
+                Some(&Session {
+                    id: session.into(),
+                    version: version as u64,
+                }),
+                format!("POST {CHECK}"),
+                CHECK,
+            )?;
+            let result = tokio::select! {
+                _=call.cancel.cancelled()=>return Err(CoreError::Busy),
+                r=tokio::time::timeout_at(call.deadline,self.auth.confirm(&back))=>r.map_err(|_|CoreError::Busy)?,
+            };
+            match result {
+                Err(CoreError::Unauthorized) => Ok(false),
+                Ok((Principal::User(owner), Some(f)))
+                    if owner == "local-owner" && f.session == session && f.version == version =>
+                {
+                    Ok(f.revoked.is_none() && f.expires > now())
+                }
+                _ => Err(CoreError::Busy),
+            }
+        })
+    }
+}
+/// D04's two methods repeat the Identity::owner check on the supplied
+/// context and verify the receipt against the stored evidence.
+pub async fn pending_reviews(
+    app: &AppState,
+    ctx: &WorkspaceContext,
+    call: &Call,
+) -> Result<Vec<ReceiptReview>> {
+    Gateway::pending_reviews(app, ctx, call).await
+}
+pub async fn resolve_review(
+    app: &AppState,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+    call: &Call,
+    review: &ReceiptReview,
+    decision: Resolution,
+    evidence: &str,
+) -> Result<()> {
+    Gateway::resolve_review(app, ctx, fence, call, review, decision, evidence).await
+}
+
+pub struct WorkspaceChanges {
+    pub store: PgStore,
+    pub context: WorkspaceContext,
+    pub devices: Arc<Gateway>,
+    pub connectors: Arc<dyn Runtime<PgWrite>>,
+    pub downstream: Arc<dyn IdentityChanges>,
+}
+impl IdentityChanges for WorkspaceChanges {
+    fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async move {
+            if matches!(change.kind.as_str(), "login" | "revoked" | "rotated") {
+                let f = change.facts.as_ref().ok_or(CoreError::Busy)?;
+                if f.session != change.reference
+                    || change.session_version != Some(f.version)
+                    || (change.kind == "revoked" && f.revoked.is_none())
+                {
+                    return Err(CoreError::Busy);
+                }
+                let fence = self.context.claim(&self.store, call).await?;
+                let mut tx = self.store.write(&self.context, &fence).await?;
+                tx.lock_workflow().await?;
+                tx.project_session(f).await?;
+                if f.revoked.is_some() {
+                    tx.cancel_connector_session(self.connectors.as_ref(), &f.session)
+                        .await?;
+                }
+                tx.commit().await?;
+                if f.revoked.is_some() {
+                    self.devices.close_session(&f.session);
+                }
+            }
+            self.downstream.deliver(change, call).await
+        })
+    }
+}
+pub struct Publisher(pub Arc<dyn CallbackSink>);
+pub const JOBS: &[jobs::Job] = &[jobs::Job {
+    name: "identity.callbacks",
+    owner: jobs::Owner::Workspace,
+    schedule: jobs::Schedule::Due,
+    stop: jobs::Stop::Cancel,
+    run: |run| {
+        Box::pin(async move {
+            let store = run.state.store()?;
+            let publisher = run.state.service::<Publisher>()?;
+            for _ in 0..32 {
+                let Some(route) = store.read(&run.context).await?.pending_callback().await? else {
+                    return Ok(Some(Instant::now() + Duration::from_secs(5)));
+                };
+                let call = Call {
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    cancel: run.stop.clone(),
+                };
+                publisher
+                    .0
+                    .publish(run.context.wid(), run.context.cut_epoch(), &route, &call)
+                    .await?;
+                let mut tx = store.write(&run.context, &run.fence).await?;
+                tx.ack_callback(&route).await?;
+                tx.commit().await?;
+            }
+            Ok(Some(Instant::now()))
+        })
+    },
+}];
