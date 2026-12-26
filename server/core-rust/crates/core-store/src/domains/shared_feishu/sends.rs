@@ -165,6 +165,21 @@ impl PgWrite {
         let w = self.context().wid();
         self.lock_channel(&s.scope.app_id).await?;
         self.feishu_live(target, &s.scope).await?;
+        if id.is_none() {
+            if s.uuid.is_empty()
+                || s.source_key.is_empty()
+                || s.part < 0
+                || !matches!(s.operation.as_str(), "send" | "patch")
+            {
+                return Err(CoreError::Invalid);
+            }
+            // W can lose its request before G creates a send row. Fence the
+            // original key in this transaction so a delayed packet cannot run.
+            sqlx::query("INSERT INTO control.feishu_sends(wid,target_wid,source_key,app_id,chat_id,part,payload,digest,provider_uuid,attempt,epoch,state,first_at,started_at)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'unknown',$12,$12) ON CONFLICT DO NOTHING")
+                .bind(w).bind(target).bind(&s.source_key).bind(&s.scope.app_id).bind(&s.scope.chat_id).bind(s.part).bind(json!({"scope":s.scope})).bind(send_digest(s)).bind(&s.uuid)
+                .bind(Uuid::new_v4()).bind(self.fence().epoch() as i64).bind(now()).execute(self.connection()).await.map_err(db_error)?;
+        }
         let (state,digest,current,first,previous,old_evidence,mid)=sqlx::query_as::<_,(String,String,String,i64,Option<String>,Option<String>,Option<String>)>(
           "SELECT state,digest,provider_uuid,first_at,replacements->-1->>'digest',evidence,message_id FROM control.feishu_sends
             WHERE wid=$1 AND target_wid=$2 AND source_key=$3 AND app_id=$4 AND chat_id=$5 AND part=$6 FOR UPDATE")

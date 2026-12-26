@@ -197,15 +197,21 @@ impl Api {
                 Ok(json!({"items":items,"next":next}))
             }
             Resource::Members { .. } => Err(CoreError::Forbidden),
-            Resource::Image { key, quoted } => {
-                let mid = if *quoted {
+            Resource::Image { key, .. } | Resource::Sticker { key } => {
+                let quoted = matches!(resource, Resource::Image { quoted: true, .. });
+                let kind = if matches!(resource, Resource::Sticker { .. }) {
+                    "file"
+                } else {
+                    "image"
+                };
+                let mid = if quoted {
                     parent.ok_or(CoreError::NotFound)?
                 } else {
                     id
                 };
                 // The resource endpoint itself checks the key/message pair.
                 // Check chat ownership too before resolving the quoted image.
-                if *quoted {
+                if quoted {
                     let m = self.message(mid).await?;
                     if m["chat_id"] != chat || m["message_id"] != mid || m["deleted"] == true {
                         return Err(CoreError::Forbidden);
@@ -214,7 +220,7 @@ impl Api {
                 let mut res = self
                     .http
                     .get(format!(
-                        "{}/open-apis/im/v1/messages/{}/resources/{}?type=image",
+                        "{}/open-apis/im/v1/messages/{}/resources/{}?type={kind}",
                         self.origin,
                         identifier(mid)?,
                         identifier(key)?
@@ -753,6 +759,7 @@ mod network_tests {
             for (path,expected,answer) in [
                 ("GET /open-apis/im/v1/messages/parent?", "",br#"{"code":0,"data":{"items":[{"chat_id":"c","message_id":"parent"}]}}"#.as_slice()),
                 ("GET /open-apis/im/v1/messages/child/resources/img?type=image","",b"GIF89a"),
+                ("GET /open-apis/im/v1/messages/child/resources/icon?type=file","",b"GIF89a"),
                 ("GET /open-apis/im/v1/chats/c/members?", "page_token=a%2Bb",br#"{"code":0,"data":{"has_more":true,"page_token":"next","items":[{"member_id":"ou_a","name":"A","extra":"private"}]}}"#),
                 ("POST /open-apis/application/v7/app_avatar/upload","filename=\"avatar.gif\"",br#"{"code":0,"data":{"url":"asset"}}"#),
                 ("PATCH /open-apis/application/v7/applications/app/base","\"avatar_url\":\"asset\"",br#"{"code":0}"#),
@@ -796,6 +803,18 @@ mod network_tests {
                         key: "img".into(),
                         quoted: false
                     }
+                )
+                .await
+                .unwrap()["mime"],
+                "image/gif"
+            );
+            assert_eq!(
+                api.resource(
+                    "c",
+                    false,
+                    "child",
+                    None,
+                    &Resource::Sticker { key: "icon".into() }
                 )
                 .await
                 .unwrap()["mime"],

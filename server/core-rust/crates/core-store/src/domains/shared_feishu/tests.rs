@@ -163,6 +163,19 @@ async fn unbind_ack_loss_takeover_and_reconcile() {
         assert!(
             matches!(tx.reserve_feishu(p,&rotated,true).await.unwrap(),Reservation::Recorded(o) if o.state=="cancelled")
         );
+        let mut missing = s.clone();
+        missing.source_key = "missing".into();
+        missing.uuid = "missing-id".into();
+        let proof = tx
+            .decide_feishu(p, &missing, "checked missing", None)
+            .await
+            .unwrap();
+        assert!(tx.reserve_feishu(p, &missing, true).await.is_err());
+        missing.uuid = proof.replacement_uuid.unwrap();
+        assert!(matches!(
+            tx.reserve_feishu(p, &missing, true).await.unwrap(),
+            Reservation::Start(_)
+        ));
         // A lost request can be closed even before G receives the delayed send.
         let mut cancel = s.clone();
         cancel.source_key = "cancel".into();

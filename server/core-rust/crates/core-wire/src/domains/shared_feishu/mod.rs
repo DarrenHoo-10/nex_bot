@@ -110,6 +110,7 @@ pub struct Reconciled {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Resource {
     Quote,
+    Sticker { key: String },
     Image { key: String, quoted: bool },
     Members { page: Option<String> },
 }
