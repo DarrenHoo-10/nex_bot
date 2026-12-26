@@ -935,7 +935,7 @@ async fn unresolved_workspace_intents_hide_objects_until_the_database_can_confir
         s.switched = true;
         s.begin_return();
         protections::prepare(&x.log, &s).unwrap();
-        let log = ProtectionLog::open_existing(&x.log, s.cut_id, Some(s.wid)).unwrap();
+        let log = ProtectionLog::open_workspace(&x.log, s.cut_id, s.wid).unwrap();
         let ctx = core_store::test_support::workspace(s.wid, 1).0;
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
