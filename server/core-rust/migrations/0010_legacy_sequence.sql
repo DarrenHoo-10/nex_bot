@@ -7,8 +7,8 @@ CREATE TABLE control.legacy_binding (
   allow_replace boolean NOT NULL
 );
 REVOKE ALL ON control.legacy_binding FROM PUBLIC;
-ALTER TABLE control.import_watermark ADD COLUMN seq_column text;
-ALTER TABLE control.import_watermark ADD CHECK (next_seq <= 1000000000000);
+ALTER TABLE control.import_watermark ADD COLUMN seq_column text NOT NULL;
+ALTER TABLE control.import_watermark ADD CHECK (next_seq BETWEEN 1 AND 1000000000000);
 
 -- Writers hold a shared session lock only around nextval. A transaction-level
 -- lock would survive into unrelated business DML and reintroduce lock cycles.
@@ -16,26 +16,26 @@ ALTER TABLE control.import_watermark ADD CHECK (next_seq <= 1000000000000);
 -- read under the same lock as setval. A failed seal can only leave a gap.
 CREATE FUNCTION control.legacy_step(s regclass, floor_value bigint DEFAULT NULL)
 RETURNS bigint LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
-DECLARE value bigint; called boolean; held boolean := false;
+DECLARE value bigint; called boolean;
 BEGIN
   IF floor_value IS NULL THEN
     PERFORM pg_advisory_lock_shared(1841712001,s::oid::integer);
-    held := true;
     value := nextval(s);
     PERFORM pg_advisory_unlock_shared(1841712001,s::oid::integer);
   ELSE
     PERFORM pg_advisory_lock(1841712001,s::oid::integer);
-    held := true;
     EXECUTE format('SELECT last_value,is_called FROM %s',s) INTO STRICT value,called;
     IF value < floor_value AND (NOT called OR value < floor_value-1) THEN
       PERFORM setval(s,floor_value,false);
     END IF;
     PERFORM pg_advisory_unlock(1841712001,s::oid::integer);
   END IF;
-  held := false;
   RETURN value;
 EXCEPTION WHEN OTHERS OR query_canceled OR assert_failure THEN
-  IF held THEN
+  -- Cancellation can arrive between acquisition and the next instruction.
+  IF EXISTS (SELECT FROM pg_locks WHERE pid=pg_backend_pid() AND granted
+      AND locktype='advisory' AND classid=1841712001 AND objid=s::oid AND objsubid=2
+      AND mode=CASE WHEN floor_value IS NULL THEN 'ShareLock' ELSE 'ExclusiveLock' END) THEN
     IF floor_value IS NULL THEN PERFORM pg_advisory_unlock_shared(1841712001,s::oid::integer);
     ELSE PERFORM pg_advisory_unlock(1841712001,s::oid::integer); END IF;
   END IF;
@@ -59,7 +59,12 @@ BEGIN
       RAISE EXCEPTION 'immutable legacy sequence' USING ERRCODE='42501';
     END IF;
   ELSIF incoming IS NOT NULL THEN
-    IF app.importing(NEW.wid) THEN RETURN NEW; END IF;
+    IF app.importing(NEW.wid) THEN
+      IF incoming >= 1000000000000 THEN
+        RAISE EXCEPTION 'legacy sequence out of range' USING ERRCODE='22003';
+      END IF;
+      RETURN NEW;
+    END IF;
     RAISE EXCEPTION 'explicit legacy sequence' USING ERRCODE='42501';
   END IF;
   RETURN jsonb_populate_record(NEW,jsonb_build_object(TG_ARGV[0],
@@ -113,12 +118,14 @@ END $$;
 
 CREATE FUNCTION control.attach_legacy_seq(t regclass,col_name text,replace_ok boolean DEFAULT false)
 RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET row_security=off AS $$
-DECLARE s regclass; seq_name text; high bigint;
+DECLARE s regclass; seq_name text; high bigint; ceiling bigint := 1000000000000;
 BEGIN
   EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE',t);
   PERFORM control.check_legacy_seq(t,col_name,false);
   IF EXISTS(SELECT FROM control.legacy_binding WHERE target=t) THEN
     s := control.check_legacy_seq(t,col_name);
+    -- Once live, legitimate allocations can exceed the import ceiling.
+    ceiling := 9007199254740991;
     IF NOT EXISTS(SELECT FROM control.legacy_binding WHERE target=t AND allow_replace=replace_ok)
     THEN RAISE EXCEPTION 'legacy replacement policy changed'; END IF;
   ELSE
@@ -132,7 +139,7 @@ BEGIN
     PERFORM control.check_legacy_seq(t,col_name);
   END IF;
   EXECUTE format('SELECT max(%I) FROM %s',col_name,t) INTO high;
-  IF high >= 1000000000000 THEN RAISE EXCEPTION 'legacy sequence out of range'; END IF;
+  IF high >= ceiling THEN RAISE EXCEPTION 'legacy sequence out of range'; END IF;
   PERFORM control.legacy_step(s,greatest(high,0)+1);
 END $$;
 
@@ -161,7 +168,7 @@ END $$;
 CREATE OR REPLACE FUNCTION control.finish_batch(id uuid) RETURNS void LANGUAGE plpgsql
 SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE w uuid:=app.current_wid(); a control.authority; status text; item record;
-        counters regclass[]; floors bigint[]; i integer;
+        counters regclass[]; floors bigint[]; i integer; high bigint;
 BEGIN
   IF NOT control.allowed(w,ARRAY['import']) THEN RAISE EXCEPTION 'denied' USING ERRCODE='42501'; END IF;
   SELECT * INTO STRICT a FROM control.authority
@@ -171,11 +178,37 @@ BEGIN
   IF status='sealed' THEN RETURN; END IF;
   PERFORM control.bind_batch(id);
   -- Validate the entire plan before the first non-transactional advancement.
-  FOR item IN SELECT source,seq_column,next_seq FROM control.import_watermark
+  -- The checkpoint key is snapshot:source:[schema.]target. Mapping identifiers
+  -- cannot contain quotes or colons. Watermark names use quoted SQL identifiers.
+  IF EXISTS (
+    WITH loaded AS (
+      SELECT DISTINCT replace(split_part(source,':',-1),'"','') AS dest
+      FROM control.import_chunk WHERE wid=w AND batch_id=id
+    )
+    SELECT FROM loaded l JOIN pg_class c ON c.relnamespace='app'::regnamespace
+      AND l.dest IN (c.relname::text,'app.' || c.relname)
+    JOIN control.legacy_binding b ON b.target=c.oid
+    WHERE NOT EXISTS (
+      SELECT FROM control.import_watermark m WHERE m.wid=w AND m.batch_id=id
+        AND m.source::regclass=b.target AND m.seq_column=b.col::text
+    )
+  ) THEN RAISE EXCEPTION 'missing legacy watermark'; END IF;
+  FOR item IN SELECT source::regclass AS dest,seq_column,next_seq FROM control.import_watermark
       WHERE wid=w AND batch_id=id ORDER BY source
   LOOP
-    counters := array_append(counters,control.check_legacy_seq(item.source::regclass,item.seq_column));
-    floors := array_append(floors,item.next_seq);
+    -- D03 alone restores a transactional cursor instead of a shared sequence.
+    IF item.dest='app.sync_event'::regclass AND item.seq_column='seq' THEN
+      IF NOT EXISTS(SELECT FROM app.sync_head WHERE wid=w AND cursor_value=item.next_seq-1)
+        THEN RAISE EXCEPTION 'invalid sync cursor'; END IF;
+    ELSE
+      counters := array_append(counters,control.check_legacy_seq(item.dest,item.seq_column));
+      floors := array_append(floors,item.next_seq);
+    END IF;
+    EXECUTE format('SELECT coalesce(max(%I),0) FROM %s WHERE wid=$1',item.seq_column,item.dest)
+      INTO high USING w;
+    IF item.next_seq < 1 OR high >= item.next_seq THEN
+      RAISE EXCEPTION 'invalid legacy watermark';
+    END IF;
   END LOOP;
   UPDATE control.import_batch SET state='sealed' WHERE wid=w AND batch_id=id;
   FOR i IN 1..coalesce(cardinality(counters),0) LOOP

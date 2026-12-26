@@ -361,7 +361,9 @@ INSERT INTO app.notes(wid,id,body) VALUES(app.current_wid(),$1,$2)
   RETURNING legacy_seq;
 ```
 
-- 命名键按实际列调用，例如 `SELECT control.attach_legacy_seq('app.group_messages','seq')`。agent_topic_inputs 用 position，auto_approval_log 和 cli_agent_spans 用 id。0010 已挂接 todo_events.id。sync_events 仍用同步头，不挂接此机制。
+- 命名键按实际目标列调用，例如 `SELECT control.attach_legacy_seq('app.group_messages','seq')`。旧 agent_topic_inputs.position 在当前目标映射为 legacy_seq，auto_approval_log 和 cli_agent_spans 用 id。0010 已挂接 todo_events.id。sync_events 仍用同步头，不挂接此机制。
+- 运行角色只执行服务内固定 SQL，外部输入只作绑定参数，不能向外开放任意 SQL 执行。PostgreSQL 系统咨询锁函数保留原权限。若开放任意 SQL，调用者可以持有序列使用的咨询锁，阻塞其他区的取号或封存。
+- 首次挂接和导入显式值必须小于 1,000,000,000,000。已挂接表重跑时允许业务增长，要求下一号不超过 JS 安全整数 9,007,199,254,740,991。封存逐表核对装载记录、登记列和水位，按 wid 复查实装最大值严格小于 next_seq，全部通过才开始推进。
 - 空工作区无需初始化。导入显式写原号，封存先核验水位列、登记、守卫和触发器。最后才对每张表短暂互斥，序列只前进不回拨。重复挂接、同一批次重复调用 finish_batch 和新切换代次重新封存均不会重置序列。封存过的批次不可重新装载。切回后再切须由控制器建立新代次，另行准备好空目标。
 - 运行角色省略序号列，**不得用 `max(列)+1` 自行取号**，并发时会撞键。**不得在 ON CONFLICT 中写 `列=excluded.列`**，该值已在插入前分配，更新旧行会被拒绝。默认禁止改号和置 NULL。仅 feishu_chat_history 调用 `control.attach_legacy_seq('app.feishu_chat_history','legacy_seq',true)`，冲突更新时显式赋 NULL 让触发器换号，旧端删除副作用另行处理。
 - **排序**。附件显示、标注、同时间最近一条、固定快照分页可直接用 legacy_seq 破同值。取号次序不保证提交次序，先取 2 的事务可能晚于取 3 的事务提交。
