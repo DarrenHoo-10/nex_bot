@@ -178,6 +178,7 @@ pub type Reply<'a> = std::pin::Pin<Box<dyn Future<Output = crate::Result<Value>>
 /// D25 owns session operations, the workbench queue, and request lookup.
 /// Reconcile is read-only. An unknown result must never issue another command.
 pub trait Sessions: Send + Sync {
+    fn snapshot(&self, ctx: &crate::access::WorkspaceContext) -> crate::Result<Snapshot>;
     fn perform<'a>(
         &'a self,
         ctx: &'a crate::access::WorkspaceContext,

@@ -59,7 +59,10 @@ async fn drain(
     let cipher = state.service::<WorkspaceCipher>()?;
     let store = state.store()?;
     let mut tx = store.write(ctx, fence).await?;
-    let next = tx.team_claim(&cipher, lookup).await?;
+    let facts = sessions.0.snapshot(ctx)?;
+    let next = tx
+        .team_claim(&cipher, lookup, facts.automation_paused || !facts.synced)
+        .await?;
     tx.commit().await?;
     let Some(job) = next else { return Ok(false) };
     store.validate(ctx, fence).await?;
@@ -85,18 +88,22 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     stop: jobs::Stop::Cancel,
     run: |run| {
         Box::pin(async move {
+            let sessions = run.state.service::<Teams>()?;
+            let facts = sessions.0.snapshot(&run.context)?;
+            let cipher = run.state.service::<WorkspaceCipher>()?;
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
             tx.lock_workflow().await?;
             tx.recover_effects().await?;
+            let more = tx.team_sweep(&cipher, &facts).await?;
             tx.commit().await?;
             let lookup = drain(&run.state, &run.context, &run.fence, true).await?;
             let sent = drain(&run.state, &run.context, &run.fence, false).await?;
             Ok(Some(
                 tokio::time::Instant::now()
-                    + if sent || lookup {
+                    + if sent || lookup || more {
                         Duration::from_millis(1)
                     } else {
-                        Duration::from_secs(15)
+                        Duration::from_secs(5)
                     },
             ))
         })

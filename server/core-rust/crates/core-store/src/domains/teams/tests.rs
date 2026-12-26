@@ -107,9 +107,14 @@ async fn dispatch_replay_and_late_receipt() {
         assert_eq!(a, b);
         assert_eq!(a["data"]["worker"], "pi-1");
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        let job = tx.team_claim(&cipher, false).await.unwrap().unwrap();
+        let job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
         assert_eq!(job.operation["op"], "start");
-        assert!(tx.team_claim(&cipher, false).await.unwrap().is_none());
+        assert!(
+            tx.team_claim(&cipher, false, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.team_settle(&cipher, job, &json!({"ok":false,"uncertain":true}))
@@ -117,7 +122,7 @@ async fn dispatch_replay_and_late_receipt() {
             .unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        let job = tx.team_claim(&cipher, true).await.unwrap().unwrap();
+        let job = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
         assert!(job.lookup());
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();

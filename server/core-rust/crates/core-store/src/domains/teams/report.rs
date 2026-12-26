@@ -180,6 +180,7 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         let mut notify = true;
+        let mut decision_mail = None;
         if !gate.is_null() {
             exec!(
                 self,
@@ -208,7 +209,7 @@ impl PgWrite {
                 ("accepted", None)
             };
             let decide = phase == "needs_decision";
-            notify = matches!(phase, "failed" | "accepted" | "needs_decision");
+            notify = matches!(phase, "failed" | "accepted");
             exec!(
                 self,
                 "UPDATE app.cli_team_reviews SET phase=$2,action=$3,round=round+$4,decision_id=$5,decision_kind=$6,decision_reason=$7,pending_phase=NULL,stalled_at=NULL,updated_at=$8 WHERE wid=app.current_wid() AND implementer=$1",
@@ -225,10 +226,17 @@ impl PgWrite {
                 },
                 c.now
             );
+            if decide {
+                let fresh = self.team_gate(worker).await?;
+                decision_mail = Some(self.team_decision_notice(c.cipher, &fresh, c.now).await?);
+            }
         }
         let mut data = compact(
             json!({"runId":run,"taskId":task_id,"assignmentId":(!gate.is_null()).then_some(assign),"outcome":outcome}),
         );
+        if let Some(mid) = decision_mail {
+            data["mailId"] = mid.into()
+        }
         if notify {
             let mid=self.team_mail(c.cipher,run,json!({"sender":format!("worker:{worker}"),"recipient":"lead","type":"report","subject":task["title"],"body":text,"payload":compact(json!({"assignmentId":assign,"outcome":outcome,"workerId":worker,"workerName":c.worker["name"],"sourceSessionKey":c.key,"actorEngine":c.worker["engine"],"taskTitle":task["title"],"cardKind":if reviewer||!found.is_empty(){"review"}else{"report"},"brief":brief,"blocker":a["blocker"],"needsHelp":a["needsHelp"],"findings":found,"files":files,"callRequestId":c.request}))}),c.now).await?;
             data["mailId"] = mid.into()

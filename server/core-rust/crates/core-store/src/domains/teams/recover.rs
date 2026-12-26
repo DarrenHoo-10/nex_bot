@@ -1,0 +1,237 @@
+use super::*;
+impl PgWrite {
+    /// Run after DCP and CLI have both installed their current generation.
+    /// Do not infer a stop merely from absence in a partial sync.
+    pub async fn team_sweep(&mut self, cipher: &WorkspaceCipher, facts: &Snapshot) -> Result<bool> {
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        let n = exec!(
+            self,
+            "WITH due AS (SELECT wid,caller_key,command,request_id FROM app.cli_team_call_receipts WHERE wid=app.current_wid() AND status='in_progress' ORDER BY created_at,caller_key,command,request_id LIMIT 50) UPDATE app.cli_team_call_receipts c SET status='unknown',updated_at=$1 FROM due WHERE (c.wid,c.caller_key,c.command,c.request_id)=(due.wid,due.caller_key,due.command,due.request_id)",
+            now
+        );
+        if n > 0 {
+            self.team_changed(now).await?
+        }
+        if !facts.synced {
+            return Ok(n == 50);
+        }
+        let due = rows!(
+            self,
+            "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND status IN ('active','paused') AND next_check<=$1 ORDER BY next_check,legacy_seq LIMIT 4 FOR UPDATE SKIP LOCKED",
+            now
+        );
+        let automate =
+            !facts.automation_paused && self.team_settings().await?["dispatchMode"] != "off";
+        for r in &due {
+            exec!(self, "SAVEPOINT team_recovery");
+            let result = self
+                .team_resume_run(cipher, facts, r, now, automate && r["status"] == "active")
+                .await;
+            if result.is_err() {
+                exec!(self, "ROLLBACK TO SAVEPOINT team_recovery");
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_runs SET limit_hit='协作恢复失败，请核对设备和会话' WHERE wid=app.current_wid() AND id=$1",
+                    s(r, "id")
+                );
+                self.team_changed(now).await?;
+            }
+            exec!(self, "RELEASE SAVEPOINT team_recovery");
+            exec!(
+                self,
+                "UPDATE app.cli_team_runs SET next_check=$2 WHERE wid=app.current_wid() AND id=$1",
+                s(r, "id"),
+                now + if result.is_err() { 30000 } else { 5000 }
+            );
+        }
+        Ok(due.len() == 4 || n == 50)
+    }
+    async fn team_resume_run(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        facts: &Snapshot,
+        r: &V,
+        now: i64,
+        automate: bool,
+    ) -> Result<()> {
+        let run = s(r, "id");
+        let mut changed = false;
+        // Imported starts have no Rust outbox row. Only ask for the old operation;
+        // never issue a second start, including for an empty or missing receipt.
+        let starts = rows!(
+            self,
+            "SELECT to_jsonb(d)||jsonb_build_object('device',w.device_id,'name',w.name,'title',w.title) FROM app.cli_team_workers w JOIN app.cli_team_dispatches d ON (d.wid,d.worker_id)=(w.wid,w.id) WHERE w.wid=app.current_wid() AND w.run_id=$1 AND d.status IN ('starting','unknown') AND (d.status='starting' OR d.start_op_id IS NOT NULL) AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=d.wid AND e.worker_id=d.worker_id AND e.operation='start') ORDER BY d.created_at,d.legacy_seq LIMIT 20",
+            run
+        );
+        for d in starts {
+            let worker = s(&d, "worker_id");
+            exec!(
+                self,
+                "UPDATE app.cli_team_dispatches SET status='unknown',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                s(&d, "id"),
+                now
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_tasks SET status='blocked',updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status='running'",
+                s(&d, "task_id"),
+                now
+            );
+            if !s(&d, "start_op_id").is_empty() {
+                self.team_stage(cipher,json!({"op":"start","lookupOnly":true,"id":d["start_op_id"],"runId":run,"workerId":worker,"workerName":d["name"],"taskId":d["task_id"],"assignmentId":d["id"],"title":d["title"],"deviceId":d["device"]}),now).await?;
+            } else {
+                self.team_notice(
+                    cipher,
+                    run,
+                    "启动结果未知，缺少启动操作编号，请人工核对。",
+                    now,
+                )
+                .await?
+            }
+            changed = true
+        }
+        let mails = rows!(
+            self,
+            "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND (status IN ('queued','pending') OR hold_reason='uncertain' AND status IN ('held','read')) AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=m.wid AND e.mail_id=m.id) ORDER BY seq LIMIT 20",
+            run
+        );
+        for m in mails {
+            let mid = s(&m, "id");
+            let worker = s(&m, "recipient").strip_prefix("worker:");
+            let target = if let Some(w) = worker {
+                self.team_member(w).await?["session_key"].clone()
+            } else {
+                r["lead_key"].clone()
+            };
+            if m["status"] == "pending" && (!automate || target.is_null()) {
+                continue;
+            }
+            let legacy = m["status"] != "pending"
+                || !m["outbox_id"].is_null()
+                || !m["delivery_request_id"].is_null();
+            let op_id = m["delivery_request_id"]
+                .as_str()
+                .map_or_else(|| format!("legacy:{mid}"), str::to_owned);
+            let text = if legacy {
+                String::new()
+            } else if m["type"] == "task" {
+                "[NexAgent] The lead assigned you a task. Run `nex task` and follow it.".into()
+            } else {
+                cipher.decrypt(s(&m, "body"))?.to_string()
+            };
+            self.team_stage(cipher,json!({"op":"send","lookupOnly":legacy,"id":op_id,"runId":run,"workerId":worker,"mailId":mid,"outboxId":m["outbox_id"],"sessionKey":target,"text":text,"payload":parse(&m,"payload_json")}),now).await?;
+            changed = true
+        }
+        if automate {
+            let limits = parse(r, "limits_json");
+            if now - r["updated_at"].as_i64().unwrap_or(now)
+                > limits["idlePauseHours"]
+                    .as_i64()
+                    .unwrap_or(24)
+                    .clamp(1, 8760)
+                    * 3600000
+            {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_runs SET status='paused',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                    run,
+                    now
+                );
+                return self.team_changed(now).await;
+            }
+            let tasks = rows!(
+                self,
+                "SELECT to_jsonb(t) FROM app.cli_team_tasks t JOIN app.cli_team_workers w ON (w.wid,w.id)=(t.wid,t.worker_id) WHERE t.wid=app.current_wid() AND t.run_id=$1 AND t.status IN ('waiting','ready') AND w.status='starting' AND NOT EXISTS(SELECT FROM app.cli_team_dispatches d WHERE d.wid=t.wid AND d.task_id=t.id AND d.status IN ('starting','running','unknown')) ORDER BY t.created_at,t.legacy_seq LIMIT 20",
+                run
+            );
+            for t in tasks {
+                let worker = s(&t, "worker_id");
+                let mut ready = true;
+                for dep in strings(&parse(&t, "after_json"), 20) {
+                    let w = self.team_worker(run, &dep).await?;
+                    match self.team_dependency(&w).await?.as_str() {
+                        "accepted" => {}
+                        "failed" | "cancelled" => {
+                            exec!(
+                                self,
+                                "UPDATE app.cli_team_tasks SET status='blocked',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                                s(&t, "id"),
+                                now
+                            );
+                            exec!(
+                                self,
+                                "UPDATE app.cli_team_workers SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                                worker,
+                                now
+                            );
+                            exec!(
+                                self,
+                                "UPDATE app.cli_team_reviews SET phase='failed',action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                                worker,
+                                now
+                            );
+                            self.team_notice(
+                                cipher,
+                                run,
+                                &format!("依赖的工人 {dep} 未能成功完成"),
+                                now,
+                            )
+                            .await?;
+                            changed = true;
+                            ready = false;
+                            break;
+                        }
+                        _ => ready = false,
+                    }
+                }
+                if ready {
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_reviews SET phase='implementing',updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1 AND phase='waiting'",
+                        worker,
+                        now
+                    );
+                    self.team_launch(cipher, worker, s(&t, "id"), json!({}), now)
+                        .await?;
+                    changed = true
+                }
+            }
+            let gates = rows!(
+                self,
+                "SELECT to_jsonb(g) FROM app.cli_team_reviews g WHERE wid=app.current_wid() AND run_id=$1 AND (phase IN ('implementing','reviewing','fixing') OR phase='needs_decision' AND pending_phase IN ('implementing','fixing')) ORDER BY updated_at,implementer LIMIT 20",
+                run
+            );
+            for gate in gates {
+                self.team_advance(cipher, facts, &gate, now).await?;
+                changed = true
+            }
+            let workers = rows!(
+                self,
+                "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND run_id=$1 AND status='active' ORDER BY legacy_seq LIMIT 20",
+                run
+            );
+            for w in workers {
+                let Some(session) = facts.sessions.get(s(&w, "session_key")) else {
+                    continue;
+                };
+                if session["state"] == "stopped" && session["confirmedStopped"] == true {
+                    self.team_stop(cipher, run, s(&w, "name"), "重连后会话已停止", now)
+                        .await?;
+                    self.team_notice(
+                        cipher,
+                        run,
+                        &format!("工人 {} 重连失败：会话已停止", s(&w, "name")),
+                        now,
+                    )
+                    .await?;
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            self.team_changed(now).await?
+        }
+        Ok(())
+    }
+}

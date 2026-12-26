@@ -327,6 +327,19 @@ impl PgWrite {
             fail(error)
         } else {
             match cmd {
+                "stop" => {
+                    self.team_stop(
+                        cipher,
+                        c.run_id(),
+                        &field(c.args(), &["worker", "target"], 64),
+                        c.args()["reason"].as_str().unwrap_or("主会话停止"),
+                        now,
+                    )
+                    .await?
+                }
+                "done" => self.team_done(&c).await?,
+                "approve" => self.team_approve(&c).await?,
+                "decide" => self.team_decide(&c).await?,
                 "task" => self.team_task_details(&c).await?,
                 "ask" | "note" | "escalate" => self.team_worker_message(&c).await?,
                 "inbox" | "pull" | "pull-ack" => self.team_inbox(&c).await?,
@@ -359,7 +372,10 @@ impl PgWrite {
 }
 mod dispatch;
 mod effects;
+mod life;
 mod mail;
+mod recover;
 mod report;
+mod review;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;

@@ -8,7 +8,7 @@ pub struct Work {
 }
 impl Work {
     pub fn lookup(&self) -> bool {
-        self.attempt.is_none()
+        self.attempt.is_none() || self.operation["lookupOnly"] == true
     }
 }
 impl PgWrite {
@@ -96,6 +96,7 @@ impl PgWrite {
         &mut self,
         cipher: &WorkspaceCipher,
         lookup: bool,
+        paused: bool,
     ) -> Result<Option<Work>> {
         self.lock_workflow().await?;
         let now = self.team_time().await?;
@@ -120,7 +121,10 @@ impl PgWrite {
         let op: V = cipher.decrypt_json(&ciphertext)?;
         if let Some(a) = &attempt {
             let run = s(&op, "runId");
-            if !run.is_empty() && matches!(s(&op, "op"), "start" | "send" | "snapshot") {
+            if op["lookupOnly"] != true
+                && !run.is_empty()
+                && matches!(s(&op, "op"), "start" | "send" | "approve")
+            {
                 let state = one!(
                     self,
                     "SELECT to_jsonb(r.status) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1",
@@ -136,8 +140,11 @@ impl PgWrite {
                     "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id=$1 AND status<>'pending'",
                     s(&op, "mailId")
                 );
-                if state != "active" || stopped == true || closed == true {
-                    let next = if state == "paused" && stopped != true && closed != true {
+                if paused || state != "active" || stopped == true || closed == true {
+                    let next = if (state == "paused" || paused && state == "active")
+                        && stopped != true
+                        && closed != true
+                    {
                         "ready"
                     } else {
                         "cancelled"
@@ -171,8 +178,10 @@ impl PgWrite {
         let now = self.team_time().await?;
         let op = job.operation;
         let ok = reply["ok"] == true;
-        let uncertain =
-            reply["uncertain"] == true || reply["status"] == "unknown" || !reply["ok"].is_boolean();
+        let uncertain = reply["status"] == "queued" && op["op"] == "send"
+            || reply["uncertain"] == true
+            || reply["status"] == "unknown"
+            || !reply["ok"].is_boolean();
         let reference = s(&op, "id");
         if let Some(attempt) = job.attempt {
             self.finish(
@@ -267,6 +276,15 @@ impl PgWrite {
                 return Err(CoreError::Invalid);
             }
             if cancelled {
+                if one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.cli_team_workers WHERE wid=app.current_wid() AND session_key=$1 AND id<>$2 AND status='active' LIMIT 1",
+                    key,
+                    worker
+                ) == true
+                {
+                    return Err(CoreError::Conflict);
+                }
                 self.team_stage(cipher,json!({"op":"stop","id":format!("late:{dispatch}"),"sessionKey":key,"runId":run,"retire":true}),now).await?;
                 return Ok(fail(format!("工人 {name} 在启动期间已被停止")));
             }
@@ -350,6 +368,23 @@ impl PgWrite {
                     now
                 );
             }
+            if !uncertain {
+                let gate = self.team_gate(worker).await?;
+                if gate["reviewer"] == worker {
+                    self.team_review_error(cipher, &gate, "审查者启动失败", now)
+                        .await?
+                }
+                if gate["implementer"] == worker {
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_reviews SET phase='failed',action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                        worker,
+                        now
+                    );
+                    let reserve = self.team_member(s(&gate, "reviewer")).await?;
+                    self.team_retire(cipher, &reserve, now).await?;
+                }
+            }
             let reason = if uncertain {
                 "启动结果未确认，请核对设备"
             } else {
@@ -386,7 +421,9 @@ impl PgWrite {
     ) -> Result<()> {
         let mid = s(op, "mailId");
         let delivered = reply["ok"] == true && !uncertain && reply["status"] != "queued";
-        let state = if uncertain || reply["ok"] != true {
+        let state = if reply["status"] == "queued" {
+            "queued"
+        } else if uncertain || reply["ok"] != true {
             "held"
         } else if delivered {
             "delivered"

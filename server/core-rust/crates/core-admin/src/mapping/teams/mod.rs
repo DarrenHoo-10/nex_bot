@@ -1,34 +1,37 @@
 use crate::import::{Column, Kind, Mapping};
 pub const TABLES: &[Mapping] = &[
-    Mapping::copy(
-        "cli_team_runs",
-        "app.cli_team_runs",
-        &["id"],
-        &[
-            Column::new("id", Kind::Text),
-            Column::new("lead_key", Kind::Text),
-            Column::new("device_id", Kind::Text),
-            Column::new("title", Kind::Text),
-            Column::new("cwd", Kind::Text),
-            Column::new("limits_json", Kind::Text),
-            Column::new("status", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("limit_hit", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("summary", Kind::Ciphertext)
-            },
-            Column::new("created_at", Kind::Integer),
-            Column::new("updated_at", Kind::Integer),
-            Column {
-                nullable: true,
-                ..Column::new("finished_at", Kind::Integer)
-            },
-            Column::legacy_seq(),
-        ],
-    ),
+    Mapping {
+        defaults: &["next_check"],
+        ..Mapping::copy(
+            "cli_team_runs",
+            "app.cli_team_runs",
+            &["id"],
+            &[
+                Column::new("id", Kind::Text),
+                Column::new("lead_key", Kind::Text),
+                Column::new("device_id", Kind::Text),
+                Column::new("title", Kind::Text),
+                Column::new("cwd", Kind::Text),
+                Column::new("limits_json", Kind::Text),
+                Column::new("status", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("limit_hit", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("summary", Kind::Ciphertext)
+                },
+                Column::new("created_at", Kind::Integer),
+                Column::new("updated_at", Kind::Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("finished_at", Kind::Integer)
+                },
+                Column::legacy_seq(),
+            ],
+        )
+    },
     Mapping::copy(
         "cli_team_workers",
         "app.cli_team_workers",

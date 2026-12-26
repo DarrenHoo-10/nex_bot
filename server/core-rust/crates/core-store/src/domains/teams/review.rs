@@ -1,0 +1,441 @@
+use super::*;
+const LIMIT: &str =
+    "本关卡已追加两次，不能再 extend。请主会话询问用户决定，或选择 accept / cancel。";
+fn next(g: &V, replacement: bool) -> (&str, Option<&str>, i64) {
+    if let Some(pending) = g["pending_phase"].as_str() {
+        (pending, g["action"].as_str(), 0)
+    } else if !replacement && g["decision_kind"] == "fail" {
+        ("fixing", Some("fix"), 0)
+    } else {
+        ("reviewing", Some("review"), 1)
+    }
+}
+fn hint(name: &str, g: &V, reason: &str) -> String {
+    let failed = g["decision_kind"] == "fail";
+    let limited = g["extensions"].as_i64().unwrap_or(0) >= 2;
+    let progress = if g["pending_phase"].is_null() {
+        format!("第 {} 轮", g["round"])
+    } else {
+        "实现尚未完成，".into()
+    };
+    format!(
+        "{name} {progress}{}，需裁决。原因：{reason}\n运行 nex decide {name} {} --assignment {}。\n{}{}",
+        if failed {
+            "审查没通过"
+        } else {
+            "审查没能进行"
+        },
+        if limited {
+            "accept|cancel"
+        } else {
+            "accept|extend|cancel"
+        },
+        s(g, "decision_id"),
+        if !g["pending_phase"].is_null() {
+            "实现者仍会继续原指派，完成后才能 accept。\n"
+        } else {
+            ""
+        },
+        if limited {
+            LIMIT.to_string()
+        } else {
+            format!(
+                "extend 将{}，加 --review <agent> [--review-model <模型>] [--review-effort <强度>] 可换人审当前版本。",
+                if failed {
+                    "退回实现者修复"
+                } else {
+                    "重新送审"
+                }
+            )
+        }
+    )
+}
+fn idle(session: &V) -> bool {
+    session["online"] == true
+        && session["state"] == "idle"
+        && session["pendingRequest"].is_null()
+        && session["queued"] != true
+}
+impl PgWrite {
+    pub(super) async fn team_member(&mut self, worker: &str) -> Result<V> {
+        Ok(one!(
+            self,
+            "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND id=$1",
+            worker
+        ))
+    }
+    pub(super) async fn team_decision_notice(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        g: &V,
+        now: i64,
+    ) -> Result<String> {
+        let w = self.team_member(s(g, "implementer")).await?;
+        let reason = cipher.decrypt(s(g, "decision_reason"))?;
+        let msg = hint(s(&w, "name"), g, &reason);
+        self.team_mail(cipher,s(g,"run_id"),json!({"sender":"nex","recipient":"lead","type":"escalation","subject":if g["decision_kind"]=="fail"{"审查没通过，需裁决"}else{"审查没能进行，需裁决"},"body":msg,"payload":{"cardKind":"escalation","assignmentId":g["decision_id"],"brief":msg,"needsHelp":msg}}),now).await
+    }
+    pub(super) async fn team_review_error(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        g: &V,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
+        let updated = one!(
+            self,
+            "UPDATE app.cli_team_reviews g SET phase='needs_decision',pending_phase=CASE WHEN phase IN ('waiting','implementing','fixing') THEN phase END,action=CASE WHEN phase<>'reviewing' THEN action END,stalled_at=NULL,decision_id=$2,decision_kind='error',decision_reason=$3,decision_version_json=NULL,updated_at=$4 WHERE wid=app.current_wid() AND implementer=$1 AND phase IN ('waiting','implementing','fixing','reviewing') RETURNING to_jsonb(g)",
+            s(g, "implementer"),
+            id(),
+            cipher.encrypt(reason)?,
+            now
+        );
+        if !updated.is_null() {
+            self.team_decision_notice(cipher, &updated, now).await?;
+        }
+        Ok(())
+    }
+    async fn team_replace(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        g: &V,
+        author: &V,
+        mut spec: V,
+        now: i64,
+    ) -> Result<()> {
+        let old = self.team_member(s(g, "reviewer")).await?;
+        let run = s(g, "run_id");
+        spec["cwd"] = author["cwd"].clone();
+        spec["deviceId"] = author["device_id"].clone();
+        spec["role"] = "审查".into();
+        let (new, _) = self
+            .team_reserve_worker(run, &spec, &format!("审查 · {}", s(author, "title")), now)
+            .await?;
+        self.team_retire(cipher, &old, now).await?;
+        exec!(
+            self,
+            "UPDATE app.cli_team_workers SET review_replaced_by=$2 WHERE wid=app.current_wid() AND id=$1",
+            s(&old, "id"),
+            &new
+        );
+        exec!(
+            self,
+            "UPDATE app.cli_team_reviews SET reviewer=$2 WHERE wid=app.current_wid() AND implementer=$1",
+            s(g, "implementer"),
+            new
+        );
+        Ok(())
+    }
+    pub(super) async fn team_decide(&mut self, c: &Command<'_>) -> Result<V> {
+        if c.run["status"] != "active" {
+            return Ok(fail("请在协作进行中裁决"));
+        }
+        let a = c.args();
+        let name = s(a, "worker");
+        let w = self.team_worker(c.run_id(), name).await?;
+        let worker = s(&w, "id");
+        let gate = self.team_gate(worker).await?;
+        if gate["phase"] != "needs_decision" || gate["implementer"] != worker {
+            return Ok(fail("请指定待裁决的实现者"));
+        }
+        let choice = s(a, "decision");
+        if gate["decision_id"].is_null()
+            || a["assignmentId"] != gate["decision_id"]
+            || !matches!(choice, "accept" | "extend" | "cancel")
+        {
+            let reason = c.cipher.decrypt(s(&gate, "decision_reason"))?;
+            return Ok(fail(hint(name, &gate, &reason)));
+        }
+        if choice == "extend" && gate["extensions"].as_i64().unwrap_or(0) >= 2 {
+            return Ok(fail(LIMIT));
+        }
+        if a.get("reviewRounds").is_some() {
+            return Ok(fail("裁决不能指定 --review-rounds"));
+        }
+        let replacement = match dispatch::review_spec(a) {
+            Ok(r) => r,
+            Err(e) => return Ok(fail(e)),
+        };
+        if replacement.is_some() && choice != "extend" {
+            return Ok(fail("仅 extend 可更换审查者"));
+        }
+        match choice {
+            "extend" => {
+                let (phase, action, step) = next(&gate, replacement.is_some());
+                let old = self.team_member(s(&gate, "reviewer")).await?;
+                if let Some(spec) = replacement {
+                    self.team_replace(c.cipher, &gate, &w, spec, c.now).await?
+                } else if matches!(s(&old, "status"), "failed" | "stopped") {
+                    self.team_replace(c.cipher, &gate, &w, old, c.now).await?
+                }
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET phase=$2,action=$3,round=round+$4,extensions=extensions+1,max_rounds=max_rounds+1,pending_phase=NULL,decision_id=NULL,decision_kind=NULL,decision_reason=NULL,decision_version_json=NULL,stalled_at=NULL,updated_at=$5 WHERE wid=app.current_wid() AND implementer=$1",
+                    worker,
+                    phase,
+                    action,
+                    step,
+                    c.now
+                );
+            }
+            "accept" => {
+                if !gate["pending_phase"].is_null() {
+                    return Ok(fail("实现者尚未完成指派，不能验收"));
+                }
+                let session = c
+                    .facts
+                    .sessions
+                    .get(s(&w, "session_key"))
+                    .unwrap_or(&V::Null);
+                if !idle(session) || session["version"].is_null() {
+                    return Ok(fail(
+                        "无法确认实现者空闲或目录版本，请等待空闲后重新核对再裁决",
+                    ));
+                }
+                let version = session["version"].to_string();
+                if gate["decision_version_json"]
+                    .as_str()
+                    .or(gate["version_json"].as_str())
+                    != Some(&version)
+                {
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_reviews SET decision_version_json=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                        worker,
+                        version
+                    );
+                    return Ok(fail("目录版本已变化，请重新核对后再裁决。"));
+                }
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET phase='accepted',action=NULL,stalled_at=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                    worker,
+                    c.now
+                );
+            }
+            _ => {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET phase='cancelled',action=NULL,pending_phase=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                    worker,
+                    c.now
+                );
+                let reviewer = self.team_member(s(&gate, "reviewer")).await?;
+                self.team_retire(c.cipher, &w, c.now).await?;
+                self.team_retire(c.cipher, &reviewer, c.now).await?
+            }
+        }
+        exec!(
+            self,
+            "UPDATE app.cli_team_mail SET status='read',read_at=$3 WHERE wid=app.current_wid() AND run_id=$1 AND type='escalation' AND payload_json::jsonb->>'assignmentId'=$2",
+            c.run_id(),
+            s(&gate, "decision_id"),
+            c.now
+        );
+        Ok(json!({"ok":true,"text":format!("已裁决：{choice}。")}))
+    }
+    pub(super) async fn team_advance(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        facts: &Snapshot,
+        g: &V,
+        now: i64,
+    ) -> Result<()> {
+        let owner = s(g, "implementer");
+        let run = s(g, "run_id");
+        let reviewer = s(g, "reviewer");
+        let author = self.team_member(owner).await?;
+        let critic = self.team_member(reviewer).await?;
+        let session = facts
+            .sessions
+            .get(s(&author, "session_key"))
+            .unwrap_or(&V::Null);
+        let other = facts
+            .sessions
+            .get(s(&critic, "session_key"))
+            .unwrap_or(&V::Null);
+        let reviewing = g["phase"] == "reviewing";
+        let target = if reviewing { reviewer } else { owner };
+        let active = if reviewing { other } else { session };
+        let last = one!(
+            self,
+            "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND (sender=$2 OR recipient=$2) ORDER BY seq DESC LIMIT 1",
+            run,
+            format!("worker:{target}")
+        );
+        let waiting =
+            matches!(s(&last, "type"), "question" | "escalation") && g["action"].is_null();
+        if !facts.synced
+            || session["state"] == "running"
+            || active["state"] == "running"
+            || !session["pendingRequest"].is_null()
+            || !other["pendingRequest"].is_null()
+            || waiting
+        {
+            if !g["stalled_at"].is_null() {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET stalled_at=NULL WHERE wid=app.current_wid() AND implementer=$1",
+                    owner
+                );
+            }
+            return Ok(());
+        }
+        let since = g["stalled_at"].as_i64().unwrap_or(now);
+        if now - since >= 600000 {
+            if reviewing {
+                self.team_retire(cipher, &critic, now).await?;
+                self.team_review_error(cipher, g, "审查流程停滞超时：投递未确认", now)
+                    .await?;
+            } else {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET phase='failed',action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                    owner,
+                    now
+                );
+                self.team_retire(cipher, &author, now).await?;
+                self.team_notice(cipher, run, "审查流程停滞超时：空闲且未收到有效汇报", now)
+                    .await?;
+            }
+            return Ok(());
+        }
+        if g["stalled_at"].is_null() {
+            exec!(
+                self,
+                "UPDATE app.cli_team_reviews SET stalled_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                owner,
+                now
+            );
+        }
+        if g["action"].is_null() {
+            if idle(active)
+                && now - since >= 10000
+                && matches!(s(&last, "status"), "delivered" | "read")
+            {
+                let task = self.team_task(target).await?;
+                let turn = active["turn"].as_i64().unwrap_or(0);
+                if exec!(
+                    self,
+                    "UPDATE app.cli_team_dispatches SET nudged_turn=$2 WHERE wid=app.current_wid() AND id=$1 AND status='running' AND nudged_turn IS DISTINCT FROM $2",
+                    s(&task, "assignment_id"),
+                    turn
+                ) > 0
+                {
+                    self.team_mail(cipher,run,json!({"sender":"nex","recipient":format!("worker:{target}"),"type":"notice","subject":"等待汇报","body":"[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate."}),now).await?;
+                }
+            }
+            return Ok(());
+        }
+        if !idle(session) || reviewing && !critic["session_key"].is_null() && !idle(other) {
+            return Ok(());
+        }
+        let version = &session["version"];
+        if g["action"] != "fix" && version.is_null() {
+            return Ok(());
+        }
+        if g["action"] == "baseline" {
+            exec!(
+                self,
+                "UPDATE app.cli_team_workers SET base_ref=coalesce($2,base_ref) WHERE wid=app.current_wid() AND id=$1",
+                owner,
+                version["head"].as_str()
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_reviews SET action=NULL,stalled_at=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                owner,
+                now
+            );
+            return Ok(());
+        }
+        if g["action"] == "recheck"
+            && parse(g, "version_json") == *version
+            && !version["fingerprint"].is_null()
+        {
+            exec!(
+                self,
+                "UPDATE app.cli_team_reviews SET phase='accepted',action=NULL,stalled_at=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                owner,
+                now
+            );
+            self.team_notice(cipher, run, "审查通过。", now).await?;
+            return Ok(());
+        }
+        let current = self.team_task(owner).await?;
+        let prior = self.team_task(reviewer).await?;
+        let original = cipher.decrypt(s(&current, "spec"))?;
+        let previous: V = if let Some(enc) = prior["result"].as_str() {
+            cipher.decrypt_json(enc)?
+        } else {
+            V::Null
+        };
+        let issues = previous["findings"]
+            .as_array()
+            .map(|v| json!(v).to_string())
+            .unwrap_or_default();
+        let text = format!(
+            "第 {}/{} 轮{}\n{}\n目录：{}\n原任务：\n{}",
+            g["round"],
+            g["max_rounds"],
+            if reviewing {
+                "独立审查。只读检查，不要修改文件。"
+            } else {
+                "审查未通过。请按原任务逐项修复并汇报，说明未解决的问题。"
+            },
+            issues,
+            s(&author, "cwd"),
+            original.as_str()
+        );
+        exec!(
+            self,
+            "UPDATE app.cli_team_reviews SET action=NULL,stalled_at=NULL,version_json=coalesce($2,version_json),implementer_inputs=0,updated_at=$3 WHERE wid=app.current_wid() AND implementer=$1",
+            owner,
+            reviewing.then(|| version.to_string()),
+            now
+        );
+        if reviewing && critic["session_key"].is_null() {
+            let task = id();
+            let spec = compact(
+                json!({"engine":critic["engine"],"deviceId":author["device_id"],"inTarget":"here","cwd":author["cwd"],"permissions":"full","model":critic["model"],"effort":critic["effort"]}),
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_workers SET cwd=$2,base_ref=$3 WHERE wid=app.current_wid() AND id=$1",
+                reviewer,
+                s(&author, "cwd"),
+                author["base_ref"].as_str()
+            );
+            exec!(
+                self,
+                "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,role,title,spec,launch_json,status,rounds,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'审查',$4,$5,$6,'ready',1,$7,$7)",
+                &task,
+                run,
+                reviewer,
+                s(&critic, "title"),
+                cipher.encrypt(&text)?,
+                spec.to_string(),
+                now
+            );
+            self.team_launch(cipher, reviewer, &task, json!({}), now)
+                .await?;
+        } else {
+            let t = if reviewing { &prior } else { &current };
+            self.team_follow_up(cipher, t, target, &text, now).await?;
+            self.team_mail(cipher,run,json!({"type":"task","sender":"lead","recipient":format!("worker:{target}"),"subject":t["title"],"body":text,"payload":{"cardKind":"task","cwd":author["cwd"]}}),now).await?;
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extension_preserves_unfinished_work() {
+        let mut g = json!({"decision_kind":"fail"});
+        assert_eq!(next(&g, false), ("fixing", Some("fix"), 0));
+        assert_eq!(next(&g, true), ("reviewing", Some("review"), 1));
+        g["pending_phase"] = "implementing".into();
+        assert_eq!(next(&g, true), ("implementing", None, 0));
+    }
+}

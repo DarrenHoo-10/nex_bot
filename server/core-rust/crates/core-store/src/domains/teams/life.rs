@@ -1,0 +1,197 @@
+use super::*;
+impl PgWrite {
+    pub(super) async fn team_retire(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        w: &V,
+        now: i64,
+    ) -> Result<()> {
+        let worker = s(w, "id");
+        let run = s(w, "run_id");
+        if exec!(
+            self,
+            "UPDATE app.cli_team_workers SET status='stopped',updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status NOT IN ('failed','stopped')",
+            worker,
+            now
+        ) == 0
+        {
+            return Ok(());
+        }
+        exec!(
+            self,
+            "UPDATE app.cli_team_dispatches SET status='stopped',updated_at=$2,settled_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('starting','running','unknown')",
+            worker,
+            now
+        );
+        exec!(
+            self,
+            "UPDATE app.cli_team_tasks SET status='cancelled',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('waiting','ready','running')",
+            worker,
+            now
+        );
+        exec!(
+            self,
+            "UPDATE app.cli_team_mail SET status='read',read_at=$3,hold_reason='cancelled' WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND status IN ('pending','queued','held')",
+            run,
+            format!("worker:{worker}"),
+            now
+        );
+        exec!(
+            self,
+            "UPDATE app.cli_team_runs SET updated_at=$2,limit_hit=NULL WHERE wid=app.current_wid() AND id=$1",
+            run,
+            now
+        );
+        if !w["session_key"].is_null() {
+            self.team_stage(cipher,json!({"op":"stop","id":format!("stop:{worker}"),"workerId":worker,"runId":run,"sessionKey":w["session_key"],"withdrawTeamOutbox":true}),now).await?;
+        }
+        Ok(())
+    }
+    pub(super) async fn team_stop(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        run: &str,
+        name: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<V> {
+        if run.is_empty() {
+            return Ok(fail("当前没有进行中的协作"));
+        }
+        if name.is_empty() {
+            return Ok(fail("缺少工人名称：`nex stop <工人>`"));
+        }
+        let w = self.team_worker(run, name).await?;
+        if w.is_null() {
+            return Ok(fail(format!("找不到工人 {name}")));
+        }
+        let worker = s(&w, "id");
+        let gate = self.team_gate(worker).await?;
+        let task = self.team_task(worker).await?;
+        let open =
+            !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "failed" | "cancelled");
+        let released = !open && w["status"] == "active" && task["status"] == "succeeded";
+        self.team_retire(cipher, &w, now).await?;
+        if open {
+            if gate["reviewer"] == worker {
+                self.team_review_error(cipher, &gate, reason, now).await?
+            } else {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET phase='cancelled',action=NULL,pending_phase=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                    worker,
+                    now
+                );
+                let reviewer = self.team_member(s(&gate, "reviewer")).await?;
+                self.team_retire(cipher, &reviewer, now).await?
+            }
+        }
+        Ok(success(
+            format!(
+                "已停止 {name}（{reason}）。{}",
+                if released {
+                    "已释放名额，交付结果已保留。"
+                } else {
+                    ""
+                }
+            ),
+            compact(json!({"runId":run,"taskId":task["id"],"worker":name,"status":"stopped"})),
+        ))
+    }
+    pub(super) async fn team_done(&mut self, c: &Command<'_>) -> Result<V> {
+        let run = c.run_id();
+        if run.is_empty() {
+            return Ok(fail("当前没有进行中的协作"));
+        }
+        let summary = field(c.args(), &["body", "text", "summary"], 16000);
+        if summary.is_empty() {
+            return Ok(fail("缺少交付摘要，请使用 `--file <摘要文件>` 或 `--text`"));
+        }
+        let phase = one!(
+            self,
+            "SELECT to_jsonb(phase) FROM app.cli_team_reviews WHERE wid=app.current_wid() AND run_id=$1 AND phase NOT IN ('accepted','failed','cancelled') LIMIT 1",
+            run
+        );
+        if let Some(p) = phase.as_str() {
+            return Ok(fail(format!(
+                "还有未决审查（{p}），请等待验收或用 nex decide 裁决。"
+            )));
+        }
+        let pending = rows!(
+            self,
+            "SELECT to_jsonb(w.name||'('||t.status||')') FROM app.cli_team_tasks t JOIN app.cli_team_workers w ON (t.wid,t.worker_id)=(w.wid,w.id) WHERE t.wid=app.current_wid() AND t.run_id=$1 AND t.status IN ('waiting','ready','running') ORDER BY t.legacy_seq LIMIT 20",
+            run
+        );
+        if !pending.is_empty() {
+            return Ok(fail(format!(
+                "还有未结算的工人：{}。请等他们汇报或先运行 `nex stop <工人>` 后再调用 `nex done`。",
+                pending
+                    .iter()
+                    .filter_map(V::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        exec!(
+            self,
+            "UPDATE app.cli_team_runs SET status='finished',summary=$2,updated_at=$3,finished_at=$3 WHERE wid=app.current_wid() AND id=$1",
+            run,
+            c.cipher.encrypt(&summary)?,
+            c.now
+        );
+        Ok(success(
+            "协作已结束并保存交付摘要。你现在可以直接向用户汇报最终结果。",
+            json!({"runId":run,"status":"finished"}),
+        ))
+    }
+    pub(super) async fn team_approve(&mut self, c: &Command<'_>) -> Result<V> {
+        let run = c.run_id();
+        if run.is_empty() {
+            return Ok(fail("当前没有进行中的协作"));
+        }
+        if c.run["status"] == "paused" {
+            return Ok(fail("当前协作已暂停"));
+        }
+        let a = c.args();
+        let req = field(a, &["requestId", "id"], 128);
+        if req.is_empty() {
+            return Ok(fail(
+                "缺少审批请求 ID：`nex approve <请求ID> [--deny|--escalate] [--reason <原因>]`",
+            ));
+        }
+        let decision = a["decision"].as_str().unwrap_or("allow");
+        if !matches!(decision, "allow" | "deny" | "escalate") {
+            return Ok(fail("无效的审批决定，请使用 allow、deny 或 escalate"));
+        }
+        for w in rows!(
+            self,
+            "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND run_id=$1 AND status='active' LIMIT 20",
+            run
+        ) {
+            let Some(session) = c.facts.sessions.get(s(&w, "session_key")) else {
+                continue;
+            };
+            let pending = &session["pendingRequest"];
+            if pending["id"] != req {
+                continue;
+            }
+            if pending["kind"] != "permission" || s(pending, "tool").starts_with("nexbot:") {
+                return Ok(fail(
+                    "该类型请求（用户提问或密钥/敏感确认）只能由用户本人处理",
+                ));
+            }
+            if pending["heldByLead"] != true || c.facts.automation_paused {
+                if decision == "escalate" {
+                    return Ok(success(
+                        format!("审批请求 {req} 已展示给用户处理。请结束本轮等待用户审批。"),
+                        json!({"requestId":req,"decision":decision,"worker":w["name"]}),
+                    ));
+                }
+                return Ok(fail("该请求已交给用户本人处理"));
+            }
+            self.team_stage(c.cipher,json!({"op":"approve","runId":run,"workerId":w["id"],"workerName":w["name"],"id":format!("approve:{req}"),"requestId":req,"sessionKey":w["session_key"],"decision":decision,"reason":field(a,&["reason","message"],1000),"always":a["always"]==true,"receipt":c.receipt()}),c.now).await?;
+            return Ok(unknown(&c.request));
+        }
+        Ok(fail(format!("找不到属于当前协作的待审批请求：{req}")))
+    }
+}
