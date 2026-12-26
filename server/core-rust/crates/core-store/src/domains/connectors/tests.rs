@@ -320,13 +320,49 @@ async fn oauth_consume_refresh_race_and_revocation() {
             begin().await.expect("new user-triggered refresh");
         }
         let (a, completion) = dispatch().await;
-        let mut tx = store.write(&worker, &f).await.expect("tx");
-        tx.settle_connector(&svc, &a, completion.clone())
+        let mut a = a;
+        let record = ConnectorResult {
+            svc: &svc,
+            attempt: &a,
+            reply: &completion,
+        };
+        store
+            .register_result(&worker, &f, &record)
             .await
             .expect("refreshed");
-        tx.settle_connector(&svc, &a, completion)
+        store
+            .register_result(&worker, &f, &record)
             .await
             .expect("lost COMMIT response");
+        assert_eq!(
+            store
+                .register_result(
+                    &worker,
+                    &f,
+                    &ConnectorResult {
+                        reply: &Completion::Denied,
+                        ..record
+                    }
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
+        a.attempt_id = Uuid::new_v4();
+        assert_eq!(
+            store
+                .register_result(
+                    &worker,
+                    &f,
+                    &ConnectorResult {
+                        svc: &svc,
+                        attempt: &a,
+                        reply: &completion
+                    }
+                )
+                .await,
+            Err(CoreError::StaleFence)
+        );
+        let mut tx = store.write(&worker, &f).await.expect("tx");
         let c = tx
             .connector(get(&data, "id").expect("id"))
             .await
@@ -549,9 +585,24 @@ async fn hook_poll_delivery_once_after_takeover() {
         tx.commit().await.expect("sent");
         let completion = provider::execute(&mock, svc.config, &task).await;
         assert!(matches!(completion, Completion::Scan(_)));
+        let record = ConnectorResult {
+            svc: &svc,
+            attempt: &attempt,
+            reply: &completion,
+        };
+        store
+            .register_result(&worker, &f, &record)
+            .await
+            .expect("register");
+        store
+            .register_result(&worker, &f, &record)
+            .await
+            .expect("lost commit acknowledgement");
+        assert_eq!(mock.0.load(Ordering::SeqCst), 0);
         let scan = async {
             let mut tx = store.write(&worker, &f).await?;
-            tx.settle_connector(&svc, &attempt, completion).await?;
+            tx.connector_tick(&svc).await?;
+            tx.connector_tick(&svc).await?;
             tx.commit().await
         };
         let webhook = async || {

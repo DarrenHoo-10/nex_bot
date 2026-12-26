@@ -1,5 +1,8 @@
 use crate::import::{Error, Result};
-use core_domain::domains::routines::{Cursor, Cutover, next_daily};
+use core_domain::{
+    domains::routines::{Cursor, Cutover},
+    zone::Zone,
+};
 use rusqlite::params;
 use uuid::Uuid;
 
@@ -103,6 +106,7 @@ pub fn prepare_return(
                     .and_modify(|x| *x = (*x).max(*due))
                     .or_insert(*due);
             }
+            let mut calendars = std::collections::HashMap::new();
             for (id, version) in &old {
                 let Some(c) = cursors.get(id).filter(|v| v.version == *version) else {
                     result.frozen.push(id.clone());
@@ -113,14 +117,19 @@ pub fn prepare_return(
                 if let (Some(t), Some(end)) = (due, last.max(high.get(id.as_str()).copied())) {
                     let (kind,step,time,zone):(String,Option<i64>,Option<String>,String)=tx.query_row("SELECT schedule_kind,interval_ms,local_time,time_zone FROM agent_routines WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
                     if kind == "daily" {
-                        let z = core_domain::domains::routines::Zone::parse(&zone)
-                            .map_err(|_| Error::Invalid)?;
+                        let z = match calendars.entry(zone) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                let calendar =
+                                    Zone::parse(entry.key()).map_err(|_| Error::Invalid)?;
+                                entry.insert(calendar)
+                            }
+                        };
                         if end >= t || z.same_day(t, end).map_err(|_| Error::Invalid)? {
                             let time = time.as_deref().ok_or(Error::Invalid)?;
-                            let mut next =
-                                next_daily(time, &zone, end).map_err(|_| Error::Invalid)?;
+                            let mut next = z.next(time, end).map_err(|_| Error::Invalid)?;
                             if z.same_day(end, next).map_err(|_| Error::Invalid)? {
-                                next = next_daily(time, &zone, next).map_err(|_| Error::Invalid)?;
+                                next = z.next(time, next).map_err(|_| Error::Invalid)?;
                             }
                             due = Some(next);
                         }

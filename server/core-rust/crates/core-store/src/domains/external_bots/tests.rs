@@ -505,10 +505,44 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
                 .expect("preflight")
         );
         tx.commit().await.expect("send");
-        let mut tx = store.write(&operator, &f).await.expect("finish");
-        tx.finish_external(&a, &job, Some(204))
+        let mut a = a;
+        let reply = ExternalResult::Wake(&a, &job, Some(204));
+        store
+            .register_result(&operator, &f, &reply)
             .await
             .expect("confirmed");
+        let cursor = async || {
+            let mut read = store.read(&operator).await.expect("snapshot");
+            sqlx::query_scalar::<_, i64>("SELECT cursor_value FROM app.sync_head WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(read.connection())
+                .await
+                .expect("cursor")
+        };
+        let once = cursor().await;
+        store
+            .register_result(&operator, &f, &reply)
+            .await
+            .expect("repeat");
+        assert_eq!(
+            store
+                .register_result(&operator, &f, &ExternalResult::Wake(&a, &job, Some(503)))
+                .await,
+            Err(CoreError::Conflict)
+        );
+        a.attempt_id = Uuid::new_v4();
+        assert_eq!(
+            store
+                .register_result(&operator, &f, &ExternalResult::Wake(&a, &job, Some(204)))
+                .await,
+            Err(CoreError::StaleFence)
+        );
+        assert_eq!(
+            cursor().await,
+            once,
+            "replay or conflict emitted another event"
+        );
+        let mut tx = store.write(&operator, &f).await.expect("finish");
         assert_eq!(
             tx.wake_result(&ticket, None)
                 .await

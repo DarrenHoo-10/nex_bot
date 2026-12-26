@@ -1,4 +1,5 @@
 use super::*;
+use core_store::domains::connectors::ConnectorResult;
 use futures_util::{StreamExt, stream};
 pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
@@ -159,8 +160,17 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
     } else {
         answer
     };
-    let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.settle_connector(&svc, &a, answer).await?;
-    tx.commit().await?;
-    Ok(())
+    if matches!(answer, provider::Completion::Busy) {
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.defer_unsent_connector(&svc, &a).await?;
+        return tx.commit().await.map(|_| ());
+    }
+    let record = ConnectorResult {
+        svc: &svc,
+        attempt: &a,
+        reply: &answer,
+    };
+    store
+        .register_result(&run.context, &run.fence, &record)
+        .await
 }

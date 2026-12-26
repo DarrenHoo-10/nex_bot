@@ -23,6 +23,8 @@ mod devices;
 mod fetch;
 mod holds;
 mod pairing;
+mod registration;
+pub use registration::ExternalResult;
 mod wake;
 pub use wake::Dispatch;
 type Port = dyn Runtime<PgWrite>;

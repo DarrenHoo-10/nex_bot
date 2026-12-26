@@ -27,7 +27,12 @@ use tower::ServiceExt;
 const SETTINGS: &str = "/api/cli-agents/auto-approval";
 const SEED: &str = include_str!("../../../../../fixtures/D09/approval-parents.sql");
 #[derive(Clone, Default)]
-struct Fixture(Arc<AtomicUsize>);
+struct Fixture(Arc<AtomicUsize>, Option<Arc<Hold>>);
+#[derive(Default)]
+struct Hold {
+    requested: tokio::sync::Notify,
+    locked: tokio::sync::Notify,
+}
 
 impl Sessions for Fixture {
     fn verify<'a>(&'a self, ctx: &'a WorkspaceContext) -> Pending<'a, SessionInfo> {
@@ -146,6 +151,10 @@ impl CompletionPort for Fixture {
     fn complete<'a>(&'a self, prompt: &'a Prompt) -> Pending<'a, Completion> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::SeqCst);
+            if let Some(hold) = &self.1 {
+                hold.requested.notify_one();
+                hold.locked.notified().await;
+            }
             assert!(prompt.instruction.contains("单次审批"));
             assert!(!prompt.content.contains("fixture-value"));
             assert_eq!(prompt.content.matches("[敏感内容已省略]").count(), 3);
@@ -327,6 +336,81 @@ async fn vault_and_approval_routes_check_owner_and_consume_once() {
         }
     }
     isolated(scenario).await
+}
+
+#[tokio::test]
+async fn review_keeps_one_model_answer_after_two_seconds_of_workflow_contention() {
+    async fn scenario(db: Database) {
+        let hold = Arc::new(Hold::default());
+        let port = Fixture(Arc::default(), Some(hold.clone()));
+        let (state, ctx, fence) = setup(&db, &port).await;
+        let key = state.service::<VaultKey>().expect("key");
+        let auto = Auto {
+            key: &key,
+            runtime: &port,
+            reviewer: &port,
+        };
+        let store = state.store().expect("store");
+        let mut tx = store.write(&ctx, &fence).await.expect("write");
+        tx.save_approval_config(
+            &auto,
+            &json!({"version":0,"enabled":true,"script":"","selection":null}),
+        )
+        .await
+        .expect("config");
+        let body = json!({"scene":"test","form":{"fields":[{"key":"p","type":"password","label":"PIN"}]},"values":{"p":"fixture-value"}});
+        tx.vault_create(&key, &body, "user", &Audit::app("user", None))
+            .await
+            .expect("mask");
+        assert_eq!(
+            tx.queue_review(&auto, &review("clean"))
+                .await
+                .expect("enqueue"),
+            Gate::Review
+        );
+        tx.commit().await.expect("save");
+        // Use the fixture administrator for the blocking transaction. Ordinary
+        // runtime transactions themselves expire after two seconds.
+        let blocker = async {
+            hold.requested.notified().await;
+            let mut lock = db.admin.begin().await.expect("tx");
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
+            )
+            .bind(db.wid)
+            .execute(&mut *lock)
+            .await
+            .expect("lock");
+            hold.locked.notify_one();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            lock.commit().await.expect("release");
+        };
+        let run = jobs::Run {
+            state: state.clone(),
+            context: job_context(db.wid).await,
+            fence,
+            stop: CancellationToken::new(),
+            phase: jobs::Phase::Tick,
+        };
+        tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(blocker, async {
+                run_reviews(run).await.expect("register result");
+            });
+        })
+        .await
+        .expect("no deadlock");
+        let history = store
+            .read(&ctx)
+            .await
+            .expect("read")
+            .approval_history(&key)
+            .await
+            .expect("recorded");
+        assert_eq!(port.0.load(Ordering::SeqCst), 1);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["decision"], "allow");
+    }
+    isolated(scenario).await;
 }
 
 #[tokio::test]

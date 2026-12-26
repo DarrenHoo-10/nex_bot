@@ -2,11 +2,7 @@ use crate::import::{Column, Kind, Mapping};
 pub const TABLES: &[Mapping] = &[
     Mapping {
         validate: |row| match row.get("time_zone")? {
-            crate::import::Value::Text(s)
-                if core_domain::domains::routines::Zone::parse(s).is_ok() =>
-            {
-                Ok(())
-            }
+            crate::import::Value::Text(s) if core_domain::zone::Zone::parse(s).is_ok() => Ok(()),
             _ => Err(crate::import::Error::InvalidSource {
                 table: "agent_routines",
                 column: "time_zone",

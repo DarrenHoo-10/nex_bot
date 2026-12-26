@@ -10,7 +10,7 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
-    domains::approvals::Auto,
+    domains::approvals::{Auto, ReviewResult},
     postgres::{PgRead, PgWrite},
 };
 use core_wire::public::LegacyResponse;
@@ -139,7 +139,7 @@ pub const JOBS: &[jobs::Job] = &[
         name: REVIEW,
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| Box::pin(run_reviews(run)),
     },
 ];
@@ -191,19 +191,18 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
                     }
                     Err(_) => None,
                 };
-                let mut tx = store.write(&run.context, &run.fence).await?;
-                if let Err(error) = tx
-                    .complete_prepared_review(auto, &attempt, &job, response.as_ref(), prepared)
-                    .await
-                {
-                    if matches!(error, core_domain::CoreError::StaleFence) {
-                        return Err(error);
-                    }
-                    drop(tx);
-                    tx = store.write(&run.context, &run.fence).await?;
-                    tx.release_unconfirmed_review(auto, &attempt, &job).await?;
-                }
-                tx.commit().await?;
+                let record = ReviewResult {
+                    auto,
+                    attempt: &attempt,
+                    job: &job,
+                    response: response.as_ref(),
+                    prepared: prepared.as_ref(),
+                };
+                // An exhausted registration leaves the original in-flight record
+                // for recover_reviews. Never call the model to obtain a replay.
+                store
+                    .register_result(&run.context, &run.fence, &record)
+                    .await?;
             }
             Ok::<(), core_domain::CoreError>(())
         };

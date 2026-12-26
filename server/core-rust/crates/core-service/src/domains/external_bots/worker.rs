@@ -1,5 +1,5 @@
 use super::*;
-use core_store::postgres::Attempt;
+use core_store::{domains::external_bots::ExternalResult, postgres::Attempt};
 use futures_util::{StreamExt, stream};
 pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
@@ -132,9 +132,13 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     .ok()
     .and_then(Result::ok)
     .or_else(|| (!post.sent()).then_some(400));
-    let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.finish_external(&a, &job, status).await?;
-    tx.commit().await.map(|_| ())
+    store
+        .register_result(
+            &run.context,
+            &run.fence,
+            &ExternalResult::Wake(&a, &job, status),
+        )
+        .await
 }
 
 async fn fetch(
@@ -224,15 +228,23 @@ async fn fetch(
         }
     }
     .await;
-    let mut tx = store.write(&run.context, &run.fence).await?;
-    match result {
+    let record = match &result {
         Ok(None) => return Ok(()),
-        Ok(Some(v)) => tx.finish_external_fetch(svc, a, Some(&v)).await?,
-        Err(CoreError::UnknownEffect) if started => tx.finish_external_fetch(svc, a, None).await?,
-        Err(e @ (CoreError::Busy | CoreError::Timeout)) if !started => return Err(e),
-        Err(CoreError::Busy | CoreError::Timeout) => tx.finish_external_fetch(svc, a, None).await?,
+        Ok(Some(v)) => ExternalResult::Fetch(a, svc.key, Some(v)),
         Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
-        Err(e) => tx.reject_external_fetch(a, started, &e).await?,
-    }
-    tx.commit().await.map(|_| ())
+        Err(CoreError::Busy) if !started => return Err(CoreError::Busy),
+        Err(CoreError::Timeout) if !started => return Err(CoreError::Timeout),
+        Err(e) if !started => {
+            let mut tx = store.write(&run.context, &run.fence).await?;
+            tx.reject_external_fetch(a, false, e).await?;
+            return tx.commit().await.map(|_| ());
+        }
+        Err(CoreError::UnknownEffect | CoreError::Busy | CoreError::Timeout) => {
+            ExternalResult::Fetch(a, svc.key, None)
+        }
+        Err(e) => ExternalResult::Refused(a, e),
+    };
+    store
+        .register_result(&run.context, &run.fence, &record)
+        .await
 }

@@ -12,6 +12,7 @@ use core_domain::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 mod commands;
+mod registration;
 mod scheduler;
 const LIVE:&str="SELECT to_jsonb(r)-'wid'-'legacy_seq' FROM app.agent_routines r JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id
  WHERE r.wid=$1 AND b.status<>'deleted' AND b.owner_user_id='local-owner'";
