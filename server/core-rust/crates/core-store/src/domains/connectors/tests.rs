@@ -1224,6 +1224,17 @@ impl crate::domains::identity::ConnectorEvents for Mock {
     }
 }
 
+impl crate::domains::identity::ConnectorSessionCheck for Mock {
+    fn active<'a>(
+        &'a self,
+        _: &'a core_domain::access::WorkspaceContext,
+        id: &'a str,
+        v: i64,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move { Ok(id == "owner" && v == 1) })
+    }
+}
+
 #[tokio::test]
 async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
     async fn scenario(db: Database) {
@@ -1233,16 +1244,6 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
         db.seed(&store, &ctx, &f, SEED).await;
         db.seed(&store,&ctx,&f,"INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
             INSERT INTO app.user_sessions VALUES(app.current_wid(),'owner','personal','local-owner','native-v1',9007199254740991,NULL,1)").await;
-        impl crate::domains::identity::ConnectorSessionCheck for Mock {
-            fn active<'a>(
-                &'a self,
-                _: &'a core_domain::access::WorkspaceContext,
-                id: &'a str,
-                v: i64,
-            ) -> Pending<'a, bool> {
-                Box::pin(async move { Ok(id == "owner" && v == 1) })
-            }
-        }
         let link = crate::domains::identity::ConnectorLinks {
             events: Mock(AtomicUsize::new(0)),
             auth: std::sync::Arc::new(Mock(AtomicUsize::new(0))),
