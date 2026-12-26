@@ -241,7 +241,13 @@ impl Oss {
             .as_u16())
     }
     pub async fn digest(&self, key: &str) -> Result<String> {
+        self.lookup_digest(key).await?.ok_or_else(transport)
+    }
+    pub(super) async fn lookup_digest(&self, key: &str) -> Result<Option<String>> {
         let mut reply = self.request(Method::GET, key, None, None).await?;
+        if reply.status() == 404 {
+            return Ok(None);
+        }
         if reply.status() != 200 {
             return Err(transport());
         }
@@ -254,12 +260,14 @@ impl Oss {
             }
             digest.update(&chunk);
         }
-        Ok(digest
-            .finish()
-            .as_ref()
-            .iter()
-            .map(|v| format!("{v:02x}"))
-            .collect())
+        Ok(Some(
+            digest
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect(),
+        ))
     }
     pub async fn get(&self, key: &str) -> Result<Option<String>> {
         let reply = self.request(Method::GET, key, None, None).await?;

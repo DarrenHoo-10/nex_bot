@@ -57,7 +57,7 @@ use core_store::{
 };
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -109,12 +109,28 @@ impl References<PgRead, PgWrite> for Proof {
         &'a self,
         _: &'a mut PgRead,
         _: Option<&'a str>,
-        _: &'a str,
+        name: &'a str,
     ) -> Pending<'a, Option<Snapshot>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            Ok((name == "snapshot.txt").then(|| Snapshot {
+                origin: "device:read".into(),
+                content: "old".into(),
+                size: 3,
+                updated: 123,
+                truncated: false,
+            }))
+        })
     }
-    fn tool<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<Tool>> {
-        Box::pin(async { Ok(None) })
+    fn tool<'a>(&'a self, _: &'a mut PgRead, id: &'a str) -> Pending<'a, Option<Tool>> {
+        Box::pin(async move {
+            Ok((id == "existing").then(|| Tool {
+                title: "read".into(),
+                status: "succeeded".into(),
+                arguments: "{}".into(),
+                created: 1,
+                result: Some("ok".into()),
+            }))
+        })
     }
 }
 const SEED: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
@@ -213,10 +229,16 @@ async fn durable_multipart_and_concurrent_annotations() {
 struct LocalOss {
     data: Mutex<Option<Bytes>>,
     retry: AtomicBool,
+    lose_put: AtomicBool,
+    lose_delete: AtomicBool,
+    limited: AtomicUsize,
+    puts: Mutex<Vec<(String, String)>>,
+    deletes: AtomicUsize,
 }
 async fn object(
     State(server): State<Arc<LocalOss>>,
     method: Method,
+    uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Bytes) {
@@ -232,6 +254,24 @@ async fn object(
             assert_eq!(headers["x-oss-forbid-overwrite"], "true");
             assert_eq!(headers["x-oss-object-acl"], "private");
             assert!(headers.contains_key("content-md5"));
+            server
+                .puts
+                .lock()
+                .unwrap()
+                .push((uri.path().to_owned(), hash(&body)));
+            if server.lose_put.swap(false, Ordering::SeqCst) {
+                return (StatusCode::BAD_GATEWAY, Bytes::new());
+            }
+            if server
+                .limited
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .is_ok()
+            {
+                return (StatusCode::TOO_MANY_REQUESTS, Bytes::new());
+            }
+            if slot.is_some() {
+                return (StatusCode::CONFLICT, Bytes::new());
+            }
             *slot = Some(body);
             (StatusCode::OK, Bytes::new())
         }
@@ -239,10 +279,14 @@ async fn object(
             Some(b) => (StatusCode::OK, b),
             None => (StatusCode::NOT_FOUND, Bytes::new()),
         },
+        Method::DELETE if server.lose_delete.swap(false, Ordering::SeqCst) => {
+            (StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
         Method::DELETE if !server.retry.swap(true, Ordering::SeqCst) => {
             (StatusCode::TOO_MANY_REQUESTS, Bytes::new())
         }
         Method::DELETE => {
+            server.deletes.fetch_add(1, Ordering::SeqCst);
             *slot = None;
             (StatusCode::NO_CONTENT, Bytes::new())
         }
@@ -308,6 +352,33 @@ async fn isolated_oss_range_withdraw_and_retry() {
             to_bytes(response.into_body(), 64).await.unwrap().as_ref(),
             b"isom"
         );
+        let head = router
+            .clone()
+            .oneshot(Request::head(&url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.headers()["content-length"], "12");
+        assert!(to_bytes(head.into_body(), 100).await.unwrap().is_empty());
+        let cached = router
+            .clone()
+            .oneshot(
+                Request::get(&url)
+                    .header("if-none-match", format!("\"{id}\""))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached.status(), 304);
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.chat_attachments SET mime='Video/X-M4V; codecs=avc1'",
+        )
+        .await;
+        assert_eq!(router.clone().oneshot(get()).await.unwrap().status(), 206);
         proof.1.store(false, Ordering::SeqCst);
         assert_eq!(router.clone().oneshot(get()).await.unwrap().status(), 400);
         let files = app.service::<Files>().unwrap();
@@ -345,8 +416,30 @@ async fn isolated_oss_range_withdraw_and_retry() {
                 .unwrap(),
             Some(EffectState::Ready)
         ));
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        drain().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(
+            tx.claim_object_at(&effect, now_ms() + 55000)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let retry = tx
+            .claim_object_at(&effect, now_ms() + 65000)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        objects::execute(
+            &app,
+            &ctx,
+            &f,
+            &files,
+            files.objects.as_ref().unwrap(),
+            retry,
+            &app.shutdown,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             store
                 .read(&ctx)
@@ -420,4 +513,436 @@ fn validation_and_range() {
     assert_eq!(byte_range(Some("bytes=1-"), 12), Range::Part(1, 11));
     assert_eq!(byte_range(Some("bytes=99-"), 12), Range::Invalid);
     assert_eq!(byte_range(Some("bytes=-0"), 12), Range::Invalid);
+}
+
+#[tokio::test]
+async fn lost_multipart_and_delete_replies_recover_without_reencrypting() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Arc::new(LocalOss::default());
+        let mut oss = storage("workspace");
+        oss::localhost(&mut oss, listener.local_addr().unwrap());
+        let local = axum::Router::new()
+            .route("/{*path}", axum::routing::any(object))
+            .with_state(server.clone());
+        let service = tokio::spawn(async move { axum::serve(listener, local).await.unwrap() });
+        let proof = Arc::new(Proof(ctx.clone(), AtomicBool::new(true)));
+        let app = AppState::new(
+            Default::default(),
+            crate::http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            proof.clone(),
+        )
+        .with_service(Files {
+            key: Cipher::new(&[4; 32]).unwrap(),
+            objects: Some(oss),
+            root: None,
+            auth: proof.clone(),
+            references: proof,
+        });
+        let files = app.service::<Files>().unwrap();
+        let oss = files.objects.as_ref().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let key = oss.key(&id).unwrap();
+        let put = object_effect(PUT, &key).unwrap();
+        let delete = object_effect(DELETE, &key).unwrap();
+        let run = || jobs::Run {
+            state: app.clone(),
+            context: ctx.clone(),
+            fence: f.clone(),
+            stop: Default::default(),
+            phase: jobs::Phase::Tick,
+        };
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        for index in 0..2 {
+            let input = Upload {
+                file: core_wire::domains::attachments::File {
+                    id: id.clone(),
+                    name: "fixture.zip".into(),
+                    mime: "application/zip".into(),
+                    size: (PART + 1) as i64,
+                    bot_id: "b".into(),
+                },
+                ciphertext: files
+                    .key
+                    .seal(if index == 0 { "YWJj" } else { "ZA==" })
+                    .unwrap(),
+                part: Some(Part {
+                    index,
+                    count: 2,
+                    digest: format!("part{index}"),
+                }),
+            };
+            tx.save_attachment(input, "fixture", 0, Some(&key))
+                .await
+                .unwrap();
+        }
+        let cursor = tx.commit().await.unwrap().cursor;
+        server.lose_put.store(true, Ordering::SeqCst);
+        let stopped = run();
+        stopped.stop.cancel();
+        objects::drain(stopped).await.unwrap();
+        assert!(server.puts.lock().unwrap().is_empty());
+        objects::drain(run()).await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.effect_state(&put).await.unwrap(),
+            Some(EffectState::Unknown)
+        );
+        let frozen = read.wire_bytes(&id).await.unwrap();
+        assert_eq!(*files.key.open(&frozen).unwrap(), "YWJjZA==");
+        drop(read);
+        // Same plaintext, different authenticated envelope is not proof.
+        *server.data.lock().unwrap() = Some(files.key.seal("YWJjZA==").unwrap().into());
+        objects::sweep(run()).await.unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&put)
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+        *server.data.lock().unwrap() = None;
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.attachment_probe SET next_check=0",
+        )
+        .await;
+        objects::sweep(run()).await.unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&put)
+                .await
+                .unwrap(),
+            Some(EffectState::Ready)
+        );
+        server.limited.store(7, Ordering::SeqCst);
+        for minutes in [1, 2, 4, 8, 16, 32, 60, 60] {
+            // Advance only the eligibility clock. Every transition still uses the
+            // real lease, guard, attempt id and DB backoff trigger.
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            assert!(
+                tx.claim_object_at(&put, now_ms() + minutes * 60000 - 10000)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let a = tx
+                .claim_object_at(&put, now_ms() + minutes * 60000 + 10000)
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            if server.limited.load(Ordering::SeqCst) == 0 {
+                // The initial request arrives late. The retry sees 409.
+                *server.data.lock().unwrap() = Some(frozen.clone().into());
+            }
+            objects::execute(&app, &ctx, &f, &files, oss, a, &app.shutdown)
+                .await
+                .unwrap();
+        }
+        let puts = server.puts.lock().unwrap().clone();
+        assert_eq!(puts.len(), 9);
+        assert!(puts.iter().all(|p| p == &puts[0] && p.1 == hash(&frozen)));
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(
+            tx.effect_state(&put).await.unwrap(),
+            Some(EffectState::Sent)
+        );
+        assert!(
+            matches!(tx.attachment_blob(&id).await.unwrap(),Blob::Remote{digest,..} if digest==hash(&frozen))
+        );
+        assert!(tx.commit().await.unwrap().cursor == cursor);
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.withdraw_attachment(&id).await.unwrap();
+        tx.commit().await.unwrap();
+        server.lose_delete.store(true, Ordering::SeqCst);
+        server.retry.store(true, Ordering::SeqCst);
+        objects::drain(run()).await.unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&delete)
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+        objects::sweep(run()).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let a = tx
+            .claim_object_at(&delete, now_ms() + 65000)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        server.lose_delete.store(true, Ordering::SeqCst);
+        objects::execute(&app, &ctx, &f, &files, oss, a, &app.shutdown)
+            .await
+            .unwrap();
+        // A restored reference cancels an ambiguous deletion.
+        db.seed(&store,&ctx,&f,&format!("INSERT INTO app.chat_attachments(wid,id,name,mime,size,session_id,bot_id,created_at) VALUES(app.current_wid(),'{id}','restored.zip','application/zip',4,'fixture','b',floor(extract(epoch FROM clock_timestamp())*1000)::bigint);
+        INSERT INTO app.attachment_objects VALUES(app.current_wid(),'{id}','{key}','{}')",hash(&frozen))).await;
+        objects::sweep(run()).await.unwrap();
+        objects::drain(run()).await.unwrap();
+        assert_eq!(server.deletes.load(Ordering::SeqCst), 0);
+        assert!(server.data.lock().unwrap().is_some());
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(
+            tx.effect_state(&delete).await.unwrap(),
+            Some(EffectState::Failed)
+        );
+        tx.withdraw_attachment(&id).await.unwrap();
+        tx.commit().await.unwrap();
+        objects::drain(run()).await.unwrap();
+        assert_eq!(server.deletes.load(Ordering::SeqCst), 1);
+        assert!(server.data.lock().unwrap().is_none());
+        service.abort();
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn blocked_uploads_do_not_starve_probes_or_deletions() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at) SELECT app.current_wid(),i::text,i FROM generate_series(1,65) i").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        for i in 1..=64 {
+            let key = i.to_string();
+            tx.enqueue(core_store::events::Effect {
+                wid: db.wid,
+                key: object_effect(PUT, &key).unwrap(),
+                kind: PUT.into(),
+                payload_ref: key,
+                due_ms: i,
+            })
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let batch = tx.claim_due(PUT, 64).await.unwrap();
+        assert_eq!(batch.len(), 64);
+        for attempt in &batch {
+            tx.sending(attempt).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        for attempt in &batch {
+            tx.finish(attempt, core_store::postgres::Outcome::Unknown)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.queue_deletions(now_ms()).await.unwrap();
+        let deletions = tx.claim_due(DELETE, 64).await.unwrap();
+        assert_eq!(deletions.len(), 1);
+        assert_eq!(deletions[0].payload_ref, "65");
+        tx.commit().await.unwrap();
+        let at = now_ms();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            let probes = tx.unknown_objects(at).await.unwrap();
+            assert_eq!(probes.len(), 16);
+            for a in probes {
+                assert!(seen.insert(a.payload_ref))
+            }
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(seen.len(), 64);
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(tx.unknown_objects(at + 59999).await.unwrap().is_empty());
+        assert_eq!(tx.unknown_objects(at + 60000).await.unwrap().len(), 16);
+    }
+    isolated(run).await
+}
+#[tokio::test]
+async fn quota_serializes_two_competing_uploads() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let save = || async {
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            let cipher = Cipher::new(&[4; 32]).unwrap();
+            let input =
+                upload(&json!({"botId":"b","name":"a.txt","data":"YQ=="}), &cipher).unwrap();
+            let result = tx
+                .save_attachment(input, "fixture", (200 * MB - 1) as i64, None)
+                .await;
+            if result.is_ok() {
+                tx.commit().await.unwrap();
+            }
+            result.map(|_| ())
+        };
+        let (a, b) = tokio::join!(save(), save());
+        assert!(matches!((a,b),(Ok(()),Err(e))|(Err(e),Ok(())) if e==bad("附件空间已满")));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn preview_archive_and_annotation_routes() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let root = std::env::temp_dir().join(format!("core_test_{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("note.txt"), "a🦀b").unwrap();
+        for path in ["large.txt", "large.mp4"] {
+            std::fs::File::create(root.join(path))
+                .unwrap()
+                .set_len(RAW as u64 + 9)
+                .unwrap();
+        }
+        let proof = Arc::new(Proof(ctx.clone(), AtomicBool::new(true)));
+        let app = AppState::new(
+            Default::default(),
+            crate::http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            proof.clone(),
+        )
+        .with_service(Files {
+            key: Cipher::new(&[5; 32]).unwrap(),
+            objects: None,
+            root: Some(root.clone()),
+            auth: proof.clone(),
+            references: proof,
+        });
+        let router = crate::http::router(&[ROUTES], app);
+        let json_request = |uri: &str, body: Option<Value>, status: u16| {
+            let router = router.clone();
+            let req = if let Some(body) = body {
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            } else {
+                Request::get(uri).body(Body::empty()).unwrap()
+            };
+            async move {
+                let response = router.oneshot(req).await.unwrap();
+                assert_eq!(response.status(), status);
+                serde_json::from_slice::<Value>(
+                    &to_bytes(response.into_body(), 16384).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+        let file = "/api/preview?botId=b&path=./note.txt";
+        let view = json_request(file, None, 200).await;
+        assert_eq!(view["content"], "a🦀b");
+        let mut note = json!({"path":"note.txt","id":"n","botId":"b","revision":view["revision"],"start":1,"end":3,"body":"ok"});
+        let change = "/api/preview/annotations";
+        let delete = "/api/preview/annotations/delete";
+        assert_eq!(
+            json_request(change, Some(note.clone()), 200).await["annotations"][0]["end"],
+            3
+        );
+        assert_eq!(
+            json_request(file, None, 200).await["annotations"][0]["body"],
+            "ok"
+        );
+        assert_eq!(
+            json_request(delete, Some(note.clone()), 200).await["annotations"],
+            json!([])
+        );
+        note["revision"] = json!("stale");
+        json_request(change, Some(note), 409).await;
+        let snapshot = json_request("/api/preview?botId=b&path=snapshot.txt", None, 200).await;
+        assert_eq!(snapshot["content"], "old");
+        assert_eq!(snapshot["canDownload"], false);
+        json_request("/api/preview/raw?botId=b&path=snapshot.txt", None, 404).await;
+        json_request("/api/preview/raw?botId=b&path=large.txt", None, 413).await;
+        let range = Request::get("/api/preview/raw?botId=b&path=large.mp4")
+            .header("range", "bytes=-4")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(range).await.unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(to_bytes(response.into_body(), 4).await.unwrap().len(), 4);
+        assert_eq!(
+            json_request("/api/preview?callId=existing", None, 200).await["content"],
+            "ok"
+        );
+        json_request("/api/preview?callId=forgotten", None, 400).await;
+        let archive = "/api/attachments/archive";
+        let mut data = json!({"name":"a.zip","botId":"b","part":0,"uploadId":Uuid::new_v4(),"size":MAX_ARCHIVE+1,"data":"YQ=="});
+        json_request(archive, Some(data.clone()), 400).await;
+        data["size"] = json!(4);
+        data["data"] = json!("YWJjZA==");
+        json_request(archive, Some(data.clone()), 400).await;
+        data["size"] = json!(PART + 1);
+        data["part"] = json!(1);
+        data["data"] = json!("YQ==");
+        json_request(archive, Some(data.clone()), 400).await;
+        let cancel = json!({"botId":"b","uploadId":data["uploadId"],"cancel":true});
+        assert_eq!(
+            json_request(archive, Some(cancel), 200).await["cancelled"],
+            true
+        );
+        data["size"] = json!(4);
+        data["part"] = json!(0);
+        data["data"] = json!("UEsDBA==");
+        assert_eq!(
+            json_request(archive, Some(data.clone()), 200).await["attachment"]["id"],
+            data["uploadId"]
+        );
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([12, 34, 56, 78]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let input =
+            json!({"botId":"b","name":"small.png","data":STANDARD.encode(png.into_inner())});
+        let image = json_request("/api/attachments", Some(input), 200).await;
+        let id = image["id"].as_str().unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.bind_attachments(&[id.into()], "b", "fixture", "message")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let req = Request::get(format!("/api/attachments/{id}?preview=1&compact=1"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.headers()["content-type"], "image/webp");
+        let bytes = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
+        assert_eq!(
+            image::load_from_memory(&bytes).unwrap().to_rgba8()[(0, 0)][3],
+            78
+        );
+        for file in ["note.txt", "large.txt", "large.mp4"] {
+            std::fs::remove_file(root.join(file)).unwrap()
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+    isolated(run).await
 }

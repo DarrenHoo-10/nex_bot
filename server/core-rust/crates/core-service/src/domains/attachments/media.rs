@@ -1,6 +1,6 @@
 use super::*;
 use axum::body::Bytes;
-use image::GenericImageView;
+
 use std::io::Cursor;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -120,17 +120,19 @@ fn compact(bytes: Vec<u8>) -> Result<Vec<u8>> {
     }
     let image = reader()?.decode().map_err(|_| invalid())?;
     for edge in [1920, 1440, 1024, 640] {
-        let thumb = if image.dimensions().0.max(h) > edge {
-            image.thumbnail(edge, edge)
+        let scale = (f64::from(edge) / f64::from(w.max(h))).min(1.);
+        let dimension = |v| ((f64::from(v) * scale).round() as u32).max(1);
+        let (width, height) = (dimension(w), dimension(h));
+        let rgba = if (w, h) == (width, height) {
+            image.to_rgba8()
         } else {
-            image.clone()
+            image.thumbnail_exact(width, height).into_rgba8()
         };
-        let mut output = Cursor::new(vec![]);
-        thumb
-            .write_to(&mut output, image::ImageFormat::WebP)
+        let out = webp::Encoder::from_rgba(rgba.as_raw(), width, height)
+            .encode_simple(false, 80.)
             .map_err(|_| bad("图片压缩失败"))?;
-        if output.position() <= 512 * 1024 {
-            return Ok(output.into_inner());
+        if out.len() <= 512 * 1024 {
+            return Ok(out.to_vec());
         }
     }
     Err(bad("图片压缩失败"))
@@ -157,8 +159,14 @@ pub(super) async fn download(
         );
     let video = q.preview == "1"
         && matches!(
-            file.mime.as_str(),
-            "video/webm" | "video/mp4" | "video/quicktime"
+            file.mime
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "video/webm" | "video/mp4" | "video/quicktime" | "video/x-m4v"
         );
     let small = image && file.mime != "image/gif" && q.compact == "1";
     let tag = format!("\"{}{id}\"", if small { "compact-v1-" } else { "" });
@@ -225,4 +233,53 @@ pub(super) async fn download(
     }
     .serve(&headers, head)
     .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::GenericImageView;
+    fn check_photo(data: Vec<u8>) {
+        let len = data.len();
+        let original = image::load_from_memory(&data).unwrap().dimensions();
+        let output = compact(data).unwrap();
+        assert!(output.len() <= 512 * 1024);
+        assert_eq!(&output[12..16], b"VP8 ");
+        let dim = image::load_from_memory(&output).unwrap().dimensions();
+        eprintln!(
+            "D14 JPEG {original:?} {len} bytes -> WebP80 {dim:?} {} bytes",
+            output.len()
+        );
+        assert!([1920, 1440, 1024, 640].contains(&dim.0.max(dim.1)));
+        assert!(dim.0 <= original.0 && dim.1 <= original.1);
+    }
+    #[test]
+    fn lossy_high_detail_photo_and_alpha() {
+        let mut seed = 1234u32;
+        let mut byte = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        let noise =
+            image::RgbImage::from_fn(1920, 1080, |_, _| image::Rgb([byte(), byte(), byte()]));
+        let mut out = Cursor::new(vec![]);
+        noise.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        check_photo(out.into_inner());
+        // Optional local photograph. Do not include private photos in fixtures.
+        if let Some(file) = std::env::var_os("D14_PHOTO") {
+            check_photo(std::fs::read(file).unwrap());
+        }
+        let rgba =
+            image::RgbaImage::from_fn(64, 40, |x, _| image::Rgba([230, 19, 12, (x * 4) as u8]));
+        let mut out = Cursor::new(vec![]);
+        rgba.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        let compressed = compact(out.into_inner()).unwrap();
+        let decoded = image::load_from_memory(&compressed).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (64, 40));
+        for (x, _, p) in decoded.enumerate_pixels() {
+            assert_eq!(p.0[3], (x * 4) as u8)
+        }
+    }
 }

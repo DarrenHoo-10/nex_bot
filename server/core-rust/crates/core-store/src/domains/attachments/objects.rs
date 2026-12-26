@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
     WriteTx,
-    events::{Effect, EffectKey, EffectState},
+    events::{Effect, EffectKey},
+    postgres::Attempt,
 };
-use core_domain::domains::sync_push::crypto::hash;
+use core_domain::{CoreError, domains::sync_push::crypto::hash};
 pub const PUT: &str = "attachment.put";
 pub const DELETE: &str = "attachment.delete";
 pub fn object_effect(kind: &str, key: &str) -> Result<EffectKey> {
@@ -20,18 +21,134 @@ impl<M: Send> PgTx<M> {
         sqlx::query_scalar("SELECT attachment_id FROM app.pending_attachment_uploads WHERE wid=$1 AND object_key=$2")
  .bind(w).bind(key).fetch_optional(self.connection()).await.map_err(db_error)
     }
-    pub async fn unknown_objects(&mut self) -> Result<Vec<(String, String)>> {
+    pub async fn active_upload(&mut self, key: &str) -> Result<Option<(EffectKey, bool, bool)>> {
         let w = self.context().wid();
-        sqlx::query_as("SELECT kind,payload_ref FROM app.outbox WHERE wid=$1 AND kind IN ($2,$3) AND state='unknown' ORDER BY due_at LIMIT 16")
- .bind(w).bind(PUT).bind(DELETE).fetch_all(self.connection()).await.map_err(db_error)
+        let row=sqlx::query_as::<_,(String,bool,bool)>("SELECT effect_key,state='ready' AND due_at<=clock_timestamp(),state='unknown'
+          FROM app.outbox WHERE wid=$1 AND kind='attachment.put' AND payload_ref=$2 AND state IN ('ready','claimed','sending','unknown')")
+            .bind(w).bind(key).fetch_optional(self.connection()).await.map_err(db_error)?;
+        row.map(|(k, due, unknown)| Ok((EffectKey::from_stored(&k)?, due, unknown)))
+            .transpose()
+    }
+    pub async fn sealed_hash(&mut self, id: &str) -> Result<Option<String>> {
+        let w = self.context().wid();
+        sqlx::query_scalar("SELECT sealed_hash FROM app.archive_upload WHERE wid=$1 AND id=$2 AND complete AND sealed_hash IS NOT NULL")
+            .bind(w).bind(id).fetch_optional(self.connection()).await.map_err(db_error)
+    }
+    pub async fn wire_bytes(&mut self, id: &str) -> Result<String> {
+        let w = self.context().wid();
+        let pieces = sqlx::query_scalar::<_, String>(
+            "SELECT wire_piece FROM app.archive_part WHERE wid=$1 AND id=$2 ORDER BY part",
+        )
+        .bind(w)
+        .bind(id)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(pieces.concat())
     }
 }
 impl PgWrite {
+    /// Only a live attempt can stage bytes. A crash before the final hash
+    /// commits leaves no published body and a later attempt can start over.
+    pub async fn freeze_piece(
+        &mut self,
+        a: &Attempt,
+        id: &str,
+        index: i32,
+        piece: &str,
+        digest: Option<&str>,
+    ) -> Result<()> {
+        let w = self.context().wid();
+        let epoch = self.fence().epoch() as i64;
+        let result=sqlx::query("UPDATE app.archive_part SET wire_piece=$4 WHERE wid=$1 AND id=$2 AND part=$3
+          AND EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND effect_key=$5 AND attempt_id=$6 AND claim_epoch=$7
+          AND state='sending' AND claim_until>clock_timestamp() FOR UPDATE)
+          AND EXISTS(SELECT FROM app.archive_upload WHERE wid=$1 AND id=$2 AND complete AND sealed_hash IS NULL FOR UPDATE)")
+          .bind(w).bind(id).bind(index).bind(piece).bind(a.key.as_str()).bind(a.attempt_id).bind(epoch)
+          .execute(self.connection()).await.map_err(db_error)?;
+        if result.rows_affected() != 1 {
+            return Err(CoreError::StaleFence);
+        }
+        if let Some(hash) = digest {
+            let saved=sqlx::query("UPDATE app.archive_upload SET sealed_hash=$3 WHERE wid=$1 AND id=$2 AND sealed_hash IS NULL
+              AND NOT EXISTS(SELECT FROM app.archive_part WHERE wid=$1 AND id=$2 AND wire_piece IS NULL)")
+              .bind(w).bind(id).bind(hash).execute(self.connection()).await.map_err(db_error)?;
+            if saved.rows_affected() != 1 {
+                return Err(CoreError::Conflict);
+            }
+        }
+        Ok(())
+    }
+    /// Reserve a bounded group before I/O. Probe failures and digest conflicts
+    /// remain unknown, but give all later rows a turn even after restart.
+    pub async fn unknown_objects(&mut self, at: i64) -> Result<Vec<Attempt>> {
+        let w = self.context().wid();
+        let rows=sqlx::query_as::<_,(String,uuid::Uuid,String,String)>("WITH batch AS (
+          SELECT o.wid,o.effect_key,o.attempt_id,o.kind,o.payload_ref,
+          CASE WHEN p.attempt_id=o.attempt_id THEN p.checks+1 ELSE 1 END n
+          FROM app.outbox o LEFT JOIN app.attachment_probe p USING(wid,effect_key)
+          WHERE o.wid=$1 AND o.kind IN ('attachment.put','attachment.delete') AND o.state='unknown'
+          AND (p.attempt_id IS DISTINCT FROM o.attempt_id OR p.next_check<=$2)
+          ORDER BY p.next_check NULLS FIRST,o.due_at,o.effect_key LIMIT 16 FOR UPDATE OF o SKIP LOCKED
+        ), reserved AS (
+          INSERT INTO app.attachment_probe(wid,effect_key,attempt_id,checks,next_check)
+          SELECT wid,effect_key,attempt_id,n,$2+60000*least(60,1<<least(6,n-1)) FROM batch
+          ON CONFLICT(wid,effect_key) DO UPDATE SET checks=excluded.checks,next_check=excluded.next_check,attempt_id=excluded.attempt_id
+        ) SELECT effect_key,attempt_id,kind,payload_ref FROM batch")
+        .bind(w).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
+        rows.into_iter()
+            .map(|(k, attempt_id, kind, payload_ref)| {
+                Ok(Attempt {
+                    key: EffectKey::from_stored(&k)?,
+                    attempt_id,
+                    kind,
+                    payload_ref,
+                })
+            })
+            .collect()
+    }
+    pub async fn finish_probe(&mut self, a: &Attempt) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query(
+            "DELETE FROM app.attachment_probe WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3",
+        )
+        .bind(w)
+        .bind(a.key.as_str())
+        .bind(a.attempt_id)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+    /// 429 explicitly rejected the operation. Keep the same key and attempts.
+    /// This is restricted to idempotent OSS writes and never replays an unknown.
+    pub async fn retry_object(&mut self, a: &Attempt) -> Result<()> {
+        let w = self.context().wid();
+        let epoch = self.fence().epoch() as i64;
+        let n=sqlx::query("UPDATE app.outbox SET state='ready',claim_epoch=NULL,attempt_id=NULL,claim_until=NULL
+         WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND claim_epoch=$4 AND state='sending' AND kind IN ('attachment.put','attachment.delete')")
+         .bind(w).bind(a.key.as_str()).bind(a.attempt_id).bind(epoch).execute(self.connection()).await.map_err(db_error)?;
+        if n.rows_affected() != 1 {
+            return Err(CoreError::StaleFence);
+        }
+        Ok(())
+    }
     async fn enqueue_object(&mut self, kind: &str, key: &str, due: i64) -> Result<()> {
-        let effect = object_effect(kind, key)?;
-        if self.effect_state(&effect).await?.is_none() {
+        let w = self.context().wid();
+        // Older workers could stop at five rejections. A new round also
+        // allows a cancelled deletion to be queued on a later withdrawal.
+        let (round,active)=sqlx::query_as::<_,(i64,bool)>("SELECT count(*),coalesce(bool_or(state IN ('ready','claimed','sending','unknown')),false)
+          FROM app.outbox WHERE wid=$1 AND kind=$2 AND payload_ref=$3").bind(w).bind(kind).bind(key)
+          .fetch_one(self.connection()).await.map_err(db_error)?;
+        if !active {
+            let effect = EffectKey::new(
+                kind,
+                &hash(key),
+                "oss",
+                u32::try_from(round).map_err(|_| CoreError::Invalid)?,
+            )?;
             self.enqueue(Effect {
-                wid: self.context().wid(),
+                wid: w,
                 key: effect,
                 kind: kind.into(),
                 payload_ref: key.into(),
@@ -110,16 +227,21 @@ impl PgWrite {
     }
     pub async fn queue_deletions(&mut self, at: i64) -> Result<()> {
         let w = self.context().wid();
-        let keys:Vec<String>=sqlx::query_scalar("SELECT object_key FROM app.pending_attachment_deletions WHERE wid=$1 AND next_retry_at<=$2 ORDER BY next_retry_at,created_at LIMIT 64")
- .bind(w).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT object_key FROM app.pending_attachment_deletions d
+          WHERE wid=$1 AND next_retry_at<=$2 AND NOT EXISTS (
+          SELECT FROM app.outbox o WHERE o.wid=d.wid AND o.payload_ref=d.object_key AND
+           (o.kind='attachment.put' AND o.state IN ('sending','claimed','unknown')
+            OR o.kind='attachment.delete' AND o.state IN ('ready','claimed','sending','unknown')))
+          ORDER BY next_retry_at,created_at,object_key LIMIT 64 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(w)
+        .bind(at)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
         for key in keys {
-            if matches!(
-                self.effect_state(&object_effect(PUT, &key)?).await?,
-                Some(EffectState::Sending | EffectState::Claimed | EffectState::Unknown)
-            ) {
-                continue;
-            }
-            self.enqueue_object(DELETE, &key, at).await?;
+            self.enqueue_object(DELETE, &key, at).await?
         }
         Ok(())
     }
@@ -162,16 +284,21 @@ impl PgWrite {
         &mut self,
         key: &EffectKey,
     ) -> Result<Option<crate::postgres::Attempt>> {
+        self.claim_object_at(key, now_ms()).await
+    }
+    pub async fn claim_object_at(&mut self, key: &EffectKey, at: i64) -> Result<Option<Attempt>> {
         let w = self.context().wid();
         let epoch = self.fence().epoch() as i64;
-        let r=sqlx::query_as::<_,(uuid::Uuid,String)>("UPDATE app.outbox SET state='claimed',attempt_id=gen_random_uuid(),claim_epoch=$3,claim_until=clock_timestamp()+interval '15 seconds'
- WHERE wid=$1 AND effect_key=$2 AND state='ready' AND kind='attachment.put' AND due_at<=clock_timestamp() RETURNING attempt_id,payload_ref")
- .bind(w).bind(key.as_str()).bind(epoch).fetch_optional(self.connection()).await.map_err(db_error)?;
-        Ok(r.map(|(attempt_id, payload_ref)| crate::postgres::Attempt {
-            key: key.clone(),
-            attempt_id,
-            payload_ref,
-            kind: PUT.into(),
-        }))
+        let r=sqlx::query_as::<_,(uuid::Uuid,String,String)>("UPDATE app.outbox SET state='claimed',attempt_id=gen_random_uuid(),claim_epoch=$3,claim_until=clock_timestamp()+interval '15 seconds'
+ WHERE wid=$1 AND effect_key=$2 AND state='ready' AND kind IN ('attachment.put','attachment.delete') AND due_at<=to_timestamp($4::bigint/1000.0) RETURNING attempt_id,payload_ref,kind")
+ .bind(w).bind(key.as_str()).bind(epoch).bind(at).fetch_optional(self.connection()).await.map_err(db_error)?;
+        Ok(
+            r.map(|(attempt_id, payload_ref, kind)| crate::postgres::Attempt {
+                key: key.clone(),
+                attempt_id,
+                payload_ref,
+                kind,
+            }),
+        )
     }
 }

@@ -33,6 +33,7 @@ fn format(name: &str) -> Option<&'static Value> {
 fn kind(name: &str, attached: bool) -> (&'static str, &'static str) {
     let ext = title(name)
         .rsplit_once('.')
+        .filter(|(base, _)| !base.is_empty())
         .map(|v| v.1.to_ascii_lowercase())
         .unwrap_or_default();
     let binary = "application/octet-stream";
@@ -62,34 +63,61 @@ fn kind(name: &str, attached: bool) -> (&'static str, &'static str) {
     }
 }
 fn textual(k: &str, name: &str) -> bool {
-    matches!(k, "text" | "html" | "markdown") || name.to_lowercase().ends_with(".svg")
+    matches!(k, "text" | "html" | "markdown")
+        || k == "image" && name.to_lowercase().ends_with(".svg")
 }
 fn decode(bytes: &[u8], partial: bool) -> String {
     if bytes.starts_with(&[255, 254]) || bytes.starts_with(&[254, 255]) {
-        let units = bytes[2..]
-            .as_chunks::<2>()
-            .0
+        let (pairs, odd) = bytes[2..].as_chunks::<2>();
+        let mut units: Vec<_> = pairs
             .iter()
             .map(|p| {
                 if bytes[0] == 255 {
-                    u16::from_le_bytes([p[0], p[1]])
+                    u16::from_le_bytes(*p)
                 } else {
-                    u16::from_be_bytes([p[0], p[1]])
+                    u16::from_be_bytes(*p)
                 }
             })
-            .collect::<Vec<_>>();
-        String::from_utf16_lossy(&units)
-    } else {
-        let bytes = if partial
-            && let Err(e) = std::str::from_utf8(bytes)
-            && e.error_len().is_none()
-        {
-            &bytes[..e.valid_up_to()]
-        } else {
-            bytes
-        };
-        String::from_utf8_lossy(bytes).into_owned()
+            .collect();
+        if units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
+            // A pending high surrogate and dangling byte form one incomplete
+            // decoder state. TextDecoder flushes it once, or waits in stream mode.
+            if partial {
+                units.pop();
+            }
+        } else if !partial && !odd.is_empty() {
+            units.push(0xfffd);
+        }
+        return String::from_utf16_lossy(&units);
     }
+    // Only an incomplete suffix is held back, even after earlier errors.
+    let mut end = bytes.len();
+    if partial {
+        for i in bytes.len().saturating_sub(3)..bytes.len() {
+            if let Err(err) = std::str::from_utf8(&bytes[i..])
+                && err.error_len().is_none()
+            {
+                end = i + err.valid_up_to();
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+// Node realpathSync exposes ordinary drive/UNC paths. Normalize the string
+// used for comparison and revision only. All I/O stays directory-relative.
+fn node_path(path: &std::path::Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        if let Some(unc) = s.strip_prefix(r"UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if s.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(s);
+        }
+    }
+    path.to_owned()
 }
 struct Input {
     name: String,
@@ -105,10 +133,18 @@ fn local(root: &std::path::Path, target: &str, raw: bool) -> Result<Option<Input
     let Ok(base) = root.canonicalize() else {
         return Ok(None);
     };
-    let candidate = base.join(target);
-    let Ok(relative) = candidate.strip_prefix(&base) else {
+    let ordinary = node_path(&base);
+    let candidate = ordinary.join(node_path(std::path::Path::new(target)));
+    let Ok(relative) = candidate
+        .strip_prefix(&ordinary)
+        .or_else(|_| candidate.strip_prefix(node_path(root)))
+    else {
         return Ok(None);
     };
+    let relative: PathBuf = relative
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
     if relative
         .components()
         .any(|c| !matches!(c, std::path::Component::Normal(_)))
@@ -156,7 +192,9 @@ fn local(root: &std::path::Path, target: &str, raw: bool) -> Result<Option<Input
     };
     Ok(Some(Input {
         name: target.into(),
-        origin: base.join(origin).to_string_lossy().into_owned(),
+        origin: node_path(&ordinary.join(origin))
+            .to_string_lossy()
+            .into_owned(),
         size,
         source,
         updated: meta
@@ -279,6 +317,22 @@ pub(super) async fn raw(
 fn utf16_prefix(value: &str, n: usize) -> String {
     String::from_utf16_lossy(&value.encode_utf16().take(n).collect::<Vec<_>>())
 }
+// Preserve the last UTF-16 code unit for JS slice(0, 24000), even when a
+// Rust string cannot contain it. Delegate the ordinary tuple to serde until
+// the shared JS serializer accepts a UTF-16 slice.
+fn prefix_revision(origin: &str, content: &str) -> String {
+    let mut units: Vec<u16> = content.encode_utf16().take(24000).collect();
+    let dangling = if units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
+        units.pop()
+    } else {
+        None
+    };
+    let mut tuple = json!([origin, String::from_utf16_lossy(&units), null]).to_string();
+    if let Some(high) = dangling {
+        tuple.insert_str(tuple.len() - r#"",null]"#.len(), &format!(r"\u{high:04x}"));
+    }
+    hash(tuple)
+}
 // Shared canonical JSON integration point: replace serde formatting and equality checks together.
 fn pretty(content: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(content).ok()?;
@@ -346,9 +400,7 @@ fn describe(input: Input, bot: bool) -> Value {
     // Use the shared JSON.stringify equivalent for both the full and prefix hash inputs.
     out["revision"] = json!(hash(json!([origin, content, formatted]).to_string()));
     if !attached && len > 24000 {
-        out["prefixRevision"] = json!(hash(
-            json!([origin, utf16_prefix(&content, 24000), null]).to_string()
-        ))
+        out["prefixRevision"] = json!(prefix_revision(&origin, &content))
     }
     if let Some(s) = formatted {
         out["formatted"] = json!(s)
@@ -523,6 +575,66 @@ pub(super) async fn annotate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn compare_node_samples(json: bool) {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/D14/revisions.json"
+        )))
+        .unwrap();
+        let mut count = 0;
+        for row in rows {
+            let name = row["name"].as_str().unwrap();
+            if name.ends_with(".json") != json {
+                continue;
+            }
+            let mut data = STANDARD.decode(row["head"].as_str().unwrap()).unwrap();
+            data.resize(data.len() + row["repeat"].as_u64().unwrap() as usize, b'a');
+            data.extend(STANDARD.decode(row["tail"].as_str().unwrap()).unwrap());
+            let path = row["origin"].as_str().unwrap();
+            #[cfg(windows)]
+            let origin = node_path(std::path::Path::new(&format!(r"\\?\{path}")))
+                .to_string_lossy()
+                .into_owned();
+            #[cfg(not(windows))]
+            let origin = path.to_owned();
+            let out = describe(
+                Input {
+                    name: name.into(),
+                    origin,
+                    size: data.len() as u64,
+                    updated: None,
+                    truncated: data.len() > VIEW,
+                    source: Source::Memory(data.into()),
+                    previous: None,
+                    attached: false,
+                },
+                true,
+            );
+            let content = out["content"].as_str().unwrap();
+            assert_eq!(row["units"], content.encode_utf16().count(), "{name}");
+            assert_eq!(row["contentHash"], hash(content), "{name}");
+            for field in [
+                "fileKind",
+                "truncated",
+                "revision",
+                "prefixRevision",
+                "formatted",
+            ] {
+                assert_eq!(row.get(field), out.get(field), "{name} {field}");
+            }
+            count += 1;
+        }
+        assert_eq!(count, if json { 4 } else { 14 });
+    }
+    #[test]
+    fn node_annotation_revisions() {
+        compare_node_samples(false)
+    }
+    #[test]
+    #[ignore = "waiting for shared JSON.stringify from feat/core-rust-canonical"]
+    fn node_json_revisions() {
+        compare_node_samples(true)
+    }
     #[test]
     fn bounded_preview_and_path() {
         let root = std::env::temp_dir().join(format!("core_test_{}", uuid::Uuid::new_v4()));
@@ -530,6 +642,29 @@ mod tests {
         let path = root.join("a.json");
         std::fs::write(&path, r#"{"a":"🦀"}"#).unwrap();
         assert!(local(&root, "../a.json", true).unwrap().is_none());
+        for target in ["./a.json", path.to_str().unwrap()] {
+            let input = local(&root, target, false)
+                .unwrap()
+                .unwrap_or_else(|| panic!("unresolved target {target}"));
+            assert_eq!(
+                input.origin,
+                node_path(&root.canonicalize().unwrap())
+                    .join("a.json")
+                    .to_str()
+                    .unwrap()
+            );
+            assert!(!input.origin.starts_with(r"\\?\"));
+        }
+        #[cfg(unix)]
+        {
+            let outside = root.with_extension("txt");
+            std::fs::write(&outside, "outside").unwrap();
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(local(&root, "link", false).unwrap().is_none());
+            std::fs::remove_file(link).unwrap();
+            std::fs::remove_file(outside).unwrap();
+        }
         let info = describe(local(&root, "a.json", false).unwrap().unwrap(), true);
         assert!(info["revision"].is_string());
         assert_eq!(info["format"], "JSON");
