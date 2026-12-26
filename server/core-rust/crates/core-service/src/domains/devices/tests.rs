@@ -1913,6 +1913,71 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
     isolated(run).await
 }
 
+async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
+    let mut request = format!("ws://{addr}/dcp/v1/connect")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut node, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    node.send(Wire::text(hello().to_string())).await.unwrap();
+    assert_eq!(json_frame(&mut node).await["type"], "bound");
+    node
+}
+
+#[tokio::test]
+async fn delayed_socket_close_leaves_the_replacement_connected() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let pair = tx
+            .pair_device(&owner(), "test", None, "linux", None, &[])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let app = device_app(&store, &ctx, &pair.device_id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(http::serve(
+            listener,
+            http::router(&[ROUTES], app.clone()),
+            stop.clone(),
+        ));
+        let gateway = app.service::<Gateway>().unwrap();
+        let device = &pair.device_id;
+        let mut first = connect_device(addr, &pair.token).await;
+        let old = gateway.connection(device).unwrap().link.socket;
+        let mut second = connect_device(addr, &pair.token).await;
+        let current = gateway.connection(device).unwrap().link.socket;
+        assert_ne!(current, old);
+        assert!(!gateway.close_socket(device, old));
+        assert!(!gateway.close_socket("missing", current));
+        assert!(matches!(receive(&mut first).await, Wire::Close(_)));
+        assert!(gateway.online(device));
+        // Complete a round trip before closing. A server-initiated ping
+        // would leave a client pong queued until the next read.
+        let ping = Bytes::from_static(b"still connected");
+        second.send(Wire::Ping(ping.clone())).await.unwrap();
+        assert_eq!(receive(&mut second).await, Wire::Pong(ping));
+
+        assert!(gateway.close_socket(device, current));
+        assert!(!gateway.close_socket(device, current));
+        assert!(matches!(receive(&mut second).await, Wire::Close(_)));
+        assert!(!gateway.online(device));
+        let mut third = connect_device(addr, &pair.token).await;
+        gateway.close(device);
+        assert!(matches!(receive(&mut third).await, Wire::Close(_)));
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+    isolated(run).await
+}
+
 #[tokio::test]
 async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect() {
     async fn run(db: Database) {
@@ -1936,20 +2001,7 @@ async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect()
             http::router(&[ROUTES], app.clone()),
             stop.clone(),
         ));
-        let connect = async || {
-            let mut request = format!("ws://{addr}/dcp/v1/connect")
-                .into_client_request()
-                .unwrap();
-            request.headers_mut().insert(
-                "authorization",
-                format!("Bearer {}", pair.token).parse().unwrap(),
-            );
-            let (mut node, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-            node.send(Wire::text(hello().to_string())).await.unwrap();
-            assert_eq!(json_frame(&mut node).await["type"], "bound");
-            node
-        };
-        let mut node = connect().await;
+        let mut node = connect_device(addr, &pair.token).await;
         let work = {
             let (app, ctx, f, id) = (app.clone(), ctx.clone(), f.clone(), pair.device_id.clone());
             tokio::spawn(
@@ -1994,7 +2046,7 @@ async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect()
         drop(read);
         // No app.tasks row in this fixture. Reconnect must use the durable
         // cancellation, even after the task has moved to review.
-        let mut reconnected = connect().await;
+        let mut reconnected = connect_device(addr, &pair.token).await;
         let cancel = json!({"type":"cancel","callId":"stalled","argumentHash":cmd["argumentHash"]});
         assert_eq!(json_frame(&mut reconnected).await, cancel);
         assert_eq!(json_frame(&mut reconnected).await["type"], "reconcile");
