@@ -354,10 +354,27 @@ async fn repeated_confirmation_is_idempotent_and_sweep_keeps_live_work_and_unkno
         let run = s(&first["data"], "runId");
         let launch = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
         let reply = json!({"ok":true,"sessionKey":"dev:pi:one"});
-        tx.team_settle(&cipher, &launch, &reply).await.unwrap();
         tx.commit().await.unwrap();
+        let record = launch.registration(&cipher, &reply);
+        store.register_result(&ctx, &fence, &record).await.unwrap();
+        let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
+        // A lost commit acknowledgement must replay the same result without
+        // a second event, even if the JSON keys have been reordered.
+        let reordered = json!({"sessionKey":"dev:pi:one","ok":true});
+        store
+            .register_result(&ctx, &fence, &launch.registration(&cipher, &reordered))
+            .await
+            .unwrap();
+        let different = json!({"ok":true,"sessionKey":"dev:pi:other"});
+        assert_eq!(
+            store
+                .register_result(&ctx, &fence, &launch.registration(&cipher, &different))
+                .await,
+            Err(CoreError::Conflict)
+        );
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.team_settle(&cipher, &launch, &reply).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        assert_eq!(tx.cursor().await.unwrap(), cursor);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM app.cli_team_mail WHERE type='task'"
@@ -381,6 +398,137 @@ async fn repeated_confirmation_is_idempotent_and_sweep_keeps_live_work_and_unkno
         assert_eq!(
             tx.team_cache("old", "send", "b").await.unwrap()["status"],
             "unknown"
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn busy_registration_never_claims_again_and_exhaustion_leaves_sending() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let first = tx
+            .team_call(&start("busy"), &facts(), &cipher)
+            .await
+            .unwrap();
+        let run = s(&first["data"], "runId");
+        let launch = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let reply = json!({"ok":true,"sessionKey":"dev:pi:one"});
+        let record = launch.registration(&cipher, &reply);
+        // Contend on a business row after finish() has run. Each failed
+        // registration must roll back that tentative outbox transition too.
+        let mut blocker = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT id FROM app.cli_team_workers WHERE wid=$1 AND run_id=$2 FOR UPDATE")
+            .bind(db.wid)
+            .bind(run)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &fence, &record).await,
+            Err(CoreError::UnknownEffect)
+        );
+        blocker.rollback().await.unwrap();
+        let counts: (String, i32, i64) = sqlx::query_as(
+            "SELECT state,attempts,(SELECT count(*) FROM app.cli_team_mail)
+            FROM app.outbox WHERE kind=$1",
+        )
+        .bind(TOPIC)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(counts, ("sending".into(), 1, 0));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.cli_team_result_receipts")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            0
+        );
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(
+            tx.team_claim(&cipher, false, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn deferred_and_unknown_replays_do_not_replace_another_attempt_or_block_late_evidence() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.team_call(&start("deferred"), &facts(), &cipher)
+            .await
+            .unwrap();
+        let launch = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.team_settle(
+            &cipher,
+            launch,
+            &json!({"ok":true,"sessionKey":"dev:pi:one"}),
+        )
+        .await
+        .unwrap();
+        let first = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let offline =
+            json!({"ok":false,"notExecuted":true,"retryable":true,"code":"device_offline"});
+        let deferred = first.registration(&cipher, &offline);
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &fence, &deferred)
+                .await
+                .unwrap();
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.team_device_ready("dev").await.unwrap();
+        let second = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &fence, &deferred).await,
+            Err(CoreError::StaleFence)
+        );
+        let unknown = json!({"ok":false,"uncertain":true});
+        let record = second.registration(&cipher, &unknown);
+        store.register_result(&ctx, &fence, &record).await.unwrap();
+        let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
+        store.register_result(&ctx, &fence, &record).await.unwrap();
+        assert_eq!(
+            store.read(&ctx).await.unwrap().cursor().await.unwrap(),
+            cursor
+        );
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let lookup = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+        assert!(lookup.lookup());
+        tx.commit().await.unwrap();
+        let op = &lookup.operation;
+        let late = json!({"ok":true,"key":op["sessionKey"],"requestId":op["id"],
+            "actor":format!("team:{}:worker",s(op,"runId")),"status":"delivered"});
+        let record = lookup.registration(&cipher, &late);
+        for _ in 0..2 {
+            store.register_result(&ctx, &fence, &record).await.unwrap();
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM app.cli_team_mail WHERE id=$1")
+                .bind(s(op, "mailId"))
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            "delivered"
         );
     }
     isolated(scenario).await

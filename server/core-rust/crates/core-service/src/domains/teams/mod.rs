@@ -111,22 +111,24 @@ async fn drain(
         Some(call) => tx.team_claim_call(&cipher, call, paused).await?,
         None => tx.team_claim(&cipher, lookup, paused).await?,
     };
+    if state.shutdown.is_cancelled() {
+        // Drop the uncommitted claim before any device operation can start.
+        return Ok(false);
+    }
     tx.commit().await?;
     let Some(job) = next else { return Ok(false) };
     store.validate(ctx, fence).await?;
     let result = bridge::invoke(state, ctx, fence, &job.operation, job.lookup()).await?;
-    // The shared write retry will wrap just this confirmation transaction.
-    // The claimed attempt and its response must survive a retry unchanged.
-    let mut tx = store.write(ctx, fence).await?;
-    tx.team_settle(&cipher, &job, &result).await?;
-    tx.commit().await?;
+    // Never retry the claim or device call on a lost COMMIT response.
+    let record = job.registration(&cipher, &result);
+    store.register_result(ctx, fence, &record).await?;
     Ok(true)
 }
 pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: TOPIC,
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Drain(Duration::from_secs(12)),
+    stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
     run: |run| {
         Box::pin(async move {
             let sessions = run.state.service::<Teams>()?;

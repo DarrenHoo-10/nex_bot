@@ -1,14 +1,46 @@
 use super::*;
+use crate::events::RequestHash;
+use crate::postgres::registration::{Registration, sealed};
 
 pub struct Work {
     pub operation: V,
     attempt: Option<Attempt>,
     key: EffectKey,
     proof: Option<Uuid>,
+    // A later lookup can supply new evidence for the same unknown attempt.
+    // Retries of one lookup, however, must reuse its observation ID.
+    observation: Uuid,
 }
 impl Work {
     pub fn lookup(&self) -> bool {
         self.attempt.is_none() || self.operation["lookupOnly"] == true
+    }
+
+    pub fn registration<'a>(
+        &'a self,
+        cipher: &'a WorkspaceCipher,
+        result: &'a V,
+    ) -> impl Registration<Output = ()> + 'a {
+        TeamResult {
+            cipher,
+            job: self,
+            result,
+        }
+    }
+}
+
+struct TeamResult<'a> {
+    cipher: &'a WorkspaceCipher,
+    job: &'a Work,
+    result: &'a V,
+}
+
+impl sealed::Sealed for TeamResult<'_> {}
+impl Registration for TeamResult<'_> {
+    type Output = ();
+
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.team_settle(self.cipher, self.job, self.result).await
     }
 }
 // Read-only reconciliation must identify the original operation. Missing
@@ -471,6 +503,7 @@ impl PgWrite {
         }
         Ok(Some(Work {
             operation: op,
+            observation: attempt.as_ref().map_or_else(Uuid::new_v4, |a| a.attempt_id),
             attempt,
             key,
             proof,
@@ -482,23 +515,74 @@ impl PgWrite {
         job: impl std::borrow::Borrow<Work>,
         reply: &V,
     ) -> Result<()> {
+        // Normalize object order before entering the workspace lock. Keep
+        // array order and integer precision in the receipt comparison.
+        let hash = {
+            let mut ordered = reply.clone();
+            ordered.sort_all_objects();
+            RequestHash::of(ordered.to_string().as_bytes())
+        };
         self.lock_workflow().await?;
-        let now = self.team_time().await?;
         let job = job.borrow();
-        // A commit acknowledgement may have been lost. A terminal receipt
-        // for this exact attempt already includes its business mutations.
-        let token = job.attempt.as_ref().map(|a| a.attempt_id).or(job.proof);
-        if one!(
-            self,
-            "SELECT to_jsonb(true) FROM app.outbox
-            WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2
-            AND state IN ('sent','failed')",
-            job.key.as_str(),
-            token
-        ) == true
-        {
-            return Ok(());
+        let token = job
+            .attempt
+            .as_ref()
+            .map(|a| a.attempt_id)
+            .or(job.proof)
+            .ok_or(CoreError::StaleFence)?;
+        // Keep the last receipt even after the envelope is deleted (terminal)
+        // or the attempt ID is cleared (definitely unsent, back to ready).
+        let (state, current, replay, same) =
+            sqlx::query_as::<_, (String, Option<Uuid>, bool, bool)>(
+                "SELECT o.state,o.attempt_id,
+                coalesce(r.attempt_id=$2 AND r.observation_id=$3,false),
+                coalesce(r.result_hash=$4,false)
+             FROM app.outbox o LEFT JOIN app.cli_team_result_receipts r USING(wid,effect_key)
+             WHERE o.wid=app.current_wid() AND o.effect_key=$1 AND o.kind=$5 FOR UPDATE OF o",
+            )
+            .bind(job.key.as_str())
+            .bind(token)
+            .bind(job.observation)
+            .bind(hash.bytes().as_slice())
+            .bind(TOPIC)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            .ok_or(CoreError::StaleFence)?;
+        if current.is_some_and(|id| id != token) {
+            return Err(CoreError::StaleFence);
         }
+        if replay {
+            return if same {
+                Ok(())
+            } else {
+                Err(CoreError::Conflict)
+            };
+        }
+        let expected = if job.attempt.is_some() {
+            "sending"
+        } else {
+            "unknown"
+        };
+        if current != Some(token) || state != expected {
+            return Err(CoreError::StaleFence);
+        }
+        self.team_apply_result(cipher, job, reply).await?;
+        exec!(self,"INSERT INTO app.cli_team_result_receipts(wid,effect_key,attempt_id,observation_id,result_hash)
+            VALUES(app.current_wid(),$1,$2,$3,$4)
+            ON CONFLICT(wid,effect_key) DO UPDATE SET attempt_id=excluded.attempt_id,
+                observation_id=excluded.observation_id,result_hash=excluded.result_hash",
+            job.key.as_str(),token,job.observation,hash.bytes().as_slice());
+        Ok(())
+    }
+
+    async fn team_apply_result(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        job: &Work,
+        reply: &V,
+    ) -> Result<()> {
+        let now = self.team_time().await?;
         let lookup = job.lookup();
         let op = &job.operation;
         let mut evidence = if reply.is_object() {

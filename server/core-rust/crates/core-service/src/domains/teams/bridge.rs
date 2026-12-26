@@ -365,14 +365,50 @@ pub(super) async fn invoke(
     } else {
         90
     };
-    let result = tokio::time::timeout(Duration::from_secs(timeout), future)
-        .await
-        .unwrap_or(Err(CoreError::Timeout));
+    let result = await_device(state, Duration::from_secs(timeout), future).await;
     Ok(response(op, result))
+}
+
+// A normal device call can take 90 seconds. On shutdown leave the final
+// five seconds of the shared drain for register_result, plus scheduling slack.
+// A dropped call is ambiguous and will only be reconciled by receipt.
+async fn await_device(
+    state: &AppState,
+    limit: Duration,
+    call: impl Future<Output = Result<Value>>,
+) -> Result<Value> {
+    let cutoff = async {
+        state.shutdown.cancelled().await;
+        tokio::time::sleep(crate::http::DRAIN_TIMEOUT.saturating_sub(Duration::from_secs(6))).await;
+    };
+    tokio::select! {
+        biased;
+        result=tokio::time::timeout(limit,call)=>result.unwrap_or(Err(CoreError::Timeout)),
+        ()=cutoff=>Err(CoreError::Timeout),
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_allows_a_late_reply_and_reserves_time_to_record_an_unknown() {
+        use tokio::time::{Instant, sleep};
+        let state = AppState::locked(tokio_util::sync::CancellationToken::new());
+        state.shutdown.cancel();
+        let limit = Duration::from_secs(90);
+        let reply = await_device(&state, limit, async {
+            sleep(Duration::from_secs(2)).await;
+            Ok(json!({"ok":true}))
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        let start = Instant::now();
+        let stalled = await_device(&state, limit, std::future::pending()).await;
+        assert_eq!(response(&json!({"op":"send"}), stalled)["uncertain"], true);
+        assert!(start.elapsed() + Duration::from_secs(5) < crate::http::DRAIN_TIMEOUT);
+    }
     #[test]
     fn only_definite_unsent_mail_can_retry() {
         let mail = json!({"op":"send","id":"team-mail:m"});
