@@ -1,5 +1,5 @@
 use super::*;
-impl PgWrite {
+impl<M: Send> PgTx<M> {
     pub(super) async fn group_view(&mut self, r: &Room, joined: i64) -> Result<Value> {
         let wid = self.context().wid();
         let last:Option<(String,String)>=sqlx::query_as("SELECT author,content FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND seq>$3 AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1")
@@ -11,14 +11,19 @@ impl PgWrite {
             .unwrap_or_default();
         r.view(joined, preview, unread)
     }
-    pub(super) async fn group_list(&mut self, port: &Port, a: &Actor<'_>) -> Result<Value> {
+    pub(super) async fn group_list(
+        &mut self,
+        port: &dyn Reader<Self>,
+        a: &Actor<'_>,
+        lock: bool,
+    ) -> Result<Value> {
         let ids:Vec<String>=sqlx::query_scalar("SELECT g.id FROM app.native_groups g WHERE wid=$1 AND ($2::text IS NULL OR EXISTS(
             SELECT FROM app.group_members m WHERE m.wid=g.wid AND m.group_id=g.id AND m.bot_id=$2)) ORDER BY updated_at DESC,id")
             .bind(self.context().wid()).bind(a.bot).fetch_all(self.connection()).await.map_err(db_error)?;
         let mut groups = Vec::new();
         let mut manual = true;
         for id in ids {
-            let room = self.room(port, &id).await?;
+            let room = self.load_room(port, &id, lock).await?;
             let joined = room.access(a, false)?;
             manual &= room.members.is_empty();
             groups.push(self.group_view(&room, joined).await?)
@@ -100,6 +105,8 @@ impl PgWrite {
         }
         Ok(view)
     }
+}
+impl PgWrite {
     pub(super) async fn upload_group(
         &mut self,
         svc: &Services<'_>,
@@ -133,6 +140,8 @@ impl PgWrite {
             .bind(wid).bind(&id).bind(group).bind(session).bind(&file.name).bind(file.size).bind(file.mime).bind(svc.key.encrypt(file.encoded)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         Ok(json!({"id":id,"name":file.name,"size":file.size}))
     }
+}
+impl<M: Send> PgTx<M> {
     pub(super) async fn group_file(
         &mut self,
         svc: &Services<'_>,
@@ -143,7 +152,7 @@ impl PgWrite {
     ) -> Result<Value> {
         let id = text(&input["attachmentId"], 100)?;
         let (name,mime,cipher):(String,String,String)=sqlx::query_as("SELECT f.name,f.mime,f.ciphertext FROM app.group_files f JOIN app.group_messages m
-            ON f.wid=m.wid AND f.group_id=m.group_id AND f.message_id=m.id WHERE f.wid=$1 AND f.group_id=$2 AND f.id=$3 AND m.deleted_at IS NULL AND m.seq>$4 FOR SHARE OF f,m")
+            ON f.wid=m.wid AND f.group_id=m.group_id AND f.message_id=m.id WHERE f.wid=$1 AND f.group_id=$2 AND f.id=$3 AND m.deleted_at IS NULL AND m.seq>$4")
             .bind(self.context().wid()).bind(&r.group).bind(id).bind(joined).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid("群文件不可用"))?;
         let clear = svc.key.decrypt(&cipher)?;
         let data = clear.as_str();

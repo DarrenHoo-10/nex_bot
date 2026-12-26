@@ -67,9 +67,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 struct Adapter {
     boundary: AtomicI64,
     starts: AtomicI64,
+    recovered: AtomicI64,
 }
-impl Runtime<PgWrite> for Adapter {
-    fn bot<'a>(&'a self, _: &'a mut PgWrite, b: &'a str) -> Pending<'a, Bot> {
+impl<M: Send> Reader<PgTx<M>> for Adapter {
+    fn bot<'a>(&'a self, _: &'a mut PgTx<M>, b: &'a str) -> Pending<'a, Bot> {
         Box::pin(async move {
             Ok(Bot {
                 name: b.into(),
@@ -78,8 +79,28 @@ impl Runtime<PgWrite> for Adapter {
             })
         })
     }
-    fn joined<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, i64> {
+    fn joined<'a>(&'a self, _: &'a mut PgTx<M>, _: &'a str, _: &'a str) -> Pending<'a, i64> {
         Box::pin(async move { Ok(self.boundary.load(Ordering::Relaxed)) })
+    }
+}
+impl Runtime<PgWrite> for Adapter {
+    fn pending_answers<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        group: &'a str,
+    ) -> Pending<'a, Vec<PendingAnswer>> {
+        Box::pin(async move {
+            let rows:Vec<(String,String)>=sqlx::query_as("SELECT id,quote_id FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND content='pending answer'").bind(tx.context().wid()).bind(group).fetch_all(tx.connection()).await.map_err(db_error)?;
+            Ok(rows
+                .into_iter()
+                .map(|(answer, message)| PendingAnswer {
+                    id: "dispatch".into(),
+                    bot: "b".into(),
+                    message,
+                    answer,
+                })
+                .collect())
+        })
     }
     fn membership<'a>(
         &'a self,
@@ -101,6 +122,12 @@ impl Runtime<PgWrite> for Adapter {
     fn start<'a>(&'a self, tx: &'a mut PgWrite, work: Delivery<'a>) -> Pending<'a, Admission> {
         Box::pin(async move {
             assert!(!work.content.is_empty());
+            if work.message["content"] == "bad item" {
+                sqlx::query("SELECT 1/0")
+                    .execute(tx.connection())
+                    .await
+                    .map_err(db_error)?;
+            }
             let conversation = work
                 .conversation
                 .map(str::to_owned)
@@ -122,6 +149,9 @@ impl Runtime<PgWrite> for Adapter {
             if op == "cancel" {
                 sqlx::query("UPDATE app.tasks SET status='cancelled',ended_at=5 WHERE wid=$1 AND id=$2 AND ended_at IS NULL").bind(tx.context().wid()).bind(task).execute(tx.connection()).await.map_err(db_error)?;
             } else {
+                if op == "recover" {
+                    self.recovered.fetch_add(1, Ordering::Relaxed);
+                }
                 assert!(matches!(op, "recover" | "resume"))
             }
             Ok(())
@@ -155,7 +185,10 @@ impl Runtime<PgWrite> for Adapter {
         })
     }
     fn public_prose(&self, content: &str) -> String {
-        content.trim().to_owned()
+        content
+            .replace("private-session", "[filtered]")
+            .trim()
+            .to_owned()
     }
     fn mime(&self, b: &[u8]) -> Result<String> {
         if b == b"test" {
@@ -276,6 +309,30 @@ async fn discussion_replay_restart_and_transfer() {
         }
         assert_eq!(p.starts.load(Ordering::Relaxed), 2);
         let summary = complete(&mut tx, &svc, "summary").await;
+        let quote: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(m) FROM app.group_messages m WHERE wid=$1 AND id=$2",
+        )
+        .bind(db.wid)
+        .bind(&summary)
+        .fetch_one(tx.connection())
+        .await
+        .expect("summary");
+        let mut fresh = quote.clone();
+        fresh["quote_id"] = quote["id"].clone();
+        fresh["route"] = json!("discuss");
+        let room = tx.room(&p, id).await.expect("room");
+        let material = tx
+            .group_material(
+                &room,
+                &fresh,
+                room.member("b").expect("lead"),
+                "summary",
+                0,
+                None,
+            )
+            .await
+            .expect("fresh");
+        assert!(!material.contains("上一轮意见："));
         let mut data = json!({"groupId":id,"clientId":"second","discuss":"respond","quoteId":summary,"content":"one more"});
         let second = tx
             .group_command(&svc, "send", &data)
@@ -553,3 +610,6 @@ async fn external_ticket_retirement_and_withdrawal() {
     }
     isolated(scenario).await;
 }
+
+#[path = "review_tests.rs"]
+mod review_tests;

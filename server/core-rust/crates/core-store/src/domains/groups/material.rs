@@ -124,7 +124,7 @@ impl PgWrite {
                 .bind(wid).bind(quote).bind(&r.group).bind(bot.joined).fetch_optional(self.connection()).await.map_err(db_error)?;
             if let Some((author, body, at, prior)) = q {
                 if let Some(prior) = prior {
-                    if discussion && matches!(stage, "respond" | "summary") {
+                    if discussion && (stage=="respond" || (stage=="summary"&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.group_deliveries WHERE wid=$1 AND group_id=$2 AND message_id=$3 AND stage='respond')").bind(wid).bind(&r.group).bind(id).fetch_one(self.connection()).await.map_err(db_error)?)) {
                         let question:Option<String>=sqlx::query_scalar("SELECT content FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND id=$3 AND deleted_at IS NULL AND seq>$4")
                             .bind(wid).bind(&r.group).bind(&prior).bind(bot.joined).fetch_optional(self.connection()).await.map_err(db_error)?;
                         if let Some(question) = question {

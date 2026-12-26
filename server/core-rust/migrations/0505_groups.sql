@@ -155,10 +155,18 @@ CREATE TABLE app.group_cli_sessions (
   group_id text NOT NULL,
   PRIMARY KEY(wid,session_key)
 );
+-- Keep the continuation past busy items and across the recovery → due transition.
+CREATE TABLE app.group_drain (
+  wid uuid PRIMARY KEY REFERENCES control.workspace,
+  cleanup_after text,
+  running_after bigint,
+  queued_after bigint,
+  recovering boolean NOT NULL
+);
 DO $$
 DECLARE t regclass;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['app.group_defaults','app.native_groups','app.group_members','app.group_roots','app.group_messages','app.group_deliveries','app.group_handoffs','app.group_files','app.group_task_origins','app.group_receipts','app.group_projection_cleanup','app.group_conversations','app.group_dispatch_waits','app.group_cli_sessions']::regclass[] LOOP
+  FOREACH t IN ARRAY ARRAY['app.group_drain','app.group_defaults','app.native_groups','app.group_members','app.group_roots','app.group_messages','app.group_deliveries','app.group_handoffs','app.group_files','app.group_task_origins','app.group_receipts','app.group_projection_cleanup','app.group_conversations','app.group_dispatch_waits','app.group_cli_sessions']::regclass[] LOOP
     PERFORM control.protect(t);
     PERFORM control.guard(t);
     EXECUTE format('CREATE TRIGGER groups_state AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION app.state_event()',t);
@@ -169,6 +177,7 @@ CREATE INDEX group_history ON app.group_messages(wid,group_id,seq DESC);
 CREATE INDEX group_root_messages ON app.group_messages(wid,root_id);
 CREATE INDEX group_task_message ON app.group_messages(wid,source_task);
 CREATE INDEX group_returns ON app.group_messages(wid,seq) WHERE return_pending=1;
+CREATE INDEX group_queue_head ON app.group_deliveries(wid,group_id,bot_id,status,legacy_seq) WHERE status IN ('queued','running');
 CREATE INDEX group_pending ON app.group_deliveries(wid,status,legacy_seq);
 CREATE INDEX group_serial ON app.group_deliveries(wid,group_id,bot_id,status);
 CREATE INDEX group_dispatch ON app.group_deliveries(wid,dispatch_id) WHERE dispatch_id IS NOT NULL;
@@ -198,7 +207,8 @@ CREATE FUNCTION app.group_bot_inactive() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF app.importing(NEW.wid) THEN RETURN NULL; END IF;
   UPDATE app.native_groups g SET lead_bot_id=(SELECT m.bot_id FROM app.group_members m JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
-    WHERE m.wid=NEW.wid AND m.group_id=g.id AND b.status='active' ORDER BY (m.external_join>=0),m.position,m.bot_id LIMIT 1),version=version+1
+    LEFT JOIN app.external_bots e ON e.wid=m.wid AND e.bot_id=m.bot_id
+    WHERE m.wid=NEW.wid AND m.group_id=g.id AND b.status='active' ORDER BY (e.bot_id IS NOT NULL OR m.external_join>=0),m.position,m.bot_id LIMIT 1),version=version+1
     WHERE g.wid=NEW.wid AND g.lead_bot_id=NEW.id;
   UPDATE app.group_deliveries SET status='stopped' WHERE wid=NEW.wid AND bot_id=NEW.id AND status IN ('waiting','queued','running');
   RETURN NULL;
