@@ -391,6 +391,10 @@ export async function createPersonalApp(options: AppOptions) {
     }
     json(response, error instanceof IdentityError || error instanceof TodoConflict || error instanceof VaultError ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(error instanceof IdentityError && error.status === 503 ? { code: "identity_unavailable" } : {}), ...(error instanceof VaultError && error.code ? { code: error.code } : {}) });
   }); });
+  // Keep idle HTTP/1.1 connections open longer than reverse-proxy keepalive pools (e.g. nginx 60s)
+  // so reused upstream sockets do not race with Node's default 5s keepAliveTimeout and cause 502s.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
   const revokeClient = async (sessionId: string) => {
     if (identity) return identity.revoke(sessionId); // onSessionLost also unbinds the phone.
