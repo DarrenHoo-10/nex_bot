@@ -288,6 +288,7 @@ impl PgWrite {
         chapter: &Value,
         previous: Option<&str>,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         sqlx::query("UPDATE app.library_reading SET seen_revision=$3, seen_blocks=$4
             WHERE wid=$1 AND chapter_id=$2 AND saved AND seen_revision IS NOT DISTINCT FROM $5 AND seen_revision IS DISTINCT FROM $3")
             .bind(self.context().wid()).bind(string(&chapter["id"])).bind(string(&chapter["revision"]))

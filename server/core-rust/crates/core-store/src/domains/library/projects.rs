@@ -373,8 +373,9 @@ impl PgWrite {
                                     at,
                                 )
                                 .await?;
-                            if let Some(cover) =
-                                history["cover"].as_str().filter(|s| cover_valid(s))
+                            if book_for(inv, key).is_none()
+                                && let Some(cover) =
+                                    history["cover"].as_str().filter(|s| cover_valid(s))
                             {
                                 b.cover = Some(cover.into());
                             }

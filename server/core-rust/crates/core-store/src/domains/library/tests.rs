@@ -855,3 +855,34 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
 
 #[path = "invalidation_tests.rs"]
 mod invalidation_tests;
+
+#[tokio::test]
+async fn retry_takes_workflow_first() {
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()); INSERT INTO app.library_work(wid,kind,ref) VALUES(app.current_wid(),'document','d')").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let ticket=tx.library_ticket("d").await.unwrap().unwrap();
+        tx.library_retry(&ticket,1).await.unwrap();
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted").fetch_one(tx.connection()).await.unwrap();
+        assert!(n>0);
+        tx.lock_workflow().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn mark_seen_takes_workflow_first() {
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()); INSERT INTO app.library_reading(wid,chapter_id,book_id,saved) VALUES(app.current_wid(),'ch','book',true)").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_ack_matter(&json!({"id":"ch","revision":"rev2","blocks":[]}),None).await.unwrap();
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted").fetch_one(tx.connection()).await.unwrap();
+        assert!(n>0);
+        tx.lock_workflow().await.unwrap();
+    }).await;
+}

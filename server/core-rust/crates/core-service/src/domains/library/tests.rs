@@ -1342,7 +1342,8 @@ async fn ten_thousand_page_organizer_write_lock() {
 
 #[tokio::test]
 async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
-    isolated(|db| async move {
+    for historical_cover in ["", "travel"] {
+        isolated(move |db| async move {
         let ctx = trusted(db.wid, "JOB", "/recovery").await;
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -1359,7 +1360,7 @@ async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
         tx.library_lock().await.unwrap();
         let mut source=m.snapshot(&mut tx).await.unwrap();
         source.owner_user_id="different-owner".into();
-        source.merge_history.insert("src".into(),json!({"name":"src","cover":"","documents":["topic"],"aliases":[]}));
+        source.merge_history.insert("src".into(),json!({"name":"src","cover":historical_cover,"documents":["topic"],"aliases":[]}));
         let inv=tx.library_inventory(source,&cipher).await.unwrap();
         assert_eq!(inv.books.len(),2);
         tx.library_memory(&inv,&m,"project-unmerge",&json!({"key":"src"}),10).await.unwrap();
@@ -1373,6 +1374,7 @@ async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
         let other=m.snapshot(&mut tx).await.unwrap();
         assert!(tx.library_inventory(other,&cipher).await.unwrap().books.is_empty());
     }).await;
+    }
 }
 
 #[path = "reconciliation_tests.rs"]

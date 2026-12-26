@@ -206,6 +206,10 @@ pub struct Flight {
     pub errors: Option<String>,
     pub result_hash: String,
     pub groups_done: bool,
+    /// Book ID -> hash of the dispatched merge membership. Only our own
+    /// committed moves may advance the expected source and target hashes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub merge_books: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub merge_after: String,
     pub merge: Option<(String, String, Vec<String>)>,
@@ -285,7 +289,15 @@ impl PageRef {
             id: p.id.clone(),
             version: p.version,
             binding: crate::legacy_digest::hash(
-                &json!([project, p.slug, p.access_level]).to_string(),
+                &json!([
+                    project,
+                    p.slug,
+                    p.access_level,
+                    p.matter
+                        .as_ref()
+                        .map(|m| (&m["open"], &m["ongoing"], &m["updated_at"]))
+                ])
+                .to_string(),
             ),
             numbered,
             loose: false,

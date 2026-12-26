@@ -71,6 +71,12 @@ impl Device {
 }
 
 impl LiveSessions for Device {
+    fn is_current(&self, key: &str, socket: Uuid, generation: Uuid) -> bool {
+        key == "device:pi:s"
+            && socket == self.socket
+            && generation == Uuid::from_u128(self.generation.load(Ordering::SeqCst) as u128)
+    }
+
     fn lookup<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
@@ -193,8 +199,9 @@ impl Executor for Device {
         _: &'a WorkspaceContext,
         _: &'a str,
         _: Uuid,
+        _: Uuid,
         _: &'a Call,
-    ) -> Pending<'a, Option<Value>> {
+    ) -> Pending<'a, sessions::ReceiptStatus> {
         unreachable!()
     }
     fn publish(&self, _: Uuid, _: &str, _: Value) {
@@ -241,7 +248,12 @@ impl Sessions<PgRead, PgWrite> for Device {
     }
 }
 impl stats::Identity for Device {
-    fn owner<'a>(&'a self, _: &'a mut PgRead) -> Pending<'a, Option<stats::Owner>> {
+    fn owner<'a>(
+        &'a self,
+        _: &'a PgStore,
+        _: &'a WorkspaceContext,
+        _: &'a Call,
+    ) -> Pending<'a, Option<stats::Owner>> {
         unreachable!()
     }
 }
@@ -413,7 +425,10 @@ async fn dcp_card_refusal_timeout_generation_and_page_recheck() {
         let reply = device.send(&state, &ctx, &del).await;
         assert_eq!(reply["data"]["deleted"], true, "{reply}");
         assert_eq!(device.memory.0.lock().unwrap().len(), 1);
-        assert_eq!(device.send(&state, &ctx, &del).await["ok"], false);
+        let replay = device.send(&state, &ctx, &del).await;
+        assert_eq!(replay["ok"], true);
+        assert_eq!(replay["text"], "已完成");
+        assert!(replay.get("data").is_none());
         assert_eq!(device.cards.load(Ordering::SeqCst), 5);
         assert_eq!(counts(&db).await, (4, 4, 1, 1));
     })
@@ -442,4 +457,55 @@ async fn dcp_book_snapshot_and_trusted_job() {
         assert_eq!(device.cards.load(Ordering::SeqCst), 2);
     })
     .await;
+}
+
+#[tokio::test]
+async fn replay_delete_after_lost_response() {
+    isolated(|db| async move {
+        let (device, state, ctx) = setup(&db).await;
+        assert_eq!(device.send(&state, &ctx, &book()).await["ok"], true);
+        let del = frame("delete", "deleted-once", json!({"book":"demo"}));
+        device.decide(Decision::Allow);
+        let first = device.send(&state, &ctx, &del).await;
+        assert_eq!(first["data"]["deleted"], true);
+        let mut repeat = del.clone();
+        repeat["callId"] = json!("second-call");
+        let again = device
+            .send(&device.app(device.store.clone()), &ctx, &repeat)
+            .await;
+        assert_eq!(again["ok"], true);
+        assert_eq!(again["text"], "已完成");
+        assert!(again.get("data").is_none());
+        assert_eq!(device.cards.load(Ordering::SeqCst), 1);
+        assert_eq!(counts(&db).await, (2, 2, 0, 0));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn generation_changed_during_approved_write_queue() {
+    isolated(|db|async move{
+        let (device,state,ctx)=setup(&db).await;
+        assert_eq!(device.send(&state,&ctx,&book()).await["ok"],true);
+        let del=frame("delete","blocked-approved",json!({"book":"demo"}));
+        device.decide(Decision::Allow);
+        let fence=ctx.claim(&device.store,&call()).await.unwrap();
+        let mut blocker=device.store.write(&ctx,&fence).await.unwrap();
+        blocker.lock_workflow().await.unwrap();
+        let change=async {
+            let mut seen=false;
+            for _ in 0..120{
+                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND locktype='advisory' AND NOT granted)").fetch_one(&db.admin).await.unwrap();
+                if waiting && device.cards.load(Ordering::SeqCst)==1 {seen=true;break}
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(seen,"did not observe a queued approved request");
+            device.generation.fetch_add(1,Ordering::SeqCst);
+            blocker.commit().await.unwrap();
+        };
+        let (answer,_)=tokio::join!(device.send(&state,&ctx,&del),change);
+        assert_eq!(answer["ok"],false);
+        let state=counts(&db).await;
+        assert_eq!(state,(1,1,0,1));
+    }).await;
 }

@@ -256,6 +256,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn library_retry(&mut self, t: &Ticket, now: i64) -> Result<()> {
+        self.lock_workflow().await?;
         sqlx::query("UPDATE app.library_work SET failures=failures+1,due_at=$5+least(3600000,1000*(1::bigint<<least(12,failures)::int)) WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$6 AND embedding IS NULL AND due_at<>9223372036854775807").bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(now).bind(t.step).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
