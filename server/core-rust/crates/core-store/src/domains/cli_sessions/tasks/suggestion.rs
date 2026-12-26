@@ -10,8 +10,12 @@ impl<M> PgTx<M> {
             .await?
             .pop()
             .ok_or(CoreError::NotFound)?;
-        let rows:Vec<String>=sqlx::query_scalar("SELECT body FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 24")
+        let mut rows:Vec<String>=sqlx::query_scalar("SELECT body FROM app.cli_agent_conversation WHERE wid=app.current_wid() AND session_key=$1 ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 24")
             .bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
+        if rows.is_empty() {
+            rows=sqlx::query_scalar("SELECT body FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 24")
+            .bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
+        }
         let items = rows
             .into_iter()
             .rev()
@@ -34,6 +38,21 @@ impl<M> PgTx<M> {
     }
 }
 impl PgWrite {
+    pub async fn cli_pin_suggestion(
+        &mut self,
+        t: &Task,
+        turn: &str,
+        c: &WorkspaceCipher,
+    ) -> Result<()> {
+        let mut input = t.input.clone();
+        input["sourceTurnId"] = json!(turn);
+        let changed=sqlx::query("UPDATE app.cli_tasks SET input=$3 WHERE wid=app.current_wid() AND kind='next_step' AND source_key=$1 AND session_key=$2 AND state='running' AND attempts=$4")
+            .bind(&t.source).bind(&t.key).bind(c.encrypt_json(&input)?).bind(t.attempt).execute(self.connection()).await.map_err(db_error)?;
+        if changed.rows_affected() != 1 {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
     pub async fn cli_accept_native(
         &mut self,
         key: &str,

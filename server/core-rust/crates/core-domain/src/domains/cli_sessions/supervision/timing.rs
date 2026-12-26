@@ -1,5 +1,5 @@
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use chrono_tz::{Asia::Shanghai, Tz};
+use crate::{domains::cli_sessions::REPORTING_ZONE, zone::Zone};
+use chrono::{DateTime, NaiveDateTime, Timelike};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -29,7 +29,9 @@ pub fn reset_time(text: &str, at: i64) -> Option<i64> {
             return Some(time.timestamp_millis())
         }
         if let Ok(time)=NaiveDateTime::parse_from_str(&s,"%Y-%m-%dT%H:%M:%S%.f"){
-            return Some(Shanghai.from_local_datetime(&time).earliest()?.timestamp_millis())
+            let day=time.date().to_string().parse().ok()?;
+            let minute=REPORTING_ZONE.at(day,&time.format("%H:%M").to_string()).ok()?;
+            return minute.checked_add(i64::from(time.second())*1000 + i64::from(time.nanosecond()/1_000_000))
         }
     }
     let relative=matcher!(r"(?i)\b(?:in|after)\b\s*(?:([0-9]+)\s*(?:hours?|hrs?|h)\b)?\s*(?:and\s*)?(?:([0-9]+)\s*(?:minutes?|mins?|m)\b)?")
@@ -47,7 +49,9 @@ pub fn reset_time(text: &str, at: i64) -> Option<i64> {
     }
     let m=matcher!(r"(?i)(?:reset|resets|resetting|重置|恢复)[^0-9]{0,20}?([0-9]{1,2})(?::([0-9]{2}))?\s*(am|pm)?(?:\s*\(([A-Za-z_+-]+(?:/[A-Za-z_+-]+)*)\))?").captures(text)?;
     let mut hour = m[1].parse::<u32>().ok()?;
-    let minute = m.get(2).map_or(Some(0), |s| s.as_str().parse().ok())?;
+    let minute = m
+        .get(2)
+        .map_or(Some(0), |s| s.as_str().parse::<u32>().ok())?;
     if let Some(meridiem) = m.get(3) {
         if !(1..=12).contains(&hour) {
             return None;
@@ -61,22 +65,17 @@ pub fn reset_time(text: &str, at: i64) -> Option<i64> {
     } else {
         m.get(2)?;
     }
-    let zone = m
-        .get(4)
-        .map_or(Some(Shanghai), |s| s.as_str().parse::<Tz>().ok())?;
-    let today = DateTime::<Utc>::from_timestamp_millis(at)?
-        .with_timezone(&zone)
-        .date_naive();
-    for date in [today, today.succ_opt()?] {
-        let t = zone
-            .from_local_datetime(&date.and_hms_opt(hour, minute, 0)?)
-            .earliest()?
-            .timestamp_millis();
-        if t > at {
-            return Some(t);
-        }
+    let explicit = m.get(4).map(|s| Zone::parse(s.as_str())).transpose().ok()?;
+    let zone = explicit.as_ref().unwrap_or(&REPORTING_ZONE);
+    let day = zone.local_date(at).ok()?;
+    let clock = format!("{hour:02}:{minute:02}");
+    // The supervisor follows the device's wall-clock reset algorithm, which
+    // deliberately differs from recurring jobs on a skipped wall minute.
+    let first = zone.at(day, &clock).ok()?;
+    if first > at {
+        return Some(first);
     }
-    None
+    zone.at(day.tomorrow().ok()?, &clock).ok()
 }
 
 pub fn wait_ms(text: &str) -> Option<i64> {
@@ -118,6 +117,33 @@ pub fn wake_delay(check: i64, chain: u32) -> i64 {
 mod tests {
     use super::*;
     use serde_json::Value;
+    #[test]
+    fn wall_reset_uses_local_dates_across_gaps_and_folds() {
+        assert_eq!(
+            reset_time("恢复 02:30 (Europe/Berlin)", 1792886400000),
+            Some(1792891800000)
+        );
+        assert_eq!(
+            reset_time("恢复 00:10 (Asia/Shanghai)", 646844999999),
+            Some(646845000000)
+        );
+    }
+    #[test]
+    fn named_reset_calendar_handles_skipped_and_repeated_minutes() {
+        assert_eq!(
+            reset_time("resets 02:30 (America/New_York)", 1772949600000),
+            Some(1772951400000)
+        );
+        let fold = "resets 01:30 (America/New_York)";
+        assert_eq!(reset_time(fold, 1793510999999), Some(1793511000000));
+        assert_eq!(reset_time(fold, 1793511000000), Some(1793601000000));
+        assert_eq!(reset_time("恢复 14:05 (Invalid/Zone)", 0), None);
+        assert_eq!(reset_time("恢复 24:00", 0), None);
+        assert_eq!(
+            reset_time("恢复 2026-01-01 14:00:30.123", 0),
+            Some(1767247230123)
+        );
+    }
     #[test]
     fn node_classification_and_reset_time() {
         let fixture: Value = serde_json::from_str(include_str!(

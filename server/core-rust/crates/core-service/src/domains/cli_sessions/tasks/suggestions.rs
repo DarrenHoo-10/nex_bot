@@ -1,23 +1,5 @@
 use super::*;
-use models::{canonical, normalize};
-
-fn latest<'a>(session: &'a Value, items: &'a [Value]) -> Option<&'a str> {
-    let ledger = &session["ledger"];
-    let newest = items.iter().rev().find_map(|item| {
-        let id = item["turnId"].as_str().or_else(|| {
-            (item["kind"] == "turn")
-                .then(|| item["id"].as_str())
-                .flatten()
-        })?;
-        Some((canonical(id)?, item["ts"].as_i64().unwrap_or(0)))
-    });
-    if let Some((id, at)) = newest
-        && at >= ledger["at"].as_i64().unwrap_or(0)
-    {
-        return Some(id);
-    }
-    ledger["id"].as_str().and_then(canonical)
-}
+use models::normalize;
 
 impl Hub {
     fn watched(&self, key: &str) -> Result<bool> {
@@ -36,24 +18,48 @@ impl Hub {
         if !self.current(device, socket) {
             return Err(CoreError::Forbidden);
         }
-        let Some(turn) = v["sourceTurnId"].as_str().and_then(canonical) else {
+        let Some(turn) = v["sourceTurnId"].as_str().and_then(canonical_turn) else {
             return Ok(());
         };
         let text = normalize(v["text"].as_str().ok_or(CoreError::Invalid)?);
-        let mut tx = self.write(&self.0.job, &self.call()).await?;
-        tx.lock_workflow().await?;
-        tx.cli_connected(device, socket).await?;
+        let mut tx = self.0.store.read(&self.0.job).await?;
         if tx.cli_settings("next-step/settings").await?["enabled"] != true {
             return Ok(());
         }
         let (session, items) = tx.cli_next_context(key, &self.0.cipher).await?;
-        if latest(&session, &items) != Some(turn) {
+        if latest_turn(&session, &items) != Some(turn) {
             return Ok(());
         }
-        tx.cli_accept_native(key, turn, &text, &self.0.cipher)
-            .await?;
-        tx.commit().await?;
-        if self.watched(key)? && self.current(device, socket) && session["state"] == "idle" {
+        drop(tx);
+        let job = &self.0.job;
+        let fence = job.claim(&self.0.store, &self.call()).await?;
+        let publish = match self
+            .register_cli_result(
+                job,
+                &fence,
+                Completion::Native {
+                    device,
+                    socket,
+                    key,
+                    turn,
+                    text: &text,
+                },
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(CoreError::Conflict | CoreError::InputMismatch) => false,
+            Err(e) => return Err(e),
+        };
+        if publish
+            && self.watched(key)?
+            && self.current(device, socket)
+            && self
+                .links()?
+                .get(device)
+                .and_then(|l| l.sessions.get(key))
+                .is_some_and(|s| s["state"] == "idle")
+        {
             self.emit(json!({"type":"suggestion","key":key,"source":"native","text":text,"sourceTurnId":turn}))
         }
         Ok(())
@@ -76,7 +82,7 @@ impl Hub {
             return Ok(None);
         }
         let (session, items) = tx.cli_next_context(&t.key, &self.0.cipher).await?;
-        let Some(turn) = latest(&session, &items) else {
+        let Some(turn) = latest_turn(&session, &items) else {
             return Ok(None);
         };
         if tx.cli_native(&t.key, turn).await?
@@ -105,7 +111,7 @@ impl Hub {
         call: &Call,
     ) -> Result<Value> {
         let port = self.assistance()?;
-        let mut turn = None;
+        let mut turn = t.input["sourceTurnId"].as_str().map(str::to_owned);
         let reply = if t.reconcile {
             port.receipt(ctx, &t.kind, &t.source, call).await?
         } else {
@@ -131,8 +137,12 @@ impl Hub {
                 .await?
             {
                 Booking::Existing => return Err(CoreError::UnknownEffect),
+                Booking::NoBot => return Ok(json!({"skipped":true})),
                 Booking::Exhausted => return Ok(json!({"budgetSpent":true})),
                 Booking::Reserved => {
+                    if let Some(id) = turn.as_deref() {
+                        tx.cli_pin_suggestion(t, id, &self.0.cipher).await?;
+                    }
                     tx.commit().await?;
                 }
             }
@@ -151,7 +161,12 @@ impl Hub {
         Ok(parsed)
     }
 
-    pub(super) async fn next_allowed(&self, tx: &mut PgWrite, t: &Task, v: &Value) -> Result<bool> {
+    pub(super) async fn next_allowed(
+        &self,
+        tx: &mut core_store::postgres::PgRead,
+        t: &Task,
+        v: &Value,
+    ) -> Result<bool> {
         let Some(turn) = v["sourceTurnId"].as_str() else {
             return Ok(false);
         };
@@ -162,7 +177,7 @@ impl Hub {
             return Ok(false);
         }
         let (session, items) = tx.cli_next_context(&t.key, &self.0.cipher).await?;
-        Ok(latest(&session, &items) == Some(turn)
+        Ok(latest_turn(&session, &items) == Some(turn)
             && session["state"] == "idle"
             && tx
                 .cli_eligible(

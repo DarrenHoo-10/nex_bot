@@ -2,10 +2,13 @@ use super::*;
 use core_domain::legacy_digest::hash;
 
 mod mobile;
+mod registration;
+pub use registration::{CliResult, Completion};
 mod suggestion;
 mod summary;
 mod supervise;
 mod translation;
+pub use translation::TranslationPart;
 mod usage;
 pub use usage::{Booking, day_start};
 
@@ -57,6 +60,11 @@ impl<M> PgTx<M> {
  WHERE s.wid=app.current_wid() AND s.key=$1 AND s.state='idle' AND a.turn_device_ended_at=$2
  AND coalesce(s.live_in,'') NOT IN ('terminal','desktop')
  AND NOT EXISTS(SELECT FROM app.cli_agent_requests WHERE wid=s.wid AND session_key=s.key AND status='pending')
+ AND NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=s.wid AND t.session_key=s.key)
+ AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_board_changes g ON g.wid=w.wid AND g.workbench_id=w.id
+    WHERE w.wid=s.wid AND w.session_key=s.key)
+ AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_agent_outbox q ON q.wid=w.wid AND q.workbench_id=w.id
+    WHERE w.wid=s.wid AND w.session_key=s.key AND q.status IN ('pending','claimed','uncertain'))
  AND NOT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE wid=s.wid AND session_key=s.key AND paused=1)
  AND NOT EXISTS(SELECT FROM app.cli_agent_workbench WHERE wid=s.wid AND session_key=s.key AND (archived=1 OR deleted_at IS NOT NULL OR pending_handoff_json IS NOT NULL)))")
  .bind(key).bind(ended).fetch_one(self.connection()).await.map_err(db_error)
@@ -168,7 +176,8 @@ impl PgWrite {
         self.plan_supervision(key, v, c).await
     }
     pub async fn cli_restore_actions(&mut self, c: &WorkspaceCipher) -> Result<bool> {
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',a.id,'key',a.session_key,'endedAt',a.ended_at,'turn',a.turn,'due',a.due_at,'kind',a.kind) FROM app.cli_agent_supervision_actions a
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',a.id,'key',a.session_key,'endedAt',a.ended_at,'turn',a.turn,'due',a.due_at,'kind',a.kind,'error',e.turn_error,'reason',e.turn_reason) FROM app.cli_agent_supervision_actions a
+ LEFT JOIN app.cli_session_attention e ON e.wid=a.wid AND e.session_key=a.session_key AND e.turn_device_ended_at=a.ended_at
  JOIN app.cli_agent_sessions s ON s.wid=a.wid AND s.key=a.session_key WHERE a.wid=app.current_wid() AND a.status='pending'
  AND NOT EXISTS(SELECT FROM app.cli_tasks t WHERE t.wid=a.wid AND t.kind='supervision' AND t.source_key=a.id)
  ORDER BY a.due_at,a.legacy_seq LIMIT 64").fetch_all(self.connection()).await.map_err(db_error)?;
@@ -223,6 +232,9 @@ impl PgWrite {
         c: &WorkspaceCipher,
     ) -> Result<()> {
         let now = now_ms();
+        if t.attempt < 1 {
+            return Err(CoreError::Conflict);
+        }
         let state = match result {
             Ok(_) => "done",
             Err(CoreError::UnknownEffect | CoreError::Timeout | CoreError::Busy) => "unknown",
@@ -233,10 +245,13 @@ impl PgWrite {
             .ok()
             .map(|v| c.encrypt_json(v))
             .transpose()?;
-        let n=sqlx::query("UPDATE app.cli_tasks SET state=$3,result=$4,updated_at=$5,due_at=CASE WHEN $6::bigint>=10 THEN 9223372036854775807 ELSE $5::bigint+least(3600000,30000*(1::bigint<<least(7,$6::int-1))) END WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2 AND state='running' AND attempts=$6::bigint")
- .bind(&t.kind).bind(&t.source).bind(state).bind(body).bind(now).bind(t.attempt).execute(self.connection()).await.map_err(db_error)?;
+        let n=sqlx::query("UPDATE app.cli_tasks SET state=$3,result=$4,updated_at=$5,due_at=CASE WHEN $6::bigint>=10 THEN 9223372036854775807 ELSE $5::bigint+least(3600000,30000*(1::bigint<<least(7,$6::int-1))) END WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2 AND state='running' AND attempts=$6::bigint AND session_key=$7")
+ .bind(&t.kind).bind(&t.source).bind(state).bind(body).bind(now).bind(t.attempt).bind(&t.key).execute(self.connection()).await.map_err(db_error)?;
         if n.rows_affected() == 0 {
             return Err(CoreError::Conflict);
+        }
+        if t.kind == "summary" && result.as_ref().is_ok_and(|v| v["skipped"] == true) {
+            return Ok(());
         }
         self.settle(t, result).await?;
         if t.kind == "summary" && state != "unknown" {

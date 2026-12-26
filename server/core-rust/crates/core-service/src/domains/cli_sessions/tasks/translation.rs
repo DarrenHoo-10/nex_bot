@@ -66,32 +66,106 @@ impl Hub {
     }
     async fn translation_call(
         &self,
-        ctx: &WorkspaceContext,
+        (ctx, fence): (&WorkspaceContext, &WriteFence),
         t: &Task,
         call: &Call,
         stage: &str,
         input: Value,
+        mask: Option<&parts::Mask>,
     ) -> Result<Value> {
         self.still_current(ctx, t, call).await?;
         let port = self.assistance()?;
-        let generation = t.input["generation"].as_str().unwrap_or("initial");
-        let source = format!("{}:{generation}:{stage}", t.source);
-        if t.reconcile {
-            return port.receipt(ctx, "translation", &source, call).await;
-        }
-        let child = Task {
-            kind: "translation".into(),
-            key: t.key.clone(),
-            source,
-            input,
-            attempt: t.attempt,
-            reconcile: false,
+        let candidates = input["parts"].as_array().map_or(0, Vec::len);
+        let key = hash(&core_domain::legacy_digest::canonical(&json!([
+            t.input["itemId"],
+            t.input["source"],
+            t.input["settings"],
+            stage,
+            input
+        ])));
+        let mut tx = self.write(ctx, call).await?;
+        let part = tx.cli_translation_part(t, &key, &self.0.cipher).await;
+        let (source, lookup) = match part {
+            Ok(TranslationPart::Done(v)) => return Ok(v),
+            Ok(TranslationPart::Lookup(id)) => (id, true),
+            Ok(TranslationPart::Send(id)) => (id, false),
+            Err(CoreError::NotFound) if t.reconcile && t.input["generation"].is_string() => {
+                // Running task imported from before per-part reservations.
+                drop(tx);
+                let generation = string(&t.input, "generation")?;
+                return port
+                    .receipt(
+                        ctx,
+                        "translation",
+                        &format!("{}:{generation}:{stage}", t.source),
+                        call,
+                    )
+                    .await;
+            }
+            Err(e) => return Err(e),
         };
-        port.perform(ctx, &child, call).await
+        call.check()?;
+        tx.commit().await?;
+        let result = if lookup {
+            port.receipt(ctx, "translation", &source, call).await
+        } else {
+            let child = Task {
+                kind: "translation".into(),
+                key: t.key.clone(),
+                source: source.clone(),
+                input,
+                attempt: t.attempt,
+                reconcile: false,
+            };
+            port.perform(ctx, &child, call).await
+        };
+        let settled = match &result {
+            Ok(v)
+                if stage == "judge"
+                    && (selection(v, candidates).is_none()
+                        || v["confidence"]
+                            .as_f64()
+                            .is_none_or(|n| !(0.0..=1.0).contains(&n))) =>
+            {
+                None
+            }
+            Ok(v)
+                if mask.is_some_and(|m| {
+                    v["text"]
+                        .as_str()
+                        .is_none_or(|text| m.restore(text).is_err())
+                }) =>
+            {
+                None
+            }
+            Ok(v) => Some(v),
+            Err(CoreError::NotFound) if lookup => return Err(CoreError::NotFound),
+            Err(
+                CoreError::Invalid
+                | CoreError::Forbidden
+                | CoreError::MissingService
+                | CoreError::NotFound,
+            ) => None,
+            Err(_) => return Err(CoreError::UnknownEffect),
+        };
+        self.register_cli_result(
+            ctx,
+            fence,
+            Completion::Part {
+                task: t,
+                key: &key,
+                request: &source,
+                response: &result,
+                accepted: settled.is_some(),
+            },
+        )
+        .await?;
+        result
     }
     pub(super) async fn translate(
         &self,
         ctx: &WorkspaceContext,
+        fence: &WriteFence,
         t: &Task,
         call: &Call,
     ) -> Result<Value> {
@@ -133,7 +207,11 @@ impl Hub {
                         .iter()
                         .map(|&i| &parts[i].prose)
                         .collect::<Vec<_>>();
-                    let answer=self.translation_call(ctx,t,call,"judge",json!({"purpose":"agentTranslation","parts":texts,"han":parts::han(&parts)})).await;
+                    let answer=self.translation_call((ctx,fence),t,call,"judge",json!({"purpose":"agentTranslation","parts":texts,"han":parts::han(&parts)}),None).await;
+                    if t.reconcile && answer.is_err() || matches!(answer, Err(CoreError::NotFound))
+                    {
+                        return answer;
+                    }
                     if let Ok(v) = answer {
                         if let Some(list) = selection(&v, candidates.len())
                             && let Some(n) =
@@ -160,13 +238,18 @@ impl Hub {
                 }
                 record = tag(&digest, &selected, confidence, retry);
                 self.still_current(ctx, t, call).await?;
-                let mut tx = self.write(ctx, call).await?;
-                tx.lock_workflow().await?;
-                if tx.cli_source(&t.key, item, &self.0.cipher).await?["text"] != source {
-                    return Err(CoreError::Conflict);
+                if confidence.is_some() {
+                    self.register_cli_result(ctx, fence, Completion::Verdict(t, &record))
+                        .await?;
+                } else {
+                    let mut tx = self.write(ctx, call).await?;
+                    tx.lock_workflow().await?;
+                    if tx.cli_source(&t.key, item, &self.0.cipher).await?["text"] != source {
+                        return Err(CoreError::Conflict);
+                    }
+                    tx.cli_save_verdict(&t.key, item, &record).await?;
+                    tx.commit().await?;
                 }
-                tx.cli_save_verdict(&t.key, item, &record).await?;
-                tx.commit().await?;
                 selected
             }
         };
@@ -186,7 +269,6 @@ impl Hub {
             .await?
             .cli_cached_translation(&t.key, item, &cache, &self.0.cipher)
             .await?
-            && (!manual || !v.is_null())
         {
             record["translation"] = v;
             return Ok(record);
@@ -211,7 +293,7 @@ impl Hub {
                 .map(|i| candidates[*i])
                 .collect::<Vec<_>>();
             let mask = parts::Mask::new(ids.iter().map(|&i| parts[i].text.clone()));
-            let v=self.translation_call(ctx,t,call,&format!("part-{start}"),json!({"purpose":"translate","selection":model["selection"],"instruction":PROMPT,"content":format!("<source>\n{}\n</source>",mask.text),"maxOutput":4096})).await?;
+            let v=self.translation_call((ctx,fence),t,call,&format!("part-{start}"),json!({"purpose":"translate","selection":model["selection"],"instruction":PROMPT,"content":format!("<source>\n{}\n</source>",mask.text),"maxOutput":4096}),Some(&mask)).await?;
             let translated = mask.restore(string(&v, "text")?)?;
             for (index, text) in ids.into_iter().zip(translated) {
                 parts[index].text = text
@@ -223,9 +305,7 @@ impl Hub {
         if text != source {
             record["translation"] = json!(text)
         }
-        if !manual || record["translation"].is_string() {
-            record["_cache"] = json!(cache)
-        }
+        record["_cache"] = json!(cache);
         Ok(record)
     }
 }

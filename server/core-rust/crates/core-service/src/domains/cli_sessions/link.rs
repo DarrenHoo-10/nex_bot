@@ -163,6 +163,7 @@ impl Hub {
         let job = &self.0.job;
         retry_busy!(async {
             let mut tx = self.write(job, &self.call()).await?;
+            tx.lock_workflow().await?;
             tx.cli_link(d, socket).await?;
             if !self.current(d, socket) {
                 return Ok(());
@@ -280,9 +281,7 @@ impl Hub {
                 }
                 let mut tx = self.write(job, &self.call()).await?;
                 let team = self.0.teams.get().filter(|_| v["full"] == true);
-                if team.is_some() {
-                    tx.lock_workflow().await?;
-                }
+                tx.lock_workflow().await?;
                 tx.cli_connected(d, socket).await?;
                 let removes = tx.cli_directory(d, v).await?;
                 let accepted = tx.cli_visible_upserts(d, v).await?;
@@ -300,6 +299,9 @@ impl Hub {
                             tx.cli_hold_request(&key, &id, false).await?;
                         }
                     }
+                }
+                if !self.current(d, socket) {
+                    return Ok(());
                 }
                 tx.commit().await?;
                 if self.current(d, socket) {
@@ -360,6 +362,9 @@ impl Hub {
                     let mut tx = self.write(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     tx.cli_missing(d, &p.missing).await?;
+                    if !self.current(d, socket) {
+                        return Ok(());
+                    }
                     tx.commit().await?;
                     match p.advance {
                         Advance::Next => {
@@ -409,6 +414,9 @@ impl Hub {
                         },
                     )
                     .await?;
+                if !self.current(d, socket) {
+                    return Ok(());
+                }
                 round.reply(string(v, "opId")?, valid);
                 if !changed && key.is_none() {
                     // A retry after an ambiguous COMMIT can still wake waiters.
@@ -516,7 +524,7 @@ impl Hub {
                         },
                     )
                     .await?;
-                if origin == observation {
+                if origin == observation && self.current(d, socket) {
                     self.emit(
                         json!({"type":"request.resolved","key":key,"id":v["id"],"by":v["by"]}),
                     );
@@ -616,6 +624,9 @@ impl Hub {
         tx.cli_connected(d, socket).await?;
         if v["type"] == "cli.turns" {
             tx.cli_event(key, v, &self.0.cipher, "", "").await?;
+            if !self.current(d, socket) {
+                return Ok(());
+            }
             tx.commit().await?;
             return Ok(());
         }
@@ -645,6 +656,9 @@ impl Hub {
                     tx.cli_hold_request(key, string(v, "id")?, true).await?;
                 }
             }
+            if !self.current(d, socket) {
+                return Ok(());
+            }
             tx.commit().await?;
             if created.is_some() && !held && self.current(d, socket) {
                 let requests = self
@@ -669,6 +683,9 @@ impl Hub {
         if v["type"] == "cli.turn" {
             self.0.ext.turn(&mut tx, key, v).await?;
             tx.cli_plan_turn(key, v, &self.0.cipher).await?;
+        }
+        if !self.current(d, socket) {
+            return Ok(());
         }
         tx.commit().await?;
         Ok(())

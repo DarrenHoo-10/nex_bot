@@ -99,6 +99,12 @@ async fn scenario(db: Database) {
             .as_deref(),
         Some("1")
     );
+    sqlx::query("DELETE FROM app.cli_history_images WHERE wid=app.current_wid() AND id=$1")
+        .bind(&first[1].2)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+    assert!(tx.cli_image("1").await.is_ok());
     assert!(tx.cli_clean_images().await.unwrap());
     assert!(tx.cli_image("1").await.is_ok());
     let remaining: i64 = sqlx::query_scalar(

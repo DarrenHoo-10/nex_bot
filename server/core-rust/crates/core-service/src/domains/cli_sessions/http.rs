@@ -314,7 +314,7 @@ impl Hub {
                     .ok_or(CoreError::Invalid)
             })
             .transpose()?;
-        let page = read().await?.cli_page(key, before, compact, c).await?;
+        let mut page = read().await?.cli_page(key, before, compact, c).await?;
         if epoch.is_some_and(|v| page["epoch"].is_number() && page["epoch"] != v) {
             return Err(CoreError::NotFound);
         }
@@ -416,6 +416,7 @@ impl Hub {
                 CliErrorCode::Unknown
             }));
         }
+        self.resolve_page_images(ctx, key, &mut page).await?;
         Ok(page)
     }
     pub(super) async fn change(
@@ -722,20 +723,8 @@ impl Hub {
             }
             _ => {
                 let mut tx = self.write(ctx, call).await?;
+                tx.lock_workflow().await?;
                 let v = tx.cli_mark(path, &b).await?;
-                if path == "seen" {
-                    let source = match b.get("source") {
-                        Some(v) => v.as_str().ok_or(CoreError::Invalid)?,
-                        None => "explicit",
-                    };
-                    if !matches!(source, "desktop-auto" | "mobile" | "explicit")
-                        || b["all"] == true && source != "explicit"
-                    {
-                        return Err(CoreError::Invalid);
-                    }
-                    tx.cli_mobile_seen(b["key"].as_str(), source == "desktop-auto")
-                        .await?;
-                }
                 tx.commit().await?;
                 if path == "seen" {
                     self.emit(self.0.store.read(ctx).await?.cli_attention().await?);

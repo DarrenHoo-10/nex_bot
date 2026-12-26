@@ -355,6 +355,7 @@ impl Hub {
                 // Once admitted, only the receipt or reconciliation can settle it.
                 retry_busy!(async {
                     let mut tx = h.write(&h.0.job, &h.call()).await?;
+                    tx.lock_workflow().await?;
                     tx.cli_unsent(&id, socket, &h.0.cipher).await?;
                     tx.commit().await
                 })?;
@@ -457,6 +458,7 @@ impl Hub {
         }
         let timeout = timeout_ms(op);
         let mut tx = self.write(ctx, call).await?;
+        tx.lock_workflow().await?;
         if matches!(op, "send" | "steer")
             && matches!(ctx.principal(), Principal::Job(_))
             && tx.cli_paused().await?
@@ -612,14 +614,17 @@ impl Hub {
         if let Some(fields) = body.as_object_mut() {
             fields.remove("recoverTerminal");
             if human {
-                fields.remove("actor");
+                fields.insert("actor".into(), json!("user"));
                 fields.remove("noQueueFallback");
+            } else if !fields.contains_key("actor") {
+                fields.insert("actor".into(), json!("core"));
             }
         }
         if let Some(id) = recovery {
             body["recoverTerminal"] = id
         }
         let mut tx = self.write(ctx, call).await?;
+        tx.lock_workflow().await?;
         if !human && tx.cli_paused().await? {
             return Err(err(CliErrorCode::Paused));
         }
@@ -632,9 +637,6 @@ impl Hub {
             return self.team_steer(tx, key, body, call).await;
         }
         let hooks = self.0.teams.get().filter(|_| human);
-        if hooks.is_some() {
-            tx.lock_workflow().await?;
-        }
         let (v, created) = tx.cli_submit_once(key, &body, &self.0.cipher).await?;
         if created && let Some(hooks) = hooks {
             hooks.team_user_input(&mut tx, key).await?;

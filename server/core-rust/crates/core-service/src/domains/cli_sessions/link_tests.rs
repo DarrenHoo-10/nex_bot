@@ -262,6 +262,32 @@ async fn history(h: &Hub, socket: Uuid, v: Value) {
 }
 
 #[tokio::test]
+async fn replaced_device_cannot_write_from_the_old_lane_before_new_cli_hello() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let job = &h.0.job;
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        db.seed(&h.0.store, job, &f, "UPDATE app.devices SET connection=gen_random_uuid() WHERE wid=app.current_wid() AND id='d'").await;
+        // The in-memory lane still looks current until the new CLI hello.
+        assert!(h.current("d", socket));
+        let key = "d:pi:test";
+        let card = json!({"type":"cli.request","ref":"pi:test","id":"old","tool":"Write","kind":"permission","summary":"test"});
+        assert_eq!(
+            h.ingest("d", socket, key, &card).await,
+            Err(CoreError::Busy)
+        );
+        let mut read = h.0.store.read(job).await.unwrap();
+        assert!(
+            read.cli_requests(Some(key), &h.0.cipher)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
 async fn image_locators_commit_before_item_push_and_page_reads_are_private() {
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;
@@ -351,6 +377,14 @@ async fn native_suggestion_is_persisted_before_watchers_see_it() {
         let v = events.try_recv().unwrap();
         assert_eq!(v["source"], "native");
         assert_eq!(v["sourceTurnId"], "t");
+        for text in ["next", "conflicting"] {
+            history(
+                &h,
+                socket,
+                json!({"type":"cli.suggestion","sourceTurnId":"t:ended","text":text}),
+            )
+            .await;
+        }
         assert!(events.try_recv().is_err());
         assert!(
             h.0.store
@@ -507,6 +541,7 @@ async fn answered_triage_is_reserved_once_and_pushes_resolution_before_reply() {
             let (_, g, v) = frames.recv().await.unwrap();
             assert_eq!(g, socket);
             assert_eq!(v["op"], "send");
+            assert!(v["args"].get("_triageDecision").is_none());
             assert!(
                 v["args"]["text"]
                     .as_str()

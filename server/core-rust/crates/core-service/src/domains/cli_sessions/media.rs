@@ -14,6 +14,9 @@ use std::collections::HashSet;
 use zeroize::Zeroizing;
 
 fn media_type(b: &[u8]) -> Result<&'static str> {
+    media_type_for_size(b, b.len())
+}
+fn media_type_for_size(b: &[u8], size: usize) -> Result<&'static str> {
     let mime = mime(b);
     let limit = if mime.starts_with("video/") {
         25 * MB
@@ -22,7 +25,7 @@ fn media_type(b: &[u8]) -> Result<&'static str> {
     } else {
         return Err(CoreError::Invalid);
     };
-    if b.len() > limit {
+    if size > limit {
         return Err(CoreError::TooLarge);
     }
     Ok(mime)
@@ -340,10 +343,46 @@ impl Hub {
         if b["objectUrl"] != url {
             return Err(CoreError::Invalid);
         }
-        let (bytes, etag) = resources.get(&object, oss_size(size), None, call).await?;
-        let secret = string(&g, "fileKey")?;
-        let data = open(&bytes, secret, size)?;
+        let _unique = self
+            .files()?
+            .image_lock(&format!("upload:{id}"))?
+            .try_lock_owned()
+            .map_err(|_| CoreError::Busy)?;
+        if !self
+            .0
+            .store
+            .read(ctx)
+            .await?
+            .cli_upload_ready(&object, expires)
+            .await?
+        {
+            return Err(CoreError::Conflict);
+        }
         let image = g["kind"] == "images";
+        if !image && (g["kind"] != "attach" || size > RAW) {
+            return Err(CoreError::Invalid);
+        }
+        let secret = string(&g, "fileKey")?;
+        let length = size.min(4096);
+        let (bytes, etag) = resources
+            .prefix(&object, oss_size(size), length + 28, call)
+            .await?;
+        let header = open(&bytes, secret, length)?;
+        let mut payload = json!({"ref":r,"name":g["name"]});
+        if !image {
+            let direct = self.links()?.get(d).is_some_and(|l| l.cap.has("ossAttach"));
+            if direct && let Some(url) = resources.signed_get(&object)? {
+                payload["download"] = json!({"url":url,"size":size,"fileKey":secret,"etag":etag});
+            } else {
+                let (bytes, tag) = resources
+                    .get(&object, oss_size(size), Some(&etag), call)
+                    .await?;
+                if tag != etag {
+                    return Err(CoreError::Conflict);
+                }
+                payload["data"] = json!(STANDARD.encode(open(&bytes, secret, size)?));
+            }
+        }
         let mut tx = self.write(ctx, call).await?;
         tx.cli_claim_upload(&object, expires, image).await?;
         if image {
@@ -351,7 +390,7 @@ impl Hub {
                 id: id.into(),
                 device: d.into(),
                 origin: resources.origin(d)?,
-                mime: media_type(&data)?.into(),
+                mime: media_type_for_size(&header, size)?.into(),
                 size: size as i64,
                 ciphertext: format!("oss-gcm-v1:{}", self.0.cipher.encrypt(secret)?),
                 object: Some(object),
@@ -361,19 +400,10 @@ impl Hub {
             tx.commit().await?;
             Ok(json!({"path":format!("/api/cli-agents/images/{id}")}))
         } else {
-            if g["kind"] != "attach" || data.len() > RAW {
-                return Err(CoreError::Invalid);
-            }
             tx.commit().await?;
-            self.op(
-                ctx,
-                &format!("upload:{id}"),
-                d,
-                "attach",
-                json!({"ref":r,"name":g["name"],"data":STANDARD.encode(data)}),
-                call,
-            )
-            .await
+            drop(_unique);
+            self.op(ctx, &format!("upload:{id}"), d, "attach", payload, call)
+                .await
         }
     }
     pub(super) async fn deliver_media(

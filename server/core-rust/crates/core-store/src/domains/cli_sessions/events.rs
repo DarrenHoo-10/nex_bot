@@ -91,9 +91,24 @@ impl PgWrite {
                 if !matches!(reason, "end" | "error" | "interrupted") {
                     return Err(CoreError::Invalid);
                 }
-                sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error)
- VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8) ON CONFLICT(wid,session_key) DO UPDATE SET phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
- .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(counter(&v["endedAt"])?).bind(reason).bind(v["error"].as_str().map(|e|e.chars().take(1000).collect::<String>())).execute(self.connection()).await.map_err(db_error)?;
+                let error = v["error"].as_str().filter(|s| !s.is_empty()).map(|s| {
+                    let mut len = 0;
+                    s.chars()
+                        .take_while(|c| {
+                            len += c.len_utf16();
+                            len <= 1000
+                        })
+                        .collect::<String>()
+                });
+                // Only positively attributed human turns are mobile-eligible.
+                let human=sqlx::query_scalar::<_,bool>("SELECT status='succeeded' AND (created_by='user' OR coalesce(args_json::jsonb->>'human','')='true')
+                    AND coalesce(args_json::jsonb->>'turn','')=$2 FROM app.cli_agent_ops
+                    WHERE wid=app.current_wid() AND session_key=$1 AND op IN ('send','steer','start','continue')
+                    ORDER BY created_at DESC,legacy_seq DESC LIMIT 1")
+                    .bind(key).bind(counter(&v["turn"])?.to_string()).fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(false);
+                sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot)
+ VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8,$9) ON CONFLICT(wid,session_key) DO UPDATE SET phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8,turn_by_bot=$9 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
+ .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(counter(&v["endedAt"])?).bind(reason).bind(error).bind(i64::from(!human)).execute(self.connection()).await.map_err(db_error)?;
             }
             _ => return Err(CoreError::Invalid),
         }
@@ -146,6 +161,17 @@ impl PgWrite {
                 if all == b["key"].is_string() {
                     return Err(CoreError::Invalid);
                 }
+                let source = match b.get("source") {
+                    None => "explicit",
+                    Some(s) => s.as_str().ok_or(CoreError::Invalid)?,
+                };
+                if !matches!(source, "desktop-auto" | "mobile" | "explicit")
+                    || all && source != "explicit"
+                {
+                    return Err(CoreError::Invalid);
+                }
+                self.cli_mobile_seen(b["key"].as_str(), source == "desktop-auto")
+                    .await?;
                 if all {
                     sqlx::query("UPDATE app.cli_session_attention SET seen_at=$1 WHERE wid=app.current_wid() AND seen_at<$1")
                         .bind(now).execute(self.connection()).await.map_err(db_error)?;
@@ -276,7 +302,13 @@ impl<M> PgTx<M> {
         device: &str,
         op: &str,
     ) -> Result<Option<(String, String)>> {
-        sqlx::query_as("SELECT session_key,args_json::jsonb->>'id' FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1 AND device_id=$2 AND op='answer' AND session_key IS NOT NULL AND args_json::jsonb->>'id' IS NOT NULL")
+        sqlx::query_as("SELECT session_key,args_json::jsonb->>'id' FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1 AND device_id=$2 AND op='answer' AND session_key IS NOT NULL AND args_json::jsonb->>'id' IS NOT NULL
+            UNION ALL
+            SELECT a.session_key,a.id FROM app.cli_agent_ops o
+            JOIN app.cli_op_receipts r ON r.wid=o.wid AND r.op_id=o.id
+            JOIN app.cli_agent_requests a ON a.wid=r.wid AND r.source_key='triage_answer:'||a.id
+            WHERE o.wid=app.current_wid() AND o.id=$1 AND o.device_id=$2 AND o.status='failed'
+            AND a.status='pending' AND a.tool='nexbot:triage'")
             .bind(op).bind(device).fetch_optional(self.connection()).await.map_err(db_error)
     }
 }
@@ -291,7 +323,7 @@ impl PgWrite {
 }
 
 impl PgWrite {
-    pub async fn cli_close_triage(
+    pub async fn cli_reserve_triage_decision(
         &mut self,
         id: &str,
         key: &str,

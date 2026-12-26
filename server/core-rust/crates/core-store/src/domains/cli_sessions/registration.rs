@@ -132,14 +132,19 @@ impl Registration for DeviceReply<'_> {
         let queue = tx.cli_queue_key(op).await?;
         let valid = tx.cli_reply(self.device, self.frame, self.cipher).await?;
         let status = tx.cli_op_status(op).await?.ok_or(CoreError::NotFound)?;
-        // A definite rejection can reopen a card during settlement.
-        let card = tx.cli_reply_card(self.device, op).await?;
         // A timeout or "unknown" can later acquire a definitive receipt.
         // Another inconclusive frame cannot change the first observation.
         if before == status && (stored.is_some() || before == "failed") {
             return Err(CoreError::Conflict);
         }
         let changed = before != status;
+        // An admitted triage choice was announced when dispatch started.
+        // Resolve it silently on success. Only a definite rejection reopens
+        // the card and needs a new snapshot for clients.
+        if changed && status == "succeeded" {
+            tx.cli_close_triage(op).await?;
+        }
+        let card = tx.cli_reply_card(self.device, op).await?;
         sqlx::query("UPDATE app.cli_agent_ops SET registered_reply=$2,registered_valid=$3,registered_change=$4,registered_queue=$5 WHERE wid=app.current_wid() AND id=$1")
             .bind(op).bind(digest).bind(valid).bind(changed.then_some(self.observation)).bind(&queue).execute(tx.connection()).await.map_err(db_error)?;
         if let Some(teams) = self.teams

@@ -30,9 +30,13 @@ impl PgWrite {
         }
         let now = now_ms();
         if exhausted {
+            let tomorrow = REPORTING_ZONE
+                .local_date(now)?
+                .tomorrow()
+                .map_err(|_| CoreError::CLI_INVALID_RANGE)?;
             sqlx::query("INSERT INTO app.cli_agent_summaries(wid,session_key,retry_at) VALUES(app.current_wid(),$1,$2)
                 ON CONFLICT(wid,session_key) DO UPDATE SET retry_at=excluded.retry_at")
-                .bind(&t.key).bind(day_start(now)+86400000).execute(self.connection()).await.map_err(db_error)?;
+                .bind(&t.key).bind(REPORTING_ZONE.at(tomorrow,"00:00")?).execute(self.connection()).await.map_err(db_error)?;
             return Ok(());
         }
         let batch = v["batch"].to_string();
@@ -61,6 +65,7 @@ mod tests {
         assert_eq!(failure(1, 8, true), (2, 0, 2400000));
         assert_eq!(failure(2, 5, false), (2, 6, 21600000));
         assert_eq!(failure(2, 0, true).0, 3);
-        assert_eq!(day_start(57600000), 57600000);
+        assert_eq!(day_start(57600000), Ok(57600000));
+        assert_eq!(day_start(646845000000), Ok(646844400000));
     }
 }

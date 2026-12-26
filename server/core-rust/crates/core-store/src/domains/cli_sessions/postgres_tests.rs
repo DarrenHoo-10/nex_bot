@@ -329,6 +329,10 @@ async fn old_note_revision_and_summary_receipts_cannot_replace_newer_state() {
  assert_eq!(tx.cli_note("notes/delete",&edit,&c).await,Err(CoreError::Conflict));
  let notes=tx.cli_notes(key,&c).await.unwrap();
  assert_eq!(notes["notes"][0]["body"],"revised");
+ sqlx::query("UPDATE app.cli_agent_notes SET content='invalid' WHERE wid=app.current_wid() AND id='n'").execute(tx.connection()).await.unwrap();
+ assert!(tx.cli_note("notes/update",&json!({"id":"n","expectedVersion":2,"body":"lost"}),&c).await.is_err());
+ let stored:(i64,String)=sqlx::query_as("SELECT version,content FROM app.cli_agent_notes WHERE wid=app.current_wid() AND id='n'").fetch_one(tx.connection()).await.unwrap();
+ assert_eq!(stored,(2,"invalid".into()));
  let selection=json!({"version":0,"selection":{"connectionId":"test","model":"fixture"}});
  tx.cli_set("summary-settings",&selection).await.unwrap();
  let settings=tx.cli_settings("summary-settings").await.unwrap();
@@ -1679,6 +1683,88 @@ async fn registration_retries_only_results_and_keeps_uncertain_attempts_for_reco
         .await
         .unwrap();
         assert_eq!(count, 1);
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn assistant_registration_rejects_stale_attempt_and_conflicting_receipt() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let cipher = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        connect(&mut tx, Uuid::new_v4()).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        tx.cli_schedule(
+            "fork",
+            "d:pi:sample",
+            "fork-id",
+            &json!({"bot":"b"}),
+            0,
+            &cipher,
+        )
+        .await
+        .unwrap();
+        let stale = tx
+            .cli_take_task("fork", None, &cipher)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE app.cli_tasks SET updated_at=0 WHERE wid=app.current_wid() AND source_key='fork-id'").execute(tx.connection()).await.unwrap();
+        let current = tx
+            .cli_take_task("fork", None, &cipher)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(current.reconcile);
+        tx.commit().await.unwrap();
+        let ok = Ok(json!({"id":"topic-1"}));
+        let ignored = CliResult {
+            id: Uuid::new_v4(),
+            cipher: &cipher,
+            result: Completion::Task(&stale, &ok),
+        };
+        assert_eq!(
+            store.register_result(&ctx, &f, &ignored).await,
+            Err(CoreError::Conflict)
+        );
+        let first = CliResult {
+            id: Uuid::new_v4(),
+            cipher: &cipher,
+            result: Completion::Task(&current, &ok),
+        };
+        assert_eq!(store.register_result(&ctx, &f, &first).await, Ok(first.id));
+        let second = CliResult {
+            id: Uuid::new_v4(),
+            cipher: &cipher,
+            result: Completion::Task(&current, &ok),
+        };
+        assert_eq!(store.register_result(&ctx, &f, &second).await, Ok(first.id));
+        let different = Ok(json!({"id":"topic-2"}));
+        let mismatch = CliResult {
+            id: Uuid::new_v4(),
+            cipher: &cipher,
+            result: Completion::Task(&current, &different),
+        };
+        assert_eq!(
+            store.register_result(&ctx, &f, &mismatch).await,
+            Err(CoreError::InputMismatch)
+        );
+        let mut read = store.read(&ctx).await.unwrap();
+        let State::Done(saved) = read
+            .cli_task_state("fork", "fork-id", &cipher)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(saved, json!({"id":"topic-1"}));
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.inbound_receipt WHERE wid=app.current_wid() AND source='cli.assistance'").fetch_one(read.connection()).await.unwrap();
+        assert_eq!(n, 1);
     }
     isolated(run).await;
 }

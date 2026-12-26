@@ -28,6 +28,10 @@ impl<M> PgTx<M> {
     pub async fn cli_bytes(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT coalesce(sum(size),0)::bigint FROM app.cli_agent_images WHERE wid=app.current_wid()").fetch_one(self.connection()).await.map_err(db_error)
     }
+    pub async fn cli_upload_ready(&mut self, object: &str, expires: i64) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.pending_attachment_deletions WHERE wid=app.current_wid() AND object_key=$1 AND attempts=0 AND next_retry_at=$2)")
+            .bind(object).bind(expires+300000).fetch_one(self.connection()).await.map_err(db_error)
+    }
     pub async fn cli_object(&mut self, key: &str) -> Result<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_images WHERE wid=app.current_wid() AND object_key=$1)").bind(key).fetch_one(self.connection()).await.map_err(db_error)
     }

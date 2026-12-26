@@ -1,4 +1,5 @@
 use super::*;
+use crate::ReadTx;
 use core_domain::legacy_digest::{canonical, hash};
 use core_wire::public::CliErrorCode;
 
@@ -111,11 +112,40 @@ impl PgWrite {
         req: &Operation<'_>,
         cipher: &WorkspaceCipher,
     ) -> Result<Reservation> {
+        if req.source.starts_with("supervision:") || req.source.starts_with("triage_answer:") {
+            self.lock_workflow().await?;
+        }
+        if req.source.starts_with("triage_answer:") {
+            // Keep the original waiter's receipt by op_id. Only definitive
+            // rejections allow a new decision on the same card.
+            sqlx::query(
+                "UPDATE app.cli_op_receipts r SET source_key='rejected-triage:'||r.op_id FROM app.cli_agent_ops o
+                WHERE r.wid=app.current_wid() AND r.source_key=$1 AND o.wid=r.wid AND o.id=r.op_id
+                AND o.status='failed' AND o.error_code IS NOT NULL AND o.error_code<>'unknown'",
+            )
+            .bind(req.source)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
         let fp = hash(&canonical(&json!([req.device, req.op, req.args])));
         if let Some(v) = self.cli_receipt(req.source, Some(&fp), cipher).await? {
             return Ok(Reservation::Replay(v));
         }
         self.cli_connected(req.device, req.socket).await?;
+        if let Some(card) = req.source.strip_prefix("triage_answer:") {
+            let decision = &req.args["_triageDecision"];
+            if req.op != "send"
+                || decision["id"] != card
+                || decision["decision"] != "allow"
+                || self.cli_triage_card(card, cipher).await?.is_none()
+            {
+                return Err(CoreError::Conflict);
+            }
+            let key = format!("{}:{}", req.device, field(req.args, "ref")?);
+            self.cli_reserve_triage_decision(card, &key, decision, cipher)
+                .await?;
+        }
         if req.source.starts_with("lifecycle:") || req.source.starts_with("switch:") {
             self.cli_pin_change(req.source).await?;
         }
@@ -131,6 +161,13 @@ impl PgWrite {
             key = Some(session);
         }
         let mut meta = json!({});
+        if matches!(
+            self.context().principal(),
+            core_domain::access::Principal::User(_)
+        ) && self.context().session().is_some_and(|s| s.id == req.actor)
+        {
+            meta["human"] = json!(true);
+        }
         if req.op == "start"
             && let Some(parent) = req.args["parentId"].as_str()
         {
@@ -151,6 +188,7 @@ impl PgWrite {
         }
         for k in [
             "ref",
+            "forkFrom",
             "id",
             "engine",
             "permissions",
@@ -178,6 +216,24 @@ impl PgWrite {
             let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1 AND status='sent' AND op NOT IN ('interrupt','stop_session'))").bind(key).fetch_one(self.connection()).await.map_err(db_error)?;
             if busy {
                 return Err(device_busy());
+            }
+        }
+        if let Some(action) = req.source.strip_prefix("supervision:") {
+            // Recheck after taking the session lock. A user send may have
+            // left the outbox and be waiting for a turn since the last read.
+            let key = key.as_deref().ok_or(CoreError::Invalid)?;
+            let end: i64 = sqlx::query_scalar(
+                "SELECT ended_at FROM app.cli_agent_supervision_actions
+                WHERE wid=app.current_wid() AND session_key=$1 AND id=$2 AND status='pending'",
+            )
+            .bind(key)
+            .bind(action)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            .ok_or(CoreError::Conflict)?;
+            if !self.cli_eligible(key, end).await? {
+                return Err(CoreError::Conflict);
             }
         }
         let now = now_ms();
@@ -268,6 +324,14 @@ impl PgWrite {
                 v["error"]["code"].as_str()
             }
         };
+        if ok
+            && !uncertain
+            && matches!(op.as_str(), "send" | "steer" | "start" | "continue")
+            && let Some(turn) = result["turn"].as_i64()
+        {
+            sqlx::query("UPDATE app.cli_agent_ops SET args_json=jsonb_set(args_json::jsonb,'{turn}',to_jsonb($2::bigint))::text WHERE wid=app.current_wid() AND id=$1")
+                .bind(id).bind(turn).execute(self.connection()).await.map_err(db_error)?;
+        }
         if op == "answer" && ok && valid && result.get("outcome").is_none() {
             reply["result"]["outcome"] = json!("ok");
         }
@@ -290,6 +354,13 @@ impl PgWrite {
         }
         if op == "answer" && state == "failed" {
             self.cli_release_answer(id, &args).await?;
+        }
+        if !uncertain && !ok && code != Some("unknown") {
+            self.cli_release_triage(id).await?;
+            sqlx::query("UPDATE app.cli_agent_supervision_actions a SET status='failed',finished_at=$2
+                FROM app.cli_op_receipts r WHERE r.wid=app.current_wid() AND r.op_id=$1
+                AND r.source_key LIKE 'supervision:%' AND a.wid=r.wid AND a.id=substring(r.source_key FROM 13) AND a.status='sent'")
+                .bind(id).bind(now).execute(self.connection()).await.map_err(db_error)?;
         }
         if !uncertain {
             sqlx::query("UPDATE app.cli_op_receipts SET reply=$2 WHERE wid=app.current_wid() AND op_id=$1 AND reply IS NULL").bind(id).bind(cipher.encrypt_json(&reply)?).execute(self.connection()).await.map_err(db_error)?;
@@ -358,10 +429,11 @@ impl PgWrite {
             )
             .await?;
         }
-        sqlx::query("UPDATE app.cli_agent_requests a SET decision_json=NULL,status='pending',decided_by=NULL
-            FROM app.cli_op_receipts r WHERE a.wid=app.current_wid() AND r.wid=a.wid AND r.op_id=$1
-            AND r.source_key='triage_answer:'||a.id AND a.tool='nexbot:triage' AND a.status='answered'")
-          .bind(id).execute(self.connection()).await.map_err(db_error)?;
+        self.cli_release_triage(id).await?;
+        sqlx::query("UPDATE app.cli_agent_supervision_actions a SET status='failed',reason='not_executed',finished_at=$2
+            FROM app.cli_op_receipts r WHERE r.wid=app.current_wid() AND r.op_id=$1
+            AND r.source_key='supervision:'||a.id AND a.wid=r.wid AND a.status='sent'")
+          .bind(id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("DELETE FROM app.cli_op_receipts WHERE wid=app.current_wid() AND op_id=$1")
             .bind(id)
             .execute(self.connection())

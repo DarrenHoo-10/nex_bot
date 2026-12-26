@@ -111,7 +111,10 @@ impl PgWrite {
                 .map_err(db_error)?;
                 return Ok(json!({"ok":true}));
             }
-            let mut content = content(&stored, c);
+            let mut content: Value = c.decrypt_json(&stored)?;
+            if !content["quote"].is_string() || !content["body"].is_string() {
+                return Err(CoreError::Invalid);
+            }
             content["body"] = json!(checked(b, "body", 4000)?);
             sqlx::query("UPDATE app.cli_agent_notes SET content=$2,version=version+1,updated_at=$3 WHERE wid=app.current_wid() AND id=$1").bind(id).bind(c.encrypt_json(&content)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         }

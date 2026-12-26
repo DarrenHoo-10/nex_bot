@@ -49,6 +49,15 @@ pub trait Resources: Send + Sync {
     }
     fn object(&self, id: &str) -> Result<String>;
     fn form(&self, object: &str, size: usize, expires: i64) -> Result<Option<(String, Value)>>;
+    /// Verify object length, fetch only the requested first record by Range,
+    /// and return its strong ETag. Never fall back to a full download.
+    fn prefix<'a>(
+        &'a self,
+        object: &'a str,
+        size: usize,
+        length: usize,
+        call: &'a Call,
+    ) -> Pending<'a, (Vec<u8>, String)>;
     fn get<'a>(
         &'a self,
         object: &'a str,
@@ -153,11 +162,33 @@ fn relative(root: &str, path: &str) -> Option<String> {
     }
     let (start, relative) = path.split_at_checked(prefix.len())?;
     if start != prefix
-        && !(prefix.as_bytes().get(1) == Some(&b':') && start.eq_ignore_ascii_case(&prefix))
+        && !((prefix.as_bytes().get(1) == Some(&b':') || prefix.starts_with("//"))
+            && start.eq_ignore_ascii_case(&prefix))
     {
         return None;
     }
     relative.split('/').all(safe).then(|| relative.to_owned())
+}
+/// A site ticket grants access to sibling files, so a single-file grant
+/// outside the session cwd must never be promoted to a directory grant.
+pub(super) fn site_entry(cwd: &str, resolved: &str) -> Result<String> {
+    let root = cwd.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let components = if let Some(unc) = root.strip_prefix("//") {
+        let mut path = unc.splitn(3, '/');
+        if !path.next().is_some_and(safe) || !path.next().is_some_and(safe) {
+            return Err(CoreError::Forbidden);
+        }
+        path.next()
+    } else if root.as_bytes().get(1..3) == Some(b":/") && root.as_bytes()[0].is_ascii_alphabetic() {
+        root.get(3..)
+    } else {
+        root.strip_prefix('/')
+    };
+    if !components.is_some_and(|p| p.split('/').all(safe)) || classify(resolved).0 != "html" {
+        return Err(CoreError::Forbidden);
+    }
+    relative(root, resolved).ok_or(CoreError::Forbidden)
 }
 fn target(root: &str, path: &str) -> Option<String> {
     let separator = if root.contains('\\') || root.as_bytes().get(1) == Some(&b':') {
@@ -289,6 +320,9 @@ impl Hub {
             )
             .await?;
         let path = string(&read, "path")?;
+        let (kind, mime) = classify(path);
+        let textual =
+            matches!(kind, "text" | "html" | "markdown") || mime.starts_with("image/svg+");
         let mut v = json!({"path":path,"name":path.rsplit(['/','\\']).next(),"kind":kind,"size":read["size"],"updatedAt":read["mtime"],"truncated":textual&&read["truncated"]==true});
         if textual {
             let data = bytes(&read)?;
@@ -322,14 +356,8 @@ impl Hub {
             .ok_or(CoreError::NotFound)?;
         let read = self.file(ctx, call, key, path, None, 1).await?;
         let resolved = string(&read, "path")?;
-        let cwd = s["cwd"].as_str().unwrap_or("");
-        let root = if relative(cwd, resolved).is_some() && !cwd.is_empty() {
-            cwd
-        } else {
-            let i = resolved.rfind(['/', '\\']).ok_or(CoreError::Invalid)?;
-            &resolved[..=i]
-        };
-        let rel = relative(root, resolved).ok_or(CoreError::Invalid)?;
+        let root = string(&s, "cwd")?;
+        let rel = site_entry(root, resolved)?;
         let token = URL_SAFE_NO_PAD.encode(random()?);
         let now = now_ms();
         let digest = hash(&token);
@@ -681,6 +709,20 @@ mod tests {
             target("C:\\a", "sub/").as_deref(),
             Some("C:\\a\\sub\\index.html")
         );
+        assert_eq!(
+            site_entry(r"\\HOST\share\project", "//host/SHARE/Project/Home.html").unwrap(),
+            "Home.html"
+        );
+        for (cwd, resolved) in [
+            ("/a", "/a/secret.txt"),
+            ("/a", "/etc/x.html"),
+            ("/", "/index.html"),
+            ("C:/", "C:/index.html"),
+            ("//host/share", "//host/share/index.html"),
+            ("/a", "/a/../outside.html"),
+        ] {
+            assert_eq!(site_entry(cwd, resolved), Err(CoreError::Forbidden));
+        }
         assert!(relative("/a", "/abc/x").is_none());
         assert!(relative("/a", "/a/../etc").is_none());
     }

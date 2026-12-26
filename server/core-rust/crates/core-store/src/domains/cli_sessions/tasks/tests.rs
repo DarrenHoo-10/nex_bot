@@ -35,6 +35,7 @@ async fn scenario(db: Database) {
             .unwrap()
             .unwrap();
         assert_eq!(t.input["batch"], json!(["t1"]));
+        assert_eq!(tx.cli_book(&t, "m", 1000).await.unwrap(), Booking::NoBot);
         tx.cli_finish(&t, &Ok(json!({"invalid":true})), &c)
             .await
             .unwrap();
@@ -79,6 +80,41 @@ async fn scenario(db: Database) {
     );
     let receipt:(String,i64,i64,i64)=sqlx::query_as("SELECT status,input_tokens,output_tokens,cache_read FROM app.cli_next_step_usage WHERE wid=app.current_wid() AND id='s'").fetch_one(tx.connection()).await.unwrap();
     assert_eq!(receipt, ("succeeded".into(), 24, 6, 12));
+    tx.cli_schedule(
+        "next_step",
+        KEY,
+        "recover",
+        &json!({"endedAt":now}),
+        now,
+        &c,
+    )
+    .await
+    .unwrap();
+    let live = tx
+        .cli_take_task("next_step", Some("recover"), &c)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("INSERT INTO app.cli_agent_conversation(wid,session_key,item_id,turn_id,ts,seq,epoch,body) VALUES(app.current_wid(),$1,'compact','turn-1',1,1,1,$2)")
+        .bind(KEY).bind(c.encrypt_json(&json!({"id":"compact","kind":"assistant","text":"from conversation"})).unwrap()).execute(tx.connection()).await.unwrap();
+    assert_eq!(
+        tx.cli_next_context(KEY, &c).await.unwrap().1[0]["id"],
+        "compact"
+    );
+    tx.cli_pin_suggestion(&live, "turn-1", &c).await.unwrap();
+    tx.cli_finish(&live, &Err(CoreError::UnknownEffect), &c)
+        .await
+        .unwrap();
+    tx.cli_recheck_receipt("next_step", "recover")
+        .await
+        .unwrap();
+    let restored = tx
+        .cli_take_task("next_step", Some("recover"), &c)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(restored.reconcile);
+    assert_eq!(restored.input["sourceTurnId"], "turn-1");
     tx.cli_accept_native(KEY, "t1", "", &c).await.unwrap();
     assert!(tx.cli_native(KEY, "t1").await.unwrap());
     assert!(!tx.cli_native(KEY, "t2").await.unwrap());
@@ -117,6 +153,8 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         .unwrap();
         let early = now_ms();
         for (i, key) in keys.iter().enumerate() {
+            sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+              VALUES(app.current_wid(),$1,'d',$1,'send','{\"turn\":1}','succeeded','user',1)").bind(key).execute(tx.connection()).await.unwrap();
             let event = json!({"type":"cli.turn","turn":1,"reason":if i==0{"error"}else{"end"},"error":"overloaded","endedAt":early});
             tx.cli_event(key, &event, &c, "ws", "owner").await.unwrap();
             tx.cli_plan_turn(key, &event, &c).await.unwrap();
@@ -126,10 +164,15 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         assert_eq!(snapshot["unread"], 0);
         assert_eq!(snapshot["needsYou"], 0);
         assert_eq!(snapshot["sessions"][0]["pendingResult"], true);
-        assert!(tx.cli_mobile_batch(early + 19999).await.unwrap().is_empty());
+        assert!(
+            tx.cli_mobile_batch(early + 19999, &c)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         tx.cli_mobile_seen(Some(keys[1]), true).await.unwrap();
         tx.cli_mobile_seen(Some(keys[2]), false).await.unwrap();
-        let batch = tx.cli_mobile_batch(now_ms() + 20000).await.unwrap();
+        let batch = tx.cli_mobile_batch(now_ms() + 20000, &c).await.unwrap();
         assert_eq!(batch.len(), 2);
         assert!(
             batch
@@ -137,7 +180,7 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
                 .all(|v| v["key"] == keys[1] || v["key"] == keys[3])
         );
         assert!(
-            tx.cli_mobile_batch(now_ms() + 20000)
+            tx.cli_mobile_batch(now_ms() + 20000, &c)
                 .await
                 .unwrap()
                 .is_empty()
@@ -264,3 +307,5 @@ async fn verdicts_are_versioned_and_aborted_replies_are_not_automatic() {
     }
     isolated(run).await
 }
+
+mod guard;

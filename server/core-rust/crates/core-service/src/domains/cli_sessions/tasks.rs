@@ -3,6 +3,8 @@ mod models;
 mod suggestions;
 mod supervise;
 mod translation;
+mod triage;
+use core_domain::access::WriteFence;
 use core_domain::legacy_digest::hash;
 use core_store::domains::cli_sessions::State as TaskState;
 
@@ -106,6 +108,7 @@ impl Hub {
             }
         }
         let mut tx = self.write(ctx, call).await?;
+        tx.lock_workflow().await?;
         tx.cli_set(path, b).await?;
         tx.commit().await?;
         let result = self.settings(ctx, path, call).await?;
@@ -175,7 +178,7 @@ impl Hub {
             (
                 "translation",
                 src,
-                json!({"itemId":item,"source":text,"manual":b["manual"]==true,"settings":settings,"generation":Uuid::new_v4().to_string()}),
+                json!({"itemId":item,"source":text,"manual":b["manual"]==true,"settings":settings}),
             )
         } else {
             let bot = string(b, "botId")?;
@@ -194,12 +197,29 @@ impl Hub {
         let mut tx = self.write(ctx, call).await?;
         tx.lock_workflow().await?;
         match tx.cli_task_state(kind, &source, c).await? {
-            TaskState::Done(_) | TaskState::Failed if kind == "translation" => {
-                tx.cli_forget_translation_task(&source).await?
+            TaskState::Done(mut result) if kind == "translation" => {
+                if result["retryAt"].as_i64().is_none_or(|at| at > now_ms()) {
+                    if let Some(m) = result.as_object_mut() {
+                        m.remove("_cache");
+                    }
+                    return Ok(result);
+                }
+                tx.cli_resume_translation(&source).await?
+            }
+            TaskState::Failed if kind == "translation" => {
+                tx.cli_resume_translation(&source).await?
+            }
+            TaskState::Pending if kind == "translation" => {
+                // After bounded background reconciliation, a manual request can
+                // wake a receipt lookup. It never allocates a new send.
+                if input["manual"] == true && tx.cli_recheck_receipt(kind, &source).await? {
+                    tx.commit().await?;
+                }
+                return Err(err(CliErrorCode::Busy));
             }
             TaskState::Done(result) => return Ok(result),
             TaskState::Failed => return Err(CoreError::CLI_TRANSLATION_FAILED),
-            TaskState::Pending => return Err(CoreError::Busy),
+            TaskState::Pending => return Err(err(CliErrorCode::Busy)),
             TaskState::Ready => {}
         }
         tx.cli_schedule(kind, key, &source, &input, now_ms(), c)
@@ -207,10 +227,16 @@ impl Hub {
         let task = tx
             .cli_take_task(kind, Some(&source), c)
             .await?
-            .ok_or(CoreError::Busy)?;
+            .ok_or_else(|| err(CliErrorCode::Busy))?;
+        let fence = tx.fence().clone();
         tx.commit().await?;
-        self.execute(ctx, &task, call).await.map_err(|e| {
-            if kind == "translation" {
+        self.execute(ctx, &fence, &task, call).await.map_err(|e| {
+            if kind == "translation"
+                && !matches!(
+                    e,
+                    CoreError::Busy | CoreError::UnknownEffect | CoreError::StaleFence
+                )
+            {
                 CoreError::CLI_TRANSLATION_FAILED
             } else {
                 e
@@ -228,12 +254,18 @@ impl Hub {
         }
         Ok(json!({"ok":true}))
     }
-    async fn run_effect(&self, ctx: &WorkspaceContext, t: &Task, call: &Call) -> Result<Value> {
+    async fn run_effect(
+        &self,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        t: &Task,
+        call: &Call,
+    ) -> Result<Value> {
         if t.kind == "attention" {
             return self.0.store.read(ctx).await?.cli_attention().await;
         }
         if t.kind == "supervision" {
-            return self.supervise(ctx, t, call).await;
+            return self.supervise(ctx, fence, t, call).await;
         }
         if matches!(t.kind.as_str(), "summary" | "next_step") {
             return self.model_effect(ctx, t, call).await;
@@ -241,7 +273,7 @@ impl Hub {
         if t.kind == "translation" {
             let mut call = call.clone();
             call.deadline = call.deadline.min(Instant::now() + Duration::from_secs(45));
-            return self.translate(ctx, t, &call).await;
+            return self.translate(ctx, fence, t, &call).await;
         }
         let port = self.assistance()?;
         let v = if t.reconcile {
@@ -251,15 +283,70 @@ impl Hub {
         };
         Ok(v)
     }
-    async fn execute(&self, ctx: &WorkspaceContext, t: &Task, call: &Call) -> Result<Value> {
-        let mut res = tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::UnknownEffect),_=tokio::time::sleep_until(call.deadline)=>Err(CoreError::UnknownEffect),v=self.run_effect(ctx,t,call)=>v};
-        let mut tx = self.write(&self.0.job, &self.call()).await?;
-        tx.lock_workflow().await?;
+    // Registration has its own time budget, but must retain the fence
+    // that authorized the original effect, including each translation part.
+    async fn register_cli_result(
+        &self,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        result: Completion<'_>,
+    ) -> Result<bool> {
+        let store = &self.0.store;
+        let record = CliResult {
+            result,
+            cipher: &self.0.cipher,
+            id: Uuid::new_v4(),
+        };
+        Ok(store.register_result(ctx, fence, &record).await? == record.id)
+    }
+    async fn execute(
+        &self,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        t: &Task,
+        call: &Call,
+    ) -> Result<Value> {
+        let mut res = tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::UnknownEffect),_=tokio::time::sleep_until(call.deadline)=>Err(CoreError::UnknownEffect),v=self.run_effect(ctx,fence,t,call)=>v};
+        // An attention batch only consumes local eligibility before broadcast.
+        // There is no device acknowledgement to register on that path.
+        let external = match (t.kind.as_str(), &res) {
+            ("attention", _) => false,
+            ("summary" | "next_step", Ok(v)) => v.get("usage").is_some(),
+            ("supervision", Ok(v)) => {
+                v["sent"] == true
+                    || v.get("questions").is_some()
+                    || v["reason"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("triage:") && s != "triage:limited")
+            }
+            ("translation", Ok(v)) => v.get("_cache").is_some() || v["decidedBy"] == "jev",
+            ("fork", Ok(_)) => true,
+            _ => false,
+        };
+        let mut local = if external {
+            if !self
+                .register_cli_result(ctx, fence, Completion::Task(t, &res))
+                .await?
+            {
+                return res.map(|mut v| {
+                    if let Some(m) = v.as_object_mut() {
+                        m.remove("_cache");
+                    }
+                    v
+                });
+            }
+            None
+        } else {
+            let mut tx = self.0.store.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
+            Some(tx)
+        };
         if t.kind == "attention"
             && t.input["mobile"] == true
             && let Ok(v) = &mut res
+            && let Some(tx) = local.as_mut()
         {
-            let mobile = tx.cli_mobile_batch(now_ms()).await?;
+            let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
             if !mobile.is_empty() {
                 v["mobileCompletions"] = json!(mobile)
             }
@@ -267,12 +354,15 @@ impl Hub {
         let emit_step = if t.kind == "next_step"
             && let Ok(v) = &res
         {
-            self.next_allowed(&mut tx, t, v).await?
+            self.next_allowed(&mut self.0.store.read(ctx).await?, t, v)
+                .await?
         } else {
             false
         };
-        tx.cli_finish(t, &res, &self.0.cipher).await?;
-        tx.commit().await?;
+        if let Some(mut tx) = local {
+            tx.cli_finish(t, &res, &self.0.cipher).await?;
+            tx.commit().await?;
+        }
         let mut v = res?;
         if t.kind == "translation"
             && let Some(m) = v.as_object_mut()
@@ -289,9 +379,7 @@ impl Hub {
                 .await?;
             self.emit(json!({"type":"requests","key":t.key,"requests":requests}));
         }
-        if t.kind == "attention"
-            && (t.input["mobile"] != true || v.get("mobileCompletions").is_some())
-        {
+        if t.kind == "attention" {
             self.emit(v.clone())
         }
         if t.kind == "summary" && v.get("summary").is_some() {
@@ -313,6 +401,27 @@ impl Hub {
             tx.lock_workflow().await?;
             tx.cli_retire_mobile().await?;
             tx.commit().await?;
+        }
+        // A grace task may have refreshed the desktop while an automatic
+        // action was still undecided. Drain deferred reminders on a later tick.
+        if kind == "attention"
+            && self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_mobile_due(now_ms())
+                .await?
+        {
+            let mut tx = self.0.store.write(ctx, &run.fence).await?;
+            tx.lock_workflow().await?;
+            let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
+            let mut attention = tx.cli_attention().await?;
+            tx.commit().await?;
+            if !mobile.is_empty() {
+                attention["mobileCompletions"] = json!(mobile);
+                self.emit(attention);
+            }
         }
         if kind == "summary" {
             let settings = self.settings(ctx, "summary-settings", &self.call()).await?;
@@ -346,6 +455,9 @@ impl Hub {
             }
         }
         for _ in 0..32 {
+            if run.stop.is_cancelled() {
+                break;
+            }
             // Acquire before claiming any action and retain ownership until
             // its result commits. A refused handoff must not consume the job.
             let _exclusive = if kind == "supervision" {
@@ -366,7 +478,7 @@ impl Hub {
                 cancel: run.stop.child_token(),
                 deadline: Instant::now() + Duration::from_secs(60),
             };
-            if self.execute(ctx, &task, &call).await.is_err() {
+            if self.execute(ctx, &run.fence, &task, &call).await.is_err() {
                 eprintln!("CLI {kind} task deferred or failed")
             }
         }

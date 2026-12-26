@@ -47,7 +47,7 @@ fn rewrite(item: &mut Value, mut resolve: impl FnMut(&str) -> String) {
 }
 
 enum HistoryTx<'a> {
-    Page(&'a mut core_store::postgres::PgRead),
+    Page(&'a PgStore, &'a WorkspaceContext, &'a Call),
     Sync(&'a mut PgWrite),
 }
 
@@ -61,8 +61,8 @@ impl Hub {
     ) -> Result<()> {
         Self::map_images(HistoryTx::Sync(tx), key, frame).await
     }
-    /// A GET can use an existing mapping but never creates a locator or
-    /// claims the workflow lock. The device sync owns new mappings.
+    /// Older pages can contain locators absent from the latest device sync.
+    /// Read first and take a short write transaction only on a miss.
     pub async fn resolve_page_images(
         &self,
         ctx: &WorkspaceContext,
@@ -70,8 +70,12 @@ impl Hub {
         frame: &mut Value,
     ) -> Result<()> {
         self.check(ctx)?;
-        let mut tx = self.0.store.read(ctx).await?;
-        Self::map_images(HistoryTx::Page(&mut tx), key, frame).await
+        Self::map_images(
+            HistoryTx::Page(&self.0.store, ctx, &self.call()),
+            key,
+            frame,
+        )
+        .await
     }
     async fn map_images(mut tx: HistoryTx<'_>, key: &str, frame: &mut Value) -> Result<()> {
         split(key)?;
@@ -97,7 +101,22 @@ impl Hub {
         let mut paths = HashMap::<String, HashMap<String, String>>::new();
         for batch in entries.into_iter().collect::<Vec<_>>().chunks(200) {
             let resolved = match &mut tx {
-                HistoryTx::Page(tx) => tx.cli_existing_locators(key, batch).await?,
+                HistoryTx::Page(store, ctx, call) => {
+                    let cached = store
+                        .read(ctx)
+                        .await?
+                        .cli_existing_locators(key, batch)
+                        .await?;
+                    if cached.len() == batch.len() {
+                        cached
+                    } else {
+                        let fence = ctx.claim(*store, call).await?;
+                        let mut tx = store.write(ctx, &fence).await?;
+                        let rows = tx.cli_locators(key, batch).await?;
+                        tx.commit().await?;
+                        rows
+                    }
+                }
                 HistoryTx::Sync(tx) => tx.cli_locators(key, batch).await?,
             };
             for (item, locator, id) in resolved {
@@ -125,6 +144,34 @@ pub(super) fn valid(locator: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn paging_registers_only_missing_locators_across_concurrent_requests() {
+        use core_store::{
+            postgres::fixture::{call, isolated},
+            test_support::workspace,
+        };
+        isolated(|db|async move{
+            let store=db.store().await;
+            let (ctx,_)=workspace(db.wid,1);
+            let c=call();
+            let f=ctx.claim(&store,&c).await.unwrap();
+            db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+              INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+              VALUES(app.current_wid(),'d:pi:s','d','pi','s','','/demo','idle',1,1,1)").await;
+            let locator=format!("history:1:{}","a".repeat(64));
+            let frame=json!({"items":[{"id":"older","kind":"user","images":[locator]}]});
+            let page=||async {
+                let mut v=frame.clone();
+                Hub::map_images(HistoryTx::Page(&store,&ctx,&c),"d:pi:s",&mut v).await.unwrap();
+                v
+            };
+            let (a,b)=tokio::join!(page(),page());
+            assert_eq!(a,b);
+            assert_eq!(a,page().await);
+            let id=a["items"][0]["images"][0].as_str().unwrap().strip_prefix("/api/cli-agents/images/").unwrap();
+            assert_eq!(store.read(&ctx).await.unwrap().cli_history_image(id).await.unwrap(),Some(("d:pi:s".into(),"older".into(),locator,None)));
+        }).await
+    }
     #[test]
     fn exact_links_only() {
         let locator = format!("history:1:{}", "f".repeat(64));
