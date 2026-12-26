@@ -569,7 +569,7 @@ async fn scenario(db: Database, end: End) {
         ("/api/cli-agents/stream", "D25"),
         ("/api/cli-agents", "D25"),
         ("/api/cli-agents/supervision", "D25"),
-        ("/api/cli-agents/accounts", "D24"),
+        ("/api/cli-agents/dirs", "D24"),
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),
         ("/api/bots/collaborations", "D23"),

@@ -59,6 +59,7 @@ impl Pair<'_> {
     ) {
         self.bots(user, db, wid).await;
         self.models(user).await;
+        self.cli(user).await;
         let profile = &["/nickname", "/isCustom", "/quota/used", "/quota/limit"];
         self.fields(
             user,
@@ -235,5 +236,70 @@ impl Pair<'_> {
             &["/error"],
         )
         .await;
+    }
+}
+
+impl Pair<'_> {
+    async fn cli(&mut self, user: (&str, &str)) {
+        self.fields(
+            user,
+            "GET",
+            "/api/cli-agents/accounts?deviceId=fixture",
+            Value::Null,
+            200,
+            &["/accounts", "/api", "/shell"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/cli-agents/accounts",
+            Value::Null,
+            400,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/cli-agents/worktrees",
+            Value::Null,
+            200,
+            &["/worktrees"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/cli-agents/worktrees?repoRoot=/offline",
+            Value::Null,
+            400,
+            &["/error"],
+        )
+        .await;
+        let input = json!({"deviceId":"fixture","repoRoot":"/offline","path":"/offline/tree","name":"offline"});
+        let ((old, a), (new, b)) = tokio::join!(
+            request(
+                &self.client,
+                self.legacy,
+                user.0,
+                "POST",
+                "/api/cli-agents/worktrees",
+                &input
+            ),
+            request(
+                &self.client,
+                self.rust,
+                user.1,
+                "POST",
+                "/api/cli-agents/worktrees",
+                &input
+            )
+        );
+        eprintln!("DOMAIN POST /api/cli-agents/worktrees {old} {new}");
+        assert_eq!((old, new), (200, 503));
+        assert_eq!(a["worktree"]["name"], "offline");
+        assert_eq!(b["code"], "domain_unavailable");
+        assert!(b["error"].as_str().unwrap().contains("D08"));
     }
 }

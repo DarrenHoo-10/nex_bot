@@ -6,6 +6,7 @@ mod legacy;
 mod routing;
 pub use legacy::{LEGACY, workspace_paths, workspace_routes};
 mod bridge;
+mod cli;
 mod devices;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
@@ -182,13 +183,18 @@ fn unavailable() -> http::UnavailableRoutes {
         (connectors::ROUTES, "D17 connectors"),
         (external_bots::ROUTES, "D22 external_bots"),
         (teams::ROUTES, "D23 teams / D25 cli_sessions"),
-        (cli_environment::ROUTES, "D24 cli_environment"),
+        (
+            cli_environment::ROUTES,
+            "D24 cli_environment / D25 sessions",
+        ),
     ] {
         for r in routes {
             disable_route(&mut map, r.path(), why);
         }
     }
     for path in [
+        "/api/cli-agents/accounts",
+        "/api/cli-agents/worktrees",
         "/api/agents/topics",
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
@@ -227,6 +233,14 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/bots/lifecycle/recheck",
     ] {
         map.insert((Method::POST, path), "D06 lifecycle / D08 D14");
+    }
+    for path in [
+        "/api/cli-agents/worktrees",
+        "/api/cli-agents/worktrees/rename",
+        "/api/cli-agents/worktrees/delete",
+        "/api/cli-agents/harnesses/close",
+    ] {
+        map.insert((Method::POST, path), "D24 cli_environment / D08 audit");
     }
     map.insert(
         (Method::POST, "/api/client/push/register"),
@@ -346,6 +360,7 @@ async fn compose(
     .with_service(domains::identity::Avatars(links))
     .with_unavailable(unavailable);
     let state = bridge::install(state, job.clone())?;
+    let state = cli::install(state);
     // D23/D24 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.
     let routes: Vec<_> = domains::REGISTRY
