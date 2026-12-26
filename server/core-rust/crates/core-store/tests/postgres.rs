@@ -754,3 +754,165 @@ async fn late_success_and_proven_non_delivery_decisions() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn legacy_sequence_is_shared_and_cursor_writers_lock_before_allocating() {
+    const INSERT: &str =
+        "INSERT INTO app.legacy_feed(wid,id) VALUES(app.current_wid(),$1) RETURNING legacy_seq";
+    const LOCK: &str =
+        "SELECT id FROM app.users WHERE wid=app.current_wid() AND id='owner' FOR UPDATE";
+    async fn scenario(db: Database) {
+        db.admin.execute("CREATE TABLE app.legacy_feed(
+                wid uuid,id text,legacy_seq bigint NOT NULL,PRIMARY KEY(wid,id),UNIQUE(wid,legacy_seq));
+            SELECT control.protect('app.legacy_feed'),control.guard('app.legacy_feed');
+            SELECT control.attach_legacy_seq('app.legacy_feed','legacy_seq');
+            SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';")
+            .await.expect("two fresh workspaces");
+        let other: Uuid = sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("second workspace");
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        let foreign = workspace(other, 1).0;
+        let f2 = foreign
+            .claim(&db.other, &call())
+            .await
+            .expect("other lease");
+        let seed =
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.users VALUES(app.current_wid(),'owner','active');
+            INSERT INTO app.legacy_feed(wid,id) VALUES(app.current_wid(),'first')";
+        db.seed(&store, &ctx, &f, seed).await;
+        db.seed(&db.other, &foreign, &f2, seed).await;
+        let starts: Vec<i64> =
+            sqlx::query_scalar("SELECT legacy_seq FROM app.legacy_feed ORDER BY legacy_seq")
+                .fetch_all(&db.admin)
+                .await
+                .expect("shared counter");
+        assert_eq!(starts, [1, 2]);
+        assert!(
+            db.runtime
+                .execute("SELECT * FROM control.legacy_binding")
+                .await
+                .is_err()
+        );
+        let mut forged = bound(&db.runtime, &f).await;
+        assert!(
+            forged
+                .execute("INSERT INTO app.legacy_feed VALUES(app.current_wid(),'forged',42)")
+                .await
+                .is_err()
+        );
+        forged.rollback().await.expect("denied");
+
+        // An ordinary sort key need not describe commit order. A consumer
+        // advancing to 4 now would never see 3 on its next incremental page.
+        let mut early = bound(&db.runtime, &f).await;
+        let mut late = bound(&db.runtime, &f).await;
+        let a: i64 = sqlx::query_scalar(INSERT)
+            .bind("early")
+            .fetch_one(&mut *early)
+            .await
+            .expect("early");
+        let b: i64 = sqlx::query_scalar(INSERT)
+            .bind("late")
+            .fetch_one(&mut *late)
+            .await
+            .expect("late");
+        assert_eq!((a, b), (3, 4));
+        late.commit().await.expect("later allocation commits first");
+        let visible: Vec<i64> = sqlx::query_scalar(
+            "SELECT legacy_seq FROM app.legacy_feed WHERE wid=$1 ORDER BY legacy_seq",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("visible");
+        assert_eq!(visible, [1, 4]);
+        early.commit().await.expect("late commit of 2");
+
+        let mut one = bound(&db.runtime, &f).await;
+        let mut two = bound(&db.runtime, &f).await;
+        sqlx::query(LOCK)
+            .fetch_one(&mut *one)
+            .await
+            .expect("owner lock");
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *one)
+            .await
+            .expect("pid");
+        let first: i64 = sqlx::query_scalar(INSERT)
+            .bind("four")
+            .fetch_one(&mut *one)
+            .await
+            .expect("allocate");
+        let second = async move {
+            sqlx::query(LOCK)
+                .fetch_one(&mut *two)
+                .await
+                .expect("same owner");
+            let value = sqlx::query_scalar::<_, i64>(INSERT)
+                .bind("five")
+                .fetch_one(&mut *two)
+                .await
+                .expect("allocate next");
+            two.commit().await.expect("publish second");
+            value
+        };
+        tokio::pin!(second);
+        let blocked = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity
+                    WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("wait graph");
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _=&mut second=>panic!("second writer passed owner lock"),
+            result=tokio::time::timeout(Duration::from_secs(1),blocked)=>result.expect("second waiting"),
+        }
+        one.commit().await.expect("publish first");
+        assert_eq!((first, second.await), (5, 6));
+
+        let mut writer = bound(&db.runtime, &f).await;
+        let kept: i64 = sqlx::query_scalar(
+            "INSERT INTO app.legacy_feed(wid,id) VALUES(app.current_wid(),'first')
+             ON CONFLICT(wid,id) DO UPDATE SET id=excluded.id RETURNING legacy_seq",
+        )
+        .fetch_one(&mut *writer)
+        .await
+        .expect("preserve order on upsert");
+        assert_eq!(kept, 1);
+        assert!(
+            writer
+                .execute("UPDATE app.legacy_feed SET legacy_seq=NULL WHERE id='first'")
+                .await
+                .is_err()
+        );
+        writer
+            .rollback()
+            .await
+            .expect("discard rows but not allocations");
+        let mut next = bound(&db.runtime, &f).await;
+        let number: i64 = sqlx::query_scalar(INSERT)
+            .bind("after rollback")
+            .fetch_one(&mut *next)
+            .await
+            .expect("allocate after rollback");
+        assert!(number > 7);
+        next.commit().await.expect("publish after gap");
+    }
+    isolated(scenario).await;
+}
