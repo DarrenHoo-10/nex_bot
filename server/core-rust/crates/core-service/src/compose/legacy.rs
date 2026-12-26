@@ -66,8 +66,29 @@ pub(super) fn missing_routes() -> Vec<(Route, &'static str)> {
         .collect()
 }
 
-/// G signs the same template W matches, including static siblings of
-/// parameters such as /cli/sessions/start. Never sign a client header.
+/// Sign each public method against its own matcher. Use the intersection
+/// with W's registry: a legacy route owned only by G must not be forwarded.
+pub fn workspace_routes() -> Vec<(&'static str, &'static str)> {
+    let paths = workspace_paths();
+    let mut routes: Vec<_> = LEGACY
+        .lines()
+        .filter(|line| line.starts_with('/'))
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(path, _)| paths.binary_search(path).is_ok())
+        .flat_map(|(path, methods)| methods.split(',').map(move |method| (method, path)))
+        .collect();
+    // These operator routes were introduced after the SQLite snapshot.
+    for path in ["/api/bots/lifecycle/recheck", "/api/models/operations"] {
+        if paths.binary_search(&path).is_ok() {
+            routes.extend([("GET", path), ("POST", path)]);
+        }
+    }
+    routes.sort_unstable();
+    routes.dedup();
+    routes
+}
+
+/// Inventory both the domain registry and the legacy placeholders.
 pub fn workspace_paths() -> Vec<&'static str> {
     let mut paths: Vec<_> = domains::REGISTRY
         .iter()

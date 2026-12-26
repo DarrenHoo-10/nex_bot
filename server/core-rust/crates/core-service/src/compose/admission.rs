@@ -247,7 +247,7 @@ mod tests {
         let settings = serde_json::json!({
             "wid":Uuid::new_v4(),"cut_id":Uuid::new_v4(),"cut_epoch":1,
             "core_id":"public","workspace_core_id":"personal","origin":"http://127.0.0.1:8800",
-            "incoming":"missing","outgoing":"missing","bridge":"missing","workspace_key":"missing",
+            "incoming":"missing","outgoing":"missing","bridge":"missing","workspace_key":"missing","protection":"missing",
             "edge_internal":"127.0.0.1:8802"
         });
         std::fs::write(&config, settings.to_string()).unwrap();

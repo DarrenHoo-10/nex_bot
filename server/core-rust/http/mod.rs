@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub mod errors;
 mod extract;

@@ -258,6 +258,11 @@ fn image_dns_veto_precedes_every_network_exemption() {
         },
     ] {
         for denied in [
+            "[::]:443",
+            "[fe80::abcd]:443",
+            "[febf::ffff]:443",
+            "[64:ff9b::192.168.0.1]:443",
+            "[64:ff9b::7f00:1]:443",
             "169.254.0.1:443",
             "0.1.2.3:443",
             "[::ffff:169.254.0.1]:443",

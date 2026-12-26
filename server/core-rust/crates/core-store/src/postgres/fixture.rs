@@ -171,10 +171,7 @@ pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
             .await
             .expect("fixture connection");
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
-        sqlx::migrate::Migrator::new(path)
-            .await
-            .expect("migration directory")
-            .run(&admin)
+        migrate(&admin, Migration::Apply(&path))
             .await
             .expect("migrations");
         let wid = Uuid::new_v4();

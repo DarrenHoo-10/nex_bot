@@ -80,7 +80,7 @@ impl Runtime<PgWrite> for Adapter {
             match v {
                 Lifecycle::Pair(info) => {
                     if info.rebind.is_none() {
-                        sqlx::query("INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'b','local-owner','active',$1)").bind(info.name).execute(tx.connection()).await.map_err(db_error)?;
+                        sqlx::query("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'b','personal','local-owner','active',$1)").bind(info.name).execute(tx.connection()).await.map_err(db_error)?;
                     }
                     Ok(Some(Created {
                         id: "b".into(),
@@ -162,10 +162,6 @@ async fn seed<'a>(
     platform: &str,
     key: &'a VaultKey,
 ) -> (Value, Services<'a>, crate::postgres::PgStore) {
-    sqlx::query("ALTER TABLE app.bots ADD COLUMN name text")
-        .execute(&db.admin)
-        .await
-        .expect("fixture D06");
     let ctx = context(db.wid, Principal::User("local-owner".into())).await;
     let store = db.store().await;
     let f = ctx.claim(&store, &call()).await.expect("claim");

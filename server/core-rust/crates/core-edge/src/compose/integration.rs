@@ -109,16 +109,18 @@ async fn verify_identity_delivery(
         .try_clone()
         .unwrap()
         .body(change("revoked", "synthetic"));
-    assert_eq!(tampered.send().await.unwrap().status(), 401);
+    // The private endpoint rejects invalid proofs without signalling a
+    // browser session expiry. The original valid delivery must still work.
+    assert_eq!(tampered.send().await.unwrap().status(), 503);
     let invalid = post(&body).body(vec![0xff]).send().await.unwrap();
-    assert_eq!(invalid.status(), 401);
+    assert_eq!(invalid.status(), 503);
     assert!(invalid.headers().contains_key("x-request-id"));
     assert_eq!(invalid.headers()["x-content-type-options"], "nosniff");
     let unsupported = post(&change("deleted", "synthetic")).send().await.unwrap();
     assert_eq!(unsupported.status(), 503);
     assert!(unsupported.text().await.unwrap().contains("D02"));
     assert_eq!(first.send().await.unwrap().status(), 200);
-    assert_eq!(replay.send().await.unwrap().status(), 401);
+    assert_eq!(replay.send().await.unwrap().status(), 503);
     // Lost response. A fresh proof for the same delivery recovers its receipt.
     let retry = post(&body)
         .send()
@@ -302,7 +304,9 @@ async fn scenario(db: Database, end: End) {
         &db.other,
         &wctx,
         &wf,
-        "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+         INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+         INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active')",
     )
     .await;
     if let End::Compare(peer) | End::Processes(peer) = &end {
@@ -388,7 +392,9 @@ async fn scenario(db: Database, end: End) {
     }
     let root = core_domain::domains::identity::random::<32>().unwrap();
     let wcfg = workspace::Settings {
+        protection: ProtectionLog::open_workspace(&dir.0, db.cut, primary).unwrap(),
         auth: WorkspaceAuth {
+            store: db.other.clone(),
             wid: primary,
             epoch: 1,
             incoming: Key::load(&cfg.g_to_w).unwrap(),
@@ -441,7 +447,8 @@ async fn scenario(db: Database, end: End) {
             .await
             .unwrap()
             .status(),
-        401
+        // W cannot classify a direct, unsigned bearer as a revoked session.
+        503
     );
     let old_d05 = get("/api/dictation/stream")
         .bearer_auth("old-token")
@@ -530,7 +537,7 @@ async fn scenario(db: Database, end: End) {
     .await
     .unwrap();
     let file = Uuid::new_v4();
-    db.seed(&db.other,&wctx,&wf,&format!("INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active') ON CONFLICT DO NOTHING; INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');
+    db.seed(&db.other,&wctx,&wf,&format!("INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
         INSERT INTO app.chat_attachments(wid,id,name,mime,size,session_id,bot_id,created_at) VALUES(app.current_wid(),'{file}','fixture.txt','text/plain',4,'{sid}','b',1);
         INSERT INTO app.attachment_objects VALUES(app.current_wid(),'{file}','objects/test',repeat('a',64))")).await;
     for path in [

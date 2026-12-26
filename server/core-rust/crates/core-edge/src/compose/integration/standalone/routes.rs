@@ -149,7 +149,10 @@ impl WorkspaceProbe {
             let status = response.status().as_u16();
             let value: Value = response.json().await.unwrap();
             if route == path {
-                assert_eq!(status, 401, "wrong template for {method} {path}");
+                // Only an explicit session failure can return 401. An invalid
+                // internal proof must not reach an unavailable domain either.
+                assert_eq!(status, 503, "wrong template for {method} {path}");
+                assert!(value["code"].is_null());
             } else {
                 eprintln!("WORKSPACE {method} {path} {status}");
                 if external {
@@ -266,9 +269,8 @@ impl Programs {
         ] {
             pair.compare("POST", path, ext, 503).await;
         }
-        // The separate G proxy still signs the static path on this branch.
-        // Record its behavior explicitly. W's method selection is asserted
-        // independently with the expected template and a mismatched template.
+        // Require G and W to agree on the parameter template. Also exercise
+        // the W listener independently with the expected and wrong templates.
         for (method, path, template, tokens) in [
             (
                 "GET",
@@ -312,15 +314,12 @@ impl Programs {
                 old_public.0, new_public.0, old.0, new.0
             );
             assert_eq!(new_public.0, 401);
-            assert!(
-                new.0 == 401
-                    || new.0
-                        == if path.starts_with("/api/ext/") {
-                            503
-                        } else {
-                            400
-                        }
-            );
+            assert_eq!(old_public.0, 401);
+            if path.starts_with("/api/ext/") {
+                assert_eq!(new, (503, true), "{method} {path}");
+            } else {
+                assert_eq!((old.0, new.0), (400, 400), "{method} {path}");
+            }
             probe.check(&pair.client, method, path, template).await;
         }
         edge.kill().await.unwrap();

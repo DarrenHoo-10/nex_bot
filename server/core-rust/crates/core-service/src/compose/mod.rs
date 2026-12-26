@@ -4,7 +4,7 @@ pub mod admission;
 mod legacy;
 #[cfg(test)]
 mod routing;
-pub use legacy::{LEGACY, workspace_paths};
+pub use legacy::{LEGACY, workspace_paths, workspace_routes};
 mod bridge;
 mod devices;
 #[cfg(all(test, feature = "compose-fixtures"))]
@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub struct Settings {
+    pub protection: core_store::domains::identity::protection::ProtectionLog,
     pub auth: WorkspaceAuth,
     pub bridge: Key,
     pub public_core: String,
@@ -260,6 +261,7 @@ async fn compose(
     shutdown: CancellationToken,
 ) -> Result<Application> {
     let Settings {
+        protection,
         auth,
         bridge,
         public_core,
@@ -329,7 +331,7 @@ async fn compose(
     .with_service(devices::gateway(owner, links.clone()))
     .with_service(links.sync(workspace_core))
     .with_service(links.models())
-    .with_service(links.bots())
+    .with_service(links.bots(protection)?)
     .with_service(links.files(files_key))
     .with_service(domains::identity::Avatars(links))
     .with_unavailable(unavailable);
@@ -354,6 +356,7 @@ struct Config {
     outgoing: PathBuf,
     bridge: PathBuf,
     workspace_key: PathBuf,
+    protection: PathBuf,
     edge_internal: SocketAddr,
     #[cfg(unix)]
     edge_internal_socket: Option<PathBuf>,
@@ -409,9 +412,16 @@ pub async fn start() -> io::Result<()> {
     .await
     .map_err(|_| invalid())?;
     let app = compose(
-        store,
+        store.clone(),
         Settings {
+            protection: core_store::domains::identity::protection::ProtectionLog::open_workspace(
+                &c.protection,
+                c.cut_id,
+                c.wid,
+            )
+            .map_err(|_| invalid())?,
             auth: WorkspaceAuth {
+                store,
                 wid: c.wid,
                 epoch: c.cut_epoch,
                 incoming,

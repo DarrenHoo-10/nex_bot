@@ -25,9 +25,6 @@ pub(super) fn owner(ctx: &WorkspaceContext) -> Result<&str> {
     }
     sync::session(ctx)
 }
-fn unavailable<'a, T: Send + 'a>(reason: &'static str) -> Pending<'a, T> {
-    Box::pin(async move { Err(missing(reason)) })
-}
 impl Links {
     pub fn new(
         auth: Arc<WorkspaceAuth>,
@@ -63,14 +60,39 @@ impl Links {
         }
     }
     pub fn models(self: &Arc<Self>) -> domains::models::Models {
-        domains::models::Models::new(self.cipher.clone(), self.clone(), true)
+        let links = core_store::domains::identity::ModelLinks {
+            events: ModelEvents,
+            network: models::network::Network::Public { exceptions: vec![] },
+        };
+        domains::models::Models::new(self.cipher.clone(), Arc::new(links), true)
     }
-    pub fn bots(self: &Arc<Self>) -> domains::bots::Bots {
-        domains::bots::Bots {
+    pub fn bots(
+        self: &Arc<Self>,
+        protection: core_store::domains::identity::protection::ProtectionLog,
+    ) -> Result<domains::bots::Bots> {
+        // Lifecycle writes and workers are disabled in this composition.
+        // A missing domain must never report that cleanup completed.
+        let mut owners = std::collections::BTreeSet::new();
+        let mut phase = bots::Phase::References;
+        loop {
+            owners.extend(phase.owners().iter().copied());
+            if phase == bots::Phase::Finish {
+                break;
+            }
+            phase = bots::Phase::parse(phase.next())?;
+        }
+        let cleaners = core_store::domains::bots::Cleaners::new(owners.into_iter().map(|owner| {
+            let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = self.clone();
+            (owner, cleaner)
+        }))?;
+        Ok(domains::bots::Bots {
+            protection,
             cipher: self.cipher.clone(),
             links: self.clone(),
+            reads: self.clone(),
             objects: self.clone(),
-        }
+            cleaners,
+        })
     }
     pub fn files(self: &Arc<Self>, key: WorkspaceCipher) -> domains::attachments::Files {
         domains::attachments::Files {
@@ -164,25 +186,12 @@ impl sync::Projection<PgRead> for Links {
     }
 }
 impl domains::identity::CustomAvatars for Links {
-    fn dimensions<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        id: &'a str,
-    ) -> Pending<'a, Option<(u32, u32)>> {
-        Box::pin(async move {
-            tx.check_avatar(id).await?;
-            let (_, bytes) = tx.avatar_bytes(&self.cipher, id).await?;
-            let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-                .with_guessed_format()
-                .map_err(|_| CoreError::Invalid)?;
-            reader
-                .into_dimensions()
-                .map(Some)
-                .map_err(|_| CoreError::Invalid)
-        })
-    }
-    fn remove_unused<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, ()> {
-        Box::pin(async move { tx.drop_avatar(id, None).await })
+    fn dimensions(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()
     }
 }
 impl files::Authorization for Links {
@@ -216,20 +225,20 @@ impl files::References<PgRead, PgWrite> for Links {
             if row.session == session {
                 return Ok(true);
             }
-            Err(missing("D14 attachments / D10 D27 references"))
+            Err(CoreError::MissingService)
         })
     }
     fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a files::Record) -> Pending<'a, bool> {
-        unavailable("D14 / D10 D27 retention")
+        not_connected()
     }
     fn cli_bytes<'a>(&'a self, _: &'a mut PgWrite) -> Pending<'a, i64> {
-        unavailable("D14 / D25 quota")
+        not_connected()
     }
     fn cli_object<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
-        unavailable("D14 / D25 objects")
+        not_connected()
     }
     fn tool<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<files::Tool>> {
-        unavailable("D14 / D08 tools")
+        not_connected()
     }
     fn snapshot<'a>(
         &'a self,
@@ -237,46 +246,49 @@ impl files::References<PgRead, PgWrite> for Links {
         _: Option<&'a str>,
         _: &'a str,
     ) -> Pending<'a, Option<files::Snapshot>> {
-        unavailable("D14 / D08 snapshots")
+        not_connected()
     }
 }
-impl models::Links<PgWrite, PgRead> for Links {
+// D02 authorizes projected sessions and D06 owns model reassignment.
+// Image operations use ModelEvents' fail-closed defaults until D08 is wired.
+struct ModelEvents;
+impl core_store::domains::identity::ModelEvents for ModelEvents {
+    fn running<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
+        not_connected()
+    }
+    fn changed<'a>(&'a self, _: &'a mut PgWrite, _: models::Change<'a>) -> Pending<'a, ()> {
+        not_connected()
+    }
+}
+pub(super) fn not_connected<'a, T: Send + 'a>() -> Pending<'a, T> {
+    Box::pin(async { Err(CoreError::MissingService) })
+}
+
+impl<T> bots::AttachmentStatus<T> for Links {
+    fn attachment_status<'a>(
+        &'a self,
+        _: &'a mut T,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pending<'a, bots::AttachmentState> {
+        not_connected()
+    }
+}
+impl bots::ReadLinks<PgRead> for Links {
     fn authorize_read<'a>(
         &'a self,
         tx: &'a mut PgRead,
-        bot: Option<&'a str>,
-    ) -> Pending<'a, models::Account> {
+        _: bots::Action,
+        _: Option<&'a str>,
+    ) -> Pending<'a, bots::Access> {
         Box::pin(async move {
             owner(tx.context())?;
-            if let Some(id) = bot {
-                tx.check_selected_bot(id).await?;
-            }
-            Ok(models::Account {
+            Ok(bots::Access {
                 owner: true,
-                network: models::network::Network::Public { exceptions: vec![] },
+                platform: None,
+                finance_bot: None,
             })
         })
-    }
-    fn authorize<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: Option<&'a str>,
-    ) -> Pending<'a, models::Account> {
-        unavailable("D15 / D02 authorization")
-    }
-    fn running<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
-        unavailable("D08 runtime")
-    }
-    fn reassign<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: Option<&'a str>,
-        _: Option<&'a str>,
-    ) -> Pending<'a, ()> {
-        unavailable("D06 reassign")
-    }
-    fn changed<'a>(&'a self, _: &'a mut PgWrite, _: models::Change<'a>) -> Pending<'a, ()> {
-        unavailable("D08 audit")
     }
 }
 impl bots::Links<PgWrite> for Links {
@@ -286,7 +298,7 @@ impl bots::Links<PgWrite> for Links {
         _: bots::Action,
         _: Option<&'a str>,
     ) -> Pending<'a, bots::Access> {
-        unavailable("D06 / D02 authorization")
+        not_connected()
     }
     fn update<'a>(
         &'a self,
@@ -294,16 +306,13 @@ impl bots::Links<PgWrite> for Links {
         _: &'a str,
         _: bots::Update<'a>,
     ) -> Pending<'a, ()> {
-        unavailable("D06 / D08 audit")
+        not_connected()
     }
     fn approval_version<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, i64> {
         Box::pin(async move { Ok(tx.approval_mode(bot).await?.map_or(0, |(_, v)| v)) })
     }
     fn inspect<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bots::Impact> {
-        unavailable("D06 lifecycle")
-    }
-    fn clean<'a>(&'a self, _: &'a mut PgWrite, _: bots::Cleanup<'a>) -> Pending<'a, bots::Page> {
-        unavailable("D06 lifecycle")
+        not_connected()
     }
     fn reserve_object<'a>(
         &'a self,
@@ -311,11 +320,22 @@ impl bots::Links<PgWrite> for Links {
         _: &'a str,
         _: &'a str,
     ) -> Pending<'a, bool> {
-        unavailable("D14 object reservation")
+        not_connected()
+    }
+}
+impl bots::Cleaner<PgWrite> for Links {
+    fn clean<'a>(&'a self, _: &'a mut PgWrite, _: bots::Cleanup<'a>) -> Pending<'a, bots::Page> {
+        not_connected()
+    }
+    fn verify<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, bool> {
+        not_connected()
     }
 }
 impl bots::Objects for Links {
-    fn delete<'a>(&'a self, _: &'a str, _: &'a str) -> Pending<'a, bots::Deleted> {
-        unavailable("D14 object deletion")
+    fn delete<'a>(&'a self, _: &'a str, _: &'a str, _: Uuid) -> Pending<'a, bots::Deleted> {
+        not_connected()
+    }
+    fn check_delete<'a>(&'a self, _: &'a str, _: &'a str, _: Uuid) -> Pending<'a, bots::Deleted> {
+        not_connected()
     }
 }

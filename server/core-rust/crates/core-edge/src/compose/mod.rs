@@ -11,7 +11,7 @@ use crate::{
 };
 use core_domain::domains::identity::Key;
 use core_domain::{CoreError, Result, domains::identity::Vault, ports::Call};
-use core_service::compose::{admission, workspace_paths};
+use core_service::compose::{admission, workspace_routes};
 use core_store::postgres::{Permit, PgStore};
 use serde::Deserialize;
 use std::{
@@ -155,7 +155,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         Backend::new(workspace.clone(), keys[0].clone(), 64)?,
         Backend::new(node, keys[2].clone(), 64)?,
         keys[1].clone(),
-        &workspace_paths(),
+        &workspace_routes(),
     )?;
     let legacy = Arc::new(network.accounts());
     let link = Arc::new(bridge::Bridge::new(
@@ -178,7 +178,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         (&c.core_id, &c.origin),
         Bindings {
             legacy,
-            protection: ProtectionLog::open(&c.protection, c.cut_id)?,
+            protection: ProtectionLog::open(&c.protection, c.cut_id, c.wid)?,
             index_key: keys[4].clone(),
             devices: link.clone(),
             events: link,
@@ -204,7 +204,6 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             (Method::GET, core_wire::domains::dictation::PATH),
             "D05 dictation",
         ),
-        ((Method::POST, "/api/auth/email/continue"), "D02 email"),
     ]);
     eprintln!(
         "G unavailable: D01 downloads / D03 APNs / D04 client list / D05 dictation / D18 D20 D21"
@@ -280,7 +279,8 @@ mod tests {
     use super::*;
     #[test]
     fn legacy_and_workspace_templates_are_complete() {
-        let paths = workspace_paths();
+        let paths = core_service::compose::workspace_paths();
+        let routes = workspace_routes();
         let mut matcher = matchit::Router::new();
         for path in &paths {
             matcher.insert(*path, *path).unwrap();
@@ -290,6 +290,12 @@ mod tests {
             .flat_map(|r| r.iter())
         {
             let path = route.path();
+            if !path.starts_with("/internal/") {
+                assert!(
+                    routes.iter().any(|&(_, template)| template == path),
+                    "no proxy method for {path}"
+                );
+            }
             let example = path
                 .split('/')
                 .map(|part| {

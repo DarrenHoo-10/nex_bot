@@ -72,7 +72,7 @@ impl Programs {
                 "wid":cfg.primary, "cut_id":db.cut, "cut_epoch":1, "core_id":cfg.core_id,
                 "workspace_core_id":"personal","origin":cfg.origin,"incoming":cfg.g_to_w,
                 "outgoing":cfg.w_to_g,"bridge":cfg.bridge,"workspace_key":dir.key("workspace"),
-                "edge_internal":internal,
+                "edge_internal":internal, "protection":cfg.protection,
             })
             .to_string(),
         )

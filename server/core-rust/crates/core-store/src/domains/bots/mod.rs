@@ -1,9 +1,16 @@
 //! D06. Cross-domain writers take the workflow lock before locking the
 //! bot row. A lifecycle ticket is checked under that same row lock.
+#[cfg(feature = "test-support")]
+pub mod fixture;
 mod lifecycle;
-pub use lifecycle::Work;
+#[cfg(feature = "test-support")]
+pub const CLEANUP_REMAINS: &str = lifecycle::CLEANUP_REMAINS;
+pub use lifecycle::{Cleaners, PreviewHistory, Work};
 mod objects;
+#[cfg(feature = "test-support")]
+pub const DISCARD_OLD_PREVIEWS: &str = objects::DISCARD_OLD_PREVIEWS;
 mod profile;
+pub use profile::PreparedAvatar;
 mod skill;
 use crate::{
     ReadTx, WriteTx,
@@ -17,7 +24,7 @@ use core_domain::{
     legacy_crypto::WorkspaceCipher,
     legacy_digest::{canonical, hash},
 };
-pub use objects::ObjectClaim;
+pub use objects::{ObjectClaim, ObjectResult};
 use serde_json::{Value, json};
 use uuid::Uuid;
 type Ports = dyn Links<PgWrite>;
@@ -77,7 +84,7 @@ impl PgWrite {
         external: &[String],
     ) -> Result<()> {
         self.lock_workflow().await?;
-        sqlx::query("UPDATE app.bots SET model_connection_id=$2 WHERE wid=app.current_wid() AND
+        sqlx::query("UPDATE app.bots SET model_connection_id=$2 WHERE wid=app.current_wid() AND workspace_id='personal' AND owner_user_id='local-owner' AND
            (model_connection_id=$1 OR ($1 IS NULL AND model_connection_id IS NULL AND status='active' AND NOT(id=ANY($3))))")
             .bind(old).bind(new).bind(external).execute(self.connection()).await.map_err(db_error)?;
         Ok(())

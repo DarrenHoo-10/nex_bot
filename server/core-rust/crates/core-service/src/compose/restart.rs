@@ -57,8 +57,20 @@ async fn run(db: core_store::postgres::fixture::Database) {
     let addr = listener.local_addr().unwrap();
     let root = random::<32>().unwrap();
     let secret = || Key::new(&random::<32>().unwrap()).unwrap();
+    let next = db.fresh_store().await;
+    let dir = std::env::temp_dir().join(format!("compose-restart-{}", Uuid::new_v4()));
+    let builder = &mut std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).unwrap();
+    use core_store::domains::identity::protection::ProtectionLog;
     let settings = Settings {
+        protection: ProtectionLog::open_workspace(&dir, db.cut, db.wid).unwrap(),
         auth: WorkspaceAuth {
+            store: next.clone(),
             wid: db.wid,
             epoch: 1,
             incoming: secret(),
@@ -73,11 +85,10 @@ async fn run(db: core_store::postgres::fixture::Database) {
         files_key: WorkspaceCipher::from_root(&root, None).unwrap(),
         vault: VaultKey::from_root(&root, None).unwrap(),
     };
-    let next = db.fresh_store().await;
     let stop = CancellationToken::new();
     let application = compose(next.clone(), settings, stop.clone()).await.unwrap();
     let server = tokio::spawn(application.serve(listener));
-    // A real unauthorized response proves the new worker is past
+    // An unsigned request is a private protocol failure (503). Receiving it proves the worker is past
     // supervise_with and its atomic activation/recovery transaction.
     let result = reqwest::Client::builder()
         .no_proxy()
@@ -88,7 +99,7 @@ async fn run(db: core_store::postgres::fixture::Database) {
         .send()
         .await
         .unwrap();
-    assert_eq!(result.status(), 401);
+    assert_eq!(result.status(), 503);
     let mut read = next.read(&ctx).await.unwrap();
     assert_eq!(
         read.effect_state(&sending.key).await.unwrap(),
@@ -108,4 +119,6 @@ async fn run(db: core_store::postgres::fixture::Database) {
         .unwrap()
         .unwrap()
         .unwrap();
+    std::fs::remove_file(ProtectionLog::path(&dir, db.cut, Some(db.wid))).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

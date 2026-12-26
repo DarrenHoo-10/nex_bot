@@ -119,7 +119,9 @@ async fn dispatch(
 }
 
 async fn execute(link: &Channel, headers: HeaderMap, body: Bytes) -> Result<Json<Value>> {
-    link.verify(&headers, &body)?;
+    // A broken or repeated service proof is not a browser session verdict.
+    link.verify(&headers, &body)
+        .map_err(core_domain::domains::identity::private_failure)?;
     let service = link.app.service::<domains::devices::Gateway>()?;
     let store = link.app.store()?;
     let ctx = &link.job;

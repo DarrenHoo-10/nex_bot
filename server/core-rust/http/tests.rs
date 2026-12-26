@@ -102,11 +102,31 @@ async fn maps_route_errors_and_hides_extractor_details() {
         .body(Body::empty())
         .expect("fixture");
     let response = app().oneshot(request).await.expect("infallible service");
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         body(response).await,
-        json!({"error":"上一个操作还没完成","code":"busy"})
+        body(errors::api(CoreError::Busy)).await
     );
+    for render in [
+        errors::cli,
+        errors::cli_media_upload,
+        errors::cli_attachment,
+    ] {
+        assert_eq!(
+            render(CoreError::Busy).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(render(CoreError::Conflict).status(), StatusCode::CONFLICT);
+        let busy = render(CoreError::Cli {
+            code: core_wire::public::CliErrorCode::Busy,
+            message: "".into(),
+        });
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body(busy).await,
+            json!({"error":"上一个操作还没完成","code":"busy"})
+        );
+    }
 
     for (payload, error) in [
         (b"[]".to_vec(), "请求失败，请稍后重试"),
@@ -735,10 +755,10 @@ async fn missing_context_and_services_have_safe_diagnostics() {
             HttpRequest::get(path).body(Body::empty()).expect("request"),
         )
         .await;
-        assert_eq!(response.status(), 500);
+        assert_eq!(response.status(), 503);
         assert_eq!(
             body(response).await,
-            json!({"error":"服务出错了，请稍后重试"})
+            json!({"error":"服务暂时不可用，可能正在更新，请稍后重试"})
         );
     }
     let state = AppState::locked(CancellationToken::new())

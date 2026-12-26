@@ -1,6 +1,8 @@
 //! Only repositories inside this crate can see the SQLx transaction.
 mod events;
 mod outbox;
+pub mod registration;
+mod savepoint;
 pub use outbox::{Attempt, Decision, Outcome};
 #[cfg(feature = "test-support")]
 pub mod fixture;
@@ -16,11 +18,34 @@ use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// Only the schema owner applies files. Import principals recheck the
+/// same postcondition and have no DDL rights to repair a missing trigger.
+pub enum Migration<'a> {
+    Apply(&'a std::path::Path),
+    VerifyImport,
+}
+pub async fn migrate(
+    pool: &PgPool,
+    mode: Migration<'_>,
+) -> std::result::Result<(), sqlx::migrate::MigrateError> {
+    if let Migration::Apply(path) = mode {
+        sqlx::migrate::Migrator::new(path.to_path_buf())
+            .await?
+            .run(pool)
+            .await?;
+    }
+    // Re-run even when SQLx skipped every file, including version 999.
+    sqlx::query("SELECT control.attach_bot_scope()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
 
 /// Issued by the local cutover controller, never derived from request headers.
 /// The controller cancels `revoked` on loss of its channel or a new cut.
@@ -69,16 +94,25 @@ pub struct Writer {
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
     workflow: bool,
+    commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    started: Instant,
+    items: Vec<savepoint::Item>,
+    busy: u32,
+    /// An item was left half undone. Nothing may commit any more.
+    broken: bool,
 }
 pub type PgRead = PgTx<Reader>;
 pub type PgWrite = PgTx<Writer>;
 
 pub(crate) fn db_error(error: sqlx::Error) -> CoreError {
+    if matches!(error, sqlx::Error::PoolTimedOut) {
+        return CoreError::Busy;
+    }
     match error.as_database_error().and_then(|e| e.code()).as_deref() {
         Some("P7001") => CoreError::StaleFence,
         Some("42501") => CoreError::Forbidden,
         Some("23505") => CoreError::Conflict,
-        Some("55P03" | "40P01" | "40001") => CoreError::Busy,
+        Some("55P03" | "40P01" | "40001" | "57014" | "25P03" | "25P04") => CoreError::Busy,
         _ => CoreError::Internal,
     }
 }
@@ -161,8 +195,13 @@ impl PgStore {
                 .map_err(db_error)?;
         }
         let wid = self.permit.wid.to_string();
+        let limit = if read {
+            "0".to_owned()
+        } else {
+            format!("{}ms", savepoint::WRITE_LIMIT.as_millis())
+        };
         let bound:String=sqlx::query_scalar("SELECT set_config('app.wid',$1,true),set_config('lock_timeout','200ms',true),set_config('statement_timeout','2s',true),set_config('idle_in_transaction_session_timeout','2s',true),set_config('transaction_timeout',$2,true)")
-            .bind(&wid).bind(if read {"0"} else {"2s"}).fetch_one(&mut *tx).await.map_err(db_error)?;
+            .bind(&wid).bind(limit).fetch_one(&mut *tx).await.map_err(db_error)?;
         if bound != wid {
             return Err(CoreError::Forbidden);
         }
@@ -310,6 +349,9 @@ impl Store for PgStore {
     async fn write(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<PgWrite> {
         self.matches(ctx, fence)?;
         let mut sql = self.begin(ctx, false).await?;
+        // The server's limit started a moment ago. Waiting for a connection
+        // before that is not part of the transaction.
+        let started = Instant::now();
         let result = sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
             .bind(fence.cut_id())
             .bind(number(fence.cut_epoch())?)
@@ -327,6 +369,11 @@ impl Store for PgStore {
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
             workflow: false,
+            commit_checks: Vec::new(),
+            started,
+            items: Vec::new(),
+            busy: 0,
+            broken: false,
         };
         Ok(PgTx {
             sql,
@@ -339,6 +386,11 @@ impl Store for PgStore {
 impl PgWrite {
     pub fn fence(&self) -> &WriteFence {
         &self.mode.fence
+    }
+    /// Revalidate local authority after all database waits, immediately before
+    /// COMMIT. Checks apply to the whole transaction and must never perform I/O.
+    pub fn check_before_commit(&mut self, check: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
+        self.mode.commit_checks.push(check);
     }
     /// Lossy hints only. Durable work must also be discoverable in the DB.
     pub fn notify_on_commit(&mut self, topic: &'static str) {
@@ -356,16 +408,20 @@ impl PgWrite {
         }
         #[cfg(any(test, feature = "test-support"))]
         {
-            let late: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
-                   WHERE l.pid=pg_backend_pid() AND l.locktype='relation'
+            let locked: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT 'app.' || c.relname FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+                   WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.granted
                    AND l.mode IN ('RowShareLock','RowExclusiveLock')
-                   AND c.relkind='r' AND c.relnamespace='app'::regnamespace)",
+                   AND c.relkind IN ('r','p') AND c.relnamespace='app'::regnamespace ORDER BY 1",
             )
-            .fetch_one(&mut *self.sql)
+            .fetch_all(&mut *self.sql)
             .await
             .map_err(db_error)?;
-            assert!(!late, "workflow lock taken after app rows were locked");
+            assert!(
+                locked.is_empty(),
+                "lock_workflow() must precede row locks on {}",
+                locked.join(", ")
+            );
         }
         // Queueing here is normal, so wait longer than for a stray row lock. The
         // transaction timeout still bounds the whole write.
@@ -382,5 +438,43 @@ impl PgWrite {
         }
         self.mode.workflow = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_exhaustion_is_busy_but_pool_shutdown_is_not() {
+        assert_eq!(db_error(sqlx::Error::PoolTimedOut), CoreError::Busy);
+        assert_eq!(db_error(sqlx::Error::PoolClosed), CoreError::Internal);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn database_timeouts_are_retryable_without_hiding_conflicts() {
+        fixture::isolated(|db| async move {
+            for (code, expected) in [
+                ("57014", CoreError::Busy),
+                ("25P03", CoreError::Busy),
+                ("25P04", CoreError::Busy),
+                ("55P03", CoreError::Busy),
+                ("40P01", CoreError::Busy),
+                ("40001", CoreError::Busy),
+                ("23505", CoreError::Conflict),
+                ("42501", CoreError::Forbidden),
+                ("P7001", CoreError::StaleFence),
+                ("22012", CoreError::Internal),
+            ] {
+                let statement = format!("DO $$ BEGIN RAISE SQLSTATE '{code}'; END $$");
+                let error = sqlx::query(&statement)
+                    .execute(&db.admin)
+                    .await
+                    .expect_err("injected");
+                assert_eq!(db_error(error), expected, "{code}");
+            }
+        })
+        .await;
     }
 }

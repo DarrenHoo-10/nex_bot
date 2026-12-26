@@ -1,5 +1,5 @@
 use super::{
-    adapters::Links,
+    adapters::{Links, not_connected},
     domains::devices::{Gateway, Ports},
     missing,
 };
@@ -18,7 +18,11 @@ pub(super) fn gateway(owner: Owner, links: Arc<Links>) -> Gateway {
     Gateway::new(
         owner,
         Ports {
-            identity: links,
+            identity: Arc::new(super::domains::identity::DeviceIdentity {
+                auth: links.auth.clone(),
+                local_node: false,
+                platform: None,
+            }),
             finance: blocked.clone(),
             runtime: blocked.clone(),
             views: blocked.clone(),
@@ -29,39 +33,18 @@ pub(super) fn gateway(owner: Owner, links: Arc<Links>) -> Gateway {
         },
     )
 }
-impl Identity for Links {
-    fn owner<'a>(&'a self, ctx: &'a WorkspaceContext, call: &'a Call) -> Pending<'a, Login> {
-        Box::pin(async move {
-            super::adapters::owner(ctx)?;
-            self.auth.recheck(ctx, call).await?;
-            // G has not supplied the client name, installation or bearer proof.
-            Err(missing("D02 device session"))
-        })
-    }
-    fn phone_active<'a>(
-        &'a self,
-        _: &'a WorkspaceContext,
-        _: &'a str,
-        _: &'a Call,
-    ) -> Pending<'a, bool> {
-        blocked("D02 phone session")
-    }
-}
 // DCP must never acknowledge an execution or start an external effect
 // without the corresponding owner. Only handshake and liveness are enabled.
 struct Unavailable;
-fn blocked<'a, T: Send + 'a>(reason: &'static str) -> Pending<'a, T> {
-    Box::pin(async move { Err(missing(reason)) })
-}
 impl Runtime<PgWrite> for Unavailable {
     fn task_label<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, String> {
-        blocked("D08 tasks")
+        not_connected()
     }
     fn prepare<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Operation> {
-        blocked("D08 tools")
+        not_connected()
     }
     fn masked<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: Value) -> Pending<'a, Value> {
-        blocked("D08 tools")
+        not_connected()
     }
     fn settle<'a>(
         &'a self,
@@ -69,7 +52,7 @@ impl Runtime<PgWrite> for Unavailable {
         _: &'a ReceiptProof<'a>,
         _: &'a Value,
     ) -> Pending<'a, bool> {
-        blocked("D08 tools")
+        not_connected()
     }
     fn reviewed<'a>(
         &'a self,
@@ -77,18 +60,18 @@ impl Runtime<PgWrite> for Unavailable {
         _: &'a ReceiptReview,
         _: Resolution,
     ) -> Pending<'a, ()> {
-        blocked("D08 tools")
+        not_connected()
     }
     fn unknown<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Pending<'a, ()> {
-        blocked("D08 tools")
+        not_connected()
     }
     fn retired<'a>(&'a self, _: &'a mut PgWrite, _: &'a ReceiptProof<'a>) -> Pending<'a, bool> {
-        blocked("D08 tools")
+        not_connected()
     }
 }
 impl Views<PgRead> for Unavailable {
     fn preview<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Preview> {
-        blocked("D08 preview")
+        not_connected()
     }
     fn hold<'a>(
         &'a self,
@@ -98,12 +81,12 @@ impl Views<PgRead> for Unavailable {
         _: f64,
         _: f64,
     ) -> Pending<'a, Value> {
-        blocked("D22 hold")
+        not_connected()
     }
 }
 impl FinanceSessions<PgWrite> for Unavailable {
     fn has_session<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
-        blocked("D21 finance")
+        not_connected()
     }
 }
 impl Updates for Unavailable {
@@ -114,7 +97,7 @@ impl Updates for Unavailable {
         _: bool,
         _: &'a Call,
     ) -> Pending<'a, Option<Release>> {
-        blocked("D01 updates")
+        not_connected()
     }
 }
 impl WakePort<PgRead> for Unavailable {
@@ -123,7 +106,7 @@ impl WakePort<PgRead> for Unavailable {
         _: &'a mut PgRead,
         _: &'a [String],
     ) -> Pending<'a, HashMap<String, WakeInfo>> {
-        blocked("D22 wake")
+        not_connected()
     }
     fn request<'a>(
         &'a self,
@@ -132,11 +115,12 @@ impl WakePort<PgRead> for Unavailable {
         _: &'a str,
         _: &'a Call,
     ) -> Pending<'a, WakeAck> {
-        blocked("D22 wake")
+        not_connected()
     }
 }
 impl AuxiliaryPort for Unavailable {
     fn available(&self) -> core_domain::Result<()> {
+        // Report DCP not_configured before registering any outbox operation.
         Err(missing("D04 auxiliary"))
     }
     fn directory_applied<'a>(
@@ -145,7 +129,7 @@ impl AuxiliaryPort for Unavailable {
         _: &'a str,
         _: &'a Call,
     ) -> Pending<'a, bool> {
-        blocked("D02 directory")
+        not_connected()
     }
     fn perform<'a>(
         &'a self,
@@ -154,6 +138,6 @@ impl AuxiliaryPort for Unavailable {
         _: Auxiliary,
         _: &'a Call,
     ) -> Pending<'a, Value> {
-        blocked("D04 auxiliary")
+        not_connected()
     }
 }

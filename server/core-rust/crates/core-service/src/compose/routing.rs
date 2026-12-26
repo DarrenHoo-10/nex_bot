@@ -104,7 +104,7 @@ async fn action_names_are_ids_only_for_the_parameter_method() {
                     } else if expected == "/api/attachments/{id}" {
                         // The download handler runs. The synthetic context has
                         // no Files port, unlike a real composition.
-                        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
                         assert!(!String::from_utf8_lossy(&body).contains("domain_unavailable"));
                     } else {
                         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {action}");

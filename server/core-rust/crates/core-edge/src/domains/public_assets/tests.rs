@@ -81,9 +81,14 @@ async fn bytes_cache_headers_and_negotiation() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn source(name: &str) -> String {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-    template(&std::fs::read_to_string(root.join(name)).unwrap())
+pub(crate) fn source(name: &str) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["show", &format!("origin/dev:{name}")])
+        .output()
+        .expect("read origin/dev");
+    assert!(out.status.success(), "missing origin/dev:{name}");
+    template(&String::from_utf8(out.stdout).unwrap())
 }
 fn between<'a>(s: &'a str, prefix: &str, suffix: &str) -> &'a str {
     s.split_once(prefix)
