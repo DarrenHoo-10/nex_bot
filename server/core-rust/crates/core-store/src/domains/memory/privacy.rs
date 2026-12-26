@@ -645,3 +645,26 @@ impl PgWrite {
         Ok(())
     }
 }
+
+impl PgWrite {
+    pub(super) async fn retire_memories(&mut self, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let ids:Vec<String>=vals!(self,"WITH RECURSIVE relation(a,b) AS (SELECT memory_id,topic_id FROM app.assistant_topic_evidence
+    UNION SELECT topic_id,parent_id FROM app.assistant_topics WHERE parent_id IS NOT NULL),
+    stale(id) AS (SELECT unnest($1::text[]) UNION SELECT b FROM stale JOIN relation ON id=a)
+    UPDATE app.assistant_memories SET status='retired',updated_at=$2 WHERE id IN (SELECT id FROM stale) AND status='active' RETURNING id",keys,now());
+        exec!(
+            self,
+            "DELETE FROM app.assistant_topic_evidence WHERE topic_id=ANY($1) OR memory_id=ANY($1)",
+            &ids
+        );
+        exec!(
+            self,
+            "DELETE FROM app.user_topic_indexed WHERE topic_id=ANY($1)",
+            &ids
+        );
+        self.drop_refs(&ids, &[]).await
+    }
+}

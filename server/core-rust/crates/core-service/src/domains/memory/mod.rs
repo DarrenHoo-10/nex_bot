@@ -203,7 +203,20 @@ async fn write(
     let op = action(&uri);
     let config = config(&state, &ctx, op).await?;
     let store = state.store()?;
-    let v = &body.value;
+    let mut data = body.value;
+    if matches!(op, "auto-context" | "items/create")
+        && string(&data, "project").is_empty()
+        && !string(&data, "cwd").is_empty()
+    {
+        data["project"] = json!(
+            store
+                .read(&ctx)
+                .await?
+                .memory_project(string(&data, "cwd"), None, None)
+                .await?
+        );
+    }
+    let v = &data;
     let result = match op {
         "retrieval" => Providers::save(&state, &ctx, &fence, &config, v).await?,
         "forget-preview" => json!(store.read(&ctx).await?.memory_preview(OWNER, v).await?),
@@ -223,7 +236,10 @@ async fn write(
             .await?
         }
         "auto-context" => {
-            let text = if v["mode"] == "none" {
+            let text = if v["mode"] == "none"
+                || validate_content("", string(v, "prompt")).is_err()
+                || store.read(&ctx).await?.memory_settings(OWNER).await?["enabled"] != 1
+            {
                 String::new()
             } else {
                 let headers = store

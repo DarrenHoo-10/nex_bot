@@ -112,4 +112,7 @@ mod work;
 mod writes;
 pub use privacy::Erasers;
 pub use work::Ports;
+mod bridge;
 mod mirrors;
+mod project;
+pub use bridge::{LibraryBridge, LibraryGate, LibraryGrant};

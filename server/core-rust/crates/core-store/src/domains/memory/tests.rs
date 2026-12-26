@@ -230,6 +230,7 @@ async fn ten_thousand_notes() {
    let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
    db.seed(&store,&ctx,&fence,BASE).await;
    for start in (1..=10000).step_by(250){
+   if (start-1)%1000==0 {store.renew(&ctx,&fence).await.unwrap();}
    db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
     SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','记录',CASE WHEN i=27 THEN '晴天' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({start},{}) i",start+249)).await;
    }
@@ -278,6 +279,9 @@ async fn bot_preview_revision_tracks_memory_writes_once_per_bot() {
             let mut tx=store.read(&ctx).await.unwrap();
             sqlx::query_as::<_,(i64,i64)>("SELECT coalesce(max(revision) FILTER(WHERE bot_id='a'),0),coalesce(max(revision) FILTER(WHERE bot_id='b'),0) FROM app.bot_lifecycle_revisions").fetch_one(tx.connection()).await.unwrap()
         };
+        // D26 may perform a second, real write to invalidate the generated
+        // summary. Isolate the scope change whose revision we are measuring.
+        db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET summary='' WHERE id='doc'").await;
         let (a,b)=revisions().await;
         db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET scope='bot',bot_id='a' WHERE id='doc'").await;
         assert_eq!(revisions().await,(a+1,b));
@@ -425,5 +429,59 @@ async fn ambiguous_inbox_delivery_does_not_start_a_second_worker() {
     assert!(!tx.memory_complete("fixture",&key,&json!({"failed":true}),&Inbox).await.unwrap());
     assert!(tx.memory_complete("fixture",&next,&json!({"items":[]}),&Inbox).await.unwrap());
     tx.commit().await.unwrap();
+ }).await;
+}
+
+struct Gate(bool);
+impl LibraryGate for Gate {
+    fn verify(&self, _: &core_domain::access::WorkspaceContext) -> Result<LibraryGrant> {
+        Ok(LibraryGrant {
+            owner: "fixture".into(),
+            public_group: false,
+            finance: self.0,
+        })
+    }
+}
+#[tokio::test]
+async fn library_bridge_checks_live_access_and_versions() {
+    use core_domain::domains::library::{self as lib, Change, MemoryWrite, Policy, Sources};
+    use std::sync::Arc;
+    isolated(|db|async move{
+   let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
+   db.seed(&store,&ctx,&fence,BASE).await;
+   let bridge=LibraryBridge{wid:db.wid,gate:Arc::new(Gate(false))};
+   assert!(bridge.permission_memory("允许直接推送"));
+   assert!(!bridge.permission_memory("删除待办无需二次确认"));
+   assert_eq!(bridge.sensitive_words("密码密码贷款"),["密码","贷款"]);
+   let mut read=store.read(&ctx).await.unwrap();
+   assert!(LibraryBridge{wid:Uuid::new_v4(),gate:bridge.gate.clone()}.snapshot(&mut read).await.is_err());
+   assert!(LibraryBridge{wid:db.wid,gate:Arc::new(Gate(true))}.snapshot(&mut read).await.is_err());
+   let inv=bridge.snapshot(&mut read).await.unwrap();
+   assert_eq!(inv.documents.len(),1);assert_eq!(inv.materials.len(),2);
+   drop(read);
+   let mut tx=store.write(&ctx,&fence).await.unwrap();
+   let _=bridge.snapshot(&mut tx).await.unwrap();
+   let mut book=lib::edit::create_book(&[],&json!({"title":"入门","indexContent":"第一页"}),"owner",2,&bridge).unwrap();
+   sqlx::query("INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at) VALUES(app.current_wid(),$1,'personal','fixture','intro','入门','','workspace','active',1,2,2)").bind(&book.id).execute(tx.connection()).await.unwrap();
+   let page=book.pages.remove(0);
+   bridge.change(&mut tx,Change::Put{book:&book,page:&page,previous:None},"owner",2).await.unwrap();
+   bridge.change(&mut tx,Change::Share{page:&page,level:"L3"},"owner",3).await.unwrap();
+   let mut revised=page.clone();revised.content="第二页".into();revised.version=2;revised.access_level="L3".into();
+   bridge.change(&mut tx,Change::Put{book:&book,page:&revised,previous:Some(1)},"owner",4).await.unwrap();
+   assert!(bridge.change(&mut tx,Change::Delete{page:&page},"owner",5).await.is_err());
+   bridge.write_memory(&mut tx,"memory-add",&json!({"project":"me","text":"偏爱红茶"})).await.unwrap();
+   tx.commit().await.unwrap();
+   let mut read=store.read(&ctx).await.unwrap();
+   let inv=bridge.snapshot(&mut read).await.unwrap();
+   assert!(inv.materials.iter().any(|m|m["profile"]==true));
+   assert_eq!(inv.documents.len(),2);
+   assert_eq!(read.memory_detail(&Reader::owner("fixture"),&page.id,None).await.unwrap()["previous"]["content"],"第一页");
+   drop(read);
+   let mut tx=store.write(&ctx,&fence).await.unwrap();
+   bridge.change(&mut tx,Change::Delete{page:&revised},"owner",6).await.unwrap();
+   tx.commit().await.unwrap();
+   let inv=bridge.snapshot(&mut store.read(&ctx).await.unwrap()).await.unwrap();
+   assert_eq!(inv.documents.len(),1);
+   assert!(inv.retired_pages.contains(&(book.id,"index".into())));
  }).await;
 }

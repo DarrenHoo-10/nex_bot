@@ -368,7 +368,10 @@ impl<M: Send> PgTx<M> {
     /// D26's owner-only bookshelf receives no unverified or stale quotation.
     pub async fn library_materials(&mut self, owner: &str) -> Result<(bool, Vec<Value>)> {
         self.check_owner(owner)?;
-        if !matches!(self.context().principal(), Principal::User(_)) {
+        if !matches!(
+            self.context().principal(),
+            Principal::User(_) | Principal::Job(_)
+        ) {
             return Err(CoreError::Forbidden);
         }
         let enabled = self.memory_settings(owner).await?["enabled"] == 1;

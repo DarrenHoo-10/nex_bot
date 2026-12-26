@@ -394,3 +394,46 @@ async fn network_timeout_and_revocation_in_flight() {
    server.abort();
  }).await;
 }
+
+impl core_domain::domains::library::Retrieval for Providers {
+    fn lexical(&self, q: &str, fields: &[(&str, &str)], weight: u8) -> Vec<usize> {
+        Retrieval::lexical(self, q, fields, weight)
+    }
+    fn similarity(&self, q: &core_domain::domains::library::Vector, bytes: &[u8]) -> Option<f64> {
+        if self
+            .model()
+            .is_none_or(|(name, dims)| name != q.model || (dims > 0 && dims != q.values.len()))
+        {
+            return None;
+        }
+        similarity(&q.values, bytes)
+    }
+    fn embed<'a>(
+        &'a self,
+        texts: &'a [String],
+    ) -> Reply<'a, Option<Vec<core_domain::domains::library::Vector>>> {
+        Box::pin(async move {
+            if self.embedding.is_none() {
+                return Ok(None);
+            }
+            let mut result = Vec::new();
+            for batch in texts.chunks(8) {
+                let Some(vectors) = Retrieval::embed(self, batch).await? else {
+                    return Ok(None);
+                };
+                result.extend(
+                    vectors
+                        .into_iter()
+                        .map(|v| core_domain::domains::library::Vector {
+                            model: v.model,
+                            values: v.values,
+                        }),
+                );
+            }
+            Ok(Some(result))
+        })
+    }
+    fn rerank<'a>(&'a self, query: &'a str, texts: &'a [String]) -> Reply<'a, Option<Vec<f64>>> {
+        Retrieval::rerank(self, query, texts)
+    }
+}

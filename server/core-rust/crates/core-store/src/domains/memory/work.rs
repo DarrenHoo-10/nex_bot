@@ -285,7 +285,13 @@ impl PgWrite {
             );
         } else {
             for item in output["items"].as_array().ok_or(CoreError::Invalid)? {
-                if item["isPermissionGrant"] == true {
+                if item["isPermissionGrant"] == true
+                    || permission_memory(&format!(
+                        "{}\n{}",
+                        string(item, "title"),
+                        string(item, "content")
+                    ))
+                {
                     continue;
                 }
                 let title = required(item, "title", 200)?;

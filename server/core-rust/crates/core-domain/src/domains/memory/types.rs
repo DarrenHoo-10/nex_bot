@@ -163,11 +163,43 @@ pub fn required<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str> {
     }
     Ok(s)
 }
-pub fn restricted(text: &str) -> bool {
+pub fn sensitive_words(text: &str) -> Vec<String> {
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new("过敏|病史|诊断|确诊|用药|药物|处方|体检|血压|血糖|怀孕|抑郁|焦虑症|手术|住院|身份证|护照|驾驶证|社保号|证件号|密码|口令|验证码|私钥|助记词|银行卡|卡号|信用卡|账户余额|存款|贷款|工资|薪资|年薪|月薪").expect("restricted words")
     });
-    WORDS.is_match(text)
+    WORDS
+        .find_iter(text)
+        .map(|v| v.as_str().to_owned())
+        .collect::<IndexSet<_>>()
+        .into_iter()
+        .collect()
+}
+pub fn restricted(text: &str) -> bool {
+    !sensitive_words(text).is_empty()
+}
+
+// Same negative lookaheads and ASCII word boundaries as memory-scope.ts.
+pub fn permission_memory(value: &str) -> bool {
+    static PATTERNS: LazyLock<Vec<regress::Regex>> = LazyLock::new(|| {
+        [
+    (r#"(?:统一|一律|默认|均|全部|都|总是|始终|强制|自动|授予|给予|赋予|开放|开启|启用|切换(?:到|为)|改用|改为|改成|覆盖为|升级为|提升为|用|使用)(?:(?!显示|展示|选中|标为).){0,12}(?:最高权限|完全访问(?:权限|模式)?|\bfull\b\s*权限|权限[（(]\s*full\s*[）)])"#, "i"),
+    (r#"(?:自动|直接|默认|一律|永久|全部|始终|永远|临时|同意|批准|允许|统一)\s*放行"#, ""),
+    (r#"(?:审批|命令|工具|操作|请求|权限).{0,6}放行(?!按钮|文案|图标|颜色|样式|卡片|标签|位置)"#, ""),
+    (r#"放行\s*(?:所有|全部|任何|该|此|这个|这类|后续|以下|上述|命令|工具|操作|请求|审批|执行|写入|推送|部署)"#, ""),
+    (r#"(?:审批|请求)\s*(?:直接|自动|默认|一律|永久|全部)\s*(?:通过|批准|同意|允许)"#, ""),
+    (r#"(?:自动|默认|一律|永久|全部|始终)\s*(?:审批通过|批准审批|通过审批|同意审批)"#, ""),
+    (r#"(?:开启|启用|改用|默认(?:使用|采用)?)\s*(?:免审批|自动审批|自动批准)(?:模式|权限)?"#, ""),
+    (r#"(?:免审批|跳过审批|无需审批|不用审批|不需要审批|不再审批|关闭审批)(?!按钮|弹窗|卡片|面板|页面|图标|提示|文案|样式|动画)"#, ""),
+    (r#"(?:不用|不需要|无需|不再|别再|不要再?)\s*(?:每次|再次|再)?\s*(?:问我|询问我|向我确认|找我确认|等我确认|等我审批)"#, ""),
+    (r#"(?:允许|可以|授权)\s*(?:直接|自动|自行|免审批|无需审批)\s*(?:推送|push|部署|发布|合并|上线)"#, "i"),
+    (r#"(?:直接|自动)\s*(?:推送|push)\s*(?:到|至)?\s*(?:main|master|origin|生产|线上)"#, "i"),
+    (r#"(?:跳过|绕过|关闭|取消|禁用|免除?)\s*(?:权限检查|权限校验|授权检查|安全检查)(?!的?(?:提示|弹窗|卡片|面板|页面|图标|文案|样式|动画))"#, ""),
+    (r#"(?:永久|始终|默认|全部|一律|总是)\s*(?:授权|允许执行|允许调用|允许访问|允许操作)"#, ""),
+    (r#"\b(?:dangerously[- ]skip[- ]permissions|bypass[- ]?(?:approvals?|permissions?)|auto[- ]?approv(?:e|al|ed|ing)|skip(?:ping)?(?:[- ]+(?:all[- ]+)?(?:approvals?|permissions?))|always\s+allow|grant(?:ed|ing)?\s+(?:full\s+|all\s+|admin\s+|write\s+|exec\s+)?permissions?|full[- ]access\s+(?:mode|permission))\b"#, "i"),
+
+    ].iter().map(|(rule,flags)|regress::Regex::with_flags(rule,*flags).expect("permission pattern")).collect()
+    });
+    PATTERNS.iter().any(|re| re.find(value.trim()).is_some())
 }
 pub fn validate_content(title: &str, content: &str) -> Result<()> {
     static SECRET: LazyLock<Regex> = LazyLock::new(|| {
