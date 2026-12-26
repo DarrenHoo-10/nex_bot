@@ -310,8 +310,12 @@ impl Table {
             .columns
             .iter()
             .map(|c| {
-                let cast = if c.kind == Kind::Jsonb { "::text" } else { "" };
-                format!("t.{}{cast}", quote(c.target))
+                let column = format!("t.{}", quote(c.target));
+                if c.kind == Kind::Jsonb {
+                    canonical_jsonb(&column)
+                } else {
+                    column
+                }
             })
             .collect::<Vec<_>>()
             .join(",");
@@ -412,8 +416,13 @@ impl Table {
     }
 }
 
-// Use PG's own numeric and object-key formatting on both sides. Passing
-// through an f64 would silently round long decimals before COPY.
+// Both projections use PostgreSQL's recursive object ordering and last-key
+// wins semantics. Arrays keep their order and decimals never pass through f64.
+// The expression is a quoted column or a fixed alias, never JSON input.
+fn canonical_jsonb(expression: &str) -> String {
+    format!("({expression})::jsonb::text")
+}
+
 async fn expected_hash(tx: &mut PgConnection, m: &Mapping, page: &Page) -> Result<Vec<u8>> {
     let mut expected = Context::new(&SHA256);
     let json: Vec<_> = m
@@ -437,9 +446,10 @@ async fn expected_hash(tx: &mut PgConnection, m: &Mapping, page: &Page) -> Resul
                 })
             })
             .collect();
-        let mut canonical = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT v::jsonb::text FROM unnest($1::text[]) WITH ORDINALITY AS j(v,i) ORDER BY i",
-        )
+        let mut canonical = sqlx::query_scalar::<_, Option<String>>(&format!(
+            "SELECT {} FROM unnest($1::text[]) WITH ORDINALITY AS j(v,i) ORDER BY i",
+            canonical_jsonb("v"),
+        ))
         .bind(values)
         .fetch_all(tx)
         .await?

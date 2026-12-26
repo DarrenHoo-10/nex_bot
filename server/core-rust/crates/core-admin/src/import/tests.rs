@@ -684,6 +684,68 @@ fn empty_text_can_be_the_page_cursor_and_a_composite_component() {
 }
 
 #[tokio::test]
+async fn jsonb_hash_ignores_object_order_but_preserves_array_order() {
+    const COLUMNS: &[Column] = &[
+        Column::new("id", Kind::Integer),
+        Column::new("payload", Kind::Jsonb),
+    ];
+    const MAPS: &[Mapping] = &[
+        Mapping::copy("original", "original", &["id"], COLUMNS),
+        Mapping::copy("reordered", "reordered", &["id"], COLUMNS),
+        Mapping::copy("reversed", "reversed", &["id"], COLUMNS),
+    ];
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        let copy = CopyDb::new(
+            r#"
+            CREATE TABLE original(id INTEGER PRIMARY KEY,payload TEXT);
+            CREATE TABLE reordered(id INTEGER PRIMARY KEY,payload TEXT);
+            CREATE TABLE reversed(id INTEGER PRIMARY KEY,payload TEXT);
+            INSERT INTO original VALUES(1,
+                '{"title":"old","z":[{"beta":0,"a":{"y":2,"x":1},"beta":3},4],"title":"new"}');
+            INSERT INTO reordered VALUES(1,
+                '{"z":[{"a":{"x":1,"y":2},"beta":3},4],"title":"new"}');
+            INSERT INTO reversed VALUES(1,
+                '{"z":[4,{"a":{"x":1,"y":2},"beta":3}],"title":"new"}');
+        "#,
+        );
+        db.phase("IMPORTING").await;
+        for m in MAPS {
+            let table = m.table().expect("fixture name");
+            let ddl = format!(
+                "CREATE TABLE {table}(wid uuid,id bigint,payload jsonb,PRIMARY KEY(wid,id));
+                 SELECT control.protect('{table}'),control.guard('{table}');"
+            );
+            db.admin.execute(ddl.as_str()).await.expect("target");
+        }
+        db.admin.execute(PROVISION).await.expect("grant import");
+        let plan = plan(db.wid);
+        let loaded = run(&db, &copy, MAPS, &plan).await.expect("read back");
+        assert_eq!((loaded.inserted, loaded.checked), (3, 3));
+        let hashes: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT source_hash,target_hash FROM control.import_chunk ORDER BY source",
+        )
+        .fetch_all(&db.admin)
+        .await
+        .expect("checkpoints");
+        assert_eq!(hashes.len(), 3);
+        // SQLite evidence is byte-exact. Only the JSONB projection is canonical.
+        assert_ne!(hashes[0].0, hashes[1].0);
+        assert_eq!(hashes[0].1, hashes[1].1);
+        assert_ne!(hashes[0].1, hashes[2].1);
+        let last_wins: bool = sqlx::query_scalar(
+            "SELECT payload->>'title'='new' AND payload#>>'{z,0,beta}'='3' FROM app.original",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .expect("duplicate keys");
+        assert!(last_wins);
+        let replay = run(&db, &copy, MAPS, &plan).await.expect("verify again");
+        assert_eq!((replay.inserted, replay.checked), (0, 3));
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
 async fn jsonb_numbers_preserve_decimal_digits_and_empty_keys_round_trip() {
     const MAP: &[Mapping] = &[Mapping::copy(
         "numbers",
