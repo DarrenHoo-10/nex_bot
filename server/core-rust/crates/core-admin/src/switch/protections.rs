@@ -131,7 +131,7 @@ fn hand_over(dir: &Path, path: &Path, owner: (u32, u32)) -> Result<()> {
     fchown(&file, Some(owner.0), Some(owner.1)).map_err(|_| Failure::Permission)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|_| Failure::Permission)?;
-    file.sync_all().map_err(|_| Failure::Disk)?;
+    files::full_sync(&file).map_err(|_| Failure::Disk)?;
     files::sync_dir(dir)
 }
 

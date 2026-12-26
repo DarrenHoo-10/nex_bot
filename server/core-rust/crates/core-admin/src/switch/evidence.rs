@@ -373,6 +373,30 @@ pub struct IsolationSample {
     pub writes_while_down: u32,
     pub events_while_down: u32,
 }
+#[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainFlow {
+    LoginRefresh,
+    History,
+    MessageAck,
+    DeviceAdmission,
+    WorkerAck,
+}
+pub const MAIN_FLOWS: &[MainFlow] = &[
+    MainFlow::LoginRefresh,
+    MainFlow::History,
+    MainFlow::MessageAck,
+    MainFlow::DeviceAdmission,
+    MainFlow::WorkerAck,
+];
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowSample {
+    pub flow: MainFlow,
+    pub observed_ms: i64,
+    pub passed: u32,
+    pub failed: u32,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Audit {
@@ -380,6 +404,7 @@ pub struct Audit {
     pub pg_hash: String,
     pub restored_files: u64,
     pub restore_errors: u64,
+    pub flows: Vec<FlowSample>,
     pub resources: Vec<ResourceSample>,
     pub active_workers: u32,
     pub unconfirmed_starts: u32,
@@ -616,6 +641,19 @@ impl Audit {
             || self.restored_files != s.expected_files
             || self.restore_errors != 0
         {
+            return Err(Failure::Backup);
+        }
+        let mut seen_flows = BTreeSet::new();
+        for sample in &self.flows {
+            if !seen_flows.insert(sample.flow)
+                || sample.passed == 0
+                || sample.failed != 0
+                || !(0..=86_400_000).contains(&now().saturating_sub(sample.observed_ms))
+            {
+                return Err(Failure::Backup);
+            }
+        }
+        if seen_flows != MAIN_FLOWS.iter().copied().collect() {
             return Err(Failure::Backup);
         }
         if self.active_workers != 0 || self.unconfirmed_starts != 0 {

@@ -394,6 +394,29 @@ pub fn pending(dir: &Path, s: &State) -> Result<serde_json::Value> {
         .map_err(|_| Failure::Ledger)?;
     Ok(serde_json::json!({"paused":s.paused,"pending":items}))
 }
+/// Enforce that no unsettled rollback effects, pending protection intents,
+/// or incomplete-tail domains remain before advancing to a new cut generation.
+pub fn check_ready_for_next(dir: &Path, s: &State) -> Result<()> {
+    if !s.switched {
+        return Ok(());
+    }
+    if !s.paused.is_empty() || !s.incomplete_protections.is_empty() || !s.preserved {
+        return Err(Failure::Ledger);
+    }
+    let db = candidate(dir, s, false)?;
+    let unsettled: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM cut_effect WHERE state IN ('unknown','conflict'))
+             OR EXISTS(SELECT 1 FROM cut_protection WHERE state='pending')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| Failure::Ledger)?;
+    if unsettled {
+        return Err(Failure::Ledger);
+    }
+    Ok(())
+}
 /// Only import a verified existing receipt. Never call an external sender.
 pub fn reconcile(dir: &Path, s: &State, d: Domain, key: &str, mut p: ReturnProof) -> Result<bool> {
     if !valid_hash(key) {

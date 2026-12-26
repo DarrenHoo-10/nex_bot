@@ -119,10 +119,7 @@ impl Journal {
         j.db.execute_batch("CREATE TABLE changes(n INTEGER PRIMARY KEY,body TEXT NOT NULL,checksum TEXT NOT NULL UNIQUE) STRICT;")
             .map_err(|_|Failure::Journal)?;
         j.append(s)?;
-        File::open(root)
-            .and_then(|f| f.sync_all())
-            .or_else(|e| if cfg!(windows) { Ok(()) } else { Err(e) })
-            .map_err(|_| Failure::Journal)?;
+        files::sync_dir(root).map_err(|_| Failure::Journal)?;
         Ok(j)
     }
     pub fn read(root: &Path) -> Result<State> {

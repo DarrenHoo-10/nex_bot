@@ -132,13 +132,95 @@ pub fn sqlite(src: &Path, dst: &Path) -> Result<()> {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+        drop(backup);
+        // Normalize WAL-mode copies to DELETE so read-only integrity checks never
+        // leave -shm/-wal sidecars inside backup or restored directories.
+        to.execute_batch("PRAGMA journal_mode=DELETE;")
+            .map_err(|_| Failure::Backup)?;
     }
     OpenOptions::new()
         .write(true)
         .open(dst)
-        .and_then(|f| f.sync_all())
+        .and_then(|f| full_sync(&f))
         .map_err(|_| Failure::Backup)?;
     integrity(dst)
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct RuntimeStamp {
+    size: u64,
+    header: String,
+    wal_size: u64,
+    wal_hash: String,
+}
+fn hash_regular(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let m = fs::symlink_metadata(path).map_err(|_| Failure::Backup)?;
+    if !m.is_file() {
+        return Err(Failure::Permission);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.nlink() != 1 {
+            return Err(Failure::Permission);
+        }
+    }
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = o.open(path).map_err(|_| Failure::Backup)?;
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|_| Failure::Backup)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+fn runtime_stamp(path: &Path) -> Result<RuntimeStamp> {
+    use std::io::Read;
+    private(path, false)?;
+    let mut f = fs::File::open(path).map_err(|_| Failure::Backup)?;
+    let size = f.metadata().map_err(|_| Failure::Backup)?.len();
+    let mut buf = [0u8; 100];
+    let n = f.read(&mut buf).map_err(|_| Failure::Backup)?;
+    let header: String = buf[..n].iter().map(|b| format!("{b:02x}")).collect();
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let (wal_size, wal_hash) = match fs::symlink_metadata(&wal_path) {
+        Ok(m) => {
+            if !m.is_file() {
+                return Err(Failure::Permission);
+            }
+            let wsize = m.len();
+            let whash = if wsize > 0 {
+                hash_regular(&wal_path)?
+            } else {
+                String::new()
+            };
+            (wsize, whash)
+        }
+        Err(_) => (0, String::new()),
+    };
+    Ok(RuntimeStamp {
+        size,
+        header,
+        wal_size,
+        wal_hash,
+    })
 }
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +231,8 @@ struct Manifest {
     kind: String,
     entries: BTreeMap<String, String>,
     sizes: BTreeMap<String, u64>,
+    #[serde(default)]
+    runtime_stamp: Option<RuntimeStamp>,
 }
 impl Inventory {
     pub fn count(&self, s: &State) -> Result<u64> {
@@ -209,6 +293,14 @@ impl Inventory {
         let dest = dir.join(kind);
         let mut sources = self.sources(s, full)?;
         if kind == "public" {
+            // Confirm live runtime.db remained untouched since FencePrimary/SnapshotPrimary
+            // before reusing primary/runtime.db across the public write-pause window.
+            let primary_dir = dir.join("primary");
+            let primary_manifest = verify(&primary_dir, s, "primary")?;
+            let live_stamp = runtime_stamp(&self.runtime)?;
+            if primary_manifest.runtime_stamp.as_ref() != Some(&live_stamp) {
+                return Err(Failure::SingleWriter);
+            }
             sources.remove("runtime.db");
         }
         if !dest.exists() {
@@ -229,6 +321,9 @@ impl Inventory {
                     target.metadata().map_err(|_| Failure::Backup)?.len(),
                 );
             }
+            let stamp = (kind == "primary")
+                .then(|| runtime_stamp(&self.runtime))
+                .transpose()?;
             let manifest = Manifest {
                 cut: s.cut_id,
                 epoch: s.cut_epoch,
@@ -236,6 +331,7 @@ impl Inventory {
                 kind: kind.to_owned(),
                 entries,
                 sizes,
+                runtime_stamp: stamp,
             };
             save(&tmp.join("manifest.json"), &manifest)?;
             fs::rename(tmp, &dest).map_err(|_| Failure::Disk)?;

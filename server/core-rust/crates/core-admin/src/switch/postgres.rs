@@ -346,7 +346,7 @@ impl Pg {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&path)
-                .and_then(|f| f.sync_all())
+                .and_then(|f| files::full_sync(&f))
                 .map_err(|_| Failure::Backup)?;
         }
         Self::quiet(

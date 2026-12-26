@@ -85,7 +85,7 @@ read -r key
 ## 安装与保护
 
 - 只有 launchd 的 legacy 作业可以启动 Node。提前按交接记录安装 root 持有的 permits/node-mode，0644。legacy-only 使用 service.js 的签名通道。node-safe、node-active 使用现场安装的受信模式入口 node/core/return.js，root 持有、0444 或 0644，消费 CORE_NODE_MODE_FILE。它须核对模式文件和交接记录的 cut、代次和 boot，缺失时拒绝启动。切换时先卸载旧模式再原子更新文件。node-return 钩子只做验证和控制，禁止另起第二个 Node。旧版默认自动恢复全部定时器，严禁替用。
-- 旧区从 G 停止至 route_legacy 经核验前有短暂中断，包含必要的停机与租约到期等待。route_legacy 由站点适配器核对公共凭据并向 N 签发请求，必须验证旧区实际可用和主区返回 503，随后才恢复主区副本。旧区进程只接受签名请求，禁止将浏览器直接转发给它。切回前须实测这段时间，未安装适配器或无法证明隔离时保持 HOLD。
+- 旧区从 G 停止至 route_legacy 经核验前有短暂中断，包含必要的停机与租约到期等待。此外单次切回会依次将 `permits/node-mode` 从 `legacy-only` 切至 `node-safe` 再切至 `node-active`，每次变更均先卸载重启 `cn.nexorai.core.legacy`，因此其余 12 个旧账号在单次切回中会经历三次短暂断连抖动，上线前须在目标 Mac 上实测每次中断时长。route_legacy 由站点适配器核对公共凭据并向 N 签发请求，必须验证旧区实际可用和主区返回 503，随后才恢复主区副本。旧区进程只接受签名请求，禁止将浏览器直接转发给它。切回前须实测这段时间，未安装适配器或无法证明隔离时保持 HOLD。
 - 同机 PG 的私有 socket 组为 _nex_pg_clients。将 PG、Edge、Workspace、导入、影子与备份的本机账号加入此组，确认目录属组和 0750。预建日志目录和 startup.log，归 PG 用户、0600。核对 newsyslog 与按大小轮转的数据库日志保留期限。备份角色须授予 pg_read_all_data 和 BYPASSRLS；控制角色 nex_controller 仅保留只读 SELECT（及 authority/freeze 控制权限）并授予 BYPASSRLS（`ALTER ROLE nex_controller BYPASSRLS`），以便在 `SET LOCAL row_security=off` 下核对两张 protection_commit 与在途计数；权限或 RLS 配置错误（SQLSTATE 42501/28*）会立即报 `invalid_config` 停下，绝不视为数据库离线。备份按 pg_export_snapshot 同一快照从目录枚举 `app` 与 `control` 的全部表做逐表行数与内容 SHA-256 摘要，并记录两 schema 下全部序列的 `(last_value, is_called)` 与仅角色清单。恢复时不执行 globals.sql，只在全新隔离集群创建必要的无登录角色，跳过初始化角色，拒绝表空间路径。恢复角色须能切换为受限 runtime 与 edge，核实本区与跨区 RLS。
 
 - 模板根为 /Users/Shared/nexbot-local，父目录仅管理员可写。ops 内放入同一次签核的 core-admin、core-switch、core-launch、core-site，均须使用 LF。core-site 由控制器核摘要，root 持有、0700。钩子只由 root 安装在 ops/hooks，0700，每个同名 .sha256 文件仅写 64 位小写散列，0600。安装器须独立校验整个发行清单和本工具，不允许服务进程改写。
@@ -106,7 +106,7 @@ read -r key
 2. cut 逐步执行或从意图恢复。先整套备份和恢复验证，后停主区新派发。先核对工人、附件、设备和收据，再冻主区、导入。此期间旧公共服务继续。另起公共窗口后停止旧连接和重连，重读公共快照，核对目录、登录与共享 inbox。以公共行优先的顺序锁住两个 PG 目标，在同一事务复查各自的已封存批次并交接。先 G 后 W。最后核对主区旧端零写、零回落以及另外 12 区正常。
 3. 每次动作开始前将 pending 写入 SQLite，FULL 同步及哈希链复查。中断后重跑同一次 cut 或 rollback。已完成的操作要先查收据。检查出其他代次、文件损坏或不明写者时先排障。公共窗口受 public_timeout_ms 约束，主区按 600 秒约束。不要把这两个时间相加当作登录超时。
 4. rollback 首先持久化更高代次与唯一 rollback_id。激活应答丢失按可能已写处理。核实自动重启已禁、进程及子树退出、socket 关闭。PG 可用时两行一起 freeze，离线时要求独立证明到期与不可重启。只在独立候选副本中准备回退。先写保护记录，再按域处理旧任务和回执，初次启动 NODE_SAFE，换启动号和隐私代次。接管失败保持 HOLD 或已核实的受限服务。禁止客户端缓存回灌。
-5. preserve 在 PG 恢复后冻结原代、保留 PG 并补做归档。next 只接受已核实且无整域暂停、已封存的旧端。重新切换须另备空目标和新一套证据，不能覆盖旧批次。
+5. preserve 在 PG 恢复后冻结原代、保留 PG 并补做归档。next 只接受已核实、无整域暂停、已封存且候选库中零未决对象（`cut_effect` 无 `unknown`/`conflict`、`cut_protection` 无 `pending`、`incomplete_protections` 为空）的旧端。重新切换须另备空目标和新一套证据，不能覆盖旧批次。另注意公共窗口内 `SnapshotPublic` 复用 `primary/runtime.db` 前会快速核对活 `runtime.db` 头与 `-wal` 零变更，而主区（T1 `primary/core.db`）与公共域（T2 `public/core.db`）在身份镜像表上存在受公共窗口约束的短暂时间差。
 6. backup 在低负载时生成独立日常恢复点。restore-check 在独立实例验证最新日常副本。备份含 PG custom 归档和不带密码的角色定义，恢复运行 pg_restore 的出错即停单事务模式，再由导入核对方复查内容、密文、权限和业务链。保留最近五套已验证的日常点，切前、手工及未核实点单独保留。本工具不自动删除旧备份。磁盘准入按实测六项开销之和另留 10 GiB 或总盘 15% 的较高值，每分钟查 status 监控空间，不手删 WAL。
 
 具体接口见 [本机控制合同](control-contract.md)。模板尚未在 Mac 安装或运行。

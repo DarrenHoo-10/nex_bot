@@ -129,6 +129,7 @@ impl LaunchOps for MacOps {
         }
         let tmp = path.join(Uuid::new_v4().to_string());
         let mut file = files::create(&tmp)?;
+        let _cleanup = files::Temporary::file(tmp.clone());
         use std::io::Write;
         writeln!(
             file,
@@ -146,7 +147,8 @@ impl LaunchOps for MacOps {
             file.set_permissions(fs::Permissions::from_mode(0o644))
                 .map_err(|_| Failure::Permission)?;
         }
-        file.sync_all().map_err(|_| Failure::Disk)?;
+        files::full_sync(&file).map_err(|_| Failure::Disk)?;
+        drop(file);
         fs::rename(tmp, target).map_err(|_| Failure::Disk)?;
         files::sync_dir(&path)?;
         Ok(true)

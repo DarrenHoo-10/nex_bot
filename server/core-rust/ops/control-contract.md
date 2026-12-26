@@ -36,7 +36,7 @@
 
 Evidence 绑定当前操作、版本、代次和观测时间，字段名以 switch/evidence.rs 为准。全局事实、域名、步骤名使用 snake_case，阶段使用 SCREAMING_SNAKE_CASE。现场必须保存原始证据，程序另将结构化结果存于本次交接的 evidence 目录。
 
-- 备份清单与恢复。preflight、verify、ready、activate 要提交 audit，给出匹配本轮的 backup_hash 和 pg_hash、与清单完全相等的恢复文件数、零错误，并逐项满足 GATES。必须验证 login_refresh、history、message_ack、device_admission、worker_ack。资源键、类别和预检一致，隔离样本绑定 config_digest 和最近一小时内的 isolation_ms。
+- 备份清单与恢复。preflight、verify、ready、activate 要提交 audit，给出匹配本轮的 backup_hash 和 pg_hash、与清单完全相等的恢复文件数、零错误，并逐项满足 GATES。五条主链路（`login_refresh`、`history`、`message_ack`、`device_admission`、`worker_ack`）除布尔 Fact 外，还必须在 `audit.flows` 逐条提交结构化 `FlowSample`（`flow`、24 小时内的 `observed_ms`、`passed > 0`、`failed == 0`）。资源键、类别和预检一致，隔离样本绑定 config_digest 和最近一小时内的 isolation_ms。
 - 每个资源提交一个 ResourceSample。class 依次为 1 定时、2 共享通道、3 私有通道、4 派活、5 设备、6 其他外发。key 是稳定别名的摘要。按 class 和 key 唯一。接管前 Node 独占，两端封锁后均为零。starting、派发未决、未核实的设备执行、活动工人均阻断。不能因为超时或进程离线就认定已停。
 - 隔离样本逐项覆盖配置中的 12 个不同 wid。错身份拒读和拒写均须实测，越权成功数为零。W 停机期间登录、写入和事件接收均须有正样本，另需 W 挂死与公共入口恢复结论。
 - audit.drills 提供最近 24 小时内各一次在线和离线切回演练，按 switch/evidence.rs 的 Drill 提交。演练使用独立 PG 实例和独立配置路径，演练完成后通过 `export-drill` 导出 `DrillReport`（含发行版本 `release`、控制程序摘要 `supervisor_sha256`、主区/公共区与 12 个旧账号清单、完成时间、退出码、暂停域以及可重算验证的 `handoff.db` 完整哈希链）到受限的 `control/drills/<id>.json`，`report_hash` 取文件 SHA-256。生产核对不要求演练 PG `system_identifier` 或配置文件路径与生产一致，但严禁混用错版本、错控制程序、错账号清单、过期或断链报告。不得拿业务标识或当前 cut_id 充当演练号。核心功能受限禁止激活。

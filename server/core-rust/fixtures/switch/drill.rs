@@ -440,6 +440,15 @@ impl Node {
                     .map(|files| files.count() as u64)
                     .unwrap_or_default(),
                 restore_errors: 0,
+                flows: MAIN_FLOWS
+                    .iter()
+                    .map(|&flow| FlowSample {
+                        flow,
+                        observed_ms: now(),
+                        passed: 1,
+                        failed: 0,
+                    })
+                    .collect(),
                 active_workers: 0,
                 unconfirmed_starts: 0,
                 resources: (1..=6)
@@ -1679,12 +1688,123 @@ fn gate_evidence_must_match_real_counts_not_just_pass_flags() {
         proof.verify(&s, &x.supervisor_sha256, &n.accounts),
         Err(Failure::Backup)
     );
+    let mut proof = valid.clone();
+    proof.audit.as_mut().unwrap().flows[0].passed = 0;
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
+    let mut proof = valid.clone();
+    proof.audit.as_mut().unwrap().flows[1].failed = 1;
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
+    let mut proof = valid.clone();
+    proof.audit.as_mut().unwrap().flows[2].observed_ms = now() - 86_400_001;
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
+    let mut proof = valid.clone();
+    proof.audit.as_mut().unwrap().flows.pop();
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
     let mut proof = valid;
     proof.audit.as_mut().unwrap().drills[1].replays = 1;
     assert_eq!(
         proof.verify(&s, &x.supervisor_sha256, &n.accounts),
         Err(Failure::Drill)
     );
+}
+
+#[test]
+fn public_snapshot_rejects_live_runtime_modification_after_primary_fence() {
+    for wal_mode in [false, true] {
+        let x = Sandbox::new();
+        let wal_conn = wal_mode.then(|| {
+            let c = Connection::open(&x.source.runtime).unwrap();
+            c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
+            c
+        });
+        let mut n = Node::new(&x);
+        let mut s = x.initial();
+        let mut j = Journal::init(&x.root, &s).unwrap();
+        while s.next != SnapshotPublic {
+            advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        }
+        // Simulate an illegal write to live runtime.db between SnapshotPrimary and SnapshotPublic.
+        // In WAL mode with autocheckpoint=0 this mutates only runtime.db-wal without touching the
+        // main file header, proving WAL hashing catches out-of-band writes too.
+        if let Some(conn) = wal_conn.as_ref() {
+            conn.execute("INSERT INTO records VALUES(99, 'rogue-write')", [])
+                .unwrap();
+        } else {
+            Connection::open(&x.source.runtime)
+                .unwrap()
+                .execute("INSERT INTO records VALUES(99, 'rogue-write')", [])
+                .unwrap();
+        }
+        assert_eq!(
+            advance(&mut j, &mut s, &mut x.engine(&mut n)),
+            Err(Failure::SingleWriter)
+        );
+        drop(wal_conn);
+    }
+}
+
+#[test]
+fn next_generation_rejects_unsettled_effects_or_pending_protections() {
+    let x = Sandbox::new();
+    let mut n = Node::new(&x);
+    let mut s = x.initial();
+    let mut j = Journal::init(&x.root, &s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    rollback(&mut j, &mut s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeActive, Complete, 0));
+
+    let dir = x.root.join(s.cut_id.to_string());
+    // Teams domain left two unsettled effects (Unknown & Sending) in candidate core.db.
+    assert_eq!(returning::check_ready_for_next(&dir, &s), Err(Failure::Ledger));
+
+    // Settle both unsettled effects.
+    let mut proof = n.prepare_return(&s, Domain::Teams).unwrap();
+    for idx in [1usize, 2usize] {
+        let op = proof.effects[idx].key.clone();
+        proof.effects[idx].outcome = Outcome::Completed;
+        assert!(returning::reconcile(&dir, &s, Domain::Teams, &op, proof.clone()).unwrap());
+    }
+    assert!(returning::check_ready_for_next(&dir, &s).is_ok());
+
+    // A pending protection record must also block advancing to the next cut.
+    let candidate =
+        Connection::open(dir.join(s.rollback_id.unwrap().to_string()).join("core.db")).unwrap();
+    let pending_ev = digest(b"pending-prot");
+    candidate
+        .execute(
+            "INSERT INTO cut_protection VALUES(?,?,?,?,?,?,?,?)",
+            rusqlite::params![
+                pending_ev,
+                s.cut_id.to_string(),
+                s.wid.to_string(),
+                Some("op-1"),
+                "bot_delete",
+                "bot-1",
+                1i64,
+                "pending"
+            ],
+        )
+        .unwrap();
+    drop(candidate);
+    assert_eq!(returning::check_ready_for_next(&dir, &s), Err(Failure::Ledger));
+
+    let seals = postgres::ScopedSeals::default();
+    assert!(returning::resolve_protection(&dir, &s, &pending_ev, &seals).unwrap());
+    assert!(returning::check_ready_for_next(&dir, &s).is_ok());
 }
 
 #[test]

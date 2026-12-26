@@ -289,6 +289,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             {
                 return Err(Failure::Stale);
             }
+            returning::check_ready_for_next(&files::generation(&root, &s)?, &s)?;
             s = new(s.epoch().checked_add(1).ok_or(Failure::Stale)?)?;
             journal.append(&s)?;
             println!(

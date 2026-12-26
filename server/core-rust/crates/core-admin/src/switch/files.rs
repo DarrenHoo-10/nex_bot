@@ -41,10 +41,22 @@ pub fn directory(path: &Path) -> Result<()> {
     }
     private(path, true)
 }
+pub fn full_sync(file: &File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        nix::fcntl::fcntl(file, nix::fcntl::FcntlArg::F_FULLFSYNC)
+            .map(|_| ())
+            .map_err(std::io::Error::from)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_all()
+    }
+}
 pub fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path)
-        .and_then(|f| f.sync_all())
+        .and_then(|f| full_sync(&f))
         .map_err(|_| Failure::Disk)?;
     #[cfg(not(unix))]
     let _ = path;
@@ -83,6 +95,9 @@ impl Temporary {
         builder.create(&path).map_err(|_| Failure::Disk)?;
         Ok(Self(path))
     }
+    pub fn file(path: PathBuf) -> Self {
+        Self(path)
+    }
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -103,7 +118,7 @@ pub fn save<T: Serialize>(path: &Path, obj: &T) -> Result<()> {
     let _cleanup = Temporary(temp.clone());
     serde_json::to_writer(&mut f, obj).map_err(|_| Failure::Disk)?;
     f.flush()
-        .and_then(|_| f.sync_all())
+        .and_then(|_| full_sync(&f))
         .map_err(|_| Failure::Disk)?;
     drop(f);
     fs::rename(&temp, path).map_err(|_| Failure::Disk)?;
@@ -132,7 +147,7 @@ pub fn copy(src: &Path, dst: &Path) -> Result<()> {
     let mut f = File::open(src).map_err(|_| Failure::Backup)?;
     let mut out = create(dst)?;
     std::io::copy(&mut f, &mut out)
-        .and_then(|_| out.sync_all())
+        .and_then(|_| full_sync(&out))
         .map_err(|_| Failure::Backup)?;
     if hash(src)? != hash(dst)? {
         return Err(Failure::Backup);
