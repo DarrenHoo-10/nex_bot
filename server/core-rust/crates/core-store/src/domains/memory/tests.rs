@@ -693,6 +693,55 @@ impl LibraryGate for Gate {
     }
 }
 #[tokio::test]
+async fn library_note_headers_and_single_input_recheck_current_access() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,r#"UPDATE app.memory_documents SET source_json='{"origin":"manual","raw":"private provenance"}' WHERE id='doc';
+            INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,project_key,kind,title,content,tags_json,source_ref,sensitivity,status,version,content_hash,created_at,updated_at)
+              SELECT app.current_wid(),k,'personal',CASE WHEN k='foreign' THEN 'other' ELSE 'fixture' END,
+                'project','repo','fact','标题',E'首行\r\n第二行','[" 别名 ","别名","",42,"标签"]',
+                CASE WHEN k='sourced' THEN 'doc:doc:v2' ELSE '' END,
+                CASE WHEN k='restricted' THEN 'restricted' ELSE 'normal' END,
+                CASE WHEN k='deleted' THEN 'deleted' ELSE 'active' END,7,repeat('a',64),1,2
+              FROM unnest(ARRAY['sourced','foreign','deleted','restricted','plain']) k"#).await;
+        let bridge=LibraryBridge{wid:db.wid,gate:std::sync::Arc::new(Gate(false))};
+        let mut read=store.read(&ctx).await.unwrap();
+        let catalog=bridge.catalog(&mut read).await.unwrap().source;
+        assert_eq!(catalog.notes.len(),3);
+        assert!(catalog.notes.iter().all(|n| n["project_key"]=="repo" && n.get("content").is_none() && n.get("source_ref").is_none()));
+        assert!(catalog.materials.is_empty());
+        assert!(catalog.documents[0].page.content.is_empty());
+        assert!(catalog.documents[0].page.source.get("raw").is_none());
+        assert_eq!(catalog.documents[0].page.source["origin"],"manual");
+        let input=bridge.note_index_input(&mut read,"sourced").await.unwrap().unwrap();
+        assert_eq!((input.id.as_str(),input.version,input.title.as_str(),input.sensitivity.as_str()),("sourced",7,"标题","normal"));
+        assert_eq!(input.first_line,"首行");
+        assert_eq!(input.aliases,["别名","标签"]);
+        for id in ["foreign","deleted","missing","restricted"]{
+            assert!(bridge.note_index_input(&mut read,id).await.unwrap().is_none());
+        }
+        for denied in [LibraryBridge{wid:Uuid::new_v4(),gate:bridge.gate.clone()},LibraryBridge{wid:db.wid,gate:std::sync::Arc::new(Gate(true))}]{
+            assert!(denied.note_index_input(&mut read,"sourced").await.unwrap().is_none());
+        }
+        drop(read);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        assert!(bridge.note_index_input(&mut tx,"sourced").await.unwrap().is_some());
+        sqlx::query("UPDATE app.memory_documents SET status='deleted' WHERE id='doc'").execute(tx.connection()).await.unwrap();
+        tx.queue_forget(&JournalEntry{id:"note".into(),plan:ForgetPlan{workspace_memories:vec!["plain".into()],..Default::default()}}).await.unwrap();
+        for id in ["sourced","plain"]{assert!(bridge.note_index_input(&mut tx,id).await.unwrap().is_none());}
+        assert_eq!(bridge.catalog(&mut tx).await.unwrap().source.notes.len(),1);
+        tx.commit().await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        assert_eq!(bridge.catalog(&mut read).await.unwrap().source.notes.len(),1);
+        for id in ["sourced","plain"]{assert!(bridge.note_index_input(&mut read,id).await.unwrap().is_none());}
+    }).await;
+}
+
+#[tokio::test]
 async fn library_bridge_checks_live_access_and_versions() {
     use core_domain::domains::library::{self as lib, Change, MemoryWrite, Policy, Sources};
     use std::sync::Arc;
