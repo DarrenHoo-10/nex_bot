@@ -3,6 +3,8 @@
 #[cfg(feature = "test-support")]
 pub mod fixture;
 mod lifecycle;
+#[cfg(feature = "test-support")]
+pub const CLEANUP_REMAINS: &str = lifecycle::CLEANUP_REMAINS;
 pub use lifecycle::{Cleaners, PreviewHistory, ReturnLedger, Work};
 mod objects;
 #[cfg(feature = "test-support")]
