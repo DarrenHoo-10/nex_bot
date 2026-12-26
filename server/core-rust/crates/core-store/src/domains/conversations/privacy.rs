@@ -2,6 +2,7 @@ use super::*;
 
 impl PgWrite {
     pub async fn delete_topic(&mut self, bot: &str, conv: &str, hooks: &Services) -> Result<Value> {
+        self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
         let state:Option<(String,)>=get!(self,"SELECT c.status FROM app.conversations c JOIN app.agent_topics p ON p.conversation_id=c.id
             WHERE c.id=$1 AND p.bot_id=$2 FOR UPDATE OF c",conv,bot);
@@ -41,6 +42,7 @@ impl PgWrite {
         delete: bool,
         hooks: &Services,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
         let selected: Vec<(String, Option<String>)> = rows!(
             self,
@@ -147,7 +149,12 @@ impl PgWrite {
            SELECT id FROM app.conversations WHERE id IN (SELECT conversation_id FROM affected) ORDER BY id FOR UPDATE",&tasks,&refs,&ids);
         let conversations: Vec<_> = affected.into_iter().map(|r| r.0).collect();
         if !conversations.is_empty() {
-            let epoch: i64 = val!(self, "SELECT privacy_epoch+1 FROM app.sync_head");
+            // flush_sync increments once per transaction at commit. Lock the
+            // head until then, including against non-chat privacy changes.
+            let epoch: i64 = val!(
+                self,
+                "SELECT privacy_epoch+1 FROM app.sync_head WHERE wid=app.current_wid() FOR UPDATE"
+            );
             let batches:Vec<(String,Vec<String>,bool)>=rows!(self,"WITH RECURSIVE hit(conversation_id,event_id) AS (
               SELECT e.conversation_id,e.event_id FROM app.session_event e
               WHERE e.conversation_id=ANY($1) AND kind NOT IN ('session_start','branch','redaction') AND (

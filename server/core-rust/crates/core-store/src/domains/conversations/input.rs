@@ -238,6 +238,7 @@ impl PgWrite {
         model: Option<&Value>,
         hooks: &Services,
     ) -> Result<String> {
+        self.lock_workflow().await?;
         let found: Option<(String,)> = get!(
             self,
             "SELECT bot_id FROM app.conversations WHERE id=$1 AND status='open'",
@@ -441,6 +442,7 @@ impl PgWrite {
     /// Claim one eligible topic. Re-scan after taking the inbox lock, never
     /// use a cached message body across cancellation or ownership changes.
     pub async fn drain_chat(&mut self, hooks: &Services) -> Result<bool> {
+        self.lock_workflow().await?;
         let candidate:Option<(String,String)>=get!(self,"SELECT p.bot_id,p.conversation_id FROM app.agent_topic_inputs p
          JOIN app.conversations c ON c.id=p.conversation_id AND c.status='open'
          JOIN app.bots b ON b.id=p.bot_id AND b.status<>'deleted'

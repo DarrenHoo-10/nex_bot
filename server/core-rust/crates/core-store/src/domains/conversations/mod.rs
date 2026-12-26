@@ -1,5 +1,6 @@
-//! D07. Lock order is all participating inboxes in bot-id order, then
-//! conversation, task and inputs. Scheduler callbacks use the same order.
+//! D07. Task transitions take the workspace workflow lock first, then
+//! inboxes in bot-id order, conversation, task and inputs. Callers composing
+//! multiple operations must take lock_workflow before locking any app row.
 //! Reads use PgRead's repeatable snapshot, including the sync cursor.
 use crate::{
     ReadTx, WriteTx,
@@ -63,6 +64,7 @@ impl PgWrite {
         bot: &str,
         external: bool,
     ) -> Result<LockedInbox> {
+        self.lock_workflow().await?;
         let found: Option<(String,)> = get!(
             self,
             "SELECT owner_user_id FROM app.bots WHERE id=$1 AND status<>'deleted' FOR SHARE",

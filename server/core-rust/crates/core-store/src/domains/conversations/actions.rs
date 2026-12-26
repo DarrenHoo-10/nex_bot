@@ -5,6 +5,7 @@ impl PgWrite {
         if !(0..=MAX_SEQ).contains(&seq) {
             return Err(invalid("读取位置无效"));
         }
+        self.lock_workflow().await?;
         if let Some(c) = conv {
             self.topic_scope(bot, c).await?;
             exec!(
@@ -26,6 +27,7 @@ impl PgWrite {
     }
 
     pub async fn new_episode(&mut self, bot: &str, hooks: &Services) -> Result<bool> {
+        self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
         let current:Option<(String,bool)>=get!(self,"SELECT c.id,EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
             FROM app.assistant_conversations a JOIN app.conversations c ON a.conversation_id=c.id WHERE a.bot_id=$1 AND c.status='open' FOR UPDATE OF c",bot);
@@ -43,6 +45,7 @@ impl PgWrite {
         mut s: Submission<'_>,
         hooks: &Services,
     ) -> Result<Sent> {
+        self.lock_workflow().await?;
         self.topic_scope(s.bot, conv).await?;
         let digest = hash(&canonical(
             &json!({"conversationId":conv,"messageId":message,"content":s.content}),
@@ -113,6 +116,7 @@ impl PgWrite {
         session: &str,
         hooks: &Services,
     ) -> Result<Sent> {
+        self.lock_workflow().await?;
         self.topic_scope(bot, conv).await?;
         let prior:Option<(String,Option<Value>)>=get!(self,"SELECT t.objective,d.selection FROM app.tasks t LEFT JOIN app.chat_dispatch d ON d.task_id=t.id
             WHERE t.id=$1 AND t.conversation_id=$2 AND t.ended_at IS NOT NULL AND t.status IN ('failed','cancelled')
@@ -164,6 +168,7 @@ impl PgWrite {
         message: Option<&str>,
         hooks: &Services,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
         if let Some(c) = conv {
             self.topic_scope(bot, c).await?;
@@ -216,6 +221,7 @@ impl PgWrite {
         why: &str,
         hooks: &Services,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         if targets.is_empty() {
             return Ok(());
         }
@@ -259,6 +265,7 @@ impl PgWrite {
         mut s: Selection,
         hooks: &Services,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         selected(&mut s)?;
         if s.group_id.is_some() || s.target_group_id.is_some() {
             if s.group_id.is_some() && s.bot_id.is_some() {
@@ -280,11 +287,6 @@ impl PgWrite {
         let digest = forward_hash(&s);
         if action == "forward" {
             let client = text(&s.client_id, 160)?;
-            exec!(
-                self,
-                "SELECT pg_advisory_xact_lock(hashtextextended(app.current_wid()::text||'forward:'||$1,0))",
-                client
-            );
             let prior: Option<(String,)> = get!(
                 self,
                 "SELECT request_hash FROM app.message_forward_receipts WHERE id=$1",
@@ -406,6 +408,7 @@ impl PgWrite {
         session: &str,
         hooks: &Services,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
         if hooks.external(self, bot).await? {
             return Err(invalid("外部 Bot 不支持此操作"));

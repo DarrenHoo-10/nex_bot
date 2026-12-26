@@ -156,6 +156,7 @@ async fn write(
     let session = &ctx.session().ok_or(CoreError::Unauthorized)?.id;
     let data = data.value;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
+    tx.lock_workflow().await?;
     let bot = || required(&data, "botId", 100);
     let conv = || required(&data, "conversationId", 100);
     let client = || required(&data, "clientId", 200);
@@ -290,7 +291,6 @@ async fn input(tx: &mut PgWrite, data: &Value, session: &str, hooks: &Services) 
     } else {
         serde_json::from_value(data["attachments"].clone()).map_err(|_| invalid("附件无效"))?
     };
-    tx.lock_workflow().await?;
     tx.lock_inbox(bot).await?;
     if data.get("askAction").is_some() || data.get("askId").is_some() {
         let action = data["askAction"].as_str().unwrap_or_default();
@@ -364,6 +364,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     run: |run| {
         Box::pin(async move {
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+            tx.lock_workflow().await?;
             let moved = tx.drain_chat(&*run.state.service::<Links>()?.0).await?;
             tx.commit().await?;
             Ok(Some(
