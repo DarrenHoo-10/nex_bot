@@ -388,6 +388,15 @@ impl<M: Send> PgTx<M> {
 }
 
 impl PgRead {
+    pub async fn check_external_group_upload(
+        &mut self,
+        reader: &dyn core_domain::domains::groups::Reader<Self>,
+        digest: &str,
+        group: &str,
+    ) -> Result<()> {
+        self.verify_external(digest, false, false).await?;
+        self.check_group_upload(reader, group).await
+    }
     pub async fn external_group_file(
         &mut self,
         reader: &dyn core_domain::domains::groups::Reader<Self>,

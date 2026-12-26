@@ -337,6 +337,14 @@ impl Run<'_> {
             let key = self.state.service::<VaultKey>()?;
             let hash = hash.ok_or(CoreError::Forbidden)?;
             if r.op == Op::GroupUpload {
+                // Reject before cloning and decoding the body. Recheck in the
+                // write transaction in case credentials or membership changed.
+                self.state
+                    .store()?
+                    .read(self.ctx)
+                    .await?
+                    .check_external_group_upload(&*groups.1, hash, &r.object)
+                    .await?;
                 let data = r.data.clone();
                 let file = tokio::task::spawn_blocking(move || {
                     core_store::domains::groups::PreparedUpload::prepare(
@@ -363,6 +371,7 @@ impl Run<'_> {
                 .await?
                 .external_group_file(&*groups.1, hash, r)
                 .await?;
+            self.external.signals.seen(self.ctx, hash, false);
             let id = r.sub.clone();
             let download = r.op == Op::GroupDownload;
             return tokio::task::spawn_blocking(move || {
