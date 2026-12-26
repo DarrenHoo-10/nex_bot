@@ -124,24 +124,30 @@ pub const JOBS: &[jobs::Job] = &[
                 let svc = run.state.service::<Services>()?;
                 let key = run.state.service::<VaultKey>()?;
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.recover_jobs(&*svc.runtime, &key).await?;
-                tx.commit().await?;
-                Ok(Some(tokio::time::Instant::now() + Duration::from_secs(60)))
+                let more = tx.recover_jobs(&*svc.runtime, &key).await?;
+                tx.commit_workflow_batch(&run.stop).await?;
+                Ok(Some(
+                    tokio::time::Instant::now()
+                        + Duration::from_millis(if more { 1 } else { 60000 }),
+                ))
             })
         },
     },
     jobs::Job {
         name: "jobs.archive",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(3600)),
+        schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
         run: |run| {
             Box::pin(async move {
                 let svc = run.state.service::<Services>()?;
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.sweep_jobs(&*svc.runtime).await?;
-                tx.commit().await?;
-                Ok(None)
+                let more = tx.sweep_jobs(&*svc.runtime).await?;
+                tx.commit_workflow_batch(&run.stop).await?;
+                Ok(Some(
+                    tokio::time::Instant::now()
+                        + Duration::from_millis(if more { 1 } else { 3600000 }),
+                ))
             })
         },
     },

@@ -13,15 +13,15 @@ fn epoch(v: &Value) -> Option<i64> {
     (ms > 0. && ms <= 8.64e15).then_some(ms as i64)
 }
 fn observed(v: &Value) -> Option<i64> {
-    epoch(v).or_else(|| {
-        Some(
-            (OffsetDateTime::parse(v.as_str()?, &Rfc3339)
-                .ok()?
-                .unix_timestamp_nanos()
-                / 1_000_000) as i64,
-        )
-    })
+    match v {
+        Value::String(s) => {
+            let time = OffsetDateTime::parse(s, &Rfc3339).ok()?;
+            Some((time.unix_timestamp_nanos() / 1_000_000) as i64)
+        }
+        _ => epoch(v),
+    }
 }
+
 fn harness(s: &str) -> String {
     match s.to_ascii_lowercase().as_str() {
         "agy" | "antigravity-cli" => "antigravity",
@@ -274,4 +274,19 @@ pub fn groups(
             Some(g)
         })
         .collect()
+}
+
+#[test]
+fn observed_accepts_epoch_and_rfc3339_without_losing_milliseconds() {
+    assert_eq!(observed(&json!(1_700_000_000)), Some(1_700_000_000_000));
+    assert_eq!(
+        observed(&json!(1_700_000_000_123_i64)),
+        Some(1_700_000_000_123)
+    );
+    assert_eq!(
+        observed(&json!("2023-11-15T06:13:20.123+08:00")),
+        Some(1_700_000_000_123)
+    );
+    assert_eq!(observed(&json!("invalid")), None);
+    assert_eq!(observed(&Value::Null), None);
 }

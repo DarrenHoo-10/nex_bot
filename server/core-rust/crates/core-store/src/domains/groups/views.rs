@@ -1,5 +1,5 @@
 use super::*;
-impl PgWrite {
+impl<M: Send> PgTx<M> {
     pub(super) async fn group_view(&mut self, r: &Room, joined: i64) -> Result<Value> {
         let wid = self.context().wid();
         let last:Option<(String,String)>=sqlx::query_as("SELECT author,content FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND seq>$3 AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1")
@@ -11,14 +11,19 @@ impl PgWrite {
             .unwrap_or_default();
         r.view(joined, preview, unread)
     }
-    pub(super) async fn group_list(&mut self, port: &Port, a: &Actor<'_>) -> Result<Value> {
+    pub(super) async fn group_list(
+        &mut self,
+        port: &dyn Reader<Self>,
+        a: &Actor<'_>,
+        lock: bool,
+    ) -> Result<Value> {
         let ids:Vec<String>=sqlx::query_scalar("SELECT g.id FROM app.native_groups g WHERE wid=$1 AND ($2::text IS NULL OR EXISTS(
             SELECT FROM app.group_members m WHERE m.wid=g.wid AND m.group_id=g.id AND m.bot_id=$2)) ORDER BY updated_at DESC,id")
             .bind(self.context().wid()).bind(a.bot).fetch_all(self.connection()).await.map_err(db_error)?;
         let mut groups = Vec::new();
         let mut manual = true;
         for id in ids {
-            let room = self.room(port, &id).await?;
+            let room = self.load_room(port, &id, lock).await?;
             let joined = room.access(a, false)?;
             manual &= room.members.is_empty();
             groups.push(self.group_view(&room, joined).await?)
@@ -100,6 +105,66 @@ impl PgWrite {
         }
         Ok(view)
     }
+}
+/// Validate, decode and encrypt before opening the workflow transaction.
+pub struct PreparedUpload {
+    name: String,
+    mime: String,
+    size: i64,
+    ciphertext: String,
+}
+impl PreparedUpload {
+    pub fn prepare(svc: &Services<'_>, data: &Value) -> Result<Self> {
+        let file = upload(data, |b| svc.port.mime(b))?;
+        Ok(Self {
+            name: file.name,
+            mime: file.mime,
+            size: file.size,
+            ciphertext: svc.key.encrypt(file.encoded)?,
+        })
+    }
+}
+pub struct SealedFile {
+    name: String,
+    mime: String,
+    cipher: String,
+}
+impl SealedFile {
+    pub fn open(self, key: &VaultKey) -> Result<Value> {
+        let raw = key.decrypt(&self.cipher)?;
+        Ok(json!({"name":self.name,"mime":self.mime,"data":raw.as_str()}))
+    }
+}
+impl PgWrite {
+    pub async fn store_group_upload(
+        &mut self,
+        svc: &Services<'_>,
+        group: &str,
+        file: PreparedUpload,
+    ) -> Result<Value> {
+        let now = self.group_lock().await?;
+        let group = text(&json!(group), 100)?.to_owned();
+        let session = match self.context().principal() {
+            Principal::User(id) if id == "local-owner" => self
+                .context()
+                .session()
+                .ok_or(CoreError::Unauthorized)?
+                .id
+                .clone(),
+            Principal::ExternalBot(bot) => format!("ext-bot:{bot}"),
+            _ => return Err(CoreError::Forbidden),
+        };
+        let room = self.room(svc.port, &group).await?;
+        if let Principal::ExternalBot(bot) = self.context().principal()
+            && !room.member(bot).is_some_and(|m| m.bot.external)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        if room.archived() {
+            return Err(error(409, "群已归档"));
+        }
+        self.insert_group_file(&group, &session, file, now).await
+    }
     pub(super) async fn upload_group(
         &mut self,
         svc: &Services<'_>,
@@ -108,7 +173,16 @@ impl PgWrite {
         data: &Value,
         now: i64,
     ) -> Result<Value> {
-        let file = upload(data, |b| svc.port.mime(b))?;
+        self.insert_group_file(group, session, PreparedUpload::prepare(svc, data)?, now)
+            .await
+    }
+    async fn insert_group_file(
+        &mut self,
+        group: &str,
+        session: &str,
+        file: PreparedUpload,
+        now: i64,
+    ) -> Result<Value> {
         let wid = self.context().wid();
         sqlx::query(
             "DELETE FROM app.group_files WHERE wid=$1 AND message_id IS NULL AND created_at<$2",
@@ -130,8 +204,21 @@ impl PgWrite {
         }
         let id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO app.group_files(wid,id,group_id,session_id,name,size,mime,ciphertext,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-            .bind(wid).bind(&id).bind(group).bind(session).bind(&file.name).bind(file.size).bind(file.mime).bind(svc.key.encrypt(file.encoded)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
+            .bind(wid).bind(&id).bind(group).bind(session).bind(&file.name).bind(file.size).bind(file.mime).bind(file.ciphertext).bind(now).execute(self.connection()).await.map_err(db_error)?;
         Ok(json!({"id":id,"name":file.name,"size":file.size}))
+    }
+}
+impl<M: Send> PgTx<M> {
+    pub(super) async fn sealed_group_file(
+        &mut self,
+        r: &Room,
+        id: &str,
+        joined: i64,
+    ) -> Result<SealedFile> {
+        let (name,mime,cipher):(String,String,String)=sqlx::query_as("SELECT f.name,f.mime,f.ciphertext FROM app.group_files f JOIN app.group_messages m
+            ON f.wid=m.wid AND f.group_id=m.group_id AND f.message_id=m.id WHERE f.wid=$1 AND f.group_id=$2 AND f.id=$3 AND m.deleted_at IS NULL AND m.seq>$4")
+            .bind(self.context().wid()).bind(&r.group).bind(id).bind(joined).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid("群文件不可用"))?;
+        Ok(SealedFile { name, mime, cipher })
     }
     pub(super) async fn group_file(
         &mut self,
@@ -142,9 +229,7 @@ impl PgWrite {
         joined: i64,
     ) -> Result<Value> {
         let id = text(&input["attachmentId"], 100)?;
-        let (name,mime,cipher):(String,String,String)=sqlx::query_as("SELECT f.name,f.mime,f.ciphertext FROM app.group_files f JOIN app.group_messages m
-            ON f.wid=m.wid AND f.group_id=m.group_id AND f.message_id=m.id WHERE f.wid=$1 AND f.group_id=$2 AND f.id=$3 AND m.deleted_at IS NULL AND m.seq>$4 FOR SHARE OF f,m")
-            .bind(self.context().wid()).bind(&r.group).bind(id).bind(joined).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid("群文件不可用"))?;
+        let SealedFile { name, mime, cipher } = self.sealed_group_file(r, id, joined).await?;
         let clear = svc.key.decrypt(&cipher)?;
         let data = clear.as_str();
         if a.bot.is_none() || (a.task.is_none() && input["download"] == true) {

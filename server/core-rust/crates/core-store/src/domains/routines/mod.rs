@@ -1,5 +1,5 @@
 use crate::{
-    ReadTx,
+    ReadTx, WriteTx,
     postgres::{PgTx, PgWrite, db_error},
 };
 use core_domain::{
@@ -11,7 +11,9 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
+mod batch;
 mod commands;
+mod registration;
 mod scheduler;
 const LIVE:&str="SELECT to_jsonb(r)-'wid'-'legacy_seq' FROM app.agent_routines r JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id
  WHERE r.wid=$1 AND b.status<>'deleted' AND b.owner_user_id='local-owner'";
@@ -86,45 +88,34 @@ impl<M: Send> PgTx<M> {
             json!({"occurrence":row,"attempts":attempts,"task":d.task,"messages":d.messages,"steps":d.steps,"streaming":d.streaming}),
         )
     }
-    /// Stop dispatch and drain writers before this snapshot, while the last lease still permits reads.
-    /// The controller must fence that boot before using the snapshot on the old side.
-    pub async fn routine_cutover(&mut self) -> Result<Cutover> {
-        trusted(self.context())?;
-        let wid = self.context().wid();
-        let cursors=sqlx::query_as::<_,(String,i64,Option<i64>,bool)>("SELECT id,version,next_due_at,enabled=1 AND deleted_at IS NULL FROM app.agent_routines WHERE wid=$1")
-            .bind(wid).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(|(id,version,due,enabled)|Cursor{id,version,due,enabled}).collect();
-        let consumed=sqlx::query_as("SELECT routine_id,scheduled_at FROM app.routine_occurrences WHERE wid=$1 AND status<>'pending'").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
-        let manual_ids = sqlx::query_as("SELECT id,routine_id,scheduled_at FROM app.routine_occurrences WHERE wid=$1 AND trigger_source='manual'",
-        )
-        .bind(wid)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        let unsettled:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.routine_occurrences WHERE wid=$1 AND status IN ('pending','running','retrying'))")
-            .bind(wid).fetch_one(self.connection()).await.map_err(db_error)?;
-        Ok(Cutover {
-            wid,
-            cut_epoch: self.context().cut_epoch(),
-            unsettled,
-            cursors,
-            consumed,
-            manual_ids,
-        })
-    }
-    // Traverse actual UTC minutes, exactly as nextDaily does. Converting an ambiguous
-    // local timestamp to UTC directly would choose the second occurrence on fall-back.
-    pub async fn next_daily(&mut self, time: &str, zone: &str, after: i64) -> Result<i64> {
-        minute(time)?;
-        sqlx::query_scalar("WITH anchor AS (SELECT timezone($2,to_timestamp($1::bigint/1000.0)) AS prev)
-            SELECT at_ms FROM anchor CROSS JOIN generate_series(($1::bigint/60000+1)*60000,$1::bigint+176400000,60000::bigint) AS x(at_ms)
-            CROSS JOIN LATERAL (SELECT timezone($2,to_timestamp(at_ms/1000.0)) AS wall) p
-            WHERE to_char(wall,'HH24:MI')=$3 AND (wall::date<>prev::date OR to_char(prev,'HH24:MI')<$3)
-            ORDER BY at_ms LIMIT 1")
-            .bind(after).bind(zone).bind(time).fetch_optional(self.connection()).await.map_err(db_error)?
-            .ok_or_else(||invalid("无法计算下一次每日执行时间"))
+}
+pub(in crate::domains) enum WorkflowItem<T> {
+    Done(T),
+    Deferred,
+    Failed,
+}
+impl<T> WorkflowItem<T> {
+    pub(in crate::domains) fn failed(&self) -> bool {
+        matches!(self, Self::Failed)
     }
 }
 impl PgWrite {
+    /// Integration assertions for callbacks whose caller already holds a
+    /// domain row. Acquiring the workflow lock inside the callback is too late.
+    pub(in crate::domains) async fn require_workflow(&mut self) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let held:bool=sqlx::query_scalar("WITH key AS (SELECT hashtextextended('workflow:'||$1::uuid::text,0) AS k)
+                SELECT EXISTS(SELECT FROM pg_locks,key WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted AND mode='ExclusiveLock'
+                  AND objsubid=1 AND classid::bigint=((k>>32)&4294967295) AND objid::bigint=(k&4294967295))")
+                .bind(self.context().wid()).fetch_one(self.connection()).await.map_err(db_error)?;
+            assert!(
+                held,
+                "caller must acquire lock_workflow() before locking business rows"
+            );
+        }
+        self.lock_workflow().await
+    }
     async fn routines_lock(&mut self) -> Result<i64> {
         trusted(self.context())?;
         self.lock_workflow().await?;

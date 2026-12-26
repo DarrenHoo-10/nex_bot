@@ -1,3 +1,5 @@
+mod late_images;
+
 use super::*;
 use crate::http::{Config, RequestAuth};
 use axum::routing::post;
@@ -137,6 +139,7 @@ struct Adapters {
     fail_image: AtomicBool,
     image_writes: AtomicUsize,
     busy_writes: usize,
+    busy_image: tokio::sync::Notify,
     reads: AtomicUsize,
     writes: AtomicUsize,
 }
@@ -197,15 +200,29 @@ impl Links<PgWrite, PgRead> for Adapters {
             .await?;
             let call = self.image_writes.fetch_add(1, Ordering::Relaxed);
             if call < self.busy_writes || self.fail_image.load(Ordering::Relaxed) {
+                self.busy_image.notify_one();
                 return Err(CoreError::Busy);
             }
             Ok("stored".into())
         })
     }
-    fn changed<'a>(&'a self, _: &'a mut PgWrite, c: Change<'a>) -> Pending<'a, ()> {
+    fn changed<'a>(&'a self, tx: &'a mut PgWrite, c: Change<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
-            if let Some((_, _, data)) = c.audit {
-                assert!(!data.to_string().contains("SYNTHETIC_KEY_16"))
+            if let Some((kind, op, data)) = c.audit {
+                assert!(!data.to_string().contains("SYNTHETIC_KEY_16"));
+                if kind == "model.image.discarded" {
+                    assert!(c.summary.is_none());
+                    let record = data.to_string();
+                    let prior = tx
+                        .accept_delivery(
+                            "discard-audit",
+                            op,
+                            core_domain::access::RequestHash::of(record.as_bytes()),
+                            &record,
+                        )
+                        .await?;
+                    assert!(prior.is_none(), "duplicate image audit");
+                }
             }
             Ok(())
         })
