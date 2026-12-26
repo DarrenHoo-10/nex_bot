@@ -1,5 +1,6 @@
 //! Offline import of closed SQLite backup copies. No SQL, row values,
 //! credential material or paths are retained in errors or progress reports.
+mod order;
 pub mod preferences;
 mod secrets;
 mod source;
@@ -10,6 +11,7 @@ use ring::digest::{Context, SHA256};
 pub use rusqlite::types::Value;
 pub use secrets::Secrets;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use std::{collections::BTreeSet, ffi::OsString, io::BufRead, path::Path, process::ExitCode};
 use uuid::Uuid;
 
@@ -45,6 +47,13 @@ impl From<sqlx::Error> for Error {
 pub enum Kind {
     Text,
     Ciphertext,
+    /// Empty text requires a nonblank object key and a SHA-256 digest.
+    /// By default both are source columns on this row.
+    OffloadableCiphertext {
+        object_key: &'static str,
+        ciphertext_hash: &'static str,
+        lookup: Option<ObjectLookup>,
+    },
     Bytes,
     Integer,
     InternalI64,
@@ -55,6 +64,19 @@ pub enum Kind {
     Timestamptz,
     Uuid,
     TextArray,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ObjectLookup {
+    pub table: &'static str,
+    pub foreign_key: &'static str,
+    pub local_key: &'static str,
+}
+
+impl Kind {
+    fn encrypted(self) -> bool {
+        matches!(self, Self::Ciphertext | Self::OffloadableCiphertext { .. })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -206,6 +228,7 @@ pub struct Report {
     pub tables: u64,
     pub chunks: u64,
     pub checked: u64,
+    pub verified_tables: u64,
     pub inserted: u64,
     pub sealed: bool,
     pub filtered: u64,
@@ -224,10 +247,16 @@ pub struct Audit {
     pub scanned: u64,
     pub filtered: u64,
 }
+struct Input<'a> {
+    snapshot: usize,
+    mapping: &'a Mapping,
+    key: String,
+    count: u64,
+}
+
 impl Plan<'_> {
-    /// Returning false at a durable page boundary pauses the import. For
-    /// deferred foreign keys the final notification follows the group commit.
-    /// Re-enter with the identical plan to resume.
+    /// A false return pauses at a committed page, a completed cycle, or a
+    /// verification boundary. Re-enter with the same plan to recheck and resume.
     pub async fn run(
         &self,
         pool: &PgPool,
@@ -237,26 +266,68 @@ impl Plan<'_> {
         if self.version.is_empty() || files.is_empty() || !(1..=10_000).contains(&self.chunk_size) {
             return Err(Error::Mapping);
         }
+        let mut import = Import::inspect(self, files)?;
+        let version = format!("{}:{}", self.version, self.chunk_size);
+        // Temporary relations outlive page commits. Never lend a session
+        // with staging data to another caller, even after cancellation.
+        let mut conn = pool.acquire().await?;
+        conn.close_on_drop();
+        let dst =
+            target::Destination::begin(&mut conn, self.wid, &import.snapshot, &version).await?;
+        import.report.batch = dst.batch;
+        import.load(&mut conn, &dst, &mut progress).await?;
+        import.verify(&mut conn, &dst, &mut progress).await?;
+        for ((_, hash), file) in import.sources.iter().zip(files) {
+            if source::fingerprint(file.path)? != *hash {
+                return Err(Error::Integrity);
+            }
+        }
+        if self.seal {
+            dst.finish(&mut conn).await?;
+            import.report.sealed = true;
+        }
+        Ok(import.report)
+    }
+}
+
+struct Import<'a> {
+    plan: &'a Plan<'a>,
+    sources: Vec<(source::Source, Vec<u8>)>,
+    snapshot: Vec<u8>,
+    inputs: Vec<Input<'a>>,
+    targets: BTreeMap<String, target::Table>,
+    report: Report,
+}
+
+impl<'a> Import<'a> {
+    fn inspect(plan: &'a Plan<'a>, files: &[Snapshot<'a>]) -> Result<Self> {
         let mut sources = Vec::new();
-        let mut targets = std::collections::BTreeMap::new();
+        let mut inputs: Vec<Input<'_>> = Vec::new();
+        let mut targets = BTreeMap::new();
+        let mut seen = BTreeSet::new();
         let mut combined = Context::new(&SHA256);
-        for file in files {
+        let mut report = Report::default();
+        for (snapshot, file) in files.iter().enumerate() {
             let hash = source::fingerprint(file.path)?;
             let db = source::Source::open(file.path, file.tables)?;
-            for &m in file.tables {
+            for m in file.tables {
+                let key = format!("{snapshot}:{}:{}", m.source, m.target);
+                if !seen.insert(key.clone()) {
+                    return Err(Error::Mapping);
+                }
+                let (count, _, high) = db.stats(m)?;
+                let count = count as u64;
                 if m.omitted() {
-                    continue;
-                }
-                if self.secrets.is_none() && m.columns.iter().any(|c| c.kind == Kind::Ciphertext) {
-                    return Err(Error::Key);
-                }
-                use std::collections::btree_map::Entry;
-                match targets.entry(m.table()?) {
-                    Entry::Vacant(slot) => {
-                        slot.insert((m, 0i64, None::<i64>, 0i64));
+                    report.tables += 1;
+                } else {
+                    if plan.secrets.is_none() && m.columns.iter().any(|c| c.kind.encrypted()) {
+                        return Err(Error::Key);
                     }
-                    Entry::Occupied(slot) => {
-                        let previous = slot.get().0;
+                    let table = targets
+                        .entry(m.table()?)
+                        .or_insert_with(|| target::Table::new(inputs.len()));
+                    if let Some(&first) = table.inputs.first() {
+                        let previous = inputs[first].mapping;
                         if m.disposition != Disposition::Merge
                             || previous.disposition != Disposition::Merge
                             || previous.sequence != m.sequence
@@ -264,101 +335,147 @@ impl Plan<'_> {
                             return Err(Error::Mapping);
                         }
                     }
+                    table.inputs.push(inputs.len());
+                    table.high = table.high.max(high);
+                    report.ignored_columns += m.ignored.len() as u64;
                 }
-            }
-            combined.update(&hash);
-            sources.push((db, hash));
-        }
-        let version = format!("{}:{}", self.version, self.chunk_size);
-        let snapshot = combined.finish();
-        let mut dst =
-            target::Destination::begin(pool, self.wid, snapshot.as_ref(), &version).await?;
-        let mut report = Report {
-            batch: dst.batch,
-            ..Report::default()
-        };
-        let mut seen = BTreeSet::new();
-        for (file_id, ((db, hash), file)) in sources.into_iter().zip(files).enumerate() {
-            for m in file.tables {
-                let source = format!("{file_id}:{}:{}", m.source, m.target);
-                if !seen.insert(source.clone()) {
-                    return Err(Error::Mapping);
-                }
-                let (count, _, high) = db.stats(m)?;
-                let mut audit = Audit {
-                    snapshot: file_id,
+                inputs.push(Input {
+                    snapshot,
+                    mapping: m,
+                    key,
+                    count,
+                });
+                // Keep the audit in declaration order even when the graph
+                // interleaves contributions from several snapshots.
+                report.mappings.push(Audit {
+                    snapshot,
                     source: m.source,
                     target: m.target,
                     disposition: m.disposition,
                     ignored: m.ignored,
                     defaults: m.defaults,
-                    scanned: 0,
+                    scanned: if m.omitted() { count } else { 0 },
                     filtered: 0,
-                };
-                report.tables += 1;
-                if m.omitted() {
-                    audit.scanned = count as u64;
-                    report.mappings.push(audit);
-                    continue;
-                }
-                report.ignored_columns += m.ignored.len() as u64;
-                let pk = dst.prepare(m).await?;
-                let (_, total, max, water) = targets.get_mut(&m.table()?).ok_or(Error::Mapping)?;
-                *water = (*water).max(high);
-                let mut last = Vec::new();
-                let mut number = 0;
-                loop {
-                    let page = db.page(m, &last, self.chunk_size.into(), self.secrets)?;
-                    if page.scanned == 0 {
-                        break;
-                    }
-                    audit.scanned += page.scanned;
-                    let filtered = page.scanned - page.rows.len() as u64;
-                    audit.filtered += filtered;
-                    report.filtered += filtered;
-                    if !page.rows.is_empty() {
-                        if let Some(seq) = m.sequence {
-                            let index = m.index(seq)?;
-                            for row in &page.rows {
-                                let Value::Integer(n) = row[index] else {
-                                    return Err(Error::Invalid);
-                                };
-                                *max = Some(max.map_or(n, |old| old.max(n)));
+                });
+            }
+            combined.update(&hash);
+            sources.push((db, hash));
+        }
+        Ok(Self {
+            plan,
+            sources,
+            snapshot: combined.finish().as_ref().to_vec(),
+            inputs,
+            targets,
+            report,
+        })
+    }
+
+    async fn load(
+        &mut self,
+        conn: &mut sqlx::PgConnection,
+        dst: &target::Destination,
+        progress: &mut impl FnMut(&Report) -> bool,
+    ) -> Result<()> {
+        let groups = dst
+            .order(conn, self.targets.keys().cloned().collect())
+            .await?;
+        for group in groups {
+            let mut tx = dst.transaction(conn).await?;
+            if group.cyclic {
+                sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            for name in group.tables {
+                let table = self.targets.get_mut(&name).ok_or(Error::Mapping)?;
+                for index in table.inputs.clone() {
+                    let input = &self.inputs[index];
+                    let m = input.mapping;
+                    table.prepare(&mut tx, m).await?;
+                    let db = &mut self.sources[input.snapshot].0;
+                    for (number, page) in db.pages(m, self.plan).enumerate() {
+                        let page = page?;
+                        let audit = &mut self.report.mappings[index];
+                        audit.scanned += page.scanned;
+                        let filtered = page.scanned - page.rows.len() as u64;
+                        audit.filtered += filtered;
+                        self.report.filtered += filtered;
+                        if !page.rows.is_empty() {
+                            self.report.inserted += table
+                                .load(&mut tx, dst, input, number as i64, &page)
+                                .await?;
+                            self.report.chunks += 1;
+                        }
+                        if !group.cyclic {
+                            tx.commit().await?;
+                            if !progress(&self.report) {
+                                return Err(Error::Interrupted);
                             }
-                        }
-                        let inserted = dst.chunk(m, &source, &pk, number, &page).await?;
-                        *total += page.rows.len() as i64;
-                        report.inserted += inserted;
-                        report.checked += page.rows.len() as u64;
-                        report.chunks += 1;
-                        if !dst.grouped && !progress(&report) {
-                            return Err(Error::Interrupted);
+                            tx = dst.transaction(conn).await?;
                         }
                     }
-                    number += 1;
-                    last = page.last;
+                    if self.report.mappings[index].scanned != input.count {
+                        return Err(Error::Integrity);
+                    }
+                    self.report.tables += 1;
                 }
-                if audit.scanned != count as u64 {
-                    return Err(Error::Integrity);
+            }
+            if group.cyclic {
+                sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(target::write_error)?;
+            }
+            tx.commit().await?;
+            if group.cyclic && !progress(&self.report) {
+                return Err(Error::Interrupted);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn verify(
+        &mut self,
+        conn: &mut sqlx::PgConnection,
+        dst: &target::Destination,
+        progress: &mut impl FnMut(&Report) -> bool,
+    ) -> Result<()> {
+        // No load transaction is open. Re-project one page at a time, even
+        // for a large cycle, and never trust a saved checkpoint by itself.
+        for table in self.targets.values_mut() {
+            let mut verified = 0;
+            for index in table.inputs.clone() {
+                let input = &self.inputs[index];
+                let db = &mut self.sources[input.snapshot].0;
+                for (number, page) in db.pages(input.mapping, self.plan).enumerate() {
+                    let page = page?;
+                    if !page.rows.is_empty() {
+                        let mut tx = dst.transaction(conn).await?;
+                        table
+                            .check(&mut tx, dst, input, number as i64, &page)
+                            .await?;
+                        tx.commit().await?;
+                        verified += page.rows.len() as i64;
+                        self.report.checked += page.rows.len() as u64;
+                    }
+                    if !progress(&self.report) {
+                        return Err(Error::Interrupted);
+                    }
                 }
-                report.mappings.push(audit);
             }
-            if source::fingerprint(file.path)? != hash {
-                return Err(Error::Integrity);
+            let mut tx = dst.transaction(conn).await?;
+            table
+                .verify(&mut tx, dst, self.inputs[table.inputs[0]].mapping, verified)
+                .await?;
+            tx.commit().await?;
+            self.report.verified_tables += 1;
+            if !progress(&self.report) {
+                return Err(Error::Interrupted);
             }
         }
-        // Audit each destination once, after all contributing snapshots.
-        let grouped = dst.grouped;
-        dst.grouped = true;
-        for (m, total, max, high) in targets.into_values() {
-            dst.verify(&m, (total, max.unwrap_or(0), high)).await?;
-        }
-        dst.finish(self.seal).await?;
-        report.sealed = self.seal;
-        if grouped {
-            progress(&report);
-        }
-        Ok(report)
+        Ok(())
     }
 }
 

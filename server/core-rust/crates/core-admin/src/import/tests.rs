@@ -1,3 +1,5 @@
+mod real_schema;
+
 use super::*;
 use core_store::postgres::fixture::isolated;
 use rusqlite::Connection;
@@ -469,7 +471,6 @@ fn unsafe_source_values_and_primary_keys_are_rejected() {
         "'a','ok',-9007199254740992,1.0",
         "'a','ok',0,1e999",
         "'a','ok',0,-1e999",
-        "'','ok',0,1.0",
         "NULL,'ok',0,1.0",
     ] {
         let copy = CopyDb::new(&format!(
@@ -593,10 +594,285 @@ async fn ciphertext_requires_keys_before_rows_and_rejects_wrong_key() {
         let copy=CopyDb::new(&format!("{schema}INSERT INTO secure VALUES(1,'{encoded}')"));
         let good=Secrets::from_root(&key,None).expect("valid");
         let bad=Secrets::from_root(&[11;32],None).expect("wrong");
+        const OPTIONAL: Mapping = Mapping::copy("images","images",&["id"],&[
+            Column::new("id",Kind::Integer),
+            Column::new("cipher",offload(false)),
+            Column::new("object_key",Kind::Text),
+            Column::new("ciphertext_hash",Kind::Text),
+        ]);
+        let images = CopyDb::new(&format!("CREATE TABLE images(id INTEGER PRIMARY KEY,cipher TEXT,object_key TEXT,ciphertext_hash TEXT);
+            INSERT INTO images VALUES(1,'{encoded}','obj',hex(zeroblob(32)))"));
+        let source = source::Source::open(&images.0,&[OPTIONAL]).expect("image schema");
+        let filtered = Mapping { filter: |_| Ok(false), ..OPTIONAL };
+        assert!(matches!(source.page(&filtered,&[],1,Some(&bad)),Err(Error::Invalid)));
+        assert_eq!(source.page(&OPTIONAL,&[],1,Some(&good)).expect("inline").rows.len(),1);
         let mut plan=plan(db.wid);
         plan.secrets=Some(&bad);
         assert!(matches!(run(&db,&copy,MAP,&plan).await,Err(Error::Invalid)));
         plan.secrets=Some(&good);
         assert_eq!(run(&db,&copy,MAP,&plan).await.expect("ciphertext").inserted,1);
+    }).await;
+}
+
+#[tokio::test]
+async fn more_than_2553_pages_in_one_self_referencing_transaction() {
+    const MAP: &[Mapping] = &[Mapping::copy(
+        "chain",
+        "chain",
+        &["id"],
+        &[
+            Column::new("id", Kind::Integer),
+            Column::new("parent", Kind::Integer),
+            Column::new("label", Kind::Text),
+        ],
+    )];
+    isolated(|db| async move {
+        db.phase("IMPORTING").await;
+        db.admin.execute(format!("CREATE TABLE app.chain(wid uuid,id bigint,parent bigint,label text,PRIMARY KEY(wid,id),
+            FOREIGN KEY(wid,parent) REFERENCES app.chain(wid,id) DEFERRABLE);
+            SELECT control.protect('app.chain'),control.guard('app.chain');{PROVISION}").as_str()).await.expect("schema");
+        let copy=CopyDb::new("CREATE TABLE chain(id INTEGER PRIMARY KEY,parent INTEGER,label TEXT);
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2560)
+            INSERT INTO chain SELECT i,i%2560+1,'text' FROM n;");
+        let settings: (String,String,String) = sqlx::query_as("SELECT current_setting('server_version'),current_setting('max_locks_per_transaction'),current_setting('max_connections')")
+            .fetch_one(&db.admin).await.expect("server settings");
+        eprintln!("PostgreSQL version, locks, connections = {settings:?}");
+        let start = std::time::Instant::now();
+        let report = run(&db,&copy,MAP,&plan(db.wid)).await.expect("full cycle");
+        assert_eq!((report.chunks,report.inserted,report.checked),(2560,2560,2560));
+        eprintln!("2560 pages loaded and verified in {:?}",start.elapsed());
+    }).await;
+}
+
+const fn offload(related: bool) -> Kind {
+    Kind::OffloadableCiphertext {
+        object_key: "object_key",
+        ciphertext_hash: "ciphertext_hash",
+        lookup: if related {
+            Some(ObjectLookup {
+                table: "attachment_objects",
+                local_key: "id",
+                foreign_key: "attachment_id",
+            })
+        } else {
+            None
+        },
+    }
+}
+
+#[test]
+fn empty_text_can_be_the_page_cursor_and_a_composite_component() {
+    const MAP: &[Mapping] = &[Mapping::copy(
+        "pairs",
+        "pairs",
+        &["k", "v"],
+        &[Column::new("k", Kind::Text), Column::new("v", Kind::Text)],
+    )];
+    let copy = CopyDb::new(
+        "CREATE TABLE pairs(k TEXT,v TEXT,PRIMARY KEY(k,v)) WITHOUT ROWID;
+        INSERT INTO pairs VALUES('a','a'),('','a'),('a',''),('','');",
+    );
+    let db = source::Source::open(&copy.0, MAP).expect("schema");
+    let mut last = Vec::new();
+    for (k, v) in [("", ""), ("", "a"), ("a", ""), ("a", "a")] {
+        let page = db.page(&MAP[0], &last, 1, None).expect("one page");
+        assert_eq!(page.rows, [[Value::Text(k.into()), Value::Text(v.into())]]);
+        last = page.last;
+    }
+    assert_eq!(db.page(&MAP[0], &last, 1, None).expect("done").scanned, 0);
+    assert!(source::check_key(&Value::Blob(Vec::new())).is_ok());
+}
+
+#[tokio::test]
+async fn jsonb_numbers_preserve_decimal_digits_and_empty_keys_round_trip() {
+    const MAP: &[Mapping] = &[Mapping::copy(
+        "numbers",
+        "numbers",
+        &["k"],
+        &[
+            Column::new("k", Kind::Text),
+            Column::new("payload", Kind::Jsonb),
+            Column {
+                nullable: true,
+                ..Column::new("other", Kind::Jsonb)
+            },
+        ],
+    )];
+    for number in ["9007199254740992", "-9007199254740992.0", "1e20"] {
+        let copy = CopyDb::new(&format!(
+            "CREATE TABLE numbers(k TEXT PRIMARY KEY,payload TEXT,other TEXT);
+            INSERT INTO numbers VALUES('a','[{number}]',NULL)"
+        ));
+        let db = source::Source::open(&copy.0, MAP).expect("source");
+        assert!(matches!(
+            db.page(&MAP[0], &[], 1, None),
+            Err(Error::Invalid)
+        ));
+    }
+    isolated(|db| async move {
+        db.phase("IMPORTING").await;
+        db.admin.execute(format!("CREATE TABLE app.numbers(wid uuid,k text,payload jsonb,other jsonb,PRIMARY KEY(wid,k));
+            SELECT control.protect('app.numbers'),control.guard('app.numbers');{PROVISION}").as_str()).await.expect("target");
+        let copy = CopyDb::new(r#"CREATE TABLE numbers(k TEXT PRIMARY KEY,payload TEXT,other TEXT);
+            INSERT INTO numbers VALUES('', '{"nested":[-0.0,1e2,1.0,-0,0.00000001]}',NULL),
+                ('a','0.123456789012345678901234567890123456789','null'),
+                ('b','-1.20000e-18','{"x":1.00}');"#);
+        let report = run(&db,&copy,MAP,&plan(db.wid)).await.expect("numeric round trip");
+        assert_eq!((report.inserted,report.checked,report.chunks),(3,3,3));
+        let valid:bool = sqlx::query_scalar("SELECT count(*) FILTER(WHERE k='' AND payload->'nested'='[0,100,1,0,1e-8]'::jsonb AND other IS NULL)=1
+            AND count(*) FILTER(WHERE k='a' AND payload::text='0.123456789012345678901234567890123456789' AND other='null'::jsonb)=1 FROM app.numbers")
+            .fetch_one(&db.admin).await.expect("exact numbers");
+        assert!(valid);
+    }).await;
+}
+
+#[test]
+fn empty_cipher_requires_explicit_metadata_on_row_or_unique_related_row() {
+    const INLINE: Mapping = Mapping::copy(
+        "images",
+        "images",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("ciphertext", offload(false)),
+            Column::new("object_key", Kind::Text),
+            Column::new("ciphertext_hash", Kind::Text),
+        ],
+    );
+    const STRICT: Mapping = Mapping {
+        columns: &[
+            Column::new("id", Kind::Text),
+            Column::new("ciphertext", Kind::Ciphertext),
+            Column::new("object_key", Kind::Text),
+            Column::new("ciphertext_hash", Kind::Text),
+        ],
+        ..INLINE
+    };
+    const LINKED: Mapping = Mapping::copy(
+        "files",
+        "files",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("ciphertext", offload(true)),
+        ],
+    );
+    let key = Secrets::from_root(&[42; 32], None).expect("synthetic key");
+    for (value, good) in [
+        ("'a','','obj',hex(zeroblob(32))", true),
+        ("'a','','  ',hex(zeroblob(32))", false),
+        ("'a','bad','obj',hex(zeroblob(32))", false),
+        ("'a','','obj','bad'", false),
+        ("'a','','obj',NULL", false),
+        ("'a','','obj',replace(hex(zeroblob(32)),'0','g')", false),
+    ] {
+        let copy=CopyDb::new(&format!("CREATE TABLE images(id TEXT PRIMARY KEY,ciphertext TEXT,object_key TEXT,ciphertext_hash TEXT);
+            INSERT INTO images VALUES({value});"));
+        let db = source::Source::open(&copy.0, &[INLINE]).expect("schema");
+        assert!(matches!(db.page(&INLINE, &[], 1, None), Err(Error::Key)));
+        assert_eq!(db.page(&INLINE, &[], 1, Some(&key)).is_ok(), good);
+        assert!(matches!(
+            db.page(&STRICT, &[], 1, Some(&key)),
+            Err(Error::Invalid)
+        ));
+    }
+    let maps = [
+        LINKED,
+        Mapping::omit("attachment_objects", Disposition::Skip),
+    ];
+    for (values, good) in [
+        ("('a','obj',hex(zeroblob(32)))", true),
+        ("('b','obj',hex(zeroblob(32)))", false),
+        ("('a',NULL,hex(zeroblob(32)))", false),
+        ("('a',CAST(x'ff' AS TEXT),hex(zeroblob(32)))", false),
+        (
+            "('a','obj',hex(zeroblob(32))),('a','obj',hex(zeroblob(32)))",
+            false,
+        ),
+    ] {
+        let copy=CopyDb::new(&format!("CREATE TABLE files(id TEXT PRIMARY KEY,ciphertext TEXT);
+            CREATE TABLE attachment_objects(attachment_id TEXT,object_key TEXT,ciphertext_hash TEXT);
+            INSERT INTO files VALUES('a',''); INSERT INTO attachment_objects VALUES{values};"));
+        let db = source::Source::open(&copy.0, &maps).expect("source");
+        assert_eq!(db.page(&LINKED, &[], 1, Some(&key)).is_ok(), good);
+    }
+    let copy = CopyDb::new(
+        "CREATE TABLE files(id TEXT PRIMARY KEY,ciphertext TEXT);
+        CREATE TABLE attachment_objects(attachment_id TEXT,object_key TEXT);",
+    );
+    assert!(matches!(
+        source::Source::open(&copy.0, &maps),
+        Err(Error::Mapping)
+    ));
+}
+
+#[tokio::test]
+async fn cycle_commits_before_dependent_pages_and_verification_can_pause() {
+    const PARENT: &[Mapping] = &[Mapping::copy(
+        "z",
+        "z",
+        &["id"],
+        &[
+            Column::new("id", Kind::Integer),
+            Column::new("a", Kind::Integer),
+        ],
+    )];
+    const CHILD: &[Mapping] = &[
+        Mapping::copy(
+            "after_cycle",
+            "after_cycle",
+            &["id"],
+            &[
+                Column::new("id", Kind::Integer),
+                Column::new("a", Kind::Integer),
+            ],
+        ),
+        Mapping::copy(
+            "a",
+            "a",
+            &["id"],
+            &[
+                Column::new("id", Kind::Integer),
+                Column::new("z", Kind::Integer),
+            ],
+        ),
+    ];
+    isolated(|db| async move {
+        db.phase("IMPORTING").await;
+        db.admin.execute(format!("CREATE TABLE app.z(wid uuid,id bigint,a bigint,PRIMARY KEY(wid,id));
+            CREATE TABLE app.a(wid uuid,id bigint,z bigint,PRIMARY KEY(wid,id),FOREIGN KEY(wid,z) REFERENCES app.z(wid,id));
+            ALTER TABLE app.z ADD FOREIGN KEY(wid,a) REFERENCES app.a(wid,id) DEFERRABLE;
+            CREATE TABLE app.after_cycle(wid uuid,id bigint,a bigint,PRIMARY KEY(wid,id),
+               FOREIGN KEY(wid,a) REFERENCES app.a(wid,id) DEFERRABLE);
+            SELECT control.protect(t::regclass),control.guard(t::regclass) FROM unnest(ARRAY['app.a','app.z','app.after_cycle']) t;
+            {PROVISION}").as_str()).await.expect("cycle");
+        let first = CopyDb::new("CREATE TABLE a(id INTEGER PRIMARY KEY,z INTEGER); INSERT INTO a VALUES(1,2);
+            CREATE TABLE after_cycle(id INTEGER PRIMARY KEY,a INTEGER); INSERT INTO after_cycle VALUES(1,1),(2,1),(3,1);");
+        let second = CopyDb::new("CREATE TABLE z(id INTEGER PRIMARY KEY,a INTEGER); INSERT INTO z VALUES(2,1);");
+        let files = [Snapshot{path:&first.0,tables:CHILD},Snapshot{path:&second.0,tables:PARENT}];
+        let mut plan=plan(db.wid);
+        plan.seal=true;
+        let mut boundaries=Vec::new();
+        assert!(matches!(plan.run(&db.import,&files,|r|{
+            boundaries.push(r.inserted);
+            r.inserted < 3
+        }).await,Err(Error::Interrupted)));
+        assert_eq!(boundaries,[2,3]);
+        let durable:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.z),
+            (SELECT count(*) FROM app.a),(SELECT count(*) FROM app.after_cycle)")
+            .fetch_one(&db.admin).await.expect("commits");
+        assert_eq!(durable,(1,1,1));
+        let mut inserted=0;
+        assert!(matches!(plan.run(&db.import,&files,|r|{
+            inserted=r.inserted;
+            r.checked<2
+        }).await,Err(Error::Interrupted)));
+        assert_eq!(inserted,2);
+        let state:String=sqlx::query_scalar("SELECT state FROM control.import_batch")
+            .fetch_one(&db.admin).await.expect("paused");
+        assert_eq!(state,"loading");
+        let report=plan.run(&db.import,&files,|_|true).await.expect("verified");
+        assert_eq!((report.inserted,report.checked,report.verified_tables),(0,5,3));
+        assert!(report.sealed);
     }).await;
 }
