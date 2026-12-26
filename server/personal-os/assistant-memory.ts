@@ -97,6 +97,9 @@ export class AssistantMemory {
   external?: (signal: AbortSignal) => Promise<unknown>;
   private readonly externalStop = new AbortController();
   composeLibrary?: (settings: Row, signal: AbortSignal) => Promise<void>;
+  /** Avoid re-scanning unchanged embeddings/chunks every 30s across all bots when nothing changed. */
+  private readonly cleanEmbed = new Map<string, { changes: number; version: unknown; fingerprint: string }>();
+  private cleanChunkEmbed?: { changes: number; version: unknown; fingerprint: string };
   constructor(readonly store: CoreStore, readonly changed: () => void = () => {}) {
     store.run("UPDATE assistant_usage SET status='unknown',finished_at=? WHERE status='running'", now());
     // Recalled: topics, and the facts no topic covers (a fact is covered while it is evidence of an active topic).
@@ -374,14 +377,14 @@ export class AssistantMemory {
   start() { if (!this.timer) this.timer = setInterval(() => { void this.flush(); }, 5000); }
   flush() {
     if (this.closing) return this.pending ?? Promise.resolve();
-    const before = this.store.totalChanges;
+    const before = this.store.contentChanges;
     // A newly raised health alert can create a todo even when the memory pump has no work.
     try { this.health?.check(); } catch { /* checked again on a later tick */ }
     void this.health?.watch().catch(() => {});
     if (this.pending) return this.pending;
     this.pending = this.pump().catch(() => {}).finally(() => {
       this.pending = undefined;
-      if (!this.closing && this.store.totalChanges !== before) this.changed();
+      if (!this.closing && this.store.contentChanges !== before) this.changed();
     });
     return this.pending;
   }
@@ -432,11 +435,11 @@ export class AssistantMemory {
   /** Starts work the pump does not wait for, unless the same work is still going on. */
   lane(name: string, run: () => Promise<unknown>) {
     if (this.closing || this.lanes.has(name)) return;
-    const before = this.store.totalChanges;
+    const before = this.store.contentChanges;
     // It begins on the next turn, so that it finds itself in its lane.
     this.lanes.set(name, Promise.resolve().then(run).then(() => {}, () => {}).finally(() => {
       this.lanes.delete(name);
-      if (!this.closing && this.store.totalChanges !== before) this.changed();
+      if (!this.closing && this.store.contentChanges !== before) this.changed();
     }));
   }
   busy(name: string) { return this.lanes.has(name); }
@@ -709,7 +712,10 @@ export class AssistantMemory {
     const waiting = rows.map(row => Number(row.next_at)).filter(next => next > at);
     const next = waiting.length >= active.length ? Math.min(...waiting) : at + 30000;
     const error = rows.find(row => row.error)?.error ?? null;
+    const before = this.store.totalChanges;
     this.store.run('UPDATE assistant_memory_settings SET last_success=COALESCE(?,last_success),last_error=?,next_attempt=? WHERE bot_id=? AND version=?', error === null ? at : null, error, next, botId, settings.version);
+    // An idle tick that only bumps last_success/next_attempt with the same error state must neither invalidate caches nor trigger SSE broadcasts.
+    if (error === (settings.last_error ?? null)) this.store.noteBookkeepingChanges(this.store.totalChanges - before);
   }
   async process(settings: Row, signal: AbortSignal) {
     const botId = String(settings.bot_id), lane = this.lanes.has(botId);
@@ -722,6 +728,7 @@ export class AssistantMemory {
     await this.step(settings, 'retain', signal, (markProgress, resetProgress) => this.retainPending(settings, signal, markProgress, resetProgress));
     // New facts get their vectors first: the closest topic is found by them.
     await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal));
+    const beforePostEmbed = this.store.contentChanges;
     // The regular merge waits for the assistant's one-time migration; and outside a lane for no other's merge, which can take long.
     if (this.topics.migrated(botId) && (lane || !this.lanes.size)) {
       await this.step(settings, 'consolidate', signal, (markProgress) => this.merging(async () => {
@@ -733,7 +740,9 @@ export class AssistantMemory {
       try { this.tree.fitResidents(botId); } catch { /* a resident topic is fitted on a later pass */ }
     }
     // Topics written or changed above are vectorized in the same pass.
-    await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal));
+    if (this.store.contentChanges !== beforePostEmbed) {
+      await this.step(settings, 'embed', signal, () => this.embedPending(settings, signal));
+    }
     this.finish(settings);
   }
   /**
@@ -747,7 +756,13 @@ export class AssistantMemory {
     const botId = String(settings.bot_id), embedding = this.retrieval.config.embedding();
     if (!embedding) return;
     const startFingerprint = this.retrieval.config.embeddingFingerprint(embedding);
-    const pending = this.retrieval.pending(botId, embedding, EMBED_BATCH * EMBED_BATCHES_PER_PASS);
+    const changes = this.store.contentChanges, dataVersion = this.store.get('PRAGMA data_version')!.data_version;
+    const prevBot = this.cleanEmbed.get(botId);
+    const pending = prevBot && prevBot.changes === changes && prevBot.version === dataVersion && prevBot.fingerprint === startFingerprint
+      ? []
+      : this.retrieval.pending(botId, embedding, EMBED_BATCH * EMBED_BATCHES_PER_PASS);
+    if (!pending.length) this.cleanEmbed.set(botId, { changes, version: dataVersion, fingerprint: startFingerprint });
+    else this.cleanEmbed.delete(botId);
     for (const request of embedRequests(pending)) {
       this.check(settings, signal);
       if (this.retrieval.config.embeddingFingerprint() !== startFingerprint) break;
@@ -760,8 +775,16 @@ export class AssistantMemory {
     }
     const remainingBudget = Math.max(0, EMBED_BATCH * EMBED_BATCHES_PER_PASS - pending.length);
     if (remainingBudget > 0 && this.retrieval.config.embeddingFingerprint() === startFingerprint) {
-      const pendingLines = pendingChunkLineEmbeddings(this.store, embedding.model, embedding.dimensions, remainingBudget);
-      if (pendingLines.length) {
+      const chunkChanges = this.store.contentChanges, chunkVersion = this.store.get('PRAGMA data_version')!.data_version;
+      const chunkClean = this.cleanChunkEmbed
+        && this.cleanChunkEmbed.changes === chunkChanges
+        && this.cleanChunkEmbed.version === chunkVersion
+        && this.cleanChunkEmbed.fingerprint === startFingerprint;
+      const pendingLines = chunkClean ? [] : pendingChunkLineEmbeddings(this.store, embedding.model, embedding.dimensions, remainingBudget);
+      if (!pendingLines.length) {
+        this.cleanChunkEmbed = { changes: chunkChanges, version: chunkVersion, fingerprint: startFingerprint };
+      } else {
+        this.cleanChunkEmbed = undefined;
         this.check(settings, signal);
         if (!MEMORY_DAILY_BUDGET_UNLIMITED && this.retrieval.embeddedToday(botId) >= EMBED_DAILY_TOKENS) throw new Error(EMBED_BUDGET_EXHAUSTED);
         const controller = new AbortController();

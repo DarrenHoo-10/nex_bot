@@ -888,7 +888,12 @@ export class TopicTree {
    * the assistant it came from may see it, as before, so nothing anyone recalls or carries changes. A container goes with
    * its children when every one of them qualifies; a leaf in an assistant container stays an assistant topic.
    */
+  private readonly cleanPromote = new Map<string, { changes: number; version: unknown }>();
+
   promote(botId: string): number {
+    const changes = this.store.contentChanges, version = this.store.get('PRAGMA data_version')!.data_version;
+    const prev = this.cleanPromote.get(botId);
+    if (prev && prev.changes === changes && prev.version === version) return 0;
     const mostly = (key: string) => {
       const count = this.store.get("SELECT COUNT(*) total,COALESCE(SUM(CASE WHEN f.kind='fact' THEN 1 ELSE 0 END),0) facts FROM assistant_topic_evidence e JOIN assistant_memories f ON f.id=e.memory_id WHERE e.topic_id=?", key)!;
       return Number(count.total) > 0 && Number(count.facts) / Number(count.total) >= PROMOTE_FACT_SHARE;
@@ -908,6 +913,8 @@ export class TopicTree {
       this.memory.access.create(key, botId);
       this.record(botId, key, 'promote', { owner: 'bot', maintainer: before.maintainer ?? null }, { owner: 'user', steward: botId }, 'auto');
     }
+    if (!take.size) this.cleanPromote.set(botId, { changes, version });
+    else this.cleanPromote.delete(botId);
     return take.size;
   }
 

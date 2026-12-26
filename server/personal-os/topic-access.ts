@@ -13,16 +13,26 @@ const NEWCOMER = '\u0000newcomer';
 interface UserTopic { parent: string | null; special: string | null; creator: string; title: string }
 interface Graph { topics: Map<string, UserTopic>; rows: Map<string, Map<string, Role>> }
 
+const graphCache = new WeakMap<CoreStore, { changes: number; version: unknown; value: Graph | undefined }>();
+
 function graph(store: CoreStore): Graph | undefined {
+  const changes = store.contentChanges, version = store.get('PRAGMA data_version')!.data_version;
+  const cached = graphCache.get(store);
+  if (cached && cached.changes === changes && cached.version === version) return cached.value;
   const topics = new Map<string, UserTopic>();
   for (const row of store.all("SELECT t.topic_id,t.parent_id,t.special,m.bot_id,m.title FROM assistant_topics t JOIN assistant_memories m ON m.id=t.topic_id WHERE t.owner='user' AND m.status='active'")) topics.set(String(row.topic_id), { parent: row.parent_id === null ? null : String(row.parent_id), special: row.special === null ? null : String(row.special), creator: String(row.bot_id), title: String(row.title) });
-  if (!topics.size) return;
+  if (!topics.size) {
+    graphCache.set(store, { changes, version, value: undefined });
+    return;
+  }
   const rows = new Map<string, Map<string, Role>>();
   for (const row of store.all('SELECT topic_id,principal,role FROM user_topic_access')) {
     const key = String(row.topic_id), map = rows.get(key) ?? new Map<string, Role>();
     map.set(String(row.principal), String(row.role) as Role); rows.set(key, map);
   }
-  return { topics, rows };
+  const value = { topics, rows };
+  graphCache.set(store, { changes, version, value });
+  return value;
 }
 function matchedRoleIn(g: Graph, topic: string, bot: string): Role | undefined {
   // The topic's own rows first, then its container's; an assistant's row before the '*' row of the same level.

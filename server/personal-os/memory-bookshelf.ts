@@ -311,7 +311,7 @@ function inventory(memory: MemoryModule) {
 export class MemoryBookshelf {
   readonly composer: LibraryComposer;
   private cached?: { changes: number; version: Row["data_version"]; data: WeakRef<ReturnType<typeof inventory>> };
-  constructor(readonly memory: MemoryModule) { this.composer = new LibraryComposer(memory); }
+  constructor(readonly memory: MemoryModule) { this.composer = new LibraryComposer(memory, () => this.inventory()); }
 
   /** Only topics explicitly pinned by the user and still visible to both the shelf and the selected assistant.
    * No profile text, generated summaries or private topic titles are used as preferences. */
@@ -393,7 +393,7 @@ export class MemoryBookshelf {
   private inventory() {
     // Type-ahead can reuse a verified inventory only while neither this connection nor another one has written.
     const { store } = this.memory;
-    const changes = store.totalChanges, version = store.get("PRAGMA data_version")!.data_version;
+    const changes = store.contentChanges, version = store.get("PRAGMA data_version")!.data_version;
     if (this.cached?.changes === changes && this.cached.version === version) {
       const data = this.cached.data.deref();
       if (data) return data;

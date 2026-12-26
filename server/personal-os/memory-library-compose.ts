@@ -80,13 +80,18 @@ const inputsFor = (input: ChapterInput) => ({ title: input.title,
 
 export class LibraryComposer {
   private readonly active = new Map<string, AbortController>();
+  private readonly clean = new Map<string, { changes: number; version: unknown; settingsVersion: unknown; retryAt: number }>();
   private due = 0;
-  constructor(readonly memory: MemoryModule) {}
+  constructor(
+    readonly memory: MemoryModule,
+    private readonly getInventory?: () => { books: ReturnType<typeof arrangeLibrary>["books"] },
+  ) {}
 
   configure(enabled: boolean) {
     const { store } = this.memory;
     if (librarySettings(store).composeEnabled === enabled) return;
     for (const controller of this.active.values()) controller.abort();
+    this.clean.clear();
     this.due = 0;
     store.transaction(() => {
       store.run("UPDATE library_settings SET compose_enabled=?, version=version+1 WHERE id=1", enabled ? 1 : 0);
@@ -110,7 +115,10 @@ export class LibraryComposer {
 
   private idle() { return !this.memory.store.get("SELECT 1 FROM tasks WHERE status='running' AND ended_at IS NULL LIMIT 1"); }
 
-  private chapters() { return arrangeLibrary(libraryMaterials(this.memory)).books.flatMap(book => book.chapters); }
+  private chapters() {
+    const shelf = this.getInventory ? this.getInventory() : arrangeLibrary(libraryMaterials(this.memory));
+    return shelf.books.flatMap(book => book.chapters);
+  }
 
   async process(settings: Row, parent: AbortSignal) {
     const { store, personal } = this.memory, bot = String(settings.bot_id), at = now();
@@ -119,21 +127,43 @@ export class LibraryComposer {
     const options = librarySettings(store);
     if (!options.composeEnabled || !personal.enabled(bot)) return;
     if (!this.idle()) return;
+    const changes = store.contentChanges, dataVersion = store.get("PRAGMA data_version")!.data_version;
+    const prevClean = this.clean.get(bot);
+    if (prevClean && prevClean.changes === changes && prevClean.version === dataVersion && prevClean.settingsVersion === options.version && at < prevClean.retryAt) return;
+    const midnight = () => { const d = new Date(at); d.setHours(24, 0, 0, 0); return d.getTime(); };
     const budgetLimit = effectiveDailyBudget(Number(settings.daily_budget));
     const remaining = budgetLimit === null ? null : budgetLimit - memoryUsage(store, bot);
     // Leave room for both completion reservations and the next extraction pass when a daily budget is active.
-    if (remaining !== null && remaining < 16_000) return;
+    if (remaining !== null && remaining < 16_000) {
+      this.clean.set(bot, { changes, version: dataVersion, settingsVersion: options.version, retryAt: midnight() });
+      return;
+    }
     const candidates = this.chapters().filter(c => this.eligible(bot, c));
     const failuresOf = new Map<string, number>();
+    let nextRetryAt = Infinity;
     const inputs = candidates.filter(c => {
       const previous = store.get("SELECT failures,next_at,ciphertext IS NOT NULL AS ready FROM library_drafts WHERE chapter_id=? AND fingerprint=?", c.id, c.fingerprint);
       const priorFailures = Number(previous?.failures ?? 0);
       failuresOf.set(c.id, priorFailures);
-      if (previous?.ready || Number(previous?.next_at ?? 0) > at || priorFailures > retry.length) return false;
+      if (previous?.ready || priorFailures > retry.length) return false;
+      const nextAt = Number(previous?.next_at ?? 0);
+      if (nextAt > at) {
+        nextRetryAt = Math.min(nextRetryAt, nextAt);
+        return false;
+      }
       const size = tokens(JSON.stringify(inputsFor(c)));
-      return size <= Math.min(personal.window(settings), 5000) && (remaining === null || remaining >= 16_000 + 2 * size);
+      if (size > Math.min(personal.window(settings), 5000)) return false;
+      if (remaining !== null && remaining < 16_000 + 2 * size) {
+        nextRetryAt = Math.min(nextRetryAt, midnight());
+        return false;
+      }
+      return true;
     }).slice(0, organized ? TOGETHER : 1);
-    if (!inputs.length) return;
+    if (!inputs.length) {
+      this.clean.set(bot, { changes, version: dataVersion, settingsVersion: options.version, retryAt: nextRetryAt });
+      return;
+    }
+    this.clean.delete(bot);
     this.due = at + 60_000;
     const controller = new AbortController(); this.active.set(bot, controller);
     const signal = AbortSignal.any([parent, controller.signal]);
