@@ -198,6 +198,12 @@ impl PgWrite {
  (SELECT FROM app.pending_attachment_uploads WHERE wid=$1 AND attachment_id=$2 AND object_key=$3) FOR UPDATE")
  .bind(w).bind(id).bind(key).bind(digest).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if saved == 1 {
+            // A D06 waiter may have arrived while this PUT was still pending.
+            // Publication is evidence of retention, never of an outstanding DELETE.
+            sqlx::query("UPDATE app.attachment_withdrawals SET settled_at=$3
+                WHERE wid=$1 AND object_key=$2 AND settled_at IS NULL
+                AND NOT EXISTS(SELECT FROM app.pending_attachment_deletions WHERE wid=$1 AND object_key=$2)")
+                .bind(w).bind(key).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
             sqlx::query("DELETE FROM app.attachment_bytes WHERE wid=$1 AND id=$2")
                 .bind(w)
                 .bind(id)

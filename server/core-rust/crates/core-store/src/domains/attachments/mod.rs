@@ -58,7 +58,10 @@ impl<M: Send> PgTx<M> {
     pub async fn attachment(&mut self, id: &str) -> Result<Option<Record>> {
         let w = self.context().wid();
         sqlx::query(
-            "SELECT * FROM app.chat_attachments WHERE wid=$1 AND id=$2 AND bot_id IS NOT NULL",
+            "SELECT c.id,c.name,c.mime,c.size,coalesce(c.bot_id,r.subject_id) AS bot_id,
+                coalesce(c.session_id,'') AS session_id,c.message_id FROM app.chat_attachments c
+                LEFT JOIN app.attachment_retained r ON r.wid=c.wid AND r.attachment_id=c.id AND c.bot_id IS NULL
+                WHERE c.wid=$1 AND c.id=$2 AND (c.bot_id IS NOT NULL OR r.subject_id IS NOT NULL)",
         )
         .bind(w)
         .bind(id)

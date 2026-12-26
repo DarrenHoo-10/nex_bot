@@ -1089,7 +1089,7 @@ async fn lifecycle_cleanup_tracks_private_objects_and_never_duplicates_legacy_de
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(cursor, "private");
+        assert_eq!(cursor, "file:private");
         assert!(tx.attachment("private").await.unwrap().is_none());
         tx.clean_attachment_page("op", "b", &cursor, 1, &links)
             .await
@@ -1200,3 +1200,6 @@ async fn lifecycle_cleanup_tracks_private_objects_and_never_duplicates_legacy_de
     }
     isolated(run).await
 }
+
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;
