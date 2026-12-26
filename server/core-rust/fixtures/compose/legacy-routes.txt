@@ -136,11 +136,11 @@
 /api/cli-agents/supervision GET,PUT
 /api/cli-agents/team-settings GET,PUT
 /api/cli-agents/teams GET
-/api/cli-agents/teams/{runId}/cancel POST
-/api/cli-agents/teams/{runId}/pause POST
-/api/cli-agents/teams/{runId}/resume POST
-/api/cli-agents/teams/{runId}/workers/{workerName}/retry POST
-/api/cli-agents/teams/{runId}/workers/{workerName}/stop POST
+/api/cli-agents/teams/{run}/cancel POST
+/api/cli-agents/teams/{run}/pause POST
+/api/cli-agents/teams/{run}/resume POST
+/api/cli-agents/teams/{run}/workers/{name}/retry POST
+/api/cli-agents/teams/{run}/workers/{name}/stop POST
 /api/cli-agents/timeline GET
 /api/cli-agents/translate POST
 /api/cli-agents/translation-settings GET,POST

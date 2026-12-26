@@ -82,9 +82,9 @@ if used != patterns.keys() or len(used) != 2:
     raise ValueError("review CLI team matchers")
 for name, expr in patterns.items():
     prefix, _, actions = expr.replace(r"\/", "/").rpartition("/")
-    fields = iter(["runId", "workerName"])
+    fields = iter(["run", "name"])
     prefix = re.sub(r"\(\[[^]]+\]\{\d+,\d+\}\)", lambda _: "{" + next(fields) + "}", prefix)
-    if not re.fullmatch(r"/api/cli-agents/teams/\{runId\}(?:/workers/\{workerName\})?", prefix):
+    if not re.fullmatch(r"/api/cli-agents/teams/\{run\}(?:/workers/\{name\})?", prefix):
         raise ValueError(f"unsupported {name} prefix: {prefix}")
     choices = re.fullmatch(r"\(([-\w]+(?:\|[-\w]+)*)\)", actions)
     if not choices:

@@ -182,6 +182,7 @@ fn unavailable() -> http::UnavailableRoutes {
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
         (external_bots::ROUTES, "D22 external_bots"),
+        (teams::ROUTES, "D23 teams / D25 cli_sessions"),
         (cli_environment::ROUTES, "D24 cli_environment"),
     ] {
         for r in routes {
@@ -335,11 +336,26 @@ async fn compose(
     .with_service(links.files(files_key))
     .with_service(domains::identity::Avatars(links))
     .with_unavailable(unavailable);
-    let mut routes = domains::REGISTRY.to_vec();
-    routes.push(&placeholders);
-    let router = http::router(&routes, state.clone()).merge(http::with_request_ids(
-        bridge::router(state.clone(), job, bridge),
-    ));
+    // D23/D24 replace legacy placeholders. Preserve the same-site gate
+    // before both their handlers and named dependency errors.
+    let routes: Vec<_> = domains::REGISTRY
+        .iter()
+        .flat_map(|rs| rs.iter().copied())
+        .map(|route| {
+            if domains::teams::ROUTES
+                .iter()
+                .chain(domains::cli_environment::ROUTES)
+                .any(|r| r.path() == route.path())
+            {
+                route.csrf(http::Csrf::SameSite("Invalid request"))
+            } else {
+                route
+            }
+        })
+        .collect();
+    let router = http::router(&[&routes, &placeholders], state.clone()).merge(
+        http::with_request_ids(bridge::router(state.clone(), job, bridge)),
+    );
     Ok(Application { state, router })
 }
 

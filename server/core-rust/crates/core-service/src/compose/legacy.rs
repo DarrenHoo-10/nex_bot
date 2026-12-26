@@ -83,6 +83,7 @@ pub fn workspace_routes() -> Vec<(&'static str, &'static str)> {
             routes.extend([("GET", path), ("POST", path)]);
         }
     }
+    routes.push(("POST", "/api/cli-agents/harnesses/close"));
     routes.sort_unstable();
     routes.dedup();
     routes

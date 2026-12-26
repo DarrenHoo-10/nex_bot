@@ -229,9 +229,9 @@ pub fn flow(dev: &str, v: &Value) -> Result<Value> {
                 "starting" | "device_code" | "browser" | "code_input" | "submitting"
             ),
     )?;
-    check(timestamp(&v["updatedAt"]) && v.get("expiresAt").is_none_or(timestamp))?;
+    check(timestamp(&v["updatedAt"]))?;
     f["deviceId"] = json!(dev);
-    for key in ["phase", "engine", "updatedAt", "expiresAt"] {
+    for key in ["phase", "engine", "updatedAt"] {
         if let Some(x) = v.get(key) {
             f[key] = x.clone()
         }
@@ -245,18 +245,29 @@ pub fn flow(dev: &str, v: &Value) -> Result<Value> {
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.fragment().is_none()
-                && !url.query_pairs().any(|(key, _)| {
-                    matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "access_token"
-                            | "refresh_token"
-                            | "code"
-                            | "api_key"
-                            | "token"
-                            | "key"
-                            | "client_secret"
+                && url.port().is_none()
+                && matches!(
+                    url.host_str(),
+                    Some(
+                        "claude.ai"
+                            | "claude.com"
+                            | "console.anthropic.com"
+                            | "platform.claude.com"
+                            | "anthropic.com"
+                            | "auth.openai.com"
+                            | "chatgpt.com"
+                            | "accounts.google.com"
+                            | "antigravity.google"
                     )
-                }),
+                )
+                && url
+                    .query_pairs()
+                    .all(|(key, value)| match key.to_ascii_lowercase().as_str() {
+                        "code" => value == "true",
+                        "access_token" | "refresh_token" | "id_token" | "api_key" | "token"
+                        | "key" | "client_secret" | "code_verifier" => false,
+                        _ => true,
+                    }),
         )?;
         f["url"] = x.clone();
     }
@@ -268,11 +279,19 @@ pub fn flow(dev: &str, v: &Value) -> Result<Value> {
     {
         f["userCode"] = json!(text(x, 256)?)
     }
-    if let Some(
-        "device_code_disabled" | "expired" | "invalid_code" | "invalid_key" | "timeout" | "failed",
-    ) = v["errorCode"].as_str()
-    {
-        f["errorCode"] = v["errorCode"].clone()
+    let error = match v["errorCode"].as_str() {
+        Some("device_code_disabled") => Some(("device_code_disabled", "当前账号未开启设备码登录")),
+        Some("expired") => Some(("expired", "登录已超时，请重试")),
+        Some("invalid_code") => Some(("invalid_code", "授权码无效或已过期")),
+        Some("invalid_key") => Some(("invalid_key", "API Key 无效")),
+        Some("timeout") => Some(("timeout", "登录超时，请检查网络后重试")),
+        Some("failed") => Some(("failed", "登录失败，请重试")),
+        _ if phase == "failed" => Some(("failed", "登录失败，请重试")),
+        _ => None,
+    };
+    if let Some((code, message)) = error {
+        f["errorCode"] = json!(code);
+        f["error"] = json!(message);
     }
     Ok(f)
 }
