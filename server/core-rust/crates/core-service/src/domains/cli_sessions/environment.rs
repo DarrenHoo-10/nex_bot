@@ -303,20 +303,6 @@ impl Environment {
                     call,
                 )
                 .await;
-            if matches!(
-                stopped,
-                Err(CoreError::UnknownEffect
-                    | CoreError::Timeout
-                    | CoreError::Cli {
-                        code: CliErrorCode::Unknown,
-                        ..
-                    })
-            ) {
-                _producer.finish().await?;
-                return Err(CoreError::UnknownEffect);
-            }
-            tx = h.write(&h.0.job, &h.call()).await?;
-            tx.cli_release_boards(&source).await?;
             match stopped {
                 Ok(v) if v["stopped"] == true => {}
                 Err(CoreError::Cli {
@@ -324,10 +310,25 @@ impl Environment {
                     ..
                 }) if matches!(plan.action, LaunchAction::CheckAndReplace(_)) => {}
                 other => {
-                    tx.commit().await?;
-                    return Err(other.err().unwrap_or(err(CliErrorCode::Busy)));
+                    // Only a proven stop can release the plan directly. For
+                    // every other outcome the receipt decides whether to reap.
+                    _producer.finish().await?;
+                    return Err(match other {
+                        Err(
+                            CoreError::UnknownEffect
+                            | CoreError::Timeout
+                            | CoreError::Cli {
+                                code: CliErrorCode::Unknown,
+                                ..
+                            },
+                        ) => CoreError::UnknownEffect,
+                        Err(error) => error,
+                        Ok(_) => err(CliErrorCode::Busy),
+                    });
                 }
             }
+            tx = h.write(&h.0.job, &h.call()).await?;
+            tx.cli_release_boards(&source).await?;
             tx.cli_connected(d, plan.socket).await?;
         }
         let op = tx

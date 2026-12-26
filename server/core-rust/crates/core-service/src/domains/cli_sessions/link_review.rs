@@ -1,4 +1,5 @@
 use super::*;
+use tokio::time::timeout;
 
 const KEY: &str = "d:pi:test";
 
@@ -191,4 +192,139 @@ async fn ambiguous_directory_exposes_only_the_blocking_change_to_the_owner() {
         rename_after_change(&h).await.unwrap();
     })
     .await;
+}
+
+impl crate::domains::cli_environment::Audit for Fixture {
+    fn record<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'static str,
+        _: &'static str,
+        _: &'a str,
+        _: Value,
+    ) -> Pending<'a, ()> {
+        unreachable!("a timed out stop must not launch a new terminal")
+    }
+}
+
+#[tokio::test]
+async fn terminal_stop_receipt_pressure_never_unlocks_a_sent_operation() {
+    use core_domain::domains::cli_environment::sessions::{
+        Sessions as TerminalSessions, TerminalRequest,
+    };
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let ctx = &h.0.job;
+        let key = "d:codex:n";
+        h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["permissions".into()]);
+        let mut tx = h.write(ctx, &call()).await.unwrap();
+        tx.cli_directory("d",&json!({"full":false,"removes":[],"upserts":[
+            {"engine":"codex","nativeId":"n","cwd":"/tmp","configDir":"","title":"terminal","state":"idle","liveIn":"desktop","lastActivityAt":2}
+        ]})).await.unwrap();
+        let board = tx.cli_board_id(key).await.unwrap();
+        tx.commit().await.unwrap();
+        let f = ctx.claim(&h.0.store, &call()).await.unwrap();
+        let pending=h.0.cipher.encrypt_json(&json!({"handoffGen":"gen","startedKey":key,"launchDirty":true,"permissions":"full"})).unwrap();
+        db.seed(&h.0.store,ctx,&f,&format!("UPDATE app.cli_agent_workbench SET pending_handoff_json='{pending}' WHERE wid=app.current_wid() AND id='{board}'")).await;
+        let env = Environment {
+            hub: h.clone(),
+            audit: Arc::new(Fixture(db.wid, Default::default())),
+        };
+        let (sender, mut rx) = mpsc::channel(1);
+        h.0.test_frames.set(sender).unwrap();
+        let mut c = call();
+        c.deadline = Instant::now() + Duration::from_millis(1250);
+        let input = TerminalRequest {
+            key,
+            actor: "user",
+            socket: Some(socket),
+            options: json!({}),
+        };
+        let launch = TerminalSessions::materialize(&env, ctx, input, &c);
+        let block = async {
+            let (_, _, frame) = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame["op"], "stop_session");
+            let mut hold = db.admin.begin().await.unwrap();
+            sqlx::query("LOCK TABLE app.cli_op_receipts IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *hold)
+                .await
+                .unwrap();
+            h.0.receipts.send_modify(|n| *n += 1);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            hold.commit().await.unwrap();
+            frame["opId"].clone()
+        };
+        let (result, id) = tokio::join!(launch, block);
+        let mut tx = h.write(ctx, &call()).await.unwrap();
+        assert_eq!(
+            tx.cli_op_status(id.as_str().unwrap())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sent")
+        );
+        assert!(
+            matches!(
+                tx.cli_terminal_view(key, &h.0.cipher).await,
+                Err(CoreError::Cli {
+                    code: CliErrorCode::Busy,
+                    ..
+                })
+            ),
+            "premature release: {result:?}"
+        );
+        assert_eq!(result, Err(CoreError::UnknownEffect));
+        tx.cli_reply(
+            "d",
+            &json!({"opId":id,"ok":true,"result":{"stopped":true}}),
+            &h.0.cipher,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tx.cli_terminal_view(key, &h.0.cipher)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(rx.try_recv().is_err());
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn a_busy_receipt_read_recovers_without_another_device_notification() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let (_, owner, id) = reserve_change(&h, socket, "stop_session", "switch:receipt").await;
+        let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+        tx.cli_reply(
+            "d",
+            &json!({"opId":id,"ok":true,"result":{"stopped":true}}),
+            &h.0.cipher,
+        )
+        .await
+        .unwrap();
+        tx.cli_end_producer(Some(owner), 0).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut hold = db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.cli_op_receipts IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let wake = h.0.receipts.subscribe();
+        h.0.receipts.send_modify(|n| *n += 1);
+        let c = call();
+        let wait = h.wait_op(&h.0.job, ("d", socket), &id, 2000, &c, wake);
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            hold.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(wait, release);
+        assert_eq!(result.unwrap()["stopped"], true);
+    }
+    isolated(run).await;
 }
