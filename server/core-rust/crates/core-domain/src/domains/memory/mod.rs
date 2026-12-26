@@ -124,6 +124,17 @@ fn frequency(text: &str, term: &str) -> usize {
 /// Use weight 4 for documents, 2 for chunk headings and 1 for a joined body.
 /// The caller supplies rows in descending time order to break short-term ties.
 pub fn lexical(query: &str, fields: &[(&str, &str)], title_weight: u8) -> Vec<(usize, f64)> {
+    lexical_fields(query, fields, title_weight, &[])
+}
+
+/// Workspace memory uses a third FTS field (tags) at twice body weight.
+/// Short terms only search title and body, newest first.
+pub fn lexical_fields(
+    query: &str,
+    fields: &[(&str, &str)],
+    title_weight: u8,
+    tags: &[String],
+) -> Vec<(usize, f64)> {
     let terms = query_terms(query);
     let chunk = title_weight == 2;
     let mut df = vec![0.; terms.long.len()];
@@ -134,10 +145,14 @@ pub fn lexical(query: &str, fields: &[(&str, &str)], title_weight: u8) -> Vec<(u
     for (idx, (title, content)) in fields.iter().enumerate() {
         let (a, b) = (title.to_lowercase(), content.to_lowercase());
         let length = a.chars().count().saturating_sub(2) + b.chars().count().saturating_sub(2);
+        let tag = tags.get(idx).map(|s| s.to_lowercase()).unwrap_or_default();
+        let length = length + tag.chars().count().saturating_sub(2);
         lengths += length;
         let mut hits = Vec::new();
         for (j, t) in terms.long.iter().enumerate() {
-            let tf = frequency(&a, t) * usize::from(title_weight) + frequency(&b, t);
+            let tf = frequency(&a, t) * usize::from(title_weight)
+                + frequency(&b, t)
+                + 2 * frequency(&tag, t);
             if tf > 0 {
                 df[j] += 1.;
                 hits.push((j, tf as f64));
@@ -178,7 +193,7 @@ pub fn lexical(query: &str, fields: &[(&str, &str)], title_weight: u8) -> Vec<(u
             }
             0.
         } else {
-            short as f64
+            if tags.is_empty() { short as f64 } else { 1. }
         };
         if chunk {
             let coverage = overlap as f64 / terms.bigrams.len().max(1) as f64;
@@ -214,9 +229,9 @@ pub fn similarity(query: &[f32], stored: &[u8]) -> Option<f64> {
         return None;
     }
     let (mut dot, mut q, mut v) = (0., 0., 0.);
-    for (&a, bytes) in query.iter().zip(stored.chunks_exact(4)) {
+    for (&a, bytes) in query.iter().zip(stored.as_chunks::<4>().0) {
         let a = f64::from(a);
-        let b = f64::from(f32::from_le_bytes(bytes.try_into().ok()?));
+        let b = f64::from(f32::from_le_bytes(*bytes));
         dot += a * b;
         q += a * a;
         v += b * b;
@@ -268,3 +283,5 @@ mod tests {
         }
     }
 }
+mod types;
+pub use types::*;

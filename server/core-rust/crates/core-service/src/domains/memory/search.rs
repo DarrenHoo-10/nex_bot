@@ -1,0 +1,628 @@
+use super::*;
+use std::collections::BTreeMap;
+use tokio::time::{Instant, timeout_at};
+
+pub struct Hit {
+    pub row: Row,
+    pub score: f64,
+    pub stages: Vec<&'static str>,
+    similarity: Option<f64>,
+}
+pub struct Results {
+    pub hits: Vec<Hit>,
+    pub vector: bool,
+    pub reranked: bool,
+    pub degraded: Vec<&'static str>,
+}
+impl Results {
+    pub fn value(&self) -> Value {
+        let hits: Vec<Value> = self
+            .hits
+            .iter()
+            .map(|h| {
+                let row = &h.row;
+                let mut hit = row.item();
+                hit["source"] = json!(match row.pool {
+                    Pool::Note => "memory",
+                    Pool::Document => "kb",
+                    Pool::Episode => "episode",
+                    _ => "assistant",
+                });
+                hit["ref"] = json!(row.reference());
+                hit["snippet"] = json!(clip(&row.content, 360));
+                hit["stages"] = json!(h.stages);
+                hit["score"] = json!((h.score * 10000.).round() / 10000.);
+                hit
+            })
+            .collect();
+        json!({"hits":hits,"vector":self.vector,"reranked":self.reranked,"degraded":self.degraded})
+    }
+    pub fn facts(&self, budget: usize) -> Vec<Value> {
+        let mut used = 0;
+        let mut facts = Vec::new();
+        for hit in &self.hits {
+            let r = &hit.row;
+            if r.pool != Pool::Memory {
+                continue;
+            }
+            let size = tokens(&r.content) + 100;
+            if used + size > budget {
+                continue;
+            }
+            used += size;
+            let refs: Vec<_> = r.extra["refs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|v| {
+                    let id = string(v, "id");
+                    if id.starts_with("episode:") {
+                        id.to_owned()
+                    } else {
+                        format!("message:{id}")
+                    }
+                })
+                .collect();
+            let class = if r.extra["kind"] == "topic" {
+                "synthesized"
+            } else if r.extra["assertedBy"] == "user"
+                || r.extra["assertedBy"].is_null() && r.extra["kind"] != "experience"
+            {
+                "user_stated"
+            } else {
+                "agent_inferred"
+            };
+            facts.push(json!({"ref":r.reference(),"refs":refs,"text":r.content,"kind":r.extra["kind"],"scope":"bot","sourceClass":class,"updatedAt":r.updated}));
+            if facts.len() == 12 {
+                break;
+            }
+        }
+        facts
+    }
+}
+fn topic_vote(all: &[Row], query: &str, vector: Option<&Vector>) -> Vec<String> {
+    let normalize = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let q = normalize(query);
+    let mut named = vec![];
+    let mut nearest = vec![];
+    for row in all
+        .iter()
+        .filter(|r| r.pool == Pool::Memory && r.extra["role"] == "container")
+    {
+        let names = std::iter::once(row.title.as_str())
+            .chain(std::iter::once(string(&row.extra, "anchor")))
+            .chain(
+                row.extra["aliases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            );
+        let size = names
+            .map(normalize)
+            .filter(|s| s.encode_utf16().count() >= 3 && q.contains(s))
+            .map(|s| s.encode_utf16().count())
+            .max();
+        if let Some(n) = size {
+            named.push((n, row.id.clone()));
+        }
+        if let Some(v) = vector
+            && row.fresh()
+            && let Some(score) = row.vector.as_ref().and_then(|b| similarity(&v.values, b))
+        {
+            nearest.push((score, row.id.clone()));
+        }
+    }
+    named.sort_by_key(|a| std::cmp::Reverse(a.0));
+    nearest.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if named.is_empty()
+        && let Some((score, k)) = nearest.first()
+        && *score >= 0.6
+        && nearest.get(1).is_none_or(|v| score - v.0 >= 0.05)
+    {
+        return vec![k.clone()];
+    }
+    named.into_iter().take(2).map(|p| p.1).collect()
+}
+fn fuse(pools: Vec<Vec<Row>>, query: &str, vector: Option<&Vector>) -> Vec<Hit> {
+    let mut lexical_hits = Vec::new();
+    let mut vectors = Vec::new();
+    let mut all = Vec::new();
+    for rows in pools {
+        let offset = all.len();
+        let joined: Vec<_> = rows.iter().map(Row::text).collect();
+        let fields: Vec<_> = rows
+            .iter()
+            .zip(joined.iter())
+            .map(|(r, text)| match r.pool {
+                Pool::Document | Pool::Note => (r.title.as_str(), r.content.as_str()),
+                _ => ("", text.as_str()),
+            })
+            .collect();
+        let tags: Vec<String> = if rows.first().is_some_and(|r| r.pool == Pool::Note) {
+            rows.iter()
+                .map(|r| {
+                    r.extra["tags"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let weight = if rows
+            .first()
+            .is_some_and(|r| matches!(r.pool, Pool::Document | Pool::Note))
+        {
+            4
+        } else {
+            1
+        };
+        for (position, (i, score)) in lexical_fields(query, &fields, weight, &tags)
+            .into_iter()
+            .take(50)
+            .enumerate()
+        {
+            lexical_hits.push((position, score, offset + i));
+        }
+        if let Some(v) = vector {
+            for (idx, row) in rows.iter().enumerate() {
+                if row.fresh()
+                    && let Some(score) = row
+                        .vector
+                        .as_deref()
+                        .and_then(|bytes| similarity(&v.values, bytes))
+                {
+                    vectors.push((score, offset + idx));
+                }
+            }
+        }
+        all.extend(rows);
+    }
+    lexical_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+    vectors.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| all[a.1].id.cmp(&all[b.1].id))
+    });
+    let mut scores = BTreeMap::new();
+    for (rank, (_, _, i)) in lexical_hits.into_iter().take(50).enumerate() {
+        scores.insert(i, (1. / (61 + rank) as f64, vec!["bm25"], None));
+    }
+    for (rank, (cos, i)) in vectors.into_iter().take(50).enumerate() {
+        let e = scores.entry(i).or_insert_with(|| (0., Vec::new(), None));
+        e.0 += 1. / (61 + rank) as f64;
+        e.1.push("vector");
+        e.2 = Some(cos);
+    }
+    let topics = topic_vote(&all, query, vector);
+    for (&i, (score, stages, _)) in &mut scores {
+        if all[i].pool == Pool::Memory
+            && topics
+                .iter()
+                .any(|k| *k == all[i].id || all[i].extra["parent"] == *k)
+        {
+            *score += 1. / 61.;
+            stages.push("topic");
+        }
+    }
+    let mut hits: Vec<_> = all
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            scores.remove(&i).map(|(score, stages, similarity)| Hit {
+                row,
+                score,
+                stages,
+                similarity,
+            })
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.row.updated.cmp(&a.row.updated))
+            .then_with(|| a.row.id.cmp(&b.row.id))
+    });
+    hits.truncate(20);
+    hits
+}
+fn complete(hits: &mut Vec<Hit>, scores: Option<Vec<f64>>) {
+    if let Some(scores) = scores {
+        for (i, h) in hits.iter_mut().enumerate() {
+            h.score = scores.get(i).copied().unwrap_or(f64::NEG_INFINITY);
+            h.stages.push("rerank");
+        }
+        hits.retain(|h| h.score.is_finite() && h.score >= 0.3);
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    } else {
+        hits.retain(|h| h.stages.contains(&"bm25") || h.similarity.is_some_and(|s| s >= 0.6));
+    }
+}
+pub struct Search<'a> {
+    pub store: &'a PgStore,
+    pub ctx: &'a WorkspaceContext,
+    pub reader: Reader<'a>,
+    pub providers: &'a Providers,
+}
+impl Search<'_> {
+    async fn refresh(&self, hits: &mut Vec<Hit>, filter: &Filter<'_>) -> Result<()> {
+        let mut tx = self.store.read(self.ctx).await?;
+        let mut verified = Vec::new();
+        for mut hit in hits.drain(..) {
+            let ids = std::slice::from_ref(&hit.row.id);
+            let f = Filter {
+                ids,
+                project: filter.project,
+                unified: filter.unified,
+                kind: filter.kind,
+                all: filter.all,
+                project_only: filter.project_only,
+                ..Default::default()
+            };
+            if let Some(row) = tx
+                .memory_rows(&self.reader, hit.row.pool, &f, 1)
+                .await?
+                .pop()
+                && row.version == hit.row.version
+                && row.content == hit.row.content
+                && row.title == hit.row.title
+                && row.extra == hit.row.extra
+            {
+                hit.row = row;
+                verified.push(hit);
+            }
+        }
+        *hits = verified;
+        Ok(())
+    }
+    pub async fn retrieve(
+        &self,
+        query: &str,
+        pools: &[Pool],
+        filter: &Filter<'_>,
+        limit: usize,
+    ) -> Result<Results> {
+        let q = query.trim();
+        let mut out = Results {
+            hits: vec![],
+            vector: false,
+            reranked: false,
+            degraded: vec![],
+        };
+        if q.is_empty() {
+            return Ok(out);
+        }
+        if let Some((prefix, key)) = q.split_once(':')
+            && !key.is_empty()
+            && !key.contains(char::is_whitespace)
+            && matches!(
+                prefix,
+                "memory" | "personal" | "episode" | "message" | "note"
+            )
+        {
+            let mut tx = self.store.read(self.ctx).await?;
+            let f = Filter {
+                ids: &[key.to_owned()],
+                project: filter.project,
+                unified: filter.unified,
+                kind: filter.kind,
+                all: filter.all,
+                project_only: filter.project_only,
+                exact: true,
+                ..Default::default()
+            };
+            for &pool in pools {
+                if matches!(
+                    (prefix, pool),
+                    ("memory", Pool::Document | Pool::Memory)
+                        | ("personal", Pool::Memory)
+                        | ("episode", Pool::Episode)
+                        | ("message", Pool::Message)
+                        | ("note", Pool::Note)
+                ) {
+                    for row in tx.memory_rows(&self.reader, pool, &f, 1).await? {
+                        out.hits.push(Hit {
+                            row,
+                            score: 1.,
+                            stages: vec!["exact"],
+                            similarity: None,
+                        });
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(4);
+        let utf: Vec<u16> = q.encode_utf16().collect();
+        let clipped = String::from_utf16_lossy(&utf[utf.len().saturating_sub(2000)..]);
+        let mut vector = None;
+        if self.providers.model().is_some() {
+            match timeout_at(
+                start + Duration::from_secs(2),
+                self.providers.embed(std::slice::from_ref(&clipped)),
+            )
+            .await
+            {
+                Ok(Ok(Some(mut vectors))) => {
+                    vector = vectors.pop();
+                    out.vector = vector.is_some();
+                }
+                _ => out.degraded.push("embedding"),
+            }
+        }
+        let mut groups = vec![];
+        let f = Filter {
+            project: filter.project,
+            unified: filter.unified,
+            kind: filter.kind,
+            project_only: filter.project_only,
+            all: filter.all,
+            query: Some(q),
+            model: vector.as_ref().map(|v| (v.model.as_str(), v.values.len())),
+            ..Default::default()
+        };
+        {
+            let mut tx = self.store.read(self.ctx).await?;
+            for &pool in pools {
+                if pool != Pool::Message {
+                    groups.push(tx.memory_rows(&self.reader, pool, &f, i64::MAX).await?);
+                }
+            }
+        }
+        let query = q.to_owned();
+        out.hits = tokio::task::spawn_blocking(move || fuse(groups, &query, vector.as_ref()))
+            .await
+            .map_err(|_| CoreError::Internal)?;
+        let mut scores = None;
+        if self.providers.ranked() && !out.hits.is_empty() && Instant::now() < deadline {
+            self.refresh(&mut out.hits, filter).await?;
+            let docs: Vec<_> = out
+                .hits
+                .iter()
+                .map(|h| limit_tokens(&h.row.text(), 512))
+                .collect();
+            if !docs.is_empty() {
+                match timeout_at(deadline, self.providers.rerank(&clipped, &docs)).await {
+                    Ok(Ok(Some(v))) => {
+                        scores = Some(v);
+                        out.reranked = true;
+                    }
+                    _ => out.degraded.push("rerank"),
+                }
+            }
+        }
+        complete(&mut out.hits, scores);
+        self.refresh(&mut out.hits, filter).await?;
+        out.hits.truncate(limit);
+        Ok(out)
+    }
+    pub async fn embed(&self, fence: &WriteFence, pool: Pool, limit: usize) -> Result<Value> {
+        let Some(model) = self.providers.model() else {
+            return Ok(json!({"embedded":0,"pending":0,"embeddingEnabled":false}));
+        };
+        // The maintenance loop takes one bounded page. A user-requested
+        // run also reports the exact pending count, including stale digests.
+        let background = matches!(self.ctx.principal(), Principal::Job(_));
+        let filter = Filter {
+            all: true,
+            missing_vector: background,
+            model: Some(model),
+            exact: true,
+            ..Default::default()
+        };
+        let config_version = self.providers.view()["embedding"]["version"]
+            .as_i64()
+            .unwrap_or_default();
+        let mut rows = self
+            .store
+            .read(self.ctx)
+            .await?
+            .memory_rows(
+                &self.reader,
+                pool,
+                &filter,
+                if background {
+                    limit.min(512) as i64 + 1
+                } else {
+                    i64::MAX
+                },
+            )
+            .await?;
+        rows.retain(|r| !r.fresh() && !r.embedding().trim().is_empty());
+        let pending = rows.len();
+        rows.truncate(limit.min(512));
+        let mut embedded = 0;
+        for batch in rows.chunks(8) {
+            let ids: Vec<_> = batch.iter().map(|r| r.id.clone()).collect();
+            let mut tx = self.store.read(self.ctx).await?;
+            let live = tx
+                .memory_rows(
+                    &self.reader,
+                    pool,
+                    &Filter {
+                        ids: &ids,
+                        ..filter
+                    },
+                    8,
+                )
+                .await?;
+            let version = tx
+                .memory_config(self.reader.owner, "embedding", None)
+                .await?
+                .and_then(|(v, _)| v["version"].as_i64())
+                .unwrap_or_default();
+            drop(tx);
+            if version != config_version {
+                break;
+            }
+            if live.is_empty() {
+                continue;
+            }
+            if !live.iter().all(|row| {
+                batch.iter().any(|old| {
+                    old.id == row.id
+                        && old.version == row.version
+                        && old.embedding() == row.embedding()
+                })
+            }) {
+                continue;
+            }
+            let inputs: Vec<_> = live.iter().map(Row::embedding).collect();
+            let Some(vectors) = self.providers.embed(&inputs).await? else {
+                break;
+            };
+            let mut tx = self.store.write(self.ctx, fence).await?;
+            for (row, vector) in live.iter().zip(&vectors) {
+                embedded += usize::from(
+                    tx.store_embedding(&self.reader, row, vector, config_version)
+                        .await?,
+                );
+            }
+            tx.commit().await?;
+        }
+        Ok(
+            json!({"embedded":embedded,"pending":pending.saturating_sub(embedded),"embeddingEnabled":true}),
+        )
+    }
+    pub async fn status(&self) -> Result<Value> {
+        let mut tx = self.store.read(self.ctx).await?;
+        let notes = tx
+            .memory_rows(
+                &self.reader,
+                Pool::Note,
+                &Filter {
+                    all: true,
+                    model: self.providers.model(),
+                    ..Default::default()
+                },
+                i64::MAX,
+            )
+            .await?;
+        let mut projects = BTreeMap::new();
+        let mut embedded = 0;
+        for row in &notes {
+            let e = projects
+                .entry(row.extra["projectKey"].as_str().unwrap_or("(workspace)"))
+                .or_insert((0, 0));
+            e.0 += 1;
+            if self.providers.model().is_some() && row.fresh() {
+                e.1 += 1;
+                embedded += 1;
+            }
+        }
+        let mut projects:Vec<_>=projects.into_iter().map(|(project,(active,embedded))|json!({"projectKey":project,"active":active,"embedded":embedded})).collect();
+        projects.sort_by_key(|p| std::cmp::Reverse(p["active"].as_i64()));
+        projects.truncate(30);
+        let enabled = self.providers.model().is_some();
+        Ok(
+            json!({"projects":projects,"totalActive":notes.len(),"totalSuperseded":tx.superseded_count(self.reader.owner).await?,"embeddedCount":embedded,
+      "pendingEmbedCount":if enabled{notes.len()-embedded}else{0},"embeddingEnabled":enabled,"embeddingModel":self.providers.view()["embedding"]["model"],"rerankEnabled":self.providers.ranked(),"rerankModel":self.providers.view()["rerank"]["model"]}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_domain::legacy_digest::hash;
+    fn candidate(title: &str, values: [f32; 2]) -> Row {
+        Row {
+            pool: Pool::Document,
+            id: title.into(),
+            title: title.into(),
+            content: "body".into(),
+            extra: json!({}),
+            version: 1,
+            updated: 10,
+            vector: Some(values.into_iter().flat_map(f32::to_le_bytes).collect()),
+            vector_hash: Some(hash(&format!("{title}\nbody"))),
+        }
+    }
+    #[test]
+    fn vector_and_rerank_thresholds() {
+        let sample = || {
+            let mut stale = candidate("过期", [1., 0.]);
+            stale.title = "无效".into();
+            let rows = vec![
+                candidate("周报", [0., 1.]),
+                candidate("项目", [1., 0.]),
+                candidate("噪声", [0.1, 1.]),
+                stale,
+            ];
+            fuse(
+                vec![rows],
+                "周报",
+                Some(&Vector {
+                    model: "fixture".into(),
+                    values: vec![1., 0.],
+                }),
+            )
+        };
+        let mut hits = sample();
+        assert_eq!(hits.len(), 3);
+        complete(&mut hits, None);
+        assert_eq!(
+            hits.iter().map(|v| v.row.id.as_str()).collect::<Vec<_>>(),
+            ["周报", "项目"]
+        );
+        let mut hits = sample();
+        complete(&mut hits, Some(vec![0.3, 0.29, 0.7]));
+        assert_eq!(hits.iter().map(|v| v.score).collect::<Vec<_>>(), [0.7, 0.3]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_hybrid_goldens() {
+    let corpus: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D27/lexical.json")).unwrap();
+    let cases: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D27/hybrid.json")).unwrap();
+    let mut mismatches = Vec::new();
+    for case in cases["cases"].as_array().unwrap() {
+        let query = case["query"].as_str().unwrap();
+        let mut pool = Vec::new();
+        for (i, doc) in corpus["docs"].as_array().unwrap().iter().enumerate().rev() {
+            let bytes: Vec<f32> = serde_json::from_value(cases["vectors"][i].clone()).unwrap();
+            let mut row = Row {
+                pool: Pool::Document,
+                id: i.to_string(),
+                title: doc[0].as_str().unwrap().into(),
+                content: doc[1].as_str().unwrap().into(),
+                version: 1,
+                updated: i as i64,
+                extra: json!({}),
+                vector: Some(bytes.into_iter().flat_map(f32::to_le_bytes).collect()),
+                vector_hash: None,
+            };
+            if i != 6 {
+                row.vector_hash = Some(core_domain::legacy_digest::hash(&row.embedding()));
+            }
+            pool.push(row);
+        }
+        let query_vector = Vector {
+            model: "fixture".into(),
+            values: vec![1., 0.],
+        };
+        let mut hits = fuse(vec![pool], query, Some(&query_vector));
+        complete(
+            &mut hits,
+            (case["rerank"] == true).then(|| vec![0.1, 0.3, 0.7, 0.99, 0.2, 0.45, 0.9, 0.15]),
+        );
+        let ids = json!(hits.iter().map(|h| &h.row.id).collect::<Vec<_>>());
+        if case["ids"] != ids {
+            mismatches.push((case, ids));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}

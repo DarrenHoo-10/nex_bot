@@ -48,3 +48,67 @@ pub const TOPIC_VISIBLE: &str = r#"
  (m.bot_id=$3 OR EXISTS(SELECT FROM memory_rights r WHERE r.id=m.id AND r.readable))
  AND NOT EXISTS(SELECT FROM memory_rights r WHERE r.id=m.id AND NOT r.readable)
 "#;
+
+use crate::{
+    ReadTx,
+    postgres::{PgRead, PgTx, PgWrite, db_error},
+};
+use core_domain::{
+    CoreError, Result,
+    access::Principal,
+    domains::memory::*,
+    legacy_digest::{canonical, hash},
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+macro_rules! exec {
+ ($tx:expr,$sql:expr $(,$v:expr)* $(,)?)=>{sqlx::query($sql)$(.bind($v))*.execute($tx.connection()).await.map_err(db_error)?.rows_affected()};
+}
+macro_rules! val {
+ ($tx:expr,$sql:expr $(,$v:expr)* $(,)?)=>{sqlx::query_scalar($sql)$(.bind($v))*.fetch_one($tx.connection()).await.map_err(db_error)?};
+}
+macro_rules! vals {
+ ($tx:expr,$sql:expr $(,$v:expr)* $(,)?)=>{sqlx::query_scalar($sql)$(.bind($v))*.fetch_all($tx.connection()).await.map_err(db_error)?};
+}
+macro_rules! opt {
+ ($tx:expr,$sql:expr $(,$v:expr)* $(,)?)=>{sqlx::query_scalar($sql)$(.bind($v))*.fetch_optional($tx.connection()).await.map_err(db_error)?};
+}
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+impl<M: Send> PgTx<M> {
+    fn check_owner(&self, owner: &str) -> Result<()> {
+        match self.context().principal() {
+            Principal::User(user) if user == owner && self.context().session().is_some() => Ok(()),
+            Principal::Job(_) | Principal::Device(_) | Principal::ExternalBot(_)
+                if owner == "local-owner" =>
+            {
+                Ok(())
+            }
+            _ => Err(CoreError::Forbidden),
+        }
+    }
+    pub async fn memory_bot(&mut self, owner: &str, bot: &str) -> Result<()> {
+        self.check_owner(owner)?;
+        let exists: bool = val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.bots WHERE wid=app.current_wid() AND id=$1 AND owner_user_id=$2 AND status='active')",
+            bot,
+            owner
+        );
+        if !exists {
+            return Err(error("助手不存在"));
+        }
+        Ok(())
+    }
+}
+mod read;
+
+mod privacy;
+mod settings;
+#[cfg(all(test, feature = "test-support"))]
+mod tests;
+mod work;
+mod writes;
+pub use work::Ports;
+mod mirrors;

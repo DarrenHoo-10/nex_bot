@@ -1,0 +1,453 @@
+use super::*;
+
+const SOURCES: &str = r#"
+ public_chat AS (
+    SELECT conversation_id FROM app.agent_topics WHERE audience='public'
+    UNION ALL SELECT c.conversation_id FROM app.agent_topic_children c JOIN app.agent_topics t
+    ON t.conversation_id=c.root_conversation_id AND t.audience='public'
+    WHERE NOT EXISTS(SELECT FROM app.agent_topics x WHERE x.conversation_id=c.conversation_id)
+ ), episodes AS (
+   SELECT e.*,concat_ws(E'\n',e.title,e.summary,e.open_items,e.refs_json,e.detail_json) AS body
+   FROM app.conversation_episodes e JOIN app.bots b ON b.id=e.bot_id
+   WHERE b.owner_user_id=$1 AND b.status<>'deleted'
+    AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.id=e.conversation_id AND c.status='deleted')
+    AND (NOT $2 OR e.conversation_id IN (SELECT conversation_id FROM public_chat))
+    AND NOT EXISTS(SELECT FROM app.message m LEFT JOIN app.memory_forgotten_tasks f ON m.task_id=f.task_id
+     WHERE m.conversation_id=e.conversation_id AND (f.task_id IS NOT NULL OR m.deleted_ms IS NOT NULL OR m.content='[已遗忘]')
+       AND m.created_ms BETWEEN e.started_at AND e.ended_at)
+ ), originals AS (
+   SELECT m.id,m.content,m.bot_id,m.created_at,m.role FROM app.chat_visible m JOIN app.bots b ON b.id=m.bot_id
+    WHERE m.owner_user_id=$1 AND b.owner_user_id=$1 AND b.status<>'deleted' AND m.content<>'[已遗忘]'
+    AND (NOT $2 OR m.conversation_id IN (SELECT conversation_id FROM public_chat))
+    AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
+ )
+"#;
+const VERIFIED: &str = r#"
+  (jsonb_array_length(m.refs_json::jsonb)>0 AND NOT EXISTS(
+   SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
+   WHERE NOT EXISTS(SELECT FROM originals s WHERE s.id=ref->>'id'
+     AND (s.bot_id=$3 OR m.bot_id<>$3 OR t.owner='user')
+     AND encode(sha256(convert_to(s.content,'UTF8')),'hex')=ref->>'hash')
+   AND NOT EXISTS(SELECT FROM episodes e WHERE 'episode:'||e.id=ref->>'id'
+     AND (e.bot_id=$3 OR m.bot_id<>$3 OR t.owner='user')
+     AND encode(sha256(convert_to(e.body,'UTF8')),'hex')=ref->>'hash')))
+"#;
+const CONTAINER: &str = r#"
+  (NOT $2 AND t.role='container' AND t.overview_stale=0 AND NOT EXISTS(
+    SELECT FROM app.assistant_topics child JOIN topic_rights r ON r.topic_id=child.topic_id
+    WHERE child.parent_id=t.topic_id AND NOT r.readable))
+"#;
+const NOTE: &str = r#"
+ SELECT n.id,n.title,n.content,n.version,n.updated_at,
+  jsonb_build_object('scope',n.scope,'projectKey',n.project_key,'botId',n.bot_id,'kind',n.kind,
+    'tags',n.tags_json::jsonb,'sourceKind',n.source_kind,'sourceRef',n.source_ref,'sensitivity',n.sensitivity,
+    'status',n.status,'supersededBy',n.superseded_by,'contentHash',n.content_hash,'createdAt',n.created_at) extra
+ FROM app.workspace_memories n
+ WHERE n.wid=app.current_wid() AND n.workspace_id='personal' AND n.owner_user_id=$1 AND n.status='active'
+ AND NOT $2 AND (
+   (n.scope='bot' AND n.bot_id=$3 AND $3<>'' AND NOT $10)
+   OR (n.scope='workspace' AND NOT $10)
+   OR (n.scope='project' AND (n.project_key=$9 OR ($9 IS NULL AND $11 AND NOT $10))))
+ AND (n.source_ref NOT LIKE 'doc:%' OR EXISTS(SELECT FROM app.memory_documents d
+   WHERE (n.source_ref='doc:'||d.id OR starts_with(n.source_ref,'doc:'||d.id||':')) AND "#;
+const DOCUMENT: &str = r#"
+ SELECT d.id,d.title,c.content,d.version,d.updated_at,
+ jsonb_build_object('scope',d.scope,'botId',d.bot_id,'accessLevel',d.access_level,
+ 'bookId',d.book_id,'summary',d.summary,'contentHash',d.content_hash) extra
+ FROM app.memory_documents d JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
+ WHERE (d.scope='workspace' OR EXISTS(SELECT FROM app.bots b WHERE b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted')) AND "#;
+const AUTO: &str = r#"
+ SELECT m.id,m.title,m.content,m.version,m.updated_at,
+ jsonb_build_object('botId',m.bot_id,'kind',m.kind,'assertedBy',m.asserted_by,'refs',m.refs_json::jsonb,'sensitivity',m.sensitivity,'role',t.role,'anchor',t.anchor,'aliases',t.aliases_json::jsonb,'parent',t.parent_id) extra
+ FROM app.assistant_memories m JOIN app.bots b ON b.id=m.bot_id
+ LEFT JOIN app.assistant_topics t ON m.id=t.topic_id
+ WHERE b.owner_user_id=$1 AND b.status<>'deleted' AND m.status='active' AND m.kind IN ('topic','fact','experience')
+ AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE id=1 AND enabled=1)
+ AND EXISTS(SELECT FROM app.assistant_memory_settings WHERE bot_id=$3 AND enabled=1)
+ AND "#;
+
+fn select(pool: Pool, exact: bool) -> String {
+    match pool {
+        Pool::Note => format!("{NOTE} {DOCUMENT_VISIBLE}))"),
+        Pool::Document => format!("{DOCUMENT} {DOCUMENT_VISIBLE}"),
+        Pool::Message => format!(
+            "WITH {SOURCES} SELECT id,role title,content,1::bigint AS version,created_at updated_at,'{{}}'::jsonb extra FROM originals WHERE bot_id=$3"
+        ),
+        Pool::Episode => format!(
+            "WITH {SOURCES} SELECT id,title,{} AS content,1::bigint AS version,ended_at updated_at,jsonb_build_object('conversationId',conversation_id) extra FROM episodes WHERE bot_id=$3",
+            if exact { "body" } else { "summary" }
+        ),
+        Pool::Memory => format!(
+            "WITH RECURSIVE {TOPIC_CTES}, {SOURCES},
+             leaves AS ({AUTO} {TOPIC_VISIBLE} AND t.role IS DISTINCT FROM 'container' AND {VERIFIED}),
+             permitted AS (
+                SELECT * FROM leaves
+                UNION ALL
+                {AUTO} {TOPIC_VISIBLE} AND {CONTAINER}
+                 AND EXISTS(SELECT FROM leaves l WHERE l.extra->>'parent'=m.id)
+                 AND NOT EXISTS(SELECT FROM app.assistant_topics c WHERE c.parent_id=m.id AND NOT EXISTS(SELECT FROM leaves l WHERE l.id=c.topic_id)))
+             SELECT * FROM permitted p WHERE ($12 OR NOT EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN permitted t ON t.id=e.topic_id WHERE e.memory_id=p.id))
+              AND NOT EXISTS(SELECT FROM app.assistant_topic_evidence e WHERE e.topic_id=p.id AND NOT EXISTS(SELECT FROM leaves l WHERE l.id=e.memory_id))"
+        ),
+    }
+}
+type DbRow = (
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    Value,
+    Option<Vec<u8>>,
+    Option<String>,
+);
+
+impl<M: Send> PgTx<M> {
+    pub async fn memory_rows(
+        &mut self,
+        reader: &Reader<'_>,
+        pool: Pool,
+        filter: &Filter<'_>,
+        limit: i64,
+    ) -> Result<Vec<Row>> {
+        self.check_owner(reader.owner)?;
+        if !reader.bot.is_empty() {
+            self.memory_bot(reader.owner, reader.bot).await?;
+        }
+        if matches!(pool, Pool::Memory | Pool::Episode | Pool::Message)
+            && (!reader.search_allowed || reader.bot.is_empty())
+        {
+            return Ok(vec![]);
+        }
+        if pool == Pool::Note && !reader.bot.is_empty() && !reader.search_allowed {
+            return Ok(vec![]);
+        }
+        let mut body = select(pool, filter.exact);
+        if matches!(self.context().principal(), Principal::ExternalBot(_))
+            && !matches!(pool, Pool::Document | Pool::Note)
+        {
+            return Ok(Vec::new());
+        }
+        if pool == Pool::Document {
+            let has_books: bool = val!(self, "SELECT to_regclass('app.kb_books') IS NOT NULL");
+            if has_books {
+                body.push_str(" AND (d.book_id IS NULL OR EXISTS(SELECT FROM app.kb_books k WHERE k.wid=d.wid AND k.id=d.book_id AND k.status='active' AND k.owner_user_id=d.owner_user_id AND (NOT $15 OR k.scope='workspace')))");
+            } else {
+                body.push_str(" AND d.book_id IS NULL");
+            }
+            if filter.unified
+                || matches!(
+                    self.context().principal(),
+                    Principal::Device(_) | Principal::ExternalBot(_)
+                )
+            {
+                if filter.project_only {
+                    return Ok(Vec::new());
+                }
+                body.push_str(" AND d.scope='workspace' AND d.id NOT LIKE 'nexagent-%' AND coalesce(d.source_json::jsonb->>'origin','')<>'nexagent-decisions' AND coalesce(d.source_json::jsonb->>'generatedBy','')<>'nexagent-decisions'");
+            }
+        }
+        if pool == Pool::Note {
+            if filter.unified || matches!(self.context().principal(), Principal::ExternalBot(_)) {
+                body.push_str(" AND n.sensitivity='normal'");
+            }
+            if matches!(
+                self.context().principal(),
+                Principal::Device(_) | Principal::ExternalBot(_)
+            ) {
+                body.push_str(" AND n.scope<>'bot'");
+            }
+            body.push_str(" AND ($16 IS NULL OR n.kind=$16)");
+        }
+        let terms = filter.query.map(query_terms).unwrap_or_default();
+        let needles = if terms.long.is_empty() {
+            terms.short
+        } else {
+            terms.long
+        };
+        let mut keys = Vec::new();
+        for t in &needles {
+            let key = t.chars().take(3).collect::<String>();
+            if key.chars().count() < 2
+                || key
+                    .chars()
+                    .any(|c| !c.is_ascii() && c.is_alphabetic() && !('㐀'..='鿿').contains(&c))
+            {
+                keys.clear();
+                break;
+            }
+            keys.push(key);
+        }
+        // The first trigram of every long term is a necessary condition.
+        // Exact substring and frequency are checked on the live fields.
+        let candidates = if keys.is_empty() || filter.model.is_some() || pool == Pool::Message {
+            ""
+        } else if pool == Pool::Document {
+            "AND l.id IN (SELECT ref FROM app.memory_posting WHERE wid=app.current_wid() AND kind IN ('document','body') AND gram=ANY($13))"
+        } else {
+            "AND l.id IN (SELECT ref FROM app.memory_posting WHERE wid=app.current_wid() AND kind=$7 AND gram=ANY($13))"
+        };
+        // Typed parameters are shared by the individual source queries. Reuse
+        // the same predicate when opening references and after every model call.
+        let projection = if filter.metadata_only {
+            "l.id,l.title,''::text,l.version,l.updated_at,'{}'::jsonb,NULL::bytea,NULL::text"
+        } else {
+            "l.id,l.title,l.content,l.version,l.updated_at,l.extra,v.vector,v.content_hash"
+        };
+        let missing = if filter.missing_vector {
+            "AND v.ref_id IS NULL AND trim(l.title||l.content)<>''"
+        } else {
+            ""
+        };
+        let sql=format!("WITH params AS (SELECT $1::text,$2::boolean,$3::text,$4::text[],$5::text,$6::bigint,$7::text,$8::bigint,$9::text,$10::boolean,$11::boolean,$12::boolean,$13::text[],$14::bigint,$15::boolean,$16::text), live AS ({body})
+     SELECT {projection}
+     FROM live l LEFT JOIN app.memory_vectors v ON v.wid=app.current_wid() AND v.ref_id=l.id AND v.kind=$7 AND v.model=$5 AND ($6=0 OR v.dims=$6)
+     WHERE (cardinality($4)=0 OR l.id=ANY($4)) {candidates} {missing}
+     AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')
+     ORDER BY l.updated_at DESC,l.id LIMIT $8 OFFSET $14");
+        let (model, dims) = filter.model.unwrap_or(("", 0));
+        let mut result = Vec::new();
+        while (result.len() as i64) < limit {
+            let page = (limit - result.len() as i64).min(256);
+            let rows: Vec<DbRow> = sqlx::query_as(&sql)
+                .bind(reader.owner)
+                .bind(reader.public)
+                .bind(reader.bot)
+                .bind(filter.ids)
+                .bind(model)
+                .bind(dims as i64)
+                .bind(pool.key())
+                .bind(page)
+                .bind(filter.project)
+                .bind(filter.project_only)
+                .bind(filter.all)
+                .bind(filter.exact)
+                .bind(&keys)
+                .bind(result.len() as i64)
+                .bind(
+                    filter.unified
+                        || matches!(
+                            self.context().principal(),
+                            Principal::Device(_) | Principal::ExternalBot(_)
+                        ),
+                )
+                .bind(filter.kind)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+            let done = rows.len() < page as usize;
+            result.extend(rows.into_iter().map(
+                |(id, title, content, version, updated, extra, vector, vector_hash)| Row {
+                    pool,
+                    id,
+                    title,
+                    content,
+                    version,
+                    updated,
+                    extra,
+                    vector,
+                    vector_hash,
+                },
+            ));
+            if done {
+                break;
+            }
+        }
+        Ok(result)
+    }
+    pub async fn memory_detail(
+        &mut self,
+        reader: &Reader<'_>,
+        key: &str,
+        from: Option<i64>,
+    ) -> Result<Value> {
+        self.check_owner(reader.owner)?;
+        if !reader.bot.is_empty() {
+            self.memory_bot(reader.owner, reader.bot).await?;
+        }
+        if matches!(
+            self.context().principal(),
+            Principal::Device(_) | Principal::ExternalBot(_)
+        ) {
+            return Err(CoreError::Forbidden);
+        }
+        let sql=format!("SELECT jsonb_build_object('id',d.id,'title',d.title,'scope',d.scope,'botId',d.bot_id,'version',d.version,'updatedAt',d.updated_at,'content',c.content,'previous',
+    (SELECT jsonb_build_object('version',v.version,'title',v.title,'content',v.content)
+      FROM app.memory_document_versions v WHERE v.document_id=d.id AND v.wid=d.wid AND v.version<d.version
+      AND $4::bigint<>0 AND NOT $2 AND $5='' ORDER BY (v.version=$4) DESC,v.version DESC LIMIT 1))
+    FROM app.memory_documents d JOIN app.memory_content c ON c.document_id=d.id WHERE d.id=$3 AND {DOCUMENT_VISIBLE}
+    AND (d.scope='workspace' OR EXISTS(SELECT FROM app.bots b WHERE b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted'))
+    AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')");
+        opt!(
+            self,
+            &sql,
+            reader.owner,
+            reader.public,
+            key,
+            from.unwrap_or(-1),
+            reader.bot
+        )
+        .ok_or(CoreError::Legacy {
+            status: 404,
+            message: "记忆不存在或已撤回".into(),
+            code: None,
+        })
+    }
+}
+impl PgRead {
+    /// No body, source quotation, snippet or embedding may enter model context.
+    pub async fn memory_index(
+        &mut self,
+        reader: &Reader<'_>,
+        project: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut result = vec![];
+        for pool in [Pool::Note, Pool::Memory, Pool::Document, Pool::Episode] {
+            result.extend(
+                self.memory_rows(
+                    reader,
+                    pool,
+                    &Filter {
+                        project,
+                        metadata_only: true,
+                        unified: reader.bot.is_empty(),
+                        ..Default::default()
+                    },
+                    50,
+                )
+                .await?
+                .iter()
+                .map(Row::header),
+            );
+        }
+        Ok(result)
+    }
+}
+
+impl PgRead {
+    pub async fn superseded_count(&mut self, owner: &str) -> Result<i64> {
+        self.check_owner(owner)?;
+        Ok(val!(self,"SELECT count(*) FROM app.workspace_memories WHERE status='superseded' AND owner_user_id=$1 AND scope<>'bot' AND workspace_id='personal'
+     AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')",owner))
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    /// Work spawned from a public topic (including nested jobs or A2A calls)
+    /// keeps that audience. Missing group membership data cannot grant privacy.
+    pub async fn task_memory_reader<'a>(
+        &mut self,
+        owner: &'a str,
+        bot: &'a str,
+        task: &str,
+        allowed: bool,
+    ) -> Result<Reader<'a>> {
+        self.memory_bot(owner, bot).await?;
+        let public:Option<bool>=opt!(self,"WITH RECURSIVE lineage AS(
+      SELECT id,conversation_id FROM app.tasks WHERE id=$1 AND bot_id=$2 AND owner_user_id=$3 AND ended_at IS NULL
+       AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=$1)
+      UNION SELECT p.id,p.conversation_id FROM lineage l LEFT JOIN app.a2a_messages a ON a.child_task_id=l.id
+       LEFT JOIN app.agent_jobs j ON j.conversation_id=l.conversation_id JOIN app.tasks p ON p.id=coalesce(a.parent_task_id,j.origin_task_id)
+    ) SELECT bool_or(coalesce(own.audience,root.audience,'private')='public'
+       OR (o.task_id IS NOT NULL AND (g.id IS NULL OR EXISTS(
+        SELECT FROM app.group_members m JOIN app.bots b ON m.bot_id=b.id WHERE m.group_id=o.group_id AND b.status='active'
+          AND coalesce(m.external_join,0)>=0))))
+      FROM lineage l LEFT JOIN app.agent_topics own ON own.conversation_id=l.conversation_id
+      LEFT JOIN app.agent_topic_children child ON child.conversation_id=l.conversation_id
+      LEFT JOIN app.agent_topics root ON root.conversation_id=child.root_conversation_id
+      LEFT JOIN app.group_task_origins o ON o.task_id=l.id AND o.execution=1 LEFT JOIN app.native_groups g ON g.id=o.group_id
+      HAVING count(*)>0",task,bot,owner);
+        Ok(Reader {
+            owner,
+            bot,
+            public: public.ok_or(CoreError::Forbidden)?,
+            search_allowed: allowed,
+        })
+    }
+    /// D26's owner-only bookshelf receives no unverified or stale quotation.
+    pub async fn library_materials(&mut self, owner: &str) -> Result<(bool, Vec<Value>)> {
+        self.check_owner(owner)?;
+        if !matches!(self.context().principal(), Principal::User(_)) {
+            return Err(CoreError::Forbidden);
+        }
+        let enabled = self.memory_settings(owner).await?["enabled"] == 1;
+        let sql=format!("WITH {SOURCES}, valid AS (
+      SELECT m.*,t.owner AS topic_owner,t.sensitivity AS topic_sensitivity,
+       coalesce(to_jsonb(b)->>'name',b.id) AS name
+      FROM app.assistant_memories m JOIN app.bots b ON b.id=m.bot_id LEFT JOIN app.assistant_topics t ON t.topic_id=m.id
+      WHERE m.wid=app.current_wid() AND m.status='active' AND b.status<>'deleted' AND b.owner_user_id=$1
+        AND m.kind IN ('topic','fact','experience') AND t.role IS DISTINCT FROM 'container'
+        AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')
+        AND {}
+     ), current_material AS (
+       SELECT v.* FROM valid v WHERE NOT EXISTS(
+        SELECT FROM app.assistant_topic_evidence e LEFT JOIN valid f ON e.memory_id=f.id
+        WHERE e.topic_id=v.id AND (f.id IS NULL OR f.kind='topic' OR (v.topic_owner='bot' AND v.bot_id<>f.bot_id)
+         OR (f.kind='experience' AND (v.bot_id<>f.bot_id OR v.topic_owner='user'))))
+     )
+     SELECT jsonb_build_object('item',jsonb_build_object('id','memory:'||v.id,'kind',v.kind,'title',v.title,'content',v.content,
+        'updatedAt',v.updated_at,'scope',CASE WHEN v.sensitivity='restricted' OR v.topic_sensitivity='restricted'
+           OR EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN valid f ON f.id=e.memory_id WHERE e.topic_id=v.id AND f.sensitivity='restricted')
+           THEN 'restricted' WHEN v.topic_owner='user' THEN 'workspace' ELSE 'bot' END,
+        'assistants',jsonb_build_array(v.name),'origin',CASE WHEN v.kind='topic' THEN 'summary' WHEN v.asserted_by='user' THEN 'user' ELSE 'assistant' END,
+        'evidence',coalesce((SELECT jsonb_agg(jsonb_build_object('content',f.content,'updatedAt',f.updated_at,'assistant',f.name,'origin',CASE WHEN f.asserted_by='user' THEN 'user' ELSE 'assistant' END)
+           ORDER BY e.added_at DESC,e.legacy_seq DESC) FROM app.assistant_topic_evidence e JOIN valid f ON f.id=e.memory_id WHERE e.topic_id=v.id),'[]')),
+        'botId',v.bot_id,'contributor',v.name,'aboutUser',coalesce(v.about='user',false),'createdAt',v.created_at,'version',v.version,'refs',v.refs_json::jsonb,
+        'evidence',coalesce((SELECT jsonb_agg(jsonb_build_object('item',jsonb_build_object('id','memory:'||f.id,'title',f.title,'kind',f.kind,'content',f.content,'updatedAt',f.updated_at),'refs',f.refs_json::jsonb,'botId',f.bot_id,'version',f.version,'evidence','[]'::jsonb) ORDER BY e.legacy_seq DESC)
+        FROM app.assistant_topic_evidence e JOIN valid f ON f.id=e.memory_id WHERE e.topic_id=v.id),'[]'))
+        FROM current_material v WHERE NOT EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN current_material t ON t.id=e.topic_id WHERE e.memory_id=v.id)
+        ORDER BY v.updated_at DESC,v.id LIMIT 256 OFFSET $3",VERIFIED.replace("$3","m.bot_id"));
+        let mut results = vec![];
+        loop {
+            let batch: Vec<Value> = vals!(self, &sql, owner, false, results.len() as i64);
+            let done = batch.len() < 256;
+            results.extend(batch);
+            if done {
+                break;
+            }
+        }
+        Ok((enabled, results))
+    }
+}
+
+impl PgRead {
+    /// Only expose versions behind a current, authorized note. A stale id must
+    /// never be a shortcut into the history of a purged note or its mirrors.
+    pub async fn device_note(&mut self, owner: &str, key: &str) -> Result<Value> {
+        let row = self
+            .memory_rows(
+                &Reader::owner(owner),
+                Pool::Note,
+                &Filter {
+                    ids: &[key.to_owned()],
+                    all: true,
+                    ..Default::default()
+                },
+                1,
+            )
+            .await?
+            .pop()
+            .ok_or(CoreError::NotFound)?;
+        let mut item = row.item();
+        let versions:Vec<Value>=vals!(self,"SELECT jsonb_build_object('version',v.version,'title',v.title,'content',v.content,'tags',v.tags_json::jsonb,'contentHash',v.content_hash,'actor',v.actor,'createdAt',v.created_at)
+    FROM app.workspace_memory_versions v JOIN app.workspace_memories n ON n.id=v.memory_id AND n.wid=v.wid
+    WHERE n.id=$1 AND n.owner_user_id=$2 AND n.scope<>'bot' AND n.status='active' ORDER BY v.version DESC LIMIT 64",key,owner);
+        let previous: Vec<String> = vals!(
+            self,
+            "SELECT id FROM app.workspace_memories WHERE superseded_by=$1 AND owner_user_id=$2 AND scope<>'bot' AND status='superseded' ORDER BY id LIMIT 100",
+            key,
+            owner
+        );
+        let count: i64 = val!(
+            self,
+            "SELECT count(*) FROM app.workspace_memory_versions WHERE memory_id=$1",
+            key
+        );
+        item["versionsTotal"] = json!(count);
+        item["versionsTruncated"] = json!(count > versions.len() as i64);
+        item["versions"] = json!(versions);
+        item["supersedesTotal"] = json!(previous.len());
+        item["supersedesIds"] = json!(previous);
+        Ok(json!({"item":item}))
+    }
+}

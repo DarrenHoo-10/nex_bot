@@ -1,1 +1,740 @@
-//! D27 · memory (group 8).
+use crate::import::{Column, Disposition, Error, Kind, Mapping, Value};
+pub const TABLES: &[Mapping] = &[
+    Mapping::copy(
+        "memory_documents",
+        "app.memory_documents",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("workspace_id", Kind::Text),
+            Column::new("owner_user_id", Kind::Text),
+            Column::new("scope", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("bot_id", Kind::Text)
+            },
+            Column::new("title", Kind::Text),
+            Column::new("storage_key", Kind::Text),
+            Column::new("content_hash", Kind::Text),
+            Column::new("source_json", Kind::Text),
+            Column::new("status", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+            Column::new("updated_at", Kind::Integer),
+            Column::new("version", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("book_id", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("page_slug", Kind::Text)
+            },
+            Column::new("page_order", Kind::Integer),
+            Column::new("summary", Kind::Text),
+            Column::new("access_level", Kind::Text),
+            Column::legacy_seq(),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_core_memory",
+        "app.assistant_core_memory",
+        &["scope", "bot_id"],
+        &[
+            Column::new("scope", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("content", Kind::Text),
+            Column::new("version", Kind::Integer),
+            Column::new("updated_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_memories",
+        "app.assistant_memories",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("kind", Kind::Text),
+            Column::new("title", Kind::Text),
+            Column::new("content", Kind::Text),
+            Column::new("refs_json", Kind::Text),
+            Column::new("version", Kind::Integer),
+            Column::new("status", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+            Column::new("updated_at", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("asserted_by", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("about", Kind::Text)
+            },
+            Column::new("sensitivity", Kind::Text),
+            Column::legacy_seq(),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_memory_imports",
+        "app.assistant_memory_imports",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("from_seq", Kind::Integer),
+            Column::new("to_seq", Kind::Integer),
+            Column::new("offset", Kind::Integer),
+            Column::legacy_seq(),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_memory_migrations",
+        "app.assistant_memory_migrations",
+        &["bot_id", "name"],
+        &[
+            Column::new("bot_id", Kind::Text),
+            Column::new("name", Kind::Text),
+            Column::new("state", Kind::Text),
+            Column::new("snapshot_rowid", Kind::Integer),
+            Column::new("triaged_rowid", Kind::Integer),
+            Column::new("retired", Kind::Integer),
+            Column::new("started_at", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("completed_at", Kind::Integer)
+            },
+        ],
+    ),
+    Mapping::omit("assistant_memory_search", Disposition::Rebuild),
+    Mapping::omit("assistant_memory_search_data", Disposition::Rebuild),
+    Mapping::omit("assistant_memory_search_idx", Disposition::Rebuild),
+    Mapping::omit("assistant_memory_search_content", Disposition::Rebuild),
+    Mapping::omit("assistant_memory_search_docsize", Disposition::Rebuild),
+    Mapping::omit("assistant_memory_search_config", Disposition::Rebuild),
+    Mapping::copy(
+        "assistant_memory_settings",
+        "app.assistant_memory_settings",
+        &["bot_id"],
+        &[
+            Column::new("bot_id", Kind::Text),
+            Column::new("enabled", Kind::Integer),
+            Column::new("model", Kind::Text),
+            Column::new("daily_budget", Kind::Integer),
+            Column::new("cursor_seq", Kind::Integer),
+            Column::new("cursor_offset", Kind::Integer),
+            Column::new("version", Kind::Integer),
+            Column::new("updated_at", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("last_success", Kind::Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("last_error", Kind::Text)
+            },
+            Column::new("next_attempt", Kind::Integer),
+            Column::new("consolidated_at", Kind::Integer),
+            Column::new("profile_at", Kind::Integer),
+            Column::new("episode_cursor", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_memory_steps",
+        "app.assistant_memory_steps",
+        &["bot_id", "step"],
+        &[
+            Column::new("bot_id", Kind::Text),
+            Column::new("step", Kind::Text),
+            Column::new("failures", Kind::Integer),
+            Column::new("next_at", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("error", Kind::Text)
+            },
+            Column::new("updated_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_memory_uses",
+        "app.assistant_memory_uses",
+        &["task_id", "message_id"],
+        &[
+            Column::new("task_id", Kind::Text),
+            Column::new("message_id", Kind::Text),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_memory_versions",
+        "app.assistant_memory_versions",
+        &["id", "version"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("version", Kind::Integer),
+            Column::new("content", Kind::Text),
+            Column::new("refs_json", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+            Column::legacy_seq(),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_topic_evidence",
+        "app.assistant_topic_evidence",
+        &["topic_id", "memory_id"],
+        &[
+            Column::new("topic_id", Kind::Text),
+            Column::new("memory_id", Kind::Text),
+            Column::new("added_at", Kind::Integer),
+            Column::legacy_seq(),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_topic_member_scan",
+        "app.assistant_topic_member_scan",
+        &["bot_id", "kind", "ref_id"],
+        &[
+            Column::new("bot_id", Kind::Text),
+            Column::new("kind", Kind::Text),
+            Column::new("ref_id", Kind::Text),
+            Column::new("scanned_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_topic_members",
+        "app.assistant_topic_members",
+        &["topic_id", "kind", "ref_id"],
+        &[
+            Column::new("topic_id", Kind::Text),
+            Column::new("kind", Kind::Text),
+            Column::new("ref_id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("placed_by", Kind::Text),
+            Column::new("added_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_topic_moves",
+        "app.assistant_topic_moves",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("topic_id", Kind::Text),
+            Column::new("action", Kind::Text),
+            Column::new("before_json", Kind::Text),
+            Column::new("after_json", Kind::Text),
+            Column::new("actor", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("reverted_by", Kind::Text)
+            },
+            Column::new("created_at", Kind::Integer),
+            Column::legacy_seq(),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_topic_organize",
+        "app.assistant_topic_organize",
+        &["bot_id"],
+        &[
+            Column::new("bot_id", Kind::Text),
+            Column::new("checked_at", Kind::Integer),
+            Column::new("rejected_json", Kind::Text),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_topic_state",
+        "app.assistant_topic_state",
+        &["bot_id"],
+        &[
+            Column::new("bot_id", Kind::Text),
+            Column::new("core_patched_at", Kind::Integer),
+            Column::new("facts_since_patch", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_topics",
+        "app.assistant_topics",
+        &["topic_id"],
+        &[
+            Column::new("topic_id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("summary", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("indexed_title", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("indexed_summary", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("indexed_at", Kind::Integer)
+            },
+            Column::new("owner", Kind::Text),
+            Column::new("role", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("parent_id", Kind::Text)
+            },
+            Column::new("anchor", Kind::Text),
+            Column::new("aliases_json", Kind::Text),
+            Column::new("placed_by", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("split_from", Kind::Text)
+            },
+            Column::new("overview_stale", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("overview_at", Kind::Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("special", Kind::Text)
+            },
+            Column::new("resident", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("maintainer", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("resident_at", Kind::Integer)
+            },
+            Column::new("sensitivity", Kind::Text),
+            Column::legacy_seq(),
+        ],
+    ),
+    Mapping::copy(
+        "assistant_working_notes",
+        "app.assistant_working_notes",
+        &["bot_id"],
+        &[
+            Column::new("bot_id", Kind::Text),
+            Column::new("content", Kind::Text),
+            Column::new("task_id", Kind::Text),
+            Column::new("version", Kind::Integer),
+            Column::new("updated_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "cli_memory_state",
+        "app.cli_memory_state",
+        &["id"],
+        &[
+            Column::new("id", Kind::Integer),
+            Column::new("covered_until", Kind::Integer),
+            Column::new("covered_turn", Kind::Text),
+            Column::new("failures", Kind::Integer),
+            Column::new("next_at", Kind::Integer),
+        ],
+    ),
+    Mapping::omit("conversation_episode_search", Disposition::Rebuild),
+    Mapping::omit("conversation_episode_search_data", Disposition::Rebuild),
+    Mapping::omit("conversation_episode_search_idx", Disposition::Rebuild),
+    Mapping::omit("conversation_episode_search_content", Disposition::Rebuild),
+    Mapping::omit("conversation_episode_search_docsize", Disposition::Rebuild),
+    Mapping::omit("conversation_episode_search_config", Disposition::Rebuild),
+    Mapping::copy(
+        "conversation_episodes",
+        "app.conversation_episodes",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("conversation_id", Kind::Text),
+            Column::new("first_entry", Kind::Text),
+            Column::new("last_entry", Kind::Text),
+            Column::new("started_at", Kind::Integer),
+            Column::new("ended_at", Kind::Integer),
+            Column::new("title", Kind::Text),
+            Column::new("summary", Kind::Text),
+            Column::new("open_items", Kind::Text),
+            Column::new("refs_json", Kind::Text),
+            Column::new("tokens", Kind::Integer),
+            Column::new("created_at", Kind::Integer),
+            Column::new("brief", Kind::Text),
+            Column::new("detail_json", Kind::Text),
+            Column::legacy_seq(),
+        ],
+    ),
+    Mapping::copy(
+        "conversation_topic_marks",
+        "app.conversation_topic_marks",
+        &["conversation_id"],
+        &[
+            Column::new("conversation_id", Kind::Text),
+            Column::new("input_seq", Kind::Integer),
+            Column::new("created_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "core_memory_receipts",
+        "app.core_memory_receipts",
+        &["tool_call_id"],
+        &[
+            Column::new("tool_call_id", Kind::Text),
+            Column::new("scope", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("expected_version", Kind::Integer),
+            Column::new("committed_version", Kind::Integer),
+            Column::new("result_json", Kind::Text),
+            Column::new("committed_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "memory_alerts",
+        "app.memory_alerts",
+        &["key"],
+        &[
+            Column::new("key", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("todo_id", Kind::Text)
+            },
+            Column::new("raised_at", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("cleared_at", Kind::Integer)
+            },
+        ],
+    ),
+    Mapping::copy(
+        "memory_content",
+        "app.memory_content",
+        &["document_id"],
+        &[
+            Column::new("document_id", Kind::Text),
+            Column::new("content", Kind::Text),
+        ],
+    ),
+    Mapping::copy(
+        "memory_document_versions",
+        "app.memory_document_versions",
+        &["document_id", "version"],
+        &[
+            Column::new("document_id", Kind::Text),
+            Column::new("version", Kind::Integer),
+            Column::new("content", Kind::Text),
+            Column::new("title", Kind::Text),
+            Column::new("content_hash", Kind::Text),
+        ],
+    ),
+    Mapping::copy(
+        "memory_forget_rules",
+        "app.memory_forget_rules",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("selector_hash", Kind::Text),
+            Column::new("plan_json", Kind::Text),
+            Column::new("status", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("completed_at", Kind::Integer)
+            },
+        ],
+    ),
+    Mapping::copy(
+        "memory_forgotten_tasks",
+        "app.memory_forgotten_tasks",
+        &["task_id"],
+        &[Column::new("task_id", Kind::Text)],
+    ),
+    Mapping::copy(
+        "memory_privacy_maintenance",
+        "app.memory_privacy_maintenance",
+        &["id"],
+        &[
+            Column::new("id", Kind::Integer),
+            Column::new("active", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "memory_retrieval_settings",
+        "app.memory_retrieval_settings",
+        &["kind"],
+        &[
+            Column::new("kind", Kind::Text),
+            Column::new("enabled", Kind::Integer),
+            Column {
+                nullable: true,
+                ..Column::new("format", Kind::Text)
+            },
+            Column::new("base_url", Kind::Text),
+            Column::new("model", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("dimensions", Kind::Integer)
+            },
+            Column::new("version", Kind::Integer),
+            Column::new("updated_at", Kind::Integer),
+        ],
+    ),
+    Mapping::omit("memory_search", Disposition::Rebuild),
+    Mapping::omit("memory_search_data", Disposition::Rebuild),
+    Mapping::omit("memory_search_idx", Disposition::Rebuild),
+    Mapping::omit("memory_search_content", Disposition::Rebuild),
+    Mapping::omit("memory_search_docsize", Disposition::Rebuild),
+    Mapping::omit("memory_search_config", Disposition::Rebuild),
+    Mapping::copy(
+        "memory_task_dependencies",
+        "app.memory_task_dependencies",
+        &["task_id", "parent_task_id"],
+        &[
+            Column::new("task_id", Kind::Text),
+            Column::new("parent_task_id", Kind::Text),
+        ],
+    ),
+    Mapping {
+        validate: |row| match (row.get("dims")?, row.get("vector")?) {
+            (Value::Integer(n), Value::Blob(b))
+                if *n > 0
+                    && usize::try_from(*n).ok().and_then(|d| d.checked_mul(4)) == Some(b.len())
+                    && b.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|v| f32::from_le_bytes(*v).is_finite())
+                    && b.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|v| f32::from_le_bytes(*v) != 0.) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Invalid),
+        },
+        ..Mapping::copy(
+            "memory_vectors",
+            "app.memory_vectors",
+            &["kind", "ref_id"],
+            &[
+                Column::new("kind", Kind::Text),
+                Column::new("ref_id", Kind::Text),
+                Column::new("model", Kind::Text),
+                Column::new("dims", Kind::Integer),
+                Column::new("vector", Kind::Bytes),
+                Column::new("content_hash", Kind::Text),
+                Column::new("updated_at", Kind::Integer),
+            ],
+        )
+    },
+    Mapping::copy(
+        "memory_write_receipts",
+        "app.memory_write_receipts",
+        &["tool_call_id"],
+        &[
+            Column::new("tool_call_id", Kind::Text),
+            Column::new("workspace_id", Kind::Text),
+            Column::new("owner_user_id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("target_kind", Kind::Text),
+            Column::new("memory_document_id", Kind::Text),
+            Column::new("expected_version", Kind::Integer),
+            Column::new("committed_version", Kind::Integer),
+            Column::new("content_hash", Kind::Text),
+            Column::new("storage_key", Kind::Text),
+            Column::new("result_hash", Kind::Text),
+            Column::new("committed_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "resident_shortened",
+        "app.resident_shortened",
+        &["topic_id", "bot_id"],
+        &[
+            Column::new("topic_id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("since", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "task_recall",
+        "app.task_recall",
+        &["task_id"],
+        &[
+            Column::new("task_id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column::new("input_seq", Kind::Integer),
+            Column::new("status", Kind::Text),
+            Column::new("block", Kind::Text),
+            Column::new("tokens", Kind::Integer),
+            Column::new("refs_json", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+            Column::new("topic_ids", Kind::Text),
+            Column::new("hints_json", Kind::Text),
+        ],
+    ),
+    Mapping::copy(
+        "topic_delegations",
+        "app.topic_delegations",
+        &["task_id", "topic_id"],
+        &[
+            Column::new("task_id", Kind::Text),
+            Column::new("topic_id", Kind::Text),
+            Column::new("target_bot_id", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("call_id", Kind::Text)
+            },
+            Column::new("created_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "topic_pairs_judged",
+        "app.topic_pairs_judged",
+        &["a", "b"],
+        &[
+            Column::new("a", Kind::Text),
+            Column::new("b", Kind::Text),
+            Column::new("verdict", Kind::Text),
+            Column::new("judged_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "user_topic_access",
+        "app.user_topic_access",
+        &["topic_id", "principal"],
+        &[
+            Column::new("topic_id", Kind::Text),
+            Column::new("principal", Kind::Text),
+            Column::new("role", Kind::Text),
+            Column::new("granted_by_bot", Kind::Text),
+            Column::new("task_id", Kind::Text),
+            Column::new("quote", Kind::Text),
+            Column::new("updated_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "user_topic_indexed",
+        "app.user_topic_indexed",
+        &["topic_id", "bot_id"],
+        &[
+            Column::new("topic_id", Kind::Text),
+            Column::new("bot_id", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("title", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("summary", Kind::Text)
+            },
+            Column::new("indexed_at", Kind::Integer),
+        ],
+    ),
+    Mapping::copy(
+        "workspace_memories",
+        "app.workspace_memories",
+        &["id"],
+        &[
+            Column::new("id", Kind::Text),
+            Column::new("workspace_id", Kind::Text),
+            Column::new("owner_user_id", Kind::Text),
+            Column::new("scope", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("project_key", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("bot_id", Kind::Text)
+            },
+            Column::new("kind", Kind::Text),
+            Column::new("title", Kind::Text),
+            Column::new("content", Kind::Text),
+            Column::new("tags_json", Kind::Text),
+            Column::new("source_kind", Kind::Text),
+            Column::new("source_ref", Kind::Text),
+            Column::new("sensitivity", Kind::Text),
+            Column::new("status", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("superseded_by", Kind::Text)
+            },
+            Column::new("version", Kind::Integer),
+            Column::new("content_hash", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+            Column::new("updated_at", Kind::Integer),
+        ],
+    ),
+    Mapping::omit("workspace_memory_search", Disposition::Rebuild),
+    Mapping::omit("workspace_memory_search_data", Disposition::Rebuild),
+    Mapping::omit("workspace_memory_search_idx", Disposition::Rebuild),
+    Mapping::omit("workspace_memory_search_content", Disposition::Rebuild),
+    Mapping::omit("workspace_memory_search_docsize", Disposition::Rebuild),
+    Mapping::omit("workspace_memory_search_config", Disposition::Rebuild),
+    Mapping::copy(
+        "workspace_memory_settings",
+        "app.workspace_memory_settings",
+        &["id"],
+        &[
+            Column::new("id", Kind::Integer),
+            Column::new("enabled", Kind::Integer),
+            Column::new("version", Kind::Integer),
+            Column::new("model", Kind::Text),
+            Column::new("fallback_model", Kind::Text),
+            Column {
+                nullable: true,
+                ..Column::new("model_connection_id", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("fallback_connection_id", Kind::Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("organizer_bot_id", Kind::Text)
+            },
+        ],
+    ),
+    Mapping::copy(
+        "workspace_memory_versions",
+        "app.workspace_memory_versions",
+        &["memory_id", "version"],
+        &[
+            Column::new("memory_id", Kind::Text),
+            Column::new("version", Kind::Integer),
+            Column::new("title", Kind::Text),
+            Column::new("content", Kind::Text),
+            Column::new("tags_json", Kind::Text),
+            Column::new("content_hash", Kind::Text),
+            Column::new("actor", Kind::Text),
+            Column::new("created_at", Kind::Integer),
+        ],
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::{Plan, Snapshot};
+    use core_store::postgres::fixture::isolated;
+
+    #[tokio::test]
+    async fn memory_import_resume() {
+        isolated(|db|async move{
+    let path=std::env::temp_dir().join(format!("test_memory_{}.sqlite",uuid::Uuid::new_v4()));
+    {
+      let c=rusqlite::Connection::open(&path).unwrap();
+      c.execute_batch(include_str!("../../../../../fixtures/D27/legacy.sql")).unwrap();
+      c.execute_batch(r#"INSERT INTO memory_forget_rules VALUES('f','digest','{"documents":["d"],"messages":[],"tasks":[],"bots":[],"selectorHash":"digest","revision":"r"}','pending',1,NULL);
+         INSERT INTO memory_forgotten_tasks VALUES('task');
+         INSERT INTO memory_vectors VALUES('memory','m','test',1,x'0000803f','hash',0);
+         INSERT INTO memory_search VALUES('d','old','body');
+         INSERT INTO memory_documents VALUES('d','personal','local-owner','workspace',NULL,'old','key',printf('%064d',0),'{}','active',1,1,1,NULL,NULL,0,'','L3');
+         INSERT INTO memory_content VALUES('d','body');
+         INSERT INTO workspace_memory_settings VALUES(1,1,0,'','',NULL,NULL,NULL);"#).unwrap();
+    }
+    db.phase("IMPORTING").await;
+    let plan=Plan{wid:db.wid,version:"memory.1",chunk_size:1,secrets:None,seal:false};
+    for _ in 0..2{
+       let result=plan.run(&db.import,&[Snapshot{path:&path,tables:TABLES}],|_|true).await.unwrap();
+       assert_eq!(result.checked,6);
+    }
+    std::fs::remove_file(path).unwrap();
+   }).await;
+    }
+}

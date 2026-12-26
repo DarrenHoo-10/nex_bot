@@ -1,0 +1,263 @@
+use super::*;
+use crate::{
+    Store, WriteTx,
+    postgres::fixture::{call, isolated},
+    test_support::workspace,
+};
+const BASE: &str = r#"
+INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+INSERT INTO app.users VALUES(app.current_wid(),'fixture','active'),(app.current_wid(),'other','active');
+INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','fixture','active'),(app.current_wid(),'a','fixture','active'),(app.current_wid(),'z','other','active');
+INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
+INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'b',1,0);
+INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,access_level,version,summary)
+ VALUES(app.current_wid(),'doc','personal','fixture','workspace','周报','doc',repeat('a',64),'{}','active',1,1,'L2',2,'sensitive');
+INSERT INTO app.memory_content VALUES(app.current_wid(),'doc','secret body');
+INSERT INTO app.memory_document_versions VALUES(app.current_wid(),'doc',1,'history','old',repeat('b',64));
+INSERT INTO app.memory_vectors VALUES(app.current_wid(),'document','doc','v',1,'\x0000803f',repeat('b',64),0);
+INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'a','fixture');
+INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','a','fixture','open');
+INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at) VALUES(app.current_wid(),'chat','a','public','{}',0);
+INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms) VALUES(app.current_wid(),'msg','a','fixture',1,'chat','user','message','source','周报',1);
+INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+ SELECT app.current_wid(),k,'a',CASE WHEN k='f' THEN 'fact' ELSE 'topic' END,'敏感','周报',jsonb_build_array(jsonb_build_object('id','msg','hash',encode(sha256(convert_to('周报','UTF8')),'hex')))::text,1,1 FROM unnest(ARRAY['parent','t','f']) k;
+INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary,owner,sensitivity,parent_id) VALUES
+ (app.current_wid(),'parent','a','s','user','restricted',NULL),(app.current_wid(),'t','a','s','user','normal','parent');
+INSERT INTO app.assistant_topic_evidence VALUES(app.current_wid(),'t','f',0);
+"#;
+#[tokio::test]
+async fn visibility() {
+    isolated(|db|async move{
+    let store=db.store().await;
+    let ctx=workspace(db.wid,1).0;
+    let fence=ctx.claim(&store,&call()).await.unwrap();
+    let seed=|sql|db.seed(&store,&ctx,&fence,sql);
+    seed(BASE).await;
+    let private=Reader{owner:"fixture",bot:"b",public:false,search_allowed:true};
+    let group=Reader{public:true,..private.clone()};
+    let filter=Filter{all:true,exact:true,model:Some(("v",1)),..Default::default()};
+    let mut tx=store.read(&ctx).await.unwrap();
+    assert_eq!(tx.library_materials("fixture").await.unwrap().1.len(),2);
+    assert_eq!(tx.memory_rows(&private,Pool::Memory,&filter,20).await.unwrap().len(),3);
+    assert!(tx.memory_rows(&group,Pool::Memory,&filter,20) .await.unwrap().is_empty());
+    assert!(tx.memory_rows(&group,Pool::Document,&filter,20).await.unwrap()[0].vector.is_some());
+    assert!(tx.memory_detail(&group,"doc",None).await.unwrap()["previous"].is_null());
+    assert_eq!(tx.memory_detail(&Reader::owner("fixture"),"doc",None).await.unwrap()["previous"]["content"],"history");
+    assert!(tx.memory_rows(&Reader::owner("other"),Pool::Document,&filter,20).await.is_err());
+    assert!(db.other.read(&ctx).await.is_err());
+    drop(tx);
+    seed("INSERT INTO app.user_topic_access VALUES(app.current_wid(),'parent','*','reader','a','x','text',1);UPDATE app.memory_documents SET access_level='L3'").await;
+    let mut tx=store.read(&ctx).await.unwrap();
+    assert_eq!(tx.memory_rows(&group,Pool::Memory,&filter,20).await.unwrap().len(),3);
+    assert!(tx.memory_rows(&group,Pool::Document,&filter,20).await.unwrap().is_empty());
+    assert!(tx.memory_detail(&group,"doc",None).await.is_err());
+    drop(tx);
+    seed("INSERT INTO app.user_topic_access VALUES(app.current_wid(),'parent','b','none','a','x','text',2);UPDATE app.memory_documents SET status='deleted'").await;
+    let mut tx=store.read(&ctx).await.unwrap();
+    assert!(tx.memory_index(&private,None).await.unwrap().is_empty());
+    assert!(tx.memory_detail(&Reader::owner("fixture"),"doc",None).await.is_err());
+    drop(tx);
+    seed("DELETE FROM app.user_topic_access;UPDATE app.message SET deleted_ms=2").await;
+    assert!(store.read(&ctx).await.unwrap().memory_index(&private,None).await.unwrap().is_empty());
+ }).await;
+}
+
+#[tokio::test]
+async fn journal_and_causal_closure() {
+    isolated(|db|async move{
+    use core_domain::legacy_crypto::WorkspaceCipher;
+    let store=db.store().await; let ctx=workspace(db.wid,1).0;
+    let fence=ctx.claim(&store,&call()).await.unwrap();
+    db.seed(&store,&ctx,&fence,BASE).await;
+    db.seed(&store,&ctx,&fence,"INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+      SELECT app.current_wid(),t,'a','fixture','chat','succeeded',1,3,2 FROM unnest(ARRAY['t1','t2']) t;
+      INSERT INTO app.assistant_memory_uses VALUES(app.current_wid(),'t1','msg');
+      INSERT INTO app.memory_task_dependencies VALUES(app.current_wid(),'t2','t1')").await;
+    let data=json!({"botId":"a","query":"周报"});
+    let p=store.read(&ctx).await.unwrap().memory_preview("fixture",&data).await.unwrap();
+    assert_eq!(p.tasks,["t1","t2"]);assert_eq!(p.documents,["doc"]);
+    let cipher=WorkspaceCipher::from_workspace_key(&[7;32]).unwrap();
+    let encrypted=cipher.encrypt_json(&vec![JournalEntry{id:"j".into(),plan:p}]).unwrap();
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    tx.import_forget_journal(&cipher,&encrypted).await.unwrap();
+    tx.commit().await.unwrap();
+    let reader=Reader{owner:"fixture",bot:"b",public:false,search_allowed:true};
+    assert!(store.read(&ctx).await.unwrap().memory_index(&reader,None).await.unwrap().is_empty());
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    assert_eq!(tx.pending_forget().await.unwrap(),["j"]);
+    tx.apply_forget("fixture","j",None).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    tx.import_forget_journal(&cipher,&encrypted).await.unwrap();
+    assert!(tx.pending_forget().await.unwrap().is_empty());
+    tx.commit().await.unwrap();
+    let mut tx=store.read(&ctx).await.unwrap();
+    assert!(tx.memory_index(&reader,None).await.unwrap().is_empty());
+    assert!(tx.memory_detail(&Reader::owner("fixture"),"doc",None).await.is_err());
+    let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.memory_forgotten_tasks),(SELECT count(*) FROM app.memory_vectors),(SELECT count(*) FROM app.memory_document_versions WHERE content<>'' OR title<>'[已遗忘]')").fetch_one(tx.connection()).await.unwrap();
+    assert_eq!(counts,(2,0,0));
+ }).await;
+}
+
+#[tokio::test]
+async fn notes_versions_dedup_and_document_history() {
+    isolated(|db|async move{
+    let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
+    db.seed(&store,&ctx,&fence,BASE).await;
+    let create=||async{
+      let mut tx=store.write(&ctx,&fence).await.unwrap();
+      let note=tx.memory_note("fixture","create",&json!({"title":"项目","content":"周报正文","project":"x","tags":["周报"]}),false).await.unwrap();
+      tx.commit().await.unwrap();note
+    };
+    let (first,second)=tokio::join!(create(),create());
+    assert_ne!(first["created"],second["created"]);assert_eq!(first["item"]["id"],second["item"]["id"]);
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    let key=first["item"]["id"].clone();
+    let result=tx.memory_note("fixture","update",&json!({"id":key,"content":"调整后的周报","expectedVersion":1,"supersede":true}),false).await.unwrap();
+    assert_eq!(result["supersededId"],key);
+    let doc=tx.memory_document_write("fixture",&json!({"botId":"a","title":"档案","content":"私人信息","scope":"workspace","accessLevel":"L3"}),None).await.unwrap();
+    let id=string(&doc,"documentId");
+    tx.memory_document_write("fixture",&json!({"botId":"a","documentId":id,"title":"新档案","content":"第二版","expectedVersion":1}),None).await.unwrap();
+    tx.commit().await.unwrap();
+    let reader=Reader::owner("fixture");
+    let mut tx=store.read(&ctx).await.unwrap();
+    let hits=tx.memory_rows(&reader,Pool::Note,&Filter{project:Some("x"),query:Some("周报"),..Default::default()},20).await.unwrap();
+    assert_eq!(hits.len(),1);
+    assert_eq!(tx.memory_detail(&reader,id,Some(1)).await.unwrap()["previous"]["content"],"私人信息");
+    assert_eq!(tx.superseded_count("fixture").await.unwrap(),1);
+    assert!(tx.memory_rows(&reader,Pool::Note,&Filter{project:Some("y"),..Default::default()},20).await.unwrap().is_empty());
+    assert!(!json!(tx.memory_index(&reader,Some("x")).await.unwrap()).to_string().contains("调整后的周报"));
+    assert_eq!(tx.memory_rows(&reader,Pool::Document,&Filter{query:Some("周报"),..Default::default()},20).await.unwrap().len(),1);
+    drop(tx);
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    let forgotten=tx.memory_note("fixture","forget",&json!({"id":result["item"]["id"],"expectedVersion":1}),false).await.unwrap();
+    assert_eq!(forgotten["count"],2);
+    tx.memory_document_delete("fixture",id,2).await.unwrap();
+    assert!(tx.remove_automatic("fixture","personal:f",None,false).await.is_err());
+    tx.remove_automatic("fixture","personal:f",None,true).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx=store.read(&ctx).await.unwrap();
+    assert!(tx.memory_detail(&reader,id,None).await.is_err());
+    assert_eq!(tx.superseded_count("fixture").await.unwrap(),0);
+    assert!(tx.memory_rows(&reader,Pool::Note,&Filter{all:true,..Default::default()},10).await.unwrap().is_empty());
+    let old:i64=sqlx::query_scalar("SELECT count(*) FROM app.workspace_memory_versions WHERE content<>''").fetch_one(tx.connection()).await.unwrap();
+    assert_eq!(old,0);
+    let reader=Reader{owner:"fixture",bot:"b",search_allowed:true,public:false};
+    assert!(tx.memory_rows(&reader,Pool::Memory,&Filter::default(),20).await.unwrap().is_empty());
+ }).await;
+}
+
+struct Inbox;
+impl MemoryPorts<PgRead, PgWrite> for Inbox {
+    fn finance<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn allowed<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+    fn usage<'a>(&'a self, _: &'a mut PgRead, _: Option<&'a str>, _: i64) -> Reply<'a, Value> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn reflect<'a>(&'a self, _: &'a str, _: &'a str, _: Vec<Value>) -> Reply<'a, Value> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn submit<'a>(&'a self, _: &'a mut PgWrite, w: &'a Work) -> Reply<'a, ()> {
+        Box::pin(async move {
+            if w.organizer.is_some() {
+                return Err(CoreError::NotFound);
+            }
+            assert_eq!(w.kind, "retain");
+            assert_eq!(w.input[0]["id"], "msg");
+            Ok(())
+        })
+    }
+}
+#[tokio::test]
+async fn only_one_work_receipt_survives_restart() {
+    isolated(|db|async move{
+    let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
+    db.seed(&store,&ctx,&fence,BASE).await;
+    db.seed(&store,&ctx,&fence,"UPDATE app.workspace_memory_settings SET organizer_bot_id='ext'; INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    let due=tx.memory_due("fixture").await.unwrap();
+    assert_eq!(tx.memory_batch("fixture",&Inbox,&due).await.unwrap(),1);
+    tx.commit().await.unwrap();
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    assert!(!tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+    let key:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE bot_id='a'").fetch_one(tx.connection()).await.unwrap();
+    let output=json!({"items":[{"title":"周报","content":"固定周报","sources":["msg"]}]});
+    assert!(tx.memory_complete("fixture",&key,&output).await.unwrap());
+    assert!(!tx.memory_complete("fixture",&key,&output).await.unwrap());
+    tx.commit().await.unwrap();
+    let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
+    let mut tx=store.read(&ctx).await.unwrap();
+    assert_eq!(tx.memory_rows(&reader,Pool::Memory,&Filter::default(),10).await.unwrap().iter().filter(|v|v.content=="固定周报").count(),1);
+ }).await;
+}
+
+#[tokio::test]
+async fn settings_and_task_scope() {
+    isolated(|db|async move{
+   let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
+   db.seed(&store,&ctx,&fence,BASE).await;
+   db.seed(&store,&ctx,&fence,"INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+     VALUES(app.current_wid(),'active','a','fixture','chat','running',1,20)").await;
+   let mut tx=store.write(&ctx,&fence).await.unwrap();
+   tx.save_memory_settings("fixture",&json!({"version":0,"enabled":true})).await.unwrap();
+   let input=json!({"kind":"embedding","model":"fake","baseUrl":"http://localhost","version":0,"enabled":true,"dimensions":2});
+   let cipher=core_domain::legacy_crypto::WorkspaceCipher::from_workspace_key(&[3;32]).unwrap();
+   tx.save_memory_config("fixture",&input,Some(&cipher),Some("test-only")).await.unwrap();
+   let view=tx.save_memory_core("fixture",&json!({"botId":"a","version":0,"about":["关于用户"],"topics":[{"title":"周报","line":"索引","ref":"memory:doc"}]})).await.unwrap();
+   assert_eq!(view["bot"]["version"],1);
+   tx.memory_consume("active",&["doc".to_owned()]).await.unwrap();
+   tx.commit().await.unwrap();
+   let mut tx=store.read(&ctx).await.unwrap();
+   let reader=tx.task_memory_reader("fixture","a","active",true).await.unwrap();
+   assert!(reader.public);
+   assert!(tx.task_memory_reader("fixture","b","active",true).await.is_err());
+   assert_eq!(tx.memory_config("fixture","embedding",Some(&cipher)).await.unwrap().unwrap().1.as_deref(),Some("test-only"));
+   assert_eq!(tx.memory_monitor("fixture","a").await.unwrap()["pending"],0);
+ }).await;
+}
+#[tokio::test]
+async fn ten_thousand_notes() {
+    isolated(|db|async move{
+   let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
+   db.seed(&store,&ctx,&fence,BASE).await;
+   for start in (1..=10000).step_by(250){
+   db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
+    SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','记录',CASE WHEN i=27 THEN '晴天' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({start},{}) i",start+249)).await;
+   }
+   sqlx::query("ANALYZE app.memory_posting,app.workspace_memories").execute(&db.admin).await.unwrap();
+   let mut tx=store.read(&ctx).await.unwrap();
+   let plan:Vec<String>=sqlx::query_scalar("EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM app.workspace_memories WHERE wid=app.current_wid() AND owner_user_id='fixture' AND status='active' AND id IN (SELECT ref FROM app.memory_posting WHERE wid=app.current_wid() AND kind='workspace_memory' AND gram=ANY(ARRAY['晴天'])) ORDER BY updated_at DESC,id LIMIT 50").fetch_all(tx.connection()).await.unwrap();
+   for line in plan.iter().filter(|line|line.contains("Scan")||line.contains("Execution Time")){eprintln!("{line}");}
+   let result=tx.memory_rows(&Reader::owner("fixture"),Pool::Note,&Filter{query:Some("晴天"),unified:true,..Default::default()},50).await.unwrap();
+   assert_eq!(result.len(),1);assert_eq!(result[0].id,"27");
+ }).await;
+}
+
+#[tokio::test]
+async fn mirror_cleanup_and_stale_embedding() {
+    isolated(|db|async move{
+    let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
+    db.seed(&store,&ctx,&fence,BASE).await;
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    tx.memory_document_write("fixture",&json!({"botId":"a","documentId":"nexagent-a2","title":"摘要","scope":"workspace","content":"- 2026-12-01 · 旧记录（出处）\n- 2026-12-01 · 旧记录也有后缀"}),None).await.unwrap();
+    let note=tx.memory_note("fixture","create",&json!({"title":"主题","content":"旧记录","sourceRef":"doc:nexagent-a2:v1"}),true).await.unwrap();
+    let key=string(&note["item"],"id");
+    let reader=Reader::owner("fixture");
+    let row=tx.memory_rows(&reader,Pool::Note,&Filter{ids:&[key.to_owned()],..Default::default()},1).await.unwrap().pop().unwrap();
+    let vector=Vector{model:"synthetic".into(),values:vec![0.,1.]};
+    assert!(tx.store_embedding(&reader,&row,&vector,0).await.unwrap());
+    tx.memory_note("fixture","forget",&json!({"id":key}),true).await.unwrap();
+    assert!(!tx.store_embedding(&reader,&row,&vector,0).await.unwrap());
+    tx.commit().await.unwrap();
+    let mut tx=store.read(&ctx).await.unwrap();
+    let detail=tx.memory_detail(&reader,"nexagent-a2",None).await.unwrap();
+    assert_eq!(detail["content"],"- 2026-12-01 · 旧记录也有后缀");
+    assert_eq!(detail["previous"]["content"],detail["content"]);
+    assert!(tx.device_note("fixture",key).await.is_err());
+    assert!(tx.memory_rows(&reader,Pool::Document,&Filter{unified:true,query:Some("后缀"),..Default::default()},50).await.unwrap().is_empty());
+ }).await;
+}
