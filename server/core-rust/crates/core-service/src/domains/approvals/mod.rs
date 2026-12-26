@@ -164,7 +164,19 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
         let process = |attempt| async {
             let attempt = attempt;
             let mut tx = store.write(&run.context, &run.fence).await?;
-            let job = tx.start_review(auto, &attempt).await?;
+            let job = match tx.start_review(auto, &attempt).await {
+                Ok(job) => job,
+                Err(e @ core_domain::CoreError::StaleFence) => return Err(e),
+                Err(e) => {
+                    drop(tx);
+                    let mut release = store.write(&run.context, &run.fence).await?;
+                    release
+                        .abandon_review_claim(&attempt, matches!(e, core_domain::CoreError::Busy))
+                        .await?;
+                    release.commit().await?;
+                    return Err(e);
+                }
+            };
             tx.commit().await?;
             if let Some(job) = job {
                 let response =
@@ -172,9 +184,16 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
                         .await
                         .ok()
                         .and_then(Result::ok);
+                let prepared = match store.read(&run.context).await {
+                    Ok(mut snapshot) => snapshot.prepare_vault_masks(auto.key).await.ok(),
+                    Err(core_domain::CoreError::StaleFence) => {
+                        return Err(core_domain::CoreError::StaleFence);
+                    }
+                    Err(_) => None,
+                };
                 let mut tx = store.write(&run.context, &run.fence).await?;
                 if let Err(error) = tx
-                    .complete_review(auto, &attempt, &job, response.as_ref())
+                    .complete_prepared_review(auto, &attempt, &job, response.as_ref(), prepared)
                     .await
                 {
                     if matches!(error, core_domain::CoreError::StaleFence) {

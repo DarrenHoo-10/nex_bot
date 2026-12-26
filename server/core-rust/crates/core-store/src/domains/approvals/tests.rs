@@ -545,3 +545,98 @@ async fn latest_approval_uses_index_on_ten_thousand_rows() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn failed_preparation_releases_only_its_claim_and_a_new_secret_invalidates_masks() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let key = VaultKey::from_root(&[42; 32], None).expect("key");
+        let p = Fixture(AtomicI64::new(0));
+        let auto = Auto {
+            key: &key,
+            runtime: &p,
+            reviewer: &p,
+        };
+        let mut tx = store.write(&ctx, &fence).await.expect("settings");
+        tx.save_approval_config(
+            &auto,
+            &json!({"enabled":true,"script":"","selection":null,"version":0}),
+        )
+        .await
+        .expect("config");
+        for name in ["busy", "invalid", "ok"] {
+            let id = tx
+                .propose_approval(name, &"a".repeat(64), 1)
+                .await
+                .expect("card");
+            let review = p
+                .current(&mut tx, "NexBot", &id)
+                .await
+                .expect("context")
+                .expect("live");
+            tx.queue_review(&auto, &review).await.expect("queue");
+        }
+        let attempts = tx.claim_due(REVIEW, 3).await.expect("claims");
+        assert_eq!(attempts.len(), 3);
+        tx.commit().await.expect("commit");
+        let mut tx = store.write(&ctx, &fence).await.expect("release");
+        tx.abandon_review_claim(&attempts[0], true)
+            .await
+            .expect("retry");
+        tx.abandon_review_claim(&attempts[1], false)
+            .await
+            .expect("manual");
+        let states: Vec<String> = sqlx::query_scalar(
+            "SELECT state FROM app.outbox WHERE wid=$1 AND kind=$2 ORDER BY state",
+        )
+        .bind(db.wid)
+        .bind(REVIEW)
+        .fetch_all(tx.connection())
+        .await
+        .expect("states");
+        assert_eq!(states, ["cancelled", "claimed", "ready"]);
+        let job = tx
+            .start_review(&auto, &attempts[2])
+            .await
+            .expect("start")
+            .expect("job");
+        tx.commit().await.expect("started");
+        let masks = store
+            .read(&ctx)
+            .await
+            .expect("snapshot")
+            .prepare_vault_masks(&key)
+            .await
+            .expect("prepare");
+        let mut tx = store.write(&ctx, &fence).await.expect("insert");
+        let body = json!({"scene":"new","form":{"fields":[{"type":"password","label":"PIN","key":"p"}]},"values":{"p":"newlyadded"}});
+        tx.vault_create(
+            &key,
+            &body,
+            "user",
+            &crate::domains::vault::Audit::app("user", None),
+        )
+        .await
+        .expect("secret");
+        tx.commit().await.expect("added");
+        let mut tx = store.write(&ctx, &fence).await.expect("answer");
+        let result = Completion {
+            output: r#"{"decision":"allow","reason":"newlyadded"}"#.into(),
+            input: 1,
+            output_tokens: 1,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        tx.complete_prepared_review(&auto, &attempts[2], &job, Some(&result), Some(masks))
+            .await
+            .expect("complete");
+        let history = tx.approval_history(&key).await.expect("log");
+        assert_eq!(history[0]["decision"], "ask");
+        assert!(!json!(history).to_string().contains("newlyadded"));
+        tx.commit().await.expect("commit");
+    }
+    isolated(scenario).await;
+}

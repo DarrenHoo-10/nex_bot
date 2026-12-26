@@ -128,22 +128,46 @@ impl<M: Send> PgTx<M> {
         Ok(self.vault_masks(key).await?.redact(text))
     }
     pub async fn vault_masks(&mut self, key: &VaultKey) -> Result<vault::Masks> {
+        Ok(self.prepare_vault_masks(key).await?.masks)
+    }
+    pub async fn prepare_vault_masks(&mut self, key: &VaultKey) -> Result<PreparedMasks> {
+        let rows = self.mask_rows().await?;
+        let mut masks = vault::Masks::default();
+        for (id, ciphertext) in &rows {
+            masks.include(&key.open(id, ciphertext)?)
+        }
+        Ok(PreparedMasks { rows, masks })
+    }
+    pub(in crate::domains) async fn mask_rows(&mut self) -> Result<Vec<(String, String)>> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT v.id,s.ciphertext FROM app.vault_items v JOIN app.secrets s
-            ON s.wid=v.wid AND s.id=v.secret_ref WHERE v.wid=$1 AND v.deleted_at IS NULL",
+            ON s.wid=v.wid AND s.id=v.secret_ref WHERE v.wid=$1 AND v.deleted_at IS NULL ORDER BY v.id",
         )
         .bind(self.context().wid())
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
-        let mut output = vault::Masks::default();
-        for (id, ciphertext) in rows {
-            output.include(&key.open(&id, &ciphertext)?);
-        }
-        Ok(output)
+        Ok(rows)
     }
 }
-
+/// Only ciphertext and the ephemeral mask table. No Debug or serialization.
+pub struct PreparedMasks {
+    rows: Vec<(String, String)>,
+    masks: vault::Masks,
+}
+impl PreparedMasks {
+    pub(in crate::domains) async fn current(
+        self,
+        tx: &mut PgWrite,
+        key: &VaultKey,
+    ) -> Result<vault::Masks> {
+        if tx.mask_rows().await? == self.rows {
+            Ok(self.masks)
+        } else {
+            tx.vault_masks(key).await
+        }
+    }
+}
 pub struct Audit<'a> {
     pub actor: &'a str,
     pub call: Option<&'a str>,
