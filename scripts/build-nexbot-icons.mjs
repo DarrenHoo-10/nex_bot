@@ -18,13 +18,12 @@ function artwork(name) {
   return png;
 }
 
-// iOS shows the app icon in every notification and fills any transparency itself. The whole plush on the
-// banner's own light and dark tone reads as the plush alone.
-writeFileSync(`${ios}/AppIcon.png`, artwork("nexbot-ios-icon"));
-writeFileSync(`${ios}/AppIcon-Dark.png`, artwork("nexbot-ios-icon-dark"));
-if (process.argv.includes("--ios-only")) process.exit(0);
+// Keep the same close-up in both appearances. iOS masks the opaque master itself.
 const light = artwork("nexbot-app-icon");
 const dark = artwork("nexbot-app-icon-dark");
+writeFileSync(`${ios}/AppIcon.png`, light);
+writeFileSync(`${ios}/AppIcon-Dark.png`, dark);
+if (process.argv.includes("--ios-only")) process.exit(0);
 
 // Reduce in stages so the long fur doesn't alias at tray and favicon sizes.
 function resize(image, size) {
