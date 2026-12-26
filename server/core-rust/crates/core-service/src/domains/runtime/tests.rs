@@ -1413,13 +1413,19 @@ async fn job_facts_trace_delegates_and_job_rounds_to_the_original_input() {
              VALUES(app.current_wid(),'a','call','job','b','b','delegate','delegate','job',1,'running','{}',1);").await;
         let mut read=d.store.read(&d.ctx).await.unwrap();
         assert_eq!(service.worker_tasks(&mut read).await.unwrap(),["t"]);
+        let owner = service.context(&mut read,"t").await.unwrap();
+        assert!(owner.private && !owner.from_external_bot);
         assert!(service.facts(&mut read,"lost",Some("lost"),None).await.unwrap().from_external_bot);
         for id in ["job","delegate"] {
             assert!(!service.facts(&mut read,id,Some(id),None).await.unwrap().from_external_bot);
         }
         drop(read);
-        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.conversation_inputs SET client_message_id='ext-bot:peer:request' WHERE task_id='t'").await;
+        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+             SELECT wid,'external',workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,'ext-bot:peer:request',2,'steer',content_json,request_hash,'accepted',101
+             FROM app.conversation_inputs WHERE id='i'").await;
         let mut read=d.store.read(&d.ctx).await.unwrap();
+        let external = service.context(&mut read,"t").await.unwrap();
+        assert!(!external.private && external.from_external_bot);
         for id in ["job","delegate"] {
             assert!(service.facts(&mut read,id,Some(id),None).await.unwrap().from_external_bot);
         }
