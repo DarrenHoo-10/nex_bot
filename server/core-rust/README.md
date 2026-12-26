@@ -306,7 +306,9 @@ core-admin preflight <core.db> <vault-dir> [--workspace <directory-name>] [--run
 
 SQLite 必须独占静止，前后均检查文件指纹，拒绝任何 `-wal`、`-shm`、`-journal`。遇到 WAL 会提示“旧服务还没正常关闭”，请检查停写和旧服务退出情况并重新取快照，不要手删或手工合并。无附属文件时只读、immutable 打开，兼容 WAL 格式文件头。禁止将此方法用于活库。
 
-命令不连 PostgreSQL 或外部服务。JSON 只列库别、表、列、检查标识、数量、版本和检查范围，绝不输出内容、行主键、JSON 键名、密钥或路径。只要 `blockers` 非空就返回失败。结构项数的是表或列，数据项数的是命中行，同一行可涉及多个检查。另列 `carry`、`stale` 和 `review`，它们本身不导致失败。
+命令不连 PostgreSQL 或外部服务。JSON 不输出正文、行主键、JSON 键名、密钥或路径。只要 `blockers` 非空就返回失败。每项给出库别、表、列、检查标识、数量和 `next_step`。结构项数的是表或列，数据项数的是命中行，同一行可涉及多个检查。另列 `carry`、`carried_unknown`、`stale` 和 `review`，它们本身不导致失败。
+
+**带入的不明记录** 单列在 `carried_unknown`。预检按库和表列出候选行，导入报告按源表汇总通过目标反读的行。每项含 `count`、`earliest_at`、`latest_at`，以 Unix 毫秒记录最早和最晚的创建时间。群投递优先取 `dispatch_sent_at`，缺失时取关联消息的 `created_at`。无法取到正数时间的行仍计入总数并另计 `untimed`，没有可用时间时两端为 null。续做时按原快照重新核对，不累加上次的计数。
 
 - 在 `crates/core-admin/src/import/catalog.rs` 登记正式映射。同一源表跨域必须是目标各异的 Split，不允许重复省略。缺映射、缺列、额外未声明列、源端外键孤行、不完整快照均阻塞。预检核对已提供的表，完整性验收还须对照域清单、对象和目标反读报告。
 - 密文需要验证解密和转存元数据。GitHub 监视器密钥、翻译缓存密文、旧金融绑定的 renewal 可为 NULL。提醒设置的 encryptedInterests 缺失、NULL 或空串表示没有设置。非空坏密文仍阻塞。按已注册 secrets 拆分谓词检查编号归属，未知种类仅计数。
@@ -314,20 +316,27 @@ SQLite 必须独占静止，前后均检查文件指纹，拒绝任何 `-wal`、
 
 #### 运行状态的切换判据
 
-先停止旧 Core 的消费和自动重试，完成外部对账再取快照。下面的“带入”只允许复制既有状态和标识，导入事务不创建启动指令、不回退到待派发、不发布补发消息。D23、D25 的接管要先用原标识查询设备或回执，未核清前保持原状态且禁用调度。缺恢复标识、域未登记映射、域无法保证只核对不重派时都必须阻塞。排队、等待审批、已完成记录不因这些状态本身阻塞。
+先停止旧 Core 的消费和自动重试，排空仍会产生副作用的工作，正常停机再取快照。若仍有在途操作，重启旧 Core 等它收尾。已明确记为不明的历史结果保留原标识，禁止重发、推断成败或占用新工作的队列。由对应 Rust 域匹配回执或记录用户主动关闭。缺恢复标识、映射或安全的调度路径时阻塞。排队、等待审批、已完成记录不因这些状态本身阻塞。
+
+下表的“域缺口”会报 `unknown_domain_gap`，附 `domain` 和条数。保留原始记录，等对应域合入后，用合成旧库验证目标表示、启动恢复和正常调度都不会生成待发工作，再开放该状态。仅登记映射不会自动放行。
 
 | 分类 | 旧表、判定条件 | 依据与接管动作 |
 | --- | --- | --- |
 | 阻塞 | message_deletion_jobs 未完成，memory_forget_rules 为 pending 或 cleaning，遗忘日志条目缺已完成规则，group_projection_cleanup 非空 | D07、D13、D27 核销半删数据。memory-privacy.ts 保留完成的长期日志 |
 | 阻塞 | bot_lifecycle_operations.phase 非 done，bot_lifecycle_objects 有行，memory_privacy_maintenance.active 非零 | assistant-lifecycle.ts 的删除、重置分多批执行。D06、D27 先完成清理 |
-| 阻塞 | maintenance_runs active，assistant_memory_migrations running，memory_transfers、memory_bank_retirements 正在执行或结果不明 | D08、D27 确认维护、迁移、合并和退役已停，防止部分提交后重做。无单独状态列的主题合并要确认旧执行器已退出 |
-| 阻塞 | tasks、a2a_messages、routine_occurrences 及其 attempts 正在运行或取消，task_runs active，bot_cli_dispatches running 或 reviewing，group_deliveries running 或结果不明 | D08、D11、D13 核对 Bot 任务、分派及投递回执，避免重复执行 |
-| 阻塞 | tool_calls executing，device_calls delivered 或 running，模型调用 in_flight，outbox_events processing，相关外部调用、连接器与运行时投递结果不明，任意 sending 或 needs_reconciliation | D04、D08、D15、D17 先按调用号核销。连接器已落库的投递指纹保留，不能用缺回执推断未发送 |
-| 阻塞 | feishu_delivery_parts pending 且有 first_post_at，或 pending 且 post_tracking_version 为 0、attempts 大于 0、operation 为 send，或结果不明 | feishu/delivery.ts 会把已发件退回 pending。D19 查原 UUID 和平台回执，首次尚未发送的 pending 可保留 |
-| 阻塞 | personal_wecom_messages processing，personal_wecom_outbound sending 或 unknown | D20 核实企微消息，租约过期不能证明从未发送 |
-| 阻塞 | cli_agent_supervision_actions 已 sent 且 reason 为 unknown，或动作本身结果不明 | cli-agents/supervisor.ts 保留 sent。D25 向设备核销，不再发一次 |
-| 阻塞 | cli_agent_ops sent 或结果不明，cli_agent_outbox claimed 或 uncertain，cli_team_mail queued 或 hold_reason 为 uncertain，cli_team_call_receipts in_progress 或结果不明，工人或派发 starting 或派发结果不明 | D23、D25 按 start_op_id、操作号、邮箱回执确认。outbox 的 sent 已交付，区别于操作 sent |
+| 阻塞 | maintenance_runs active，assistant_memory_migrations running，memory_transfers、memory_bank_retirements 正在执行 | D08、D27 等维护、迁移、合并和退役收尾。无单独状态列的主题合并要确认旧执行器已退出 |
+| 阻塞 | tasks、a2a_messages、routine_occurrences 及其 attempts、group_deliveries 正在运行或取消，task_runs active，bot_cli_dispatches running 或 reviewing | D07、D08、D11、D13 核对任务、分派及投递回执 |
+| 阻塞 | status 或 state 为 sending、executing、processing、in_flight、claimed，device_calls delivered 或 running | 含模型调用、工具、发件箱、飞书、企微。先等旧端和设备收尾，租约过期不能证明未执行 |
+| 阻塞 | cli_agent_ops sent，cli_team_mail queued，cli_team_call_receipts in_progress，工人或派发 starting | D23、D25 按 start_op_id、操作号、邮箱回执核对。cli_agent_outbox 的 sent 已交付 |
 | 阻塞 | device_resource_leases 有行，external_bot_delegations.closed_at 为空 | D04、D22 核销资源占用和开放委派，避免新旧双方同时执行 |
+| 带入不明 | device_calls unknown | D04 通过迁移 0991 和新版映射原样写入并标记 legacy_unknown。恢复只处理 delivered、running，调度只领取 ready。设备握手不等待历史调用，迟到回执仍需核对原调用。旧调用号禁止重放，不占新调用的位置。Rust 新产生的不明调用沿用原有保护 |
+| 带入不明 | group_deliveries unknown、uncertain、needs_reconciliation | D13 原样写入。恢复只处理 running，调度只领取 queued，不生成外部投递 |
+| 域缺口，阻塞 | tasks needs_reconciliation、tool_calls unknown、outbox_events、runtime_input_deliveries、runtime_deliveries、bot_cli_dispatches 结果不明 | 等 D08 正式导入和接管。任务及工具调用已有目标状态约束，仍需验证不会重启任务或发起工具调用 |
+| 域缺口，阻塞 | cli_agent_ops unknown、cli_agent_outbox uncertain、cli_agent_supervision_actions sent 且 reason 为 unknown | 等 D25。监督动作始终保留 sent，禁止再次发送 |
+| 域缺口，阻塞 | cli_team_dispatches、cli_team_call_receipts unknown，cli_team_mail held 且 hold_reason 为 uncertain | 等 D23 按原派发和收据核对，禁止退回 pending |
+| 域缺口，阻塞 | feishu_delivery_parts 结果不明，或 pending 且有 first_post_at，或 pending 且 post_tracking_version 为 0、attempts 大于 0、operation 为 send | 等 D19。曾发送的 pending 投影为 needs_reconciliation，保留 UUID。未发送的 pending 不变 |
+| 域缺口，阻塞 | personal_wecom_outbound unknown | 等 D20。旧端将已写出但没有确认的投递标为 unknown，保留原值。明确遭拒的 retry 另按原规则处理 |
+| 域缺口，阻塞 | 其他无法安全表示或恢复的不明投递、迁移和退役 | 按表等待 D07 消息、D11 例行任务、D17 连接器、D19 飞书、D27 记忆等域接管。保留连接器投递指纹 |
 | 带入 | 外部 Bot 在线 hold 的设备连接 | external-bots.ts 的 current、pending 只存在旧进程内，库中没有可迁移的租约行。D22 等待旧租约释放或超时，再按设备报告的 leaseId、leaseSeq 确认归属，不能主动重发唤醒 |
 | 带入 | cli_agent_sessions running 或 waiting，cli_agent_spans 未关闭的 running 或 waiting | D25 保留 device_id 和会话键，重连按会话键同步实际状态，时间段只作历史记录，不产生新操作 |
 | 带入 | cli_team_runs active 或 paused，工人 active，团队任务和派发 running，cli_team_reviews implementing、reviewing、fixing | D23 按原 lead_key、session_key、worker_id、run_id 和轮次核对设备及既有派发，保留暂停、原任务及审查版本，禁止产生新启动或新轮次 |
@@ -395,7 +404,7 @@ pub async fn load(
 #### 中断和结果不明时的处理
 
 - 并发互斥仅限同一 wid 的导入任务。普通预检、密文核验和其他工作区不取该锁。进程内占用随任务释放，PostgreSQL 会话锁在结束时主动释放，断开专用连接时由数据库回收。控制器不应在网络超时后强行解锁。
-- 预检只读取离线副本。对外操作仍在 sending 或结果不明时，由原业务域核对原操作回执、对方明确未执行的答复或用户主动关闭的审计记录，结清后重取一致快照。离线、超时、限流不等同于未执行。导入器不发外部请求，也不后台重试。
+- 预检只读取离线副本。对外操作仍在 sending 等在途状态时，等原业务域收尾后重取一致快照。已结束处理的不明记录按上表保留，只有原操作回执或用户关闭等证据才能解除不明状态。离线、超时、限流不等同于未执行。导入器不发外部请求，也不后台重试。
 - 首次有数据时，loading 批次和第一块数据、检查点同事务提交。循环引用表一起提交。此前的回调可能看到空批号。全空、跳过或全部过滤的计划在核对完成时才提交批次。首次提交前的故障或取消会回滚本次新占位。
 - 提交应答丢失时，使用原快照和相同计划续跑，已经提交的块必须逐块复核。若为 AlreadySealed，当前快照和计划在本次切换中已有封存记录，核对记录即可，不再装载。BatchConflict 表示本次切换已有其他未封存计划，不能覆盖其已提交数据。数据库不可用时保留原状，恢复后再核对。
 - 放弃已有提交的批次须由切换控制器保留审计证据、准备空目标并开启新切换代次。旧批次仍可供审计，既不能再绑定写入，也不占用新代次的唯一名额。禁止直接改旧批次、删除检查点或仅更换快照强行续跑。

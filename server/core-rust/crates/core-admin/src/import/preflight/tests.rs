@@ -97,7 +97,8 @@ fn scans_all_blockers_without_returning_data_or_changing_snapshot() {
     assert_eq!(count(&report, "running_task"), 1);
     assert_eq!(count(&report, "running_worker"), 1);
     assert_eq!(report.carry.len(), 1);
-    assert_eq!(count(&report, "unsettled_operation"), 4);
+    assert_eq!(count(&report, "unsettled_operation"), 2);
+    assert_eq!(count(&report, "unknown_domain_gap"), 2);
     assert_eq!(count(&report, "projection_cleanup"), 1);
     assert!(count(&report, "unmapped_column") > 0 && count(&report, "unmapped_table") > 0);
     let result = report.output().to_string();
@@ -140,7 +141,8 @@ fn checks_orphans_and_settled_versus_unsettled_dispatches() {
     let keys = Secrets::from_root(&[2; 32], None).expect("keys");
     let findings = inspect(&options(&db), Some(&keys));
     assert_eq!(count(&findings, "orphan_reference"), 1);
-    assert_eq!(count(&findings, "unsettled_operation"), 6);
+    assert_eq!(count(&findings, "unsettled_operation"), 3);
+    assert_eq!(count(&findings, "unknown_domain_gap"), 3);
     assert_eq!(count(&findings, "invalid_ciphertext"), 1);
     let args = [db.0.clone().into_os_string(), OsString::from("unused")];
     let command = crate::commands()
@@ -308,7 +310,8 @@ fn incomplete_cleanup_in_flight_actions_and_device_recovery_are_distinct() {
         ("running_migration", 1),
         ("resource_lease", 1),
         ("missing_recovery_key", 1),
-        ("unsettled_operation", 8),
+        ("unsettled_operation", 4),
+        ("unknown_domain_gap", 4),
     ] {
         assert_eq!(count(&result, code), n, "{code}");
     }
@@ -383,7 +386,120 @@ fn closed_model_accounting_is_not_an_outstanding_send() {
     assert_eq!(result.stale.len(), 1);
     assert_eq!(result.stale[0]["table"], "model_invocations");
     assert_eq!(result.stale[0]["count"], 1);
-    assert_eq!(count(&result, "unsettled_operation"), 4);
+    assert_eq!(count(&result, "unsettled_operation"), 3);
+    assert_eq!(count(&result, "unknown_domain_gap"), 1);
     let again = inspect(&options(&db), None);
     assert_eq!(result.output(), again.output());
+}
+
+#[test]
+fn carry_is_per_table_and_gaps_name_the_domain_instead_of_requesting_retries() {
+    let copy = CopyDb::new("
+        CREATE TABLE device_calls(status,created_at);
+        INSERT INTO device_calls VALUES('unknown',42),('running',7),('unknown',13),('delivered',1);
+        CREATE TABLE group_deliveries(status,dispatch_sent_at,message_id);
+        CREATE TABLE group_messages(id,created_at);
+        INSERT INTO group_messages VALUES('private-key',101);
+        INSERT INTO group_deliveries VALUES('uncertain',NULL,'private-key'),('unknown',212,NULL),
+            ('needs_reconciliation',NULL,NULL),('done',5,NULL);
+        CREATE TABLE tasks(status); INSERT INTO tasks VALUES('needs_reconciliation');
+        CREATE TABLE tool_calls(status); INSERT INTO tool_calls VALUES('unknown'),('executing');
+        CREATE TABLE cli_agent_ops(status); INSERT INTO cli_agent_ops VALUES('unknown'),('sent');
+        CREATE TABLE cli_agent_outbox(status); INSERT INTO cli_agent_outbox VALUES('uncertain'),('claimed');
+        CREATE TABLE cli_team_call_receipts(status); INSERT INTO cli_team_call_receipts VALUES('unknown'),('in_progress');
+        CREATE TABLE cli_team_mail(status,hold_reason);
+        INSERT INTO cli_team_mail VALUES('held','uncertain'),('queued','uncertain'),('held','other');
+        CREATE TABLE cli_team_dispatches(status); INSERT INTO cli_team_dispatches VALUES('unknown'),('starting');
+        CREATE TABLE cli_agent_supervision_actions(status,reason);
+        INSERT INTO cli_agent_supervision_actions VALUES('sent','unknown'),('sent',NULL);
+        CREATE TABLE personal_wecom_outbound(state);
+        INSERT INTO personal_wecom_outbound VALUES('unknown'),('sending'),('retry');
+        CREATE TABLE feishu_delivery_parts(state,first_post_at,attempts,post_tracking_version,operation);
+        INSERT INTO feishu_delivery_parts VALUES('pending',99,1,1,'send'),('pending',NULL,2,0,'send'),
+            ('needs_reconciliation',99,1,1,'send'),('sending',99,1,1,'send'),('pending',NULL,0,1,'send');
+        CREATE TABLE outbox_events(status); INSERT INTO outbox_events VALUES('processing');
+        CREATE TABLE model_invocations(status); INSERT INTO model_invocations VALUES('in_flight');");
+    let result = inspect(&options(&copy), None);
+    let report = result.output();
+    assert_eq!(
+        report["carried_unknown"],
+        serde_json::json!([
+            {"db":"core","table":"device_calls","count":2,"earliest_at":13,"latest_at":42,"untimed":0},
+            {"db":"core","table":"group_deliveries","count":3,"earliest_at":101,"latest_at":212,"untimed":1}
+        ])
+    );
+    assert_eq!(count(&result, "unsettled_operation"), 12);
+    assert_eq!(count(&result, "unknown_domain_gap"), 12);
+    let blockers = report["blockers"].as_array().unwrap();
+    for (table, domain, n) in [
+        ("tasks", "D08", 1),
+        ("tool_calls", "D08", 1),
+        ("cli_agent_ops", "D25", 1),
+        ("cli_agent_outbox", "D25", 1),
+        ("cli_agent_supervision_actions", "D25", 1),
+        ("cli_team_call_receipts", "D23", 1),
+        ("cli_team_mail", "D23", 1),
+        ("cli_team_dispatches", "D23", 1),
+        ("personal_wecom_outbound", "D20", 1),
+        ("feishu_delivery_parts", "D19", 3),
+    ] {
+        assert!(
+            blockers.iter().any(|b| b["table"] == table
+                && b["domain"] == domain
+                && b["check"] == "unknown_domain_gap"
+                && b["count"] == n),
+            "{table}"
+        );
+    }
+    assert!(
+        blockers
+            .iter()
+            .all(|b| b["next_step"].as_str().is_some_and(|s| !s.is_empty()))
+    );
+    assert!(!report.to_string().contains("private-key"));
+}
+
+#[test]
+fn unknown_device_history_alone_does_not_block_cutover() {
+    let copy = CopyDb::new(&format!(
+        "{} {LEDGER} DELETE FROM device_resource_leases;",
+        include_str!("../../../../../fixtures/D04/legacy.sql")
+    ));
+    let keys = Secrets::from_root(&[2; 32], None).unwrap();
+    let report = inspect(&options(&copy), Some(&keys)).output();
+    assert_eq!(report["blockers"], serde_json::json!([]), "{report}");
+    assert_eq!(report["carried_unknown"][0]["count"], 1);
+}
+
+#[test]
+fn posted_parts_project_to_reconciliation_even_when_source_returns_to_pending() {
+    let db = CopyDb::new("CREATE TABLE feishu_delivery_parts(id INTEGER PRIMARY KEY,state,first_post_at,attempts,post_tracking_version,operation);
+        INSERT INTO feishu_delivery_parts VALUES(1,'pending',11,1,1,'send'),(2,'pending',NULL,1,0,'send'),
+            (3,'pending',NULL,1,0,'edit'),(4,'pending',NULL,0,1,'send'),(5,'sent',11,2,1,'send');");
+    const COLUMNS: &[Column] = &[
+        Column::new("id", Kind::Integer),
+        Column::new("state", Kind::Text),
+    ];
+    let map = Mapping {
+        ignored: &[
+            "first_post_at",
+            "attempts",
+            "post_tracking_version",
+            "operation",
+        ],
+        ..Mapping::copy("feishu_delivery_parts", "parts", &["id"], COLUMNS)
+    };
+    let src = Source::open(&db.0, &[map]).unwrap();
+    let page = src.page(&map, &[], 10, None).unwrap();
+    assert_eq!(
+        page.rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
+        [
+            "needs_reconciliation",
+            "needs_reconciliation",
+            "pending",
+            "pending",
+            "sent"
+        ]
+        .map(|s| Value::Text(s.into()))
+    );
 }

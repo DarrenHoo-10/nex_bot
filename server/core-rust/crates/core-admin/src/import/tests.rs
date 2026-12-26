@@ -3,6 +3,7 @@ mod envelopes;
 mod legacy_seq;
 mod optional_ciphertext;
 mod real_schema;
+mod unknown;
 
 use super::*;
 use core_store::postgres::fixture::isolated;

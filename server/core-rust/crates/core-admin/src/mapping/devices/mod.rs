@@ -1,4 +1,4 @@
-use crate::import::{Column, Kind::*, Mapping};
+use crate::import::{Column, Kind::*, Mapping, Value};
 pub const TABLES: &[Mapping] = &[
     Mapping::copy(
         "devices",
@@ -134,6 +134,11 @@ pub const TABLES: &[Mapping] = &[
                 Column::new("grant_version", Integer),
                 Column::new("local_policy_version", Integer),
                 Column::new("status", Text),
+                Column::derived("legacy_unknown", Boolean, |row| {
+                    Ok(Value::Integer(i64::from(
+                        matches!(row.get("status")?, Value::Text(s) if s == "unknown"),
+                    )))
+                }),
                 Column::new("delivery_count", Integer),
                 Column::new("lease_seq", Integer),
                 Column {
@@ -195,7 +200,7 @@ mod tests {
             db.phase("IMPORTING").await;
             let plan = Plan {
                 wid: db.wid,
-                version: "D04-recovery-v2",
+                version: "D04-recovery-v3",
                 chunk_size: 1,
                 secrets: None,
                 seal: false,

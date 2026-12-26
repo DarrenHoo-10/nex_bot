@@ -140,6 +140,7 @@ pub(super) struct Route {
 }
 pub(super) struct Page {
     pub routes: Vec<Route>,
+    pub carried_unknown: Vec<Option<i64>>,
     pub rows: Vec<Vec<Value>>,
     pub last: Vec<Value>,
     pub hash: Vec<u8>,
@@ -372,6 +373,8 @@ impl Source {
         let mut scanned = 0;
         let mut absent_ciphertext_rows = 0;
         let mut routes = Vec::new();
+        let mut carried_unknown = Vec::new();
+        let carries_history = history::projection(m);
         while let Some(row) = query.next()? {
             let raw = (0..names.len())
                 .map(|i| {
@@ -414,6 +417,11 @@ impl Source {
             absent_ciphertext_rows += u64::from(absent);
             let accepted = (m.filter)(view)?;
             routes.push(Route { accepted, absent });
+            let preserve = carries_history
+                && matches!(view.get("status")?, Value::Text(s) if history::supported(m.source, s));
+            if preserve && !accepted {
+                return Err(Error::Mapping);
+            }
             if !accepted {
                 continue;
             }
@@ -424,14 +432,22 @@ impl Source {
                     let value = if let Some(f) = c.derive {
                         f(view)?
                     } else {
-                        let source=view.get(c.source)?;
-                        if c.source=="status" && preflight::states::usage(m.source)
-                            && matches!(source,Value::Text(t) if t=="running") {
-                            if !matches!(view.get("created_at")?,Value::Integer(t) if preflight::states::stale(*t)){
+                        let source = view.get(c.source)?;
+                        if c.source == "status" && preflight::states::usage(m.source)
+                            && matches!(source, Value::Text(t) if t == "running")
+                        {
+                            if !matches!(view.get("created_at")?, Value::Integer(t) if preflight::states::stale(*t)) {
                                 return Err(m.invalid_source(c));
                             }
                             Value::Text("unknown".into())
-                        }else{source.clone()}
+                        } else if m.source == "feishu_delivery_parts" && c.source == "state"
+                            && matches!(source, Value::Text(s) if s == "pending")
+                            && history::posted_part(row)?
+                        {
+                            Value::Text("needs_reconciliation".into())
+                        } else {
+                            source.clone()
+                        }
                     };
                     let value = if let Some(f) = c.convert {
                         f(value)?
@@ -447,14 +463,25 @@ impl Source {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            (m.validate)(RowView {
+            let output = RowView {
                 names: &outputs,
                 values: &converted,
-            })?;
+            };
+            (m.validate)(output)?;
+            if preserve {
+                if output.get("status")? != view.get("status")?
+                    || (m.source == "device_calls"
+                        && output.get("legacy_unknown")? != &Value::Integer(1))
+                {
+                    return Err(Error::Mapping);
+                }
+                carried_unknown.push(history::timestamp(&self.0, m.source, row)?);
+            }
             rows.push(converted);
         }
         Ok(Page {
             routes,
+            carried_unknown,
             rows,
             last,
             hash: hash.finish().as_ref().to_vec(),

@@ -30,6 +30,14 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
     let null = |name: &str| matches!(row.get_ref(name), Ok(ValueRef::Null));
     let status = text("status");
     let state = text("state");
+    for (column, value) in [("status", status), ("state", state)] {
+        if matches!(
+            value,
+            "sending" | "executing" | "processing" | "in_flight" | "claimed"
+        ) {
+            return Ok(Some((column, "unsettled_operation")));
+        }
+    }
     let running = matches!(status, "running" | "cancelling");
     let unsettled = Some(("status", "unsettled_operation"));
     let team = |id: &str| {
@@ -56,11 +64,7 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
         }
         "assistant_memory_migrations" if state == "running" => Some(("state", "running_migration")),
         "maintenance_runs" if status == "active" => Some(("status", "running_maintenance")),
-        "memory_transfers" | "memory_bank_retirements" | "group_deliveries"
-            if running || matches!(status, "unknown" | "uncertain") =>
-        {
-            unsettled
-        }
+        "memory_transfers" | "memory_bank_retirements" | "group_deliveries" if running => unsettled,
         "tasks" | "a2a_messages" | "routine_occurrences" | "routine_occurrence_attempts"
             if running =>
         {
@@ -70,20 +74,11 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
             Some(("status", "running_task"))
         }
         "task_runs" if status == "active" => Some(("status", "running_task")),
-        "feishu_delivery_parts"
-            if state == "pending"
-                && (!null("first_post_at")
-                    || (row.get::<_, i64>("post_tracking_version")? == 0
-                        && row.get::<_, i64>("attempts")? > 0
-                        && text("operation") == "send")) =>
-        {
-            Some(("state", "unsettled_operation"))
-        }
-        "personal_wecom_messages" if state == "processing" => {
-            Some(("state", "unsettled_operation"))
+        "feishu_delivery_parts" if state == "pending" && history::posted_part(row)? => {
+            Some(("state", "unknown_domain_gap"))
         }
         "cli_agent_supervision_actions" if status == "sent" && text("reason") == "unknown" => {
-            unsettled
+            Some(("status", "unknown_domain_gap"))
         }
         "external_bot_delegations" if null("closed_at") => {
             Some(("closed_at", "unsettled_operation"))
@@ -121,14 +116,13 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
                 "device_resync"
             },
         )),
+        "cli_team_mail" if status == "held" && text("hold_reason") == "uncertain" => {
+            Some(("status", "unknown_domain_gap"))
+        }
         "cli_team_mail" if text("hold_reason") == "uncertain" || status == "queued" => unsettled,
         "cli_agent_ops" if status == "sent" => unsettled,
         "device_calls" if matches!(status, "delivered" | "running") => unsettled,
-        "cli_agent_outbox" if status == "claimed" => unsettled,
         "cli_team_call_receipts" if status == "in_progress" => unsettled,
-        "outbox_events" if status == "processing" => unsettled,
-        "tool_calls" if status == "executing" => unsettled,
-        "model_invocations" | "memory_model_invocations" if status == "in_flight" => unsettled,
         // runtime.ts closes outstanding invoices on Core startup. Their
         // original token counts cannot be recovered by replaying a request.
         "model_invocations"
@@ -145,26 +139,16 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
                 "running_usage"
             },
         )),
-        _ if matches!(state, "sending" | "needs_reconciliation") => {
-            Some(("state", "unsettled_operation"))
-        }
-        _ if matches!(status, "sending" | "needs_reconciliation") => unsettled,
-        "feishu_delivery_parts"
-        | "personal_wecom_outbound"
-        | "personal_feishu_outbound"
-        | "personal_connector_deliveries"
-        | "outbox_events"
-        | "cli_agent_outbox"
-        | "cli_agent_ops"
-        | "cli_team_dispatches"
-        | "cli_team_call_receipts"
-        | "tool_calls"
-        | "device_calls"
-        | "model_invocations"
-        | "memory_model_invocations"
-        | "runtime_input_deliveries"
-        | "runtime_deliveries"
-        | "cli_agent_supervision_actions"
+        _ if history::supported(table, status) => Some(("status", "carried_unknown")),
+        _ if history::owner(table).is_some() => [("status", status), ("state", state)]
+            .into_iter()
+            .find_map(|(column, value)| {
+                matches!(value, "unknown" | "uncertain" | "needs_reconciliation")
+                    .then_some((column, "unknown_domain_gap"))
+            }),
+        _ if state == "needs_reconciliation" => Some(("state", "unsettled_operation")),
+        _ if status == "needs_reconciliation" => unsettled,
+        "model_invocations" | "memory_model_invocations"
             if matches!(state, "unknown" | "uncertain")
                 || matches!(status, "unknown" | "uncertain") =>
         {

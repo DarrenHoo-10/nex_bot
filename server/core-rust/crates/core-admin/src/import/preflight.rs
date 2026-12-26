@@ -15,6 +15,7 @@ struct Findings {
     inputs: BTreeMap<&'static str, &'static str>,
     review: Vec<serde_json::Value>,
     carry: Vec<serde_json::Value>,
+    carried_unknown: BTreeMap<(&'static str, String), UnknownRange>,
     stale: Vec<serde_json::Value>,
 }
 
@@ -49,10 +50,31 @@ impl Findings {
     }
     fn output(&self) -> serde_json::Value {
         let checks: Vec<_> = self.counts.iter().map(|((db, table, column, code), count)| {
-            serde_json::json!({"db":db, "table":table, "column":column, "check":code, "count":count})
+            let mut item = serde_json::json!({"db":db, "table":table, "column":column, "check":code, "count":count});
+            let next = match *code {
+                "unknown_domain_gap" => {
+                    item["domain"] = history::owner(table).into();
+                    "等待对应 Rust 域接入映射并验证恢复和调度不会重发，再重新预检。保留原状态和回执。"
+                }
+                "unfinished_forget" | "projection_cleanup" | "unfinished_lifecycle" | "privacy_maintenance" =>
+                    "重新启动旧 Core，等删除、遗忘或清理完成后正常停机，重新取快照。",
+                "unsettled_operation" | "running_task" | "running_worker" | "resource_lease" | "running_migration" | "running_maintenance" =>
+                    "重新启动旧 Core，按原操作核对设备和回执，等在途工作收尾、释放占用后正常停机，重新取快照。",
+                "running_usage" => "请旧 Core 结清用量记录并核对时间，再正常停机取快照。",
+                "missing_recovery_key" => "回到旧 Core 核对设备、会话或派发标识，完成收尾再取快照。",
+                "unmapped_table" | "unmapped_column" | "missing_column" | "ambiguous_mapping" =>
+                    "核对快照版本和 Rust 域映射，补齐映射后重新预检。",
+                _ => "核对离线副本、密钥和对应检查项，修正后重新预检。",
+            };
+            item["next_step"] = next.into();
+            item
+        }).collect();
+        let carried_unknown: Vec<_> = self.carried_unknown.iter().map(|((db, table), range)| {
+            serde_json::json!({"db":db,"table":table,"count":range.count,
+                "earliest_at":range.earliest_at,"latest_at":range.latest_at,"untimed":range.untimed})
         }).collect();
         serde_json::json!({"schema_version":self.schema_version, "inputs":self.inputs,"blockers":checks,
-        "review":self.review,"carry":self.carry,"stale":self.stale})
+        "review":self.review,"carry":self.carry,"carried_unknown":carried_unknown,"stale":self.stale})
     }
 }
 
@@ -328,10 +350,20 @@ fn scan_table(
     let mut stmt = src.0.prepare(&sql)?;
     let mut rows = stmt.query([])?;
     let digest_input = !maps.iter().any(|m| m.omitted());
+    let carries_history = maps.iter().any(|m| history::projection(m));
     let mut unknown_kinds = BTreeSet::new();
     while let Some(row) = rows.next()? {
         if let Some((column, code)) = states::check(name, row)? {
-            out.add(db, name, column, code);
+            if code == "carried_unknown" && !carries_history {
+                out.add(db, name, column, "unknown_domain_gap");
+            } else if code == "carried_unknown" {
+                out.carried_unknown
+                    .entry((db, name.to_owned()))
+                    .or_default()
+                    .record(history::timestamp(&src.0, name, row)?);
+            } else {
+                out.add(db, name, column, code);
+            }
         }
         for (index, c) in columns.iter().enumerate() {
             let cell = row.get_ref(index)?;

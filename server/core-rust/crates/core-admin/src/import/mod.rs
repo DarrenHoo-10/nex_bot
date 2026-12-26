@@ -1,6 +1,7 @@
 //! Offline import of closed SQLite backup copies. No SQL, row values,
 //! credential material or paths are retained in errors or progress reports.
 mod catalog;
+mod history;
 mod order;
 pub mod preferences;
 mod preflight;
@@ -9,6 +10,7 @@ mod source;
 mod target;
 
 use crate::Command;
+pub use history::UnknownRange;
 use ring::digest::{Context, SHA256};
 pub use rusqlite::types::Value;
 pub use secrets::Secrets;
@@ -307,6 +309,8 @@ pub struct Report {
     pub filtered: u64,
     pub omitted_rows: u64,
     pub sources: Vec<SourceAudit>,
+    /// Physical rows that were verified to retain an unknown outcome.
+    pub carried_unknown: BTreeMap<&'static str, UnknownRange>,
     /// Unique physical rows, including rows discarded by every projection.
     pub absent_ciphertext_rows: u64,
     pub ignored_columns: u64,
@@ -764,6 +768,13 @@ impl<'a> Import<'a> {
                         let table = self.targets.get_mut(&m.table()?).ok_or(Error::Mapping)?;
                         table.check(&mut tx, dst, input, number, &page).await?;
                         tx.commit().await?;
+                        for at in page.carried_unknown {
+                            self.report
+                                .carried_unknown
+                                .entry(source)
+                                .or_default()
+                                .record(at);
+                        }
                         chunks += 1;
                         verified[index] += n as i64;
                         self.report.checked += n;
