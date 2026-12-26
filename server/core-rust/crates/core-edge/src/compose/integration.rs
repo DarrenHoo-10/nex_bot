@@ -621,7 +621,7 @@ async fn scenario(db: Database, end: End) {
         ("/api/feishu/stickers/import", "D19"),
         ("/api/feishu/stickers/create", "D19"),
         ("/api/resume", "D08"),
-        ("/api/bots/avatars", "D06"),
+        ("/api/bots/lifecycle/preview", "D06"),
         ("/api/approvals", "D09"),
         ("/api/todos/save", "D10"),
         ("/api/jobs/input", "D12"),

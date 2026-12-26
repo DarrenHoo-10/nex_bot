@@ -57,6 +57,7 @@ impl Pair<'_> {
         wid: Uuid,
         session: &str,
     ) {
+        self.bots(user, db, wid).await;
         let profile = &["/nickname", "/isCustom", "/quota/used", "/quota/limit"];
         self.fields(
             user,
@@ -109,5 +110,73 @@ impl Pair<'_> {
                 sleep(Duration::from_millis(100)).await;
             }
         }).await.expect("logout must reach the W session projection");
+    }
+}
+
+impl Pair<'_> {
+    async fn bots(&mut self, user: (&str, &str), db: &Database, wid: Uuid) {
+        self.fields(
+            user,
+            "GET",
+            "/api/agents/skills",
+            Value::Null,
+            200,
+            &["/skills"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/bots/avatars/notfound",
+            Value::Null,
+            404,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/bots/lifecycle/operations/notfound",
+            Value::Null,
+            404,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/bots/avatars",
+            json!({"data":"!"}),
+            400,
+            &["/error"],
+        )
+        .await;
+
+        // A valid create reaches D06. D07/D08 are required in the same
+        // transaction. A late refusal must roll the new bot back.
+        let input = json!({"name":"Compose bot","instructions":"Offline"});
+        let ((old, a), (new, b)) = tokio::join!(
+            request(
+                &self.client,
+                self.legacy,
+                user.0,
+                "POST",
+                "/api/bots",
+                &input
+            ),
+            request(&self.client, self.rust, user.1, "POST", "/api/bots", &input)
+        );
+        eprintln!("DOMAIN POST /api/bots {old} {new}");
+        assert_eq!((old, new), (200, 503));
+        assert!(a["id"].is_string());
+        assert_eq!(b["code"], "domain_unavailable");
+        assert!(b["error"].as_str().unwrap().contains("D07"));
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.bots WHERE wid=$1 AND name='Compose bot'")
+                .bind(wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
     }
 }

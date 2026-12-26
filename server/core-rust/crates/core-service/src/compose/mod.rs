@@ -169,7 +169,6 @@ fn unavailable() -> http::UnavailableRoutes {
     use domains::*;
     let mut map = HashMap::new();
     for (routes, why) in [
-        (bots::ROUTES, "D06 bots / D08 audit"),
         (conversations::ROUTES, "D07 conversations / D08 runtime"),
         (approvals::ROUTES, "D09 approvals / D08 runtime"),
         (todos::ROUTES, "D10 todos / D08 audit"),
@@ -191,9 +190,6 @@ fn unavailable() -> http::UnavailableRoutes {
         }
     }
     for path in [
-        "/api/agents/skills",
-        "/api/bots/avatars/{id}",
-        "/api/bots/lifecycle/operations/{id}",
         "/api/agents/topics",
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
@@ -220,6 +216,15 @@ fn unavailable() -> http::UnavailableRoutes {
         for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
             map.remove(&(method, path));
         }
+    }
+    disable_route(&mut map, "/api/bots/archive", "D06 lifecycle / D08 D14");
+    // Lifecycle work requires a complete cleanup and object ownership graph.
+    for path in [
+        "/api/bots/lifecycle/preview",
+        "/api/bots/lifecycle/execute",
+        "/api/bots/lifecycle/recheck",
+    ] {
+        map.insert((Method::POST, path), "D06 lifecycle / D08 D14");
     }
     map.insert(
         (Method::POST, "/api/client/push/register"),

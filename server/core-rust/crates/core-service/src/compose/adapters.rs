@@ -271,7 +271,7 @@ impl<T> bots::AttachmentStatus<T> for Links {
         _: &'a str,
         _: &'a str,
     ) -> Pending<'a, bots::AttachmentState> {
-        not_connected()
+        Box::pin(async { Err(missing("D14 attachment status")) })
     }
 }
 impl bots::ReadLinks<PgRead> for Links {
@@ -283,6 +283,13 @@ impl bots::ReadLinks<PgRead> for Links {
     ) -> Pending<'a, bots::Access> {
         Box::pin(async move {
             owner(tx.context())?;
+            let session = tx.context().session().ok_or(CoreError::Forbidden)?.clone();
+            if !tx
+                .check_projection(&session.id, session.version as i64, false)
+                .await?
+            {
+                return Err(CoreError::Busy);
+            }
             Ok(bots::Access {
                 owner: true,
                 platform: None,
@@ -294,19 +301,60 @@ impl bots::ReadLinks<PgRead> for Links {
 impl bots::Links<PgWrite> for Links {
     fn authorize<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: bots::Action,
-        _: Option<&'a str>,
+        tx: &'a mut PgWrite,
+        action: bots::Action,
+        target: Option<&'a str>,
     ) -> Pending<'a, bots::Access> {
-        not_connected()
+        Box::pin(async move {
+            owner(tx.context())?;
+            let session = tx.context().session().ok_or(CoreError::Forbidden)?.clone();
+            if !tx
+                .check_projection(&session.id, session.version as i64, true)
+                .await?
+            {
+                return Err(CoreError::Busy);
+            }
+            let platform = if let Some(id) =
+                target.filter(|_| action.local_only() || action == bots::Action::Appearance)
+            {
+                tx.external_list()
+                    .await?
+                    .into_iter()
+                    .find(|row| row["botId"] == id)
+                    .map(|row| {
+                        row["platform"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or(CoreError::Internal)
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            Ok(bots::Access {
+                owner: true,
+                platform,
+                finance_bot: None,
+            })
+        })
     }
     fn update<'a>(
         &'a self,
         _: &'a mut PgWrite,
         _: &'a str,
-        _: bots::Update<'a>,
+        change: bots::Update<'a>,
     ) -> Pending<'a, ()> {
-        not_connected()
+        // Reject inside the transaction. No profile or avatar can commit
+        // without its mandatory audit and downstream updates.
+        let dependency = match change {
+            bots::Update::Audit { .. } => "D06 bots / D08 audit",
+            bots::Update::Approval { .. } => "D06 bots / D09 approval and D08 audit",
+            bots::Update::ProfileChanged
+            | bots::Update::Created { .. }
+            | bots::Update::Bootstrap => "D06 bots / D07 conversations and D08 audit",
+            bots::Update::Archive | bots::Update::Retire { .. } => "D06 lifecycle / D08 D14",
+        };
+        Box::pin(async move { Err(missing(dependency)) })
     }
     fn approval_version<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, i64> {
         Box::pin(async move { Ok(tx.approval_mode(bot).await?.map_or(0, |(_, v)| v)) })
