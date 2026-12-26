@@ -61,6 +61,12 @@ pub enum Action {
 }
 pub mod supervision;
 pub mod sync;
+
+/// The CLI reporting calendar defaults to Shanghai, independently of the host.
+pub static REPORTING_ZONE: std::sync::LazyLock<crate::zone::Zone> =
+    std::sync::LazyLock::new(|| {
+        crate::zone::Zone::parse("Asia/Shanghai").expect("bundled reporting zone")
+    });
 // D13 and D26 supply authoritative membership and project resolution.
 // A failed read must never be interpreted as a personal session.
 pub trait NexScope<R>: Send + Sync {
