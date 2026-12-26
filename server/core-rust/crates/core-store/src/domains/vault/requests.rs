@@ -23,7 +23,7 @@ impl<M: Send> PgTx<M> {
          'update',r.kind='fill' AND r.item_id IS NOT NULL AND (status<>'provided' OR v.created_at<r.created_at),
          'expiresAt',expires_at,'decidedAt',decided_at,'decidedDevice',nullif(decided_device,'')))
          FROM app.vault_requests r LEFT JOIN app.vault_items v ON r.wid=v.wid AND r.item_id=v.id
-         WHERE r.wid=$1 AND r.{column}=$2 ORDER BY r.created_at DESC LIMIT 1"))
+         WHERE r.wid=$1 AND r.{column}=$2 ORDER BY r.created_at DESC,r.id LIMIT 1"))
             .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)
     }
 }

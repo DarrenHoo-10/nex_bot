@@ -65,15 +65,16 @@ impl<M: Send> PgTx<M> {
         .map_err(db_error)
     }
     pub async fn pending_approvals(&mut self) -> Result<Vec<Value>> {
-        sqlx::query_scalar("SELECT to_jsonb(a)-'wid' FROM app.approvals a WHERE a.wid=$1 AND a.status='pending'
+        sqlx::query_scalar("SELECT to_jsonb(a)-'wid'-'legacy_seq' FROM app.approvals a WHERE a.wid=$1 AND a.status='pending'
             AND a.expires_at>extract(epoch FROM clock_timestamp())*1000 AND NOT EXISTS
             (SELECT FROM app.approval_reviews r WHERE r.wid=a.wid AND r.source='NexBot' AND r.request_id=a.id
               AND r.deadline>extract(epoch FROM clock_timestamp())*1000)
-            ORDER BY a.created_at,a.id").bind(self.context().wid()).fetch_all(self.connection()).await.map_err(db_error)
+            ORDER BY a.created_at,a.legacy_seq").bind(self.context().wid()).fetch_all(self.connection()).await.map_err(db_error)
     }
 }
 impl PgWrite {
     pub async fn approval_rule(&mut self, call: &Call) -> Result<Option<String>> {
+        self.lock_workflow().await?;
         self.match_rule(call, true).await
     }
     async fn approval_now(&mut self) -> Result<i64> {
@@ -104,6 +105,7 @@ impl PgWrite {
         id: &str,
         bot: &str,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let status:Option<String>=sqlx::query_scalar("SELECT status FROM app.bots WHERE wid=$1 AND id=$2 AND owner_user_id='local-owner' FOR SHARE")
             .bind(wid).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -134,6 +136,7 @@ impl PgWrite {
         hash: &str,
         policy: i64,
     ) -> Result<String> {
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let now = self.approval_now().await?;
         let id = Uuid::new_v4().to_string();
@@ -149,7 +152,7 @@ impl PgWrite {
         if let Some(old) = receipt {
             return Ok(old);
         }
-        let old:Option<(String,String,i64)>=sqlx::query_as("SELECT id,argument_hash,bot_policy_version FROM app.approvals WHERE wid=$1 AND tool_call_id=$2 ORDER BY created_at DESC LIMIT 1")
+        let old:Option<(String,String,i64)>=sqlx::query_as("SELECT id,argument_hash,bot_policy_version FROM app.approvals WHERE wid=$1 AND tool_call_id=$2 ORDER BY created_at DESC,legacy_seq DESC LIMIT 1")
             .bind(wid).bind(call).fetch_optional(self.connection()).await.map_err(db_error)?;
         if old.is_some() {
             return Err(CoreError::Conflict);
@@ -165,6 +168,7 @@ impl PgWrite {
         port: &dyn Runtime<PgWrite>,
         d: &Decision<'_>,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         d.validate()?;
         let wid = self.context().wid();
         let (call, policy, expires): (String, i64, i64) = sqlx::query_as(
@@ -207,6 +211,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cancel_approval(&mut self, call: &str) -> Result<bool> {
+        self.lock_workflow().await?;
         Ok(sqlx::query("UPDATE app.approvals SET status='cancelled',version=version+1 WHERE wid=$1 AND tool_call_id=$2 AND status IN ('pending','approved')")
             .bind(self.context().wid()).bind(call).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1)
     }
@@ -218,6 +223,7 @@ impl PgWrite {
         facts: &Call,
         external: Option<Effect>,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         if facts.device && external.is_none() {
             return Err(CoreError::Forbidden);
         }
@@ -242,11 +248,12 @@ impl PgWrite {
         Ok(())
     }
     pub async fn expire_approvals(&mut self, port: &dyn Runtime<PgWrite>) -> Result<u64> {
+        self.lock_workflow().await?;
         let now = self.approval_now().await?;
         let wid = self.context().wid();
         let calls:Vec<String>=sqlx::query_scalar("UPDATE app.approvals SET status='expired',version=version+1
           WHERE wid=$1 AND id IN (SELECT id FROM app.approvals WHERE wid=$1 AND expires_at<=$2 AND status IN ('pending','approved')
-          ORDER BY expires_at LIMIT 50 FOR UPDATE SKIP LOCKED) RETURNING tool_call_id")
+          ORDER BY expires_at,legacy_seq LIMIT 50 FOR UPDATE SKIP LOCKED) RETURNING tool_call_id")
             .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
         for call in calls {
             port.expired(self, &call).await?
@@ -267,5 +274,5 @@ impl PgWrite {
         )
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests;

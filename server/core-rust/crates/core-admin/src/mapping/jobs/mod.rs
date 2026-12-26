@@ -5,6 +5,7 @@ pub const TABLES: &[Mapping] = &[
         "app.job_splits",
         &["id"],
         &[
+            Column::legacy_seq(),
             Column::new("id", Kind::Text),
             Column::new("bot_id", Kind::Text),
             Column::new("conversation_id", Kind::Text),
@@ -30,6 +31,7 @@ pub const TABLES: &[Mapping] = &[
         "app.agent_jobs",
         &["id"],
         &[
+            Column::legacy_seq(),
             Column::new("id", Kind::Text),
             Column::new("bot_id", Kind::Text),
             Column::new("conversation_id", Kind::Text),
@@ -76,6 +78,7 @@ pub const TABLES: &[Mapping] = &[
         "app.agent_job_reports",
         &["id"],
         &[
+            Column::legacy_seq(),
             Column::new("id", Kind::Text),
             Column::new("job_id", Kind::Text),
             Column::new("task_id", Kind::Text),
@@ -136,6 +139,7 @@ pub const TABLES: &[Mapping] = &[
         "app.job_archive_batches",
         &["id"],
         &[
+            Column::legacy_seq(),
             Column::new("id", Kind::Text),
             Column::new("bot_id", Kind::Text),
             Column::new("request_key", Kind::Text),
@@ -182,7 +186,7 @@ INSERT INTO job_archive_batches VALUES('batch','b','req','h','manual',NULL,'arch
 
             let plan = Plan {
                 wid: db.wid,
-                version: "jobs.2",
+                version: "jobs.3",
                 chunk_size: 1,
                 secrets: None,
                 seal: false,

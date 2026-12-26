@@ -1,5 +1,5 @@
 use super::*;
-use core_domain::domains::models::network::{self, Network, Url};
+use core_domain::domains::models::network::{self, Network, Purpose, Url};
 use core_store::domains::models::{Catalog, Listing};
 use reqwest::{Client, Response as Remote, header::HeaderValue};
 use std::{collections::HashSet, net::SocketAddr};
@@ -11,15 +11,19 @@ const NETWORK: &str = "无法获取模型列表，请检查服务地址或网络
 const BAD_JSON: &str = "服务返回的模型列表格式无效";
 const LARGE: &str = "模型列表响应过大，请手动填写模型 ID";
 const MIB: usize = 1024 * 1024;
-fn vetted(policy: &Network, host: &str, addresses: &[SocketAddr]) -> Result<()> {
+fn vetted(policy: &Network, purpose: Purpose, host: &str, addresses: &[SocketAddr]) -> Result<()> {
+    if addresses.is_empty() {
+        return Err(fail(LOOKUP));
+    }
+    // Image requests never inherit a private-address exemption for these ranges.
+    if purpose == Purpose::Image && addresses.iter().any(|a| network::image_forbidden(a.ip())) {
+        return Err(fail(PRIVATE));
+    }
     let Network::Public { exceptions } = policy else {
         return Ok(());
     };
     if network::private_name(host) {
         return Err(fail(PRIVATE));
-    }
-    if addresses.is_empty() {
-        return Err(fail(LOOKUP));
     }
     let allowed = exceptions.iter().any(|name| {
         name.len() <= 253
@@ -35,14 +39,15 @@ fn vetted(policy: &Network, host: &str, addresses: &[SocketAddr]) -> Result<()> 
 }
 /// Validate every DNS answer, then bind the original hostname to the
 /// vetted addresses for the lifetime of this request (including pagination).
-pub(super) async fn client(policy: &Network, url: &Url) -> Result<Client> {
+pub(super) async fn client(policy: &Network, url: &Url, purpose: Purpose) -> Result<Client> {
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());
-    if !matches!(policy, Network::Local) {
+    let public = matches!(policy, Network::Public { .. });
+    if public || purpose == Purpose::Image {
         let host = url.host_str().ok_or_else(|| fail(LOOKUP))?;
-        if url.scheme() != "https" || network::private_name(host) {
+        if public && (url.scheme() != "https" || network::private_name(host)) {
             return Err(fail(PRIVATE));
         }
         let name = host.trim_matches(['[', ']']);
@@ -54,7 +59,7 @@ pub(super) async fn client(policy: &Network, url: &Url) -> Result<Client> {
         .map_err(|_| fail("域名解析超时"))?
         .map_err(|_| fail(LOOKUP))?
         .collect();
-        vetted(policy, host, &addrs)?;
+        vetted(policy, purpose, host, &addrs)?;
         builder = builder.resolve_to_addrs(host, &addrs);
     }
     builder.build().map_err(|_| CoreError::Internal)
@@ -85,6 +90,8 @@ pub(super) async fn list(request: &Listing, policy: &Network) -> Result<Director
         .map_err(|_| fail(NETWORK))?
 }
 async fn pages(r: &Listing, policy: &Network) -> Result<Directory> {
+    // Short placeholders like "1" are common on local OpenAI-compatible endpoints.
+    let echoes_key = |s: &str| r.key.len() >= 16 && s.contains(r.key.as_str());
     let anthropic = r.provider == "anthropic";
     let mut base = Url::parse(&r.endpoint).map_err(|_| CoreError::Invalid)?;
     let suffix = if anthropic && !base.path().ends_with("/v1")
@@ -95,7 +102,7 @@ async fn pages(r: &Listing, policy: &Network) -> Result<Directory> {
         "/models"
     };
     base.set_path(&format!("{}{suffix}", base.path().trim_end_matches('/')));
-    let http = client(policy, &base).await?;
+    let http = client(policy, &base, Purpose::List).await?;
     let mut next = base.clone();
     let mut result = Directory::default();
     let mut ids = HashSet::new();
@@ -132,7 +139,7 @@ async fn pages(r: &Listing, policy: &Network) -> Result<Directory> {
             };
             let name = item["display_name"].as_str().unwrap_or_default().trim();
             // Even a successful, malicious response can echo the bearer key.
-            if id.contains(r.key.as_str()) || name.contains(r.key.as_str()) {
+            if echoes_key(id) || echoes_key(name) {
                 return Err(fail(BAD_JSON));
             }
             ids.insert(id.to_owned());
@@ -152,7 +159,7 @@ async fn pages(r: &Listing, policy: &Network) -> Result<Directory> {
             Some(s) => ("cursor", s),
             None => ("after_id", data["last_id"].as_str().unwrap_or_default()),
         };
-        if cursor.contains(r.key.as_str()) {
+        if echoes_key(cursor) {
             return Err(fail(BAD_JSON));
         }
         if cursor.is_empty()
@@ -172,7 +179,7 @@ async fn pages(r: &Listing, policy: &Network) -> Result<Directory> {
 }
 
 pub(super) async fn download(url: &Url, old: Option<&Catalog>) -> Result<(Catalog, &'static str)> {
-    let http = client(&Network::Local, url).await?;
+    let http = client(&Network::Local, url, Purpose::Limits).await?;
     let mut get = http
         .get(url.clone())
         .header("accept", "application/json")
@@ -234,9 +241,41 @@ fn every_dns_record_is_checked_and_only_exact_names_may_be_exempt() {
         "8.8.8.8:443".parse().unwrap(),
         "127.0.0.1:443".parse().unwrap(),
     ];
-    assert!(vetted(&policy, "relay.example", &answers).is_ok());
-    assert!(vetted(&policy, "sub.relay.example", &answers).is_err());
-    assert!(vetted(&policy, "relay.example.evil", &answers).is_err());
-    assert!(vetted(&policy, "localhost", &answers).is_err());
-    assert!(vetted(&policy, "other.example", &answers[..1]).is_ok());
+    assert!(vetted(&policy, Purpose::List, "relay.example", &answers).is_ok());
+    assert!(vetted(&policy, Purpose::List, "sub.relay.example", &answers).is_err());
+    assert!(vetted(&policy, Purpose::List, "relay.example.evil", &answers).is_err());
+    assert!(vetted(&policy, Purpose::List, "localhost", &answers).is_err());
+    assert!(vetted(&policy, Purpose::List, "other.example", &answers[..1]).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn image_dns_veto_precedes_every_network_exemption() {
+    for policy in [
+        Network::Local,
+        Network::Public {
+            exceptions: vec!["relay.example".into()],
+        },
+    ] {
+        for denied in [
+            "169.254.0.1:443",
+            "0.1.2.3:443",
+            "[::ffff:169.254.0.1]:443",
+            "[::ffff:0.1.2.3]:443",
+        ] {
+            let mixed = ["8.8.8.8:443".parse().unwrap(), denied.parse().unwrap()];
+            assert!(vetted(&policy, Purpose::Image, "relay.example", &mixed).is_err());
+            assert!(vetted(&policy, Purpose::List, "relay.example", &mixed).is_ok());
+        }
+        assert!(
+            vetted(
+                &policy,
+                Purpose::Image,
+                "relay.example",
+                &["10.0.0.1:443".parse().unwrap()]
+            )
+            .is_ok()
+        );
+        assert!(vetted(&policy, Purpose::Image, "relay.example", &[]).is_err());
+    }
 }
