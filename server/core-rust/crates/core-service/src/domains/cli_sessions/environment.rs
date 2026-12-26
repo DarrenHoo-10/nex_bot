@@ -212,16 +212,13 @@ impl Environment {
                 Ok(())
             }
             .await;
-            if matches!(preparation, Err(CoreError::UnknownEffect)) {
-                return Err(CoreError::UnknownEffect);
+            if let Err(e) = preparation {
+                _producer.finish().await?;
+                return Err(e);
             }
             tx = h.write(&h.0.job, &h.call()).await?;
             tx.lock_workflow().await?;
             tx.cli_release_boards(&change).await?;
-            if let Err(e) = preparation {
-                tx.commit().await?;
-                return Err(e);
-            }
             input["stoppedKey"] = json!(key);
             tx.cli_connected(device, plan.socket).await?;
             if !h.current(device, plan.socket) {
@@ -304,6 +301,7 @@ impl Environment {
                         ..
                     })
             ) {
+                _producer.finish().await?;
                 return Err(CoreError::UnknownEffect);
             }
             tx = h.write(&h.0.job, &h.call()).await?;

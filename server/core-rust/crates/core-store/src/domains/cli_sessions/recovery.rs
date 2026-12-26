@@ -311,6 +311,7 @@ impl PgWrite {
                 self.cli_unstop_empty(Some(&key)).await?;
             }
         }
+        self.cli_reap_settled_changes().await?;
         Ok(n == 100 || lost.len() == 50)
     }
 }

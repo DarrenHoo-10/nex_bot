@@ -1768,3 +1768,62 @@ async fn assistant_registration_rejects_stale_attempt_and_conflicting_receipt() 
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn restart_after_stop_success_releases_the_abandoned_owner_not_a_live_one() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        let board = tx.cli_board_id("d:pi:sample").await.unwrap();
+        let plan = [json!({"id":board,"version":1})];
+        let source = "switch:crash";
+        tx.cli_own_boards(source, &plan, Uuid::new_v4(), &[source.into()])
+            .await
+            .unwrap();
+        let req = Operation {
+            source,
+            device: "d",
+            actor: "user",
+            op: "stop_session",
+            args: &json!({"ref":"pi:sample","force":false}),
+            socket,
+            timeout: 30000,
+            via: None,
+        };
+        let Reservation::New(op) = tx.cli_reserve(&req, &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op,"ok":true,"result":{"stopped":true}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(tx.cli_changing(&board).await.unwrap());
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_end_producer(None, now_ms() + 1).await.unwrap();
+        tx.cli_recover(true, &c).await.unwrap();
+        assert!(!tx.cli_changing(&board).await.unwrap());
+        assert!(matches!(
+            tx.cli_reserve(&req, &c).await.unwrap(),
+            Reservation::Replay(_)
+        ));
+        tx.cli_own_boards("switch:new", &plan, Uuid::new_v4(), &["switch:new".into()])
+            .await
+            .unwrap();
+        tx.cli_recover(false, &c).await.unwrap();
+        assert!(tx.cli_changing(&board).await.unwrap());
+    }
+    isolated(run).await;
+}

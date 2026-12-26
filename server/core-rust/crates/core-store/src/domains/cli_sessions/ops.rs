@@ -371,8 +371,8 @@ impl PgWrite {
         }
         self.cli_settle_entry(id, state, code, result, status != "sent", cipher)
             .await?;
-        if state == "failed" && matches!(op.as_str(), "archive" | "delete" | "stop_session") {
-            self.cli_reap_unstarted().await?;
+        if !uncertain && matches!(op.as_str(), "archive" | "delete" | "stop_session") {
+            self.cli_reap_settled_changes().await?;
         }
         self.cli_unstop_empty(target.as_deref()).await?;
         Ok(valid)
@@ -444,7 +444,7 @@ impl PgWrite {
                 .await?;
         }
         if matches!(op.as_str(), "archive" | "delete" | "stop_session") {
-            self.cli_reap_unstarted().await?;
+            self.cli_reap_settled_changes().await?;
         }
         if matches!(op.as_str(), "interrupt" | "stop_session") {
             sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2

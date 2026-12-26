@@ -7,7 +7,7 @@ use core_wire::{
     public::RouteId,
 };
 
-struct Fixture(Uuid);
+struct Fixture(Uuid, std::sync::atomic::AtomicBool);
 impl GrantVerifier for Fixture {
     async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
         Ok(req.grant(
@@ -23,6 +23,20 @@ impl GrantVerifier for Fixture {
     }
 }
 impl Extensions for Fixture {
+    fn workers<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a [String],
+        _: bool,
+    ) -> Pending<'a, Vec<String>> {
+        Box::pin(async move {
+            Ok(if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                vec!["d:pi:late".into()]
+            } else {
+                vec![]
+            })
+        })
+    }
     fn wake<'a>(
         &'a self,
         _: &'a WorkspaceContext,
@@ -40,7 +54,7 @@ impl Extensions for Fixture {
     }
 }
 async fn hub(db: &Database) -> Hub {
-    let fixture = Arc::new(Fixture(db.wid));
+    let fixture = Arc::new(Fixture(db.wid, Default::default()));
     let raw = serde_json::to_vec(&RouteEnvelope {
         version: ROUTE_VERSION,
         wid: db.wid,
@@ -786,6 +800,139 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
             &hooks.0.lock().unwrap()[2..],
             &[json!(["start", "start-test"])]
         );
+    }
+    isolated(run).await;
+}
+
+async fn rename_after_change(h: &Hub) -> Result<Value> {
+    let mut tx = h.write(&h.0.job, &call()).await?;
+    tx.lock_workflow().await?;
+    let result = tx
+        .cli_mark(
+            "sessions/rename",
+            &json!({"key":"d:pi:test","title":"ready"}),
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+#[tokio::test]
+async fn stop_unknown_holds_only_until_the_exact_late_success() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let job = &h.0.job;
+        let mut tx = h.write(job, &call()).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let id = tx.cli_board_id("d:pi:test").await.unwrap();
+        tx.commit().await.unwrap();
+        let (frames, mut rx) = mpsc::channel(2);
+        h.0.test_frames.set(frames).unwrap();
+        let plan = json!({"id":id,"key":"d:pi:test","expectedVersion":1,"mode":"native","accountId":"target"});
+        let op = async { h.apply_switch(job, "stop-timeout", plan, &call()).await };
+        let device = async {
+            let (_, generation, frame) = rx.recv().await.unwrap();
+            assert_eq!(generation, socket);
+            assert_eq!(frame["op"], "stop_session");
+            let mut reply = json!({"type":"cli.reply","opId":frame["opId"],"ok":false,"error":{"code":"unknown"}});
+            h.receive_frame(
+                "d",
+                socket,
+                &mut IncomingFrames::new(Round::default()),
+                &mut reply,
+            )
+            .await
+            .unwrap();
+            frame["opId"].clone()
+        };
+        let (result, op_id) =
+            tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(op, device) })
+                .await
+                .unwrap();
+        assert_eq!(result, Err(CoreError::UnknownEffect));
+        assert_eq!(rename_after_change(&h).await, Err(err(CliErrorCode::Busy)));
+        let mut success =
+            json!({"type":"cli.reply","opId":op_id,"ok":true,"result":{"stopped":true}});
+        h.receive_frame(
+            "d",
+            socket,
+            &mut IncomingFrames::new(Round::default()),
+            &mut success,
+        )
+        .await
+        .unwrap();
+        rename_after_change(&h).await.unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn lifecycle_replaced_connection_before_dispatch_releases_boards_immediately() {
+    async fn run(db: Database) {
+        let (h, _) = linked(&db).await;
+        let job = &h.0.job;
+        h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["sessionManage".into()]);
+        let (frames, mut rx) = mpsc::channel(1);
+        h.0.test_frames.set(frames).unwrap();
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        db.seed(&h.0.store,job,&f,"UPDATE app.devices SET connection=gen_random_uuid() WHERE wid=app.current_wid() AND id='d'").await;
+        let request = json!({"key":"d:pi:test"});
+        assert!(
+            h.lifecycle(job, "archive", "sessions/archive", &request, &call())
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        rename_after_change(&h).await.unwrap();
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn lifecycle_worker_set_change_releases_successful_plan_without_finalizing_it() {
+    async fn run(db: Database) {
+        let (mut h, socket) = linked(&db).await;
+        let ext = Arc::new(Fixture(db.wid, Default::default()));
+        Arc::get_mut(&mut h.0).unwrap().ext = ext.clone();
+        h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["sessionManage".into()]);
+        let (frames, mut rx) = mpsc::channel(1);
+        h.0.test_frames.set(frames).unwrap();
+        let request = async {
+            h.lifecycle(
+                &h.0.job,
+                "archive",
+                "sessions/archive",
+                &json!({"key":"d:pi:test"}),
+                &call(),
+            )
+            .await
+        };
+        let device = async {
+            let (_, _, frame) = rx.recv().await.unwrap();
+            assert_eq!(frame["op"], "archive");
+            ext.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut reply = json!({"type":"cli.reply","opId":frame["opId"],"ok":true,"result":{}});
+            h.receive_frame(
+                "d",
+                socket,
+                &mut IncomingFrames::new(Round::default()),
+                &mut reply,
+            )
+            .await
+            .unwrap();
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(request, device)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(CoreError::Conflict));
+        assert_eq!(
+            rename_after_change(&h).await.unwrap()["session"]["archived"],
+            false
+        );
+        assert!(rx.try_recv().is_err());
     }
     isolated(run).await;
 }
