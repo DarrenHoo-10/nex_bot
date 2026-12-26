@@ -328,6 +328,27 @@ describe("NexAgent MessageTimeline", () => {
       await act(async () => { dots[0]!.click(); });
       expect(scrollIntoViewSpy).not.toHaveBeenCalled();
       expect(scrollToSpy).toHaveBeenCalledWith({ top: 400, behavior: "smooth" });
+
+      // Sending a new message (before any assistant reply arrives) immediately adds and highlights the new last dot.
+      await act(async () => {
+        root.render(createElement(TranscriptView, {
+          stream,
+          sessionKey: SESSION_KEY,
+          engine: "codex",
+          onNotes: () => {},
+          pending: [{ id: "m3", text: "刚发出去的消息", at: 3000 }],
+          scrollPinNonce: 1,
+        }));
+      });
+      const pendingNode = container.querySelector<HTMLElement>('[data-turn-id="pending:m3"]')!;
+      expect(pendingNode).toBeTruthy();
+      u1.getBoundingClientRect = () => rect(-300);
+      u2.getBoundingClientRect = () => rect(40);
+      pendingNode.getBoundingClientRect = () => rect(420);
+      await flushRaf();
+      const updatedDots = container.querySelectorAll<HTMLButtonElement>(".na-timeline-dot-btn");
+      expect(updatedDots).toHaveLength(3);
+      expect(updatedDots[2]?.dataset.active).toBe("1");
     } finally {
       scrollIntoViewSpy.mockRestore();
       stream.stop();
