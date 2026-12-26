@@ -111,6 +111,15 @@ impl RequestAuth for Auth {
         })
     }
 }
+#[derive(Default)]
+struct IndexFixture {
+    notes: Vec<Value>,
+    embedded: Vec<String>,
+    match_text: Option<String>,
+    reads: usize,
+    change_on_embed: Option<fn(&mut Vec<Value>)>,
+}
+
 #[derive(Default, Clone)]
 struct Memory(
     Arc<std::sync::Mutex<Vec<(String, Page)>>>,
@@ -119,6 +128,7 @@ struct Memory(
     Arc<std::sync::atomic::AtomicBool>,
     Arc<std::sync::atomic::AtomicBool>,
     Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::Mutex<IndexFixture>>,
 );
 impl Policy for Memory {
     fn sensitive_words(&self, s: &str) -> Vec<String> {
@@ -142,7 +152,39 @@ impl<T: Send> Sources<T> for Memory {
             for d in &mut s.documents {
                 d.page.content = String::new();
             }
+            for n in &mut s.notes {
+                n.as_object_mut().unwrap().remove("content");
+            }
             Ok(s)
+        })
+    }
+    fn note_index_input<'a>(
+        &'a self,
+        _: &'a mut T,
+        id: &'a str,
+    ) -> Reply<'a, Option<NoteIndexInput>> {
+        Box::pin(async move {
+            let mut state = self.6.lock().unwrap();
+            state.reads += 1;
+            Ok(state
+                .notes
+                .iter()
+                .find(|n| n["id"] == id && n["hidden"] != true)
+                .map(|n| NoteIndexInput {
+                    id: id.into(),
+                    version: n["version"].as_i64().unwrap(),
+                    title: string(&n["title"]).into(),
+                    first_line: string(&n["content"])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .into(),
+                    aliases: array(&n["aliases"])
+                        .iter()
+                        .map(|v| string(v).to_owned())
+                        .collect(),
+                    sensitivity: string(&n["sensitivity"]).into(),
+                }))
         })
     }
     fn pages<'a>(&'a self, tx: &'a mut T, ids: &'a [String]) -> Reply<'a, Vec<Document>> {
@@ -222,6 +264,15 @@ impl<T: Send> Sources<T> for Memory {
                 enabled: true,
                 bots: vec![json!({"id":"b","name":"Bot"})],
                 documents,
+                notes: self
+                    .6
+                    .lock()
+                    .unwrap()
+                    .notes
+                    .iter()
+                    .filter(|n| n["hidden"] != true)
+                    .cloned()
+                    .collect(),
                 ..Default::default()
             })
         })
@@ -242,6 +293,27 @@ impl MemoryWrite<PgWrite> for Memory {
                 .iter()
                 .filter(|(_, p)| p.id.as_str() > after)
                 .map(|(_, p)| p.id.clone())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids.truncate(limit);
+            Ok(ids)
+        })
+    }
+    fn note_ids_after<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        after: &'a str,
+        limit: usize,
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async move {
+            let mut ids = self
+                .6
+                .lock()
+                .unwrap()
+                .notes
+                .iter()
+                .filter(|n| n["hidden"] != true && string(&n["id"]) > after)
+                .map(|n| string(&n["id"]).to_owned())
                 .collect::<Vec<_>>();
             ids.sort();
             ids.truncate(limit);
@@ -363,17 +435,31 @@ impl Retrieval for Memory {
     }
     fn embed<'a>(&'a self, texts: &'a [String]) -> Reply<'a, Option<Vec<Vector>>> {
         self.2.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut state = self.6.lock().unwrap();
+            state.embedded.extend_from_slice(texts);
+            if let Some(change) = state.change_on_embed.take() {
+                change(&mut state.notes);
+            }
+        }
         if self.5.load(Ordering::SeqCst) {
             return Box::pin(async { Err(CoreError::Timeout) });
         }
         if self.4.load(Ordering::SeqCst) {
+            let match_text = self.6.lock().unwrap().match_text.clone();
             return Box::pin(async move {
                 Ok(Some(
                     texts
                         .iter()
-                        .map(|_| Vector {
+                        .map(|text| Vector {
                             model: "demo".into(),
-                            values: vec![1.0],
+                            values: vec![
+                                if match_text.as_ref().is_none_or(|needle| needle == text) {
+                                    1.0
+                                } else {
+                                    0.1
+                                },
+                            ],
                         })
                         .collect(),
                 ))
@@ -1269,3 +1355,6 @@ mod reconciliation_tests;
 
 #[path = "dcp_tests.rs"]
 mod dcp_tests;
+
+#[path = "index_tests.rs"]
+mod index_tests;

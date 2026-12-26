@@ -9,6 +9,31 @@ pub struct Ticket {
     pub token: Uuid,
     pub step: i64,
 }
+pub struct IndexView {
+    pub version: i64,
+    pub lines: Vec<work::Line>,
+    pub document: Option<(Book, Page)>,
+}
+impl IndexView {
+    pub(super) fn document(book: Book, page: Page, policy: &dyn Policy) -> Self {
+        let aliases = page
+            .matter
+            .as_ref()
+            .map_or(&[][..], |m| array(&m["aliases"]));
+        let lines = work::lines(
+            &page.title,
+            &page.summary,
+            aliases,
+            Some(&page.content),
+            policy,
+        );
+        Self {
+            version: page.version,
+            lines,
+            document: Some((book, page)),
+        }
+    }
+}
 pub struct StoredVector {
     pub id: String,
     pub chunk: i64,
@@ -17,6 +42,28 @@ pub struct StoredVector {
     pub bytes: Vec<u8>,
 }
 impl<M: Send> PgTx<M> {
+    pub(super) async fn library_note_view(
+        &mut self,
+        reader: &dyn Sources<Self>,
+        id: &str,
+    ) -> Result<Option<IndexView>> {
+        let Some(n) = reader.note_index_input(self, id).await? else {
+            return Ok(None);
+        };
+        if n.id != id || n.first_line.contains(['\r', '\n']) {
+            return Err(CoreError::Invalid);
+        }
+        if n.sensitivity != "normal" {
+            return Ok(None);
+        }
+        let aliases = n.aliases.into_iter().map(Value::String).collect::<Vec<_>>();
+        let lines = work::lines(&n.title, &n.first_line, &aliases, None, reader);
+        Ok(Some(IndexView {
+            version: n.version,
+            lines,
+            document: None,
+        }))
+    }
     pub async fn library_current(&mut self, t: &Ticket) -> Result<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807)")
             .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(t.step).fetch_one(self.connection()).await.map_err(db_error)
@@ -113,24 +160,30 @@ impl PgWrite {
         Ok(())
     }
     pub async fn library_chunks(&mut self, page: &Page) -> Result<()> {
+        self.update_chunks(page).await.map(|_| ())
+    }
+    pub(super) async fn update_chunks(&mut self, page: &Page) -> Result<(i64, i64)> {
+        let mut written = 0;
         let wid = self.context().wid();
         let data=chunks::chunks(&page.content).into_iter().enumerate().map(|(i,c)|json!({"i":i,"h":c.heading,"s":c.start,"e":c.end,"body":c.content,"digest":c.digest})).collect::<Vec<_>>();
         for batch in data.chunks(256) {
-            sqlx::query("INSERT INTO app.document_chunks(wid,document_id,chunk_index,heading_path,start_line,end_line,content,content_hash,updated_at)
+            written+=sqlx::query("INSERT INTO app.document_chunks(wid,document_id,chunk_index,heading_path,start_line,end_line,content,content_hash,updated_at)
              SELECT $1,$2,i,h,s,e,body,digest,$3 FROM jsonb_to_recordset($4::jsonb) AS c(i bigint,h text,s bigint,e bigint,body text,digest text)
-             ON CONFLICT(wid,document_id,chunk_index) DO UPDATE SET heading_path=excluded.heading_path,start_line=excluded.start_line,end_line=excluded.end_line,content=excluded.content,content_hash=excluded.content_hash,updated_at=excluded.updated_at WHERE document_chunks.content_hash<>excluded.content_hash")
-             .bind(wid).bind(&page.id).bind(page.updated_at).bind(json!(batch)).execute(self.connection()).await.map_err(db_error)?;
+             ON CONFLICT(wid,document_id,chunk_index) DO UPDATE SET heading_path=excluded.heading_path,start_line=excluded.start_line,end_line=excluded.end_line,content=excluded.content,content_hash=excluded.content_hash,updated_at=excluded.updated_at
+             WHERE (document_chunks.heading_path,document_chunks.start_line,document_chunks.end_line,document_chunks.content,document_chunks.content_hash)
+                IS DISTINCT FROM (excluded.heading_path,excluded.start_line,excluded.end_line,excluded.content,excluded.content_hash)")
+             .bind(wid).bind(&page.id).bind(page.updated_at).bind(json!(batch)).execute(self.connection()).await.map_err(db_error)?.rows_affected() as i64;
         }
-        sqlx::query(
-            "DELETE FROM app.document_chunks WHERE wid=$1 AND document_id=$2 AND chunk_index >= $3",
+        let deleted=sqlx::query(
+            "DELETE FROM app.document_chunks WHERE wid=$1 AND document_id=$2 AND (chunk_index<0 OR chunk_index >= $3)",
         )
         .bind(wid)
         .bind(&page.id)
         .bind(data.len() as i64)
         .execute(self.connection())
         .await
-        .map_err(db_error)?;
-        Ok(())
+        .map_err(db_error)?.rows_affected() as i64;
+        Ok((written, deleted))
     }
     pub async fn library_finish_index(
         &mut self,
@@ -228,13 +281,11 @@ impl<M: Send> PgTx<M> {
 
 impl<M: Send> PgTx<M> {
     pub async fn library_needs_scan(&mut self) -> Result<bool> {
-        sqlx::query_scalar(
-            "SELECT NOT EXISTS(SELECT FROM app.library_vector_scan WHERE wid=$1 AND finished)",
-        )
-        .bind(self.context().wid())
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)
+        sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.library_index_audit WHERE wid=$1)")
+            .bind(self.context().wid())
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
     }
 
     pub async fn library_missing_lines(
@@ -275,71 +326,6 @@ impl<M: Send> PgTx<M> {
             }
         }
         lines.retain(|l| !existing.contains(&(l.chunk, l.line, hash(&l.text))));
-        Ok(())
-    }
-}
-impl PgWrite {
-    /// Run only when foreground indexing is idle. A restart resumes after
-    /// the last committed group. The job queue contains IDs, never text.
-    pub async fn library_scan_missing(&mut self, mem: &dyn MemoryWrite<Self>) -> Result<()> {
-        self.lock_workflow().await?;
-        let wid = self.context().wid();
-        let cursor: Option<String> = sqlx::query_scalar(
-            "SELECT after_id FROM app.library_vector_scan WHERE wid=$1 AND NOT finished FOR UPDATE",
-        )
-        .bind(wid)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?;
-        if cursor.is_none() && !self.library_needs_scan().await? {
-            return Ok(());
-        }
-        let after = cursor.as_deref().unwrap_or("");
-        let rows = mem.document_ids_after(self, after, 4).await?;
-        if rows.len() > 4
-            || rows.first().is_some_and(|k| k.as_str() <= after)
-            || rows.windows(2).any(|v| v[0] >= v[1])
-        {
-            return Err(CoreError::Invalid);
-        }
-        if !rows.is_empty() {
-            for d in mem.pages(self, &rows).await? {
-                let p = d.page;
-                if !rows.contains(&p.id) {
-                    return Err(CoreError::Forbidden);
-                }
-                let aliases: Option<String> = sqlx::query_scalar(
-                    "SELECT aliases_json FROM app.matter_pages WHERE wid=$1 AND document_id=$2",
-                )
-                .bind(wid)
-                .bind(&p.id)
-                .fetch_optional(self.connection())
-                .await
-                .map_err(db_error)?;
-                let aliases = parse(aliases.as_deref().unwrap_or("[]"))?;
-                let mut missing =
-                    work::lines(&p.title, &p.summary, array(&aliases), Some(&p.content), mem);
-                self.library_missing_lines(&p.id, &mut missing).await?;
-                let indexed:bool=sqlx::query_scalar("SELECT EXISTS (SELECT FROM app.library_page_catalog WHERE wid=$1 AND document_id=$2 AND version=$3) AND (NOT $4 OR EXISTS(SELECT FROM app.document_chunks WHERE wid=$1 AND document_id=$2 AND chunk_index=0))")
-                    .bind(wid).bind(&p.id).bind(p.version).bind(!p.content.is_empty()).fetch_one(self.connection()).await.map_err(db_error)?;
-                if !indexed || !missing.is_empty() {
-                    sqlx::query("INSERT INTO app.library_work(wid,kind,ref,due_at)
-                        SELECT $1,'backfill',$2,1 WHERE NOT EXISTS (SELECT FROM app.library_work WHERE wid=$1 AND kind='document' AND ref=$2)
-                        ON CONFLICT DO NOTHING")
-                        .bind(wid).bind(&p.id).execute(self.connection()).await.map_err(db_error)?;
-                }
-            }
-        }
-        sqlx::query(
-            "INSERT INTO app.library_vector_scan VALUES($1,$2,$3)
-            ON CONFLICT(wid) DO UPDATE SET after_id=$2,finished=$3",
-        )
-        .bind(wid)
-        .bind(rows.last().or(cursor.as_ref()).map_or("", String::as_str))
-        .bind(rows.len() < 4)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
         Ok(())
     }
 }

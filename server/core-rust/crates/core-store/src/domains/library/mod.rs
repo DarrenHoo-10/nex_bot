@@ -24,6 +24,7 @@ mod jobs;
 mod mutations;
 mod projects;
 mod reconciliation;
+mod scan;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 
@@ -46,25 +47,28 @@ impl<M: Send> PgTx<M> {
     ) -> Result<Inventory> {
         self.load_inventory(input, Some(cipher)).await
     }
-    /// Resolve only this index ticket. The catalog supplies the verified
-    /// owner and scope, and D27 supplies at most one authorized body.
+    /// Never infer note input from a header. Reapply the same typed lookup
+    /// before dispatch and when validating the returned embedding.
     pub async fn library_index_view(
         &mut self,
         reader: &dyn Sources<Self>,
         ticket: &Ticket,
-    ) -> Result<Inventory> {
-        let mut source = reader.catalog(self).await?;
-        source
-            .documents
-            .retain(|d| ticket.kind != "note" && d.page.id == ticket.id);
-        source
-            .notes
-            .retain(|n| ticket.kind == "note" && n["id"] == ticket.id);
-        let mut inv = self.load_inventory(source, None).await?;
-        for b in &mut inv.books {
-            self.library_load_pages(reader, b, 0..b.pages.len()).await?;
+    ) -> Result<Option<IndexView>> {
+        if ticket.kind == "note" {
+            return self.library_note_view(reader, &ticket.id).await;
         }
-        Ok(inv)
+        let mut source = reader.catalog(self).await?;
+        source.documents.retain(|d| d.page.id == ticket.id);
+        let mut inv = self.load_inventory(source, None).await?;
+        let Some(mut book) = inv.books.pop() else {
+            return Ok(None);
+        };
+        if !inv.books.is_empty() || book.pages.len() != 1 {
+            return Err(CoreError::Invalid);
+        }
+        self.library_load_pages(reader, &mut book, 0..1).await?;
+        let page = book.pages.pop().ok_or(CoreError::Invalid)?;
+        Ok(Some(IndexView::document(book, page, reader)))
     }
     // Organizing matters needs neither decrypted drafts nor unrelated bodies.
     pub async fn library_projects(&mut self, reader: &dyn Sources<Self>) -> Result<Inventory> {
@@ -330,5 +334,5 @@ fn block_ids(c: &Value) -> String {
     .to_string()
 }
 pub use embedding::EmbeddingResult;
-pub use index::{StoredVector, Ticket};
+pub use index::{IndexView, StoredVector, Ticket};
 pub use mutations::{Edit, Mutation};

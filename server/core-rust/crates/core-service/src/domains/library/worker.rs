@@ -37,44 +37,6 @@ pub const JOBS: &[Job] = &[
 fn next(again: bool) -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(if again { 0 } else { 30 }))
 }
-fn input<'a>(
-    inv: &'a Inventory,
-    t: &Ticket,
-    policy: &dyn Policy,
-) -> Option<(Option<&'a Page>, Vec<Line>)> {
-    if t.kind == "note" {
-        let n = inv
-            .source
-            .notes
-            .iter()
-            .find(|n| n["id"] == t.id && n["sensitivity"] == "normal")?;
-        return Some((
-            None,
-            lines(
-                string(&n["title"]),
-                string(&n["content"]).lines().next().unwrap_or_default(),
-                array(&n["aliases"]),
-                None,
-                policy,
-            ),
-        ));
-    }
-    let p = inv
-        .books
-        .iter()
-        .flat_map(|b| &b.pages)
-        .find(|p| p.id == t.id)?;
-    Some((
-        Some(p),
-        lines(
-            &p.title,
-            &p.summary,
-            array(&p.matter.as_ref().unwrap_or(&Value::Null)["aliases"]),
-            Some(&p.content),
-            policy,
-        ),
-    ))
-}
 async fn process(
     state: &AppState,
     svc: &Services,
@@ -90,11 +52,11 @@ async fn process(
     }
     let source = tx.library_index_view(&*svc.reader, t).await?;
     drop(tx);
-    let Some((_, mut before)) = input(&source, t, &*svc.reader) else {
+    let Some(source) = source else {
         let mut tx = state.store()?.write(ctx, fence).await?;
         tx.library_lock().await?;
         let inv = tx.library_index_view(&*svc.memory, t).await?;
-        if input(&inv, t, &*svc.memory).is_none() {
+        if inv.is_none() {
             tx.library_finish_index(t, None, &[], &[], now(state)?)
                 .await?;
         }
@@ -103,32 +65,26 @@ async fn process(
     };
     // A ticket is invalidated by every document or ACL change. Publish the
     // catalog before the first external call, even if the provider is down.
-    if t.kind != "note"
-        && let Some((book, page)) = source
-            .books
-            .iter()
-            .find_map(|b| b.pages.iter().find(|p| p.id == t.id).map(|p| (b, p)))
-    {
+    if let Some((book, page)) = source.document {
         let mut writer = state.store()?.write(ctx, fence).await?;
         writer.library_lock().await?;
         if !writer.library_current_locked(t).await? {
             return Ok(());
         }
-        writer.library_chunks(page).await?;
+        writer.library_chunks(&page).await?;
         writer
-            .library_cache_pages(book, std::slice::from_ref(page))
+            .library_cache_pages(&book, std::slice::from_ref(&page))
             .await?;
         writer.commit().await?;
     }
-    let all_lines = (t.kind == "backfill" || t.step != 0).then(|| before.clone());
-    if all_lines.is_some() {
-        // Also skip batches committed by a previous worker before a restart.
-        store
-            .read(ctx)
-            .await?
-            .library_missing_lines(&t.id, &mut before)
-            .await?;
-    }
+    // A foreground ticket can overlap recovery. Reuse every matching
+    // position, including other successful batches and imported note pieces.
+    let mut before = source.lines.clone();
+    store
+        .read(ctx)
+        .await?
+        .library_missing_lines(&t.id, &mut before)
+        .await?;
     if before.is_empty() {
         let mut tx = store.write(ctx, fence).await?;
         tx.library_lock().await?;
@@ -169,13 +125,16 @@ async fn process(
         let mut read = store.read(ctx).await?;
         let current = read.library_index_view(&*svc.reader, &ticket).await?;
         drop(read);
-        if input(&current, &ticket, &*svc.reader)
-            .is_none_or(|(_, lines)| &lines != all_lines.as_ref().unwrap_or(&before))
-        {
-            return Ok(());
-        }
+        let stale =
+            current.is_none_or(|live| live.version != source.version || live.lines != source.lines);
         let result =
             EmbeddingResult::new(&ticket, batch, &vectors, now(state)?, index + 1 == count)?;
+        if stale {
+            // A definite response to a retired revision must not remain an
+            // uncertain charge. Discard only this batch, never its successor.
+            store.register_result(ctx, fence, &result.discard()).await?;
+            return Ok(());
+        }
         store.register_result(ctx, fence, &result).await?;
         ticket.step += 1;
     }
@@ -202,11 +161,6 @@ async fn index(r: Run) -> Result<Option<Instant>> {
         .await?
         .library_due(now(&r.state)?)
         .await?;
-    if tickets.is_empty() && store.read(&r.context).await?.library_needs_scan().await? {
-        let mut tx = store.write(&r.context, &r.fence).await?;
-        tx.library_scan_missing(&*svc.memory).await?;
-        tx.commit().await?;
-    }
     for t in &tickets {
         if r.stop.is_cancelled() {
             break;
@@ -224,7 +178,16 @@ async fn index(r: Run) -> Result<Option<Instant>> {
             tx.commit().await?;
         }
     }
-    Ok(next(tickets.len() == 16))
+    // A failed comparison must not prevent unrelated foreground work.
+    // Advance one group even when there is a continuous stream of edits.
+    let scanning =
+        !r.stop.is_cancelled() && store.read(&r.context).await?.library_needs_scan().await?;
+    if scanning {
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        tx.library_scan_missing(&*svc.memory).await?;
+        tx.commit().await?;
+    }
+    Ok(next(scanning || tickets.len() == 16))
 }
 async fn remind(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;

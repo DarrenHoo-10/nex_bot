@@ -56,6 +56,7 @@ pub struct EmbeddingResult<'a> {
     vectors: &'a [Vector],
     at: i64,
     last: bool,
+    discard: bool,
     digest: RequestHash,
 }
 impl<'a> EmbeddingResult<'a> {
@@ -90,8 +91,16 @@ impl<'a> EmbeddingResult<'a> {
             vectors,
             at,
             last,
+            discard: false,
             digest: RequestHash::of(&bytes),
         })
+    }
+    pub fn discard(mut self) -> Self {
+        self.discard = true;
+        self.last = true;
+        self.digest =
+            RequestHash::of(&[b"discard".as_slice(), self.digest.bytes().as_slice()].concat());
+        self
     }
 }
 impl sealed::Sealed for EmbeddingResult<'_> {}
@@ -133,6 +142,9 @@ impl Registration for EmbeddingResult<'_> {
         if n.rows_affected() != 1 {
             // Roll the new receipt back with the losing candidate.
             return Err(CoreError::Conflict);
+        }
+        if self.discard {
+            return Ok(());
         }
         tx.library_write_vectors(t, self.lines, self.vectors, self.at)
             .await

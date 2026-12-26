@@ -323,6 +323,13 @@ fn doc(i: i32, content: String) -> Document {
     }
 }
 impl Sources<PgRead> for CatalogReader {
+    fn note_index_input<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a str,
+    ) -> Reply<'a, Option<NoteIndexInput>> {
+        Box::pin(async { Ok(None) })
+    }
     fn snapshot<'a>(&'a self, _: &'a mut PgRead) -> Reply<'a, Snapshot> {
         panic!("unexpected full snapshot")
     }
