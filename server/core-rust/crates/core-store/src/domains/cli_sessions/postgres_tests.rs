@@ -2022,3 +2022,92 @@ async fn expired_stop_deadline_waits_for_all_matching_receipts_before_unlocking(
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn change_retry_after_definitive_busy_keeps_old_receipt_and_never_retries_unknown() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let c = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        let board = tx.cli_board_id("d:pi:sample").await.unwrap();
+        let plan = [json!({"id":board,"version":1})];
+        for (source, op) in [
+            ("lifecycle:a", "archive"),
+            ("lifecycle:d", "delete"),
+            ("switch:account", "stop_session"),
+            ("switch:terminal:a", "stop_session"),
+        ] {
+            let owner = Uuid::new_v4();
+            tx.cli_own_boards(source, &plan, owner, &[source.into()])
+                .await
+                .unwrap();
+            let req = Operation {
+                source,
+                device: "d",
+                op,
+                actor: "user",
+                socket,
+                args: &json!({"ref":"pi:sample"}),
+                via: None,
+                timeout: 15000,
+            };
+            let Reservation::New(first) = tx.cli_reserve(&req, &c).await.unwrap() else {
+                panic!()
+            };
+            tx.cli_reply(
+                "d",
+                &json!({"opId":first,"ok":false,"error":{"code":"busy"}}),
+                &c,
+            )
+            .await
+            .unwrap();
+            tx.cli_end_producer(Some(owner), 0).await.unwrap();
+            let second = Uuid::new_v4();
+            tx.cli_own_boards(source, &plan, second, &[source.into()])
+                .await
+                .unwrap();
+            let Reservation::New(id) = tx.cli_reserve(&req, &c).await.unwrap() else {
+                panic!()
+            };
+            assert_ne!(id, first);
+            assert!(matches!(
+                tx.cli_receipt_by_op(&first, &c).await,
+                Err(CoreError::Cli {
+                    code: core_wire::public::CliErrorCode::Busy,
+                    ..
+                })
+            ));
+            tx.cli_reply(
+                "d",
+                &json!({"opId":id,"ok":false,"error":{"code":"unknown"}}),
+                &c,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                tx.cli_reserve(&req, &c).await,
+                Err(CoreError::UnknownEffect)
+            ));
+            tx.cli_reply(
+                "d",
+                &json!({"opId":id,"ok":true,"result":{"stopped":true}}),
+                &c,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                tx.cli_reserve(&req, &c).await,
+                Ok(Reservation::Replay(_))
+            ));
+            tx.cli_end_producer(Some(second), 0).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    })
+    .await;
+}

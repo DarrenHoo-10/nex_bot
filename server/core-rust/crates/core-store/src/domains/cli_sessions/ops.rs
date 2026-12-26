@@ -165,6 +165,23 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         }
+        if req.source.starts_with("lifecycle:") || req.source.starts_with("switch:") {
+            // A deliberate new attempt can replace a definitive rejection.
+            // Retain the original response by op id for its original waiter.
+            sqlx::query(
+                "UPDATE app.cli_op_receipts r SET source_key='rejected-change:'||r.op_id
+                 FROM app.cli_agent_ops o WHERE r.wid=app.current_wid() AND r.source_key=$1
+                 AND o.wid=r.wid AND o.id=r.op_id AND o.device_id=$2 AND o.op=$3
+                 AND o.op IN ('stop_session','archive','delete') AND o.status='failed'
+                 AND o.error_code IS NOT NULL AND o.error_code<>'unknown' AND r.reply IS NOT NULL",
+            )
+            .bind(req.source)
+            .bind(req.device)
+            .bind(req.op)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
         let fp = hash(&canonical(&json!([req.device, req.op, req.args])));
         if let Some(v) = self.cli_receipt(req.source, Some(&fp), cipher).await? {
             return Ok(Reservation::Replay(v));
