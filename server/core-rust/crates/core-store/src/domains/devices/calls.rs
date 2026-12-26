@@ -569,7 +569,11 @@ impl PgWrite {
         {
             return Err(CoreError::Conflict);
         }
-        let shared = runtime.settle(self, proof, &result.masked).await?;
+        let masked = MaskedResult {
+            json: &result.encoded,
+            digest: &result.digest,
+        };
+        let shared = runtime.settle(self, proof, masked).await? == Settled::InTool;
         sqlx::query("UPDATE app.device_receipt_reviews SET decision='matched_receipt',resolved_at=$4,wire_hash=$3,evidence_hash=$3
           WHERE wid=$1 AND call_id=$2 AND resolved_at IS NULL")
           .bind(f.wid()).bind(proof.id).bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
