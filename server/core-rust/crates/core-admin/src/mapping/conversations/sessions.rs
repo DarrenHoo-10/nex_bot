@@ -97,6 +97,8 @@ fn discarded_counts(source: &Connection, runtime: &str) -> Result<(u64, u64)> {
     Ok(source.query_row(&sql, [runtime], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
+mod estimate;
+pub use estimate::ESTIMATE;
 mod legacy;
 use legacy::{SessionPrivacy, Sources};
 
