@@ -163,6 +163,17 @@ pub struct Preview {
     pub ended: Option<&'static str>,
 }
 pub trait Views<R>: Send + Sync {
+    /// D08 must validate the caller, task and original target in a read-only
+    /// snapshot before a wake. The eventual dispatch rechecks under lock.
+    fn wake_operation<'a>(&'a self, _read: &'a mut R, _id: &'a str) -> Pending<'a, Operation> {
+        Box::pin(async {
+            Err(crate::CoreError::Legacy {
+                status: 503,
+                message: "D08 设备调用授权暂不可用".into(),
+                code: Some("domain_unavailable"),
+            })
+        })
+    }
     fn preview<'a>(&'a self, read: &'a mut R, task: &'a str) -> Pending<'a, Preview>;
     fn hold<'a>(
         &'a self,

@@ -72,8 +72,8 @@ pub(super) async fn connect(
             };
             if session.install().await.is_ok() {
                 let _ = session.run(&mut ws, &mut rx, &mut data).await;
-                session.cleanup().await;
             }
+            session.cleanup().await;
             let _ = timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await;
         }))
 }
@@ -97,24 +97,46 @@ impl Socket {
         Ok(tx)
     }
     async fn install(&self) -> Result<()> {
-        let mut tx = self.tx().await?;
-        tx.guard_connection(&self.c.link).await?;
-        if let Some(old) = self
-            .g
-            .links
-            .lock()
-            .map_err(|_| CoreError::Internal)?
-            .insert(self.c.link.device.clone(), self.c.clone())
-        {
-            old.stop.cancel();
-            self.g.preview.disconnect(&old.link.device, old.link.socket);
-            if let Some(cli) = &self.g.ports.cli {
-                cli.offline(&old.link.device, old.link.socket)
+        let store = self.app.store()?;
+        let link = &self.c.link;
+        for _ in 0..3 {
+            let observed = self
+                .g
+                .links
+                .lock()
+                .map_err(|_| CoreError::Internal)?
+                .get(&link.device)
+                .map(|c| c.link.socket);
+            store
+                .read(&self.ctx)
+                .await?
+                .check_device_connection(link)
+                .await?;
+            let previous = {
+                let mut map = self.g.links.lock().map_err(|_| CoreError::Internal)?;
+                if observed != map.get(&link.device).map(|c| c.link.socket) {
+                    continue;
+                }
+                map.insert(link.device.clone(), self.c.clone())
+            };
+            if let Some(old) = previous {
+                old.stop.cancel();
+                self.g.preview.disconnect(&old.link.device, old.link.socket);
+                if let Some(cli) = &self.g.ports.cli {
+                    cli.offline(&old.link.device, old.link.socket)
+                }
             }
+            // A revoke between the first read and registration could not
+            // see this socket. Recheck before accepting even the hello.
+            store
+                .read(&self.ctx)
+                .await?
+                .check_device_connection(link)
+                .await?;
+            self.changed();
+            return Ok(());
         }
-        drop(tx);
-        self.changed();
-        Ok(())
+        Err(CoreError::Busy)
     }
     async fn cleanup(&self) {
         let l = &self.c.link;
@@ -137,14 +159,15 @@ impl Socket {
                 let _ = pending.send(Err(bad(INTERRUPTED)));
             }
         }
-        if !current {
-            return;
+        if current {
+            if let Some(cli) = &self.g.ports.cli {
+                cli.offline(&l.device, l.socket)
+            }
+            self.g.preview.disconnect(&l.device, l.socket);
+            self.changed();
         }
-        if let Some(cli) = &self.g.ports.cli {
-            cli.offline(&l.device, l.socket)
-        }
-        self.g.preview.disconnect(&l.device, l.socket);
-        self.changed();
+        // device_disconnect compares the socket ID. This also releases
+        // an attached socket whose HTTP upgrade failed during install.
         if let Ok(mut tx) = self.tx().await
             && tx.device_disconnect(l).await == Ok(true)
             && tx
@@ -431,7 +454,13 @@ impl Socket {
             }
             _ => return Ok(()),
         };
-        let v: Value = serde_json::from_str(&text).map_err(|_| CoreError::Invalid)?;
+        let (mut v, receipt) = if text.len() > 16 * 1024 {
+            tokio::task::spawn_blocking(move || decode_frame(&text))
+                .await
+                .map_err(|_| CoreError::Internal)??
+        } else {
+            decode_frame(&text)?
+        };
         let kind = v["type"].as_str().ok_or(CoreError::Invalid)?;
         self.check_phone().await?;
         if !*bound && kind != "hello"
@@ -445,35 +474,21 @@ impl Socket {
                 *bound = true
             }
             "result" => {
-                let receipt: Receipt =
-                    serde_json::from_str(&text).map_err(|_| CoreError::Invalid)?;
-                let wire = hash(&device_result_json(receipt.result.get())?);
-                if wire != receipt.result_hash
-                    || receipt.call_id.is_empty()
-                    || receipt.call_id.len() > 100
-                {
-                    return Err(CoreError::Invalid);
-                }
+                let (id, digest, wire, failed) = receipt.ok_or(CoreError::Invalid)?;
                 let proof = ReceiptProof {
-                    id: &receipt.call_id,
+                    id: &id,
                     device: &link.device,
-                    digest: &receipt.argument_hash,
+                    digest: &digest,
                     wire_hash: &wire,
-                    failed: receipt.failed,
+                    failed,
                 };
+                let value = v["result"].take();
                 let mut tx = self.tx().await?;
                 let disposition = tx
-                    .accept_device_result(
-                        link,
-                        &proof,
-                        v["result"].clone(),
-                        self.g.ports.runtime.as_ref(),
-                    )
+                    .accept_device_result(link, &proof, value, self.g.ports.runtime.as_ref())
                     .await?;
                 tx.commit().await?;
-                control.push_back(message(
-                    json!({"type":"ack","callId":receipt.call_id,"resultHash":wire}),
-                ));
+                control.push_back(message(json!({"type":"ack","callId":id,"resultHash":wire})));
                 if disposition == ReceiptStatus::Duplicate {
                     return self.advance(control, round, &v);
                 }
@@ -618,6 +633,22 @@ impl Socket {
         self.advance(control, round, &v)
     }
 }
+type DecodedReceipt = (String, String, String, bool);
+fn decode_frame(text: &str) -> Result<(Value, Option<DecodedReceipt>)> {
+    let value: Value = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
+    let receipt = if value["type"] == "result" {
+        let receipt: Receipt = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
+        let wire = hash(&device_result_json(receipt.result.get())?);
+        if wire != receipt.result_hash || receipt.call_id.is_empty() || receipt.call_id.len() > 100
+        {
+            return Err(CoreError::Invalid);
+        }
+        Some((receipt.call_id, receipt.argument_hash, wire, receipt.failed))
+    } else {
+        None
+    };
+    Ok((value, receipt))
+}
 fn bootstrap_response(response: Result<Value>) -> Value {
     match response {
         Ok(Value::Null) => {
@@ -670,9 +701,9 @@ impl Gateway {
         if g.connection(device).is_none() {
             // A wake is itself an external effect. Verify the authorized
             // target before waking and reload the call after reconnect.
-            let mut tx = r.write().await?;
-            tx.lock_workflow().await?;
-            let prepared = g.ports.runtime.prepare(&mut tx, id).await?;
+            call.check()?;
+            let mut tx = app.store()?.read(ctx).await?;
+            let prepared = g.ports.views.wake_operation(&mut tx, id).await?;
             if prepared.id != id
                 || prepared.device != device
                 || !prepared.running

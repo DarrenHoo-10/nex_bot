@@ -220,41 +220,17 @@ impl PgWrite {
     ) -> Result<Value> {
         self.lock_workflow().await?;
         let w = self.context().wid();
-        let mut row = self.devices(owner, Some(device)).await?.pop();
-        let credential=sqlx::query_as::<_,(String,String)>("SELECT id,access_hash FROM app.device_credentials WHERE wid=$1 AND device_id=$2 AND status='active'")
- .bind(w).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let matched = token
-            .zip(credential.as_ref())
-            .is_some_and(|(s, (_, d))| equal_token(s, d));
-        if let Some(d) = &mut row
-            && d.status == "bound"
-            && d.platform != "android"
-            && owner.host.as_deref() != Some(device)
-            && login.client.is_some()
-        {
+        let (mut out, relink) = self
+            .inspect_device_binding(owner, device, token, caller, login)
+            .await?;
+        if relink {
             let machine = login.machine.as_deref();
-            let fallback = d.machine.is_none()
-                && machine.is_some()
-                && login.platform.as_deref() == Some(&d.platform)
-                && !login
-                    .sessions
-                    .iter()
-                    .any(|s| Some(&s.0) == d.session.as_ref());
-            if matched || (machine.is_some() && machine == d.machine.as_deref()) || fallback {
-                let linked=sqlx::query("UPDATE app.devices SET session_id=$3,version=version+1,machine_id=coalesce(machine_id,$4) WHERE wid=$1 AND id=$2 AND (machine_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.devices WHERE wid=$1 AND machine_id=$4)) AND (session_id IS DISTINCT FROM $3 OR machine_id IS NULL AND $4 IS NOT NULL)")
+            let linked=sqlx::query("UPDATE app.devices SET session_id=$3,version=version+1,machine_id=coalesce(machine_id,$4) WHERE wid=$1 AND id=$2 AND (machine_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.devices WHERE wid=$1 AND machine_id=$4)) AND (session_id IS DISTINCT FROM $3 OR machine_id IS NULL AND $4 IS NOT NULL)")
  .bind(w).bind(device).bind(caller).bind(machine).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-                if linked == 1 {
-                    self.queue_directory(device).await?;
-                    d.session = Some(caller.into())
-                }
+            if linked == 1 {
+                self.queue_directory(device).await?;
+                out["sessionId"] = json!(caller);
             }
-        }
-        let active = credential
-            .filter(|_| row.is_some() && (token.is_none() || matched))
-            .map(|(id, _)| id);
-        let mut out = json!({"deviceId":device,"credentialId":active,"status":row.as_ref().map_or("not_found",|d|&d.status),"sessionId":row.and_then(|d|d.session)});
-        if token.is_some() {
-            out["tokenMatchesActive"] = json!(matched)
         }
         Ok(out)
     }
@@ -374,5 +350,52 @@ impl PgWrite {
         let w = self.context().wid();
         sqlx::query("UPDATE app.device_local_grants SET scope_json=$3,reported_at=$4 WHERE wid=$1 AND device_id=$2 AND local_grant_id='shared'").bind(w).bind(&link.device).bind(scope.to_string()).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn inspect_device_binding(
+        &mut self,
+        owner: &Owner,
+        device: &str,
+        token: Option<&str>,
+        caller: &str,
+        login: &Login,
+    ) -> Result<(Value, bool)> {
+        let mut relink = false;
+        let w = self.context().wid();
+        let row = self.devices(owner, Some(device)).await?.pop();
+        let credential=sqlx::query_as::<_,(String,String)>("SELECT id,access_hash FROM app.device_credentials WHERE wid=$1 AND device_id=$2 AND status='active'")
+ .bind(w).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let matched = token
+            .zip(credential.as_ref())
+            .is_some_and(|(s, (_, d))| equal_token(s, d));
+        if let Some(d) = &row
+            && d.status == "bound"
+            && d.platform != "android"
+            && owner.host.as_deref() != Some(device)
+            && login.client.is_some()
+        {
+            let machine = login.machine.as_deref();
+            let fallback = d.machine.is_none()
+                && machine.is_some()
+                && login.platform.as_deref() == Some(&d.platform)
+                && !login
+                    .sessions
+                    .iter()
+                    .any(|s| Some(&s.0) == d.session.as_ref());
+            relink =
+                (matched || (machine.is_some() && machine == d.machine.as_deref()) || fallback)
+                    && (d.session.as_deref() != Some(caller)
+                        || d.machine.is_none() && machine.is_some());
+        }
+        let active = credential
+            .filter(|_| row.is_some() && (token.is_none() || matched))
+            .map(|(id, _)| id);
+        let mut out = json!({"deviceId":device,"credentialId":active,"status":row.as_ref().map_or("not_found",|d|&d.status),"sessionId":row.and_then(|d|d.session)});
+        if token.is_some() {
+            out["tokenMatchesActive"] = json!(matched)
+        }
+        Ok((out, relink))
     }
 }

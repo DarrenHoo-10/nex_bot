@@ -85,23 +85,7 @@ impl Runtime<PgWrite> for Fixture {
         Box::pin(async move { Ok(id.into()) })
     }
     fn prepare<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, Operation> {
-        Box::pin(async move {
-            Ok(Operation {
-                id: id.into(),
-                device: self.device.clone(),
-                task: "task".into(),
-                bot: "b".into(),
-                conversation: "c".into(),
-                tool: "device.info".into(),
-                envelope: "{}".into(),
-                digest: hash("{}"),
-                policy: 1,
-                args: json!({}),
-                phone_allowed: true,
-                running: true,
-                secret: None,
-            })
-        })
+        self.operation(id)
     }
     fn masked<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, v: Value) -> Pending<'a, Value> {
         Box::pin(async move {
@@ -188,7 +172,31 @@ impl AuxiliaryPort for Fixture {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
+impl Fixture {
+    fn operation<'a>(&'a self, id: &'a str) -> Pending<'a, Operation> {
+        Box::pin(async move {
+            Ok(Operation {
+                id: id.into(),
+                device: self.device.clone(),
+                task: "task".into(),
+                bot: "b".into(),
+                conversation: "c".into(),
+                tool: "device.info".into(),
+                envelope: "{}".into(),
+                digest: hash("{}"),
+                policy: 1,
+                args: json!({}),
+                phone_allowed: true,
+                running: true,
+                secret: None,
+            })
+        })
+    }
+}
 impl Views<PgRead> for Fixture {
+    fn wake_operation<'a>(&'a self, _: &'a mut PgRead, id: &'a str) -> Pending<'a, Operation> {
+        self.operation(id)
+    }
     fn preview<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Preview> {
         Box::pin(async move {
             self.count.fetch_add(1, Ordering::SeqCst);
@@ -362,6 +370,37 @@ async fn phone_and_linux_credentials() {
         );
         assert!(tx.device_token(&linux.token).await.is_ok());
         tx.commit().await.unwrap();
+        let login = Login {
+            machine: Some("a".repeat(64)),
+            client: Some("native".into()),
+            platform: Some("linux".into()),
+            ..Login::default()
+        };
+        let (snapshot, relink) = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .inspect_device_binding(&owner(), &linux.device_id, None, "fixture", &login)
+            .await
+            .unwrap();
+        assert!(relink);
+        assert_ne!(snapshot["sessionId"], "fixture");
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let rebound = tx
+            .device_binding(&owner(), &linux.device_id, None, "fixture", &login)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(rebound["sessionId"], "fixture");
+        let (snapshot, relink) = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .inspect_device_binding(&owner(), &linux.device_id, None, "fixture", &login)
+            .await
+            .unwrap();
+        assert!(!relink);
+        assert_eq!(snapshot, rebound);
     }
     isolated(run).await
 }

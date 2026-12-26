@@ -61,8 +61,7 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/devices/phone", Timeout::Normal, || post(manage)),
     Route::new("/api/devices/binding", Timeout::Normal, || {
         get(binding).post(manage)
-    })
-    .write(),
+    }),
     Route::new("/api/devices/revoke", Timeout::Normal, || post(manage)),
     Route::new("/api/devices/rename", Timeout::Normal, || post(manage)),
     Route::new("/api/devices/delete", Timeout::Normal, || post(manage)),
@@ -445,12 +444,24 @@ async fn claim(
 async fn binding(
     State(app): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
-    Required(fence): Required<WriteFence>,
     Required(call): Required<Call>,
     LegacyQuery(q): LegacyQuery<DeviceQuery>,
 ) -> Reply {
     let g = app.service::<Gateway>()?;
     let login = g.ports.identity.owner(&ctx, &call).await?;
+    let id = text(Some(&q.id), 100)?;
+    let store = app.store()?;
+    let (snapshot, relink) = store
+        .read(&ctx)
+        .await?
+        .inspect_device_binding(&g.owner, &id, None, session(&ctx)?, &login)
+        .await?;
+    if !relink {
+        return Ok(ok(snapshot));
+    }
+    // Only the legacy machine rebind is a mutation. Revalidate inside
+    // device_binding under the workflow lock before publishing a change.
+    let fence = ctx.claim(store, &call).await?;
     Request {
         app: &app,
         ctx: &ctx,
@@ -458,7 +469,7 @@ async fn binding(
         call: &call,
         g: &g,
     }
-    .binding(&text(Some(&q.id), 100)?, None, &login)
+    .binding(&id, None, &login)
     .await
 }
 async fn manage(
