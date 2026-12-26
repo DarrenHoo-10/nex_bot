@@ -12,3 +12,5 @@ CREATE INDEX bot_approval_due ON app.bot_cli_approvals(wid,due_at) WHERE state I
 CREATE INDEX bot_tool_session ON app.bot_cli_tool_records(wid,session_key,sent_at DESC);
 CREATE TRIGGER bot_approval_state AFTER INSERT OR DELETE OR UPDATE ON app.bot_cli_approvals
  FOR EACH ROW EXECUTE FUNCTION app.state_event();
+
+SELECT control.register_bot_table('app.bot_cli_approvals','清理','D23 未决请求转交主人，已结束的关闭');
