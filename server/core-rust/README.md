@@ -45,16 +45,26 @@ G 组合根分别创建 `public_state` 和 `internal_state`，**必须注入不�
 各域必须统一使用 `core_domain::legacy_digest`，禁止各自实现排序或数字格式化。先复现旧调用点的选字段、去重、数组顺序和文本处理，再按旧代码选择输入。
 
 - `hash(text)` 按 UTF-8 取 SHA-256 小写十六进制。普通 Bot 消息直接传处理后的正文。需要二进制收据时对同一段原文调用 `RequestHash::of(text.as_bytes())`，避免重复哈希。
-- 旧版 `hash(canonical(...))` 用 `hash(&canonical(&value))`。默认固定 `en-US`，与旧服务一致。其他排序环境可显式指定，如 `canonical_with_locale(&value, Locale::ZhCn)`。
+- 旧版 `hash(canonical(...))` 用 `hash(&canonical(&value))`，默认固定 `en-US`。在可表示的输入范围内，**每一层对象键名全为 ASCII 时，与旧版逐字节一致**。字符串值可含中文、Emoji 等。键名含非 ASCII 时，只保证同一输入、区域和锁定数据下 Rust 自身稳定。换成 `Locale::ZhCn` 也不能消除 ICU 版本差异。
 - 工作区启用 `serde_json/preserve_order`，从原始 JSON 解析的 `Value` 保留插入顺序，`localeCompare` 相等的不同键也能按原序处理。JSONB 读回后无法恢复这个顺序。旧版 `hash(JSON.stringify(...))` 用 `serde_json::from_slice::<JsValue>(raw)?` 解析原文，取 `json_stringify(&value)` 后再哈希，仅提前排列整数索引键。
+- `file-preview.ts` 的两空格缩进用 `json_stringify_pretty(&value)`，无末尾换行。调用方保留原来的文件类型、截断、长度和仅空白变化检查。外层修订号仍对 `[file.origin, content, formatted]` 的紧凑 `json_stringify` 结果取 `hash`，未采用格式化文本时第三项为 `JsValue::Undefined`，编码为 `null`。两种 stringify 都不按区域排序。
+- **以下算法单独保留。** `shared/package-format.ts:canonicalJson` 和运行清单、CLI hooks 用 UTF-16 码元排序，不能用这里的 `canonical`。`todos.ts:290` 的统计修订号取 SHA-1 前 13 位十六进制，不能调用本模块的 SHA-256 `hash`。待办启动收据仍按原调用点用 `hash(canonical(...))`。
 
-显式 `undefined` 用 `JsValue::Undefined` 构造，旧版 canonical 用 `value.canonical(locale)`。两种编码的根值为 `undefined` 时返回 `None`，不可当成缺字段、`null` 或空串。数字按 JS 双精度舍入，超安全整数可能合并。孤立 UTF-16 代理项和溢出数字在 JSON 解析时拒绝。见[可执行示例](crates/core-domain/src/legacy_digest.rs)。用完整 ICU 的 Node 24 运行 `node scripts/generate-legacy-digest.mjs` 可从旧版生成固定对照样本。
+显式 `undefined` 用 `JsValue::Undefined` 构造，旧版 canonical 用 `value.canonical(locale)`。以上编码的根值为 `undefined` 时返回 `None`，不可当成缺字段、`null` 或空串。数字按 JS 双精度舍入，超安全整数可能合并。孤立 UTF-16 代理项和溢出数字在 JSON 解析时拒绝。见[可执行示例](crates/core-domain/src/legacy_digest.rs)。
+
+生产旧服务使用 Node 24.13.0、ICU 77.1、CLDR 47.0。样本由 Node 24.18.0、ICU 78.3、CLDR 48.0 运行 `node scripts/generate-legacy-digest.mjs` 生成。Rust 的 ICU4X 数据使用 CLDR 49.0，汉字根排序与新 Emoji 权重存在[已知差异](crates/core-domain/tests/legacy_digest.rs)。`core-domain/Cargo.toml` 已精确锁定排序及相关数据依赖。**升级可能改变已保存摘要**，须先复核反例、重放影响和迁移方案。
+
+#### 导入和各域的旧摘要检查
+
+各域在映射清单标出使用旧 `canonical` 的原始 JSON 列及组合方式，包含 `tool_calls.arguments_json`、审批信封、话题 `sourceContext`、待办、群和订阅等请求收据的可用原文。导入组在冻结源库检查时逐行解析，先于行过滤、拆分、重排或 JSONB 转换。对每份实际摘要输入调用 `core_domain::legacy_digest::has_non_ascii_sort_keys(&value)`。它递归检查数组和对象，仅当**同一个对象**有至少两个不同键且其中有非 ASCII 键才命中。字段中另存的 JSON 字符串须由了解其语义的域单独解析。
+
+按源表统计命中行数，同一行多列或多个对象命中只计一次。报告仅列源表名和计数，不写键名、行号、正文、摘要或解析器诊断。使用独立源扫描或每次重新汇总完整快照，避免在分页重试、校验回读时重复累计。原文缺失或不可解析的行另计为无法核对，不算安全。命中项交主控在切换前裁决，保留原摘要，不自动重算覆盖。这里提供检查函数和接入约定，导入内核尚未接线。
 
 ### 旧版工作区密文
 
 各域共用 `core_domain::legacy_crypto::WorkspaceCipher`。主工作区用 `WorkspaceCipher::from_root(root, None)?`，其他工作区传 `Some(directory)`，其中 `directory` 是服务端记录的旧目录键（64 位小写十六进制）。只收到已派生密钥的工作进程用 `from_workspace_key(key)?`，避免再次派生。密钥加载、签名和领域数据校验由调用方负责。
 
-`encrypt` 和 `decrypt` 处理旧版 UTF-8 文本，附件沿用原 Base64 文本。JSON 信封可用 `encrypt_json` 和 `decrypt_json`。解密结果中的版本、条目 ID 等仍须校验。`verify` 仅验证密文认证与 UTF-8，不返回明文。调用方负责清理输入密钥和反序列化后的敏感字段。
+`encrypt` 和 `decrypt` 处理旧版 UTF-8 文本，附件沿用原 Base64 文本。JSON 信封可用 `encrypt_json` 和 `decrypt_json`。解密结果中的版本、条目 ID 等仍须校验。`verify` 仅验证密文认证与 UTF-8，不返回明文。调用方负责清理输入密钥和反序列化后的敏感字段。`encrypt_json` 先计字节再直接写入一次分配的定长帧，两次序列化的长度必须一致。有效密钥、工作帧和返回的明文字符串由 `Zeroizing` 清理。`ring 0.17.14` 的 HMAC Key、Tag 和 AES-GCM 展开密钥等内部状态在释放时不会清零。
 
 固定样本来自 `node scripts/legacy-crypto.mjs --generate`，使用合成密钥和旧版随机 IV。保留旧 TypeScript 源码且安装 Node 24 时，用 `cargo test -p core-domain --test legacy_crypto -- --include-ignored` 额外验证旧版读取本次 Rust 输出并重新加密。
 
