@@ -276,6 +276,7 @@ impl PgWrite {
         &mut self,
         links: &Ports,
         a: Attempt,
+        stop: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<ObjectClaim>> {
         if a.kind != KIND {
             return Err(CoreError::Invalid);
@@ -305,6 +306,11 @@ impl PgWrite {
         sqlx::query("UPDATE app.bot_object_cleanup SET checks=0,check_at='-infinity',
             retry_after=clock_timestamp()+interval '2 minutes' WHERE wid=app.current_wid() AND token=$1")
             .bind(&a.payload_ref).execute(self.connection()).await.map_err(db_error)?;
+        // The caller rolls back this whole claim if shutdown arrived
+        // during the transaction-local reference check.
+        if stop.is_cancelled() {
+            return Err(CoreError::Busy);
+        }
         self.sending_for(&a, Duration::from_secs(45)).await?;
         Ok(Some(ObjectClaim { key, attempt: a }))
     }
@@ -405,6 +411,25 @@ impl PgWrite {
             },
             elapsed,
         )))
+    }
+    /// A stop between committing the probe claim and dispatch must not
+    /// consume the final probe. Never wake a replaced or settled attempt.
+    pub async fn release_unstarted_bot_probe(&mut self, claim: &ObjectClaim) -> Result<()> {
+        let a = &claim.attempt;
+        sqlx::query(
+            "UPDATE app.bot_object_cleanup c SET checks=checks-1,check_at='-infinity'
+            FROM app.outbox x WHERE c.wid=app.current_wid()
+              AND (x.wid,x.effect_key)=(c.wid,c.effect_key)
+              AND c.token=$1 AND x.attempt_id=$2 AND x.kind=$3 AND x.state='unknown'
+              AND c.checks>0 AND c.check_at IS DISTINCT FROM '-infinity'::timestamptz",
+        )
+        .bind(&a.payload_ref)
+        .bind(a.attempt_id)
+        .bind(KIND)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
     }
     /// Keep the reservation continuously through the replacement. A stale
     /// observation, including one taken before the grace period, is useless.

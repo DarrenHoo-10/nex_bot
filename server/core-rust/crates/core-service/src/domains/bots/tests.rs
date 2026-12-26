@@ -138,6 +138,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Partners {
     deletes: AtomicUsize,
     probes: AtomicUsize,
+    stop_on_reserve: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
+    stop_on_delete: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
     confirmed: std::sync::atomic::AtomicBool,
     present: std::sync::atomic::AtomicBool,
     journal: Option<TestJournal>,
@@ -256,6 +258,9 @@ impl Links<PgWrite> for Partners {
         _: &'a str,
     ) -> Pending<'a, bool> {
         Box::pin(async move {
+            if let Some(stop) = self.stop_on_reserve.get() {
+                stop.cancel();
+            }
             if key == "offline" {
                 return Err(CoreError::Busy);
             }
@@ -280,6 +285,10 @@ impl Objects for Partners {
         Box::pin(async move {
             assert_ne!(key, "held");
             let n = self.deletes.fetch_add(1, Ordering::Relaxed);
+            if let Some(stop) = self.stop_on_delete.get() {
+                stop.cancel();
+                tokio::task::yield_now().await;
+            }
             Ok(if key == "unknown" {
                 Deleted::Unknown
             } else if n == 0 {
@@ -681,6 +690,66 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
     .await
 }
 #[tokio::test]
+async fn shutdown_stops_claims_during_reference_checks_but_drains_a_sent_delete() {
+    use tokio_util::sync::CancellationToken;
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let store = state.store().unwrap();
+        let tick = |stop| jobs::Run {
+            state: state.clone(),
+            context: ctx.clone(),
+            fence: fence.clone(),
+            phase: jobs::Phase::Tick,
+            stop,
+        };
+        for key in ["unknown", "one", "two"] {
+            let avatar = upload(&app).await;
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.attach_avatar_object(&avatar, key).await.unwrap();
+            tx.drop_avatar(&avatar, None).await.unwrap();
+            tx.commit().await.unwrap();
+            if key == "unknown" {
+                sweep(tick(CancellationToken::new())).await.unwrap();
+            }
+        }
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        assert_eq!(sweep(tick(stopped)).await.unwrap(), None);
+        assert_eq!(partners.probes.load(Ordering::Relaxed), 0);
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 1);
+
+        // Stop inside the last reference lookup. Roll back both the
+        // reservation and the uncommitted claim without consuming a send.
+        partners.confirmed.store(true, Ordering::Relaxed);
+        let checking = CancellationToken::new();
+        partners.stop_on_reserve.set(checking.clone()).unwrap();
+        assert_eq!(sweep(tick(checking)).await.unwrap(), None);
+        assert_eq!(partners.probes.load(Ordering::Relaxed), 1);
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 1);
+        let counts = "SELECT count(*) FILTER(WHERE state='ready' AND attempts=0),
+            count(*) FILTER(WHERE state='sent' AND receipt_ref='deleted'),
+            (SELECT count(*) FROM app.bot_object_reservations)
+            FROM app.outbox WHERE kind='bots.object.delete'";
+        let before: (i64, i64, i64) = sqlx::query_as(counts).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(before, (2, 1, 0));
+
+        // Stop after dispatch and yield before returning the receipt.
+        let sending = CancellationToken::new();
+        partners.stop_on_delete.set(sending.clone()).unwrap();
+        assert_eq!(sweep(tick(sending)).await.unwrap(), None);
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 2);
+        let after: (i64, i64, i64) = sqlx::query_as(counts).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(after, (1, 2, 0));
+        sweep(tick(CancellationToken::new())).await.unwrap();
+        let resumed: (i64, i64, i64) = sqlx::query_as(counts).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(resumed, (0, 3, 0));
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 3);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn busy_storage_receipts_retry_the_write_without_repeating_delete_or_probe() {
     isolated(|db| async move {
         let (state, ctx, fence, partners) = state(&db).await;
@@ -752,7 +821,7 @@ async fn avatar_objects_are_fenced_while_result_is_unknown() {
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         let mut claim = tx
-            .start_bot_object(partners.as_ref(), a)
+            .start_bot_object(partners.as_ref(), a, &Default::default())
             .await
             .unwrap()
             .unwrap();
@@ -1796,7 +1865,7 @@ async fn replacement_reservations_survive_a_full_tick_backoff_and_restart() {
         for _ in 0..18 {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             let attempt = tx.claim_bot_object().await.unwrap().unwrap();
-            let claim = tx.start_bot_object(partners.as_ref(), attempt).await.unwrap().unwrap();
+            let claim = tx.start_bot_object(partners.as_ref(), attempt, &Default::default()).await.unwrap().unwrap();
             tx.commit().await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             tx.finish_bot_object(&claim, Deleted::Unknown).await.unwrap();
@@ -1858,7 +1927,7 @@ async fn shared_non_execution_decision_releases_a_previously_sent_reservation() 
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         let attempt = tx.claim_bot_object().await.unwrap().unwrap();
         let claim = tx
-            .start_bot_object(partners.as_ref(), attempt)
+            .start_bot_object(partners.as_ref(), attempt, &Default::default())
             .await
             .unwrap()
             .unwrap();
