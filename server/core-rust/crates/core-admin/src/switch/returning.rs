@@ -48,7 +48,7 @@ pub struct ReturnProof {
 }
 pub trait ReturnProvider {
     /// None means that no trustworthy database snapshot is available.
-    fn seals(&mut self, _s: &State) -> Result<Option<BTreeSet<String>>> {
+    fn seals(&mut self, _s: &State) -> Result<Option<postgres::ScopedSeals>> {
         Ok(None)
     }
     /// Implementations may query read-only receipts or a protected local
@@ -415,11 +415,70 @@ pub fn reconcile(dir: &Path, s: &State, d: Domain, key: &str, mut p: ReturnProof
         Ok(())
     })
 }
-pub fn resume_domain(dir: &Path, s: &mut State, d: Domain, p: &ReturnProof) -> Result<()> {
+pub fn begin_hold_recovery(s: &mut State, mode: HoldRecovery) -> Result<()> {
+    if s.rollback_id.is_none()
+        || !s.switched
+        || s.phase != Phase::Hold
+        || !matches!(s.next, Step::RouteLegacy | Step::PrepareReturn)
+    {
+        return Err(Failure::Stale);
+    }
+    s.pending = false;
+    s.hold_recovery = Some(mode);
+    match mode {
+        HoldRecovery::OfflineRestricted => s.pg_offline = true,
+        HoldRecovery::PgVerified => s.pg_offline = false,
+    }
+    Ok(())
+}
+
+pub fn resume_domain(
+    dir: &Path,
+    s: &mut State,
+    d: Domain,
+    p: &ReturnProof,
+    seals: Option<&postgres::ScopedSeals>,
+) -> Result<()> {
     if !s.paused.contains(&d) || !p.complete {
         return Err(Failure::Ledger);
     }
     let mut db = candidate(dir, s, true)?;
+    if s.incomplete_protections.contains(&d) {
+        if !s.preserved {
+            return Err(Failure::Ledger);
+        }
+        let seals = seals.ok_or(Failure::Postgres)?;
+        let workspace = if d == Domain::Identity {
+            None
+        } else {
+            Some(s.wid)
+        };
+        let scope_wid = workspace.unwrap_or(s.edge);
+        let pending_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM cut_protection WHERE wid=? AND state='pending'",
+                [scope_wid.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|_| Failure::Ledger)?;
+        if pending_count != 0 {
+            return Err(Failure::Ledger);
+        }
+        let mut stmt = db
+            .prepare("SELECT event_id FROM cut_protection WHERE wid=? AND state='committed'")
+            .map_err(|_| Failure::Ledger)?;
+        let committed: BTreeSet<String> = stmt
+            .query_map([scope_wid.to_string()], |r| r.get(0))
+            .map_err(|_| Failure::Ledger)?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()
+            .map_err(|_| Failure::Ledger)?;
+        drop(stmt);
+        for event_id in seals.scope(workspace).keys() {
+            if !committed.contains(event_id) {
+                return Err(Failure::Ledger);
+            }
+        }
+    }
     if !apply(&mut db, s, d, p)? {
         return Err(Failure::Ledger);
     }
@@ -445,6 +504,7 @@ pub fn resume_domain(dir: &Path, s: &mut State, d: Domain, p: &ReturnProof) -> R
     }
     s.policy = Some(files::hash(&path)?);
     s.paused = next;
+    s.incomplete_protections.remove(&d);
     s.next = Step::ResumeDomain;
     Ok(())
 }
@@ -453,8 +513,9 @@ pub fn resolve_protection(
     dir: &Path,
     s: &State,
     key: &str,
-    seals: &BTreeSet<String>,
+    seals: &postgres::ScopedSeals,
 ) -> Result<bool> {
+    use rusqlite::OptionalExtension;
     if !valid_hash(key) {
         return Err(Failure::Usage);
     }
@@ -463,7 +524,26 @@ pub fn resolve_protection(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| Failure::Ledger)?;
     pin(&tx, s, false)?;
-    let committed = seals.contains(key);
+    let row_wid: Option<String> = tx
+        .query_row(
+            "SELECT wid FROM cut_protection WHERE cut_id=? AND event_id=? AND state='pending'",
+            params![s.cut_id.to_string(), key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| Failure::Ledger)?;
+    let Some(wid_str) = row_wid else {
+        tx.commit().map_err(|_| Failure::Ledger)?;
+        return Ok(false);
+    };
+    let workspace = if wid_str == s.edge.to_string() {
+        None
+    } else if wid_str == s.wid.to_string() {
+        Some(s.wid)
+    } else {
+        return Err(Failure::Stale);
+    };
+    let committed = seals.contains(workspace, key);
     let changed = tx
         .execute(
             "UPDATE cut_protection SET state=? WHERE cut_id=? AND event_id=? AND state='pending'",

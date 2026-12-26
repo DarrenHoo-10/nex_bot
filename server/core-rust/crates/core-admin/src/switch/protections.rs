@@ -195,11 +195,14 @@ pub(crate) fn replay(
     dirs: &ProtectionDirs,
     s: &mut State,
     db: &mut Connection,
-    seals: Option<&BTreeSet<String>>,
+    seals: Option<&postgres::ScopedSeals>,
     primary: bool,
 ) -> Result<()> {
     use core_domain::CoreError;
     dirs.distinct_dirs()?;
+    if matches!(s.hold_recovery, Some(HoldRecovery::PgVerified)) && seals.is_none() {
+        return Err(Failure::Postgres);
+    }
     #[cfg(unix)]
     let owners = resolve_owners(dirs)?;
     for workspace in [None, Some(s.wid)] {
@@ -213,54 +216,161 @@ pub(crate) fn replay(
             verify_dir_owner(&entry.dir, uid)?;
         }
         let path = ProtectionLog::path(&entry.dir, s.cut_id, workspace);
-        let mut file = open_readonly(&path, expected_uid)?;
-        let tail=scan(&mut file,s.cut_id,|record| {
-            let wid=workspace.unwrap_or(s.edge);
-            if record.action.edge()!=workspace.is_none() ||
-                record.wid.is_some_and(|id|id!=wid) || workspace.is_some() && record.wid.is_none() {
-                return Err(CoreError::Invalid);
-            }
-            let status=match (record.operation_id.as_ref(), seals) {
-                (None,_) => "legacy",
-                (_,None) => "pending",
-                (_,Some(set)) if set.contains(&record.event_id) => "committed",
-                _ => "aborted",
-            };
-            let tx=db.transaction().map_err(|_|CoreError::Busy)?;
-            tx.execute("INSERT INTO cut_protection VALUES(?,?,?,?,?,?,?,?)
-                ON CONFLICT(event_id) DO UPDATE SET state=excluded.state WHERE cut_protection.state='pending'",
-                params![record.event_id,s.cut_id.to_string(),wid.to_string(),record.operation_id,
-                    record.action.name(),record.object,record.version,status]).map_err(|_|CoreError::Busy)?;
-            // Replaying a failed prepare may improve pending to a definitive
-            // outcome. Never downgrade a known outcome when PG goes offline.
-            let state:String=tx.query_row("SELECT state FROM cut_protection WHERE event_id=?",
-                [&record.event_id],|r|r.get(0)).map_err(|_|CoreError::Busy)?;
-            if state=="aborted" {
-                tx.execute("DELETE FROM cut_denied WHERE event_id=?",[&record.event_id]).map_err(|_|CoreError::Busy)?;
-            } else {
-                let action=match record.action {
-                    Action::SessionReplacement=>Action::Session,
-                    Action::Deleted if state=="pending"=>Action::Isolate,
-                    other=>other,
-                };
-                if primary && action==Action::Session && state!="pending" {
-                    tx.execute("UPDATE user_sessions SET revoked_at=?1,version=version+1
-                        WHERE token_hash=?2 AND revoked_at IS NULL",params![now(),record.object])
-                        .map_err(|_|CoreError::Busy)?;
+        let wid = workspace.unwrap_or(s.edge);
+        let opened = open_readonly(&path, expected_uid);
+        let mut damaged = false;
+        let mut incomplete_tail = false;
+        match opened {
+            Ok(mut file) => {
+                let scanned = scan(&mut file, s.cut_id, |record| {
+                    if record.action.edge() != workspace.is_none()
+                        || record.wid.is_some_and(|id| id != wid)
+                        || workspace.is_some() && record.wid.is_none()
+                    {
+                        return Err(CoreError::Invalid);
+                    }
+                    let status = match (record.operation_id.as_ref(), seals) {
+                        (None, _) => "legacy",
+                        (_, None) => "pending",
+                        (_, Some(set)) if set.contains(workspace, &record.event_id) => "committed",
+                        _ => "aborted",
+                    };
+                    let tx = db.transaction().map_err(|_| CoreError::Busy)?;
+                    tx.execute(
+                        "INSERT INTO cut_protection VALUES(?,?,?,?,?,?,?,?)
+                        ON CONFLICT(event_id) DO UPDATE SET state=excluded.state WHERE cut_protection.state='pending'",
+                        params![
+                            record.event_id,
+                            s.cut_id.to_string(),
+                            wid.to_string(),
+                            record.operation_id,
+                            record.action.name(),
+                            record.object,
+                            record.version,
+                            status
+                        ],
+                    )
+                    .map_err(|_| CoreError::Busy)?;
+                    // Replaying a failed prepare may improve pending to a definitive
+                    // outcome. Never downgrade a known outcome when PG goes offline.
+                    let state: String = tx
+                        .query_row(
+                            "SELECT state FROM cut_protection WHERE event_id=?",
+                            [&record.event_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|_| CoreError::Busy)?;
+                    if state == "aborted" {
+                        tx.execute(
+                            "DELETE FROM cut_denied WHERE event_id=?",
+                            [&record.event_id],
+                        )
+                        .map_err(|_| CoreError::Busy)?;
+                    } else {
+                        let action = match record.action {
+                            Action::SessionReplacement => Action::Session,
+                            Action::Deleted if state == "pending" => Action::Isolate,
+                            other => other,
+                        };
+                        if primary && action == Action::Session && state != "pending" {
+                            tx.execute(
+                                "UPDATE user_sessions SET revoked_at=?1,version=version+1
+                                WHERE token_hash=?2 AND revoked_at IS NULL",
+                                params![now(), record.object],
+                            )
+                            .map_err(|_| CoreError::Busy)?;
+                        }
+                        tx.execute(
+                            "INSERT OR REPLACE INTO cut_denied VALUES(?,?,?,?)",
+                            params![record.event_id, action.name(), record.object, record.version],
+                        )
+                        .map_err(|_| CoreError::Busy)?;
+                    }
+                    tx.commit().map_err(|_| CoreError::Busy)
+                });
+                match scanned {
+                    Ok(Tail::Complete) => {}
+                    Ok(Tail::Incomplete(_)) => incomplete_tail = true,
+                    Err(_) if s.hold_recovery.is_some() => damaged = true,
+                    Err(_) => return Err(Failure::Ledger),
                 }
-                tx.execute("INSERT OR REPLACE INTO cut_denied VALUES(?,?,?,?)",
-                    params![record.event_id,action.name(),record.object,record.version]).map_err(|_|CoreError::Busy)?;
             }
-            tx.commit().map_err(|_|CoreError::Busy)
-        }).map_err(|_|Failure::Ledger)?;
-        if matches!(tail, Tail::Incomplete(_)) {
+            Err(Failure::Locked) => return Err(Failure::Locked),
+            Err(_) if s.hold_recovery.is_some() => damaged = true,
+            Err(_) => return Err(Failure::Ledger),
+        }
+
+        let pause_scope = |s: &mut State| {
             if workspace.is_none() {
                 s.paused.insert(Domain::Identity);
+                s.incomplete_protections.insert(Domain::Identity);
             } else {
-                s.paused
-                    .extend([Domain::Bots, Domain::Conversations, Domain::Memory]);
+                let domains = [Domain::Bots, Domain::Conversations, Domain::Memory];
+                s.paused.extend(domains);
+                s.incomplete_protections.extend(domains);
+            }
+        };
+
+        match s.hold_recovery {
+            None => {
+                if incomplete_tail {
+                    pause_scope(s);
+                }
+            }
+            Some(HoldRecovery::PgVerified) => {
+                let scope_seals = seals.ok_or(Failure::Postgres)?.scope(workspace);
+                let mut missing = false;
+                let tx = db.transaction().map_err(|_| Failure::Ledger)?;
+                for (event_id, op_id) in scope_seals {
+                    let present: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM cut_protection WHERE wid=? AND event_id=? AND state='committed')",
+                            params![wid.to_string(), event_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|_| Failure::Ledger)?;
+                    if !present {
+                        missing = true;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO cut_protection VALUES(?,?,?,?,?,?,?,?)",
+                            params![
+                                event_id,
+                                s.cut_id.to_string(),
+                                wid.to_string(),
+                                Some(op_id.as_str()),
+                                "unknown_pg_seal",
+                                op_id,
+                                0i64,
+                                "pending"
+                            ],
+                        )
+                        .map_err(|_| Failure::Ledger)?;
+                    }
+                }
+                tx.commit().map_err(|_| Failure::Ledger)?;
+                if missing {
+                    pause_scope(s);
+                    if workspace.is_none() {
+                        s.revoke_all_sessions = true;
+                    }
+                }
+            }
+            Some(HoldRecovery::OfflineRestricted) => {
+                if damaged || incomplete_tail {
+                    pause_scope(s);
+                    if workspace.is_none() {
+                        s.revoke_all_sessions = true;
+                    }
+                }
             }
         }
+    }
+    if primary && s.revoke_all_sessions {
+        db.execute(
+            "UPDATE user_sessions SET revoked_at=?1,version=version+1 WHERE revoked_at IS NULL",
+            params![now()],
+        )
+        .map_err(|_| Failure::Ledger)?;
     }
     Ok(())
 }

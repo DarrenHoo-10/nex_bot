@@ -269,8 +269,8 @@ fn terminate(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 pub(super) fn optional_seals(
-    result: Result<BTreeSet<String>>,
-) -> Result<Option<BTreeSet<String>>> {
+    result: Result<postgres::ScopedSeals>,
+) -> Result<Option<postgres::ScopedSeals>> {
     match result {
         Ok(ids) => Ok(Some(ids)),
         // Only genuine database connectivity/availability failures degrade to offline.
@@ -280,7 +280,7 @@ pub(super) fn optional_seals(
     }
 }
 impl ReturnProvider for Local<'_> {
-    fn seals(&mut self, s: &State) -> Result<Option<BTreeSet<String>>> {
+    fn seals(&mut self, s: &State) -> Result<Option<postgres::ScopedSeals>> {
         if s.pg_offline && !s.preserved {
             return Ok(None);
         }

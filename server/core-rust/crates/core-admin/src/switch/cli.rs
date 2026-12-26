@@ -17,6 +17,8 @@ enum Action {
     Pending,
     Reconcile,
     ResumeDomain,
+    ExportDrill,
+    RecoverHold,
 }
 use Action::*;
 
@@ -78,6 +80,14 @@ pub const COMMANDS: &[crate::Command] = &[
     crate::Command {
         name: "switch-preserve",
         run: |args| invoke(Preserve, args),
+    },
+    crate::Command {
+        name: "switch-export-drill",
+        run: |args| invoke(ExportDrill, args),
+    },
+    crate::Command {
+        name: "switch-recover-hold",
+        run: |args| invoke(RecoverHold, args),
     },
 ];
 
@@ -141,7 +151,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         || extra.len()
             != match action {
                 Reconcile => 2,
-                ResumeDomain => 1,
+                ResumeDomain | ExportDrill | RecoverHold => 1,
                 _ => 0,
             }
     {
@@ -169,9 +179,38 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         );
         return Ok(0);
     }
-    if matches!(action, Status | Pending) {
+    if matches!(action, Status | Pending | ExportDrill) {
         let s = Journal::read(&root)?;
         site.bind(&s)?;
+        if action == ExportDrill {
+            let out = PathBuf::from(&extra[0]);
+            if !out.is_absolute() {
+                return Err(Failure::Usage);
+            }
+            let accounts: BTreeSet<Uuid> = site.inventory.accounts.keys().copied().collect();
+            let report = DrillReport::export(
+                &root,
+                &site.release,
+                &site.supervisor_sha256,
+                &accounts,
+                site.wid,
+                site.edge,
+                &site.fingerprint()?,
+            )?;
+            files::save(&out, &report)?;
+            println!(
+                "{}",
+                json!({
+                    "id": report.id,
+                    "offline": report.offline,
+                    "result": report.result,
+                    "report_hash": files::hash(&out)?,
+                    "journal_tip": report.journal_tip,
+                    "completed_ms": report.completed_ms
+                })
+            );
+            return Ok(0);
+        }
         if action == Pending {
             println!(
                 "{}",
@@ -185,7 +224,24 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     let (mut journal, mut s) = Journal::resume(&root)?;
     site.bind(&s)?;
     match action {
-        Init | Status | Pending => return Err(Failure::Usage),
+        Init | Status | Pending | ExportDrill => return Err(Failure::Usage),
+        RecoverHold => {
+            let mode = match extra[0].to_str() {
+                Some("pg") => HoldRecovery::PgVerified,
+                Some("offline") => HoldRecovery::OfflineRestricted,
+                _ => return Err(Failure::Usage),
+            };
+            if mode == HoldRecovery::PgVerified {
+                host.switch_pg(&s, false)?;
+                let mut probe_state = s.clone();
+                probe_state.pg_offline = false;
+                if host.seals(&probe_state)?.is_none() {
+                    return Err(Failure::Postgres);
+                }
+            }
+            returning::begin_hold_recovery(&mut s, mode)?;
+            journal.append(&s)?;
+        }
         Reconcile | ResumeDomain => {
             if s.exit() == 20
                 || !s.switched
@@ -215,8 +271,13 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
                 return Ok(s.exit());
             }
             let d = domain()?;
+            let seals = if s.incomplete_protections.contains(&d) {
+                host.seals(&s)?
+            } else {
+                None
+            };
             let proof = host.fresh_return(&s, d)?;
-            returning::resume_domain(&dir, &mut s, d, &proof)?;
+            returning::resume_domain(&dir, &mut s, d, &proof, seals.as_ref())?;
             journal.append(&s)?;
         }
         Next => {
@@ -308,6 +369,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         root: &root,
         protection: &site.protection,
         inventory: &site.inventory,
+        supervisor_sha256: &site.supervisor_sha256,
         public_timeout_ms: site.public_timeout_ms,
     };
     let mut result = drive(&mut journal, &mut s, &mut driver);

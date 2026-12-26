@@ -159,7 +159,12 @@ pub struct Evidence {
     pub audit: Option<Audit>,
 }
 impl Evidence {
-    pub fn verify(&self, s: &State, others: &BTreeSet<Uuid>) -> Result<()> {
+    pub fn verify(
+        &self,
+        s: &State,
+        supervisor_sha256: &str,
+        others: &BTreeSet<Uuid>,
+    ) -> Result<()> {
         if self.cut_id != s.cut_id
             || self.epoch != s.epoch()
             || self.release != s.release
@@ -179,7 +184,7 @@ impl Evidence {
             self.audit
                 .as_ref()
                 .ok_or(Failure::Drill)?
-                .verify(s, others)?;
+                .verify(s, supervisor_sha256, others)?;
         }
         if matches!(
             s.next,
@@ -332,6 +337,9 @@ impl Evidence {
         if !has(required) {
             return Err(Failure::SingleWriter);
         }
+        if s.next == RouteLegacy && self.paused != s.paused {
+            return Err(Failure::Ledger);
+        }
         if matches!(
             s.next,
             StartSafe | RouteNode | CheckNode | ResumeNode | ResumeDomain | Preserve
@@ -391,21 +399,23 @@ pub struct Drill {
     pub paused: BTreeSet<Domain>,
     pub replays: u64,
     pub release: String,
+    pub supervisor_sha256: String,
     pub config_digest: String,
     pub pg_system_id: i64,
     pub completed_ms: i64,
     pub report_hash: String,
 }
 impl Drill {
-    pub fn check(&self, s: &State, others: &BTreeSet<Uuid>) -> Result<()> {
+    pub fn check(&self, s: &State, supervisor_sha256: &str, others: &BTreeSet<Uuid>) -> Result<()> {
         if self.id.is_nil()
             || [s.cut_id, s.wid, s.edge].contains(&self.id)
             || others.contains(&self.id)
             || self.wid != s.wid
             || self.edge != s.edge
             || self.release != s.release
-            || s.config_digest.as_ref() != Some(&self.config_digest)
-            || s.pg_system_id != Some(self.pg_system_id)
+            || self.supervisor_sha256 != supervisor_sha256
+            || !valid_hash(&self.supervisor_sha256)
+            || !valid_hash(&self.config_digest)
             || self.pg_system_id == 0
             || !(0..=86_400_000).contains(&now().saturating_sub(self.completed_ms))
             || !valid_hash(&self.report_hash)
@@ -426,6 +436,167 @@ impl Drill {
         Ok(())
     }
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrillReport {
+    pub id: Uuid,
+    pub wid: Uuid,
+    pub edge: Uuid,
+    pub accounts: BTreeSet<Uuid>,
+    pub release: String,
+    pub supervisor_sha256: String,
+    pub config_digest: String,
+    pub pg_system_id: i64,
+    pub offline: bool,
+    pub result: u8,
+    pub paused: BTreeSet<Domain>,
+    pub started_ms: i64,
+    pub completed_ms: i64,
+    pub journal_tip: String,
+    pub journal: Vec<journal::ChainRow>,
+}
+
+const REQUIRED_ROLLBACK_STEPS: &[Step] = &[
+    Step::Hold,
+    Step::StopRust,
+    Step::Freeze,
+    Step::RouteLegacy,
+    Step::Restore,
+    Step::PrepareReturn,
+    Step::StartSafe,
+    Step::RouteNode,
+    Step::CheckNode,
+    Step::ResumeNode,
+    Step::Preserve,
+];
+
+fn verify_rollback_progression(states: &[State]) -> Result<()> {
+    let mut needed = REQUIRED_ROLLBACK_STEPS.iter().peekable();
+    for st in states {
+        if needed.peek().is_some_and(|&&step| st.next == step && st.pending) {
+            needed.next();
+        }
+    }
+    if needed.peek().is_some() {
+        return Err(Failure::Drill);
+    }
+    Ok(())
+}
+
+impl DrillReport {
+    pub fn export(
+        drill_root: &Path,
+        release: &str,
+        supervisor_sha256: &str,
+        accounts: &BTreeSet<Uuid>,
+        wid: Uuid,
+        edge: Uuid,
+        expected_config_digest: &str,
+    ) -> Result<Self> {
+        let (state, tip, rows) = Journal::export_chain(drill_root)?;
+        let (_, states) = journal::verify_chain(&rows, &tip)?;
+        verify_rollback_progression(&states)?;
+        let pg_system_id = state.pg_system_id.filter(|&id| id != 0).ok_or(Failure::Drill)?;
+        if state.wid != wid
+            || state.edge != edge
+            || state.release != release
+            || !valid_hash(supervisor_sha256)
+            || state.config_digest.as_deref() != Some(expected_config_digest)
+            || !valid_hash(expected_config_digest)
+            || accounts.is_empty()
+            || !state.switched
+            || state.rollback_id.is_none()
+            || state.pending
+            || state.next != Step::Complete
+            || !matches!(state.phase, Phase::NodeActive | Phase::NodeSafe)
+            || [
+                Domain::Identity,
+                Domain::Conversations,
+                Domain::Teams,
+                Domain::Runtime,
+                Domain::Devices,
+            ]
+            .iter()
+            .any(|d| state.paused.contains(d))
+        {
+            return Err(Failure::Drill);
+        }
+        let completed_ms = now();
+        if state.started > completed_ms || completed_ms.saturating_sub(state.started) > 86_400_000 {
+            return Err(Failure::Drill);
+        }
+        Ok(Self {
+            id: state.cut_id,
+            wid: state.wid,
+            edge: state.edge,
+            accounts: accounts.clone(),
+            release: state.release.clone(),
+            supervisor_sha256: supervisor_sha256.to_owned(),
+            config_digest: expected_config_digest.to_owned(),
+            pg_system_id,
+            offline: state.pg_offline,
+            result: state.exit(),
+            paused: state.paused.clone(),
+            started_ms: state.started,
+            completed_ms,
+            journal_tip: tip,
+            journal: rows,
+        })
+    }
+
+    pub fn verify(
+        &self,
+        drill: &Drill,
+        s: &State,
+        supervisor_sha256: &str,
+        others: &BTreeSet<Uuid>,
+    ) -> Result<()> {
+        if self.id != drill.id
+            || self.wid != s.wid
+            || self.edge != s.edge
+            || &self.accounts != others
+            || self.release != s.release
+            || self.supervisor_sha256 != supervisor_sha256
+            || self.supervisor_sha256 != drill.supervisor_sha256
+            || !valid_hash(&self.config_digest)
+            || self.config_digest != drill.config_digest
+            || self.pg_system_id == 0
+            || self.pg_system_id != drill.pg_system_id
+            || self.offline != drill.offline
+            || self.result != drill.result
+            || self.paused != drill.paused
+            || self.started_ms > self.completed_ms
+            || self.completed_ms != drill.completed_ms
+            || !(0..=86_400_000).contains(&now().saturating_sub(self.completed_ms))
+            || self.completed_ms.saturating_sub(self.started_ms) > 86_400_000
+        {
+            return Err(Failure::Drill);
+        }
+        let (final_state, states) =
+            journal::verify_chain(&self.journal, &self.journal_tip).map_err(|_| Failure::Drill)?;
+        verify_rollback_progression(&states)?;
+        if final_state.cut_id != self.id
+            || final_state.rollback_id.is_none()
+            || !final_state.switched
+            || final_state.pending
+            || final_state.next != Step::Complete
+            || final_state.pg_offline != self.offline
+            || final_state.wid != self.wid
+            || final_state.edge != self.edge
+            || final_state.release != self.release
+            || final_state.config_digest.as_deref() != Some(self.config_digest.as_str())
+            || final_state.pg_system_id != Some(self.pg_system_id)
+            || final_state.exit() != self.result
+            || final_state.paused != self.paused
+            || final_state.started != self.started_ms
+            || !matches!(final_state.phase, Phase::NodeActive | Phase::NodeSafe)
+        {
+            return Err(Failure::Drill);
+        }
+        Ok(())
+    }
+}
 impl Audit {
     pub fn inventory(&self) -> Result<String> {
         let assets: BTreeSet<_> = self.resources.iter().map(|r| (r.class, &r.key)).collect();
@@ -433,7 +604,12 @@ impl Audit {
             &serde_json::to_vec(&assets).map_err(|_| Failure::Isolation)?,
         ))
     }
-    fn verify(&self, s: &State, others: &BTreeSet<Uuid>) -> Result<()> {
+    fn verify(
+        &self,
+        s: &State,
+        supervisor_sha256: &str,
+        others: &BTreeSet<Uuid>,
+    ) -> Result<()> {
         if Some(&self.backup_hash) != s.backup_hash.as_ref()
             || Some(&self.pg_hash) != s.before_pg.as_ref()
             || self.restored_files == 0
@@ -487,8 +663,8 @@ impl Audit {
         if a.id == b.id || a.offline == b.offline || a.report_hash == b.report_hash {
             return Err(Failure::Drill);
         }
-        a.check(s, others)?;
-        b.check(s, others)?;
+        a.check(s, supervisor_sha256, others)?;
+        b.check(s, supervisor_sha256, others)?;
         Ok(())
     }
 }

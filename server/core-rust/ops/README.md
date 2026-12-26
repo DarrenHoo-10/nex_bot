@@ -44,7 +44,7 @@ read -r key
 "$sw" reconcile --scope first-cut teams "$key"
 ```
 
-确认登录撤销和隔离清单完整，核对聊天历史及旧消息收据，确认协作无未决派发或重复启动。仅对 paused 仍列出的域逐项执行下列命令。每一步重新核对 pending。出现未核实或冲突对象时保留该对象的限制。只读查询继续执行身份和隐私校验。全部解除后应看到 NODE_ACTIVE、traffic=node、退出码 0。
+确认登录撤销和隔离清单完整，核对聊天历史及旧消息收据，确认协作无未决派发或重复启动。若某域因保护日志尾帧不完整而暂停（`incomplete_protections`），必须先在 PG 恢复后执行 `preserve` 并结清对应 `protection` 待核对项，再执行 `resume-domain`（控制器会从冻结 PG 复核全部已封存保护记录，PG 离线或存在未入账封条时拒绝解封）。仅对 paused 仍列出的域逐项执行下列命令。每一步重新核对 pending。出现未核实或冲突对象时保留该对象的限制。只读查询继续执行身份和隐私校验。全部解除后应看到 NODE_ACTIVE、traffic=node、退出码 0。
 
 ```sh
 "$sw" resume-domain --scope first-cut identity
@@ -53,6 +53,33 @@ read -r key
 "$sw" pending --scope first-cut
 "$sw" resume-domain --scope first-cut teams
 "$sw" status --scope first-cut
+```
+
+## HOLD 状态受控脱困出口
+
+当切回因保护日志缺失或中间损坏停在 `phase=HOLD`、`next_step=route_legacy`（返回码 20）时，普通 `rollback` 会持续保持封锁。严禁手改旧库或跳过保护日志。值班人员按 PG 当前是否可达，仅可二选一执行：
+
+1. **PG 可达（数据库可用）**：确认 PG 已可连接后执行，控制器会原子冻结 PG、以冻结态 `control.protection_commit` 与 `app.protection_commit` 核对本地日志有效前缀；若全部已封存保护记录均在前缀中，直接安全推进切回；若有已封存记录因损坏丢失，则将缺失 `operation_id` 记入 `cut_protection(pending)`、撤销全部旧会话（如涉及身份日志）并保持所涉域暂停（`NODE_SAFE`，返回码 10），待逐条核对后解封。
+
+```sh
+"$sw" recover-hold --scope first-cut pg
+"$sw" status --scope first-cut
+"$sw" pending --scope first-cut
+```
+
+2. **PG 不可达（数据库离线）**：确认短期无法恢复 PG 且必须先恢复旧区 12 账号与主区受限服务时执行。控制器保留有效前缀、将受损身份日志对应全部旧会话置为撤销、强制暂停所涉域（身份日志暂停 `identity`；工作区日志暂停 `bots`、`conversations`、`memory`）并写入 `incomplete_protections`，以 `NODE_SAFE`（返回码 10）恢复服务；PG 恢复后须依次执行 `preserve`、`reconcile protection` 与 `resume-domain`。
+
+```sh
+"$sw" recover-hold --scope first-cut offline
+"$sw" status --scope first-cut
+```
+
+## 隔离演练报告导出
+
+正式切换前，在独立 PG 集群与独立演练目录中完成一次在线切回演练和一次离线切回演练，使用 `export-drill` 从演练目录导出带 `handoff.db` 完整哈希链的报告，复制到生产 `control/drills/<cut_id>.json`（权限 0600，root 持有）。生产门槛核对发行版本 `release`、控制程序摘要 `supervisor_sha256`、主区/公共区及 12 个旧账号清单、24 小时时效与完整回退操作链，不要求演练 PG `system_identifier` 或目录路径与生产一致。
+
+```sh
+/Users/Shared/nexbot-local/ops/core-admin switch-export-drill --scope first-cut --root /path/to/drill/control /Users/Shared/nexbot-local/control/drills/<drill_id>.json
 ```
 
 ## 安装与保护

@@ -2,6 +2,14 @@ use super::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fs::{File, OpenOptions};
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChainRow {
+    pub n: i64,
+    pub body: String,
+    pub checksum: String,
+}
+
 pub struct Journal {
     db: Connection,
     _lock: File,
@@ -25,13 +33,36 @@ fn open(path: &Path, write: bool) -> Result<Connection> {
     db.execute_batch(settings).map_err(|_| Failure::Journal)?;
     Ok(db)
 }
-fn load(db: &Connection) -> Result<(State, String)> {
+pub(crate) fn verify_chain(rows: &[ChainRow], expected_tip: &str) -> Result<(State, Vec<State>)> {
+    if rows.is_empty() {
+        return Err(Failure::Journal);
+    }
+    let mut tip = START.to_owned();
+    let mut states = Vec::with_capacity(rows.len());
+    let mut expected = 1i64;
+    for row in rows {
+        if row.n != expected || digest(format!("{tip}\n{}", row.body).as_bytes()) != row.checksum {
+            return Err(Failure::Journal);
+        }
+        let parsed: State = serde_json::from_str(&row.body).map_err(|_| Failure::Journal)?;
+        states.push(parsed);
+        tip = row.checksum.clone();
+        expected += 1;
+    }
+    if tip != expected_tip {
+        return Err(Failure::Journal);
+    }
+    let final_state = states.last().cloned().ok_or(Failure::Journal)?;
+    Ok((final_state, states))
+}
+fn load_chain(db: &Connection) -> Result<(State, String, Vec<ChainRow>)> {
     let mut stmt = db
         .prepare("SELECT n,body,checksum FROM changes ORDER BY n")
         .map_err(|_| Failure::Journal)?;
     let mut rows = stmt.query([]).map_err(|_| Failure::Journal)?;
     let mut tip = START.to_owned();
     let mut state = None;
+    let mut chain = Vec::new();
     let mut expected = 1i64;
     while let Some(row) = rows.next().map_err(|_| Failure::Journal)? {
         let n: i64 = row.get(0).map_err(|_| Failure::Journal)?;
@@ -41,10 +72,19 @@ fn load(db: &Connection) -> Result<(State, String)> {
             return Err(Failure::Journal);
         }
         state = Some(serde_json::from_str(&body).map_err(|_| Failure::Journal)?);
+        chain.push(ChainRow {
+            n,
+            body,
+            checksum: hash.clone(),
+        });
         tip = hash;
         expected += 1;
     }
-    Ok((state.ok_or(Failure::Journal)?, tip))
+    Ok((state.ok_or(Failure::Journal)?, tip, chain))
+}
+fn load(db: &Connection) -> Result<(State, String)> {
+    let (state, tip, _) = load_chain(db)?;
+    Ok((state, tip))
 }
 impl Journal {
     fn locked(root: &Path, create: bool) -> Result<Self> {
@@ -88,6 +128,10 @@ impl Journal {
     pub fn read(root: &Path) -> Result<State> {
         files::private(&root.join("handoff.db"), false)?;
         load(&open(&root.join("handoff.db"), false)?).map(|p| p.0)
+    }
+    pub fn export_chain(root: &Path) -> Result<(State, String, Vec<ChainRow>)> {
+        files::private(&root.join("handoff.db"), false)?;
+        load_chain(&open(&root.join("handoff.db"), false)?)
     }
     pub fn resume(root: &Path) -> Result<(Self, State)> {
         let mut j = Self::locked(root, false)?;

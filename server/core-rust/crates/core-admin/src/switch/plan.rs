@@ -87,6 +87,13 @@ impl Step {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldRecovery {
+    PgVerified,
+    OfflineRestricted,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -126,6 +133,12 @@ pub struct State {
     pub primary: Option<String>,
     pub public: Option<String>,
     pub paused: BTreeSet<Domain>,
+    #[serde(default)]
+    pub incomplete_protections: BTreeSet<Domain>,
+    #[serde(default)]
+    pub hold_recovery: Option<HoldRecovery>,
+    #[serde(default)]
+    pub revoke_all_sessions: bool,
     pub boot: Uuid,
 }
 #[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
@@ -232,6 +245,9 @@ impl State {
             primary: None,
             public: None,
             paused: BTreeSet::new(),
+            incomplete_protections: BTreeSet::new(),
+            hold_recovery: None,
+            revoke_all_sessions: false,
             boot: Uuid::new_v4(),
         })
     }

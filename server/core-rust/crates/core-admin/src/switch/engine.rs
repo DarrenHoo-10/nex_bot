@@ -20,6 +20,7 @@ pub struct Engine<'a, T> {
     pub root: &'a Path,
     pub protection: &'a ProtectionDirs,
     pub inventory: &'a backup::Inventory,
+    pub supervisor_sha256: &'a str,
     pub public_timeout_ms: i64,
 }
 impl<T: Platform> Engine<'_, T> {
@@ -80,7 +81,8 @@ impl<T: Platform> Engine<'_, T> {
             Uuid::new_v4()
         ));
         files::save(&path, &proof)?;
-        proof.verify(s, &self.inventory.accounts.keys().copied().collect())?;
+        let others: BTreeSet<Uuid> = self.inventory.accounts.keys().copied().collect();
+        proof.verify(s, self.supervisor_sha256, &others)?;
         if matches!(s.next, Preflight | Verify | Ready | Activate) {
             let audit = proof.audit.as_ref().ok_or(Failure::Drill)?;
             for drill in &audit.drills {
@@ -88,24 +90,8 @@ impl<T: Platform> Engine<'_, T> {
                 if files::hash(&path)? != drill.report_hash {
                     return Err(Failure::Drill);
                 }
-                let report: State = files::json(&path)?;
-                if report.cut_id != drill.id
-                    || report.rollback_id.is_none()
-                    || !report.switched
-                    || report.pg_offline != drill.offline
-                    || report.wid != s.wid
-                    || report.edge != s.edge
-                    || report.pg_system_id != s.pg_system_id
-                    || report.release != s.release
-                    || report.config_digest != s.config_digest
-                    || report.exit() != drill.result
-                    || report.paused != drill.paused
-                    || report.started > drill.completed_ms
-                    || drill.completed_ms.saturating_sub(report.started) > 86_400_000
-                    || !matches!(report.phase, Phase::NodeActive | Phase::NodeSafe)
-                {
-                    return Err(Failure::Drill);
-                }
+                let report: DrillReport = files::json(&path).map_err(|_| Failure::Drill)?;
+                report.verify(drill, s, self.supervisor_sha256, &others)?;
             }
         }
         Ok(proof)

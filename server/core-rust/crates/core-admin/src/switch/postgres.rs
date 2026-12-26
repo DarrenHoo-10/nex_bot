@@ -91,7 +91,26 @@ pub async fn status(pool: &PgPool, s: &State) -> Result<DbStatus> {
         unknown,
     })
 }
-pub async fn seals(pool: &PgPool, s: &State) -> Result<BTreeSet<String>> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopedSeals {
+    /// Sealed event_id -> operation_id from control.protection_commit (edge scope).
+    pub edge: std::collections::BTreeMap<String, String>,
+    /// Sealed event_id -> operation_id from app.protection_commit (workspace scope).
+    pub workspace: std::collections::BTreeMap<String, String>,
+}
+impl ScopedSeals {
+    pub fn scope(&self, workspace: Option<Uuid>) -> &std::collections::BTreeMap<String, String> {
+        if workspace.is_none() {
+            &self.edge
+        } else {
+            &self.workspace
+        }
+    }
+    pub fn contains(&self, workspace: Option<Uuid>, event_id: &str) -> bool {
+        self.scope(workspace).contains_key(event_id)
+    }
+}
+pub async fn seals(pool: &PgPool, s: &State) -> Result<ScopedSeals> {
     let mut tx = pool.begin().await.map_err(pg)?;
     sqlx::query("SET LOCAL row_security=off")
         .execute(&mut *tx)
@@ -122,18 +141,27 @@ pub async fn seals(pool: &PgPool, s: &State) -> Result<BTreeSet<String>> {
     if count != 2 {
         return Err(Failure::Stale);
     }
-    let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT event_id FROM control.protection_commit WHERE wid=$1 AND cut_id=$3 AND sealed
-       UNION ALL SELECT event_id FROM app.protection_commit WHERE wid=$2 AND cut_id=$3 AND sealed",
+    let edge_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT event_id, operation_id FROM control.protection_commit WHERE wid=$1 AND cut_id=$2 AND sealed",
     )
     .bind(s.edge)
+    .bind(s.cut_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(pg)?;
+    let work_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT event_id, operation_id FROM app.protection_commit WHERE wid=$1 AND cut_id=$2 AND sealed",
+    )
     .bind(s.wid)
     .bind(s.cut_id)
     .fetch_all(&mut *tx)
     .await
     .map_err(pg)?;
     tx.commit().await.map_err(pg)?;
-    Ok(ids.into_iter().collect())
+    Ok(ScopedSeals {
+        edge: edge_rows.into_iter().collect(),
+        workspace: work_rows.into_iter().collect(),
+    })
 }
 pub(super) fn pg(error: sqlx::Error) -> Failure {
     match error {

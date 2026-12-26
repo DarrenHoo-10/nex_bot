@@ -270,7 +270,8 @@ async fn controller_role_requires_bypassrls_and_permission_error_is_never_offlin
         assert_eq!(r_status_before.err(), Some(Failure::InvalidConfig));
 
         let seals = r_seals_after.unwrap();
-        assert_eq!(seals, BTreeSet::from([edge_ev, work_ev]));
+        assert_eq!(seals.edge.get(&edge_ev).map(String::as_str), Some("op-e"));
+        assert_eq!(seals.workspace.get(&work_ev).map(String::as_str), Some("op-w"));
         let view = r_status_after.unwrap();
         assert_eq!(view.writers.len(), 2);
         assert!(view.writers.iter().all(|row| row.1 == "FROZEN"));
