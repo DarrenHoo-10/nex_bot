@@ -1,4 +1,34 @@
-//! D03 · sync_push (group 4).
+use crate::http::{ApiError, AppState, LegacyJson, Required, Route, Timeout, legacy};
+use axum::{extract::State, http::Uri, response::Response, routing::post};
+use core_domain::{
+    CoreError,
+    access::{WorkspaceContext, WriteFence},
+};
+use core_store::{Store, WriteTx};
+use core_wire::{domains::sync_push::Binding, public::LegacyResponse};
 
-pub const ROUTES: &[crate::http::Route] = &[];
-pub const INTERNAL_ROUTES: &[crate::http::Route] = &[];
+pub const ROUTES: &[Route] = &[];
+pub const INTERNAL_ROUTES: &[Route] = &[
+    Route::new("/internal/push/bind", Timeout::Normal, || post(binding)),
+    Route::new("/internal/push/check", Timeout::Normal, || post(binding)),
+];
+async fn binding(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    uri: Uri,
+    input: LegacyJson<Binding>,
+) -> Result<Response, ApiError> {
+    let b = input.value;
+    // D02 derives this capability from the signed sending workspace, never the body.
+    if !ctx.capabilities().contains(&format!("push:{}", b.target)) {
+        return Err(CoreError::Forbidden.into());
+    }
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    let current = tx.push_binding(&b, uri.path().ends_with("/bind")).await?;
+    tx.commit().await?;
+    Ok(legacy(LegacyResponse {
+        status: 200,
+        body: serde_json::json!({"current":current}),
+    }))
+}

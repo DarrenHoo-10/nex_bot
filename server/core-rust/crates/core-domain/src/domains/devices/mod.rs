@@ -1,1 +1,199 @@
-//! D04 · devices (group 4).
+mod protocol;
+use crate::{access::WorkspaceContext, domains::sync_push::Pending, ports::Call};
+pub use protocol::*;
+use serde_json::Value;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Owner {
+    pub workspace: String,
+    pub user: String,
+    pub core: String,
+    pub public_core: String,
+    pub nex_user: Option<String>,
+    pub host: Option<String>,
+}
+#[derive(Default)]
+pub struct Login {
+    pub client: Option<String>,
+    pub machine: Option<String>,
+    pub platform: Option<String>,
+    pub local_node: bool,
+    /// Active client session ids and their installation hashes from D02.
+    pub sessions: Vec<(String, Option<String>)>,
+}
+pub struct Link {
+    pub device: String,
+    pub credential: String,
+    pub generation: i64,
+    pub socket: Uuid,
+    pub phone: bool,
+    pub session: Option<String>,
+}
+pub struct Operation {
+    pub id: String,
+    pub device: String,
+    pub task: String,
+    pub bot: String,
+    pub conversation: String,
+    pub tool: String,
+    pub envelope: String,
+    pub digest: String,
+    pub policy: i64,
+    pub args: Value,
+    pub phone_allowed: bool,
+    pub running: bool,
+    pub secret: Option<Value>,
+}
+impl Operation {
+    pub fn operation(&self) -> Option<&str> {
+        if self.tool == "device.info" {
+            Some("info")
+        } else {
+            self.args["operation"].as_str()
+        }
+    }
+    pub fn read_only(&self) -> bool {
+        match self.tool.as_str() {
+            "device.info" | "device.list" | "device.read" => true,
+            "device.phone" => matches!(
+                self.operation(),
+                Some("list_apps" | "get_state" | "screenshot")
+            ),
+            "device.computer" => matches!(
+                self.operation(),
+                Some(
+                    "tools"
+                        | "check_permissions"
+                        | "list_apps"
+                        | "list_windows"
+                        | "get_window_state"
+                        | "get_desktop_state"
+                        | "get_screen_size"
+                        | "get_cursor_position"
+                        | "zoom"
+                        | "verify_state"
+                        | "clipboard_read"
+                )
+            ),
+            _ => false,
+        }
+    }
+}
+pub struct ReceiptProof<'a> {
+    pub id: &'a str,
+    pub device: &'a str,
+    pub digest: &'a str,
+    pub wire_hash: &'a str,
+    pub failed: bool,
+}
+/// D08 supplies verified tool facts and performs tool/task transitions in
+/// the same write. Results from devices always pass D16 before storage.
+pub trait Runtime<W>: Send + Sync {
+    fn task_label<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, String>;
+    fn prepare<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, Operation>;
+    fn masked<'a>(&'a self, tx: &'a mut W, id: &'a str, result: Value) -> Pending<'a, Value>;
+    fn settle<'a>(
+        &'a self,
+        tx: &'a mut W,
+        proof: &'a ReceiptProof<'a>,
+        masked: &'a Value,
+    ) -> Pending<'a, bool>;
+    fn unknown<'a>(&'a self, tx: &'a mut W, ids: &'a [String]) -> Pending<'a, ()>;
+    fn retired<'a>(&'a self, tx: &'a mut W, proof: &'a ReceiptProof<'a>) -> Pending<'a, bool>;
+}
+/// D02 enforces session/Origin and authenticates local host access before
+/// returning facts. No peer-supplied forwarding header conveys a local grant.
+pub trait Identity: Send + Sync {
+    fn owner<'a>(&'a self, ctx: &'a WorkspaceContext, call: &'a Call) -> Pending<'a, Login>;
+    fn phone_active<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        session: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, bool>;
+}
+pub struct Preview {
+    pub device: Option<String>,
+    pub name: Option<String>,
+    pub platform: Option<String>,
+    pub calls: Vec<String>,
+    pub steps: Vec<Value>,
+    pub ended: Option<&'static str>,
+}
+pub trait Views<R>: Send + Sync {
+    fn preview<'a>(&'a self, read: &'a mut R, task: &'a str) -> Pending<'a, Preview>;
+    fn hold<'a>(
+        &'a self,
+        read: &'a mut R,
+        device: &'a str,
+        lease: Option<&'a str>,
+        start: f64,
+        seq: f64,
+    ) -> Pending<'a, Value>;
+    fn wakeable<'a>(&'a self, read: &'a mut R, device: &'a str) -> Pending<'a, bool>;
+}
+pub struct Release {
+    pub version: String,
+    pub available: bool,
+    pub notes: Option<String>,
+    pub published: Option<Value>,
+}
+pub trait Updates: Send + Sync {
+    fn offer<'a>(
+        &'a self,
+        platform: &'a str,
+        version: &'a str,
+        force: bool,
+        call: &'a Call,
+    ) -> Pending<'a, Option<Release>>;
+}
+pub enum Auxiliary {
+    Wake {
+        device: String,
+        wait_ms: u64,
+    },
+    Rename {
+        session: Option<String>,
+        machine: Option<String>,
+        name: String,
+    },
+    Revoke {
+        session: String,
+    },
+    Node {
+        reconcile: bool,
+        input: Value,
+    },
+    Bootstrap {
+        device: String,
+    },
+    Paired {
+        device: String,
+        digest: String,
+    },
+    Revoked {
+        device: String,
+    },
+}
+pub trait AuxiliaryPort: Send + Sync {
+    fn perform<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        key: &'a str,
+        op: Auxiliary,
+        call: &'a Call,
+    ) -> Pending<'a, Value>;
+}
+pub trait Cli: Send + Sync {
+    fn online(&self, device: &str, socket: Uuid, capability: Option<&Value>, round: Option<Uuid>);
+    fn message(
+        &self,
+        device: &str,
+        socket: Uuid,
+        text: Option<Value>,
+        binary: Option<&[u8]>,
+    ) -> crate::Result<()>;
+    fn offline(&self, device: &str, socket: Uuid);
+    fn synced(&self, device: &str, round: Uuid);
+}
