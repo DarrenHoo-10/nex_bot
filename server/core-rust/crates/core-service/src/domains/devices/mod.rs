@@ -1,6 +1,7 @@
 mod dcp;
 mod preview;
 mod upgrade;
+mod wake;
 use crate::http::{
     self, ApiError, AppState, LegacyJson, LegacyQuery, Required, Route, StreamContext, Timeout,
     jobs, legacy,
@@ -101,6 +102,7 @@ pub struct Ports {
     pub identity: Arc<dyn Identity>,
     pub runtime: Arc<dyn Runtime<PgWrite>>,
     pub views: Arc<dyn Views<PgRead>>,
+    pub wake: Arc<dyn WakePort<PgRead>>,
     pub auxiliary: Arc<dyn AuxiliaryPort>,
     pub updates: Arc<dyn Updates>,
     pub cli: Option<Arc<dyn Cli>>,
@@ -110,6 +112,7 @@ pub struct Gateway {
     pub ports: Ports,
     links: Mutex<HashMap<String, Arc<Connection>>>,
     online: watch::Sender<u64>,
+    waking: wake::Flights,
     preview: preview::Hub,
 }
 struct Connection {
@@ -128,6 +131,7 @@ struct Live {
     synced: bool,
     preview: bool,
     cli: bool,
+    phone_supported: bool,
     info: Option<Value>,
     telemetry: Option<Value>,
     history: Vec<f64>,
@@ -151,6 +155,7 @@ impl Gateway {
             ports,
             links: Mutex::default(),
             online: watch::channel(0).0,
+            waking: Default::default(),
             preview: Default::default(),
         }
     }
@@ -593,7 +598,7 @@ async fn manage(
         }
         "/api/devices/clean-offline" => {
             let mut removed = 0;
-            for d in r.devices(None).await? {
+            for (d, wake) in g.directory(&app, &ctx, None).await? {
                 if d.status != "bound"
                     || d.session.as_deref() == Some(sid)
                     || g.owner.host.as_ref() == Some(&d.id)
@@ -601,11 +606,7 @@ async fn manage(
                 {
                     continue;
                 }
-                if g.ports
-                    .views
-                    .wakeable(&mut app.store()?.read(&ctx).await?, &d.id)
-                    .await?
-                {
+                if wake.is_some_and(|w| w.wakeable) {
                     continue;
                 }
                 if r.revoke(&d.id, &Value::Null).await?["revoked"] == true {

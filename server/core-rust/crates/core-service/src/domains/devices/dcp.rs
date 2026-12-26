@@ -82,9 +82,7 @@ struct Socket {
 }
 impl Socket {
     fn changed(&self) {
-        if let Ok(sync) = self.app.service::<crate::domains::sync_push::Sync>() {
-            sync.streams.notify_change(self.ctx.wid())
-        }
+        wake::changed(&self.app, self.ctx.wid())
     }
     async fn tx(&self) -> Result<PgWrite> {
         self.app.store()?.write(&self.ctx, &self.fence).await
@@ -269,6 +267,8 @@ impl Socket {
         {
             let mut state = self.c.live.lock().map_err(|_| CoreError::Internal)?;
             state.cli = cli.is_some();
+            state.phone_supported =
+                link.phone && hello.capabilities.iter().any(|c| c == "device.phone");
             state.preview = hello.preview;
             state.unknown.clear();
             state.synced = !hello.sync;
@@ -509,6 +509,14 @@ impl Socket {
         self.advance(round, &v)
     }
 }
+fn previous_dispatch(id: &str, state: Option<EffectState>) -> Result<Option<Value>> {
+    match state {
+        Some(EffectState::Sent) => Ok(Some(json!({"callId":id,"status":"received"}))),
+        Some(EffectState::Unknown | EffectState::Sending) => Err(bad("设备执行结果未知，禁止重放")),
+        Some(EffectState::Failed | EffectState::Cancelled) => Err(CoreError::Conflict),
+        _ => Ok(None),
+    }
+}
 impl Gateway {
     /// Wait for the committed result, not just for the socket send. D08 owns
     /// the masked result. The return value is an acknowledgement only.
@@ -528,29 +536,25 @@ impl Gateway {
             call,
             g: &g,
         };
-        if g.connection(device).is_none()
-            && g.ports
-                .views
-                .wakeable(&mut app.store()?.read(ctx).await?, device)
-                .await?
-        {
-            let deadline = call.deadline.min(Instant::now() + Duration::from_secs(60));
-            let _ = timeout_at(
-                deadline,
-                r.auxiliary(
-                    "device.wake",
-                    device,
-                    Auxiliary::Wake {
-                        device: device.into(),
-                        wait_ms: 60000,
-                    },
-                ),
-            )
-            .await;
-            if g.connection(device).is_none() {
-                let _ =
-                    timeout_at(deadline, g.wait_for_online(device, Duration::from_secs(60))).await;
+        if g.connection(device).is_none() {
+            // A wake is itself an external effect. Verify the authorized
+            // target before waking and reload the call after reconnect.
+            let mut tx = r.write().await?;
+
+            let prepared = g.ports.runtime.prepare(&mut tx, id).await?;
+            if prepared.id != id
+                || prepared.device != device
+                || !prepared.running
+                || hash(&prepared.envelope) != prepared.digest
+            {
+                return Err(CoreError::Forbidden);
             }
+            drop(prepared);
+            if let Some(result) = previous_dispatch(id, tx.device_effect(device, id).await?)? {
+                return Ok(result);
+            }
+            drop(tx);
+            let _ = Self::wake_device(app, ctx, fence, id, device, call).await;
         }
         let c = g.connection(device).ok_or(bad(OFFLINE))?;
         let _queue = timeout_at(call.deadline, c.queue.lock())
@@ -588,13 +592,8 @@ impl Gateway {
         }
         let digest = prepared.digest.clone();
         drop(prepared);
-        match tx.device_effect(device, id).await? {
-            Some(EffectState::Sent) => return Ok(json!({"callId":id,"status":"received"})),
-            Some(EffectState::Unknown | EffectState::Sending) => {
-                return Err(bad("设备执行结果未知，禁止重放"));
-            }
-            Some(EffectState::Failed | EffectState::Cancelled) => return Err(CoreError::Conflict),
-            _ => {}
+        if let Some(result) = previous_dispatch(id, tx.device_effect(device, id).await?)? {
+            return Ok(result);
         }
         let key = tx.device_intent("device.call", id, device).await?;
         tx.commit().await?;
