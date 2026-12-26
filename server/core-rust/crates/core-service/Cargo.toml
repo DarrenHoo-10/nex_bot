@@ -29,7 +29,7 @@ httpdate = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg","png","webp"] }
 webp = { version = "0.3", default-features = false }
 cap-std = "3"
-time = { workspace = true, features = ["formatting","macros"] }
+time = { workspace = true, features = ["formatting","macros","parsing"] }
 tokio-util = { workspace = true, features = ["io"] }
 regex.workspace = true
 regress = { version = "0.11", features = ["utf16"] }
