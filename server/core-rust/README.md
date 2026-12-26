@@ -213,6 +213,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
 ### 事务和任务
 
 - 仓库只在 core-store 内对 `PgTx<M: Send>` 添加读方法，对 `PgWrite` 添加写方法。查询用 `self.connection()`，显式绑定 `self.context().wid()`。SQLx 错误经 `postgres::db_error` 脱敏。跨域传同一个 `&mut PgWrite`，由最外层依次 reserve_input、调用各域、complete_input、append_event（已有触发器时省略）、enqueue、commit、ACK。事务内不等网络。
+- **加锁顺序**：同时涉及任务状态和业务记录的事务（开始、结束、停止、恢复、归档、转交，以及归档或删除 Bot），第一句先调用 `tx.lock_workflow().await?`，之后才能锁行或写入。同一工作区里这类事务依次执行，和旧版单线程一致，不同工作区互不影响。重复调用无额外开销，跨域函数各自调用即可。测试里在锁过 `app` 表的行之后才首次调用会直接报错。流式写入、单域编辑和只读查询不用它，拿着它时不等网络。排队最多 1.5 秒，超时返回 `Busy`，后台任务下一轮重试。各域不再另设工作区级咨询锁。
 - `tx.notify_on_commit("todos")` 在提交成功后唤醒 `state.store()?.subscribe()` 的本进程订阅者。按 wid 过滤，通知丢失或滞后时重读数据库。跨进程副作用靠带稳定键的 outbox 和回执恢复。
 
 ## PostgreSQL 17
