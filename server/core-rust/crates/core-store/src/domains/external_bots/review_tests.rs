@@ -556,6 +556,34 @@ async fn late_hold_receipts_settle_issued_leases_after_pending_expires() {
             let mut tx = store.write(&worker, &f).await.expect("cutover");
             assert!(!tx.external_cutover().await.expect("fence").uncertain);
         }
+        // The machine is still starting and has not reported its lease. Sleep
+        // must reach that lease as well, or the first report would renew it.
+        let held = "SELECT state FROM app.external_holds WHERE wid=$1 AND device_id='device'";
+        let state: Value = sqlx::query_scalar(held)
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("starting");
+        let mut tx = store.write(&owner, &f).await.expect("sleep");
+        tx.external_owner(&svc, Op::Sleep, &json!({"deviceId":"device"}))
+            .await
+            .expect("released");
+        tx.commit().await.expect("sleeping");
+        let device = context(db.wid, Principal::Device("device".into())).await;
+        let mut tx = store.write(&device, &f).await.expect("report");
+        let lease = json!({"lease":state["issued"]["leaseId"]});
+        let reply = tx
+            .external_hold_status(&Adapter, "device", &lease)
+            .await
+            .expect("status");
+        assert_eq!(reply["release"], true);
+        tx.commit().await.expect("reported");
+        let state: Value = sqlx::query_scalar(held)
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("asleep");
+        assert!(state["current"].is_null());
     }
     isolated(scenario).await;
 }

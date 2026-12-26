@@ -147,7 +147,12 @@ impl PgWrite {
         if d.sessions > 0 || d.calls > 0 {
             return Err(error(409, "设备有活跃会话或调用，暂不能休眠"));
         }
-        if s["pending"].is_null() && s["current"].is_null() && s["unknown"] != true {
+        // An issued lease outlives the short pending window while the machine
+        // starts. It must be released too, or its first report renews it.
+        let idle = ["pending", "issued", "current"]
+            .iter()
+            .all(|slot| s[*slot].is_null());
+        if idle && s["unknown"] != true {
             if d.online {
                 return Err(error(409, "设备没有可释放的保活租约"));
             }
