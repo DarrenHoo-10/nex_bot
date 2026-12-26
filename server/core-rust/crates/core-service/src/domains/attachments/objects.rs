@@ -105,15 +105,6 @@ async fn attempt_io(
     let key = &a.payload_ref;
     oss.validate(key)?;
     if a.kind == DELETE {
-        let mut tx = store.write(ctx, fence).await?;
-        tx.lock_workflow().await?;
-        if !tx.reserve_attachment_delete(a).await?
-            || files.references.cli_object(&mut tx, key).await?
-        {
-            return Ok(Applied::Referenced);
-        }
-        // The shared reservation fences references across the network gap.
-        tx.commit().await?;
         store.validate(ctx, fence).await?;
         *issued = true;
         return Ok(match oss.delete(key).await? {
@@ -215,6 +206,20 @@ pub(super) async fn execute(
         return Ok(());
     }
     tx.sending_for(&a, Duration::from_secs(300)).await?;
+    if a.kind == DELETE {
+        // Commit the sending transition, reference checks and durable
+        // reservation together. No database lock spans the network call.
+        let key = &a.payload_ref;
+        if !tx.reserve_attachment_delete(&a).await?
+            || files.references.cli_object(&mut tx, key).await?
+        {
+            ObjectResult(&a, Applied::Referenced)
+                .finish_unsent(&mut tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+    }
     tx.commit().await?;
     let mut issued = false;
     let result = tokio::select! {

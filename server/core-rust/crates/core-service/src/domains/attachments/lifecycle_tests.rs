@@ -40,7 +40,7 @@ async fn pages(db: Database) {
             VALUES(app.current_wid(),'shared',0,'hash','preserved');").await;
     db.seed(&store, &ctx, &f, RETIRE).await;
     let mut cursor = String::new();
-    for _ in 0..2 {
+    for remaining in [64_i64, 0] {
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let next = adapter
             .clean(&mut tx, page(&cursor))
@@ -51,6 +51,14 @@ async fn pages(db: Database) {
         assert!(next.starts_with("archive:"));
         assert!(!adapter.verify(&mut tx, "op", "b").await.unwrap());
         tx.commit().await.unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.archive_upload WHERE wid=$1 AND NOT complete",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, remaining);
         cursor = next;
     }
     let mut tx = store.write(&ctx, &f).await.unwrap();

@@ -66,6 +66,7 @@ impl AttachmentLifecycle {
     /// immutable key may have several waiters. D06 forgets *all* waiters
     /// when this returns false, so link all of them in this transaction.
     pub async fn reserve_object(&self, tx: &mut PgWrite, key: &str, token: &str) -> Result<bool> {
+        tx.lock_workflow().await?;
         let wid = tx.context().wid();
         let operation=sqlx::query_scalar::<_,Option<String>>(
             "SELECT operation_id FROM app.bot_object_cleanup WHERE wid=$1 AND token=$2 AND object_key=$3 FOR UPDATE")
@@ -212,10 +213,14 @@ impl PgWrite {
         let mut remaining = i64::from(limit);
         let mut after = cursor;
         if cursor.is_empty() || cursor.starts_with("archive:") {
-            let archives=sqlx::query_scalar::<_,String>("DELETE FROM app.archive_upload a WHERE a.wid=$1 AND a.id IN (
-                SELECT u.id FROM app.archive_upload u WHERE u.wid=$1 AND u.bot_id=$2 AND u.id>$3
+            // A rescan of a locking IN subquery can advance its LIMIT
+            // during DELETE. Freeze the page before changing any rows.
+            let archives=sqlx::query_scalar::<_,String>("WITH page AS MATERIALIZED (
+                SELECT u.wid,u.id FROM app.archive_upload u WHERE u.wid=$1 AND u.bot_id=$2 AND u.id>$3
                 AND (NOT u.complete OR NOT EXISTS(SELECT FROM app.chat_attachments c WHERE c.wid=u.wid AND c.id=u.id))
-                ORDER BY u.id LIMIT $4 FOR UPDATE) RETURNING a.id")
+                ORDER BY u.id LIMIT $4 FOR UPDATE)
+                DELETE FROM app.archive_upload a USING page p
+                WHERE a.wid=$1 AND (a.wid,a.id)=(p.wid,p.id) RETURNING a.id")
                 .bind(wid).bind(bot).bind(cursor.strip_prefix("archive:").unwrap_or("")).bind(remaining)
                 .fetch_all(self.connection()).await.map_err(db_error)?;
             remaining -= archives.len() as i64;
@@ -233,9 +238,11 @@ impl PgWrite {
                 .unwrap_or("0")
                 .parse::<i64>()
                 .map_err(|_| CoreError::Invalid)?;
-            let notes=sqlx::query_scalar::<_,i64>("DELETE FROM app.file_annotations a WHERE a.wid=$1 AND a.legacy_seq IN (
+            let notes=sqlx::query_scalar::<_,i64>("WITH page AS MATERIALIZED (
                 SELECT legacy_seq FROM app.file_annotations WHERE wid=$1 AND bot_id=$2 AND legacy_seq>$3
-                ORDER BY legacy_seq LIMIT $4 FOR UPDATE) RETURNING a.legacy_seq")
+                ORDER BY legacy_seq LIMIT $4 FOR UPDATE)
+                DELETE FROM app.file_annotations a USING page p
+                WHERE a.wid=$1 AND a.legacy_seq=p.legacy_seq RETURNING a.legacy_seq")
                 .bind(wid).bind(bot).bind(since).bind(remaining)
                 .fetch_all(self.connection()).await.map_err(db_error)?;
             remaining -= notes.len() as i64;
@@ -297,7 +304,7 @@ impl PgWrite {
                   UNION SELECT object_key FROM app.pending_attachment_uploads WHERE wid=$1 AND attachment_id=$2 ORDER BY object_key")
                     .bind(wid).bind(&row.file.id).fetch_all(self.connection()).await.map_err(db_error)?;
                 for key in keys {
-                    self.guard_attachment_key(&key).await?;
+                    self.guard_bot_object_reference(&key).await?;
                     self.track_withdrawal(operation, bot, &key, false).await?;
                 }
                 self.withdraw_attachment(&row.file.id).await?;
@@ -315,7 +322,7 @@ impl PgWrite {
            EXISTS(SELECT FROM app.pending_attachment_deletions WHERE wid=$1 AND object_key=$2)
            OR EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND kind='attachment.delete' AND payload_ref=$2 AND state IN ('ready','claimed','sending','unknown')),
            EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND kind='attachment.delete' AND payload_ref=$2 AND state='sent'),
-           EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND kind='attachment.put' AND payload_ref=$2 AND state IN ('claimed','sending','unknown'))")
+           EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND kind='attachment.put' AND payload_ref=$2 AND state IN ('ready','claimed','sending','unknown'))")
            .bind(wid).bind(key).fetch_one(self.connection()).await.map_err(db_error)?;
         if pending {
             return Ok(Disposition::Managed { settled: false });
@@ -429,12 +436,18 @@ impl PgWrite {
         Ok(())
     }
 
-    pub(super) async fn guard_attachment_key(&mut self, key: &str) -> Result<()> {
+    /// D25 and other publishers must use this in the same transaction as
+    /// the new reference, taking the workflow lock before any row locks.
+    pub async fn guard_attachment_object_reference(&mut self, key: &str) -> Result<()> {
+        self.lock_workflow().await?;
         self.guard_bot_object_reference(key).await?;
-        // Includes pre-reservation unknowns recovered from the old queue.
+        // Imported deletions may not have an outbox row yet. Every round
+        // counts, including old unknowns without a durable reservation.
         if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM app.outbox WHERE wid=app.current_wid()
-            AND kind='attachment.delete' AND payload_ref=$1 AND state IN ('sending','unknown','sent'))",
+            "SELECT EXISTS(SELECT FROM app.pending_attachment_deletions
+            WHERE wid=app.current_wid() AND object_key=$1
+            UNION ALL SELECT FROM app.outbox WHERE wid=app.current_wid()
+            AND kind='attachment.delete' AND payload_ref=$1 AND state IN ('ready','claimed','sending','unknown','sent'))",
         )
         .bind(key)
         .fetch_one(self.connection())

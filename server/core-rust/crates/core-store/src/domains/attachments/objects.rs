@@ -13,8 +13,16 @@ pub fn object_effect(kind: &str, key: &str) -> Result<EffectKey> {
 impl<M: Send> PgTx<M> {
     pub async fn object_referenced(&mut self, key: &str) -> Result<bool> {
         let w = self.context().wid();
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.attachment_objects WHERE wid=$1 AND object_key=$2 UNION ALL SELECT FROM app.pending_attachment_uploads WHERE wid=$1 AND object_key=$2)")
- .bind(w).bind(key).fetch_one(self.connection()).await.map_err(db_error)
+        let legacy_id = key
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".enc"));
+        sqlx::query_scalar("SELECT EXISTS(
+            SELECT FROM app.attachment_objects WHERE wid=$1 AND object_key=$2
+            UNION ALL SELECT FROM app.pending_attachment_uploads WHERE wid=$1 AND object_key=$2
+            UNION ALL SELECT FROM app.archive_upload WHERE wid=$1 AND object_key=$2
+            UNION ALL SELECT FROM app.archive_upload WHERE wid=$1 AND object_key IS NULL AND id=$3)")
+            .bind(w).bind(key).bind(legacy_id).fetch_one(self.connection()).await.map_err(db_error)
     }
     pub async fn object_pending(&mut self, key: &str) -> Result<Option<String>> {
         let w = self.context().wid();
@@ -176,7 +184,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn stage_object(&mut self, id: &str, key: &str, at: i64) -> Result<()> {
-        self.guard_attachment_key(key).await?;
+        self.guard_attachment_object_reference(key).await?;
         let w = self.context().wid();
         sqlx::query(
             "INSERT INTO app.pending_attachment_uploads VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
@@ -191,7 +199,7 @@ impl PgWrite {
         self.enqueue_object(PUT, key, at).await
     }
     pub async fn confirm_object(&mut self, id: &str, key: &str, digest: &str) -> Result<()> {
-        self.guard_attachment_key(key).await?;
+        self.guard_attachment_object_reference(key).await?;
         let w = self.context().wid();
         let saved=sqlx::query("INSERT INTO app.attachment_objects(wid,attachment_id,object_key,ciphertext_hash)
  SELECT wid,id,$3,$4 FROM app.chat_attachments a WHERE wid=$1 AND id=$2 AND EXISTS
@@ -291,7 +299,7 @@ impl PgWrite {
             "SELECT object_key FROM app.pending_attachment_deletions d
           WHERE wid=$1 AND next_retry_at<=$2 AND NOT EXISTS (
           SELECT FROM app.outbox o WHERE o.wid=d.wid AND o.payload_ref=d.object_key AND
-           (o.kind='attachment.put' AND o.state IN ('sending','claimed','unknown')
+           (o.kind='attachment.put' AND o.state IN ('ready','sending','claimed','unknown')
             OR o.kind='attachment.delete' AND o.state IN ('ready','claimed','sending','unknown')))
           ORDER BY next_retry_at,created_at,object_key LIMIT 64 FOR UPDATE SKIP LOCKED",
         )
@@ -315,12 +323,17 @@ impl PgWrite {
     }
     pub async fn sweep_attachments(&mut self, at: i64, migrate: bool) -> Result<Vec<Record>> {
         let w = self.context().wid();
-        sqlx::query("DELETE FROM app.archive_upload WHERE wid=$1 AND id IN (SELECT id FROM app.archive_upload WHERE wid=$1 AND NOT complete AND updated<$2 ORDER BY updated,id LIMIT 64 FOR UPDATE SKIP LOCKED)")
-            .bind(w)
-            .bind(at - 3600000)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+        sqlx::query(
+            "WITH page AS MATERIALIZED (
+            SELECT id FROM app.archive_upload WHERE wid=$1 AND NOT complete AND updated<$2
+            ORDER BY updated,id LIMIT 64 FOR UPDATE SKIP LOCKED)
+            DELETE FROM app.archive_upload a USING page p WHERE a.wid=$1 AND a.id=p.id",
+        )
+        .bind(w)
+        .bind(at - 3600000)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         let rows=sqlx::query("SELECT a.* FROM app.chat_attachments a JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id AND b.status<>'deleted'
  LEFT JOIN app.attachment_objects o ON o.wid=a.wid AND o.attachment_id=a.id
  WHERE a.wid=$1 AND a.bot_id IS NOT NULL AND a.sweep_at<=$4 AND ((a.message_id IS NULL AND a.created_at<$2) OR ($3 AND o.attachment_id IS NULL AND
