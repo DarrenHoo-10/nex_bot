@@ -45,6 +45,7 @@ struct AgentQuotaAccountInfo: Identifiable, Sendable {
 
     var engine: CliEngine? {
         switch harness {
+        case "pi-coding-agent": .pi
         case "antigravity": .agy
         case "claude-code": .claude
         default: CliEngine(rawValue: harness)

@@ -23,6 +23,7 @@ private func dispatchEngineLabel(_ engine: CliEngine) -> String {
     switch engine {
     case .claude: "Claude"
     case .codex: "Codex"
+    case .pi: "Pi"
     case .zcode: "ZCode"
     case .agy: "Antigravity"
     }

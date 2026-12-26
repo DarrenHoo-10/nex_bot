@@ -14,6 +14,9 @@ export interface QueuedMessageProps {
   engine: string;
   online?: boolean;
   steerLabel?: string;
+  turnId?: string;
+  onTurnNode?(id: string, node: HTMLElement | null): void;
+  flash?: boolean;
   onSteer?(id: string, version: number): Promise<unknown>;
   onRetry?(id: string, version: number, text: string): Promise<unknown>;
   onEdit?(id: string, version: number, text: string): Promise<unknown>;
@@ -91,10 +94,16 @@ function Action({ icon: Icon, label, type = "button", ...props }: ComponentProps
  * Handoff bubble inside the transcript (shown once Core has taken an entry
  * and before the CLI's native user record arrives, with no queue mutation controls).
  */
-export function QueuedMessage({ entry }: QueuedMessageProps) {
+export function QueuedMessage({ entry, turnId, onTurnNode, flash = false }: QueuedMessageProps) {
   if (entry.status === "withdrawn") return null;
   return (
-    <article className="na-queue-delivered cli-msg is-user" data-testid={entry.version === 0 ? "cli-user-echo" : undefined}>
+    <article
+      ref={turnId && onTurnNode ? (node) => onTurnNode(turnId, node) : undefined}
+      className="na-queue-delivered cli-msg is-user"
+      data-turn-id={turnId}
+      data-timeline-flash={flash ? "1" : undefined}
+      data-testid={entry.version === 0 ? "cli-user-echo" : undefined}
+    >
       <UserMessageContent text={entry.text} pasteRanges={entry.pasteRanges} messageKey={`queue:${entry.id}`} />
     </article>
   );

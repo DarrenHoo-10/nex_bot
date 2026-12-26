@@ -38,6 +38,13 @@ function parseRegisterEmail(value: unknown): string {
   if (!looksLikeEmail(email)) throw new IdentityError(400, "请输入有效的邮箱地址");
   return email;
 }
+function parseRegisterInvite(value: unknown): string | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (typeof value !== "string" || value.length > 64 || hasControlChars(value) || !/^[A-Za-z2-7-]{20,64}$/.test(value.trim())) {
+    throw new IdentityError(400, "请输入有效的邀请码");
+  }
+  return value.trim().toUpperCase();
+}
 function parseRegisterDisplayName(value: unknown): string {
   if (typeof value !== "string" || value.length > 320) throw new IdentityError(400, "请输入有效昵称");
   if (hasControlChars(value)) throw new IdentityError(400, "昵称不能包含换行或控制字符");
@@ -194,7 +201,7 @@ export class CoreIdentity {
   async requestRegisterCode(data: Record<string, unknown>, client?: ClientContext) {
     const config = this.linkedForLogin();
     const email = parseRegisterEmail(data.email);
-    return this.provider(config).requestRegisterCode(email, client);
+    return this.provider(config).requestRegisterCode({ email, invite: parseRegisterInvite(data.invite) }, client);
   }
   /** Registers an email account through the configured user center without signing the client in. */
   async register(data: Record<string, unknown>, client?: ClientContext) {
@@ -203,7 +210,7 @@ export class CoreIdentity {
     const displayName = parseRegisterDisplayName(data.displayName);
     const code = parseRegisterCode(data.code);
     const password = parseRegisterPassword(data.password);
-    return this.provider(config).register({ email, displayName, code, password }, client);
+    return this.provider(config).register({ email, displayName, code, password, invite: parseRegisterInvite(data.invite) }, client);
   }
   /**
    * Texts a login code to `data.account`, then opens a transaction whose one

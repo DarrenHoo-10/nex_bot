@@ -819,6 +819,8 @@ describe("Antigravity CLI account isolation and probing", () => {
       env: {},
       homedir: root,
       discovery: undefined as unknown as SessionDiscovery,
+      pi: undefined as unknown as HarnessDriverHost["pi"],
+      shouldProbePi: false,
       agy: { resume: resumeSpy, send: sendSpy } as unknown as AgyRuntime,
       zcode: undefined as unknown as ZcodeRuntime,
       codexDaemons: undefined as unknown as CodexDaemons,

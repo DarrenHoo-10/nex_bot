@@ -15,6 +15,7 @@ func cliAccountEngineLabel(_ engine: CliEngine) -> String {
     case .claude: "Claude Code"
     case .codex: "Codex"
     case .agy: "Antigravity CLI"
+    case .pi: "Pi"
     case .zcode: "ZCode"
     }
 }
@@ -1407,7 +1408,7 @@ struct DeviceManageTarget: Identifiable {
     var id: String { "\(device.id):\(tab.rawValue)" }
 }
 
-private let cliHarnessOrder: [CliEngine] = [.codex, .claude, .agy, .zcode]
+private let cliHarnessOrder: [CliEngine] = [.codex, .claude, .agy, .zcode, .pi]
 
 struct DeviceManageSheet: View {
     let client: CoreClient

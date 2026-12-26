@@ -189,7 +189,7 @@ function formatWatermarkDate(iso?: string | null): string {
 }
 
 const QUOTA_HARNESS_NAMES: Record<string, string> = {
-  antigravity: AGENT_LABEL.agy, "claude-code": AGENT_LABEL.claude, codex: AGENT_LABEL.codex, zcode: AGENT_LABEL.zcode,
+  antigravity: AGENT_LABEL.agy, "claude-code": AGENT_LABEL.claude, codex: AGENT_LABEL.codex, zcode: AGENT_LABEL.zcode, pi: AGENT_LABEL.pi,
 };
 
 function quotaWindowLabel(label: string, minutes: number): string {

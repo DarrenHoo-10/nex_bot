@@ -435,7 +435,9 @@ export async function createPersonalApp(options: AppOptions) {
   gateway.wakeInfo = deviceId => externalBots.deviceWakeInfo(deviceId);
   gateway.onWakeDevice = (deviceId, waitOnlineMs) => externalBots.wakeDevice(deviceId, { waitOnlineMs });
   cliHub.wakeableDevicesProvider = () => externalBots.wakeableDevices();
+  cliHub.wakeInfoProvider = gateway.wakeInfo;
   cliHub.onWakeDevice = gateway.onWakeDevice;
+  runtime.wakeDevice = (deviceId) => externalBots.wakeDevice(deviceId, { waitOnlineMs: 60_000 });
   groups.onExternalDelivery = (botId, groupId, preview) => externalBots.notifyGroupActivity(botId, groupId, preview);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => {

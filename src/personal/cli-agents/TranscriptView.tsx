@@ -52,6 +52,25 @@ const EMPTY_BLOCKS: readonly Block[] = [];
 const EMPTY_PAGE_MAP = new Map<string, string[]>();
 const EMPTY_TRANSCRIPT: TranscriptSyncState = { items: [], epoch: 0, more: false };
 
+/** Computes the clamped scrollTop inside `scroller` needed to align `target` without scrolling ancestor containers. */
+function scrollTopForChild(scroller: HTMLElement, target: Element, block: "start" | "center"): number {
+  const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const scrollerRect = scroller.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  const offset = block === "center"
+    ? targetRect.top - scrollerRect.top - (scrollerRect.height - targetRect.height) / 2
+    : targetRect.top - scrollerRect.top;
+  return Math.max(0, Math.min(maxTop, scroller.scrollTop + offset));
+}
+
+function scrollScrollerTo(scroller: HTMLElement, top: number, behavior: ScrollBehavior = "smooth"): void {
+  if (typeof scroller.scrollTo === "function") {
+    scroller.scrollTo({ top, behavior });
+  } else {
+    scroller.scrollTop = top;
+  }
+}
+
 /** Rightmost index in a vertically sorted turn list with `topAt(i) <= threshold` (or `0` when all are below).
  * Checks around `hint` first so steady scrolling measures only 1–3 turns instead of the full transcript. */
 export function findActiveTurnIndex(
@@ -649,12 +668,18 @@ export function HarnessWorking({ engine, label }: { engine?: CliEngine; label: s
 }
 
 /** A message the user sent that the session's records do not hold yet. */
-export function EchoMessage({ text, images, messageKey, pasteRanges }: MessageEcho & { messageKey?: string }) {
+export function EchoMessage({ text, images, messageKey, pasteRanges, turnId, onTurnNode, flash = false }: MessageEcho & { messageKey?: string; turnId?: string; onTurnNode?(id: string, node: HTMLElement | null): void; flash?: boolean }) {
   const local = images?.map((file, index) => ({
     id: `local-${index}`, localFile: file, previewUrl: "", url: "", name: file.name || "图片", alt: "图片",
   }));
   return (
-    <div className="cli-msg is-user" data-testid="cli-user-echo">
+    <div
+      ref={turnId && onTurnNode ? (node) => onTurnNode(turnId, node) : undefined}
+      className="cli-msg is-user"
+      data-turn-id={turnId}
+      data-timeline-flash={flash ? "1" : undefined}
+      data-testid="cli-user-echo"
+    >
       <UserMessageContent text={text} pasteRanges={pasteRanges} localImages={local} messageKey={messageKey}/>
     </div>
   );
@@ -739,6 +764,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     onScrollPillChangeRef.current?.(showScrollPill);
   }, [showScrollPill]);
   useEffect(() => () => { onScrollPillChangeRef.current?.(false); }, []);
+  const scheduleSyncActiveTurnRef = useRef<() => void>(() => {});
   const scheduleActiveTurnOnResizeRef = useRef<(viewportChanged: boolean, following: boolean) => void>(() => {});
   const scroll = useTranscriptScroll({
     scrollRef,
@@ -746,6 +772,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     observeKey: paneVisible && !hidden ? sessionKey : null,
     pillShowDistance: compact ? 280 : SCROLL_TO_BOTTOM_THRESHOLD,
     pillHideDistance: compact ? 120 : SCROLL_TO_BOTTOM_HIDE_THRESHOLD,
+    onFollowingChange: (following) => { if (following) scheduleSyncActiveTurnRef.current(); },
     onPillChange: setShowScrollPill,
     onResize: ({ viewportChanged, following }) => scheduleActiveTurnOnResizeRef.current(viewportChanged, following),
   });
@@ -1219,7 +1246,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [paneVisible, transcript.items, items, !!displayWorking, settledPending.length, guides?.length, echoShown, dispatchWorkers.length, scroll.applyLayout]);
 
   useLayoutEffect(() => {
-    if (scrollPinNonce > 0) scroll.pinToBottom("auto");
+    if (scrollPinNonce > 0) {
+      scroll.pinToBottom("auto");
+      scheduleSyncActiveTurnRef.current();
+    }
   }, [scrollPinNonce, scroll.pinToBottom]);
 
   useLayoutEffect(() => {
@@ -1313,7 +1343,6 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   activeTurnIdRef.current = activeTurnId;
   const hasTimelineRef = useRef(false);
   const turnNodesDirtyRef = useRef(false);
-  const scheduleSyncActiveTurnRef = useRef<() => void>(() => {});
   const registerTurnNode = useCallback((id: string, node: HTMLElement | null) => {
     const nodes = turnNodesRef.current;
     if (node) {
@@ -1357,6 +1386,19 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       return;
     }
     const scrollerTop = scroller.getBoundingClientRect().top;
+    const scrollerBottom = scrollerTop + scroller.clientHeight;
+    // While following the tail (after sending a message or scrolling to the bottom), highlight
+    // the latest turn as soon as it is visible in the viewport instead of staying on the
+    // previous turn when the newest reply is shorter than the viewport.
+    if (scroll.followingRef.current && scroller.clientHeight > 0) {
+      const lastIndex = entries.length - 1;
+      if (entries[lastIndex]!.node.getBoundingClientRect().top < scrollerBottom) {
+        lastActiveIndexRef.current = lastIndex;
+        const latest = entries[lastIndex]!.id;
+        setActiveTurnId((prev) => (prev === latest ? prev : latest));
+        return;
+      }
+    }
     const threshold = scrollerTop + Math.min(140, Math.max(72, scroller.clientHeight * 0.25));
     const hint = lastActiveIndexRef.current >= 0
       ? lastActiveIndexRef.current
@@ -1413,17 +1455,26 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (!scroller) return;
     const node = turnNodesRef.current.get(turnId);
     if (!node || !node.isConnected) return;
-    scroll.detach();
+    const targetIndex = orderedTurnNodesRef.current.findIndex((entry) => entry.id === turnId);
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const targetTop = scrollTopForChild(scroller, node, "start");
+    const isLastTurn = prevOrderedTurnIdsRef.current.ids.at(-1) === turnId;
+    // Scroll only the transcript container (never scrollIntoView into outer wrappers/WebView).
+    if (isLastTurn && maxTop - targetTop <= 4) {
+      scroll.pinToBottom("smooth");
+    } else {
+      scroll.detach();
+      scrollScrollerTo(scroller, targetTop, "smooth");
+    }
     setActiveTurnId(turnId);
-    lastActiveIndexRef.current = orderedTurnNodesRef.current.findIndex((entry) => entry.id === turnId);
-    node.scrollIntoView({ behavior: "smooth", block: "start" });
+    lastActiveIndexRef.current = targetIndex;
     setFlashTurnId(turnId);
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     flashTimerRef.current = window.setTimeout(() => {
       setFlashTurnId((prev) => (prev === turnId ? null : prev));
       flashTimerRef.current = null;
     }, 1200);
-  }, [scroll.detach]);
+  }, [scroll.detach, scroll.pinToBottom]);
 
   const autoLoads = useRef(0);
   useEffect(() => {
@@ -1475,20 +1526,28 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const timelineTurns = useMemo<readonly TimelineTurn[]>(() => {
     if (compact) return EMPTY_TIMELINE_TURNS;
     const userItems: Extract<CliItem, { kind: "user" }>[] = [];
-    for (const raw of timeline) {
+    for (const raw of outbox.timeline) {
       if (raw.kind !== "user") continue;
-      const item = normalizeCliTaskItem(raw);
+      const queued = outbox.bubbles.get(raw.id);
+      if (queued?.status === "withdrawn") continue;
+      const source = queued ? { ...raw, text: queued.text } : raw;
+      const item = normalizeCliTaskItem(source);
       if (item.kind === "user" && !isCliCommandRecord(item.text)) userItems.push(item);
+    }
+    for (const entry of tailPending) {
+      const text = entry.text || (entry.images?.length ? "图片消息" : "");
+      if (isCliCommandRecord(text)) continue;
+      userItems.push({ kind: "user", id: `pending:${entry.id}`, text, ts: entry.at ?? 0 });
     }
     const cached = timelineTurnsCacheRef.current;
     if (cached && cached.sessionKey === sessionKey && cached.userItems.length === userItems.length
-      && cached.userItems.every((entry, i) => entry === userItems[i])) {
+      && cached.userItems.every((entry, i) => entry.id === userItems[i]!.id && entry.text === userItems[i]!.text && entry.ts === userItems[i]!.ts)) {
       return cached.turns;
     }
     const nextTurns = extractTimelineTurns(userItems.map((item) => ({ kind: "user" as const, id: item.id, item })));
     timelineTurnsCacheRef.current = { sessionKey, userItems, turns: nextTurns };
     return nextTurns;
-  }, [compact, timeline, sessionKey]);
+  }, [compact, outbox.timeline, outbox.bubbles, tailPending, sessionKey]);
   hasTimelineRef.current = !compact && !hidden && paneVisible && timelineTurns.length >= 2;
   const directEcho = echoShown || tailPending.some(entry => entry.known);
   const pendingKnown = useMemo(() => {
@@ -1601,11 +1660,13 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     for (const turn of turns) {
       for (const row of turn.blocks) {
         if (row.kind !== "user") continue;
-        if (outbox.bubbles.has(row.id)) continue;
         if (edit && edit.epoch === transcript.epoch && row.item.id === selected?.id &&
             row.item.ts === edit.ts && row.item.turnId === edit.turnId) continue;
         next.push(row.id);
       }
+    }
+    for (const entry of tailPending) {
+      next.push(`pending:${entry.id}`);
     }
     const prev = prevOrderedTurnIdsRef.current;
     if (prev.sessionKey === sessionKey && prev.ids.length === next.length && prev.ids.every((id, i) => id === next[i])) {
@@ -1613,7 +1674,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
     prevOrderedTurnIdsRef.current = { sessionKey, ids: next };
     return next;
-  }, [compact, turns, outbox.bubbles, edit, transcript.epoch, selected?.id, sessionKey]);
+  }, [compact, turns, tailPending, edit, transcript.epoch, selected?.id, sessionKey]);
   useLayoutEffect(() => {
     turnNodesDirtyRef.current = false;
     if (compact || hidden || !paneVisible) {
@@ -1839,7 +1900,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (activeId && (last.id !== activeId || last.nav !== findNavNonce || last.query !== findQuery)) {
         lastScrolledFindRef.current = { id: activeId, nav: findNavNonce, query: findQuery };
         scroll.detach();
-        (anchor ?? activeEl)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+        const target = anchor ?? activeEl;
+        if (target) scrollScrollerTo(scroller, scrollTopForChild(scroller, target, "center"), "smooth");
       }
     });
     return () => cancelAnimationFrame(raf);
@@ -1960,7 +2022,17 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (queued?.status === "pending") pendingStart ??= renderedRows.length;
       else pendingStart = undefined;
       if (queued) {
-        renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions} />);
+        renderedRows.push(
+          <QueuedMessage
+            key={row.id}
+            entry={queued}
+            engine={engine ?? ""}
+            turnId={!compact ? row.id : undefined}
+            onTurnNode={!compact ? registerTurnNode : undefined}
+            flash={flashTurnId === row.id}
+            {...queueActions}
+          />,
+        );
         continue;
       }
       if (row.kind === "user") seenAssistant = false;
@@ -1995,7 +2067,19 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const streamEnd = liveTurn && !directEcho ? pendingStart ?? renderedRows.length : undefined;
   if (echoShown && echo) renderedRows.push(<EchoMessage key="local:echo" text={echo.text} pasteRanges={echo.pasteRanges} images={echo.images} messageKey="echo"/>);
   for (const entry of tailPending) {
-    renderedRows.push(<EchoMessage key={`pending:${entry.id}`} text={entry.text} pasteRanges={entry.pasteRanges} images={entry.images} messageKey={`pending:${entry.id}`}/>);
+    const pendingId = `pending:${entry.id}`;
+    renderedRows.push(
+      <EchoMessage
+        key={pendingId}
+        text={entry.text}
+        pasteRanges={entry.pasteRanges}
+        images={entry.images}
+        messageKey={pendingId}
+        turnId={!compact ? pendingId : undefined}
+        onTurnNode={!compact ? registerTurnNode : undefined}
+        flash={flashTurnId === pendingId}
+      />,
+    );
   }
   // A running turn with a task list shows it as the plan card, which carries the harness's own
   // working mark and the current activity, so the working row steps aside.

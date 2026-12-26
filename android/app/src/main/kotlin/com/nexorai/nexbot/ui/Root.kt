@@ -129,6 +129,9 @@ private fun LoginRoute(repository: Repository) {
     ConnectScreen(
         loginState,
         onLogin = repository::login,
+        onRequestRegistrationCode = repository::requestRegistrationCode,
+        onRegisterEmail = repository::registerEmail,
+        onResetAuthForm = repository::resetAuthForm,
         onLoadMethods = repository::loadLoginMethods,
         onSendCode = repository::sendSmsCode,
         onVerifyCode = repository::verifySmsCode,

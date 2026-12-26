@@ -152,11 +152,23 @@ export function platformPlugin(source: string, dataDir: string, platform: NodeJS
 
 export type TurnSource = "claude-error" | "stop" | "status" | "codex";
 
+export interface TurnReportOptions {
+  endedAt?: number;
+  error?: string;
+  /** Native harness turn ID (e.g. Codex turn_id) for exact cross-source deduplication. */
+  turnId?: string;
+}
+
+const MAX_TRACKED_TURN_REFS = 1024;
+const MAX_TRACKED_TURN_IDS_PER_REF = 64;
+const MAX_TRACKED_COUNT_REFS = 4096;
+
 /** Numbers the turns of each session and reports `cli.turn` once per turn end,
  * whichever of the hook, the status fallback and the Codex rollout saw it. */
 export class TurnTracker {
   private readonly last = new Map<string, { at: number; endedAt: number; source: TurnSource }>();
   private readonly counts = new Map<string, number>();
+  private readonly seenTurnIds = new Map<string, Set<string>>();
 
   constructor(
     private readonly emit: Emit,
@@ -164,12 +176,46 @@ export class TurnTracker {
     private readonly dedupeMs = TURN_DEDUPE_MS,
   ) {}
 
+  /** Whether this native turn ID has already been reported for `ref`. */
+  hasReportedTurn(ref: CliSessionRef, turnId: string | undefined): boolean {
+    const id = turnId?.trim();
+    return Boolean(id && this.seenTurnIds.get(ref)?.has(id));
+  }
+
+  private rememberTurnId(ref: CliSessionRef, turnId: string): void {
+    let seen = this.seenTurnIds.get(ref);
+    if (seen) {
+      this.seenTurnIds.delete(ref);
+    } else {
+      seen = new Set<string>();
+    }
+    this.seenTurnIds.set(ref, seen);
+    if (this.seenTurnIds.size > MAX_TRACKED_TURN_REFS) {
+      const oldestRef = this.seenTurnIds.keys().next().value;
+      if (oldestRef !== undefined) this.seenTurnIds.delete(oldestRef);
+    }
+    seen.delete(turnId);
+    seen.add(turnId);
+    if (seen.size > MAX_TRACKED_TURN_IDS_PER_REF) {
+      const oldestId = seen.values().next().value;
+      if (oldestId !== undefined) seen.delete(oldestId);
+    }
+  }
+
   /** Returns false when nothing was sent (a repeat, or no link to Core). */
-  report(ref: CliSessionRef, reason: CliTurnReason, source: TurnSource, options: { endedAt?: number; error?: string } = {}): boolean {
+  report(ref: CliSessionRef, reason: CliTurnReason, source: TurnSource, options: TurnReportOptions = {}): boolean {
     const at = this.now();
     const endedAt = options.endedAt ?? at;
+    const turnId = options.turnId?.trim() || undefined;
     const previous = this.last.get(ref);
-    if (previous) {
+    if (turnId) {
+      const seen = this.seenTurnIds.get(ref);
+      if (seen?.has(turnId)) {
+        this.seenTurnIds.delete(ref);
+        this.seenTurnIds.set(ref, seen);
+        return false;
+      }
+    } else if (previous) {
       if (endedAt <= previous.endedAt) return false;
       // The status fallback guesses; any report close before it is the real one. A Stop hook that
       // comes right after the fallback is the same turn.
@@ -186,14 +232,32 @@ export class TurnTracker {
       ...(options.error ? { error: clipUnits(options.error, CLI_LIMITS.turnError) } : {}),
     });
     if (!sent) return false;
+    this.counts.delete(ref);
     this.counts.set(ref, turn);
-    this.last.set(ref, { at, endedAt, source });
+    if (this.counts.size > MAX_TRACKED_COUNT_REFS) {
+      const oldest = this.counts.keys().next().value;
+      if (oldest !== undefined) this.counts.delete(oldest);
+    }
+    this.last.delete(ref);
+    this.last.set(ref, { at, endedAt: previous ? Math.max(previous.endedAt, endedAt) : endedAt, source });
+    if (this.last.size > MAX_TRACKED_COUNT_REFS) {
+      const oldest = this.last.keys().next().value;
+      if (oldest !== undefined) this.last.delete(oldest);
+    }
+    if (turnId) this.rememberTurnId(ref, turnId);
     return true;
   }
 
   forget(ref: CliSessionRef): void {
     this.last.delete(ref);
     this.counts.delete(ref);
+    this.seenTurnIds.delete(ref);
+  }
+
+  clear(): void {
+    this.last.clear();
+    this.counts.clear();
+    this.seenTurnIds.clear();
   }
 }
 

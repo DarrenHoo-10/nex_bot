@@ -30,6 +30,7 @@ import {
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
   HERDR_CORE_VERSION,
+  isExternalCliSession,
   isHiddenQueueCommand,
   MAX_ITEMS_PER_MESSAGE,
   MAX_SESSIONS,
@@ -62,6 +63,7 @@ import {
   type CliSessionRef,
   type CliSessionWire,
   type CliTeamDeviceConfig,
+  type CliTurnReason,
   type CoreCliMessage,
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
@@ -92,6 +94,8 @@ import { CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
 import { dispatchChecks } from "./dispatch-checks.ts";
 import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
+import { PiRuntime } from "./pi.ts";
+import { PiError } from "./pi-native.ts";
 import { canInstallHarness, HarnessInstallError, installHarness } from "./harness-install.ts";
 import { harnessUpdateAvailable, latestHarnessVersion, verifyHarnessUpdate } from "./harness-versions.ts";
 import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
@@ -140,7 +144,7 @@ import {
   type TeamGuardPaths,
 } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
-import { clipUnits, type LocalSession } from "./items.ts";
+import { CODEX_TURN_FAILURE, clipUnits, codexTurnIdFromItem, isCodexFailureNotice, type LocalSession } from "./items.ts";
 import { latestClaudeFailure } from "./claude.ts";
 import { TurnLedger } from "./turn-ledger.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
@@ -244,6 +248,7 @@ export interface CliAgentBridgeOptions {
   /** ZCode database homes; defaults to ~/.zcode/cli */
   zcodeHomes?: string[];
   /** Isolated Antigravity CLI profile, used by the release fixture. */
+  piDir?: string;
   agyDir?: string;
   agyDesktopDir?: string;
   agyWriters?: typeof agyWriters;
@@ -290,6 +295,8 @@ export interface CliAgentBridgeOptions {
   hookNode?: string;
   /** How long a Claude session must stay idle before the status fallback reports a turn end. Default 3 s. */
   turnFallbackMs?: number;
+  /** How long a detail-less Codex daemon turn completion waits for a tailed rollout to supply a specific error. Default 250 ms. */
+  codexDaemonDetailGraceMs?: number;
   /** Directory of the hook socket on Unix and the open request lifetime; tests override them. */
   hookSocketDir?: string;
   /** Optional gate checked before accepting new mutating CLI ops or writable streams (F01 desired-state stop gate). */
@@ -606,6 +613,7 @@ export class CliAgentBridge {
   private readonly regenerating = new Set<CliSessionRef>();
   private readonly regenerationStops = new Map<CliSessionRef, (reason: string) => void>();
   private readonly lockDbKey: string;
+  private readonly pi: PiRuntime;
   private readonly agy: AgyRuntime;
   private readonly zcode: ZcodeRuntime;
   private ledger?: TurnLedger;
@@ -733,9 +741,24 @@ export class CliAgentBridge {
   private readonly pendingKbCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly turns: TurnTracker;
   private readonly states = new Map<string, CliSessionWire["state"]>();
-  private readonly observeErrorsSince = Date.now();
+  private observeErrorsSince: number;
   private readonly fallbackTimers = new Map<string, NodeJS.Timeout>();
-  private readonly codexTails = new Map<string, TranscriptReader>();
+  private readonly codexTails = new Map<string, {
+    reader: TranscriptReader;
+    file: string;
+    address: string;
+    scopeEpoch: number;
+    checkTail: (page: ReaderPage) => void;
+  }>();
+  private readonly pendingCodexDaemonTurns = new Map<string, {
+    ref: CliSessionRef;
+    reason: CliTurnReason;
+    endedAt: number;
+    error?: string;
+    turnId?: string;
+    scopeEpoch: number;
+    timer: NodeJS.Timeout;
+  }>();
   private readonly codexDaemons: CodexDaemons;
   private readonly codexDesktopQueue: Pick<CodexDesktopQueue, "refresh" | "supports" | "send"> | undefined;
   private readonly screens: ScreenPrompts;
@@ -819,7 +842,8 @@ export class CliAgentBridge {
         this.sendJson({ type: "cli.auth", flow });
       },
     });
-    this.turns = new TurnTracker((message) => this.sendJson(message));
+    this.observeErrorsSince = this.now();
+    this.turns = new TurnTracker((message) => this.sendJson(message), options.now);
     this.git = new DeviceGit({ platform: this.platform, ...(options.env ? { env: options.env } : {}) });
     // Placeholder until setScope() binds the authenticated scopeKey (prevents cross-binding relay restoration, P1.07).
     this.streamObserver = new StreamObserver({
@@ -832,6 +856,32 @@ export class CliAgentBridge {
       log: (level, message) => this.log(level, message),
     });
     // Scoped StreamObserver is activated in setScope() via activateScopedStreamObserver() (P1.07).
+    const piEnv = options.env ?? process.env;
+    const piHome = options.homedir ?? os.homedir();
+    const piDir = options.piDir || piEnv.PI_CODING_AGENT_DIR || path.join(piHome, ".pi", "agent");
+    this.pi = new PiRuntime({
+      dir: path.resolve(piDir.replace(/^~(?=[\\/]|$)/, () => piHome)),
+      dataDir: options.dir, platform: this.platform, env: piEnv, store: this.store,
+      executable: () => this.cliPath("pi"),
+      proxy: () => this.resolveAccountProxyEnv(this.platform, piEnv),
+      fetch: options.fetch,
+      teamConfig: () => this.teamConfig,
+      teamEnv: id => this.teamSessionEnv(cliRef("pi", id)),
+      origin: () => this.scope.origin,
+      changed: () => this.discovery.reapply({ flush: true }),
+      emit: message => this.emitRequestMessage(message),
+      linked: () => this.isReadyToEmitRequests(),
+      ended: (id, turn, reason, error) => {
+        const ref = cliRef("pi", id);
+        this.regenerationStops.get(ref)?.(reason);
+        this.sendJson({ type: "cli.turn", ref, turn, reason, endedAt: Date.now(),
+          ...(error ? { error: clipUnits(error, CLI_LIMITS.turnError) } : {}) });
+      },
+      onStreamChunk: (id, info) => this.streamObserver.noteExternalChunk(cliRef("pi", id), { engine: "pi", nativeId: id, ...info }),
+      onStreamDone: (id, info) => this.streamObserver.finishExternalStream(cliRef("pi", id), { model: info.model, persistToDisk: true }),
+      onProcessSpawned: (pid) => { this.recordOwnedRuntimeProcess("pi", pid); },
+      onProcessExited: (pid) => { this.markOwnedRuntimeProcessExited("pi", pid); },
+    });
     this.agy = new AgyRuntime({
       dir: agyDir, desktopDir, platform: this.platform,
       modelCacheFile: path.join(options.dir, "agy-models-cache.json"),
@@ -927,7 +977,9 @@ export class CliAgentBridge {
       linked: () => this.isReadyToEmitRequests(),
       ...(options.now ? { now: options.now } : {}),
       onLost: () => this.discovery.reapply({ flush: true }),
-      onTurnCompleted: (ref, reason, endedAt) => { this.turns.report(ref, reason, "codex", { endedAt }); },
+      onTurnCompleted: (ref, reason, endedAt, error, turnId, hasErrorDetail) => {
+        this.handleCodexDaemonTurn(ref, reason, endedAt, error, turnId, hasErrorDetail);
+      },
       log: (level, message) => this.log(level, `codex daemon: ${message}`),
       ...options.codexDaemon,
     });
@@ -1014,7 +1066,7 @@ export class CliAgentBridge {
       codexDaemon: { threads: (home) => this.codexDaemons.threads(home), refresh: (home) => this.codexDaemons.refresh(home) },
       ...(this.codexDesktopQueue ? { codexDesktopQueue: this.codexDesktopQueue } : {}),
       ...options.discovery,
-      extraSources: [this.zcode, ...(options.discovery?.extraSources ?? [])],
+      extraSources: [this.zcode, ...(!options.claudeDirs || options.piDir ? [this.pi] : []), ...(options.discovery?.extraSources ?? [])],
       activeLeadRefs: () => this.activeLeadRefs,
       nexbotTerminals: () => this.nexbotTerminals(),
       terminalEffort: address => this.terminals.get(address)?.effort,
@@ -1199,6 +1251,8 @@ export class CliAgentBridge {
       homedir: this.options.homedir,
       discovery: this.discovery,
       agy: this.agy,
+      pi: this.pi,
+      shouldProbePi: !options.claudeDirs || !!options.piDir,
       zcode: this.zcode,
       codexDaemons: this.codexDaemons,
       codexDesktopQueue: this.codexDesktopQueue,
@@ -1254,6 +1308,10 @@ export class CliAgentBridge {
     const version = this.options.cliVersion ?? ((file: string) => cliVersion(file, { platform: this.platform, timeoutMs: 3000, ...(this.options.env ? { env: this.options.env } : {}) }));
     const file = await find(engine);
     if (!file) return { available: false, version: null };
+    if (engine === "pi" && !this.options.cliVersion) {
+      const env = { ...(this.options.env ?? process.env), PI_SKIP_VERSION_CHECK: "1" };
+      return { available: true, version: await cliVersion(file, { platform: this.platform, env, timeoutMs: 3000 }).catch(() => null) };
+    }
     return { available: true, version: await version(file).catch(() => null) };
   }
 
@@ -1269,7 +1327,7 @@ export class CliAgentBridge {
       installed: probed.available,
       ...(version ? { version } : {}),
       canInstall: !probed.available && this.canInstall(engine),
-      canUpgrade: engine === "codex" || engine === "claude" || engine === "agy",
+      canUpgrade: engine === "pi" || engine === "codex" || engine === "claude" || engine === "agy",
       running: Math.min(running, MAX_SESSIONS),
     };
   }
@@ -1346,7 +1404,7 @@ export class CliAgentBridge {
   }
 
   private async opHarnessUpgrade(engine: CliEngine, deadline: number): Promise<CliHarnessUpgradeResult> {
-    if (engine !== "codex" && engine !== "claude" && engine !== "agy") {
+    if (engine !== "codex" && engine !== "claude" && engine !== "agy" && engine !== "pi") {
       throw new OpFailure("invalid", "该工具暂不支持在线升级，请手动更新");
     }
     if (this.installingHarness || this.upgradingHarnesses.has(engine)) {
@@ -1538,9 +1596,16 @@ export class CliAgentBridge {
     this.screens.clear();
     this.codexQuestions.clear();
     this.codexQuestionReads.clear();
+    this.clearCodexTailTracking();
+    this.states.clear();
+    for (const timer of this.fallbackTimers.values()) clearTimeout(timer);
+    this.fallbackTimers.clear();
+    this.turns.clear();
+    this.observeErrorsSince = this.now();
     this.agy.clearRequestsForScopeSwitch();
     this.codexDaemons.clearRequests();
     this.zcode.clearRequestsForScopeSwitch();
+    this.pi.clearRequestsForScopeSwitch();
     this.ledger?.close();
     this.ledger = undefined;
     this.transcriptEpochs.clear();
@@ -1611,8 +1676,8 @@ export class CliAgentBridge {
     }
   }
 
-  /** Persists owned AGY/ZCode runtime process identity in `cli-agents.db` for crash-safe cleanup verification (S2.07). */
-  private recordOwnedRuntimeProcess(engine: "agy" | "zcode", pid: number): void {
+  /** Persists owned AGY/ZCode/Pi runtime process identity in `cli-agents.db` for crash-safe cleanup verification (S2.07). */
+  private recordOwnedRuntimeProcess(engine: "agy" | "zcode" | "pi", pid: number): void {
     if (this.store.isClosed || !Number.isInteger(pid) || pid <= 1) return;
     const scopeKey = this.getScopeKey();
     const launchId = `rt-${engine}-${randomUUID()}`;
@@ -1651,7 +1716,7 @@ export class CliAgentBridge {
     );
   }
 
-  private markOwnedRuntimeProcessExited(engine: "agy" | "zcode", pid: number): void {
+  private markOwnedRuntimeProcessExited(engine: "agy" | "zcode" | "pi", pid: number): void {
     const mapKey = `${engine}:${pid}`;
     const entry = this.runtimeLaunchByPid.get(mapKey);
     if (!entry) return;
@@ -1937,7 +2002,8 @@ export class CliAgentBridge {
       this.codexQuestions.openCount +
       this.agy.pendingRequestCount +
       this.codexDaemons.openCount +
-      this.zcode.pendingRequestCount
+      this.zcode.pendingRequestCount +
+      this.pi.pendingRequestCount
     );
   }
 
@@ -1948,7 +2014,8 @@ export class CliAgentBridge {
       this.screens.openCount +
       this.agy.pendingRequestCount +
       this.codexDaemons.openCount +
-      this.zcode.pendingRequestCount
+      this.zcode.pendingRequestCount +
+      this.pi.pendingRequestCount
     );
   }
 
@@ -1966,6 +2033,7 @@ export class CliAgentBridge {
       ...this.agy.resolveAllAsGoneIds(),
       ...this.codexDaemons.resolveAllAsGoneIds(),
       ...this.zcode.resolveAllAsGoneIds(),
+      ...this.pi.resolveAllAsGoneIds(),
     ];
     if (ids.length > 0) {
       // Always persist regardless of `this.link_`: `sendJson` can return false on a dying socket, or the
@@ -2037,6 +2105,7 @@ export class CliAgentBridge {
     }
     this.screens.relink();
     this.codexQuestions.relink();
+    this.recheckCodexTails();
   }
 
   /** Core accepted the device: report every session and start watching terminals. */
@@ -2113,6 +2182,7 @@ export class CliAgentBridge {
           ...(this.options.codexHomes ? { codexHomes: this.options.codexHomes } : {}),
           ...(this.options.env ? { env: this.options.env } : {}),
           ...(this.options.zcodeHomes ? { zcodeHomes: this.options.zcodeHomes } : {}),
+          ...(this.options.piDir ? { piDirs: [this.options.piDir] } : {}),
         });
       } catch (error) {
         hooks.revokeNativeToken();
@@ -2169,6 +2239,7 @@ export class CliAgentBridge {
     this.streams.closeAll("link_lost");
     this.closeWatches();
     this.hooks?.linkLost();
+    this.pi.unlink();
     this.clearTeamRetryTimer();
     this.handleTeamCallsOnLinkLoss();
     this.failPendingSecretCalls("设备与 Core 断开连接");
@@ -2283,8 +2354,7 @@ export class CliAgentBridge {
     this.screens.clear();
     this.codexQuestions.clear();
     this.codexQuestionReads.clear();
-    for (const reader of this.codexTails.values()) reader.close();
-    this.codexTails.clear();
+    this.clearCodexTailTracking();
     const hooks = this.hooks;
     this.hooks = null;
     this.hooksStarting = null;
@@ -3124,6 +3194,7 @@ export class CliAgentBridge {
 
   private isTeamSessionLive(ref: CliSessionRef): boolean {
     if (this.nexbotTerminals().has(ref)) return true;
+    if (ref.startsWith("pi:") && this.pi.hasManagedSession(ref.slice(3))) return true;
     if (ref.startsWith("agy:") && this.agy.hasManagedSession(ref.slice(4))) return true;
     if (ref.startsWith("zcode:") && this.zcode.hasManagedSession(ref.slice(6))) return true;
     return false;
@@ -3178,6 +3249,13 @@ export class CliAgentBridge {
     }
     for (const pid of this.zcode.ownedPids()) {
       const rt = this.runtimeLaunchByPid.get(`zcode:${pid}`);
+      const createTime = rt && !this.store.isClosed
+        ? this.store.provenanceByLaunchId(rt.launchId)?.processCreateTime ?? null
+        : null;
+      add(pid, createTime);
+    }
+    for (const pid of this.pi.ownedPids()) {
+      const rt = this.runtimeLaunchByPid.get(`pi:${pid}`);
       const createTime = rt && !this.store.isClosed
         ? this.store.provenanceByLaunchId(rt.launchId)?.processCreateTime ?? null
         : null;
@@ -3312,6 +3390,7 @@ export class CliAgentBridge {
       membership.managedTerminalRefs.has(ref) ||
       row.liveIn === "nexbot" ||
       (row.engine === "agy" && this.agy.hasManagedSession(row.nativeId)) ||
+      (row.engine === "pi" && this.pi.hasManagedSession(row.nativeId)) ||
       // External ZCode Desktop sessions also use `sendVia: "host"`, so distinguish managed
       // ZCode runs strictly by `zcode.hasManagedSession(nativeId)`.
       (row.engine === "zcode" && this.zcode.hasManagedSession(row.nativeId));
@@ -3323,7 +3402,12 @@ export class CliAgentBridge {
       localRows: () => this.discovery.localRows(),
       localRow: (ref) => this.discovery.localRow(ref),
       refreshDiscovery: async () => {
-        if (needsAgyRefresh) await this.agy.refreshWritersNow().catch(() => {});
+        if (needsAgyRefresh) {
+          await Promise.all([
+            this.agy.refreshWritersNow().catch(() => {}),
+            this.pi.refreshWritersNow().catch(() => {}),
+          ]);
+        }
         await this.discovery.refresh({ flush: true });
         membership = this.nativeSessionMembership();
       },
@@ -3383,7 +3467,7 @@ export class CliAgentBridge {
       const nativeGate = this.gateCrossDeviceReady(command, "native", requestId);
       if (nativeGate) return Promise.resolve(nativeGate);
     }
-    if ((command === "start" || command === "agents" || command === "models") && args.device !== undefined) {
+    if (command === "wake" || ((command === "start" || command === "agents" || command === "models") && args.device !== undefined)) {
       const deviceGate = this.gateCrossDeviceReady(command, "device", requestId);
       if (deviceGate) return Promise.resolve(deviceGate);
     }
@@ -3413,7 +3497,13 @@ export class CliAgentBridge {
     }
 
     const stageable = isOfflineStageableTeamCommand(command, args, { native });
-    const timeoutMs = Math.max(50, this.options.teamCallTimeoutMs ?? DEFAULT_TEAM_CALL_TIMEOUT_MS);
+    const defaultTimeoutMs =
+      command === "wake"
+        ? 75_000
+        : command === "start" && (args.device !== undefined || (typeof args.in === "string" && args.in !== "here" && args.in !== "worktree"))
+          ? 120_000
+          : DEFAULT_TEAM_CALL_TIMEOUT_MS;
+    const timeoutMs = Math.max(50, this.options.teamCallTimeoutMs ?? defaultTimeoutMs);
     const now = this.now();
     const deadlineAt = now + timeoutMs;
     const canTransmitNow = this.link_ !== null && this.syncedForRound;
@@ -3872,8 +3962,10 @@ export class CliAgentBridge {
     }
     if (this.ledger) for (const row of diff.upserts) {
       const ref = cliRef(row.engine, row.nativeId);
-      const file = this.discovery.transcriptFor(ref);
-      const app = file ? null : this.discovery.appChatFor(ref) ?? this.discovery.zcodeChatFor(ref);
+      // Pi files contain abandoned tree branches. Use the same active path as the viewer.
+      const file = row.engine === "pi" ? null : this.discovery.transcriptFor(ref);
+      const app = row.engine === "pi" ? this.watchSourceFor(ref, row)
+        : file ? null : this.discovery.appChatFor(ref) ?? this.discovery.zcodeChatFor(ref);
       if (file || app) this.ledger.offer({ ref, activity: row.lastActivityAt, engine: row.engine,
         ...(file ? { file } : {}), ...(app ? { app } : {}) });
     }
@@ -3927,8 +4019,107 @@ export class CliAgentBridge {
   private dropObserved(ref: string): void {
     this.states.delete(ref);
     this.cancelFallback(ref);
-    this.codexTails.get(ref)?.close();
+    this.flushPendingCodexDaemonTurns(ref);
+    this.codexTails.get(ref)?.reader.close();
     this.codexTails.delete(ref);
+  }
+
+  private clearCodexTailTracking(): void {
+    for (const pending of this.pendingCodexDaemonTurns.values()) clearTimeout(pending.timer);
+    this.pendingCodexDaemonTurns.clear();
+    for (const tail of this.codexTails.values()) tail.reader.close();
+    this.codexTails.clear();
+  }
+
+  private flushCodexDaemonTurn(key: string): void {
+    const pending = this.pendingCodexDaemonTurns.get(key);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingCodexDaemonTurns.delete(key);
+    if (!this.detached && pending.scopeEpoch === this.scopeEpoch) {
+      this.turns.report(pending.ref, pending.reason, "codex", pending);
+    }
+  }
+
+  private flushPendingCodexDaemonTurns(ref: string): void {
+    for (const [key, pending] of this.pendingCodexDaemonTurns) {
+      if (pending.ref === ref) this.flushCodexDaemonTurn(key);
+    }
+  }
+
+  private reportCodexTurn(ref: CliSessionRef, reason: CliTurnReason, endedAt: number, error?: string, turnId?: string): void {
+    const key = JSON.stringify([ref, turnId ?? endedAt]);
+    const pending = this.pendingCodexDaemonTurns.get(key);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pendingCodexDaemonTurns.delete(key);
+      // A plain end marker carries no diagnostic. It must not turn a known
+      // daemon failure into success while we wait for rollout details.
+      if (reason === "end" && pending.reason === "error") {
+        reason = "error";
+        error = pending.error;
+      }
+    }
+    this.turns.report(ref, reason, "codex", { endedAt, error, turnId });
+  }
+
+  private handleCodexDaemonTurn(
+    ref: CliSessionRef,
+    reason: CliTurnReason,
+    endedAt: number,
+    error?: string,
+    turnId?: string,
+    hasErrorDetail?: boolean,
+  ): void {
+    if (this.detached || this.turns.hasReportedTurn(ref, turnId)) return;
+    const specificFailure = hasErrorDetail && error && error !== CODEX_TURN_FAILURE;
+    const graceMs = this.options.codexDaemonDetailGraceMs ?? 250;
+    if (graceMs > 0 && (reason === "end" || (reason === "error" && !specificFailure))) {
+      if (!this.codexTails.has(ref)) {
+        const mine = this.nexbotTerminals();
+        if (mine.has(ref)) this.syncCodexTails(mine);
+      }
+      const tail = this.codexTails.get(ref);
+      if (tail) {
+        const key = JSON.stringify([ref, turnId ?? endedAt]);
+        const existing = this.pendingCodexDaemonTurns.get(key);
+        if (existing) {
+          if (reason === "error") {
+            existing.reason = reason;
+            existing.error = error;
+          }
+          return;
+        }
+        if (this.pendingCodexDaemonTurns.size >= 256) {
+          const oldest = this.pendingCodexDaemonTurns.keys().next().value;
+          if (oldest !== undefined) this.flushCodexDaemonTurn(oldest);
+        }
+        const timer = setTimeout(() => this.flushCodexDaemonTurn(key), graceMs);
+        timer.unref?.();
+        this.pendingCodexDaemonTurns.set(key, { ref, reason, endedAt, error, turnId, scopeEpoch: this.scopeEpoch, timer });
+        void tail.reader.poll();
+        return;
+      }
+    }
+    this.reportCodexTurn(ref, reason, endedAt, error, turnId);
+  }
+
+  private recheckCodexTails(): void {
+    if (this.detached || !this.link_) return;
+    const mine = this.nexbotTerminals();
+    this.syncCodexTails(mine);
+    for (const [ref, tail] of Array.from(this.codexTails)) {
+      if (!mine.has(ref) || tail.scopeEpoch !== this.scopeEpoch) continue;
+      this.track(
+        tail.reader
+          .poll()
+          .then(() => (this.codexTails.get(ref) === tail && !this.detached && this.scopeEpoch === tail.scopeEpoch ? tail.reader.page() : null))
+          .then((page) => {
+            if (page) tail.checkTail(page);
+          })
+          .catch(() => undefined),
+      );
+    }
   }
 
   private cancelFallback(ref: string): void {
@@ -3963,34 +4154,94 @@ export class CliAgentBridge {
 
   /** Follows the rollout of every Codex session in a nex_bot terminal for its turn ends and aborts. */
   private syncCodexTails(mine: ReadonlyMap<string, string>): void {
-    for (const [ref, reader] of Array.from(this.codexTails)) {
-      if (mine.has(ref)) continue;
-      reader.close();
+    for (const [ref, tail] of Array.from(this.codexTails)) {
+      if (mine.has(ref) && tail.scopeEpoch === this.scopeEpoch) continue;
+      this.flushPendingCodexDaemonTurns(ref);
+      tail.reader.close();
       this.codexTails.delete(ref);
     }
-    for (const ref of mine.keys()) {
+    for (const [ref, address] of mine) {
       const parsed = parseCliRef(ref);
-      if (!parsed || !harnessFor(parsed.engine)?.features.transcriptTurnTails || this.codexTails.has(ref)) continue;
+      if (!parsed || !harnessFor(parsed.engine)?.features.transcriptTurnTails) continue;
       const file = this.discovery.transcriptFor(ref);
       if (!file) continue;
+      const existing = this.codexTails.get(ref);
+      if (existing && existing.file === file && existing.address === address && existing.scopeEpoch === this.scopeEpoch) continue;
+      if (existing) {
+        existing.reader.close();
+        this.codexTails.delete(ref);
+      }
+      const info = this.terminals.get(address);
+      // Use the terminal's real launch time so fast failures before rollout discovery are caught,
+      // while restored terminals (`registeredAt === 0`) and resumed sessions never replay old history.
+      const observingSince = info && info.registeredAt > 0 ? info.registeredAt : this.observeErrorsSince;
+      const segment = path.basename(file).replace(/\.jsonl$/i, "");
+      const tailScopeEpoch = this.scopeEpoch;
+      let tailEntry: {
+        reader: TranscriptReader;
+        file: string;
+        address: string;
+        scopeEpoch: number;
+        checkTail: (page: ReaderPage) => void;
+      };
+      // Recover an unemitted terminal failure within the observation window on startup, format-switch
+      // reset, reader rebuild, or reconnect, without attributing a stale failure to a newer turn.
+      const checkTail = ({ items }: ReaderPage): void => {
+        if (this.detached || this.scopeEpoch !== tailScopeEpoch || this.codexTails.get(ref) !== tailEntry) return;
+        let endedTurn: { ts: number; turnId?: string } | null = null;
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          const item = items[i]!;
+          if (isCodexFailureNotice(item)) {
+            const turnId = codexTurnIdFromItem(item, segment);
+            if (endedTurn && (endedTurn.turnId || turnId ? endedTurn.turnId !== turnId : endedTurn.ts !== item.ts)) break;
+            const endedAt = endedTurn ? endedTurn.ts : item.ts;
+            if (endedAt >= observingSince) {
+              this.reportCodexTurn(ref as CliSessionRef, "error", endedAt, item.text, turnId ?? endedTurn?.turnId);
+            }
+            break;
+          }
+          if (item.kind === "turn") {
+            if (endedTurn) break;
+            if (item.phase !== "ended" || item.ts < observingSince) break;
+            endedTurn = { ts: item.ts, turnId: codexTurnIdFromItem(item, segment) };
+            continue;
+          }
+          if (item.kind === "user" && !item.queued) break;
+        }
+      };
       const reader = new TranscriptReader({
         path: file,
         engine: parsed.engine,
+        onReset: checkTail,
         onItems: (items) => {
+          if (this.detached || this.scopeEpoch !== tailScopeEpoch || this.codexTails.get(ref) !== tailEntry) return;
           for (const item of items) {
+            // The notice precedes its native end marker. TurnTracker deduplicates
+            // by native turnId (or endedAt when absent), even if split across batches.
+            if (isCodexFailureNotice(item)) {
+              this.reportCodexTurn(ref as CliSessionRef, "error", item.ts, item.text, codexTurnIdFromItem(item, segment));
+              continue;
+            }
             if (item.kind !== "turn" || item.phase === "started") continue;
-            this.turns.report(ref as CliSessionRef, item.phase === "aborted" ? "interrupted" : "end", "codex", { endedAt: item.ts });
+            this.reportCodexTurn(
+              ref as CliSessionRef,
+              item.phase === "aborted" ? "interrupted" : "end",
+              item.ts,
+              undefined,
+              codexTurnIdFromItem(item, segment),
+            );
           }
         },
         ...(this.options.readerPollMs === undefined ? {} : { pollMs: this.options.readerPollMs }),
       });
-      this.codexTails.set(ref, reader);
+      tailEntry = { reader, file, address, scopeEpoch: tailScopeEpoch, checkTail };
+      this.codexTails.set(ref, tailEntry);
       this.track(
         reader.start().then(
-          () => undefined,
+          checkTail,
           (error) => {
             this.log("warn", `following ${ref} for turn ends failed: ${String(error)}`);
-            if (this.codexTails.get(ref) === reader) this.codexTails.delete(ref);
+            if (this.codexTails.get(ref) === tailEntry) this.codexTails.delete(ref);
             reader.close();
           },
         ),
@@ -4504,7 +4755,7 @@ export class CliAgentBridge {
     if (expectedGen !== undefined && expectedGen !== this.hcGeneration) return;
     if (expectedScope !== undefined && expectedScope !== activeScopeKey) return;
     const live = new Set<string>();
-    const now = Date.now();
+    const now = this.now();
     const syntheticPidMode = Boolean(this.options.endProcess && !this.options.readProcessCreateTime);
     for (const terminal of terminals) {
       if (terminal.state !== "live") continue;
@@ -4795,7 +5046,7 @@ export class CliAgentBridge {
 
   private tryClaims(): void {
     if (this.pending.length === 0) return;
-    const now = Date.now();
+    const now = this.now();
     const activeScopeKey = this.getScopeKey();
     const limit = this.options.codexClaimMs ?? 10 * 60_000;
     const mapped = new Set(this.observedTerminals().keys());
@@ -4964,7 +5215,7 @@ export class CliAgentBridge {
   /** Poll once for both views. The legacy stream still uses exactly its raw
    * PAGE_SIZE window; the local turn index can seek further behind that page. */
   private async startAppWatch(watch: Watch, source: HarnessWatchSource): Promise<void> {
-    const hasOverlays = watch.engine === "agy" || watch.engine === "zcode";
+    const hasOverlays = watch.engine === "pi" || watch.engine === "agy" || watch.engine === "zcode";
     const previous = this.transcriptEpochs.get(watch.ref);
     const checkpoint = previous?.epoch === watch.initialEpoch ? previous.persisted : undefined;
     let marker: string | undefined, polling: Promise<void> | undefined;
@@ -5205,7 +5456,7 @@ export class CliAgentBridge {
   }
 
   private failure(error: unknown): { code: CliErrorCode; message: string } {
-    if (error instanceof OpFailure || error instanceof AgyError || error instanceof ZcodeError || error instanceof FileReadError) return { code: error.code, message: clipUnits(error.message, CLI_LIMITS.message) };
+    if (error instanceof OpFailure || error instanceof PiError || error instanceof AgyError || error instanceof ZcodeError || error instanceof FileReadError) return { code: error.code, message: clipUnits(error.message, CLI_LIMITS.message) };
     if (error instanceof DeadlineError) return { code: "unknown", message: CLI_ERROR_TEXT.unknown };
     if (error instanceof LaunchError) {
       const code: CliErrorCode = error.kind === "invalid_cwd" ? "cwd_missing" : error.kind === "cli_not_found" ? "cli_missing" : "invalid";
@@ -5421,10 +5672,13 @@ export class CliAgentBridge {
         if (!parsed) throw new OpFailure("invalid");
         return this.exclusive(q.ref, async () => {
           const row = this.discovery.get(q.ref);
-          const externalRunning = row && row.liveIn !== "nexbot" && row.sendVia !== "acp" && row.state !== "stopped";
-          if (externalRunning) throw new OpFailure("conflict", "该会话正在外部终端运行，请先在外部结束");
+          if (row && isExternalCliSession(row)) throw new OpFailure("conflict", "该会话正在外部终端运行，请先在外部结束");
           if (row && (row.state === "running" || row.state === "waiting") && !q.force) {
             throw new OpFailure("busy", "session_busy");
+          }
+          if (parsed.engine === "pi") {
+            await this.pi.stopSession(parsed.nativeId);
+            return { stopped: true };
           }
           if (parsed.engine === "agy") {
             const stopped = await this.agy.stopSession(parsed.nativeId);
@@ -6548,10 +6802,10 @@ export class CliAgentBridge {
       }
     }
 
-    // Only close shared AGY/ZCode runtimes if scope did NOT switch to another account during cleanup (P1.03 / S2.03).
+    // Only close shared AGY/ZCode/Pi runtimes if scope did NOT switch to another account during cleanup (P1.03 / S2.03).
     let runtimesUnverified = false;
     if (stillSameScope()) {
-      const runtimeClosures = await Promise.allSettled([this.agy.close(), this.zcode.close()]);
+      const runtimeClosures = await Promise.allSettled([this.agy.close(), this.zcode.close(), this.pi.close()]);
       if (runtimeClosures[0].status === "rejected") {
         runtimesUnverified = true;
         result.failed.push({ address: "runtime:agy", detail: String(runtimeClosures[0].reason) });
@@ -6560,12 +6814,16 @@ export class CliAgentBridge {
         runtimesUnverified = true;
         result.failed.push({ address: "runtime:zcode", detail: String(runtimeClosures[1].reason) });
       }
+      if (runtimeClosures[2].status === "rejected") {
+        runtimesUnverified = true;
+        result.failed.push({ address: "runtime:pi", detail: String(runtimeClosures[2].reason) });
+      }
     } else {
       runtimesUnverified = true;
       result.unverified.push({
         launchId: "scope-runtimes",
         address: null,
-        detail: "scope switched during cleanup; skipped closing active AGY/ZCode runtimes",
+        detail: "scope switched during cleanup; skipped closing active AGY/ZCode/Pi runtimes",
       });
     }
 
@@ -6650,7 +6908,7 @@ export class CliAgentBridge {
     const row = this.session(ref);
     const file = this.discovery.transcriptFor(ref);
     const live = this.watches.get(ref)?.reader;
-    const reader = file ? live ?? new TranscriptReader({ path: file, engine: row.engine, watch: false }) : undefined;
+    const reader = file && row.engine !== "pi" ? live ?? new TranscriptReader({ path: file, engine: row.engine, watch: false }) : undefined;
     const chat = !reader ? this.watchSourceFor(ref, row) : null;
     try {
       const source = reader ? await reader.imageSource(itemId, locator)
@@ -7180,13 +7438,13 @@ export class CliAgentBridge {
     cwd: string,
     accountId?: string | null,
     launchOptions?: CliLaunchOptions,
-    ownership?: { launchId: string; scopeKey: string; processCreateTime: string | null; configDir: string; hcGeneration?: number; launchSettingsFile?: string },
+    ownership?: { launchId: string; scopeKey: string; processCreateTime: string | null; configDir: string; hcGeneration?: number; launchSettingsFile?: string; launchedAt?: number },
   ): TerminalInfo {
     const { permissions, effort } = launchOptions ?? {};
     for (const [address, lost] of this.lostTerminals) {
       if (address === terminal.address || (lost.owner.engine === engine && lost.owner.nativeId === nativeId)) this.lostTerminals.delete(address);
     }
-    const now = Date.now();
+    const now = this.now();
     const syntheticPidMode = Boolean(this.options.endProcess && !this.options.readProcessCreateTime);
     // Only mark provenOwned when complete launch receipt (address, valid pid, and OS createTime in non-synthetic mode) is present (P1.06).
     const hasCompleteReceipt = Boolean(
@@ -7204,7 +7462,7 @@ export class CliAgentBridge {
       engine,
       nativeId,
       cwd,
-      registeredAt: now,
+      registeredAt: ownership?.launchedAt ?? now,
       seen: false,
       usedAt: now,
       accountId: accountId ?? null,
@@ -7441,9 +7699,10 @@ export class CliAgentBridge {
       const parsed = parseCliOpResult("start", cached.reply.result);
       if (
         parsed &&
+        (!parsed.ref.startsWith("pi:") || this.pi.rows().some(row => cliRef("pi", row.nativeId) === parsed.ref)) &&
         (!parsed.ref.startsWith("agy:") || this.agy.rows().some((row) => cliRef("agy", row.nativeId) === parsed.ref)) &&
         (!parsed.ref.startsWith("zcode:") || this.zcode.rows().some((row) => cliRef("zcode", row.nativeId) === parsed.ref)) &&
-        (parsed.ref.startsWith("agy:") || parsed.ref.startsWith("zcode:") || !!this.discovery.get(parsed.ref) || !!this.addressFor(parsed.ref))
+        (parsed.ref.startsWith("pi:") || parsed.ref.startsWith("agy:") || parsed.ref.startsWith("zcode:") || !!this.discovery.get(parsed.ref) || !!this.addressFor(parsed.ref))
       ) {
         return parsed;
       }
@@ -7486,7 +7745,7 @@ export class CliAgentBridge {
             });
           }
         }
-        let cwd = args.cwd;
+        let cwd = fork?.row.cwd ?? args.cwd;
         if (args.worktree) {
           const built = await this.git.worktree(cwd, args.worktree.branch, args.worktree.requestId, {
             platform: this.platform,
@@ -7719,7 +7978,7 @@ export class CliAgentBridge {
     if (!claudeSettingsWritten) {
       launchSettingsFile = await this.writeClaudeLaunchSettings(args.engine, plan, overrides, accountSettings?.dir);
     }
-    const launchedAt = Date.now();
+    const launchedAt = this.now();
     const launchConfigDir = targetConfigDir ?? codexHome ?? "";
     if (this.stoppingScopes.has(scopeKey) || this.scopeEpoch !== startScopeEpoch) throw new OpFailure("paused", "正在停止本机后台任务");
     let spawnedHcGen = this.hcGeneration;
@@ -7798,6 +8057,7 @@ export class CliAgentBridge {
               processCreateTime,
               configDir: launchConfigDir,
               hcGeneration: runResult.hcGeneration,
+              launchedAt,
               ...(launchSettingsFile ? { launchSettingsFile } : {}),
             });
           }
@@ -7988,6 +8248,7 @@ export class CliAgentBridge {
           throw new OpFailure("hc_unavailable", "终端管理器端点正被其他实例占用，请稍后重试");
         }
         let runResult: { terminal: HcTerminal; hc: HcLike; hcGeneration: number };
+        let launchedAt = this.now();
         this.pendingLaunchSettlements += 1;
         try {
           try {
@@ -8026,6 +8287,7 @@ export class CliAgentBridge {
               registeredGen: this.hcRegisteredGen,
               holdsCrossLock: Boolean(releaseCross),
             };
+            launchedAt = this.now();
             this.store.recordLaunchIntent({
               launchId,
               scopeKey,
@@ -8034,6 +8296,7 @@ export class CliAgentBridge {
               accountId: resolvedContinueAccount?.row.id ?? null,
               cwd: plan.cwd,
               configDir: launchConfigDir,
+              createdAt: launchedAt,
             });
             try {
               runResult = await this.runTerminal(hc, parsed.engine, plan, clampTermSize(args.cols ?? size.cols, args.rows ?? size.rows), hcContext);
@@ -8067,6 +8330,7 @@ export class CliAgentBridge {
               processCreateTime,
               configDir: launchConfigDir,
               hcGeneration: runResult.hcGeneration,
+              launchedAt,
               ...(launchSettingsFile ? { launchSettingsFile } : {}),
             });
           }
@@ -8190,7 +8454,10 @@ export class CliAgentBridge {
   private async sendCompact({ ref, requestedAt, instructions }: CliOpArgs["compact"], deadline: number, signal: AbortSignal): Promise<CliOpResult["compact"]> {
     const link = this.link_, hc = this.hc;
     if (!link || this.detached) throw new OpFailure("device_offline");
-    const { engine, nativeId, configDir } = this.session(ref);
+    const row = this.session(ref);
+    const { engine, nativeId, configDir } = row;
+    const custom = await this.driver(engine)?.compact?.({ ref, requestedAt, instructions }, row, deadline);
+    if (custom) return custom;
     if (engine !== "claude" && engine !== "codex") throw new OpFailure("invalid");
     const address = this.terminalOf(ref);
     if (!hc || hc.state().status !== "ready") throw new OpFailure("hc_unavailable");
@@ -9187,7 +9454,7 @@ export class CliAgentBridge {
         continue;
       }
       const file = this.discovery.transcriptFor(ref);
-      if (file) {
+      if (file && row.engine !== "pi") {
         sources.push({ ref, engine: row.engine, file });
         continue;
       }

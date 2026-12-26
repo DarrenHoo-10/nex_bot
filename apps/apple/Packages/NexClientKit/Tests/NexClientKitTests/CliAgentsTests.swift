@@ -762,6 +762,7 @@ final class CliAgentsTests: XCTestCase {
             (CliEngine.claude, "inbox", CliLiveIn.desktop),
             (CliEngine.codex, "inbox", CliLiveIn.desktop),
             (CliEngine.codex, "daemon", CliLiveIn.terminal),
+            (CliEngine.pi, "rpc", CliLiveIn.background),
             (CliEngine.agy, "acp", CliLiveIn.background),
             (CliEngine.zcode, "host", CliLiveIn.background),
         ] {
@@ -870,6 +871,8 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliSessions.deviceBlocker(CliDevice(id: "d", name: "n", online: true, cliAgents: CliCapability(engines: [.claude], terminal: CliTerminalCapability(ready: false)))), "终端组件不可用")
         XCTAssertEqual(CliSessions.deviceBlocker(CliDevice(id: "d", name: "n", online: true, cliAgents: CliCapability(engines: [.claude], terminal: CliTerminalCapability(ready: false, error: "版本过低")))), "版本过低")
         XCTAssertEqual(CliSessions.deviceBlocker(CliDevice(id: "d", name: "n", online: true, cliAgents: CliCapability(engines: [], terminal: CliTerminalCapability(ready: true)))), "找不到可用的运行工具")
+        let pi = CliDevice(id: "pi", name: "Pi", online: true, cliAgents: CliCapability(engines: [.pi], terminal: CliTerminalCapability(ready: false)))
+        XCTAssertNil(CliSessions.deviceBlocker(pi, engine: .pi))
         let agy = CliDevice(id: "d", name: "n", online: true, cliAgents: CliCapability(engines: [.agy], terminal: CliTerminalCapability(ready: false)))
         XCTAssertNil(CliSessions.deviceBlocker(agy, engine: .agy))
         let zcode = CliDevice(id: "d", name: "n", online: true, cliAgents: CliCapability(engines: [.zcode], terminal: CliTerminalCapability(ready: false)))
@@ -1091,6 +1094,11 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliPermissions.modes(engine: .codex, features: all), [.readonly, .ask, .full])
         XCTAssertEqual(CliPermissions.modes(engine: .zcode, features: all), [.plan, .ask, .edits, .full])
         XCTAssertEqual(CliPermissions.modes(engine: .agy, features: all), [.ask, .edits, .full])
+        XCTAssertEqual(CliPermissions.modes(engine: .pi, features: all), [.readonly, .ask, .edits, .full])
+        XCTAssertEqual(CliCompact.instructions(in: "/compact focus", engine: .pi), "focus")
+        let data = Data(#"{"models":[{"id":"cloudflare/@cf/a","label":"Cloudflare"},{"id":"@bad","label":"Bad"}]}"#.utf8)
+        let catalog = try? JSONDecoder().decode(CliModelCatalog.self, from: data)
+        XCTAssertEqual(catalog?.models.map(\.id), ["cloudflare/@cf/a"])
         XCTAssertEqual(CliPermissions.modes(engine: .claude, features: ["permissions"]), [.ask, .full], "an older executor takes only these")
         XCTAssertTrue(CliPermissions.modes(engine: .claude, features: []).isEmpty)
         XCTAssertEqual(CliPermissions.label(engine: .codex, mode: .ask), "默认")

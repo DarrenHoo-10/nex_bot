@@ -19,6 +19,7 @@ export const CLI_TEAM_DISPATCH_MODES: readonly CliTeamDispatchMode[] = ["prompt"
 
 export const CLI_TEAM_COMMANDS = [
   "devices",
+  "wake",
   "agents",
   "models",
   "start",
@@ -146,7 +147,7 @@ export interface CliTeamWorkerView extends CliTeamTaskLink, CliTeamReviewView {
   /** Oldest request visible to the user, excluding approvals held for the lead. */
   pendingRequest?: CliTeamPendingRequest;
   /** Ended without ever receiving its task or reporting (e.g. a held-then-cancelled start, a session lost before
-   * delivery). It neither takes a place under the worker limit nor appears in any list. */
+   * delivery). This controls history visibility independently of slot accounting. */
   unused?: boolean;
   summary?: string;
   findingsCount?: number;
@@ -179,6 +180,13 @@ export const CLI_NETWORK_PROXY_MODES: readonly CliNetworkProxyMode[] = ["system"
 export const CLI_NETWORK_PROXY_LABEL: Record<CliNetworkProxyMode, string> = { system: "跟随系统代理", off: "不干预" };
 
 export const MAX_TEAM_SCRIPT_CHARS = 16_000;
+export const MAX_TEAM_WORKERS = 20;
+
+export function teamWorkerLimit(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(1, Math.min(MAX_TEAM_WORKERS, Math.round(value)))
+    : DEFAULT_TEAM_SETTINGS.maxWorkers;
+}
 
 export interface CliTeamSettings {
   dispatchMode: CliTeamDispatchMode;
@@ -229,9 +237,9 @@ export const DEFAULT_TEAM_SETTINGS: CliTeamSettings = {
   maxWorkers: 5,
   allowNexInAsk: true,
   networkProxy: "system",
-  enabledEngines: ["claude", "codex", "agy"],
-  installedEngines: ["claude", "codex", "agy"],
-  defaultPermissions: { claude: "default", codex: "default", agy: "default" },
+  enabledEngines: ["claude", "codex", "agy", "pi"],
+  installedEngines: ["claude", "codex", "agy", "pi"],
+  defaultPermissions: { claude: "default", codex: "default", agy: "default", pi: "full" },
   script: "",
   limits: {
     mailPerHour: 60,
@@ -1032,7 +1040,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   let accountArg: string | undefined;
   let inArg: string | undefined;
   let sendMode: "steer" | "queue" | undefined;
-  const reviewFlags = new Set<string>();
+  const scopedFlags = new Set<string>();
   for (let i = 2; i < tokens.length; i++) {
     const tok = tokens[i]!;
     if (tok === "-h") continue;
@@ -1056,7 +1064,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
         if (!value || value !== value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         cwdArg = value;
       } else if (name === "device") {
-        if ((sub !== "start" && sub !== "agents" && sub !== "models") || deviceArg !== undefined) return null;
+        if ((sub !== "start" && sub !== "agents" && sub !== "models" && sub !== "wake") || deviceArg !== undefined) return null;
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || !value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         deviceArg = value;
@@ -1070,14 +1078,14 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || value !== value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         inArg = value;
-      } else if (["review", "review-model", "review-effort", "review-rounds", "assignment", "verdict"].includes(name)) {
-        if (reviewFlags.has(name)) return null;
-        reviewFlags.add(name);
+      } else if (["run-title", "review", "review-model", "review-effort", "review-rounds", "assignment", "verdict"].includes(name)) {
+        if (scopedFlags.has(name)) return null;
+        scopedFlags.add(name);
         const allowed = name === "assignment" ? ["report", "decide"] : name === "verdict" ? ["report"]
-          : name === "review-rounds" ? ["start"] : ["start", "decide"];
+          : name === "review-rounds" || name === "run-title" ? ["start"] : ["start", "decide"];
         if (!allowed.includes(sub)) return null;
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
-        if (!value || value.startsWith("--") || (name === "review-rounds" && !/^[1-5]$/.test(value))) return null;
+        if (!value?.trim() || value.startsWith("--") || (name === "review-rounds" && !/^[1-5]$/.test(value))) return null;
         if (name === "verdict" && !["pass", "fail"].includes(value)) return null;
       } else if (name === "findings") {
         if (sub !== "report") return null;
@@ -1556,7 +1564,7 @@ export function detectDirectAgentCliBypass(command: unknown, depth = 0): { engin
 // ---------------------------------------------------------------------------
 // Wire parsers (no runtime import from cli-agents.ts to avoid circular deps)
 
-const ENGINES: readonly CliEngine[] = ["claude", "codex", "zcode", "agy"];
+const ENGINES: readonly CliEngine[] = ["claude", "codex", "zcode", "agy", "pi"];
 const PERMISSION_MODES: readonly CliPermissionMode[] = ["full", "ask", "edits", "plan", "auto", "readonly"];
 const DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const NATIVE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._=-]{0,199}$/;
@@ -1688,7 +1696,7 @@ export function parseTeamRun(value: unknown): CliTeamRunView | null {
     ? row.status as CliTeamRunStatus
     : "finished";
   const workers = Array.isArray(row.workers)
-    ? row.workers.slice(0, 100).map(parseTeamWorker).filter((entry): entry is CliTeamWorkerView => entry !== null)
+    ? row.workers.map(parseTeamWorker).filter((entry): entry is CliTeamWorkerView => entry !== null)
     : [];
   if (row.dispatchId !== undefined && !validLinkId(row.dispatchId)) return null;
   for (const worker of workers) {
@@ -1702,7 +1710,7 @@ export function parseTeamRun(value: unknown): CliTeamRunView | null {
     leadKey: row.leadKey,
     title: typeof row.title === "string" && row.title.trim() ? row.title.trim().slice(0, 200) : "协作",
     status,
-    limit: typeof row.limit === "number" && Number.isFinite(row.limit) && row.limit >= 1 ? Math.min(20, Math.round(row.limit)) : 5,
+    limit: teamWorkerLimit(row.limit),
     ...(typeof row.limitHit === "string" && row.limitHit.trim() ? { limitHit: row.limitHit.trim().slice(0, 300) } : {}),
     ...(typeof row.heldCount === "number" && Number.isFinite(row.heldCount) && row.heldCount > 0 ? { heldCount: Math.round(row.heldCount) } : {}),
     ...(typeof row.summary === "string" && row.summary.trim() ? { summary: row.summary.trim().slice(0, 4000) } : {}),
@@ -1723,9 +1731,7 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
   const dispatchMode = typeof row.dispatchMode === "string" && (CLI_TEAM_DISPATCH_MODES as readonly string[]).includes(row.dispatchMode)
     ? row.dispatchMode as CliTeamDispatchMode
     : DEFAULT_TEAM_SETTINGS.dispatchMode;
-  const maxWorkers = typeof row.maxWorkers === "number" && Number.isFinite(row.maxWorkers)
-    ? Math.max(1, Math.min(10, Math.round(row.maxWorkers)))
-    : DEFAULT_TEAM_SETTINGS.maxWorkers;
+  const maxWorkers = teamWorkerLimit(row.maxWorkers);
   const allowNexInAsk = typeof row.allowNexInAsk === "boolean"
     ? row.allowNexInAsk
     : typeof row.allowNexagentInAsk === "boolean"

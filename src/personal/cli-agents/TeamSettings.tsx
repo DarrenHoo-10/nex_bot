@@ -9,7 +9,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { fetchTeamSettings, saveTeamSettings } from "./api";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { CLI_NETWORK_PROXY_LABEL, CLI_NETWORK_PROXY_MODES, MAX_TEAM_SCRIPT_CHARS, type CliNetworkProxyMode } from "../../../shared/cli-team";
+import { CLI_NETWORK_PROXY_LABEL, CLI_NETWORK_PROXY_MODES, MAX_TEAM_SCRIPT_CHARS, MAX_TEAM_WORKERS, type CliNetworkProxyMode } from "../../../shared/cli-team";
 import { SegmentedControl } from "../ui/motion";
 import {
   DEFAULT_TEAM_SETTINGS,
@@ -23,11 +23,10 @@ const DISPATCH_OPTIONS: Array<{ mode: CliTeamDispatchMode; hint: string; crew: P
   { mode: "auto", hint: "主会话认为需要时，可主动开启协作并派活", crew: ["blue", "green", "apricot"] },
   { mode: "off", hint: "禁止所有会话派活", crew: ["blue"], asleep: true },
 ];
-const WORKER_LIMITS = [1, 2, 3, 4, 5, 6, 8, 10];
 
 const NETWORK_PROXY_OPTIONS = CLI_NETWORK_PROXY_MODES.map((mode) => ({ value: mode, label: CLI_NETWORK_PROXY_LABEL[mode] }));
 
-const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy"];
+const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy", "pi"];
 
 const SCRIPT_PLACEHOLDER = [
   "用自然语言描述协作规则，主会话开启协作时注入提示词，例如：",
@@ -140,11 +139,11 @@ export function TeamSettings({ active }: { active: boolean }) {
           <div className="pref-row">
             <div className="pref-copy"><strong>单个主会话工人上限</strong></div>
             <div className="pref-stepper" role="group" aria-label="单个主会话工人上限">
-              <button type="button" aria-label="减少" disabled={saving || settings.maxWorkers <= WORKER_LIMITS[0]}
-                onClick={() => void update({ maxWorkers: WORKER_LIMITS.filter(count => count < settings.maxWorkers).pop() ?? WORKER_LIMITS[0] })}><Minus size={15}/></button>
+              <button type="button" aria-label="减少" disabled={saving || settings.maxWorkers <= 1}
+                onClick={() => void update({ maxWorkers: settings.maxWorkers - 1 })}><Minus size={15}/></button>
               <output>{settings.maxWorkers}</output>
-              <button type="button" aria-label="增加" disabled={saving || settings.maxWorkers >= WORKER_LIMITS[WORKER_LIMITS.length - 1]}
-                onClick={() => void update({ maxWorkers: WORKER_LIMITS.find(count => count > settings.maxWorkers) ?? settings.maxWorkers })}><Plus size={15}/></button>
+              <button type="button" aria-label="增加" disabled={saving || settings.maxWorkers >= MAX_TEAM_WORKERS}
+                onClick={() => void update({ maxWorkers: settings.maxWorkers + 1 })}><Plus size={15}/></button>
             </div>
           </div>
           <div className="pref-row">

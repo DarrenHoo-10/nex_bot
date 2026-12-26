@@ -5,7 +5,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 type Bridge = { mode?: string; platform?: string; openExternal?: (url: string) => Promise<void>; focusWindow?: () => Promise<void>; forgetLogin?: () => Promise<void> };
 const fixture = vi.hoisted(() => ({ api: vi.fn(), desktop: undefined as undefined | Bridge }));
-vi.mock("./api", () => ({ api: fixture.api, get desktop() { return fixture.desktop; } }));
+vi.mock("./api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./api")>(),
+  api: fixture.api,
+  get desktop() { return fixture.desktop; },
+}));
 vi.mock("./local-content-cache", () => ({ clearLocalCache: vi.fn(), purgeLocalCache: vi.fn(async () => {}) }));
 import { AccountDeletion, LoginGate } from "./auth";
 import { AccountMethods } from "./AccountMethods";
@@ -198,16 +202,34 @@ it("defaults registration to email and keeps form data and the resend timer acro
   expect(finish).not.toHaveBeenCalled();
 });
 
-it("offers the user center when a legacy registration service still requires an invitation", async () => {
+it("retries a legacy invitation challenge in place without discarding the email or nickname", async () => {
+  const invite = "ABCDEFGH-JKLMNOPQ-RSTUVWXY";
   core({
     "client/identity": () => ({ loginMethods: ["password"] }),
-    "auth/register/code": () => { throw Object.assign(failure("请前往用户中心使用邀请码注册", 409), { code: "invite_required" }); },
+    "auth/register/code": body => {
+      if (body.invite !== invite) throw Object.assign(failure("需要邀请码", 409), { code: "invite_required" });
+      return { status: "accepted" };
+    },
+    "auth/register": () => ({ status: "registered" }),
   });
   await act(async () => root.render(createElement(RegistrationPage, { available: true, privacyLink: null, finish })));
   expect(host.querySelector(".login-tabs")).toBeNull();
+  expect(input("invite")).toBeNull();
+  await type(input("displayName"), "林舟");
   await type(input("email"), "lin@example.test");
   await click(button("获取验证码"));
-  expect(host.querySelector(".login-error a")?.getAttribute("href")).toBe("https://user.nexorai.com.cn/register/nexbot");
+  expect(host.querySelector(".login-error a")).toBeNull();
+  await type(input("invite"), invite);
+  await click(button("获取验证码"));
+  expect(fixture.api).toHaveBeenLastCalledWith("auth/register/code", { email: "lin@example.test", invite });
+  await type(input("code"), "123456");
+  await type(input("password"), "synthetic-password");
+  await submit();
+  expect(fixture.api).toHaveBeenLastCalledWith("auth/register", {
+    email: "lin@example.test", displayName: "林舟", code: "123456", password: "synthetic-password", invite,
+  });
+  expect(host.querySelector("h1")?.textContent).toBe("注册成功");
+  expect(finish).not.toHaveBeenCalled();
 });
 
 const choiceIds = { transactionId: "choice-t", bindingToken: "choice-b", stepId: "choice-s" };

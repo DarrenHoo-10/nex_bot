@@ -16,7 +16,7 @@ const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const OWNER = "synthetic-workbench-owner";
-const CAP = { version: 1, engines: ["claude", "codex", "zcode", "agy"], features: [...CLI_FEATURES], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
+const CAP = { version: 1, engines: ["claude", "codex", "zcode", "agy", "pi"], features: [...CLI_FEATURES], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(read: () => T | undefined | null | false, what = "condition", ms = 4000): Promise<T> {
@@ -129,7 +129,7 @@ async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device,
   return key;
 }
 
-it("recovers tracked or handoff claims only and never replays a steer as a normal send", async () => {
+it("recovers tracked and handoff claims and never replays a steer as a normal send", async () => {
   const { app } = await fixture();
   const { store, cliHub } = app;
   app.cliWorkbench.close();
@@ -152,9 +152,8 @@ it("recovers tracked or handoff claims only and never replays a steer as a norma
   cleanups.push(() => restarted.close());
   const status = (id: string) => store.get("SELECT status FROM cli_agent_outbox WHERE id=?", id)?.status;
   expect(status("untracked")).toBe("claimed");
-  expect(status("steer")).toBe("claimed");
   expect(status("handoff")).toBe("pending");
-  for (const id of ["tracked", "revision", "compact", "handoff-steer"]) {
+  for (const id of ["steer", "tracked", "revision", "compact", "handoff-steer"]) {
     expect(status(id)).toBe("uncertain");
     expect(store.get("SELECT pause_reason FROM cli_agent_queue_state WHERE workbench_id=?", id)?.pause_reason).toBe("uncertain");
   }
@@ -423,7 +422,7 @@ describe("queue delivery", () => {
       const device = await connectDevice(f, `slow-${engine}`);
       const key = await sessionOn(f, device, `slow-${engine}`, "idle", engine);
       const card = "x".repeat(240), text = `看下\n\n${card}`, pasteRanges = [{ start: 4, length: card.length }];
-      expect((await f.call("cli-agents/send", { key, text, clientMessageId: ids.client(), requestId: ids.request(), pasteRanges })).status).toBe(200);
+      expect((await f.call("cli-agents/send", { key, text, delivery: "send", clientMessageId: ids.client(), requestId: ids.request(), pasteRanges })).status).toBe(200);
       const item = { kind: "user", id: "temporary", text, ts: Date.now() - 4_500 };
       const push = (items: unknown[], removeIds?: string[]) => hub.fromDevice(device.id, { type: "cli.items", ref: `${engine}:slow-${engine}`, items, ...(removeIds ? { removeIds } : {}) });
       push([item]);
@@ -510,20 +509,20 @@ describe("queue delivery", () => {
     expect(device.ops("send").map((op) => op.args.text)).toEqual(["/effort xhigh", "这里如果没有就不要渲染"]);
   });
 
-  it("releases the ACP queue only for the matching turn, even when it finishes before the receipt", async () => {
+  it.each([["pi", "rpc"], ["agy", "acp"]])("releases the %s queue only for the matching turn, even when it finishes before the receipt", async (engine, via) => {
     const f = await fixture();
-    const device = await connectDevice(f, "agy-queue");
+    const device = await connectDevice(f, engine + "-queue");
     const nativeId = "c75d00aa-0000-4000-8000-000000000001";
-    const key = keyOf(device, nativeId, "agy");
-    const wire = runningWire(nativeId, { engine: "agy", sendVia: "acp", liveIn: "background", terminal: undefined });
+    const key = keyOf(device, nativeId, engine);
+    const wire = runningWire(nativeId, { engine, sendVia: via, liveIn: "background", terminal: undefined });
     device.sessions([wire], { full: true });
-    await until(() => f.app.cliHub.session(key), "ACP session listed");
+    await until(() => f.app.cliHub.session(key), "protocol session listed");
     const reply = device.onOp;
     device.onOp = (message) => {
       if (message.op !== "send") return reply(message);
       const turn = device.ops("send").length + 1;
-      if (turn === 2) device.turn(nativeId, 1, "agy");
-      if (turn === 3) device.turn(nativeId, 3, "agy");
+      if (turn === 2) device.turn(nativeId, 1, engine);
+      if (turn === 3) device.turn(nativeId, 3, engine);
       return { ok: true, result: { turn, started: true } };
     };
     for (const text of ["B", "C", "D"]) {
@@ -535,12 +534,12 @@ describe("queue delivery", () => {
     await until(() => f.app.cliHub.lastTurn(key)?.turn === 1, "previous turn ended during dispatch");
     await wait(60);
     expect(device.ops("send").map((op) => op.args.text)).toEqual(["B"]);
-    device.turn(nativeId, 1, "agy");
+    device.turn(nativeId, 1, engine);
     await wait(60);
     expect(device.ops("send").map((op) => op.args.text)).toEqual(["B"]);
 
-    device.turn(nativeId, 2, "agy");
-    await until(() => device.ops("send").length === 3, "ACP queue released");
+    device.turn(nativeId, 2, engine);
+    await until(() => device.ops("send").length === 3, "protocol queue released");
     expect(device.ops("send").map((op) => op.args.text)).toEqual(["B", "C", "D"]);
   });
 

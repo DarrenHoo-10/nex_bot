@@ -48,6 +48,8 @@ export interface PublishNativeNexOptions {
   agyConfigDirs?: readonly string[];
   /** Optional ZCode CLI home overrides (defaults to `~/.zcode/cli` + `$ZCODE_CLI_HOME`). */
   zcodeHomes?: readonly string[];
+  /** Optional Pi agent directory overrides (defaults to `~/.pi/agent` + `$PI_CODING_AGENT_DIR`). */
+  piDirs?: readonly string[];
 }
 
 function isSwitchEnabled(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): boolean {
@@ -312,6 +314,7 @@ export function publishNativeNex(options: PublishNativeNexOptions): () => void {
   const envGeminiHome = readEnvConfigDir(options, env, "GEMINI_HOME");
   const envAgyCliDir = readEnvConfigDir(options, env, "ANTIGRAVITY_CLI_CONFIG_DIR");
   const envZcodeHome = readEnvConfigDir(options, env, "ZCODE_CLI_HOME");
+  const envPiDir = readEnvConfigDir(options, env, "PI_CODING_AGENT_DIR");
 
   const resolvedClaudeDirs = options.claudeDirs !== undefined
     ? dedupeAbsoluteDirs(options.claudeDirs, platform)
@@ -336,6 +339,10 @@ export function publishNativeNex(options: PublishNativeNexOptions): () => void {
     ? dedupeAbsoluteDirs(options.zcodeHomes, platform)
     : dedupeAbsoluteDirs([path.join(resolvedHome, ".zcode", "cli"), ...(envZcodeHome ? [envZcodeHome] : [])], platform);
 
+  const resolvedPiDirs = options.piDirs !== undefined
+    ? dedupeAbsoluteDirs(options.piDirs, platform)
+    : dedupeAbsoluteDirs([path.join(resolvedHome, ".pi", "agent"), ...(envPiDir ? [envPiDir] : [])], platform);
+
   const agentsRoot = path.join(resolvedHome, ".agents");
 
   // 1. Clean stale NexBot-managed `nex-open` skills across default & custom roots without touching user files.
@@ -346,10 +353,12 @@ export function publishNativeNex(options: PublishNativeNexOptions): () => void {
       path.join(resolvedHome, ".codex"),
       path.join(resolvedHome, ".gemini", "config"),
       path.join(resolvedHome, ".zcode", "cli"),
+      path.join(resolvedHome, ".pi", "agent"),
       ...resolvedClaudeDirs,
       ...resolvedCodexHomes,
       ...resolvedAgyDirs,
       ...resolvedZcodeHomes,
+      ...resolvedPiDirs,
     ],
     platform,
   );
@@ -364,7 +373,7 @@ export function publishNativeNex(options: PublishNativeNexOptions): () => void {
   // 2. Install native collaboration skill (`nexbot-team`) in existing trusted personal roots.
   if (isSwitchEnabled(env, "NEXBOT_NATIVE_SKILLS", platform)) {
     const skillRoots = dedupeAbsoluteDirs(
-      [agentsRoot, ...resolvedClaudeDirs, ...resolvedCodexHomes, ...resolvedAgyDirs, ...resolvedZcodeHomes],
+      [agentsRoot, ...resolvedClaudeDirs, ...resolvedCodexHomes, ...resolvedAgyDirs, ...resolvedZcodeHomes, ...resolvedPiDirs],
       platform,
     );
     for (const rootDir of skillRoots) {

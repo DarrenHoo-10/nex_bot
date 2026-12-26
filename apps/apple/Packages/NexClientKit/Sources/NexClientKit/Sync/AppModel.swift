@@ -24,7 +24,16 @@ public final class AppModel {
     /// A saved login exists (a failed resume can be retried with ``retryResume()``).
     public private(set) var hasSavedLogin = false
     /// Login form fields; pre-filled from the saved login, `--origin=` or the default.
-    public var origin: String = CoreOrigin.defaultString
+    public var origin: String = CoreOrigin.defaultString {
+        didSet {
+            guard origin != oldValue else { return }
+            cancelRegistration()
+            cancelSMSLogin()
+            loginMethods = .passwordOnly
+        }
+    }
+    public private(set) var registration: EmailRegistration?
+    public var isRegisteringEmail: Bool { registration?.pending != nil }
     public var deviceName: String
     public let options: LaunchOptions
     public var appVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0" }
@@ -128,6 +137,7 @@ public final class AppModel {
 
     /// Resumes the saved login (also the retry after a network failure).
     public func retryResume() async {
+        cancelRegistration()
         attempt?.cancel()
         if resumesFromSavedLogin, !externalSessionAuthority, let connection = await service.savedConnection() {
             // A login or an account switch may have finished while the actor answered.
@@ -173,7 +183,7 @@ public final class AppModel {
 
     /// Password login with the form fields. The caller should clear its password field afterwards.
     public func login(account: String, password: String) async {
-        guard !isLoggingIn else { return }
+        guard !isLoggingIn, registration == nil else { return }
         isLoggingIn = true; defer { isLoggingIn = false }
         let name = deviceName.trimmingCharacters(in: .whitespaces)
         let task = Task {
@@ -225,26 +235,66 @@ public final class AppModel {
         phase = .loggedOut(error: nil)
     }
 
+    // MARK: In-app email registration
+
+    public func beginRegistration() {
+        guard case .loggedOut = phase, registration == nil, accountChoice == nil,
+              !isLoggingIn, !isSendingCode else { return }
+        cancelSMSLogin()
+        phase = .loggedOut(error: nil)
+        registration = EmailRegistration()
+    }
+
+    public func cancelRegistration() {
+        guard let registration else { return }
+        registration.clear()
+        self.registration = nil
+        cancelSMSLogin()
+        if case .loggedOut = phase { phase = .loggedOut(error: nil) }
+    }
+
+    /// Switching tabs keeps both drafts and deadlines but dismisses a failed SMS or provider attempt.
+    public func clearLoginError() {
+        if case .loggedOut(let error?) = phase, !error.isEmpty { phase = .loggedOut(error: nil) }
+    }
+
+    @discardableResult
+    public func performRegistration(_ action: EmailRegistration.Action,
+                                    registered: @escaping @MainActor (String) -> Void) -> Task<Void, Never>? {
+        guard let registration, case .loggedOut = phase, accountChoice == nil,
+              !isLoggingIn, !isSendingCode else { return nil }
+        phase = .loggedOut(error: nil)
+        return registration.perform(action, service: service, origin: loginOrigin) { [weak self, weak registration] email in
+            guard let self, let registration, self.registration === registration, case .loggedOut = self.phase else { return }
+            self.cancelRegistration()
+            registered(email)
+        }
+    }
+
     // MARK: Phone, browser and Apple sign-in
 
     /// Reads which sign-in methods the Core at ``origin`` offers. A failure keeps the current list (submitting then
     /// reports the reason).
     public func loadLoginMethods() async {
         let target = loginOrigin
-        guard let methods = try? await service.loginMethods(origin: target), target == loginOrigin else { return }
+        guard let methods = try? await service.loginMethods(origin: target), !Task.isCancelled, target == loginOrigin else { return }
         loginMethods = methods
     }
 
     /// Phone sign-in, step 1: texts a code to `phone`. Returns true when it was sent.
     @discardableResult
     public func sendSMSCode(phone: String) async -> Bool {
-        guard !isSendingCode, !isLoggingIn else { return false }
+        guard !isSendingCode, !isLoggingIn, !isRegisteringEmail else { return false }
         isSendingCode = true; defer { isSendingCode = false }
+        let target = loginOrigin, draft = registration
         do {
-            smsLogin = try await service.startSMS(origin: loginOrigin, name: loginName, phone: phone.trimmingCharacters(in: .whitespaces))
-            if case .loggedOut(let error?) = phase, !error.isEmpty { phase = .loggedOut(error: nil) }
+            let sent = try await service.startSMS(origin: target, name: loginName, phone: phone.trimmingCharacters(in: .whitespaces))
+            guard target == loginOrigin, registration === draft else { return false }
+            smsLogin = sent
+            clearLoginError()
             return true
         } catch {
+            guard target == loginOrigin, registration === draft else { return false }
             fail(error)
             return false
         }
@@ -260,7 +310,7 @@ public final class AppModel {
 
     /// Phone sign-in, step 2: answers the code of ``smsLogin``. A wrong code can be corrected and sent again.
     public func verifySMSCode(_ code: String) async {
-        guard let login = smsLogin, !isLoggingIn, !isSendingCode, Self.isValidSMSCode(code) else { return }
+        guard let login = smsLogin, !isLoggingIn, !isSendingCode, !isRegisteringEmail, Self.isValidSMSCode(code) else { return }
         isLoggingIn = true; defer { isLoggingIn = false }
         do { accept(try await service.verifySMS(login, code: code)) } catch { fail(error) }
     }
@@ -273,14 +323,14 @@ public final class AppModel {
     /// (failed, cancelled or expired), the transaction expires, or ``cancelBrowserLogin(error:)``. ``browserReturned()``
     /// polls at once.
     public func loginWithBrowser(provider: String, open: @MainActor (URL) -> Bool) async {
-        guard !isLoggingIn else { return }
+        guard !isLoggingIn, !isRegisteringEmail else { return }
         isLoggingIn = true
         defer { isLoggingIn = false; isWaitingForBrowser = false; browserLogin = nil }
         let login: BrowserLogin
         do { login = try await service.startBrowser(origin: loginOrigin, name: loginName, provider: provider) } catch { fail(error); return }
         guard open(login.authorizeURL) else { fail(CoreError(kind: .unsupported, message: "无法打开浏览器，请重试")); return }
         browserLogin = login; browserPollNow = false; isWaitingForBrowser = true
-        if case .loggedOut(let error?) = phase, !error.isEmpty { phase = .loggedOut(error: nil) }
+        clearLoginError()
         let interval = login.pollInterval > 0 ? min(login.pollInterval, 30) : 2
         let expires = Date(timeIntervalSince1970: login.pending.expiresAt / 1000)
         let deadline = expires > Date() ? expires : Date().addingTimeInterval(600)
@@ -347,7 +397,7 @@ public final class AppModel {
     /// Native Sign in with Apple. `authorize` shows the system sheet for the hashed nonce and returns the credential;
     /// throwing ``CoreError/cancelled`` (the user closed the sheet) ends without an error.
     public func loginWithApple(authorize: @MainActor (String) async throws -> AppleIDCredential) async {
-        guard !isLoggingIn else { return }
+        guard !isLoggingIn, !isRegisteringEmail else { return }
         isLoggingIn = true; defer { isLoggingIn = false }
         do {
             let login = try await service.startApple(origin: loginOrigin, name: loginName)
@@ -365,6 +415,7 @@ public final class AppModel {
             connect(connection)
         case .chooseAccount(let choice):
             guard case .loggedOut = phase else { return }
+            cancelRegistration()
             smsLogin = nil
             accountChoice = choice
             phase = .loggedOut(error: nil)
@@ -433,6 +484,7 @@ public final class AppModel {
     }
 
     private func connect(_ connection: Connection, expectingCore coreID: String? = nil) {
+        cancelRegistration()
         workspace?.invalidateForTeardown()
         let store = WorkspaceStore(client: connection.client, timing: timing, chatVisible: !opensOnDirectory)
         store.unverifiedCoreID = coreID

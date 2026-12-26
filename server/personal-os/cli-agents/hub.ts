@@ -1103,14 +1103,18 @@ export class CliAgentHub {
     }
   }
 
+  private managedRoute(engine: unknown, liveIn: unknown, sendVia: unknown): boolean {
+    return liveIn === "nexbot" || (liveIn === "background" &&
+      ((engine === "pi" && sendVia === "rpc") || (engine === "agy" && sendVia === "acp")));
+  }
+
   private isNexbotManagedWire(wire: CliSessionWire): boolean {
-    if (wire.state === "stopped") return false;
-    return wire.liveIn === "nexbot" || (wire.engine === "agy" && wire.sendVia === "acp" && wire.liveIn === "background");
+    return wire.state !== "stopped" && this.managedRoute(wire.engine, wire.liveIn, wire.sendVia);
   }
 
   /** Whether `ref` may use `nex secret`: Core itself started or continued it on `deviceId` (an op record
    * the device cannot write), and the device's current connection reports it live in a NexBot terminal or
-   * ACP. A session the device only reports, without such a record, is refused. */
+   * a managed ACP/RPC process. A session the device only reports, without such a record, is refused. */
   isLiveNexbotSession(deviceId: string, ref: CliSessionRef): boolean {
     if (this.closed || !this.caps.has(deviceId)) return false;
     const key = cliKey(deviceId, ref);
@@ -1118,7 +1122,7 @@ export class CliAgentHub {
     if (gen === undefined || this.liveNexbotSessions.get(key) !== gen) return false;
     const row = this.sessionRow(key);
     if (!row || String(row.device_id) !== deviceId || String(row.state) === "stopped") return false;
-    if (!(row.live_in === "nexbot" || (row.engine === "agy" && this.sendVia.get(key) === "acp" && row.live_in === "background"))) return false;
+    if (!this.managedRoute(row.engine, row.live_in, this.sendVia.get(key))) return false;
     return Boolean(this.store.get(
       "SELECT 1 FROM cli_agent_ops WHERE device_id=? AND session_key=? AND op IN ('start','continue') AND status='succeeded' LIMIT 1",
       deviceId, key,
@@ -2467,7 +2471,7 @@ export class CliAgentHub {
   private async sendCardGuidance(actor: string, key: string, text: string, asyncQuestion: boolean) {
     const { deviceId, ref, engine } = this.requireKey(key);
     const state = this.session(key)?.state;
-    if (engine === "agy" || state === "waiting" || state === "running") {
+    if (engine === "agy" || engine === "pi" || state === "waiting" || state === "running") {
       try {
         const result = await this.op(actor, deviceId, key, "steer", { ref, text });
         if (result.delivery === "unconfirmed") throw new CliOpError("unknown");
@@ -3216,15 +3220,42 @@ export class CliAgentHub {
     return { args: { ...rec, text: combined }, consumedFreshKey: sessionKey };
   }
 
-  /** Optional provider returning wakeable external-bot device IDs and auto-wake handler. */
+  /** Optional provider returning wakeable external-bot device IDs, wake status metadata, and auto-wake handler. */
   wakeableDevicesProvider?: () => ReadonlySet<string>;
-  onWakeDevice?: (deviceId: string, waitOnlineMs?: number) => Promise<{ ok: boolean; online: boolean }>;
+  wakeInfoProvider?: (deviceId: string) => {
+    wakeable: boolean;
+    wakeState: "idle" | "waking" | "failed";
+    wakeError?: string;
+  } | undefined;
+  onWakeDevice?: (deviceId: string, waitOnlineMs?: number) => Promise<{ ok: boolean; online: boolean; detail?: string }>;
+
+  isWakeable(deviceId: string): boolean {
+    const info = this.wakeInfoProvider?.(deviceId);
+    if (info !== undefined) return info.wakeable;
+    return this.wakeableDevicesProvider?.().has(deviceId) ?? false;
+  }
+
+  /** Wakes a sleeping external-bot cloud computer on demand and waits until its NexAgent bridge is online.
+   * Idempotent when already online (does not fire the wake webhook). */
+  async wakeDevice(deviceId: string, waitOnlineMs = 60_000): Promise<{ ok: boolean; online: boolean; detail?: string }> {
+    if (this.closed) return { ok: false, online: false, detail: "服务正在关闭" };
+    if (this.caps.has(deviceId)) return { ok: true, online: true, detail: "设备已在线" };
+    const info = this.wakeInfoProvider?.(deviceId);
+    if (!this.onWakeDevice || !this.isWakeable(deviceId)) {
+      return { ok: false, online: false, detail: info?.wakeError || "该设备不支持远程唤醒" };
+    }
+    const result = await this.onWakeDevice(deviceId, waitOnlineMs).catch(() => ({ ok: false, online: false, detail: "唤醒暂时失败，请稍后重试" }));
+    const cliReady = this.caps.has(deviceId);
+    if (cliReady) return { ok: true, online: true, detail: result.detail || "已唤醒" };
+    if (result.online) return { ok: false, online: false, detail: "设备已上线，但未开启 NexAgent 能力" };
+    return { ok: false, online: false, detail: result.detail || "设备尚未上线，请稍后重试" };
+  }
 
   /** Only state-changing operations and the new-session folder picker wake a sleeping
    * cloud computer; reads stay on the offline cache and never fire the wake webhook. */
   async ensureAwake(deviceId: string, op: CliOp): Promise<void> {
     if (!CLI_WAKE_OPS.has(op) || this.closed || this.caps.has(deviceId) || !this.onWakeDevice) return;
-    if (!this.wakeableDevicesProvider?.().has(deviceId)) return;
+    if (!this.isWakeable(deviceId)) return;
     await this.onWakeDevice(deviceId, 60_000).catch(() => undefined);
   }
 
@@ -4127,16 +4158,30 @@ export class CliAgentHub {
     if (view) this.emitList({ upserts: [view], removes: [] });
   }
 
-  /** Bound desktop devices belonging to the current workspace owner, with live capabilities when online. */
+  /** Bound desktop devices belonging to the current workspace owner, with live capabilities when online
+   * and wake metadata / cached capabilities when sleeping. */
   accountDesktopDevices() {
+    const wakeableSet = this.wakeableDevicesProvider?.();
     return this.store.all(
       `SELECT id,name,platform FROM devices WHERE workspace_id=? AND owner_user_id=? AND status='bound'
        AND platform IN ('windows','macos','linux') ORDER BY created_at,id`,
       this.store.workspace, this.store.owner,
-    ).map((row) => ({
-      id: String(row.id), name: String(row.name), platform: String(row.platform),
-      capability: this.caps.get(String(row.id)),
-    }));
+    ).map((row) => {
+      const id = String(row.id);
+      const capability = this.caps.get(id);
+      const info = this.wakeInfoProvider?.(id);
+      const wakeable = info ? info.wakeable : Boolean(wakeableSet?.has(id));
+      const cachedCapability = !capability && wakeable ? this.lastCaps.get(id) : undefined;
+      return {
+        id,
+        name: String(row.name),
+        platform: String(row.platform),
+        capability,
+        ...(wakeable ? { wakeable: true } : {}),
+        ...(info ? { wakeState: info.wakeState, ...(info.wakeError ? { wakeError: info.wakeError } : {}) } : {}),
+        ...(cachedCapability ? { cachedCapability } : {}),
+      };
+    });
   }
 
   /** A cross-device launch must never rely on a previous connection's sessions or cached capabilities. */

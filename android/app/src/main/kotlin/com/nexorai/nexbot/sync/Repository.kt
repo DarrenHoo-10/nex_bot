@@ -409,6 +409,25 @@ class Repository(
         enterReady(core)
     }
 
+    // The form owns these cancellable requests. They never enter the login/session or device flow.
+    private fun registrationClient(originInput: String): CoreClient = when (val parsed = CoreOrigin.parse(originInput)) {
+        is CoreOrigin.Result.Invalid -> throw CoreException(0, parsed.reason)
+        is CoreOrigin.Result.Valid -> clientFactory(parsed.origin)
+    }
+
+    suspend fun requestRegistrationCode(originInput: String, email: String, invite: String?) =
+        registrationClient(originInput).requestRegistrationCode(email, invite)
+
+    suspend fun registerEmail(
+        originInput: String, displayName: String, email: String, code: String, password: String, invite: String?,
+    ) = registrationClient(originInput).registerEmail(displayName, email, code, password, invite)
+
+    fun resetAuthForm(clearSms: Boolean) {
+        if (_state.value.busy || pendingChoice != null || _state.value.browserLogin != null) return
+        if (clearSms) pendingSms = null
+        _state.update { it.copy(error = null, sms = if (clearSms) null else it.sms) }
+    }
+
     fun login(originInput: String, account: String, password: String) {
         if (password.isEmpty()) {
             _state.update { it.copy(error = "请输入密码") }

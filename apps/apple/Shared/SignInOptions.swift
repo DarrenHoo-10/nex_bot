@@ -7,20 +7,19 @@ import AppKit
 import UIKit
 #endif
 
-/// 获取验证码 with the resend countdown of the code sent to `phone`.
-struct SMSCodeButton: View {
-    let model: AppModel
-    let phone: String
+/// The clock is tied to the destination's deadline, independent of the visible tab.
+struct VerificationCodeButton: View {
+    let resendAt: Date?
+    let sending: Bool
+    let canSend: Bool
     let action: () -> Void
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            let number = phone.trimmingCharacters(in: .whitespaces)
-            let sent = model.smsLogin.flatMap { $0.phone == number ? $0 : nil }
-            let wait = sent?.resendWait(at: context.date) ?? 0
-            let enabled = !number.isEmpty && wait == 0 && !model.isSendingCode && !model.isLoggingIn
+            let wait = max(0, Int((resendAt?.timeIntervalSince(context.date) ?? 0).rounded(.up)))
+            let enabled = canSend && wait == 0 && !sending
             Button(action: action) {
-                Text(title(sent: sent != nil, wait: wait))
+                Text(title(sent: resendAt != nil, wait: wait))
                     .font(Self.codeFont).monospacedDigit()
                     .foregroundStyle(enabled ? Theme.brandInk : Theme.muted)
                     .fixedSize()
@@ -32,7 +31,7 @@ struct SMSCodeButton: View {
     }
 
     private func title(sent: Bool, wait: Int) -> String {
-        if model.isSendingCode { return "发送中…" }
+        if sending { return "发送中…" }
         if wait > 0 { return "\(wait) 秒后重发" }
         return sent ? "重新获取" : "获取验证码"
     }
@@ -55,7 +54,7 @@ struct ExternalSignIn: View {
     @Environment(\.colorScheme) private var scheme
     #endif
 
-    private var busy: Bool { model.isLoggingIn || model.isSendingCode }
+    private var busy: Bool { model.isLoggingIn || model.isSendingCode || model.isRegisteringEmail }
 
     var body: some View {
         let methods = model.loginMethods

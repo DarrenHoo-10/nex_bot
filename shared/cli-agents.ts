@@ -134,11 +134,11 @@ export const CLI_LIMITS = {
 // ---------------------------------------------------------------------------
 // Basic vocabulary
 
-export type CliEngine = "claude" | "codex" | "zcode" | "agy";
+export type CliEngine = "claude" | "codex" | "zcode" | "agy" | "pi";
 export type CliSessionState = "running" | "waiting" | "idle" | "stopped";
 export type CliLiveIn = "nexbot" | "terminal" | "desktop" | "background";
 
-export const CLI_ENGINES: readonly CliEngine[] = ["claude", "codex", "zcode", "agy"];
+export const CLI_ENGINES: readonly CliEngine[] = ["claude", "codex", "zcode", "agy", "pi"];
 export const CLI_SESSION_STATES: readonly CliSessionState[] = ["running", "waiting", "idle", "stopped"];
 export const CLI_LIVE_IN: readonly CliLiveIn[] = ["nexbot", "terminal", "desktop", "background"];
 
@@ -146,8 +146,8 @@ export const CLI_LIVE_IN: readonly CliLiveIn[] = ["nexbot", "terminal", "desktop
  * inbox of a Claude session running on the computer, a Codex app-server daemon
  * the device joined, or the ZCode host the device attached to. Absent: the
  * session cannot be written to. */
-export type CliSendVia = "terminal" | "inbox" | "daemon" | "host" | "acp";
-export const CLI_SEND_VIA: readonly CliSendVia[] = ["terminal", "inbox", "daemon", "host", "acp"];
+export type CliSendVia = "terminal" | "inbox" | "daemon" | "host" | "acp" | "rpc";
+export const CLI_SEND_VIA: readonly CliSendVia[] = ["terminal", "inbox", "daemon", "host", "acp", "rpc"];
 
 /** How the user wants a composed message delivered (workbench plan section 3):
  * straight into the session, held in the outbox until the turn ends, or fed to
@@ -292,6 +292,12 @@ export interface CliSessionWire {
   /** Resolved per-device account id on nodes with the `accounts` feature. */
   accountId?: string;
 }
+
+/** A running external writer must be released before stop or an account handoff. */
+export function isExternalCliSession(session: Pick<CliSessionWire, "state" | "sendVia" | "liveIn">): boolean {
+  return session.state !== "stopped" && session.liveIn !== "nexbot" && session.sendVia !== "acp" && session.sendVia !== "rpc";
+}
+
 
 /** What Core sends to browsers. */
 export interface CliSessionView extends CliSessionWire {
@@ -903,7 +909,8 @@ export function parseCliForkPoint(value: unknown): CliForkPoint | null {
 
 export function canCompactSession(session: CliSessionView, features?: readonly string[]): boolean {
   return features?.includes("compact") === true && session.online && session.state !== "stopped" && !session.archived && !session.hidden &&
-    session.liveIn === "nexbot" && !!session.terminal && (session.engine === "claude" || session.engine === "codex");
+    ((session.engine === "pi" && session.sendVia === "rpc" && session.liveIn === "background") ||
+      (session.liveIn === "nexbot" && !!session.terminal && (session.engine === "claude" || session.engine === "codex")));
 }
 
 /** Safe to show in the queue. Never forward raw terminal diagnostics. */
@@ -959,6 +966,7 @@ export function hasCliFeature(capability: CliAgentsCapability | null | undefined
 export const CLI_EFFORTS: Record<CliEngine, readonly string[]> = {
   claude: ["low", "medium", "high", "xhigh", "max"],
   codex: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+  pi: ["minimal", "low", "medium", "high", "xhigh", "max"],
   zcode: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
   agy: ["low", "medium", "high", "xhigh", "max"],
 };
@@ -972,6 +980,7 @@ export const CLI_MODELS: Record<CliEngine, readonly { id: string; label: string 
     { id: "haiku", label: "Haiku" },
   ],
   codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"].map((id) => ({ id, label: id })),
+  pi: [],
   zcode: [],
   agy: [],
 };
@@ -979,7 +988,7 @@ export const CLI_MODELS: Record<CliEngine, readonly { id: string; label: string 
 // an alias or full model name (`opus[1m]`, `gpt-6.2-sol`, a gateway's `auto/claude-opus-5-5[1m]`,
 // or ZCode's `<providerId>/<modelId>`); it starts alphanumeric so it can never read as a flag,
 // and carries nothing a shell or cmd.exe interprets
-export const CLI_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\-[\]]{0,199}$/;
+export const CLI_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._@:/\-[\]]{0,199}$/;
 
 export type CliModelProviderKind = "plan" | "api";
 export const CLI_MODEL_PROVIDER_KINDS: readonly CliModelProviderKind[] = ["plan", "api"];
@@ -1128,6 +1137,7 @@ export function cliPermissionModes(engine: CliEngine, features: readonly string[
   if (!features.includes("permissions")) return [];
   const all: CliPermissionMode[] = engine === "claude" ? ["plan", "ask", "edits", "full"]
     : engine === "codex" ? ["readonly", "ask", "full"]
+      : engine === "pi" ? ["readonly", "ask", "edits", "full"]
       : engine === "zcode" ? ["plan", "ask", "edits", "full"]
         : engine === "agy" ? ["ask", "edits", "full"] : ["ask", "full"];
   return features.includes("permissionModes") ? all : all.filter((mode) => CLI_BASIC_PERMISSION_MODES.includes(mode));
@@ -2626,9 +2636,9 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   },
   compact: (o) => {
     const session = ref(o.ref);
-    if (!session.startsWith("claude:") && !session.startsWith("codex:")) fail();
+    if (!session.startsWith("pi:") && !session.startsWith("claude:") && !session.startsWith("codex:")) fail();
     const instructions = optStr(o, "instructions", 4096, 1);
-    if (instructions && (!session.startsWith("claude:") || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(instructions))) fail();
+    if (instructions && (session.startsWith("codex:") || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(instructions))) fail();
     return pick({ ref: session, requestedAt: int(o.requestedAt, 1, COUNTER_MAX), instructions });
   },
   steer: (o) => {
@@ -2676,7 +2686,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   unwatch: () => ({}),
   start: (o) => {
     const session = ref(o.ref);
-    const protocol = session.startsWith("agy:") || session.startsWith("zcode:");
+    const protocol = session.startsWith("agy:") || session.startsWith("zcode:") || session.startsWith("pi:");
     return pick({
       ref: session,
       terminal: protocol ? optStr(o, "terminal", CLI_LIMITS.terminal, 1) : str(o.terminal, CLI_LIMITS.terminal, 1),
@@ -2685,7 +2695,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   },
   continue: (o) => {
     const session = ref(o.ref);
-    const protocol = session.startsWith("agy:") || session.startsWith("zcode:");
+    const protocol = session.startsWith("agy:") || session.startsWith("zcode:") || session.startsWith("pi:");
     return pick({
       ref: session,
       terminal: protocol ? optStr(o, "terminal", CLI_LIMITS.terminal, 1) : str(o.terminal, CLI_LIMITS.terminal, 1),

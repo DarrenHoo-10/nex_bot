@@ -25,6 +25,49 @@ async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider
   const app = await createPersonalApp({ dir: root, key, token: "synthetic-bootstrap", memoryRuntime: false, identity: { fixtureOrigin: provider.origin }, ...extra });
   const f = { app, provider, root, key }; fixtures.push(f); return f;
 }
+// Public proxy fixtures cannot claim loopback bootstrap over HTTP. Initialize
+// the synthetic owner through the same service entry used at Core startup.
+async function initializePublicFixture(app: Awaited<ReturnType<typeof createPersonalApp>>, client = {}) {
+  const operator = app.store.get("SELECT * FROM user_sessions WHERE id=?", app.store.session);
+  const challenge = app.identity!.start({ account: "owner@example.test", name: "合成设备", ...client }, operator);
+  return app.identity!.respond({ ...challenge, password: " synthetic password " }, operator);
+}
+const postRaw = (
+  app: Awaited<ReturnType<typeof createPersonalApp>>,
+  route: string,
+  data: unknown,
+  headers: Record<string, string> = {},
+) => new Promise<{ status: number; body: Record<string, unknown>; setCookie: string[] | undefined }>((resolve, reject) => {
+  const payload = JSON.stringify(data);
+  const target = new URL(app.origin + "/api/" + route);
+  const req = httpRequest(
+    {
+      hostname: target.hostname,
+      port: target.port,
+      path: target.pathname,
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), ...headers },
+    },
+    (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => {
+        try {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+            setCookie: res.headers["set-cookie"],
+          });
+        } catch {
+          resolve({ status: res.statusCode ?? 0, body: {}, setCookie: res.headers["set-cookie"] });
+        }
+      });
+    },
+  );
+  req.on("error", reject);
+  req.end(payload);
+});
+
 async function request(app: Awaited<ReturnType<typeof createPersonalApp>>, route: string, data?: unknown, headers: Record<string, string> = {}) {
   const response = await fetch(app.origin + "/api/" + route, { headers: { ...headers, ...(data === undefined ? {} : { "Content-Type": "application/json" }) }, ...(data === undefined ? {} : { method: "POST", body: JSON.stringify(data) }) });
   const result = await response.json() as { token: string; sessionId: string; coreId: string; expiresAt: number; transactionId: string; bindingToken: string; stepId: string; taskId: string };
@@ -572,74 +615,46 @@ describe("browser and Apple sign-in", () => {
     expect((await request(app, "state", undefined, { Authorization: `Bearer ${owner.body.token}` })).status).toBe(200);
   });
   it("caps active client sessions at 10 and evicts the least-recently-active session on new login", async () => {
-    const { app } = await fixture({ trustProxy: true });
-    const first = await login(app, { ...(await bootstrap(app)), "X-Forwarded-For": "198.51.100.1" }, undefined, undefined, { name: "设备-1", clientInstanceId: "00000001-0000-4000-8000-000000000001" });
-    expect(first.status).toBe(200);
-    const sessions: Array<{ sessionId: string; token: string }> = [{ sessionId: first.body.sessionId, token: first.body.token }];
+    const { app } = await fixture({ trustProxy: true, publicOrigin: "https://bot.example.test" });
+    const first = await initializePublicFixture(app, { name: "设备-1", clientInstanceId: "00000001-0000-4000-8000-000000000001" });
+    const sessions: Array<{ sessionId: string; token: string }> = [{ sessionId: first.sessionId, token: first.token }];
     const baseTime = Date.now() - 100_000;
-    app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime, first.body.sessionId);
-    for (let i = 2; i <= 10; i++) {
-      const hex = i.toString(16).padStart(8, "0");
-      const res = await login(app, { "X-Forwarded-For": `198.51.100.${i}` }, undefined, undefined, { name: `设备-${i}`, clientInstanceId: `${hex}-0000-4000-8000-000000000001` });
+    app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime, first.sessionId);
+    // The bootstrap is loopback only. Subsequent simulated clients use the public HTTPS host.
+    const remoteLogin = async (i: number) => {
+      const headers = { Host: "bot.example.test", "X-Forwarded-For": `198.51.100.${i}` };
+      const start = await postRaw(app, "auth/start", {
+        account: "owner@example.test", name: `设备-${i}`,
+        clientInstanceId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000001`,
+      }, headers);
+      expect(start.status).toBe(200);
+      const res = await postRaw(app, "auth/respond", { ...start.body, password: " synthetic password " }, headers);
       expect(res.status).toBe(200);
-      app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime + i * 1_000, res.body.sessionId);
-      sessions.push({ sessionId: res.body.sessionId, token: res.body.token });
+      return res.body as { sessionId: string; token: string };
+    };
+    for (let i = 2; i <= 10; i++) {
+      const res = await remoteLogin(i);
+      app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime + i * 1_000, res.sessionId);
+      sessions.push(res);
     }
     // Make 设备-2 the stalest session so eviction picks by last_seen_at, not insertion order.
     app.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", baseTime - 50_000, sessions[1]!.sessionId);
 
-    const eleventh = await login(app, { "X-Forwarded-For": "198.51.100.11" }, undefined, undefined, { name: "设备-11", clientInstanceId: "0000000b-0000-4000-8000-000000000001" });
-    expect(eleventh.status).toBe(200);
-    const listRes = await request(app, "clients", undefined, { Authorization: `Bearer ${eleventh.body.token}` });
+    const eleventh = await remoteLogin(11);
+    const listRes = await request(app, "clients", undefined, { Authorization: `Bearer ${eleventh.token}` });
     expect(listRes.status).toBe(200);
     const listBody = listRes.body as unknown as { sessions: Array<{ session_id: string }>; maxSessions: number };
     expect(listBody.maxSessions).toBe(10);
     expect(listBody.sessions).toHaveLength(10);
     expect(listBody.sessions.map((s) => s.session_id)).not.toContain(sessions[1]!.sessionId);
     expect(listBody.sessions.map((s) => s.session_id)).toContain(sessions[0]!.sessionId);
-    expect(listBody.sessions.map((s) => s.session_id)).toContain(eleventh.body.sessionId);
+    expect(listBody.sessions.map((s) => s.session_id)).toContain(eleventh.sessionId);
     expect((await request(app, "state", undefined, { Authorization: `Bearer ${sessions[1]!.token}` })).status).toBe(401);
     expect((await request(app, "state", undefined, { Authorization: `Bearer ${sessions[0]!.token}` })).status).toBe(200);
   });
 });
 
 describe("email registration", () => {
-  const postRaw = (
-    app: Awaited<ReturnType<typeof createPersonalApp>>,
-    route: string,
-    data: unknown,
-    headers: Record<string, string> = {},
-  ) => new Promise<{ status: number; body: Record<string, unknown>; setCookie: string[] | undefined }>((resolve, reject) => {
-    const payload = JSON.stringify(data);
-    const target = new URL(app.origin + "/api/" + route);
-    const req = httpRequest(
-      {
-        hostname: target.hostname,
-        port: target.port,
-        path: target.pathname,
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), ...headers },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          try {
-            resolve({
-              status: res.statusCode ?? 0,
-              body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
-              setCookie: res.headers["set-cookie"],
-            });
-          } catch {
-            resolve({ status: res.statusCode ?? 0, body: {}, setCookie: res.headers["set-cookie"] });
-          }
-        });
-      },
-    );
-    req.on("error", reject);
-    req.end(payload);
-  });
-
   it("proxies email registration without forwarding upstream cookies/CSRF, auto-login, or persisting privacy", async () => {
     const { app, provider, root } = await fixture();
     expect((await login(app, await bootstrap(app))).status).toBe(200);
@@ -654,7 +669,7 @@ describe("email registration", () => {
       "X-CSRF-Token": "forged-csrf",
     };
 
-    const sent = await request(app, "auth/register/code", { email: "  Newbie@Example.Test  ", role: "admin", invite: "IGNORED" }, strayHeaders);
+    const sent = await request(app, "auth/register/code", { email: "  Newbie@Example.Test  ", role: "admin", invite: "" }, strayHeaders);
     expect(sent.status).toBe(202);
     expect(sent.body).toEqual({ status: "accepted" });
     expect(sent.cookie).toBeUndefined();
@@ -708,69 +723,83 @@ describe("email registration", () => {
     expect(provider.state.registerCodes.has("owner@example.test")).toBe(false);
   });
 
-  it("maps legacy invite errors to 409 invite_required and distinguishes already-registered email and upstream errors", async () => {
+  it("allows an in-place retry with an invitation only for a provider requiring one", async () => {
     const { app, provider } = await fixture({ trustProxy: true });
     expect((await login(app, await bootstrap(app))).status).toBe(200);
+    const invite = "ABCDEFGH-JKLMNOPQ-RSTUVWXY", email = "invited@example.test";
+    provider.state.requiredInvite = invite;
+    const payload = { email, displayName: "新用户", code: "123456", password: "valid-password" };
+    for (const route of ["auth/register/code", "auth/register"]) {
+      const missing = await request(app, route, payload);
+      expect(missing.status).toBe(409);
+      expect(missing.body).toEqual({ error: "请输入有效的邀请码", code: "invite_required" });
+      expect((await request(app, route, { ...payload, invite: "bad\ninvite" })).status).toBe(400);
+    }
+    const sent = await request(app, "auth/register/code", { email, invite: invite.toLowerCase(), role: "admin" });
+    expect(sent.status).toBe(202);
+    expect(provider.state.registerRequests.at(-1)?.body).toEqual({ email, invite });
+    const created = await request(app, "auth/register", { ...payload, invite, code: provider.state.registerCodes.get(email) });
+    expect(created.status).toBe(201);
+    expect(created.body).toEqual({ status: "registered" });
+    expect(created.cookie).toBeUndefined();
+  });
+
+  it("distinguishes unavailable registration, already-registered email and upstream errors", async () => {
+    const { app, provider } = await fixture({ trustProxy: true, publicOrigin: "https://bot.example.test" });
+    await initializePublicFixture(app);
     const payload = { email: "fresh@example.test", displayName: "用户", code: "123456", password: "valid-password" };
 
-    for (const legacy of [
-      { status: 403, error: "invalid_invite" },
-      { status: 503, error: "registration_unavailable" },
-    ]) {
-      provider.state.registerError = legacy;
-      const codeRes = await request(app, "auth/register/code", { email: payload.email }, { "X-Forwarded-For": "10.0.10.1" });
-      expect(codeRes.status).toBe(409);
-      expect(codeRes.body).toEqual({ error: "请前往用户中心使用邀请码注册", code: "invite_required" });
-
-      const regRes = await request(app, "auth/register", payload, { "X-Forwarded-For": "10.0.10.1" });
-      expect(regRes.status).toBe(409);
-      expect(regRes.body).toEqual({ error: "请前往用户中心使用邀请码注册", code: "invite_required" });
+    provider.state.registerError = { status: 503, error: "registration_unavailable" };
+    for (const route of ["auth/register/code", "auth/register"]) {
+      const unavailable = await postRaw(app, route, payload, { Host: "bot.example.test", "X-Forwarded-For": "10.0.10.1" });
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.body).toEqual({ error: "邮箱注册暂未开放", code: "identity_unavailable" });
     }
 
     provider.state.registerError = { status: 409, error: "conflict" };
-    const conflict = await request(app, "auth/register", payload, { "X-Forwarded-For": "10.0.10.2" });
+    const conflict = await postRaw(app, "auth/register", payload, { Host: "bot.example.test", "X-Forwarded-For": "10.0.10.2" });
     expect(conflict.status).toBe(409);
     expect(conflict.body).toEqual({ error: "该邮箱已注册，请直接登录" });
 
     provider.state.registerError = undefined;
-    const wrongCode = await request(app, "auth/register", payload, { "X-Forwarded-For": "10.0.10.2" });
+    const wrongCode = await postRaw(app, "auth/register", payload, { Host: "bot.example.test", "X-Forwarded-For": "10.0.10.2" });
     expect(wrongCode.status).toBe(401);
     expect(wrongCode.body).toEqual({ error: "邮箱验证码错误或已过期" });
 
     provider.state.registerError = { status: 503, error: "email_unavailable" };
-    const mailDown = await request(app, "auth/register/code", { email: payload.email }, { "X-Forwarded-For": "10.0.10.2" });
+    const mailDown = await postRaw(app, "auth/register/code", { email: payload.email }, { Host: "bot.example.test", "X-Forwarded-For": "10.0.10.2" });
     expect(mailDown.status).toBe(503);
     expect(mailDown.body).toEqual({ error: "邮件暂时无法发送，请稍后重试", code: "identity_unavailable" });
 
     provider.state.registerError = { status: 429, error: "rate_limited" };
-    expect((await request(app, "auth/register/code", { email: payload.email }, { "X-Forwarded-For": "10.0.10.3" })).status).toBe(429);
-    expect((await request(app, "auth/register", payload, { "X-Forwarded-For": "10.0.10.3" })).status).toBe(429);
+    expect((await postRaw(app, "auth/register/code", { email: payload.email }, { Host: "bot.example.test", "X-Forwarded-For": "10.0.10.3" })).status).toBe(429);
+    expect((await postRaw(app, "auth/register", payload, { Host: "bot.example.test", "X-Forwarded-For": "10.0.10.3" })).status).toBe(429);
 
     provider.state.registerError = undefined;
     provider.state.nexbotSessions = false;
-    const oldUpstream = await request(app, "auth/register/code", { email: payload.email }, { "X-Forwarded-For": "10.0.10.3" });
+    const oldUpstream = await postRaw(app, "auth/register/code", { email: payload.email }, { Host: "bot.example.test", "X-Forwarded-For": "10.0.10.3" });
     expect(oldUpstream.status).toBe(503);
     expect(oldUpstream.body).toEqual({ error: "邮箱注册暂未开放", code: "identity_unavailable" });
   });
 
   it("validates registration inputs locally before contacting the user center", async () => {
-    const { app, provider } = await fixture({ trustProxy: true });
-    expect((await login(app, await bootstrap(app))).status).toBe(200);
-    const ip = (n: number) => ({ "X-Forwarded-For": `10.0.20.${n}` });
+    const { app, provider } = await fixture({ trustProxy: true, publicOrigin: "https://bot.example.test" });
+    await initializePublicFixture(app);
+    const ip = (n: number) => ({ Host: "bot.example.test", "X-Forwarded-For": `10.0.20.${n}` });
     const base = { email: "valid@example.test", displayName: "合法昵称", code: "123456", password: "valid-password" };
 
     for (const email of ["", "not-an-email", "a\nb@example.test", `${"a".repeat(250)}@b.com`]) {
-      expect((await request(app, "auth/register/code", { email }, ip(1))).status).toBe(400);
-      expect((await request(app, "auth/register", { ...base, email }, ip(2))).status).toBe(400);
+      expect((await postRaw(app, "auth/register/code", { email }, ip(1))).status).toBe(400);
+      expect((await postRaw(app, "auth/register", { ...base, email }, ip(2))).status).toBe(400);
     }
     for (const displayName of ["", "   ", "bad\nname", "名".repeat(81)]) {
-      expect((await request(app, "auth/register", { ...base, displayName }, ip(3))).status).toBe(400);
+      expect((await postRaw(app, "auth/register", { ...base, displayName }, ip(3))).status).toBe(400);
     }
     for (const code of ["", "12345", "1234567", "12345a"]) {
-      expect((await request(app, "auth/register", { ...base, code }, ip(4))).status).toBe(400);
+      expect((await postRaw(app, "auth/register", { ...base, code }, ip(4))).status).toBe(400);
     }
     for (const password of ["short7", "密".repeat(43)]) {
-      expect((await request(app, "auth/register", { ...base, password }, ip(5))).status).toBe(400);
+      expect((await postRaw(app, "auth/register", { ...base, password }, ip(5))).status).toBe(400);
     }
     expect(provider.state.registerCodeCount).toBe(0);
     expect(provider.state.registerCount).toBe(0);
@@ -798,8 +827,8 @@ describe("email registration", () => {
     expect(unlinked.provider.state.registerCount).toBe(0);
 
     // 3. Cross-origin, cross-site, non-JSON, remote HTTP 426, and rate limiting.
-    const trusted = await fixture({ trustProxy: true });
-    expect((await login(trusted.app, await bootstrap(trusted.app))).status).toBe(200);
+    const trusted = await fixture({ trustProxy: true, publicOrigin: "https://bot.example.test" });
+    await initializePublicFixture(trusted.app);
     expect((await request(trusted.app, "auth/register/code", { email: "a@example.test" }, { Origin: "https://evil.example" })).status).toBe(403);
     expect((await request(trusted.app, "auth/register", { email: "a@example.test", displayName: "A", code: "123456", password: "valid-password" }, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
     const plain = await fetch(trusted.app.origin + "/api/auth/register/code", { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ email: "a@example.test" }) });
@@ -810,16 +839,16 @@ describe("email registration", () => {
     expect(trusted.provider.state.registerCount).toBe(0);
 
     for (let attempt = 0; attempt < 20; attempt++) {
-      expect((await request(trusted.app, "auth/register/code", { email: "a@example.test" }, { "X-Forwarded-For": "10.0.30.1" })).status).toBe(202);
+      expect((await postRaw(trusted.app, "auth/register/code", { email: "a@example.test" }, { Host: "bot.example.test", "X-Forwarded-For": "10.0.30.1" })).status).toBe(202);
     }
-    expect((await request(trusted.app, "auth/register/code", { email: "a@example.test" }, { "X-Forwarded-For": "10.0.30.1" })).status).toBe(429);
-    expect((await request(trusted.app, "auth/register/code", { email: "a@example.test" }, { "X-Forwarded-For": "10.0.30.2" })).status).toBe(202);
+    expect((await postRaw(trusted.app, "auth/register/code", { email: "a@example.test" }, { Host: "bot.example.test", "X-Forwarded-For": "10.0.30.1" })).status).toBe(429);
+    expect((await postRaw(trusted.app, "auth/register/code", { email: "a@example.test" }, { Host: "bot.example.test", "X-Forwarded-For": "10.0.30.2" })).status).toBe(202);
 
     // 4. Configured IP attestation vouches for valid forwarded client IPs and never attests loopback/empty proxy headers.
     const secret = randomBytes(32);
     const pub = await fixture({ publicOrigin: "https://bot.example.test", trustProxy: true, userServiceSecret: secret });
     pub.provider.state.coreSecret = secret;
-    expect((await login(pub.app, await bootstrap(pub.app))).status).toBe(200);
+    await initializePublicFixture(pub.app);
     pub.provider.state.attestations.length = 0;
 
     const loopbackHeader = await postRaw(pub.app, "auth/register/code", { email: "attested@example.test" }, { Host: "bot.example.test", "X-Forwarded-For": "127.0.0.1" });
