@@ -26,7 +26,7 @@ impl<M: Send> PgTx<M> {
         let target = match backend.as_str() {
             "W" => Target::Workspace,
             "N" => Target::Legacy,
-            _ => return Err(CoreError::Unauthorized),
+            _ => return Err(CoreError::Busy),
         };
         Ok(Resource {
             destination: RouteTarget { wid, target },

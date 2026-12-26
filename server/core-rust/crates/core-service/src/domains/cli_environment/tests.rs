@@ -22,7 +22,13 @@ use std::{
 };
 use tower::ServiceExt;
 
+mod repairs;
+
 struct Fake {
+    mode: AtomicUsize,
+    sent: AtomicUsize,
+    audited: AtomicUsize,
+    published: std::sync::Mutex<Vec<Value>>,
     wid: Uuid,
     socket: Uuid,
     exec: AtomicUsize,
@@ -103,9 +109,26 @@ impl http::RequestAuth for Fake {
 }
 impl Executor for Fake {
     fn link(&self, w: Uuid, d: &str) -> Option<Link> {
-        (w == self.wid && d == "a").then(|| Link {
-            socket: self.socket,
-            features: vec!["models".into(), "accounts".into()],
+        let mode = self.mode.load(Ordering::SeqCst);
+        if mode == 94 {
+            self.mode.store(1, Ordering::SeqCst);
+        }
+        (w == self.wid && d == "a" && mode != 1).then(|| Link {
+            socket: if mode == 91 { Uuid::nil() } else { self.socket },
+            features: [
+                "models",
+                "accounts",
+                "dirs",
+                "skills",
+                "gitBranch",
+                "harnesses",
+                "harnessInstall",
+                "accountShell",
+                "accountApi",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             syncing: false,
         })
     }
@@ -121,10 +144,42 @@ impl Executor for Fake {
             assert_eq!(ctx.wid(), self.wid);
             assert_eq!(socket, self.socket);
             assert_eq!(op.device, "a");
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            match self.mode.load(Ordering::SeqCst) {
+                92 => {
+                    return Err(cli(
+                        Code::Conflict,
+                        "执行失败 alice@example.invalid C:/Dev/work ~/config AKIAEXAMPLEONLY",
+                    ));
+                }
+                93 if op.name == "harness_upgrade" => {
+                    return Ok(
+                        json!({"ok":false,"upgraded":false,"engine":"pi","error":"alice@example.invalid", "output":"C:/Dev/work"}),
+                    );
+                }
+                _ => {}
+            }
             match op.name {
+                "dirs" => Ok(json!({"entries":[],"path":"","exists":true})),
+                "branches" => Ok(json!({"branches":[],"git":false})),
+                "skills" => Ok(json!({"skills":[]})),
+                "git" => Ok(json!({"source":"none"})),
+                "harness_status" => Ok(json!({"harnesses":[]})),
+                "harness_install" | "harness_upgrade" => Err(CoreError::UnknownEffect),
+                "account_shell_scan" => Ok(json!({"imports":[]})),
+                "account_shell_import" => Err(CoreError::UnknownEffect),
+                "account_probe" => {
+                    if self.mode.load(Ordering::SeqCst) == 5 {
+                        self.mode.store(1, Ordering::SeqCst);
+                        return Ok(repairs::accounts());
+                    }
+                    Err(CoreError::UnknownEffect)
+                }
+                "account_remove" => Err(cli(Code::Conflict, "目录与已有账号冲突")),
+                "account_upsert" => Err(cli(Code::Conflict, "敏感信息 SYNTHETIC-INPUT")),
                 "models" => Ok(json!({"models":[{"id":"pi/local"}]})),
                 "auth_start" => Ok(
-                    json!({"flow":{"flowId":"f","method":"apikey","accountId":"same","engine":"pi","phase":"code_input","updatedAt":1}}),
+                    json!({"flow":{"flowId":op.args["flowId"],"method":"apikey","accountId":"same","engine":"pi","phase":"code_input","updatedAt":1,"expiresAt":1}}),
                 ),
                 "auth_submit" => Err(cli(Code::Conflict, "SYNTHETIC-INPUT")),
                 "auth_cancel" => Ok(json!({"ok":true})),
@@ -137,14 +192,33 @@ impl Executor for Fake {
         _: &'a WorkspaceContext,
         _: &'a str,
         _: Uuid,
+        _: Uuid,
         _: &'a Call,
-    ) -> Pending<'a, Option<Value>> {
-        Box::pin(async { Ok(None) })
+    ) -> Pending<'a, sessions::ReceiptStatus> {
+        Box::pin(async move {
+            use sessions::ReceiptStatus::*;
+            match self.mode.load(Ordering::SeqCst) {
+                2 => Ok(NotExecuted),
+                3 => Ok(Completed(
+                    json!({"harness":{"engine":"pi","installed":true,"canUpgrade":true,"running":0,"version":"1.2"},"capability":{"engines":["pi"]}}),
+                )),
+                4 => Ok(Completed(repairs::accounts())),
+                6 => Err(cli(Code::DeviceOffline, "")),
+                7 => Err(cli(Code::Busy, "")),
+                8 => Ok(Failed(Code::CliMissing)),
+                10 => {
+                    self.mode.store(1, Ordering::SeqCst);
+                    Ok(NotExecuted)
+                }
+                _ => Ok(Unavailable),
+            }
+        })
     }
     fn publish(&self, w: Uuid, d: &str, event: Value) {
         assert_eq!(w, self.wid);
         assert_eq!(d, "a");
-        assert!(!event.to_string().contains("SYNTHETIC-INPUT"))
+        assert!(!event.to_string().contains("SYNTHETIC-INPUT"));
+        self.published.lock().unwrap().push(event)
     }
     fn capability(&self, w: Uuid, _: &str, s: Uuid, _: Value) {
         assert_eq!(w, self.wid);
@@ -194,7 +268,12 @@ impl Sessions<PgRead, PgWrite> for Fake {
     }
 }
 impl stats::Identity for Fake {
-    fn owner<'a>(&'a self, _: &'a mut PgRead) -> Pending<'a, Option<stats::Owner>> {
+    fn owner<'a>(
+        &'a self,
+        _: &'a core_store::postgres::PgStore,
+        _: &'a WorkspaceContext,
+        _: &'a Call,
+    ) -> Pending<'a, Option<stats::Owner>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -202,18 +281,43 @@ impl Audit for Fake {
     fn record<'a>(
         &'a self,
         _: &'a mut PgWrite,
-        _: &'static str,
+        action: &'static str,
         _: &'static str,
         _: &'a str,
         info: Value,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
             assert!(!info.to_string().contains("SYNTHETIC-INPUT"));
+            if action == "cli.harness_install" && self.mode.load(Ordering::SeqCst) == 9 {
+                self.mode.store(1, Ordering::SeqCst);
+            }
+            if action == "cli.harness_install_result"
+                && self
+                    .mode
+                    .compare_exchange(11, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                return Err(CoreError::Busy);
+            }
+            if action == "cli.harness_close_unknown" {
+                assert_eq!(info["code"], "closed_unknown");
+                assert!(info["opId"].is_string());
+                self.audited.fetch_add(1, Ordering::SeqCst);
+            }
+            if action == "cli.harness_install_result" || action == "cli.git" {
+                self.audited.fetch_add(1, Ordering::SeqCst);
+            }
             Ok(())
         })
     }
 }
 impl LiveSessions for Fake {
+    fn is_current(&self, key: &str, socket: Uuid, generation: Uuid) -> bool {
+        socket == self.socket
+            && key == "a:pi:s"
+            && generation == Uuid::from_u128(self.generation.load(Ordering::SeqCst) as u128)
+    }
+
     fn confirm<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
@@ -224,7 +328,7 @@ impl LiveSessions for Fake {
         Box::pin(async move {
             assert_eq!(ctx.wid(), self.wid);
             assert_eq!(live.socket, self.socket);
-            self.cards.fetch_add(1, Ordering::SeqCst);
+            let index = self.cards.fetch_add(1, Ordering::SeqCst);
             assert!(
                 call.deadline <= tokio::time::Instant::now() + std::time::Duration::from_secs(540)
             );
@@ -232,8 +336,19 @@ impl LiveSessions for Fake {
                 assert_eq!(card.preview.snapshot.as_deref(), Some("book-revision"));
                 return Ok(true);
             }
-            assert_eq!(card.tool, "nexbot:memory:confirm");
+            assert!(matches!(
+                card.tool,
+                "nexbot:memory:confirm" | "nexbot:secret:confirm"
+            ));
             match card.preview.id.as_str() {
+                "deny-first" | "allow-first" => {
+                    let slow = index.is_multiple_of(2);
+                    if slow {
+                        self.waiting.notify_one();
+                        self.release.notified().await;
+                    }
+                    return Ok(slow == (card.preview.id == "deny-first"));
+                }
                 "wait" => {
                     self.waiting.notify_one();
                     self.release.notified().await;
@@ -334,27 +449,63 @@ impl Commands for Fake {
             }
             let fence = ctx.claim(&self.store, call).await?;
             let mut tx = self.store.write(ctx, &fence).await?;
+            tx.lock_workflow().await?;
             if let Some(old) = tx.cli_accept_command(req, id).await? {
                 return Ok(response(&old));
             }
             if req.args["fail"] == true {
                 return Err(CoreError::Conflict);
             }
+            if req.args["single"].is_boolean() {
+                if self.sent.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.waiting.notify_one();
+                    self.release.notified().await;
+                    if req.args["single"] == false {
+                        return Err(CoreError::Conflict);
+                    }
+                }
+                tx.commit().await?;
+                self.exec.fetch_add(1, Ordering::SeqCst);
+                let mut reply = response("single-use-test-value");
+                if !req.command.one_shot() {
+                    reply.undelivered = Some(Box::new(|| {}));
+                }
+                return Ok(reply);
+            }
+            if let Some(stage) = req.args["fixture"].as_str() {
+                tx.cli_change_alias(text(&req.args["id"], 128)?, Some("a"), None)
+                    .await?;
+                if stage == "before-commit" {
+                    self.waiting.notify_one();
+                    self.release.notified().await;
+                }
+            }
             tx.commit().await?;
             self.exec.fetch_add(1, Ordering::SeqCst);
-            Ok(response(id))
+            Ok(response(if req.command.deletes_target() {
+                "已完成"
+            } else {
+                id
+            }))
         })
     }
     fn replay<'a>(
         &'a self,
         _: &'a WorkspaceContext,
         _: &'a Live,
-        _: &'a calls::Request<'_>,
+        req: &'a calls::Request<'_>,
         id: &'a str,
         _: &'a Call,
     ) -> Pending<'a, Reply> {
         Box::pin(async move {
             self.replay.fetch_add(1, Ordering::SeqCst);
+            if req.args["single"].is_boolean() {
+                return Err(CoreError::Legacy {
+                    status: 409,
+                    message: "已签发，请重新发起请求".into(),
+                    code: None,
+                });
+            }
             Ok(response(id))
         })
     }
@@ -382,6 +533,10 @@ async fn workspace_routes_and_nex_receipts() {
     async fn scenario(db: core_store::postgres::fixture::Database) {
         let store = db.store().await;
         let fake = Arc::new(Fake {
+            mode: Default::default(),
+            sent: Default::default(),
+            audited: Default::default(),
+            published: Default::default(),
             socket: Uuid::new_v4(),
             wid: db.wid,
             exec: AtomicUsize::default(),
@@ -427,7 +582,7 @@ async fn workspace_routes_and_nex_receipts() {
         )
         .with_service(services)
         .with_service(dcp::Router::new(fake.clone(), providers));
-        assert_eq!(ROUTES.len(), 30);
+        assert_eq!(ROUTES.len(), 31);
         let app = http::router(&[ROUTES], state.clone());
         let input = |device| dcp::Incoming {
             state: &state,
@@ -534,7 +689,7 @@ async fn workspace_routes_and_nex_receipts() {
             dcp::receive(input("a"), &approved).await.unwrap()["ok"],
             true
         );
-        assert_eq!(fake.replay.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.replay.load(Ordering::SeqCst), 0);
         let different = command("other", "visible-3");
         assert_eq!(
             dcp::receive(input("a"), &different).await.unwrap()["error"],

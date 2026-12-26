@@ -2,6 +2,7 @@
 mod events;
 mod outbox;
 pub mod registration;
+mod savepoint;
 pub use outbox::{Attempt, Decision, Outcome};
 #[cfg(feature = "test-support")]
 pub mod fixture;
@@ -17,7 +18,7 @@ use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
@@ -93,6 +94,12 @@ pub struct Writer {
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
     workflow: bool,
+    commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    started: Instant,
+    items: Vec<savepoint::Item>,
+    busy: u32,
+    /// An item was left half undone. Nothing may commit any more.
+    broken: bool,
 }
 pub type PgRead = PgTx<Reader>;
 pub type PgWrite = PgTx<Writer>;
@@ -190,8 +197,13 @@ impl PgStore {
                 .map_err(db_error)?;
         }
         let wid = self.permit.wid.to_string();
+        let limit = if read {
+            "0".to_owned()
+        } else {
+            format!("{}ms", savepoint::WRITE_LIMIT.as_millis())
+        };
         let bound:String=sqlx::query_scalar("SELECT set_config('app.wid',$1,true),set_config('lock_timeout','200ms',true),set_config('statement_timeout','2s',true),set_config('idle_in_transaction_session_timeout','2s',true),set_config('transaction_timeout',$2,true)")
-            .bind(&wid).bind(if read {"0"} else {"2s"}).fetch_one(&mut *tx).await.map_err(db_error)?;
+            .bind(&wid).bind(limit).fetch_one(&mut *tx).await.map_err(db_error)?;
         if bound != wid {
             return Err(CoreError::Forbidden);
         }
@@ -339,6 +351,9 @@ impl Store for PgStore {
     async fn write(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<PgWrite> {
         self.matches(ctx, fence)?;
         let mut sql = self.begin(ctx, false).await?;
+        // The server's limit started a moment ago. Waiting for a connection
+        // before that is not part of the transaction.
+        let started = Instant::now();
         let result = sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
             .bind(fence.cut_id())
             .bind(number(fence.cut_epoch())?)
@@ -356,6 +371,11 @@ impl Store for PgStore {
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
             workflow: false,
+            commit_checks: Vec::new(),
+            started,
+            items: Vec::new(),
+            busy: 0,
+            broken: false,
         };
         Ok(PgTx {
             sql,
@@ -368,6 +388,11 @@ impl Store for PgStore {
 impl PgWrite {
     pub fn fence(&self) -> &WriteFence {
         &self.mode.fence
+    }
+    /// Revalidate local authority after all database waits, immediately before
+    /// COMMIT. Checks apply to the whole transaction and must never perform I/O.
+    pub fn check_before_commit(&mut self, check: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
+        self.mode.commit_checks.push(check);
     }
     /// Lossy hints only. Durable work must also be discoverable in the DB.
     pub fn notify_on_commit(&mut self, topic: &'static str) {

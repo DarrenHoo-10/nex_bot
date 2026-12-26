@@ -7,7 +7,7 @@
 如果当前平台支持 Streamable HTTP MCP，可直接添加远程 MCP 服务：
 - **Endpoint**: `@@ORIGIN@@/api/ext/v1/mcp`
 - **Header**: `Authorization: Bearer <token>`
-- 内置 35 个工具（消息收发、双向附件、助手互通、群聊、记忆库、知识库、待办、密钥库与带密钥请求、设备与 NexAgent 会话）。
+- 内置 36 个工具（消息收发、双向附件、助手互通、群聊、记忆库、知识库、待办、密钥库与带密钥请求、设备与 NexAgent 会话）。
 
 ## 1. 助手互通、群聊与双向附件
 

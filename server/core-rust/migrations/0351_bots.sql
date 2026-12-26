@@ -2,7 +2,7 @@
 -- Deferred for integration: (wid,workspace_id,owner_user_id) -> memberships,
 -- (wid,model_connection_id,workspace_id,owner_user_id) -> model_connections.
 ALTER TABLE app.bots
-    ADD COLUMN workspace_id text NOT NULL CHECK(workspace_id='personal'),
+    ADD COLUMN workspace_id text NOT NULL DEFAULT 'personal' CHECK(workspace_id='personal'),
     ADD COLUMN name text NOT NULL DEFAULT '',
     ADD COLUMN instructions text NOT NULL DEFAULT '',
     ADD COLUMN model_connection_id text,
@@ -211,10 +211,44 @@ CREATE INDEX bot_cleanup_operation ON app.bot_object_cleanup(wid,operation_id);
 CREATE INDEX bot_reservation_token ON app.bot_object_reservations(wid,token);
 CREATE INDEX bot_avatar_key ON app.bot_avatar_objects(wid,object_key);
 
--- KEY SHARE coexists with the child's FOR SHARE. The revision upsert
--- serializes increments. Preview and retirement take FOR UPDATE first. A message
--- queued behind a deletion cannot become part of an already confirmed purge.
-CREATE FUNCTION app.bump_bot_scope() RETURNS trigger LANGUAGE plpgsql AS $$
+-- An active Bot's independent sessions take compatible KEY SHARE locks.
+-- Stage increments by transaction, not in the shared revision row. The
+-- first deferred event drains every Bot in a single deterministic order.
+CREATE TABLE control.pending_bot_revision (
+    xid xid8, wid uuid, bot_id text, delta bigint NOT NULL CHECK(delta>0),
+    PRIMARY KEY(xid,wid,bot_id)
+);
+SELECT control.register_bot_table('control.pending_bot_revision','不适用','D06 事务内修订增量，提交时按 Bot 排序清空，不是业务引用。');
+
+CREATE FUNCTION control.flush_bot_revisions() RETURNS trigger LANGUAGE plpgsql
+SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF NOT EXISTS(SELECT FROM control.pending_bot_revision
+        WHERE xid=NEW.xid AND wid=NEW.wid AND bot_id=NEW.bot_id) THEN
+        RETURN NULL;
+    END IF;
+    -- A state event can have been queued before or after a scope change.
+    -- Take the same head lock first in both cases, never after a revision.
+    IF EXISTS(SELECT FROM control.pending_sync WHERE xid=NEW.xid AND wid=NEW.wid) THEN
+        PERFORM 1 FROM app.sync_head WHERE wid=NEW.wid FOR NO KEY UPDATE;
+    END IF;
+    WITH pending AS (
+        DELETE FROM control.pending_bot_revision WHERE xid=NEW.xid AND wid=NEW.wid
+        RETURNING wid,bot_id,delta
+    )
+    INSERT INTO app.bot_lifecycle_revisions AS r(wid,bot_id,revision)
+        SELECT wid,bot_id,delta FROM pending ORDER BY bot_id
+        ON CONFLICT(wid,bot_id) DO UPDATE SET revision=r.revision+excluded.revision;
+    RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION control.flush_bot_revisions() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER flush_bot_revisions AFTER INSERT ON control.pending_bot_revision
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION control.flush_bot_revisions();
+
+-- Keep the retirement barrier synchronous. A writer behind a deletion
+-- must observe the retired Bot before its statement can return.
+CREATE FUNCTION app.bump_bot_scope() RETURNS trigger LANGUAGE plpgsql
+SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE
   w uuid:=app.current_wid();
   ids text[];
@@ -245,8 +279,9 @@ BEGIN
       ) changes ON changes.id=bot.id
       WHERE bot.wid=w ORDER BY bot.id FOR KEY SHARE OF bot LOOP
     IF b.status='active' AND TG_ARGV[0]='revision' THEN
-      INSERT INTO app.bot_lifecycle_revisions AS r(wid,bot_id,revision) VALUES(w,b.id,b.delta)
-        ON CONFLICT(wid,bot_id) DO UPDATE SET revision=r.revision+excluded.revision;
+      INSERT INTO control.pending_bot_revision AS p(xid,wid,bot_id,delta)
+        VALUES(pg_current_xact_id(),w,b.id,b.delta)
+        ON CONFLICT(xid,wid,bot_id) DO UPDATE SET delta=p.delta+excluded.delta;
     ELSIF b.status IN ('deleted','archived') AND (TG_OP='INSERT' OR assigned=b.id OR
            (unchanged=b.id
             AND NOT EXISTS (SELECT FROM app.bot_lifecycle_operations
@@ -257,6 +292,8 @@ BEGIN
   END LOOP;
   RETURN NULL;
 END $$;
+
+REVOKE ALL ON FUNCTION app.bump_bot_scope() FROM PUBLIC;
 
 -- Initial ownership inventory. Later domains register in their own migrations.
 SELECT control.register_bot_table('app.agent_approval_rules','清理','D09 清理规则、偏好，终止相关审批。');
@@ -342,24 +379,50 @@ BEGIN
     IF missing IS NOT NULL THEN
         RAISE EXCEPTION 'unregistered bot_id tables: %',missing;
     END IF;
+    -- PostgreSQL clones row triggers when the partitioned parent gains
+    -- one. Visit ancestors first so a leaf never creates a conflicting
+    -- UPDATE trigger. Plain INHERITS children own all three triggers.
     FOR item IN
-        SELECT c.oid AS rel,p.scope_mode FROM control.bot_table_policy p
+        SELECT c.oid AS rel,p.scope_mode,i.inhparent AS parent_rel,c.relispartition,
+                 pp.scope_mode AS parent_mode
+          FROM control.bot_table_policy p
           JOIN pg_class c ON c.oid=to_regclass(p.relation_name)
           JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='bot_id' AND NOT a.attisdropped
-          WHERE p.scope_mode<>'none' AND c.relkind IN ('r','p') ORDER BY p.relation_name
+          LEFT JOIN pg_inherits i ON i.inhrelid=c.oid AND EXISTS(
+              SELECT FROM pg_attribute pa WHERE pa.attrelid=i.inhparent
+               AND pa.attname='bot_id' AND NOT pa.attisdropped)
+          LEFT JOIN control.bot_table_policy pp ON to_regclass(pp.relation_name)=i.inhparent
+          WHERE c.relkind IN ('r','p')
+          ORDER BY (SELECT count(*) FROM pg_partition_ancestors(c.oid) AS a(rel) WHERE a.rel<>c.oid),
+                   p.relation_name
     LOOP
+        IF item.parent_rel IS NOT NULL AND item.scope_mode IS DISTINCT FROM item.parent_mode THEN
+            RAISE EXCEPTION 'inconsistent bot scope modes on % and %',item.parent_rel::regclass,item.rel::regclass;
+        END IF;
+        CONTINUE WHEN item.scope_mode='none';
+        -- Statement triggers only fire on the named target, including
+        -- direct writes to an intermediate partition or a leaf.
         FOR trig IN SELECT * FROM (VALUES
           ('bot_scope_insert','INSERT','REFERENCING NEW TABLE AS scope_rows FOR EACH STATEMENT',4),
           ('bot_scope_delete','DELETE','REFERENCING OLD TABLE AS scope_rows FOR EACH STATEMENT',8),
           ('bot_scope_changed','UPDATE','FOR EACH ROW',17)
         ) AS hooks(name,op,bind_rows,bits) LOOP
-            SELECT tgfoid,tgenabled,tgtype,tgargs,tgnewtable,tgoldtable INTO existing FROM pg_trigger
-              WHERE tgrelid=item.rel AND tgname=trig.name;
+            SELECT t.tgfoid,t.tgenabled,t.tgtype,t.tgargs,t.tgnewtable,t.tgoldtable,
+                   t.tgqual IS NOT NULL OR cardinality(t.tgattr)>0 AS restricted,
+                   parent.tgrelid AS cloned_from
+              INTO existing FROM pg_trigger t
+              LEFT JOIN pg_trigger parent ON parent.oid=t.tgparentid AND parent.tgname=t.tgname
+              WHERE t.tgrelid=item.rel AND t.tgname=trig.name;
             IF NOT FOUND THEN
+                IF trig.op='UPDATE' AND item.relispartition THEN
+                    RAISE EXCEPTION 'missing cloned bot scope trigger on %',item.rel::regclass;
+                END IF;
                 EXECUTE format('CREATE TRIGGER %I AFTER %s ON %s %s EXECUTE FUNCTION app.bump_bot_scope(%L)',
                   trig.name,trig.op,item.rel::regclass,trig.bind_rows,item.scope_mode);
             ELSIF existing.tgfoid<>'app.bump_bot_scope()'::regprocedure
-                OR existing.tgenabled NOT IN ('O','A') OR existing.tgtype<>trig.bits
+                OR existing.tgenabled NOT IN ('O','A') OR existing.tgtype<>trig.bits OR existing.restricted
+                OR (trig.op='UPDATE' AND existing.cloned_from IS DISTINCT FROM
+                    (CASE WHEN item.relispartition THEN item.parent_rel END))
                 OR existing.tgargs<>convert_to(item.scope_mode,'UTF8')||decode('00','hex')
                 OR (trig.op='INSERT' AND existing.tgnewtable IS DISTINCT FROM 'scope_rows')
                 OR (trig.op='DELETE' AND existing.tgoldtable IS DISTINCT FROM 'scope_rows') THEN

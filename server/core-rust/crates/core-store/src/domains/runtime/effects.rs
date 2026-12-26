@@ -509,7 +509,10 @@ impl PgWrite {
         for item in due {
             self.begin_item().await?;
             let result = self.prune_item(ports, at, &item).await;
-            if self.end_item("prune", &item.0, at, result).await? {
+            if self
+                .finish_runtime_item("prune", &item.0, at, result)
+                .await?
+            {
                 count += 1;
             }
         }

@@ -1,20 +1,24 @@
 use super::*;
-use crate::{
-    domains::devices::operation_key,
-    postgres::{Attempt, Decision, Outcome},
-};
+use crate::postgres::Attempt;
 use core_domain::domains::cli_environment::{Operation, accounts::terminal};
 
-const EFFECT: &str = "device.cli_environment";
+pub(super) const EFFECT: &str = "device.cli_environment";
 
 pub(super) const FLOW_VISIBLE: &str = "SELECT EXISTS(SELECT 1 FROM app.cli_environment_flows WHERE wid=$1 AND device_id=$2 AND flow_id=$3 AND actor=$4 AND socket=$5 AND expires_at>$6 AND NOT closed)";
 pub(super) const CANCEL_FLOW: &str = "UPDATE app.cli_environment_flows SET closed=true
                  WHERE wid=$1 AND device_id=$2 AND flow_id=$3 AND actor=$4
-                   AND ($5::uuid IS NULL OR socket=$5) AND NOT closed";
+                   AND NOT closed RETURNING socket, NOT terminal AND expires_at>$5";
+pub(super) const DISCONNECT: &str = "UPDATE app.cli_environment_flows SET closed=true,terminal=true,phase='failed',updated_at=$4
+            WHERE wid=$1 AND device_id=$2 AND socket=$3 AND NOT closed AND NOT terminal AND expires_at>$4
+            AND flow_id=ANY(ARRAY(SELECT flow_id FROM app.cli_environment_flows
+              WHERE wid=$1 AND device_id=$2 AND socket=$3 AND NOT closed AND NOT terminal AND expires_at>$4
+              ORDER BY flow_id LIMIT 64 FOR UPDATE))
+            RETURNING jsonb_strip_nulls(jsonb_build_object('deviceId',device_id,'flowId',flow_id,'accountId',account_id,'engine',engine,
+                'method',method,'phase','failed','errorCode','failed','error','电脑已断开连接，请重新登录','updatedAt',$4))";
 pub(super) const SUPERSEDE: &str = "UPDATE app.cli_environment_flows SET closed=true
                          WHERE wid=$1 AND device_id=$2 AND account_id=$3 AND flow_id<>$4
                            AND NOT closed AND NOT terminal";
-pub(super) const DUE: &str = "SELECT op_id,device_id,socket,op,engine FROM app.cli_environment_ops WHERE wid=$1 AND state IN ('sending','unknown') AND due_at<=$2 ORDER BY due_at,op_id LIMIT 32";
+pub(super) const DUE: &str = "SELECT op_id,device_id,socket,op,engine,actor FROM app.cli_environment_ops WHERE wid=$1 AND state IN ('sending','unknown') AND due_at<=$2 ORDER BY due_at,op_id LIMIT 32";
 // Materialize just the bounded key set. IN (SELECT ...) can instead hash
 // the candidates and scan every operation in the workspace for the delete.
 pub(super) const PRUNE: &str = "DELETE FROM app.cli_environment_ops
@@ -26,6 +30,7 @@ pub(super) const PRUNE: &str = "DELETE FROM app.cli_environment_ops
 
 pub struct Receipt {
     pub source: Uuid,
+    pub actor: String,
     pub device: String,
     pub socket: Uuid,
     pub name: String,
@@ -63,6 +68,7 @@ impl<M: Send> PgTx<M> {
             .map(|r| {
                 Ok(Receipt {
                     source: r.try_get("op_id").map_err(db_error)?,
+                    actor: r.try_get("actor").map_err(db_error)?,
                     device: r.try_get("device_id").map_err(db_error)?,
                     socket: r.try_get("socket").map_err(db_error)?,
                     name: r.try_get("op").map_err(db_error)?,
@@ -79,8 +85,8 @@ impl PgWrite {
         let q = match op {
             "auth_start" => sqlx::query(
                 "INSERT INTO app.cli_environment_flows
-                 (wid,device_id,flow_id,actor,socket,expires_at,account_id,method)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING"
+                 (wid,device_id,flow_id,actor,socket,expires_at,account_id,method,engine)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,(SELECT engine FROM app.cli_agent_accounts WHERE wid=$1 AND device_id=$2 AND account_id=$7)) ON CONFLICT DO NOTHING"
             )
             .bind(w).bind(f.device).bind(f.id).bind(f.actor).bind(f.socket)
             .bind(now+300_000).bind(args["accountId"].as_str()).bind(args["method"].as_str()),
@@ -90,12 +96,7 @@ impl PgWrite {
                    AND expires_at>$6 AND phase='code_input' AND NOT submitted AND NOT closed AND NOT terminal"
             )
             .bind(w).bind(f.device).bind(f.id).bind(f.actor).bind(f.socket).bind(now),
-            // Invalidate locally even when the original device dropped.
-            "auth_cancel" => sqlx::query(
-                CANCEL_FLOW
-            )
-            .bind(w).bind(f.device).bind(f.id).bind(f.actor)
-            .bind((!f.socket.is_nil()).then_some(f.socket)),
+            "auth_cancel"=>{self.cli_cancel_flow(f.device,f.id,f.actor).await?;return Ok(())}
             _ => return Err(CoreError::Invalid),
         };
         if q.execute(self.connection())
@@ -120,19 +121,58 @@ impl PgWrite {
         }
         Ok(())
     }
-    pub async fn cli_update_flow(&mut self, dev: &str, socket: Uuid, flow: &Value) -> Result<bool> {
-        let w = self.context().wid();
+    /// The original socket is only an address for retiring the RAM challenge.
+    /// Authorization follows the initiating login, including after reconnect.
+    pub async fn cli_cancel_flow(
+        &mut self,
+        dev: &str,
+        id: &str,
+        actor: &str,
+    ) -> Result<Option<(Uuid, bool)>> {
+        sqlx::query_as(CANCEL_FLOW)
+            .bind(self.context().wid())
+            .bind(dev)
+            .bind(id)
+            .bind(actor)
+            .bind(now_ms())
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)
+    }
+    pub async fn cli_disconnect_flows(&mut self, dev: &str, socket: Uuid) -> Result<Vec<Value>> {
         let now = now_ms();
-        let expires = if terminal(flow) {
-            now + 60_000
-        } else {
-            flow["expiresAt"].as_i64().unwrap_or(now + 300_000)
-        };
-        let changed=sqlx::query("UPDATE app.cli_environment_flows SET expires_at=CASE WHEN $7 THEN $8 ELSE least(expires_at,$8) END, submitted=submitted OR $7, terminal=$7, updated_at=$9, phase=$11
- WHERE wid=$1 AND device_id=$2 AND socket=$3 AND flow_id=$4 AND account_id=$5 AND method=$6 AND NOT closed AND NOT terminal AND expires_at>$10 AND $8>$10 AND updated_at<=$9 AND (NOT submitted OR $7 OR $11='submitting')")
- .bind(w).bind(dev).bind(socket).bind(flow["flowId"].as_str()).bind(flow["accountId"].as_str()).bind(flow["method"].as_str())
- .bind(terminal(flow)).bind(expires).bind(flow["updatedAt"].as_i64()).bind(now).bind(flow["phase"].as_str()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        Ok(changed == 1)
+        sqlx::query_scalar(DISCONNECT)
+            .bind(self.context().wid())
+            .bind(dev)
+            .bind(socket)
+            .bind(now)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
+    /// The challenge deadline is fixed at auth_start on Core. Later packets
+    /// can neither extend the deadline nor shorten it via device clock skew.
+    pub async fn cli_update_flow(
+        &mut self,
+        dev: &str,
+        socket: Uuid,
+        flow: &mut Value,
+    ) -> Result<bool> {
+        let now = now_ms();
+        let expires:Option<i64>=sqlx::query_scalar("UPDATE app.cli_environment_flows SET
+            expires_at=CASE WHEN $7 THEN $8::bigint+60000 ELSE expires_at END,
+            submitted=submitted OR $7,terminal=$7,updated_at=$9,phase=$10,engine=coalesce(engine,$11)
+            WHERE wid=$1 AND device_id=$2 AND socket=$3 AND flow_id=$4 AND account_id=$5 AND method=$6 AND NOT closed AND NOT terminal
+            AND expires_at>$8 AND updated_at<=$9 AND (NOT submitted OR $7 OR $10='submitting')
+            AND (engine IS NULL OR engine=$11) RETURNING expires_at")
+            .bind(self.context().wid()).bind(dev).bind(socket).bind(flow["flowId"].as_str()).bind(flow["accountId"].as_str()).bind(flow["method"].as_str())
+            .bind(terminal(flow)).bind(now).bind(flow["updatedAt"].as_i64()).bind(flow["phase"].as_str()).bind(flow["engine"].as_str())
+            .fetch_optional(self.connection()).await.map_err(db_error)?;
+        if let Some(at) = expires {
+            flow["expiresAt"] = json!(at);
+            return Ok(true);
+        }
+        Ok(false)
     }
     pub async fn cli_journal(
         &mut self,
@@ -154,95 +194,6 @@ impl PgWrite {
             .device_intent(EFFECT, &source.to_string(), op.device)
             .await?;
         self.device_claim(&key).await
-    }
-    // The attempt and the domain receipt must agree, even if the writer
-    // lease rolled over while a long-running installation was finishing.
-    async fn settle_effect(&mut self, dev: &str, source: Uuid, code: Option<Code>) -> Result<()> {
-        let evidence = source.to_string();
-        let key = operation_key(EFFECT, &evidence, dev)?;
-        let row = sqlx::query_as::<_, (String, Option<Uuid>)>(
-            "SELECT state,attempt_id FROM app.outbox WHERE wid=$1 AND effect_key=$2 FOR UPDATE",
-        )
-        .bind(self.context().wid())
-        .bind(key.as_str())
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?
-        .ok_or(CoreError::Internal)?;
-        match (row.0.as_str(), row.1) {
-            ("sending", Some(attempt_id)) => {
-                let attempt = Attempt {
-                    key,
-                    attempt_id,
-                    kind: EFFECT.into(),
-                    payload_ref: evidence.clone(),
-                };
-                self.finish(
-                    &attempt,
-                    match code {
-                        Some(Code::Unknown) => Outcome::Unknown,
-                        Some(_) => Outcome::Failed,
-                        None => Outcome::Sent(&evidence),
-                    },
-                )
-                .await?
-            }
-            ("unknown", Some(id)) if code != Some(Code::Unknown) => {
-                // A negative device reply is still evidence of delivery.
-                self.reconcile(
-                    &key,
-                    id,
-                    "cli-receipt",
-                    &evidence,
-                    Decision::ConfirmedSent(&evidence),
-                )
-                .await?
-            }
-            ("unknown", _) => {}
-            ("claimed" | "ready", _) => {
-                // A crash before sending: there is deliberately no stored
-                // payload from which an auth request could be reconstructed.
-                sqlx::query("UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=$1 AND effect_key=$2")
-                    .bind(self.context().wid()).bind(key.as_str()).execute(self.connection()).await.map_err(db_error)?;
-                sqlx::query("UPDATE app.cli_environment_ops SET state='failed',error_code='device_offline' WHERE wid=$1 AND op_id=$2")
-                    .bind(self.context().wid()).bind(source).execute(self.connection()).await.map_err(db_error)?;
-            }
-            _ => return Err(CoreError::StaleFence),
-        }
-        Ok(())
-    }
-    pub async fn cli_settle(
-        &mut self,
-        device: &str,
-        source: Uuid,
-        code: Option<Code>,
-    ) -> Result<bool> {
-        let w = self.context().wid();
-        let at = now_ms();
-        let state = match code {
-            None => "succeeded",
-            Some(Code::Unknown) => "unknown",
-            _ => "failed",
-        };
-        let changed = sqlx::query(
-            "UPDATE app.cli_environment_ops SET state=$4,error_code=$5,finished_at=$6,due_at=$7
- WHERE wid=$1 AND device_id=$2 AND op_id=$3 AND state IN ('sending','unknown')",
-        )
-        .bind(w)
-        .bind(device)
-        .bind(source)
-        .bind(state)
-        .bind(code.map(|c| c.details().1))
-        .bind(at)
-        .bind(at + 30_000)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?
-        .rows_affected();
-        if changed == 1 {
-            self.settle_effect(device, source, code).await?;
-        }
-        Ok(changed == 1)
     }
     pub async fn cli_prune(&mut self, now: i64) -> Result<bool> {
         let w = self.context().wid();

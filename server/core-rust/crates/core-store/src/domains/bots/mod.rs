@@ -3,7 +3,9 @@
 #[cfg(feature = "test-support")]
 pub mod fixture;
 mod lifecycle;
-pub use lifecycle::{Cleaners, PreviewHistory, ReturnLedger, Work};
+#[cfg(feature = "test-support")]
+pub const CLEANUP_REMAINS: &str = lifecycle::CLEANUP_REMAINS;
+pub use lifecycle::{Cleaners, PreviewHistory, Work};
 mod objects;
 #[cfg(feature = "test-support")]
 pub const DISCARD_OLD_PREVIEWS: &str = objects::DISCARD_OLD_PREVIEWS;
@@ -22,7 +24,7 @@ use core_domain::{
     legacy_crypto::WorkspaceCipher,
     legacy_digest::{canonical, hash},
 };
-pub use objects::ObjectClaim;
+pub use objects::{ObjectClaim, ObjectResult};
 use serde_json::{Value, json};
 use uuid::Uuid;
 type Ports = dyn Links<PgWrite>;

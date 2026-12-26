@@ -138,6 +138,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Partners {
     deletes: AtomicUsize,
     probes: AtomicUsize,
+    stop_on_reserve: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
+    stop_on_delete: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
     confirmed: std::sync::atomic::AtomicBool,
     present: std::sync::atomic::AtomicBool,
     journal: Option<TestJournal>,
@@ -201,8 +203,10 @@ fn domain_cleaners(links: &Arc<Partners>, integrated: bool) -> Cleaners {
     }
     Cleaners::new(domains.into_iter().map(|d| {
         let cleaner: Arc<dyn Cleaner<PgWrite>> = if integrated
-            && matches!(d, CleanupOwner::D07 | CleanupOwner::D08 | CleanupOwner::D11)
-        {
+            && matches!(
+                d,
+                CleanupOwner::D07 | CleanupOwner::D08 | CleanupOwner::D11 | CleanupOwner::D27
+            ) {
             Arc::new(core_store::domains::bots::fixture::FixtureCleaner(d))
         } else {
             links.clone()
@@ -254,6 +258,9 @@ impl Links<PgWrite> for Partners {
         _: &'a str,
     ) -> Pending<'a, bool> {
         Box::pin(async move {
+            if let Some(stop) = self.stop_on_reserve.get() {
+                stop.cancel();
+            }
             if key == "offline" {
                 return Err(CoreError::Busy);
             }
@@ -278,6 +285,10 @@ impl Objects for Partners {
         Box::pin(async move {
             assert_ne!(key, "held");
             let n = self.deletes.fetch_add(1, Ordering::Relaxed);
+            if let Some(stop) = self.stop_on_delete.get() {
+                stop.cancel();
+                tokio::task::yield_now().await;
+            }
             Ok(if key == "unknown" {
                 Deleted::Unknown
             } else if n == 0 {
@@ -679,6 +690,121 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
     .await
 }
 #[tokio::test]
+async fn shutdown_stops_claims_during_reference_checks_but_drains_a_sent_delete() {
+    use tokio_util::sync::CancellationToken;
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let store = state.store().unwrap();
+        let tick = |stop| jobs::Run {
+            state: state.clone(),
+            context: ctx.clone(),
+            fence: fence.clone(),
+            phase: jobs::Phase::Tick,
+            stop,
+        };
+        for key in ["unknown", "one", "two"] {
+            let avatar = upload(&app).await;
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.attach_avatar_object(&avatar, key).await.unwrap();
+            tx.drop_avatar(&avatar, None).await.unwrap();
+            tx.commit().await.unwrap();
+            if key == "unknown" {
+                sweep(tick(CancellationToken::new())).await.unwrap();
+            }
+        }
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        assert_eq!(sweep(tick(stopped)).await.unwrap(), None);
+        assert_eq!(partners.probes.load(Ordering::Relaxed), 0);
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 1);
+
+        // Stop inside the last reference lookup. Roll back both the
+        // reservation and the uncommitted claim without consuming a send.
+        partners.confirmed.store(true, Ordering::Relaxed);
+        let checking = CancellationToken::new();
+        partners.stop_on_reserve.set(checking.clone()).unwrap();
+        assert_eq!(sweep(tick(checking)).await.unwrap(), None);
+        assert_eq!(partners.probes.load(Ordering::Relaxed), 1);
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 1);
+        let counts = "SELECT count(*) FILTER(WHERE state='ready' AND attempts=0),
+            count(*) FILTER(WHERE state='sent' AND receipt_ref='deleted'),
+            (SELECT count(*) FROM app.bot_object_reservations)
+            FROM app.outbox WHERE kind='bots.object.delete'";
+        let before: (i64, i64, i64) = sqlx::query_as(counts).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(before, (2, 1, 0));
+
+        // Stop after dispatch and yield before returning the receipt.
+        let sending = CancellationToken::new();
+        partners.stop_on_delete.set(sending.clone()).unwrap();
+        assert_eq!(sweep(tick(sending)).await.unwrap(), None);
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 2);
+        let after: (i64, i64, i64) = sqlx::query_as(counts).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(after, (1, 2, 0));
+        sweep(tick(CancellationToken::new())).await.unwrap();
+        let resumed: (i64, i64, i64) = sqlx::query_as(counts).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(resumed, (0, 3, 0));
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn busy_storage_receipts_retry_the_write_without_repeating_delete_or_probe() {
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES],state.clone());
+        // The sequence survives rollback. Fail twice per observation, then
+        // exhaust all four registration attempts for a separate object.
+        sqlx::raw_sql("
+            CREATE SEQUENCE app.bot_registration_calls;
+            CREATE FUNCTION app.busy_bot_result() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+            BEGIN
+                IF nextval('app.bot_registration_calls') NOT IN (3,6) THEN
+                    RAISE EXCEPTION 'busy' USING ERRCODE='55P03';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER busy_bot_result BEFORE UPDATE ON app.outbox FOR EACH ROW
+              WHEN (NEW.kind='bots.object.delete' AND NEW.state IN ('sent','unknown'))
+              EXECUTE FUNCTION app.busy_bot_result();").execute(&db.admin).await.unwrap();
+        let tick = || jobs::Run {
+            state: state.clone(), context: ctx.clone(), fence: fence.clone(),
+            phase: jobs::Phase::Tick, stop: Default::default(),
+        };
+        for key in ["unknown","exhausted"] {
+            let avatar = upload(&app).await;
+            let mut tx = store.write(&ctx,&fence).await.unwrap();
+            tx.attach_avatar_object(&avatar,key).await.unwrap();
+            tx.drop_avatar(&avatar,None).await.unwrap();
+            tx.commit().await.unwrap();
+            if key == "unknown" {
+                sweep(tick()).await.unwrap();
+                partners.confirmed.store(true,Ordering::Relaxed);
+                sweep(tick()).await.unwrap();
+                assert_eq!(partners.deletes.load(Ordering::Relaxed),1);
+                assert_eq!(partners.probes.load(Ordering::Relaxed),1);
+            } else {
+                assert_eq!(sweep(tick()).await,Err(CoreError::UnknownEffect));
+                let mut tx = store.write(&ctx,&fence).await.unwrap();
+                assert_eq!(tx.guard_bot_object_reference(key).await,Err(CoreError::Conflict));
+                drop(tx);
+                sweep(tick()).await.unwrap();
+            }
+        }
+        assert_eq!(partners.deletes.load(Ordering::Relaxed),2);
+        let calls: i64 = sqlx::query_scalar("SELECT last_value FROM app.bot_registration_calls")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(calls,10);
+        let states: Vec<(String,i32)> = sqlx::query_as(
+            "SELECT state,attempts FROM app.outbox WHERE kind='bots.object.delete' ORDER BY state")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(states,[("sending".into(),1),("sent".into(),1)]);
+    }).await;
+}
+
+#[tokio::test]
 async fn avatar_objects_are_fenced_while_result_is_unknown() {
     isolated(|db| async move {
         let (state, ctx, fence, partners) = state(&db).await;
@@ -695,7 +821,7 @@ async fn avatar_objects_are_fenced_while_result_is_unknown() {
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         let mut claim = tx
-            .start_bot_object(partners.as_ref(), a)
+            .start_bot_object(partners.as_ref(), a, &Default::default())
             .await
             .unwrap()
             .unwrap();
@@ -766,6 +892,72 @@ async fn selected_model_and_user_portrait_survive_an_unrelated_delete() {
 }
 
 #[tokio::test]
+async fn object_recovery_commits_before_busy_keys_and_resumes_at_the_first_unvisited_waiter() {
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let store = state.store().unwrap();
+        let bot = create(&crate::http::router(&[ROUTES], state.clone()), "busy").await;
+        db.seed(store, &ctx, &fence, &format!("
+            INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at)
+            VALUES(app.current_wid(),'op','preview','{bot}',1);
+            INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key)
+            SELECT app.current_wid(),'op','busy-'||n FROM generate_series(1,12) n
+            UNION ALL SELECT app.current_wid(),'op',k FROM unnest(ARRAY['a-first','a-locked','z-last']) k")).await;
+
+        // A real row lock is skipped. A live writer owning a key must not
+        // cause recovery to wait for all twelve lock timeouts in sequence.
+        let mut held = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT object_key FROM app.bot_lifecycle_objects WHERE object_key='a-locked' FOR UPDATE")
+            .fetch_one(&mut *held).await.unwrap();
+        let locks = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(wid::text||object_key,607))
+            FROM app.bot_lifecycle_objects WHERE object_key LIKE 'busy-%'")
+            .fetch_all(&mut *held).await.unwrap();
+        assert_eq!(locks.len(), 12);
+
+        for round in 1..=4 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            assert!(tx.recover_bot_objects().await.unwrap());
+            assert!(tx.batch_full());
+            if round == 1 {
+                // The unprocessed suffix isn't pinned by this transaction.
+                sqlx::query("SELECT object_key FROM app.bot_lifecycle_objects
+                    WHERE object_key='z-last' FOR UPDATE NOWAIT")
+                    .fetch_one(&db.admin).await.unwrap();
+            }
+            assert_eq!(tx.commit().await.unwrap().effects.len(), usize::from(round == 1));
+            let counts: (i64,i64,i64) = sqlx::query_as(
+                "SELECT count(*) FILTER(WHERE enqueue_at IS NULL),
+                        count(*) FILTER(WHERE enqueue_at>0),count(*) FILTER(WHERE enqueue_at=0)
+                 FROM app.bot_lifecycle_objects")
+                .fetch_one(&db.admin).await.unwrap();
+            assert_eq!(counts, (1, 3*round, 14-3*round));
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.recover_bot_objects().await.unwrap());
+        assert_eq!(tx.commit().await.unwrap().effects.len(), 1);
+        let tail: bool = sqlx::query_scalar("SELECT enqueue_at IS NULL FROM app.bot_lifecycle_objects WHERE object_key='z-last'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(tail);
+        held.rollback().await.unwrap();
+
+        // Advance the retry deadlines and reopen the store. Both the
+        // skipped waiter and all deferred keys must be recoverable.
+        db.seed(store, &ctx, &fence, "UPDATE app.bot_lifecycle_objects SET enqueue_at=0 WHERE enqueue_at>0").await;
+        db.phase("RUST_ACTIVE").await;
+        let next = db.fresh_store().await;
+        let fence = ctx.claim(&next,&call()).await.unwrap();
+        let mut tx = next.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.recover_bot_objects().await.unwrap());
+        assert_eq!(tx.commit().await.unwrap().effects.len(), 13);
+        let totals: (i64,i64) = sqlx::query_as(
+            "SELECT count(enqueue_at),(SELECT count(*) FROM app.outbox WHERE kind='bots.object.delete')
+             FROM app.bot_lifecycle_objects")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(totals, (0,15));
+    }).await;
+}
+
+#[tokio::test]
 async fn recovery_isolates_an_invalid_import_and_enters_the_workflow_before_claiming_pages() {
     isolated(|db| async move {
         let (state, ctx, fence, _) = state(&db).await;
@@ -793,6 +985,26 @@ async fn recovery_isolates_an_invalid_import_and_enters_the_workflow_before_clai
             FROM app.bot_lifecycle_objects WHERE wid=$1 ORDER BY object_key")
             .bind(db.wid).fetch_all(&db.admin).await.unwrap();
         assert_eq!(queued, [("bad".into(),false),("good".into(),true)]);
+        // The same SQL error recurs at the head. A spent budget must
+        // leave both rows due, then the next tick can still commit "later".
+        db.seed(store,&ctx,&fence,"UPDATE app.bot_lifecycle_objects SET enqueue_at=0 WHERE object_key='bad';
+            INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key)
+            VALUES(app.current_wid(),'1','later')").await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        assert!(tx.recover_bot_objects().await.unwrap());
+        assert!(tx.commit().await.unwrap().effects.is_empty());
+        let due: i64 = sqlx::query_scalar("SELECT count(*) FROM app.bot_lifecycle_objects WHERE enqueue_at=0")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(due,2);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.recover_bot_objects().await.unwrap());
+        assert_eq!(tx.commit().await.unwrap().effects.len(),1);
+        let status: (bool,bool) = sqlx::query_as("SELECT
+            (SELECT enqueue_at>0 FROM app.bot_lifecycle_objects WHERE object_key='bad'),
+            (SELECT enqueue_at IS NULL FROM app.bot_lifecycle_objects WHERE object_key='later')")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(status,(true,true));
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert_eq!(tx.next_cleanup().await.unwrap().unwrap().id,"1");
         let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))")
@@ -1254,23 +1466,32 @@ async fn all_bot_relations_have_a_declared_cleanup_policy() {
 }
 
 #[tokio::test]
-async fn storage_refuses_empty_and_foreign_bot_workspaces() {
-    isolated(|db|async move{
-        let (_,_,fence,_)=state(&db).await;
-        for scope in ["","foreign"]{
+async fn bot_workspace_defaults_to_personal_only_when_omitted() {
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        db.seed(
+            state.store().unwrap(), &ctx, &fence,
+            "INSERT INTO app.bots(wid,id,owner_user_id,status)
+             VALUES(app.current_wid(),'omitted','local-owner','active')",
+        ).await;
+        let workspace: String = sqlx::query_scalar(
+            "SELECT workspace_id FROM app.bots WHERE wid=$1 AND id='omitted'"
+        ).bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(workspace, "personal");
+        for (scope, code) in [(None, "23502"), (Some(""), "23514"), (Some("foreign"), "23514")] {
             let mut tx=db.runtime.begin().await.unwrap();
             sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string()).execute(&mut *tx).await.unwrap();
             sqlx::query("SELECT control.bind_writer($1,1,$2,1)").bind(db.cut).bind(fence.owner_boot()).execute(&mut *tx).await.unwrap();
             let err=sqlx::query("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES($1,'bad',$2,'local-owner','active')")
                 .bind(db.wid).bind(scope).execute(&mut *tx).await.unwrap_err();
-            assert_eq!(err.as_database_error().unwrap().code().as_deref(),Some("23514"));
+            assert_eq!(err.as_database_error().unwrap().code().as_deref(), Some(code));
             tx.rollback().await.unwrap();
         }
     }).await;
 }
 
 #[tokio::test]
-async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger() {
+async fn disk_failure_aborts_retirement_and_only_sealed_events_are_committed() {
     isolated(|db| async move {
         let (state, ctx, fence, partners) = state(&db).await;
         let app = crate::http::router(&[ROUTES], state.clone());
@@ -1325,27 +1546,18 @@ async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger
             .0,
             200
         );
-        let ledger = store
-            .read(&ctx)
-            .await
-            .unwrap()
-            .bot_return_ledger(db.cut)
-            .await
-            .unwrap();
-        assert_eq!(
-            ledger.cut(),
-            Cut {
-                wid: db.wid,
-                cut_id: db.cut,
-                epoch: ctx.cut_epoch()
-            }
-        );
         // The Windows journal lock must be released before a read-only scan.
         drop(service);
         drop(app);
         drop(state);
-        use core_store::domains::identity::protection::{Action as Protected, Tail, scan};
-        let mut file = std::fs::File::open(&partners.journal.as_ref().unwrap().0).unwrap();
+        use core_store::domains::identity::protection::{
+            Action as Protected, CommitStatus, Tail, scan,
+        };
+        let path = &partners.journal.as_ref().unwrap().0;
+        let log =
+            ProtectionLog::open_existing(path.parent().unwrap(), db.cut, Some(db.wid)).unwrap();
+        assert_eq!(log.tail(), Tail::Complete);
+        let mut file = std::fs::File::open(path).unwrap();
         let mut records = Vec::new();
         assert_eq!(
             scan(&mut file, db.cut, |event| {
@@ -1360,7 +1572,20 @@ async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger
             .iter()
             .find(|e| e.operation_id.as_deref() == Some("disk-only"))
             .unwrap();
-        assert_eq!(ledger.operation(&aborted.event_id), None);
+        assert_eq!(
+            log.reconcile(&db.runtime, aborted).await,
+            CommitStatus::Unverifiable
+        );
+        sqlx::query("SELECT control.freeze($1,$2,1)")
+            .bind(db.wid)
+            .bind(db.cut)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(
+            log.reconcile(&db.runtime, aborted).await,
+            CommitStatus::NotCommitted
+        );
         for (id, action) in [
             (id, Protected::BotDelete),
             (reset, Protected::BotMemoryReset),
@@ -1373,8 +1598,8 @@ async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger
             assert_eq!(entry.wid, Some(db.wid));
             assert_eq!(entry.version, 2);
             assert_eq!(
-                ledger.operation(&entry.event_id),
-                entry.operation_id.as_deref()
+                log.reconcile(&db.runtime, entry).await,
+                CommitStatus::Committed
             );
             assert!(entry.operation_id.is_some());
         }
@@ -1496,6 +1721,50 @@ async fn daily_ticks_only_remove_expired_previews_and_boot_recovery_clears_old_p
 }
 
 #[tokio::test]
+async fn claim_skips_locked_sends_before_falling_back_to_manual_wakes() {
+    use core_store::events::EffectKey;
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let store = state.store().unwrap();
+        for (token, delay) in [("first", -2), ("second", -1), ("woken", 1)] {
+            let key = EffectKey::new("bots.object.delete", token, "objects", 0).unwrap();
+            db.seed(
+                store,
+                &ctx,
+                &fence,
+                &format!(
+                    "
+                INSERT INTO app.bot_object_cleanup(wid,token,object_key,effect_key)
+                VALUES(app.current_wid(),'{token}','{token}','{key}');
+                INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at)
+                VALUES(app.current_wid(),'{key}','bots.object.delete','{token}','ready',
+                    now()+interval '1 hour'*({delay}))",
+                    key = key.as_str()
+                ),
+            )
+            .await;
+        }
+        let mut locked = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT effect_key FROM app.outbox WHERE payload_ref='first' FOR UPDATE")
+            .fetch_one(&mut *locked)
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for expected in ["second", "woken"] {
+            let attempt = tx.claim_bot_object().await.unwrap().unwrap();
+            assert_eq!(attempt.payload_ref, expected);
+        }
+        assert!(tx.claim_bot_object().await.unwrap().is_none());
+        locked.rollback().await.unwrap();
+        assert_eq!(
+            tx.claim_bot_object().await.unwrap().unwrap().payload_ref,
+            "first"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn owner_wakes_failed_and_backed_off_deletes_even_after_many_reference_failures() {
     isolated(|db|async move{
         let (state,ctx,fence,partners)=state(&db).await;
@@ -1554,6 +1823,9 @@ async fn present_requires_a_fresh_probe_grace_period_and_continuous_reservation(
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         tx.present_bot_object(partners.as_ref(),&probe,elapsed).await.unwrap();
         tx.commit().await.unwrap();
+        let mut recovery=store.write(&ctx,&fence).await.unwrap();
+        recovery.recover_bot_objects().await.unwrap();
+        recovery.commit().await.unwrap();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         assert_eq!(tx.guard_bot_object_reference("unknown").await,Err(CoreError::Conflict));
         tx.finish_bot_object(&probe,Deleted::Confirmed).await.unwrap();
@@ -1574,6 +1846,127 @@ async fn present_requires_a_fresh_probe_grace_period_and_continuous_reservation(
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(audit,(2,0,0));
     }).await;
+}
+
+#[tokio::test]
+async fn replacement_reservations_survive_a_full_tick_backoff_and_restart() {
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let bot = create(&crate::http::router(&[ROUTES], state.clone()), "batch").await;
+        db.seed(store, &ctx, &fence, &format!("
+            INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at)
+              VALUES(app.current_wid(),'batch','preview','{bot}',1);
+            INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key)
+              SELECT app.current_wid(),'batch','obj-'||n FROM generate_series(1,18) n")).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.recover_bot_objects().await.unwrap();
+        tx.commit().await.unwrap();
+        for _ in 0..18 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let attempt = tx.claim_bot_object().await.unwrap().unwrap();
+            let claim = tx.start_bot_object(partners.as_ref(), attempt, &Default::default()).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.finish_bot_object(&claim, Deleted::Unknown).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        db.seed(store, &ctx, &fence, "UPDATE app.bot_object_cleanup SET retry_after=now()").await;
+        for _ in 0..18 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let (probe, elapsed) = tx.claim_bot_probe().await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            assert!(elapsed);
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.present_bot_object(partners.as_ref(), &probe, elapsed).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        // One reference check backs off and one more key exceeds the 16-send page.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let attempt = tx.claim_bot_object().await.unwrap().unwrap();
+        drop(tx);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.defer_bot_check(&attempt.payload_ref).await.unwrap();
+        tx.commit().await.unwrap();
+        partners.deletes.store(1, Ordering::Relaxed);
+        sweep(jobs::Run {
+            state: state.clone(), context: ctx.clone(), fence, phase: jobs::Phase::Tick,
+            stop: Default::default(),
+        }).await.unwrap();
+        assert_eq!(partners.deletes.load(Ordering::Relaxed), 17);
+        db.phase("RUST_ACTIVE").await;
+        let next = db.fresh_store().await;
+        let fence = ctx.claim(&next, &call()).await.unwrap();
+        let mut tx = next.write(&ctx, &fence).await.unwrap();
+        tx.recover_bot_objects().await.unwrap();
+        tx.commit().await.unwrap();
+        let pending: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT c.object_key,c.checks FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
+             WHERE x.state='ready' AND x.attempts=0 ORDER BY c.checks"
+        ).fetch_all(&db.admin).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!((pending[0].1, pending[1].1), (0, 1));
+        let mut tx = next.write(&ctx, &fence).await.unwrap();
+        for (key, _) in pending {
+            assert_eq!(tx.guard_bot_object_reference(&key).await, Err(CoreError::Conflict));
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn shared_non_execution_decision_releases_a_previously_sent_reservation() {
+    use core_store::postgres::Decision;
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let avatar = upload(&crate::http::router(&[ROUTES], state.clone())).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.attach_avatar_object(&avatar, "unknown").await.unwrap();
+        tx.drop_avatar(&avatar, None).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let attempt = tx.claim_bot_object().await.unwrap().unwrap();
+        let claim = tx
+            .start_bot_object(partners.as_ref(), attempt, &Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finish_bot_object(&claim, Deleted::Unknown)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.reconcile(
+            &claim.attempt.key,
+            claim.attempt.attempt_id,
+            "operator",
+            "receipt",
+            Decision::ConfirmedNotExecuted { retry: true },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let attempts: i32 = sqlx::query_scalar(
+            "SELECT attempts FROM app.outbox WHERE effect_key=$1 AND state='ready'",
+        )
+        .bind(claim.attempt.key.as_str())
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(attempts, 1);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(
+            tx.guard_bot_object_reference("unknown").await,
+            Err(CoreError::Conflict)
+        );
+        tx.recover_bot_objects().await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.guard_bot_object_reference("unknown").await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1723,6 +2116,7 @@ async fn preview_rejects_a_scope_change_between_count_and_ticket() {
     .await;
 }
 
+mod memory;
 mod plans;
 mod retirement;
 mod scope;

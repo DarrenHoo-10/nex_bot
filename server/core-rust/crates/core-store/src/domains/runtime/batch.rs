@@ -1,25 +1,17 @@
 use super::*;
 
 impl PgWrite {
-    /// A savepoint isolates row and hook failures. Transaction/connection
-    /// failures still escape, including a failed rollback or retry write.
-    pub(super) async fn begin_item(&mut self) -> Result<()> {
-        exec!(self, "SAVEPOINT runtime_item");
-        Ok(())
-    }
-
-    pub(super) async fn end_item(
+    /// Delegates savepoint isolation to the shared `PgWrite::end_item` helper
+    /// and records local retry backoff without dispatching any external effect.
+    pub(super) async fn finish_runtime_item(
         &mut self,
         kind: &str,
         key: &str,
         at: i64,
         result: Result<bool>,
     ) -> Result<bool> {
-        if result.is_err() {
-            exec!(self, "ROLLBACK TO SAVEPOINT runtime_item");
-        }
-        exec!(self, "RELEASE SAVEPOINT runtime_item");
-        let reason = match result {
+        let outcome = self.end_item(result).await?;
+        let reason = match outcome {
             Ok(true) => {
                 exec!(
                     self,
