@@ -305,7 +305,8 @@ async fn role_is_created_once_and_models_follow_its_current_owner() {
         assert!(!view.to_string().contains("fixture-ref"));
         drop(read);
         db.seed(&store,&ctx,&fence,
-            "INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'foreign','other','local-owner','active');
+            "INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'fixture-owner','active');
+             INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'foreign','personal','fixture-owner','active');
              UPDATE app.agent_roles SET bot_id='foreign' WHERE role='finance_assistant';"
         ).await;
         assert!(
@@ -323,7 +324,7 @@ async fn role_is_created_once_and_models_follow_its_current_owner() {
         drop(tx);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM app.bots WHERE workspace_id='personal'"
+                "SELECT count(*) FROM app.bots WHERE workspace_id='personal' AND owner_user_id='local-owner'"
             )
             .fetch_one(&db.admin)
             .await

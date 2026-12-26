@@ -4,6 +4,24 @@ use core_store::domains::finance::PendingEffect;
 pub(super) const REVIEW: &str = "通道归属或版本与移交目标不符，请核对当前归属后再处理";
 const WAIT: Duration = Duration::from_secs(5);
 
+enum Resolution {
+    Confirmed(ChannelOutcome, Value),
+    Review(i64),
+}
+
+fn mismatch(actual: &Value, app: &str, expected: i64) -> Result<Resolution> {
+    let owner = s(&actual["owner"]);
+    if matches!(owner, "core" | "stock" | "paused")
+        && owned_by(actual, app, owner)
+        && let Some(version) = number(&actual["version"]).filter(|v| *v > expected)
+    {
+        return Ok(Resolution::Review(version));
+    }
+    // An untrusted snapshot or one at the original version is insufficient
+    // evidence to stop recovery.
+    Err(error(409, REVIEW))
+}
+
 pub(super) fn version(p: &PendingEffect, app: &str) -> Result<i64> {
     p.operation
         .strip_prefix(&format!("channel:{app}:"))
@@ -36,7 +54,7 @@ impl Channel<'_> {
         resume: bool,
     ) -> Result<()> {
         if resume {
-            if p.resume.is_none() {
+            if p.resume.is_none() || p.review_version.is_some() {
                 self.record(TransferResult::NeedResume(p, outcome)).await?;
             }
             if !matches!(timeout(WAIT, self.port.resume(self.app)).await, Ok(Ok(()))) {
@@ -53,32 +71,31 @@ impl Channel<'_> {
             .map_err(|_| CoreError::Timeout)?
     }
 
-    async fn resolve(
-        &self,
-        p: &PendingEffect,
-        current: Option<&Value>,
-    ) -> Result<(ChannelOutcome, Value)> {
+    async fn resolve(&self, p: &PendingEffect, current: Option<&Value>) -> Result<Resolution> {
         let app = self.app;
         let expected = version(p, app)?;
         if let Some(reason) = p.resume {
             // A proven unsent action can be undone locally even while Stock
             // is offline. Other outcomes require Core still to be the owner.
-            if reason == ChannelOutcome::Unsent {
-                return Ok((reason, current.cloned().unwrap_or_default()));
+            if reason == ChannelOutcome::Unsent && current.is_none() {
+                return Ok(Resolution::Confirmed(reason, Value::Null));
             }
             let actual = match current {
                 Some(v) => v.clone(),
                 None => self.ownership().await?,
             };
             if !owned_by(&actual, app, "core") {
-                return Err(error(409, REVIEW));
+                return mismatch(&actual, app, expected);
             }
-            return Ok((reason, actual));
+            return Ok(Resolution::Confirmed(reason, actual));
         }
-        if let Some(v) = current
-            && observed(v, app, &p.operation)
-        {
-            return Ok((ChannelOutcome::Applied, v.clone()));
+        if let Some(v) = current {
+            if observed(v, app, &p.operation) {
+                return Ok(Resolution::Confirmed(ChannelOutcome::Applied, v.clone()));
+            }
+            if let Ok(review) = mismatch(v, app, expected) {
+                return Ok(review);
+            }
         }
 
         // Pre-migration records lack the old owner. Only a snapshot of the
@@ -92,14 +109,14 @@ impl Channel<'_> {
                 None => self.ownership().await?,
             };
             if observed(&legacy, app, &p.operation) {
-                return Ok((ChannelOutcome::Applied, legacy));
+                return Ok(Resolution::Confirmed(ChannelOutcome::Applied, legacy));
             }
             let owner = s(&legacy["owner"]);
             if !matches!(owner, "core" | "stock" | "paused")
                 || !owned_by(&legacy, app, owner)
                 || legacy["version"] != expected
             {
-                return Err(error(409, REVIEW));
+                return mismatch(&legacy, app, expected);
             }
             owner
         };
@@ -110,8 +127,11 @@ impl Channel<'_> {
         let barrier = timeout(WAIT, self.port.transfer(app, expected, previous)).await;
         match barrier {
             Ok(Ok(v)) if owned_by(&v, app, previous) && v["version"] == expected + 1 => {
-                Ok((ChannelOutcome::NotApplied, v))
+                Ok(Resolution::Confirmed(ChannelOutcome::NotApplied, v))
             }
+            // Stock reads the current state after committing its CAS. An
+            // intervening change can already be visible in that response.
+            Ok(Ok(v)) => mismatch(&v, app, expected),
             Ok(Err(
                 CoreError::Identity {
                     status: 409,
@@ -126,9 +146,9 @@ impl Channel<'_> {
             )) => {
                 let actual = self.ownership().await?;
                 if observed(&actual, app, &p.operation) {
-                    Ok((ChannelOutcome::Applied, actual))
+                    Ok(Resolution::Confirmed(ChannelOutcome::Applied, actual))
                 } else {
-                    Err(error(409, REVIEW))
+                    mismatch(&actual, app, expected)
                 }
             }
             _ => Err(CoreError::Busy),
@@ -140,11 +160,15 @@ impl Channel<'_> {
         p: &PendingEffect,
         current: Option<&Value>,
     ) -> Result<(ChannelOutcome, Value)> {
-        if !p.unknown {
+        if !p.unknown || p.review_version.is_some() {
             return Err(CoreError::Conflict);
         }
         let (outcome, actual) = match self.resolve(p, current).await {
-            Ok(result) => result,
+            Ok(Resolution::Confirmed(outcome, actual)) => (outcome, actual),
+            Ok(Resolution::Review(version)) => {
+                self.record(TransferResult::Review(p, version)).await?;
+                return Err(error(409, REVIEW));
+            }
             Err(e) => {
                 self.record(TransferResult::Deferred(p)).await?;
                 return Err(e);

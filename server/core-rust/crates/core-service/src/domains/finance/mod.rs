@@ -529,13 +529,16 @@ async fn channel(
         .await?
         .map(|p| {
             let mut view = p.view();
-            if p.resume.is_some() {
-                view["message"] = json!("正在恢复通道接收");
-            } else if p.unknown
-                && !observed(&current, &app, &p.operation)
-                && recovery::version(&p, &app).ok() != number(&current["version"])
+            if p.review_version.is_some()
+                || (p.resume.is_some() && !owned_by(&current, &app, "core"))
+                || (p.unknown
+                    && p.resume.is_none()
+                    && !observed(&current, &app, &p.operation)
+                    && recovery::version(&p, &app).ok() != number(&current["version"]))
             {
                 view["message"] = json!(recovery::REVIEW);
+            } else if p.resume.is_some() {
+                view["message"] = json!("正在恢复通道接收");
             }
             view
         })
@@ -605,14 +608,45 @@ async fn apply_transfer(
     let object = format!("channel:{app}");
     let retry = action(d, "retryAttempt")?;
     let close = action(d, "closeAttempt")?;
-    let pending = db.read(ctx).await?.finance_pending(&object).await?;
+    let mut pending = db.read(ctx).await?.finance_pending(&object).await?;
     let version = number(&current["version"]).ok_or(CoreError::Invalid)?;
-    if let Some(p) = &pending {
+    if let Some(p) = &mut pending {
         if !p.unknown || retry.or(close).is_some_and(|id| id != p.attempt) {
             return Err(CoreError::Conflict.into());
         }
         let expected = recovery::version(p, app)?;
-        if p.resume.is_some() || observed(&current, app, &p.operation) || version == expected {
+        if version < expected || p.review_version.is_some_and(|v| version < v) {
+            return Err(error(409, recovery::REVIEW).into());
+        }
+        if let Some(reason) = p.resume
+            && (previous != "core" || p.review_version.is_some())
+        {
+            // A different owner at a newer version has fenced this attempt.
+            // Keep it visible until the owner closes this exact observation.
+            if version == expected {
+                return Err(error(409, recovery::REVIEW).into());
+            }
+            if p.review_version != Some(version) {
+                channel.record(TransferResult::Review(p, version)).await?;
+                p.review_version = Some(version);
+            }
+            if close != Some(p.attempt) || d["expectedVersion"] != version {
+                return Err(error(409, recovery::REVIEW).into());
+            }
+            if previous == "core" {
+                // The owner returned to Core while waiting for review.
+                // Restore the durable resume obligation before trying again.
+                channel.finish(p, reason, true).await?;
+            } else {
+                channel
+                    .record(TransferResult::Superseded(p, version))
+                    .await?;
+            }
+            return Ok(reply(200, json!({"closed":true,"channel":current})));
+        }
+        if p.review_version.is_none()
+            && (p.resume.is_some() || observed(&current, app, &p.operation) || version == expected)
+        {
             // Even explicit close/retry must first exclude a delayed request
             // at this version. Never replace an outstanding resume obligation.
             let (outcome, actual) = channel.reconcile(p, Some(&current)).await?;
@@ -631,7 +665,10 @@ async fn apply_transfer(
         }
         // An unexpected newer version is visible to the user. Only an
         // explicit decision for this exact attempt can release it.
-        if version < expected || retry.or(close).is_none() {
+        if retry.or(close).is_none() {
+            if version > expected && p.review_version != Some(version) {
+                channel.record(TransferResult::Review(p, version)).await?;
+            }
             return Err(error(409, recovery::REVIEW).into());
         }
     } else if retry.or(close).is_some() {
@@ -686,12 +723,12 @@ async fn apply_transfer(
                 .await?;
             Ok(reply(200, v))
         }
-        _ => {
+        uncertain => {
             // Commit uncertainty before probing. A restart can only replay
             // the same-owner CAS against the original version.
             channel.record(TransferResult::Unknown(&p)).await?;
             p.unknown = true;
-            let (outcome, actual) = channel.reconcile(&p, None).await?;
+            let (outcome, actual) = channel.reconcile(&p, uncertain.as_ref().ok()).await?;
             if outcome == ChannelOutcome::Applied {
                 Ok(reply(200, actual))
             } else {

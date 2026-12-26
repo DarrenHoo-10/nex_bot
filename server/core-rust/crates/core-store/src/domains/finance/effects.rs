@@ -27,6 +27,7 @@ pub struct PendingEffect {
     pub due: bool,
     pub previous_owner: Option<String>,
     pub resume: Option<ChannelOutcome>,
+    pub review_version: Option<i64>,
     checks: i32,
 }
 impl PendingEffect {
@@ -46,11 +47,12 @@ impl<M: Send> PgTx<M> {
                 i32,
                 Option<String>,
                 Option<String>,
+                Option<i64>,
             ),
         >(
             "SELECT attempt,operation,state='unknown',
-                    (checks<6 OR operation LIKE 'channel:%') AND check_after<=$3,
-                    checks,previous_owner,resume_reason FROM app.finance_receipts
+                    review_version IS NULL AND (checks<6 OR operation LIKE 'channel:%') AND check_after<=$3,
+                    checks,previous_owner,resume_reason,review_version FROM app.finance_receipts
              WHERE wid=$1 AND effect_object=$2 AND state IN ('sending','unknown')
              ORDER BY created_at,attempt LIMIT 1",
         )
@@ -60,7 +62,17 @@ impl<M: Send> PgTx<M> {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        let Some((attempt, operation, unknown, due, checks, previous_owner, reason)) = row else {
+        let Some((
+            attempt,
+            operation,
+            unknown,
+            due,
+            checks,
+            previous_owner,
+            reason,
+            review_version,
+        )) = row
+        else {
             return Ok(None);
         };
         let resume = match reason.as_deref() {
@@ -79,6 +91,7 @@ impl<M: Send> PgTx<M> {
             checks,
             previous_owner,
             resume,
+            review_version,
         }))
     }
 }
@@ -115,19 +128,23 @@ impl PgWrite {
         let epoch = self.fence().epoch() as i64;
         if run!(
             self,
-            "UPDATE app.finance_receipts SET state='unknown',resume_reason=$4
+            "UPDATE app.finance_receipts SET state='unknown',resume_reason=$4,
+                review_version=NULL, check_after=0
             WHERE wid=$1 AND attempt=$2 AND operation=$3
               AND ((state='sending' AND claim_epoch=$5) OR state='unknown')
-              AND resume_reason IS NULL",
+              AND review_version IS NOT DISTINCT FROM $6::bigint
+              AND (resume_reason IS NULL OR (review_version IS NOT NULL AND resume_reason=$4))",
             pending.attempt,
             &pending.operation,
             outcome.reason(),
-            epoch
+            epoch,
+            pending.review_version
         ) != 1
             && one!(
                 self,
                 "SELECT to_jsonb(attempt) FROM app.finance_receipts
-            WHERE wid=$1 AND attempt=$2 AND operation=$3 AND state='unknown' AND resume_reason=$4",
+            WHERE wid=$1 AND attempt=$2 AND operation=$3 AND state='unknown'
+              AND resume_reason=$4 AND review_version IS NULL",
                 pending.attempt,
                 &pending.operation,
                 outcome.reason()
@@ -167,6 +184,18 @@ impl PgWrite {
         attempt: Uuid,
         reason: &str,
     ) -> Result<()> {
+        self.retire_effect(object, attempt, reason, None).await
+    }
+
+    // Only a confirmed, newer non-Core owner permits cancellation of an
+    // outstanding resume. A normal cancellation cannot discard that duty.
+    pub(super) async fn retire_effect(
+        &mut self,
+        object: &str,
+        attempt: Uuid,
+        reason: &str,
+        superseded: Option<(i64, ChannelOutcome)>,
+    ) -> Result<()> {
         self.lock_workflow().await?;
         if !matches!(reason, "cancelled" | "restarted" | "unsent" | "not_applied") {
             return Err(CoreError::Invalid);
@@ -177,7 +206,8 @@ impl PgWrite {
             "WITH retired AS (
                     DELETE FROM app.finance_receipts
                     WHERE wid=$1 AND effect_object=$2 AND attempt=$3 AND
-                      (resume_reason IS NULL OR resume_reason=$4) AND
+                      (($7::bigint IS NULL AND (resume_reason IS NULL OR resume_reason=$4)) OR
+                       ($4='cancelled' AND review_version=$7 AND resume_reason=$8)) AND
                       ((state='sending' AND $4='unsent' AND claim_epoch=$5) OR
                        (state='unknown' AND ($4<>'unsent' OR resume_reason='unsent')))
                     RETURNING wid,attempt,operation,state)
@@ -187,7 +217,9 @@ impl PgWrite {
             attempt,
             reason,
             epoch,
-            now()
+            now(),
+            superseded.map(|(version, _)| version),
+            superseded.map(|(_, reason)| reason.reason())
         ) != 1
         {
             return Err(CoreError::Conflict);
@@ -234,12 +266,45 @@ impl PgWrite {
         }
         Ok(())
     }
+    pub(super) async fn finance_review(
+        &mut self,
+        pending: &PendingEffect,
+        version: i64,
+    ) -> Result<()> {
+        if run!(
+            self,
+            "UPDATE app.finance_receipts SET review_version=$4
+             WHERE wid=$1 AND attempt=$2 AND operation=$3 AND state='unknown'
+               AND resume_reason IS NOT DISTINCT FROM $5::text AND checks=$6
+               AND (review_version IS NULL OR review_version<$4)",
+            pending.attempt,
+            &pending.operation,
+            version,
+            pending.resume.map(ChannelOutcome::reason),
+            pending.checks
+        ) != 1
+            && one!(
+                self,
+                "SELECT to_jsonb(attempt) FROM app.finance_receipts
+             WHERE wid=$1 AND attempt=$2 AND operation=$3 AND state='unknown' AND review_version=$4
+               AND resume_reason IS NOT DISTINCT FROM $5::text",
+                pending.attempt,
+                &pending.operation,
+                version,
+                pending.resume.map(ChannelOutcome::reason)
+            )
+            .is_none()
+        {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
     pub(super) async fn finance_defer(&mut self, pending: &PendingEffect) -> Result<()> {
         run!(
             self,
             "UPDATE app.finance_receipts SET checks=checks+1,
                         check_after=$3::bigint + (30000::bigint << LEAST(checks,5))
-                    WHERE wid=$1 AND attempt=$2 AND state='unknown' AND checks=$4
+                    WHERE wid=$1 AND attempt=$2 AND state='unknown' AND checks=$4 AND review_version IS NULL
                       AND (checks<6 OR operation LIKE 'channel:%')",
             pending.attempt,
             now(),
