@@ -284,6 +284,15 @@ impl PgWrite {
         Ok(through)
     }
 
+    pub(super) async fn publishes_directly(&mut self, task: &str) -> Result<bool> {
+        Ok(val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='owner') OR
+             EXISTS(SELECT FROM app.message WHERE task_id=$1 AND role='user' AND sender_bot_id IS NOT NULL AND deleted_ms IS NULL)",
+            task
+        ))
+    }
+
     async fn publish_result(
         &mut self,
         run: &Run,
@@ -303,13 +312,7 @@ impl PgWrite {
         exec!(self,"INSERT INTO app.transcript(wid,id,conversation_id,task_id,role,content,source_key,created_at,stream_progress)
             SELECT wid,$1,$2,$3,$4,$5,$6,$7,nullif(stream_text,'') FROM app.chat_dispatch WHERE task_id=$3 ON CONFLICT DO NOTHING",
             id(),&run.conversation,task,role,content,&source,now());
-        let direct: bool = val!(
-            self,
-            "SELECT EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='owner') OR
-             EXISTS(SELECT FROM app.message WHERE task_id=$1 AND role='user' AND sender_bot_id IS NOT NULL AND deleted_ms IS NULL)",
-            task
-        );
-        if direct {
+        if self.publishes_directly(task).await? {
             self.publish_chat(Publication {
                 bot: &run.bot,
                 role,

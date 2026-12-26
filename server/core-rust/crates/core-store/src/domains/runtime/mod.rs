@@ -42,6 +42,8 @@ macro_rules! val {
 
 mod batch;
 mod effects;
+mod images;
+pub use images::RuntimeImages;
 mod registration;
 pub use registration::{ToolReceipt, UsageReceipt};
 mod history;

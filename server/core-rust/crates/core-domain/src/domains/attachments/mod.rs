@@ -1,7 +1,9 @@
+mod generated;
 mod upload;
 use super::sync_push::{Pending, error};
 use crate::{Result, access::WorkspaceContext, ports::Call};
 use core_wire::domains::attachments::File;
+pub use generated::generated_image;
 use serde_json::Value;
 pub use upload::*;
 pub const MB: usize = 1024 * 1024;
