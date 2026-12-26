@@ -158,3 +158,81 @@ async fn ten_thousand_mail_rows_use_run_and_window_index() {
  assert_eq!(scan["Actual Rows"],1);
  }).await
 }
+#[tokio::test]
+async fn unavailable_receipt_backs_off_then_requires_matching_evidence() {
+    async fn scenario(db: Database) {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SCHEMA_HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[9; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.team_stage(
+            &cipher,
+            json!({"op":"stop","id":"stop:test","sessionKey":"dev:pi:w"}),
+            1,
+        )
+        .await
+        .unwrap();
+        let command = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.team_settle(&cipher, command, &json!({"ok":false,"uncertain":true}))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        for delay in [30000, 60000, 120000, 240000, 480000, 900000, 900000, 0] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            // Advance only the fixture's due time, keeping the real Core clock.
+            sqlx::query("UPDATE app.cli_team_effects SET due_ms=1 WHERE wid=app.current_wid()")
+                .execute(tx.connection())
+                .await
+                .unwrap();
+            let at = tx.team_time().await.unwrap();
+            let lookup = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+            assert!(lookup.lookup());
+            tx.team_settle(&cipher, lookup, &json!({"ok":false,"error":"offline"}))
+                .await
+                .unwrap();
+            let due: i64 = sqlx::query_scalar(
+                "SELECT due_ms FROM app.cli_team_effects WHERE wid=app.current_wid()",
+            )
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            if delay == 0 {
+                assert_eq!(due, i64::MAX)
+            } else {
+                assert!(due >= at + delay && due <= tx.team_time().await.unwrap() + delay)
+            }
+            tx.commit().await.unwrap();
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.team_claim(&cipher, true, false).await.unwrap().is_none());
+        assert!(
+            tx.team_claim(&cipher, false, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!tx.team_receipt_ready("stop", "another").await.unwrap());
+        assert!(tx.team_receipt_ready("stop", "stop:test").await.unwrap());
+        let late = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+        tx.team_settle(&cipher, late, &json!({"ok":true}))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let key = EffectKey::new(TOPIC, "stop:test", "stop", 0).unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Sent)
+        )
+    }
+    isolated(scenario).await
+}

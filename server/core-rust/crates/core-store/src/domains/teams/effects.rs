@@ -121,6 +121,28 @@ impl PgWrite {
         }
         Ok(mid)
     }
+    /// The owning service calls this on arrival of a *specific* late receipt.
+    /// Resume exactly one read, never the external operation. The regular
+    /// reconciliation path still has to validate the receipt and current fence.
+    pub async fn team_receipt_ready(&mut self, operation: &str, source: &str) -> Result<bool> {
+        core_domain::domains::routines::trusted(self.context())?;
+        self.lock_workflow().await?;
+        let key = EffectKey::new(TOPIC, source, operation, 0)?;
+        let now = self.team_time().await?;
+        let changed = exec!(
+            self,
+            "UPDATE app.cli_team_effects e SET due_ms=$2 FROM app.outbox o WHERE e.wid=app.current_wid() AND (o.wid,o.effect_key)=(e.wid,e.effect_key) AND e.effect_key=$1 AND o.state='unknown' AND e.operation=$3 AND o.payload_ref=$4 AND e.due_ms>$2",
+            key.as_str(),
+            now,
+            operation,
+            source
+        ) > 0;
+        if changed {
+            self.team_changed(now).await?
+        }
+        Ok(changed)
+    }
+
     /// Claim only one item per transaction. A corrupt item cannot roll back
     /// previous results. Delay it independently before opening its envelope.
     pub async fn team_claim(
@@ -137,9 +159,9 @@ impl PgWrite {
             let proof = self.unknown_attempt(&key).await?;
             exec!(
                 self,
-                "UPDATE app.cli_team_effects SET due_ms=$2 WHERE wid=app.current_wid() AND effect_key=$1",
+                "UPDATE app.cli_team_effects SET lookup_attempts=least(8,lookup_attempts+1),due_ms=CASE WHEN lookup_attempts>=7 THEN 9223372036854775807 ELSE $2::bigint + least(900000,30000*(1<<lookup_attempts)) END WHERE wid=app.current_wid() AND effect_key=$1",
                 &raw,
-                now + 30000
+                now
             );
             (key, None, proof)
         } else {
@@ -176,6 +198,54 @@ impl PgWrite {
         };
         if let Some(a) = &attempt {
             let run = s(&op, "runId");
+            let bot_approval = op["op"] == "approve" && op["botId"].is_string();
+            let stale = if bot_approval {
+                paused
+                    || one!(
+                        self,
+                        "SELECT to_jsonb(true) FROM app.bot_cli_approvals a JOIN app.bots b ON (a.wid,a.bot_id)=(b.wid,b.id) WHERE a.wid=app.current_wid() AND b.status='active' AND a.bot_id=$1 AND a.session_key=$2 AND a.request_id=$3 AND a.due_at>$4 AND a.state='deciding' AND (a.dispatch_id IS NULL OR EXISTS(SELECT FROM app.bot_cli_dispatches d WHERE (d.wid,d.id,d.bot_id,d.session_key)=(a.wid,a.dispatch_id,a.bot_id,a.session_key) AND d.status='running'))",
+                        s(&op, "botId"),
+                        s(&op, "sessionKey"),
+                        s(&op, "requestId"),
+                        now
+                    ) != true
+            } else if op["op"] == "bot-send" {
+                one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.bot_cli_tool_records r JOIN app.bots b ON (b.wid,b.id)=(r.wid,r.bot_id) WHERE r.wid=app.current_wid() AND r.tool_call_id=$1 AND r.session_key=$2 AND r.sent_at=$3 AND b.status='active' AND (r.dispatch_id IS NULL OR EXISTS(SELECT FROM app.bot_cli_dispatches d WHERE (d.wid,d.id,d.session_key,d.bot_id,d.sent_at)=(r.wid,r.dispatch_id,r.session_key,r.bot_id,r.sent_at) AND d.status='running'))",
+                    s(&op, "toolCallId"),
+                    s(&op, "sessionKey"),
+                    op["sentAt"].as_i64()
+                ) != true
+            } else {
+                false
+            };
+            if stale {
+                if bot_approval {
+                    self.team_bot_handoff(
+                        cipher,
+                        s(&op, "sessionKey"),
+                        s(&op, "requestId"),
+                        "该请求已交给用户本人处理",
+                        now,
+                    )
+                    .await?;
+                    self.team_finish_call(&op["receipt"], &fail("该请求已交给用户本人处理"), now)
+                        .await?;
+                }
+                exec!(
+                    self,
+                    "UPDATE app.outbox SET state='cancelled',claim_epoch=NULL,attempt_id=NULL,claim_until=NULL WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
+                    key.as_str(),
+                    a.attempt_id
+                );
+                exec!(
+                    self,
+                    "DELETE FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1",
+                    key.as_str()
+                );
+                return Ok(None);
+            }
             if op["lookupOnly"] != true
                 && !run.is_empty()
                 && matches!(s(&op, "op"), "start" | "wake-start" | "send" | "approve")
@@ -318,6 +388,21 @@ impl PgWrite {
                 evidence = json!({"ok":status=="confirmed","status":status,"outboxId":reply["outboxId"],"error":"直接引导未送达，未自动重发。"});
             }
         }
+        // A lookup failure describes the query, not the original action.
+        // An explicit terminal receipt or proof of non-execution is required.
+        if lookup
+            && evidence["ok"] == false
+            && evidence["notExecuted"] != true
+            && !matches!(
+                s(&evidence, "status"),
+                "failed" | "withdrawn" | "undelivered" | "cancelled"
+            )
+        {
+            evidence["uncertain"] = true.into();
+        }
+        if lookup && evidence["retryable"] == true {
+            evidence["retryable"] = false.into();
+        }
         let reply = &evidence;
         let ok = reply["ok"] == true;
         let uncertain = reply["status"] == "queued" && op["op"] == "send"
@@ -423,6 +508,12 @@ impl PgWrite {
                 }
                 response
             }
+            "approve" if ok && !uncertain && op["botId"].is_string() => success(
+                "",
+                compact(
+                    json!({"approved":op["decision"]=="allow","key":op["sessionKey"],"requestId":op["requestId"],"dispatchId":op["dispatchId"],"verdict":op["decision"]}),
+                ),
+            ),
             "approve" if ok && !uncertain => {
                 let name = s(&op, "workerName");
                 let msg = if op["decision"] == "escalate" {

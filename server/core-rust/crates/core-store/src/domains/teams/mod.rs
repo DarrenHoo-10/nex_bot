@@ -438,13 +438,17 @@ impl PgWrite {
 }
 mod approvals;
 mod batch;
+mod bot_approvals;
 mod bots;
 mod cards;
 mod dispatch;
+mod groups;
 mod models;
 mod notifications;
+mod pictures;
 mod probes;
 mod pull;
+mod relay;
 mod scripts;
 #[cfg(test)]
 fn legacy_cases() -> V {

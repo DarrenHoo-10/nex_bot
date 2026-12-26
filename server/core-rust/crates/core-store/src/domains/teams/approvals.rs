@@ -2,7 +2,7 @@
 //! A hold is never recreated on reconnect, even if the request id repeats.
 use super::*;
 
-fn deadline(req: &V, now: i64) -> Option<i64> {
+pub(super) fn deadline(req: &V, now: i64) -> Option<i64> {
     let left = req["expiresAt"].as_i64()?.checked_sub(now)?;
     if left <= 20_000
         || req["kind"] != "permission"
@@ -75,7 +75,7 @@ impl<M> PgTx<M> {
     pub async fn team_approval_held(&mut self, key: &str, req: &str) -> Result<bool> {
         Ok(one!(
             self,
-            "SELECT to_jsonb(true) FROM app.cli_team_approvals WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND state IN ('held','deciding') AND due_at>floor(extract(epoch FROM clock_timestamp())*1000)::bigint",
+            "SELECT to_jsonb(true) FROM (SELECT state,due_at FROM app.cli_team_approvals WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 UNION ALL SELECT state,due_at FROM app.bot_cli_approvals WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2) a WHERE state IN ('held','deciding') AND due_at>floor(extract(epoch FROM clock_timestamp())*1000)::bigint LIMIT 1",
             key,
             req
         ) == true)
@@ -139,6 +139,16 @@ impl PgWrite {
         let now = self.team_time().await?;
         if exec!(
             self,
+            "UPDATE app.bot_cli_approvals SET state='closed',updated_at=$3 WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND state<>'closed'",
+            key,
+            req,
+            now
+        ) > 0
+        {
+            self.team_changed(now).await?;
+        }
+        if exec!(
+            self,
             "UPDATE app.cli_team_approvals SET state='closed',updated_at=$3 WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND state<>'closed'",
             key,
             req,
@@ -166,7 +176,7 @@ impl PgWrite {
             now
         );
         if hold.is_null() {
-            return Ok(());
+            return self.team_bot_handoff(cipher, key, req, reason, now).await;
         }
         self.team_close_notice(key, req, now).await?;
         self.team_stage(cipher,json!({"op":"publish-requests","id":format!("release:{}:{req}",s(&hold,"worker_id")),"sessionKey":key,"requestId":req,"reason":reason}),now).await?;
@@ -251,6 +261,15 @@ impl PgWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_and_bot_hold_windows_match_the_two_legacy_timers() {
+        for row in legacy_cases()["holds"].as_array().unwrap() {
+            let req = json!({"kind":"permission","tool":"ls","expiresAt":row["left"]});
+            let hold = json!(deadline(&req, 0));
+            assert_eq!(hold, row["bot"]);
+            assert_eq!(hold, row["lead"]);
+        }
+    }
     #[test]
     fn ordinary_permissions_only_and_owner_buffer() {
         let now = 1234;

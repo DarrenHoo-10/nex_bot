@@ -13,6 +13,7 @@ use std::time::Duration;
 mod bridge;
 mod git;
 mod routes;
+pub mod shots;
 pub use routes::{BotTeams, ROUTES, TeamLogins};
 pub struct Teams(pub Box<dyn Sessions>);
 

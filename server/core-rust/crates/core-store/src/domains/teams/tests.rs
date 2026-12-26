@@ -11,7 +11,9 @@ use core_wire::{
     internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
     public::RouteId,
 };
-struct Owner(Uuid);
+#[path = "bot_tests.rs"]
+mod bot_tests;
+struct Owner(Uuid, Principal);
 impl GrantVerifier for Owner {
     async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
         Ok(req.grant(
@@ -19,7 +21,7 @@ impl GrantVerifier for Owner {
                 wid: self.0,
                 target: Target::Workspace,
             },
-            Principal::Device("dev".into()),
+            self.1.clone(),
             Default::default(),
             1,
             None,
@@ -27,6 +29,9 @@ impl GrantVerifier for Owner {
     }
 }
 async fn context(wid: Uuid) -> WorkspaceContext {
+    test_context(wid, Principal::Device("dev".into())).await
+}
+async fn test_context(wid: Uuid, principal: Principal) -> WorkspaceContext {
     let raw = serde_json::to_vec(&RouteEnvelope {
         version: ROUTE_VERSION,
         wid,
@@ -40,7 +45,7 @@ async fn context(wid: Uuid) -> WorkspaceContext {
         nonce: "test".into(),
     })
     .expect("request");
-    Owner(wid)
+    Owner(wid, principal)
         .check(
             SignedEnvelope {
                 raw: &raw,

@@ -171,6 +171,21 @@ mod tests {
         assert!(!matches(&op, &row))
     }
     #[test]
+    fn expiry_matches_legacy_after_a_witnessed_turn() {
+        for row in legacy_cases()["steer"].as_array().unwrap() {
+            let mut op = json!({"mailId":"a","createdAt":row["mailCreatedAt"]});
+            if row["hasAnchor"] == true {
+                op["payload"] =
+                    json!({"steerActivityAt":row["since"],"previousEnd":row["previousEnd"]})
+            }
+            let proof = json!({"outboxText":"<!-- nexagent-team:{\"steerId\":\"a\",","synced":true,"idle":true,"sameLink":true,"sameTurn":true,"sentAt":row["sentAt"],"turnEndedAt":row["endAt"],"turnDeviceEndedAt":row["deviceEnd"]});
+            assert_eq!(
+                steer_outcome(&op, &proof, row["ts"].as_i64().unwrap()).is_some(),
+                row["expected"] == true
+            );
+        }
+    }
+    #[test]
     fn failed_read_never_proves_delivery_or_non_delivery() {
         let prefix = "<!-- nexagent-team:{\"steerId\":\"a\",";
         let op = json!({"mailId":"a","createdAt":100,"payload":{"steerActivityAt":9000,"previousEnd":8000}});

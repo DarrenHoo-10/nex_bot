@@ -19,7 +19,10 @@ impl PgWrite {
         if n > 0 {
             self.team_changed(now).await?
         }
-        let approvals = self.team_approval_tick(cipher, facts, now).await?;
+        let bot_approvals = self
+            .team_bot_approval_tick(cipher, facts.automation_paused, now)
+            .await?;
+        let approvals = self.team_approval_tick(cipher, facts, now).await? || bot_approvals;
         if !facts.synced {
             return Ok(n == 50 || approvals);
         }

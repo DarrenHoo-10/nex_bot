@@ -1,5 +1,683 @@
 {
   "revision": "a71917ef0",
+  "accounts": [
+    {
+      "name": "private",
+      "device": {
+        "accountApi": true,
+        "accounts": [
+          {
+            "id": "private",
+            "name": "no",
+            "engine": "pi"
+          },
+          {
+            "id": "public",
+            "name": "private",
+            "engine": "pi",
+            "team": true
+          },
+          {
+            "id": "one",
+            "name": "same",
+            "engine": "pi",
+            "isDefault": true
+          },
+          {
+            "id": "two",
+            "name": "same",
+            "engine": "pi",
+            "team": true
+          }
+        ]
+      },
+      "expected": {
+        "ok": false,
+        "error": "「private」没有开启「允许协作使用」。请让用户在该电脑的账号管理里开启，不要改用其他方式启动。"
+      }
+    },
+    {
+      "name": "public",
+      "device": {
+        "accountApi": true,
+        "accounts": [
+          {
+            "id": "private",
+            "name": "no",
+            "engine": "pi"
+          },
+          {
+            "id": "public",
+            "name": "private",
+            "engine": "pi",
+            "team": true
+          },
+          {
+            "id": "one",
+            "name": "same",
+            "engine": "pi",
+            "isDefault": true
+          },
+          {
+            "id": "two",
+            "name": "same",
+            "engine": "pi",
+            "team": true
+          }
+        ]
+      },
+      "expected": {
+        "ok": true,
+        "id": "public"
+      }
+    },
+    {
+      "name": "missing",
+      "device": {
+        "accountApi": true,
+        "accounts": [
+          {
+            "id": "private",
+            "name": "no",
+            "engine": "pi"
+          },
+          {
+            "id": "public",
+            "name": "private",
+            "engine": "pi",
+            "team": true
+          },
+          {
+            "id": "one",
+            "name": "same",
+            "engine": "pi",
+            "isDefault": true
+          },
+          {
+            "id": "two",
+            "name": "same",
+            "engine": "pi",
+            "team": true
+          }
+        ]
+      },
+      "expected": {
+        "ok": false,
+        "error": "Pi 没有名为「missing」的账号。运行 `nex agents` 查看可用账号。"
+      }
+    },
+    {
+      "name": "SAME",
+      "device": {
+        "accountApi": true,
+        "accounts": [
+          {
+            "id": "private",
+            "name": "no",
+            "engine": "pi"
+          },
+          {
+            "id": "public",
+            "name": "private",
+            "engine": "pi",
+            "team": true
+          },
+          {
+            "id": "one",
+            "name": "same",
+            "engine": "pi",
+            "isDefault": true
+          },
+          {
+            "id": "two",
+            "name": "same",
+            "engine": "pi",
+            "team": true
+          }
+        ]
+      },
+      "expected": {
+        "ok": true,
+        "id": "one"
+      }
+    },
+    {
+      "name": "no",
+      "device": {
+        "accountApi": true,
+        "accounts": [
+          {
+            "id": "private",
+            "name": "no",
+            "engine": "pi"
+          },
+          {
+            "id": "public",
+            "name": "private",
+            "engine": "pi",
+            "team": true
+          },
+          {
+            "id": "one",
+            "name": "same",
+            "engine": "pi",
+            "isDefault": true
+          },
+          {
+            "id": "two",
+            "name": "same",
+            "engine": "pi",
+            "team": true
+          }
+        ]
+      },
+      "expected": {
+        "ok": false,
+        "error": "「no」没有开启「允许协作使用」。请让用户在该电脑的账号管理里开启，不要改用其他方式启动。"
+      }
+    },
+    {
+      "name": "  ",
+      "device": {
+        "accountApi": true,
+        "accounts": [
+          {
+            "id": "private",
+            "name": "no",
+            "engine": "pi"
+          },
+          {
+            "id": "public",
+            "name": "private",
+            "engine": "pi",
+            "team": true
+          },
+          {
+            "id": "one",
+            "name": "same",
+            "engine": "pi",
+            "isDefault": true
+          },
+          {
+            "id": "two",
+            "name": "same",
+            "engine": "pi",
+            "team": true
+          }
+        ]
+      },
+      "expected": {
+        "ok": true,
+        "id": null
+      }
+    },
+    {
+      "name": "old",
+      "device": {
+        "accountApi": false,
+        "accounts": [
+          {
+            "id": "private",
+            "name": "no",
+            "engine": "pi"
+          },
+          {
+            "id": "public",
+            "name": "private",
+            "engine": "pi",
+            "team": true
+          },
+          {
+            "id": "one",
+            "name": "same",
+            "engine": "pi",
+            "isDefault": true
+          },
+          {
+            "id": "two",
+            "name": "same",
+            "engine": "pi",
+            "team": true
+          }
+        ]
+      },
+      "expected": {
+        "ok": false,
+        "error": "电脑端版本过旧，升级后可用"
+      }
+    }
+  ],
+  "holds": [
+    {
+      "left": 20000,
+      "lead": null,
+      "bot": null
+    },
+    {
+      "left": 20001,
+      "lead": 15000,
+      "bot": 15000
+    },
+    {
+      "left": 26000,
+      "lead": 15000,
+      "bot": 15000
+    },
+    {
+      "left": 45000,
+      "lead": 30000,
+      "bot": 30000
+    },
+    {
+      "left": 60000,
+      "lead": 45000,
+      "bot": 45000
+    },
+    {
+      "left": 600000,
+      "lead": 120000,
+      "bot": 120000
+    }
+  ],
+  "steer": [
+    {
+      "hasAnchor": true,
+      "previousEnd": 40,
+      "since": 50,
+      "endAt": 100,
+      "deviceEnd": 60,
+      "mailCreatedAt": 70,
+      "sentAt": 90,
+      "latest": {
+        "state": "done"
+      },
+      "ts": 30099,
+      "expected": false
+    },
+    {
+      "hasAnchor": false,
+      "previousEnd": 40,
+      "since": 50,
+      "endAt": 100,
+      "deviceEnd": 60,
+      "mailCreatedAt": 70,
+      "sentAt": 90,
+      "latest": {
+        "state": "done"
+      },
+      "ts": 30099,
+      "expected": false
+    },
+    {
+      "hasAnchor": true,
+      "previousEnd": 40,
+      "since": 50,
+      "endAt": 100,
+      "deviceEnd": 60,
+      "mailCreatedAt": 70,
+      "sentAt": 90,
+      "latest": {
+        "state": "done"
+      },
+      "ts": 30100,
+      "expected": true
+    },
+    {
+      "hasAnchor": false,
+      "previousEnd": 40,
+      "since": 50,
+      "endAt": 100,
+      "deviceEnd": 60,
+      "mailCreatedAt": 70,
+      "sentAt": 90,
+      "latest": {
+        "state": "done"
+      },
+      "ts": 30100,
+      "expected": true
+    },
+    {
+      "hasAnchor": true,
+      "previousEnd": 40,
+      "since": 50,
+      "endAt": 100,
+      "deviceEnd": 60,
+      "mailCreatedAt": 70,
+      "sentAt": 90,
+      "latest": {
+        "state": "done"
+      },
+      "ts": 30101,
+      "expected": true
+    },
+    {
+      "hasAnchor": false,
+      "previousEnd": 40,
+      "since": 50,
+      "endAt": 100,
+      "deviceEnd": 60,
+      "mailCreatedAt": 70,
+      "sentAt": 90,
+      "latest": {
+        "state": "done"
+      },
+      "ts": 30101,
+      "expected": true
+    }
+  ],
+  "relay": {
+    "statuses": [
+      {
+        "status": "cancelled",
+        "reason": "end",
+        "waiting": true,
+        "expected": "stopped"
+      },
+      {
+        "status": "cancelled",
+        "reason": "end",
+        "waiting": false,
+        "expected": "stopped"
+      },
+      {
+        "status": "cancelled",
+        "reason": "interrupted",
+        "waiting": true,
+        "expected": "stopped"
+      },
+      {
+        "status": "cancelled",
+        "reason": "interrupted",
+        "waiting": false,
+        "expected": "stopped"
+      },
+      {
+        "status": "cancelled",
+        "reason": "error",
+        "waiting": true,
+        "expected": "stopped"
+      },
+      {
+        "status": "cancelled",
+        "reason": "error",
+        "waiting": false,
+        "expected": "stopped"
+      },
+      {
+        "status": "accepted",
+        "reason": "end",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "accepted",
+        "reason": "end",
+        "waiting": false,
+        "expected": "reported"
+      },
+      {
+        "status": "accepted",
+        "reason": "interrupted",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "accepted",
+        "reason": "interrupted",
+        "waiting": false,
+        "expected": "reported"
+      },
+      {
+        "status": "accepted",
+        "reason": "error",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "accepted",
+        "reason": "error",
+        "waiting": false,
+        "expected": "reported"
+      },
+      {
+        "status": "reviewing",
+        "reason": "end",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "reviewing",
+        "reason": "end",
+        "waiting": false,
+        "expected": "reported"
+      },
+      {
+        "status": "reviewing",
+        "reason": "interrupted",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "reviewing",
+        "reason": "interrupted",
+        "waiting": false,
+        "expected": "stopped"
+      },
+      {
+        "status": "reviewing",
+        "reason": "error",
+        "waiting": true,
+        "expected": "failed"
+      },
+      {
+        "status": "reviewing",
+        "reason": "error",
+        "waiting": false,
+        "expected": "failed"
+      },
+      {
+        "status": "needs_user",
+        "reason": "end",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "needs_user",
+        "reason": "end",
+        "waiting": false,
+        "expected": "waiting"
+      },
+      {
+        "status": "needs_user",
+        "reason": "interrupted",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "needs_user",
+        "reason": "interrupted",
+        "waiting": false,
+        "expected": "waiting"
+      },
+      {
+        "status": "needs_user",
+        "reason": "error",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "needs_user",
+        "reason": "error",
+        "waiting": false,
+        "expected": "waiting"
+      },
+      {
+        "status": "running",
+        "reason": "end",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "running",
+        "reason": "end",
+        "waiting": false,
+        "expected": "running"
+      },
+      {
+        "status": "running",
+        "reason": "interrupted",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "running",
+        "reason": "interrupted",
+        "waiting": false,
+        "expected": "running"
+      },
+      {
+        "status": "running",
+        "reason": "error",
+        "waiting": true,
+        "expected": "waiting"
+      },
+      {
+        "status": "running",
+        "reason": "error",
+        "waiting": false,
+        "expected": "running"
+      }
+    ],
+    "samples": [
+      {
+        "files": 2,
+        "added": 5,
+        "removed": 1,
+        "committed": {
+          "files": 1,
+          "added": 10,
+          "removed": 15
+        }
+      },
+      {
+        "files": 1,
+        "added": 3,
+        "removed": 1
+      }
+    ],
+    "changes": {
+      "files": 4,
+      "additions": 18,
+      "deletions": 17
+    },
+    "row": {
+      "id": "d",
+      "status": "reviewing",
+      "result_reason": "end",
+      "result_at": 50,
+      "created_at": 10,
+      "sent_at": 30,
+      "updated_at": 50,
+      "rework_count": 1,
+      "relay_json": "[{\"round\":1,\"at\":30,\"previous\":20,\"reason\":\"error\"}]"
+    },
+    "progress": {
+      "steps": [
+        {
+          "id": "d:0",
+          "member": "lead",
+          "engine": "pi",
+          "kind": "work",
+          "state": "failed",
+          "label": "没做成",
+          "startedAt": 10,
+          "endedAt": 20
+        },
+        {
+          "id": "d:1",
+          "member": "lead",
+          "engine": "pi",
+          "kind": "fix",
+          "state": "done",
+          "label": "返工好了",
+          "startedAt": 30,
+          "endedAt": 50
+        }
+      ]
+    }
+  },
+  "shots": {
+    "old": [
+      {
+        "name": "home",
+        "before": {
+          "id": "old"
+        },
+        "after": {
+          "id": "initial"
+        },
+        "at": 10
+      }
+    ],
+    "new": [
+      {
+        "name": "home",
+        "before": {
+          "id": "later"
+        },
+        "after": {
+          "id": "revised"
+        },
+        "at": 30
+      }
+    ],
+    "merged": [
+      {
+        "name": "home",
+        "before": {
+          "id": "old"
+        },
+        "after": {
+          "id": "revised"
+        },
+        "at": 30
+      }
+    ],
+    "cases": [
+      {
+        "text": "completed\n```nex-shots\n[{\"name\":\"   home \",\"before\":\"/tmp/nex-shots-0123456789ab/a.png\",\"after\":\"/tmp/nex-shots-0123456789ab/b.png\"}]\n```",
+        "expected": {
+          "text": "completed",
+          "entries": [
+            {
+              "name": "home",
+              "before": "/tmp/nex-shots-0123456789ab/a.png",
+              "after": "/tmp/nex-shots-0123456789ab/b.png"
+            }
+          ]
+        }
+      },
+      {
+        "text": "completed\n```nex-shots\n[{\"name\":\"other\",\"after\":\"/tmp/untrusted/abc.jpg\"}]\n```",
+        "expected": {
+          "text": "completed\n```nex-shots\n[{\"name\":\"other\",\"after\":\"/tmp/untrusted/abc.jpg\"}]\n```",
+          "entries": []
+        }
+      },
+      {
+        "text": "completed\n```nex-shots\n[{\"after\":\"C:/Temp/nex-shots-0123456789ab/a.webp\"},{\"after\":\"/etc/../nex-shots-0123456789ab/c.jpg\"}]\n```",
+        "expected": {
+          "text": "completed",
+          "entries": [
+            {
+              "name": "界面",
+              "after": "C:/Temp/nex-shots-0123456789ab/a.webp"
+            }
+          ]
+        }
+      }
+    ]
+  },
   "pull": [
     {
       "sample": 0,

@@ -107,6 +107,54 @@ pub(super) async fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_domain::domains::teams::Reply;
+    struct Live(Snapshot);
+    impl Sessions for Live {
+        fn snapshot(&self, _: &WorkspaceContext) -> Result<Snapshot> {
+            Ok(self.0.clone())
+        }
+        fn publish(&self, _: &WorkspaceContext, _: &Value) -> Result<()> {
+            unreachable!()
+        }
+        fn git<'a>(&'a self, _: &'a WorkspaceContext, request: &'a Value) -> Reply<'a> {
+            Box::pin(async move {
+                assert_eq!(request["actor"], "team:r");
+                assert_eq!(request["fingerprint"], true);
+                Ok(json!({"source":"live","head":"now","fingerprint":"checked"}))
+            })
+        }
+        fn perform<'a>(
+            &'a self,
+            _: &'a WorkspaceContext,
+            _: &'a WriteFence,
+            _: &'a Value,
+        ) -> Reply<'a> {
+            unreachable!()
+        }
+        fn reconcile<'a>(&'a self, _: &'a WorkspaceContext, _: &'a Value) -> Reply<'a> {
+            unreachable!()
+        }
+    }
+    #[tokio::test]
+    async fn live_queries_discard_reconnected_sessions() {
+        let (ctx, _) = core_store::test_support::workspace(uuid::Uuid::new_v4(), 1);
+        let mut facts = Snapshot {
+            generation: Some(uuid::Uuid::new_v4()),
+            synced: true,
+            ..Default::default()
+        };
+        facts.sessions.insert(
+            "d:pi:w".into(),
+            json!({"state":"idle","cwd":"/src","online":true,"turn":4}),
+        );
+        let token =
+            json!({"key":"d:pi:w","action":"review","cwd":"/src","implementer":"pi-1","runId":"r"});
+        let mut port = Live(facts.clone());
+        let (_, valid) = probe(&port, &ctx, &facts, token.clone()).await.unwrap();
+        assert_eq!(valid["version"]["fingerprint"], "checked");
+        port.0.generation = Some(uuid::Uuid::new_v4());
+        assert!(probe(&port, &ctx, &facts, token).await.is_none());
+    }
     #[test]
     fn failed_git_or_wrong_directory_is_not_an_accept() {
         let t = json!({"cwd":"/work","action":"review"});

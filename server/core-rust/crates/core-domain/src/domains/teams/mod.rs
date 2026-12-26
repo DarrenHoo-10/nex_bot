@@ -3,6 +3,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 pub const ENGINES: [&str; 4] = ["claude", "codex", "agy", "pi"];
+pub mod shots;
 pub mod summary;
 pub const TOPIC: &str = "cli.team";
 pub const DEFAULT_MAIL_PER_HOUR: i64 = 1_000;
@@ -257,11 +258,24 @@ pub struct BotScope<'a> {
     pub conversation: &'a str,
     pub request: &'a str,
     pub turn: i64,
+    pub base_turn: Option<i64>,
+    pub base_ended_at: Option<i64>,
+    pub git_base: Option<&'a str>,
 }
 /// D07/D08/D12/D13 validate the destination and append one input in the
 /// supplied transaction. No external calls while holding workflow locks.
 pub type InputRef<'a> = std::pin::Pin<Box<dyn Future<Output = crate::Result<String>> + Send + 'a>>;
 pub trait BotInputs<T>: Send + Sync {
+    fn groups(&self) -> &(dyn crate::domains::groups::Runtime<T> + 'static);
+    fn approval<'a>(&'a self, tx: &'a mut T, request: &'a Value) -> InputRef<'a>;
+    fn notice<'a>(&'a self, tx: &'a mut T, request: &'a Value) -> InputRef<'a>;
+    fn group_card<'a>(&'a self, tx: &'a mut T, request: &'a Value) -> InputRef<'a>;
+    fn save_shot<'a>(
+        &'a self,
+        tx: &'a mut T,
+        session: &'a str,
+        img: &'a shots::Image,
+    ) -> InputRef<'a>;
     fn answer<'a>(&'a self, tx: &'a mut T, request: &'a Value) -> InputRef<'a>;
     fn result<'a>(&'a self, tx: &'a mut T, dispatch: &'a Value) -> InputRef<'a>;
 }

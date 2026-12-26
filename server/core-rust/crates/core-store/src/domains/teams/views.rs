@@ -1,5 +1,5 @@
 use super::*;
-fn projected(w: &V, session: &V) -> &'static str {
+pub(super) fn projected(w: &V, session: &V) -> &'static str {
     match (s(w, "status"), s(w, "dispatch"), s(w, "task_status")) {
         ("failed", _, _) => "failed",
         ("stopped", _, _) | (_, "stopped", _) => "stopped",
@@ -27,7 +27,7 @@ pub(super) fn account(d: &V, e: &str, wanted: &str) -> std::result::Result<Optio
     if wanted.is_empty() {
         return Ok(None);
     }
-    if d["accountApi"] == false {
+    if d["accountApi"] != true {
         return Err("电脑端版本过旧，升级后可用".into());
     }
     let all = d["accounts"]
@@ -37,7 +37,7 @@ pub(super) fn account(d: &V, e: &str, wanted: &str) -> std::result::Result<Optio
         .filter(|a| a["engine"] == e);
     let item = all.clone().find(|a| a["id"] == wanted).or_else(|| {
         all.filter(|a| s(a, "name").to_lowercase() == wanted.to_lowercase())
-            .max_by_key(|a| a["team"] == true || a["isDefault"] == true)
+            .min_by_key(|a| !(a["team"] == true || a["isDefault"] == true))
     });
     match item {
         Some(a) if a["team"] == true || a["isDefault"] == true => Ok(Some(s(a, "id").into())),
@@ -461,8 +461,18 @@ impl<M> PgTx<M> {
 mod tests {
     use super::*;
     #[test]
+    fn account_preflight_matches_legacy_errors_and_first_authorized_alias() {
+        for sample in legacy_cases()["accounts"].as_array().unwrap() {
+            let result = match account(&sample["device"], "pi", s(sample, "name")) {
+                Ok(id) => json!({"ok":true,"id":id}),
+                Err(error) => json!({"ok":false,"error":error}),
+            };
+            assert_eq!(result, sample["expected"]);
+        }
+    }
+    #[test]
     fn account_id_precedes_name() {
-        let d = json!({"accounts":[{"engine":"pi","id":"private","team":false},{"engine":"pi","name":"private","team":true,"id":"public"}]});
+        let d = json!({"accountApi":true,"accounts":[{"engine":"pi","id":"private","team":false},{"engine":"pi","name":"private","team":true,"id":"public"}]});
         assert!(account(&d, "pi", "private").is_err());
         assert_eq!(
             account(&d, "pi", "public").unwrap().as_deref(),

@@ -132,6 +132,10 @@ fn request(op: &Value) -> Value {
                 .into();
                 action["mailId"] = op["mailId"].clone();
                 action["boundRequest"] = op["boundRequest"].clone()
+            } else {
+                for key in ["actor", "toolCallId", "dispatchId", "sentAt"] {
+                    action[key] = op[key].clone()
+                }
             }
         }
         "stop" => {
@@ -234,13 +238,14 @@ pub(super) async fn invoke(
                 return Ok(json!({"ok":false,"error":"目标电脑没有可派工的协作 Agent。"}));
             }
             if !args["accountId"].is_null()
-                && !d["accounts"].as_array().is_some_and(|list| {
-                    list.iter().any(|a| {
-                        a["engine"] == args["engine"]
-                            && a["id"] == args["accountId"]
-                            && (a["isDefault"] == true || a["team"] == true)
-                    })
-                })
+                && (d["accountApi"] != true
+                    || !d["accounts"].as_array().is_some_and(|list| {
+                        list.iter().any(|a| {
+                            a["engine"] == args["engine"]
+                                && a["id"] == args["accountId"]
+                                && (a["isDefault"] == true || a["team"] == true)
+                        })
+                    }))
             {
                 return Ok(json!({"ok":false,"error":"所选账号已移除或不再允许协作使用"}));
             }
@@ -254,7 +259,7 @@ pub(super) async fn invoke(
             delivery(op, snapshot.sessions.get(key).unwrap_or(&Value::Null)).into();
     }
     if lookup
-        && op["op"] == "send"
+        && matches!(op["op"].as_str(), Some("send" | "bot-send"))
         && let Some(fields) = action.as_object_mut()
     {
         fields.remove("body");
@@ -279,6 +284,16 @@ pub(super) async fn invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bot_send_retains_the_authorizing_call_and_round() {
+        let action = request(
+            &json!({"op":"bot-send","id":"op","actor":"bot:b","sessionKey":"dev:pi:lead","toolCallId":"t","sentAt":3,"dispatchId":"d","text":"go"}),
+        );
+        assert_eq!(action["actor"], "bot:b");
+        assert_eq!(action["dispatchId"], "d");
+        assert_eq!(action["toolCallId"], "t");
+        assert_eq!(action["sentAt"], 3);
+    }
     #[test]
     fn translate_started_and_unknown() {
         let op = json!({"op":"start","deviceId":"node","id":"old","args":{"engine":"pi"}});
