@@ -1,4 +1,6 @@
 use super::*;
+mod models;
+mod suggestions;
 use core_domain::legacy_digest::hash;
 use core_store::domains::cli_sessions::State as TaskState;
 
@@ -264,29 +266,15 @@ impl Hub {
             .await?;
             return Ok(json!({"sent":true}));
         }
+        if matches!(t.kind.as_str(), "summary" | "next_step") {
+            return self.model_effect(ctx, t, call).await;
+        }
         let port = self.assistance()?;
         let v = if t.reconcile {
             port.receipt(ctx, &t.kind, &t.source, call).await?
         } else {
-            if t.kind == "next_step" {
-                let watched = self
-                    .0
-                    .streams
-                    .lock()
-                    .map_err(|_| CoreError::Internal)?
-                    .watchers
-                    .contains_key(&t.key);
-                if !watched
-                    || self.settings(ctx, "next-step/settings", call).await?["enabled"] != true
-                {
-                    return Ok(Value::Null);
-                }
-            }
             port.perform(ctx, t, call).await?
         };
-        if t.kind == "summary" && !summary(&v) {
-            return Err(CoreError::Invalid);
-        }
         if t.kind == "translation"
             && !matches!(v.get("translation"), Some(Value::Null | Value::String(_)))
         {
@@ -298,18 +286,28 @@ impl Hub {
         let res = tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::UnknownEffect),_=tokio::time::sleep_until(call.deadline)=>Err(CoreError::UnknownEffect),v=self.run_effect(ctx,t,call)=>v};
         let mut tx = self.write(&self.0.job, &self.call()).await?;
         tx.lock_workflow().await?;
+        let emit_step = if t.kind == "next_step"
+            && let Ok(v) = &res
+        {
+            self.next_allowed(&mut tx, t, v).await?
+        } else {
+            false
+        };
         tx.cli_finish(t, &res, &self.0.cipher).await?;
         tx.commit().await?;
         let v = res?;
         if t.kind == "attention" {
             self.emit(v.clone())
         }
-        if t.kind == "next_step"
+        if t.kind == "summary" && v.get("summary").is_some() {
+            self.emit(json!({"type":"list.delta","upserts":[],"removes":[],"summarySettingsChanged":false}));
+        }
+        if emit_step
             && let Some(text) = v["suggestion"]
                 .as_str()
                 .filter(|s| s.encode_utf16().count() <= 240)
         {
-            self.emit(json!({"type":"suggestion","key":t.key,"source":"core","text":text}));
+            self.emit(json!({"type":"suggestion","key":t.key,"source":"core","text":text,"sourceTurnId":v["sourceTurnId"]}));
         }
         Ok(v)
     }
