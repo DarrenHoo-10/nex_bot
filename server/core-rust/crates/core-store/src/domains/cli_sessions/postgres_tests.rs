@@ -799,13 +799,10 @@ async fn handoff_failure_only_fails_bound_entry_and_resume_checks_the_generation
             .await
             .unwrap();
         let switch = json!({"id":id,"expectedVersion":1,"key":key,"mode":"handoff","sourceAccountId":"a","accountId":"b","handoffContext":"prior"});
-        assert_eq!(
-            tx.cli_switch(&switch, &c).await.unwrap_err(),
-            CoreError::Busy
-        );
+        assert_eq!(tx.cli_switch(&switch, &c).await.unwrap_err(), device_busy());
         assert_eq!(
             tx.cli_hold_boards("two", &[intent]).await.unwrap_err(),
-            CoreError::Busy
+            device_busy()
         );
         tx.cli_release_boards("one").await.unwrap();
         tx.cli_switch(&switch, &c).await.unwrap();
@@ -1229,7 +1226,7 @@ async fn overview_tracks_only_public_fields_and_withdrawn_ids_are_reusable() {
                 &c
             )
             .await,
-            Err(CoreError::Busy)
+            Err(device_busy())
         );
         let v = tx.cli_submit(key, &queued("a", "text"), &c).await.unwrap();
         let id = v["messageId"].as_str().unwrap();

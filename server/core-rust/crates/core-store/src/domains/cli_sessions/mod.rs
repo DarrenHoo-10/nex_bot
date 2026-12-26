@@ -8,6 +8,13 @@ use serde_json::{Value, json};
 mod history;
 use uuid::Uuid;
 
+fn device_busy() -> CoreError {
+    CoreError::Cli {
+        code: core_wire::public::CliErrorCode::Busy,
+        message: "".into(),
+    }
+}
+
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().ok_or(CoreError::Invalid)
 }

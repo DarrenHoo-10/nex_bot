@@ -145,7 +145,7 @@ impl PgWrite {
             let launching:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND op='start' AND status IN ('sent','unknown') AND args_json::jsonb->>'parentId'=$2)")
                 .bind(req.device).bind(parent).fetch_one(self.connection()).await.map_err(db_error)?;
             if launching {
-                return Err(CoreError::Busy);
+                return Err(device_busy());
             }
             meta["parentId"] = json!(parent);
         }
@@ -177,7 +177,7 @@ impl PgWrite {
             sqlx::query("SELECT key FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
             let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1 AND status='sent' AND op NOT IN ('interrupt','stop_session'))").bind(key).fetch_one(self.connection()).await.map_err(db_error)?;
             if busy {
-                return Err(CoreError::Busy);
+                return Err(device_busy());
             }
         }
         let now = now_ms();

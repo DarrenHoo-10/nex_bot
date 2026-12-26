@@ -132,7 +132,6 @@ pub(super) fn response(v: Result<Value>) -> Reply {
     let body = v.map_err(|e| match e {
         CoreError::Invalid => err(CliErrorCode::Invalid),
         CoreError::NotFound => err(CliErrorCode::NotFound),
-        CoreError::Busy => err(CliErrorCode::Busy),
         CoreError::Conflict => err(CliErrorCode::Conflict),
         CoreError::TooLarge => err(CliErrorCode::TooLarge),
         CoreError::UnknownEffect | CoreError::Timeout => err(CliErrorCode::Unknown),
@@ -653,7 +652,7 @@ impl Hub {
                     let links = self.links()?;
                     let l = links.get(device).ok_or(err(CliErrorCode::DeviceOffline))?;
                     if !l.ready {
-                        return Err(CoreError::Busy);
+                        return Err(err(CliErrorCode::Busy));
                     }
                     if !l.cap.has("compact") {
                         return Err(err(CliErrorCode::CliMissing));
@@ -772,6 +771,12 @@ pub(super) fn valid_cwd(v: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn database_pressure_is_not_device_contention() {
+        let status = |e| response(Err(e)).err().unwrap().0.public().status;
+        assert_eq!(status(CoreError::Busy), 503);
+        assert_eq!(status(err(CliErrorCode::Busy)), 409);
+    }
     #[test]
     fn absolute_directories() {
         for path in ["/", "/tmp", r"C:\work", r"\\host\share"] {

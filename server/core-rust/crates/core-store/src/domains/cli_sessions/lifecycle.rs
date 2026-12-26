@@ -114,7 +114,7 @@ impl PgWrite {
             }
             if delete && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=ANY($1) AND state IN ('running','waiting'))
         OR EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$2 AND status='claimed')")
-        .bind(&keys).bind(&child).fetch_one(self.connection()).await.map_err(db_error)?{return Err(CoreError::Busy)}
+        .bind(&keys).bind(&child).fetch_one(self.connection()).await.map_err(db_error)?{return Err(device_busy())}
             plan.push(json!({"id":child,"key":b["session_key"],"version":b["version"],"keys":keys,"worker":child!=id}));
         }
         Ok(plan)
@@ -186,7 +186,7 @@ impl PgWrite {
                 WHERE old.source=excluded.source AND old.version=excluded.version AND old.producer IS NULL")
                 .bind(id).bind(source).bind(version).execute(self.connection()).await.map_err(db_error)?;
             if n.rows_affected() != 1 {
-                return Err(CoreError::Busy);
+                return Err(device_busy());
             }
         }
         Ok(())
@@ -250,7 +250,7 @@ impl PgWrite {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?
-        .ok_or(CoreError::Busy)?;
+        .ok_or(device_busy())?;
         Ok(())
     }
     pub async fn cli_release_boards(&mut self, source: &str) -> Result<()> {

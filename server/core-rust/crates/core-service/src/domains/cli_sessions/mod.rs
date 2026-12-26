@@ -429,12 +429,12 @@ impl Hub {
             let links = self.links()?;
             let link = links.get(device).ok_or(err(CliErrorCode::DeviceOffline))?;
             if pinned.is_some_and(|socket| socket != link.socket) {
-                return Err(CoreError::Busy);
+                return Err(err(CliErrorCode::Busy));
             }
             if !link.installed
                 || !link.ready && !matches!(op, "stop_session" | "watch" | "unwatch" | "interrupt")
             {
-                return Err(CoreError::Busy);
+                return Err(err(CliErrorCode::Busy));
             }
             launch::validate(ctx, &link.cap, op, &args)?;
             let via = if let Some(r) = args.get("ref") {
@@ -578,7 +578,7 @@ impl Hub {
             let links = self.links()?;
             if let Some(l) = links.get(device) {
                 if !l.ready {
-                    return Err(CoreError::Busy);
+                    return Err(err(CliErrorCode::Busy));
                 }
                 if body["regenerate"] == true && !l.cap.has("regenerate") {
                     return Err(CoreError::Invalid);
@@ -650,7 +650,7 @@ impl Hub {
                 let mut op = tx
                     .cli_claim_for(key, socket, via.as_deref(), &self.0.cipher, Some(id))
                     .await?
-                    .ok_or(CoreError::Busy)?;
+                    .ok_or(err(CliErrorCode::Busy))?;
                 if matches!(op.op.as_str(), "send" | "steer") {
                     self.deliver_media(&mut tx, device, &mut op.args).await?;
                 }
@@ -737,7 +737,7 @@ impl Hub {
                 let l = links
                     .get(d)
                     .filter(|l| l.socket == socket && l.ready)
-                    .ok_or(CoreError::Busy)?;
+                    .ok_or(err(CliErrorCode::Busy))?;
                 launch::validate(&self.0.job, &l.cap, &op.op, &op.args)?;
             } else {
                 if !self
@@ -745,7 +745,7 @@ impl Hub {
                     .get(d)
                     .is_some_and(|l| l.socket == socket && l.ready && l.sessions.contains_key(key))
                 {
-                    return Err(CoreError::Busy);
+                    return Err(err(CliErrorCode::Busy));
                 }
                 self.deliver_media(&mut tx, d, &mut op.args).await?;
             }

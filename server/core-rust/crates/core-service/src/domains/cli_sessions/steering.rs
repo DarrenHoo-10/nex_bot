@@ -33,7 +33,7 @@ impl Hub {
                 .cli_entry_view(id, &self.0.cipher)
                 .await?;
         } else if result["entry"]["version"] != b["expectedVersion"] {
-            return Err(CoreError::Busy);
+            return Err(err(CliErrorCode::Busy));
         }
         Ok(result)
     }
@@ -42,7 +42,7 @@ impl Hub {
         let links = self.links()?;
         let l = links.get(d).ok_or(err(CliErrorCode::DeviceOffline))?;
         if !l.ready {
-            return Err(CoreError::Busy);
+            return Err(err(CliErrorCode::Busy));
         }
         let s = l.sessions.get(key).ok_or(CoreError::NotFound)?;
         let managed =

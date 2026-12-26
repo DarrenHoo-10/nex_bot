@@ -60,7 +60,7 @@ impl Hub {
                     let (d, r) = split(key)?;
                     let link = links.get(d).ok_or(err(CliErrorCode::DeviceOffline))?;
                     if !link.ready {
-                        return Err(CoreError::Busy);
+                        return Err(err(CliErrorCode::Busy));
                     }
                     if !link.cap.has("sessionManage") {
                         return Err(err(CliErrorCode::CliMissing));
@@ -70,7 +70,7 @@ impl Hub {
                             matches!(s["state"].as_str(), Some("running" | "waiting"))
                         })
                     {
-                        return Err(CoreError::Busy);
+                        return Err(err(CliErrorCode::Busy));
                     }
                     calls.push((
                         key.to_owned(),
@@ -98,7 +98,7 @@ impl Hub {
         for (key, socket, worker, older, args) in calls {
             let (d, _) = split(&key)?;
             if !self.current(d, socket) {
-                return Err(CoreError::Busy);
+                return Err(err(CliErrorCode::Busy));
             }
             let op = if delete { "delete" } else { "archive" };
             let id = operation(&key);

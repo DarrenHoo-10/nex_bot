@@ -43,7 +43,7 @@ impl Hub {
                 Some(string(&saved, "outboxId")?),
             )
             .await?
-            .ok_or(CoreError::Busy)?;
+            .ok_or(err(CliErrorCode::Busy))?;
         self.deliver_media(&mut tx, d, &mut op.args).await?;
         let claimed = tx.cli_team_receipt(key, &req, &actor, c).await?;
         self.commit_dispatch(tx, op, socket, call).await?;

@@ -237,7 +237,7 @@ impl Hub {
                 let k = key.ok_or(CoreError::Invalid)?;
                 let request = string(a, "requestId")?;
                 if hooks.team_approval_held(&mut tx, k, request).await? {
-                    return Err(CoreError::Busy);
+                    return Err(err(CliErrorCode::Busy));
                 }
                 tx.cli_hold_request(k, request, false).await?;
                 let rows = tx.cli_requests(Some(k), c).await?;
@@ -291,7 +291,7 @@ impl Hub {
                         if live["sessions"][k]["generation"] != json!(l.socket)
                             || s["turn"] != live["sessions"][k]["turn"]
                         {
-                            return Err(CoreError::Busy);
+                            return Err(err(CliErrorCode::Busy));
                         }
                         s
                     } else {
@@ -325,9 +325,9 @@ impl Hub {
                     let mut op = tx
                         .cli_claim_for(k, target, via.as_deref(), c, Some(outbox))
                         .await?
-                        .ok_or(CoreError::Busy)?;
+                        .ok_or(err(CliErrorCode::Busy))?;
                     if !matches!(op.op.as_str(), "send" | "steer") {
-                        return Err(CoreError::Busy);
+                        return Err(err(CliErrorCode::Busy));
                     }
                     self.deliver_media(&mut tx, device, &mut op.args).await?;
                     tx.cli_bind_team_effect(a, Some(&op.id), Some(outbox), false)
@@ -395,7 +395,7 @@ impl Hub {
                         && l.ready
                         && key.is_none_or(|k| l.sessions.get(k).is_some_and(|s| s["turn"] == turn))
                 }) {
-                    return Err(CoreError::Busy);
+                    return Err(err(CliErrorCode::Busy));
                 }
                 let notify = self.0.receipts.subscribe();
                 let op = dispatch.id.clone();
