@@ -200,6 +200,7 @@ struct Node {
     claims: usize,
     freeze: usize,
     preserve_calls: usize,
+    pg_backups: Vec<String>,
     freeze_failure: Option<Failure>,
     held: bool,
 }
@@ -222,6 +223,7 @@ impl Node {
             claims: 0,
             freeze: 0,
             preserve_calls: 0,
+            pg_backups: Vec::new(),
             freeze_failure: None,
             held: false,
         }
@@ -513,6 +515,7 @@ impl Platform for Node {
         if self.off {
             return Err(Failure::Postgres);
         }
+        self.pg_backups.push(kind.to_owned());
         Ok(digest(kind.as_bytes()))
     }
     fn prepare_pg(&mut self, _: &State, _: bool) -> Result<()> {
@@ -840,8 +843,15 @@ fn public_fence_uses_only_main_and_keeps_the_existing_archive() {
     while s.next != FencePublic {
         advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
     }
-    assert!(s.public_ms.is_none() && s.pg_backup.is_some());
+    assert!(s.public_ms.is_none() && s.primary_pg.is_some() && s.pg_backup.is_none());
+    while s.next != ArchiveSealed {
+        advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    }
+    // Public and primary windows have closed before the full sealed archive runs.
+    assert!(s.public_live_ms.is_some() && s.work_live_ms.is_some() && s.pg_backup.is_none());
     drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(s.primary_pg.is_some() && s.pg_backup.is_some() && s.primary_pg != s.pg_backup);
+    assert_eq!(n.pg_backups, vec!["before", "before", "primary_pg", "sealed"]);
     assert!(
         !x.root
             .join(s.cut_id.to_string())

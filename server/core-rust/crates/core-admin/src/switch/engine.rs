@@ -151,8 +151,22 @@ impl<T: Platform> Driver for Engine<'_, T> {
                     return Err(Failure::Backup);
                 }
                 self.budget(&dir)?;
-                s.pg_backup = Some(self.platform.pg_backup(&dir, "sealed", false)?);
+                s.primary_pg = Some(self.platform.pg_backup(&dir, "primary_pg", false)?);
                 return self.window(s);
+            }
+            ArchiveSealed => {
+                if s.primary_pg.is_none() || s.public_import.is_none() || s.work_live_ms.is_none()
+                {
+                    return Err(Failure::Backup);
+                }
+                self.budget(&dir)?;
+                s.pg_backup = Some(self.platform.pg_backup(&dir, "sealed", false)?);
+                return Ok(());
+            }
+            Observe => {
+                if s.pg_backup.is_none() {
+                    return Err(Failure::Backup);
+                }
             }
             Verify => {
                 protections::prepare(self.protection, s)?;
@@ -257,7 +271,10 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 if Some(self.platform.database_id()?) != s.pg_system_id {
                     return Err(Failure::Stale);
                 }
-                if s.phase != Phase::RustReady || s.pg_backup.is_none() || s.before_pg.is_none() {
+                if s.phase != Phase::RustReady
+                    || s.primary_pg.is_none()
+                    || s.before_pg.is_none()
+                {
                     return Err(Failure::Backup);
                 }
                 for (kind, expected) in [

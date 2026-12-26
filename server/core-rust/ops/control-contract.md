@@ -43,7 +43,7 @@ Evidence 绑定当前操作、版本、代次和观测时间，字段名以 swit
 
 ## 导入结果
 
-主区从 control/<cut_id>/primary/ 按 core.db、runtime.db 顺序取冻结文件。archive_primary 在公共停写之前复核早期快照、归档业务 PG。公共域封锁后只从 public/ 取 core.db。控制器按顺序拼接文件摘要的原始字节，重算 SHA-256 并与 source_hash 核对。原件禁止以普通复制替代 SQLite 在线备份。import_primary 和 import_public 的 Evidence.report 需要以下字段。
+主区从 control/<cut_id>/primary/ 按 core.db、runtime.db 顺序取冻结文件。archive_primary 在公共停写之前复核早期快照、归档业务 PG 为 `primary_pg`。公共域封锁后只从 public/ 取 core.db。公共窗口结束并启用 W 后、observe 完成前，控制器在 `archive_sealed` 补做包含主区和公共区的完整 `sealed` PG 归档（不占用公共停写窗）。控制器按顺序拼接文件摘要的原始字节，重算 SHA-256 并与 source_hash 核对。原件禁止以普通复制替代 SQLite 在线备份。import_primary 和 import_public 的 Evidence.report 需要以下字段。
 
 | 字段 | 含义 |
 |---|---|

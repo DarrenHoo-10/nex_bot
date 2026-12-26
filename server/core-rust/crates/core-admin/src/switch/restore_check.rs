@@ -1,11 +1,18 @@
-//! Counts and stable row digests captured from the exact snapshot exported
-//! to pg_dump. No row values or credentials are written to the audit.
+//! Catalog-driven row counts, content digests, and sequence positions captured
+//! from the exact snapshot exported to pg_dump. No row values or credentials
+//! are written to the audit.
 use super::*;
 use sqlx::{PgConnection, PgPool};
 use std::collections::BTreeMap;
 
-pub type Tables = BTreeMap<String, (i64, String)>;
-pub async fn tables(conn: &mut PgConnection) -> Result<Tables> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotAudit {
+    pub tables: BTreeMap<String, (i64, String)>,
+    pub sequences: BTreeMap<String, (i64, bool)>,
+}
+
+pub async fn snapshot(conn: &mut PgConnection) -> Result<SnapshotAudit> {
     sqlx::query("SET LOCAL row_security=off")
         .execute(&mut *conn)
         .await
@@ -14,7 +21,7 @@ pub async fn tables(conn: &mut PgConnection) -> Result<Tables> {
         .execute(&mut *conn)
         .await
         .map_err(|_| Failure::Restore)?;
-    sqlx::query("SET LOCAL statement_timeout='180s'")
+    sqlx::query("SET LOCAL statement_timeout='300s'")
         .execute(&mut *conn)
         .await
         .map_err(|_| Failure::Restore)?;
@@ -26,28 +33,14 @@ pub async fn tables(conn: &mut PgConnection) -> Result<Tables> {
     .fetch_all(&mut *conn)
     .await
     .map_err(|_| Failure::Restore)?;
-    let mut result = Tables::new();
+    let mut tables = BTreeMap::new();
     for name in names {
         let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {name}"))
             .fetch_one(&mut *conn)
             .await
             .map_err(|_| Failure::Restore)?;
         let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
-        if count != 0
-            && matches!(
-                name.as_str(),
-                "control.authority"
-                    | "control.user_sessions"
-                    | "control.identity_secrets"
-                    | "app.tasks"
-                    | "app.outbox"
-                    | "app.users"
-                    | "app.user_sessions"
-                    | "app.secrets"
-                    | "app.messages"
-                    | "app.bots"
-            )
-        {
+        if count != 0 {
             let query = format!(
                 "DECLARE audit_rows NO SCROLL CURSOR FOR
                 SELECT sha256(convert_to(to_jsonb(t)::text,'UTF8')) FROM {name} t ORDER BY 1"
@@ -78,12 +71,31 @@ pub async fn tables(conn: &mut PgConnection) -> Result<Tables> {
                 return Err(Failure::Restore);
             }
         }
-        result.insert(name, (count, digest(sum.finish().as_ref())));
+        tables.insert(name, (count, digest(sum.finish().as_ref())));
     }
-    if !result.contains_key("control.authority") || !result.contains_key("app.tasks") {
+    let seq_names: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%I.%I',n.nspname,c.relname)
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname IN ('app','control') AND c.relkind='S' ORDER BY 1",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|_| Failure::Restore)?;
+    let mut sequences = BTreeMap::new();
+    for seq in seq_names {
+        let state: (i64, bool) = sqlx::query_as(&format!("SELECT last_value, is_called FROM {seq}"))
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| Failure::Restore)?;
+        sequences.insert(seq, state);
+    }
+    if !tables.contains_key("control.authority")
+        || !tables.contains_key("app.tasks")
+        || !tables.contains_key("app.message")
+    {
         return Err(Failure::Restore);
     }
-    Ok(result)
+    Ok(SnapshotAudit { tables, sequences })
 }
 
 // Never execute arbitrary globals.sql or a tablespace path. The fresh drill
@@ -200,28 +212,119 @@ fn globals_do_not_execute_bootstrap_or_tablespace_sql() {
 #[tokio::test]
 async fn restore_checks_every_table_key_content_and_real_restricted_roles() {
     use core_store::postgres::fixture::isolated;
+    use sqlx::{
+        Executor,
+        postgres::{PgConnectOptions, PgPoolOptions},
+    };
     isolated(|db| async move {
-        let snapshot = || async {
+        let capture = || async {
             let mut tx = db.admin.begin().await.unwrap();
-            tables(&mut tx).await.unwrap()
+            snapshot(&mut tx).await.unwrap()
         };
-        let original = snapshot().await;
-        assert!(original.len() > 20);
+        let original = capture().await;
+        assert!(original.tables.len() > 100);
+        for key in [
+            "control.authority",
+            "control.protection_commit",
+            "app.tasks",
+            "app.message",
+            "app.session_event",
+            "app.protection_commit",
+            "app.vault_items",
+        ] {
+            assert!(original.tables.contains_key(key), "missing catalog table {key}");
+        }
+        assert!(
+            !original.sequences.is_empty(),
+            "catalog must track app/control sequences"
+        );
         isolation(&db.admin).await.unwrap();
-        sqlx::query("UPDATE control.authority SET cut_epoch=cut_epoch+1 WHERE wid=$1")
-            .bind(db.wid)
+
+        // Reproduces P1-5: mutating app.message (previously skipped due to app.messages typo)
+        // and advancing a sequence MUST both change the SnapshotAudit.
+        let seq_name = original.sequences.keys().next().unwrap().clone();
+        {
+            let mut tx = db.admin.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role = 'replica'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,legacy_seq) VALUES($1,'m1','b1','u1',1,'user','message','src1','hello',1,1)")
+                .bind(db.wid)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let after_insert = capture().await;
+        assert_eq!(after_insert.tables["app.message"].0, original.tables["app.message"].0 + 1);
+        assert_ne!(after_insert.tables["app.message"].1, original.tables["app.message"].1);
+
+        // In-place content change with identical row count must change app.message digest.
+        {
+            let mut tx = db.admin.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role = 'replica'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE app.message SET content='tampered' WHERE wid=$1 AND id='m1'")
+                .bind(db.wid)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let after_update = capture().await;
+        assert_eq!(after_update.tables["app.message"].0, after_insert.tables["app.message"].0);
+        assert_ne!(after_update.tables["app.message"].1, after_insert.tables["app.message"].1);
+
+        // Advancing a sequence must change SnapshotAudit.sequences.
+        sqlx::query(&format!("SELECT nextval('{seq_name}')"))
             .execute(&db.admin)
             .await
             .unwrap();
-        let changed = snapshot().await;
-        assert_eq!(
-            original["control.authority"].0,
-            changed["control.authority"].0
-        );
-        assert_ne!(
-            original["control.authority"].1,
-            changed["control.authority"].1
-        );
+        let after_seq = capture().await;
+        assert_ne!(after_seq.sequences[&seq_name], original.sequences[&seq_name]);
+
+        // Verify a real non-superuser backup role (pg_read_all_data + BYPASSRLS)
+        // can audit all app/control tables and sequences.
+        let role = format!("switch_bak_{}", Uuid::new_v4().simple());
+        let pass = format!("p_{}", Uuid::new_v4().simple());
+        let db_name = db.admin.connect_options().get_database().unwrap().to_owned();
+        db.admin
+            .execute(
+                format!(
+                    "CREATE ROLE {role} LOGIN NOSUPERUSER BYPASSRLS PASSWORD '{pass}';
+                     GRANT pg_read_all_data TO {role};
+                     GRANT CONNECT ON DATABASE \"{db_name}\" TO {role};"
+                )
+                .as_str(),
+            )
+            .await
+            .unwrap();
+        let admin_opts = db.admin.connect_options();
+        let bak_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                PgConnectOptions::new()
+                    .host(admin_opts.get_host())
+                    .port(admin_opts.get_port())
+                    .database(&db_name)
+                    .username(&role)
+                    .password(&pass),
+            )
+            .await
+            .unwrap();
+        let mut btx = bak_pool.begin().await.unwrap();
+        let backup_view = snapshot(&mut btx).await;
+        btx.commit().await.unwrap();
+        bak_pool.close().await;
+        db.admin
+            .execute(format!("DROP OWNED BY {role}; DROP ROLE {role}").as_str())
+            .await
+            .unwrap();
+
+        assert_eq!(backup_view.unwrap(), after_seq);
     })
     .await
 }

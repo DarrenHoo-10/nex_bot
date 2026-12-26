@@ -262,6 +262,7 @@ impl Evidence {
                 DevicesSynced,
                 WorkEnabled,
             ],
+            ArchiveSealed => &[NewPublicOnly, NodeSecondaryOnly],
             Observe => &[
                 NewPublicOnly,
                 NodeSecondaryOnly,

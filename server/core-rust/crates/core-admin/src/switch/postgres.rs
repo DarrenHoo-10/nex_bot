@@ -346,8 +346,8 @@ impl Pg {
                     .await
                     .map_err(pg)?;
                 self.export(tmp, &id)?;
-                let counts = restore_check::tables(&mut tx).await?;
-                save(&tmp.join("tables.json"), &counts)?;
+                let audit = restore_check::snapshot(&mut tx).await?;
+                save(&tmp.join("tables.json"), &audit)?;
                 tx.commit().await.map_err(pg)
             })?;
             let pair = [
@@ -407,8 +407,8 @@ impl Pg {
                 return Err(Failure::Restore);
             }
             let mut tx = db.begin().await.map_err(pg)?;
-            let expected: restore_check::Tables = json(&dir.join("tables.json"))?;
-            if restore_check::tables(&mut tx).await? != expected {
+            let expected: restore_check::SnapshotAudit = json(&dir.join("tables.json"))?;
+            if restore_check::snapshot(&mut tx).await? != expected {
                 return Err(Failure::Restore);
             }
             // Rebind source OIDs exclusively inside the disposable target.
