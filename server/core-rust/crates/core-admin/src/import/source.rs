@@ -140,9 +140,45 @@ impl Source {
             let mut fields = BTreeSet::new();
             for c in m.columns {
                 ident(c.target)?;
+                if let Kind::OffloadableCiphertext {
+                    object_key,
+                    ciphertext_hash,
+                    lookup,
+                } = c.kind
+                {
+                    ident(object_key)?;
+                    ident(ciphertext_hash)?;
+                    if object_key == ciphertext_hash {
+                        return Err(Error::Mapping);
+                    }
+                    let (owner, fields) = if let Some(link) = lookup {
+                        ident(link.table)?;
+                        ident(link.local_key)?;
+                        ident(link.foreign_key)?;
+                        if names.get(link.table).is_none_or(|kind| kind != "table")
+                            || !m.inputs().contains(&link.local_key)
+                        {
+                            return Err(Error::Mapping);
+                        }
+                        (
+                            link.table,
+                            vec![link.foreign_key, object_key, ciphertext_hash],
+                        )
+                    } else {
+                        (m.source, vec![object_key, ciphertext_hash])
+                    };
+                    for field in fields {
+                        if !db
+                            .prepare("SELECT 1 FROM pragma_table_xinfo(?) WHERE name=?")?
+                            .exists([owner, field])?
+                        {
+                            return Err(Error::Mapping);
+                        }
+                    }
+                }
                 if !fields.insert(c.target)
                     || matches!(c.target, "wid" | "__pos")
-                    || (c.kind == Kind::Ciphertext && (c.convert.is_some() || c.derive.is_some()))
+                    || (c.kind.encrypted() && (c.convert.is_some() || c.derive.is_some()))
                     || (c.derive.is_some() && (!c.source.is_empty() || c.convert.is_some()))
                 {
                     return Err(Error::Mapping);
@@ -166,25 +202,38 @@ impl Source {
                 .map(|(name, _)| name.as_str())
                 .collect();
             let mut expected: BTreeSet<_> = schema.iter().map(|(name, _)| name.as_str()).collect();
-            if keys.is_empty() {
-                if expected.iter().any(|k| k.eq_ignore_ascii_case("rowid")) {
+            let inputs = m.inputs();
+            // A quoted unknown SQLite identifier can become a string literal.
+            // Check physical availability before building the SELECT or MAX.
+            if keys.is_empty() || inputs.iter().any(|s| s.eq_ignore_ascii_case("rowid")) {
+                let without_rowid: bool = db.query_row(
+                    "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?",
+                    [m.source],
+                    |r| r.get(0),
+                )?;
+                if without_rowid || expected.iter().any(|k| k.eq_ignore_ascii_case("rowid")) {
                     return Err(Error::Mapping);
                 }
-                keys.push("rowid");
                 expected.insert("rowid");
+                if keys.is_empty() {
+                    keys.push("rowid");
+                }
             }
-            let inputs = m.inputs();
             for name in &inputs {
                 ident(name)?;
             }
             if expected.len() != inputs.len()
                 || expected != inputs.into_iter().collect()
                 || keys != m.keys
-                || m.sequence.is_some_and(|name| {
+                || m.columns
+                    .iter()
+                    .any(|c| c.target == "legacy_seq" && Some(c.source) != m.sequence_source())
+                || m.sequence_source().is_some_and(|name| {
                     !m.columns.iter().any(|c| {
                         c.source == name
                             && matches!(c.kind, Kind::Integer | Kind::InternalI64)
                             && c.convert.is_none()
+                            && c.derive.is_none()
                     })
                 })
             {
@@ -194,6 +243,20 @@ impl Source {
         Ok(Self(db))
     }
 
+    pub fn pages(&mut self, m: &Mapping, plan: &Plan<'_>) -> impl Iterator<Item = Result<Page>> {
+        let mut after = Vec::new();
+        std::iter::from_fn(move || {
+            match self.page(m, &after, plan.chunk_size.into(), plan.secrets) {
+                Ok(page) if page.scanned == 0 => None,
+                Ok(mut page) => {
+                    after = std::mem::take(&mut page.last);
+                    Some(Ok(page))
+                }
+                Err(error) => Some(Err(error)),
+            }
+        })
+    }
+
     pub fn page(
         &self,
         m: &Mapping,
@@ -201,7 +264,7 @@ impl Source {
         limit: i64,
         secrets: Option<&Secrets>,
     ) -> Result<Page> {
-        if secrets.is_none() && m.columns.iter().any(|c| c.kind == Kind::Ciphertext) {
+        if secrets.is_none() && m.columns.iter().any(|c| c.kind.encrypted()) {
             return Err(Error::Key);
         }
         let names = m.inputs();
@@ -262,6 +325,16 @@ impl Source {
                     Ok(v.clone())
                 })
                 .collect::<Result<_>>()?;
+            // Filters must not hide a bad key or a damaged nonempty ciphertext.
+            for c in m.columns.iter().filter(|c| c.kind.encrypted()) {
+                let secrets = secrets.ok_or(Error::Key)?;
+                match view.get(c.source)? {
+                    Value::Null if c.nullable => (),
+                    Value::Text(s) if s.is_empty() => self.check_object(view, c.kind)?,
+                    Value::Text(s) if secrets.verify(s) => (),
+                    _ => return Err(Error::Invalid),
+                }
+            }
             if !(m.filter)(view)? {
                 continue;
             }
@@ -279,7 +352,7 @@ impl Source {
                     } else {
                         value
                     };
-                    normalize(value, c, secrets)
+                    normalize(value, c)
                 })
                 .collect::<Result<Vec<_>>>()?;
             (m.validate)(RowView {
@@ -295,9 +368,53 @@ impl Source {
             scanned,
         })
     }
+    fn check_object(&self, row: RowView<'_>, kind: Kind) -> Result<()> {
+        let Kind::OffloadableCiphertext {
+            object_key,
+            ciphertext_hash,
+            lookup,
+        } = kind
+        else {
+            return Err(Error::Invalid);
+        };
+        let valid = |key: &str, hash: &str| {
+            if key.trim().is_empty()
+                || key.contains('\0')
+                || hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(Error::Invalid);
+            }
+            Ok(())
+        };
+        let Some(link) = lookup else {
+            return match (row.get(object_key)?, row.get(ciphertext_hash)?) {
+                (Value::Text(key), Value::Text(hash)) => valid(key, hash),
+                _ => Err(Error::Invalid),
+            };
+        };
+        let mut stmt = self.0.prepare_cached(&format!(
+            "SELECT {},{} FROM {} WHERE {}=? LIMIT 2",
+            quote(object_key),
+            quote(ciphertext_hash),
+            quote(link.table),
+            quote(link.foreign_key)
+        ))?;
+        let mut matches = stmt.query([row.get(link.local_key)?])?;
+        let object = matches.next()?.ok_or(Error::Invalid)?;
+        valid(
+            object.get_ref(0)?.as_str().map_err(|_| Error::Invalid)?,
+            object.get_ref(1)?.as_str().map_err(|_| Error::Invalid)?,
+        )?;
+        if matches.next()?.is_some() {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
     pub fn stats(&self, m: &Mapping) -> Result<(i64, i64, i64)> {
         let max = m
-            .sequence
+            .sequence_source()
             .map(|name| format!("coalesce(max({}),0)", quote(name)))
             .unwrap_or("0".into());
         let (rows, high): (i64, i64) = self.0.query_row(
@@ -306,7 +423,7 @@ impl Source {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut seq = high;
-        if m.sequence.is_some()
+        if m.sequence_source().is_some()
             && self
                 .0
                 .prepare("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'")?
@@ -324,10 +441,7 @@ impl Source {
 }
 
 pub(super) fn check_key(value: &Value) -> Result<()> {
-    if matches!(value, Value::Null)
-        || matches!(value,Value::Text(s) if s.is_empty())
-        || matches!(value,Value::Blob(b) if b.is_empty())
-    {
+    if matches!(value, Value::Null) {
         return Err(Error::Integrity);
     }
     Ok(())
@@ -371,7 +485,7 @@ fn safe_json(value: &serde_json::Value) -> bool {
         _ => true,
     }
 }
-fn normalize(value: Value, c: &Column, secrets: Option<&Secrets>) -> Result<Value> {
+fn normalize(value: Value, c: &Column) -> Result<Value> {
     check_value(&value, c.kind == Kind::InternalI64)?;
     match (&value, c.kind) {
         (Value::Null, _) if c.nullable => {}
@@ -381,13 +495,13 @@ fn normalize(value: Value, c: &Column, secrets: Option<&Secrets>) -> Result<Valu
         | (Value::Text(_), Kind::Text)
         | (Value::Blob(_), Kind::Bytes) => {}
         (Value::Integer(n), Kind::Int4) if i32::try_from(*n).is_ok() => {}
-        (Value::Text(s), Kind::Ciphertext) if secrets.is_some_and(|k| k.verify(s)) => {}
+        (Value::Text(_), kind) if kind.encrypted() => {}
         (Value::Text(s), Kind::Jsonb) => {
             let json = serde_json::from_str::<serde_json::Value>(s).map_err(|_| Error::Invalid)?;
             if !safe_json(&json) {
                 return Err(Error::Invalid);
             }
-            return Ok(Value::Text(json.to_string()));
+            // Keep the original decimal digits until PostgreSQL parses the value.
         }
         (Value::Text(s), Kind::Uuid) => {
             return Ok(Value::Text(
