@@ -1413,25 +1413,68 @@ async fn team_receipts_prove_one_origin_and_never_turn_missing_into_failure() {
 }
 
 #[tokio::test]
-async fn deactivated_media_source_is_not_an_empty_workspace() {
+async fn media_usage_and_references_distinguish_empty_absent_and_query_failure() {
     async fn run(db: Database) {
         let store = db.store().await;
         let (ctx, _) = workspace(db.wid, 1);
         let fence = ctx.claim(&store, &call()).await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        assert_eq!(tx.cli_bytes().await, Err(CoreError::NotFound));
-        assert_eq!(tx.cli_object("path").await, Err(CoreError::NotFound));
+
+        // D14 can ask before the first workspace event exists.
+        assert_eq!(tx.cli_bytes().await, Ok(0));
+        assert_eq!(tx.cli_object("missing").await, Ok(false));
         sqlx::query(SYNC_HEAD)
             .execute(tx.connection())
             .await
             .unwrap();
-        assert_eq!(tx.cli_bytes().await.unwrap(), 0);
-        assert!(!tx.cli_object("path").await.unwrap());
-        assert_eq!(tx.cli_object("").await, Err(CoreError::Invalid));
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        tx.cli_save_image(&Image {
+            id: "image".into(),
+            device: "d".into(),
+            origin: "https://example.invalid".into(),
+            mime: "image/png".into(),
+            size: 3,
+            ciphertext: c.encrypt("YWJj").unwrap(),
+            object: Some("stored".into()),
+            digest: None,
+        })
+        .await
+        .unwrap();
+        // Both probes must see uncommitted changes on the caller's PgWrite.
+        assert_eq!(tx.cli_bytes().await, Ok(3));
+        assert_eq!(tx.cli_object("missing").await, Ok(false));
+        assert_eq!(tx.cli_object("stored").await, Ok(true));
+        tx.commit().await.unwrap();
+
+        // Block only the image table in this disposable database. PostgreSQL
+        // aborts the transaction on lock timeout, so use one caller per probe.
+        let mut blocker = db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.cli_agent_images IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        for usage in [true, false] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            sqlx::query("SET LOCAL lock_timeout = '50ms'")
+                .execute(tx.connection())
+                .await
+                .unwrap();
+            if usage {
+                assert_eq!(tx.cli_bytes().await, Err(CoreError::Busy));
+            } else {
+                assert_eq!(tx.cli_object("stored").await, Err(CoreError::Busy));
+            }
+        }
+        blocker.rollback().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(read.cli_bytes().await, Ok(3));
+        assert_eq!(read.cli_object("stored").await, Ok(true));
     }
     isolated(run).await;
 }
+
 #[tokio::test]
 async fn producer_loss_releases_only_unadmitted_changes_and_late_failure_unlocks() {
     async fn run(db: Database) {
