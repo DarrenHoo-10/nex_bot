@@ -10,6 +10,9 @@ use core_domain::{
     },
 };
 use std::{collections::HashMap, sync::Arc};
+mod pages;
+use pages::page_visibility;
+pub use pages::{LibrarySnapshot, PageVector};
 
 /// W does not hold SELECT on G's session directory. The verifier is injected
 /// by the composition root and checks current login/finance or device + group.
@@ -56,7 +59,13 @@ impl LibraryBridge {
             _ => Err(CoreError::Forbidden),
         }
     }
-    async fn load<M: Send>(&self, tx: &mut PgTx<M>, lock: bool) -> Result<Snapshot> {
+    async fn load<M: Send>(
+        &self,
+        tx: &mut PgTx<M>,
+        lock: bool,
+        headers: bool,
+        ids: &[String],
+    ) -> Result<LibrarySnapshot> {
         let owner = self.authorize(tx.context())?;
         tx.check_owner(&owner)?;
         let device = matches!(tx.context().principal(), Principal::Device(_));
@@ -65,23 +74,17 @@ impl LibraryBridge {
             enabled: tx.memory_settings(&owner).await?["enabled"] == 1,
             ..Default::default()
         };
-        let visibility = if device {
-            "AND d.scope='workspace' AND d.id NOT LIKE 'nexagent-%' AND coalesce(d.source_json::jsonb->>'origin','')<>'nexagent-decisions' AND coalesce(d.source_json::jsonb->>'generatedBy','')<>'nexagent-decisions'"
-        } else {
-            ""
-        };
+        let visibility = page_visibility(device);
+        let body = if headers { "''::text" } else { "c.content" };
         let locking = if lock { "FOR UPDATE OF d,c" } else { "" };
-        let sql=format!("SELECT jsonb_build_object('id',d.id,'title',d.title,'content',c.content,'slug',coalesce(d.page_slug,d.id),'summary',d.summary,
+        let sql=format!("SELECT jsonb_build_object('id',d.id,'title',d.title,'content',{body},'slug',coalesce(d.page_slug,d.id),'summary',d.summary,
        'source',d.source_json::jsonb,'writer',writer.name,'version',d.version,'access_level',d.access_level,'page_order',d.page_order,
        'created_at',d.created_at,'updated_at',d.updated_at,'legacy_seq',d.legacy_seq),d.book_id,d.scope,d.bot_id,b.name
      FROM app.memory_documents d JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
      LEFT JOIN app.bots b ON b.id=d.bot_id AND b.owner_user_id=$1 AND b.status='active'
      LEFT JOIN app.tool_calls tc ON tc.id=d.source_json::jsonb->>'callId'
      LEFT JOIN app.bots writer ON writer.id=tc.bot_id AND writer.owner_user_id=$1 AND writer.status='active'
-     WHERE {DOCUMENT_VISIBLE} {visibility}
-       AND (d.scope='workspace' OR b.id IS NOT NULL)
-       AND (d.book_id IS NULL OR EXISTS(SELECT FROM app.kb_books k WHERE k.id=d.book_id AND k.status='active'
-        AND k.owner_user_id=$1 AND k.workspace_id=d.workspace_id AND d.scope=k.scope AND d.bot_id IS NOT DISTINCT FROM k.bot_id))
+     WHERE {visibility} AND (cardinality($4::text[])=0 OR d.id=ANY($4))
        AND ($3::bigint IS NULL OR d.legacy_seq>$3)
        ORDER BY d.legacy_seq LIMIT 256 {locking}");
         let mut cursor = None::<i64>;
@@ -99,6 +102,7 @@ impl LibraryBridge {
             .bind(&owner)
             .bind(false)
             .bind(cursor)
+            .bind(ids)
             .fetch_all(tx.connection())
             .await
             .map_err(db_error)?;
@@ -117,6 +121,12 @@ impl LibraryBridge {
             if done {
                 break;
             }
+        }
+        if !ids.is_empty() {
+            return Ok(LibrarySnapshot {
+                owner_user_id: owner,
+                source: result,
+            });
         }
         let visible: Vec<_> = result.documents.iter().map(|d| d.page.id.clone()).collect();
         let blocked: Vec<String> = vals!(
@@ -138,8 +148,11 @@ impl LibraryBridge {
             }
         }
         result.hidden_books.extend(masked);
-        if device {
-            return Ok(result);
+        if device || headers {
+            return Ok(LibrarySnapshot {
+                owner_user_id: owner,
+                source: result,
+            });
         }
         let retired:Vec<(String,String,String)>=sqlx::query_as("SELECT book_id,coalesce(page_slug,''),title FROM app.memory_documents WHERE status='deleted' AND book_id IS NOT NULL AND owner_user_id=$1 AND workspace_id='personal' AND id NOT IN(SELECT id FROM app.memory_blocked WHERE kind='documents')").bind(&owner).fetch_all(tx.connection()).await.map_err(db_error)?;
         for (book, slug, title) in retired {
@@ -193,20 +206,29 @@ impl LibraryBridge {
             .await?;
         tx.add_quotes(&owner, &mut result.materials).await?;
         result.folder_targets = tx.folder_targets().await?;
-        Ok(result)
+        Ok(LibrarySnapshot {
+            owner_user_id: owner,
+            source: result,
+        })
+    }
+}
+impl LibraryBridge {
+    pub async fn owned_snapshot(&self, tx: &mut PgRead) -> Result<LibrarySnapshot> {
+        self.load(tx, false, false, &[]).await
+    }
+    pub async fn locked_snapshot(&self, tx: &mut PgWrite) -> Result<LibrarySnapshot> {
+        tx.lock_workflow().await?;
+        self.load(tx, true, false, &[]).await
     }
 }
 impl Sources<PgRead> for LibraryBridge {
     fn snapshot<'a>(&'a self, tx: &'a mut PgRead) -> Reply<'a, Snapshot> {
-        Box::pin(self.load(tx, false))
+        Box::pin(async move { Ok(self.owned_snapshot(tx).await?.source) })
     }
 }
 impl Sources<PgWrite> for LibraryBridge {
     fn snapshot<'a>(&'a self, tx: &'a mut PgWrite) -> Reply<'a, Snapshot> {
-        Box::pin(async move {
-            tx.lock_workflow().await?;
-            self.load(tx, true).await
-        })
+        Box::pin(async move { Ok(self.locked_snapshot(tx).await?.source) })
     }
 }
 
@@ -319,7 +341,11 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                 | Change::Delete { page }
                 | Change::Move { page, .. } => (*page, Some(page.version)),
             };
-            if let Some(version) = previous {
+            if matches!(change, Change::Delete { .. }) {
+                self.lock_delete_target(tx, &page.id, false).await?;
+                // Only the versioned header is needed. The conditional update
+                // below is the last check, even if the approval is stale.
+            } else if let Some(version) = previous {
                 let live = tx
                     .memory_rows(
                         &Reader::owner(&owner),

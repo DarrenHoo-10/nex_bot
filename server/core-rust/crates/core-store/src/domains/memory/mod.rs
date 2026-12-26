@@ -136,4 +136,4 @@ pub use agent::AgentScope;
 pub use cleanup::DedupeWindow;
 mod mirrors;
 mod project;
-pub use bridge::{LibraryBridge, LibraryGate, LibraryGrant};
+pub use bridge::{LibraryBridge, LibraryGate, LibraryGrant, LibrarySnapshot, PageVector};

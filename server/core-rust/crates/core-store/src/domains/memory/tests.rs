@@ -974,3 +974,140 @@ async fn ten_thousand_dense_ids_revalidate_before_hydration() {
         assert!(read.agent_recheck(&scope,&[]).await.unwrap().is_empty());
     }).await;
 }
+
+#[tokio::test]
+async fn library_vectors_require_matching_model_width_and_live_owner() {
+    use core_domain::domains::library::Vector as Query;
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        let bridge = LibraryBridge {
+            wid: db.wid,
+            gate: std::sync::Arc::new(Gate(false)),
+        };
+        let ids = vec!["doc".into(), "other".into(), "doc".into()];
+        let query = Query {
+            model: "v".to_string(),
+            values: vec![1.],
+        };
+        let mut tx = store.read(&ctx).await.unwrap();
+        let full = bridge.owned_snapshot(&mut tx).await.unwrap();
+        assert_eq!(full.owner_user_id, "fixture");
+        assert_eq!(full.source.documents[0].page.content, "secret body");
+        let catalog = bridge.catalog(&mut tx).await.unwrap();
+        assert_eq!(catalog.owner_user_id, "fixture");
+        assert!(catalog.source.documents[0].page.content.is_empty());
+        let rows = bridge.page_vectors(&mut tx, &ids, &query).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "doc");
+        assert_eq!(rows[0].digest, "b".repeat(64));
+        assert_eq!(rows[0].bytes, 1f32.to_le_bytes());
+        assert!(
+            bridge
+                .page_vectors(
+                    &mut tx,
+                    &ids,
+                    &Query {
+                        model: "other".into(),
+                        values: vec![1.]
+                    }
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            bridge
+                .page_vectors(
+                    &mut tx,
+                    &ids,
+                    &Query {
+                        model: "v".into(),
+                        values: vec![1., 0.]
+                    }
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            LibraryBridge {
+                wid: Uuid::new_v4(),
+                gate: bridge.gate.clone()
+            }
+            .page_vectors(&mut tx, &ids, &query)
+            .await
+            .is_err()
+        );
+        drop(tx);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.queue_forget(&JournalEntry {
+            id: "q".into(),
+            plan: ForgetPlan {
+                documents: vec!["doc".into()],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        assert!(
+            bridge
+                .page_vectors(&mut tx, &ids, &query)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(bridge.pages(&mut tx, &ids).await.unwrap().is_empty());
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(
+            bridge
+                .page_vectors(&mut read, &ids, &query)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn library_whole_book_excludes_concurrent_members_and_stale_deletes() {
+    use core_domain::domains::library::{Change, MemoryWrite, wiki::Page};
+    isolated(|db| async move {
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+          SELECT app.current_wid(),k,'personal','fixture',k,k,'','workspace','active',1,1,1 FROM unnest(ARRAY['book','other']) k;
+          UPDATE app.memory_documents SET book_id='book' WHERE id='doc'").await;
+        let bridge=LibraryBridge{wid:db.wid,gate:std::sync::Arc::new(Gate(false))};
+        let page=Page{id:"doc".into(),version:2,..Default::default()};
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        bridge.lock_delete_target(&mut tx,"book",true).await.unwrap();
+        // Exercise SQL-level protection even for a writer outside the bridge.
+        // Normal D26 and D27 mutations also take the workflow lock first.
+        for sql in ["UPDATE app.memory_documents SET book_id='other' WHERE id='doc'",
+                    "UPDATE app.memory_documents SET status='deleted' WHERE id='doc'",
+                    "INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,book_id)
+                      VALUES(app.current_wid(),'new','personal','fixture','workspace','new','new',repeat('0',64),'{}','active',1,1,'book')"] {
+            let mut other=store.write(&ctx,&fence).await.unwrap();
+            sqlx::query("SET LOCAL lock_timeout='50ms'").execute(other.connection()).await.unwrap();
+            let err=sqlx::query(sql).execute(other.connection()).await.unwrap_err();
+            assert_eq!(err.as_database_error().unwrap().code().unwrap(),"55P03");
+        }
+        tx.commit().await.unwrap();
+        let mut writer=store.write(&ctx,&fence).await.unwrap();
+        writer.memory_document_write("fixture",&json!({"documentId":"doc","botId":"a","scope":"workspace","title":"edit","content":"new","expectedVersion":2}),None).await.unwrap();
+        writer.commit().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        bridge.lock_delete_target(&mut tx,"doc",false).await.unwrap();
+        assert!(bridge.change(&mut tx,Change::Delete{page:&page},"owner",3).await.is_err());
+        tx.queue_forget(&JournalEntry{id:"pending".into(),plan:ForgetPlan{documents:vec!["doc".into()],..Default::default()}}).await.unwrap();
+        assert!(bridge.lock_delete_target(&mut tx,"book",true).await.is_err());
+        assert!(bridge.lock_delete_target(&mut tx,"doc",false).await.is_err());
+    }).await;
+}
