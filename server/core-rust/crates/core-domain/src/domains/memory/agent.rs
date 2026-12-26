@@ -2,6 +2,14 @@ use super::*;
 use serde_json::Value;
 use std::collections::HashMap;
 
+pub fn normalize_topic(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    value
+        .nfkc()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
 fn terms(value: &str) -> Vec<String> {
     static WORD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[㐀-鿿]+|[[\p{L}\p{N}_]&&[^㐀-鿿]]+").expect("terms"));

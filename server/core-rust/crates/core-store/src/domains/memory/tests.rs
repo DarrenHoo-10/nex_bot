@@ -175,7 +175,12 @@ impl MemoryPorts<PgRead, PgWrite> for Inbox {
             }
             if matches!(
                 w.kind.as_str(),
-                "topic" | "topic-correction" | "migrate" | "message-deletion"
+                "topic"
+                    | "topic-correction"
+                    | "migrate"
+                    | "message-deletion"
+                    | "classes-v1"
+                    | "dedupe-v1"
             ) {
                 assert!(w.input[0]["id"].is_string());
                 return Ok(());
@@ -544,6 +549,8 @@ async fn migration_and_incremental_topics_resume_after_receipts() {
         assert!(!tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
         let status:(String,i64,i64)=sqlx::query_as("SELECT state,(SELECT count(*) FROM app.assistant_memory_versions),(SELECT count(*) FROM app.assistant_memories WHERE status='retired') FROM app.assistant_memory_migrations WHERE bot_id='a'").fetch_one(tx.connection()).await.unwrap();
         assert_eq!(status,("done".into(),1,3));
+        let editor=tx.memory_core("fixture","a").await.unwrap();
+        assert!(string(&editor,"rendered").contains("新主题"));
     }).await;
 }
 #[tokio::test]
@@ -667,5 +674,37 @@ async fn agent_matter_scope_and_message_source() {
         assert_eq!(tx.auto_titles("fixture",Some("repo")).await.unwrap().len(),1);
         assert!(tx.agent_source(&scope,"message:msg",&cipher).await.is_err());
         assert!(tx.agent_rows(&scope,None,true).await.unwrap()[0].is_empty());
+    }).await;
+}
+
+#[tokio::test]
+async fn legacy_cleanup_classifies_then_folds_only_equal_permissions() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,1);
+         INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+           SELECT m.wid,k,'a','topic','同一主题','合成摘要',m.refs_json,1,2 FROM app.assistant_memories m CROSS JOIN unnest(ARRAY['first','second','third']) k WHERE m.id='f';
+         INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary,owner,sensitivity)
+           SELECT wid,id,bot_id,'摘要','bot',CASE WHEN id='third' THEN 'restricted' ELSE 'normal' END FROM app.assistant_memories WHERE title='同一主题';
+         INSERT INTO app.assistant_memory_migrations(wid,bot_id,name,state,snapshot_rowid,started_at) SELECT app.current_wid(),'a',name,CASE WHEN name='topics-v1' THEN 'done' ELSE 'running' END,(SELECT max(legacy_seq) FROM app.assistant_memories),0 FROM unnest(ARRAY['topics-v1','classes-v1','dedupe-v1']) name;").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        for kind in ["classes-v1","dedupe-v1"]{
+            assert!(!tx.cleanup_batch("fixture","a",kind).await.unwrap().is_empty(),"{kind}");
+            assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap(),"{kind}");
+            let (key,ids):(String,Vec<String>)=sqlx::query_as("SELECT id,source_ids FROM app.memory_work WHERE kind=$1").bind(kind).fetch_one(tx.connection()).await.unwrap();
+            let result=if kind=="classes-v1"{
+                assert_eq!(ids,["f"]);json!({"items":[{"id":"f","about":"user","speaker":"user","category":"health"}]})
+            }else{
+                assert_eq!(ids.len(),2);assert!(!ids.iter().any(|id|id=="third"));
+                json!({"same":true,"topics":[{"id":ids[0],"title":"保留主题","body":"更新正文","summary":"简明"}]})
+            };
+            assert!(tx.memory_complete("fixture",&key,&result,&Inbox).await.unwrap());
+        }
+        assert!(tx.cleanup_next("fixture","a").await.unwrap().is_none());
+        let row:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.topic_pairs_judged WHERE verdict='same'),(SELECT count(*) FROM app.assistant_memories WHERE id='f' AND asserted_by='user' AND sensitivity='restricted'),(SELECT count(*) FROM app.assistant_memory_migrations WHERE state='done')").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(row,(1,1,3));
     }).await;
 }

@@ -130,3 +130,85 @@ fn editor_normalization_and_shortening() {
     );
     assert!(rendered.contains("名称 — 缩略 (memory:r)"));
 }
+
+// Only update generated index lines. A user-edited title or summary wins.
+// The index is for the owner editor and explicit retrieval, never for chat.
+impl PgWrite {
+    pub(super) async fn index_fresh_topics(&mut self, owner: &str, bot: &str) -> Result<()> {
+        let sql=format!("WITH visible AS ({}) SELECT jsonb_build_object('id',t.topic_id,'title',v.title,'summary',t.summary,'owner',t.owner)
+            FROM visible v JOIN app.assistant_topics t ON t.topic_id=v.id
+            LEFT JOIN app.user_topic_indexed u ON u.bot_id=$3 AND u.topic_id=t.topic_id
+            WHERE t.parent_id IS NULL AND t.special IS NULL AND t.resident=0 AND length(trim(t.summary))>0
+              AND CASE WHEN t.owner='user' THEN u.indexed_at IS NULL ELSE t.indexed_at IS NULL END
+            ORDER BY v.updated_at DESC,v.id LIMIT 100",read::permitted_memories());
+        let rows: Vec<Value> = vals!(self, &sql, owner, false, bot);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let current = self.memory_core(owner, bot).await?;
+        let mut content:Value=opt!(self,"SELECT content::jsonb FROM app.assistant_core_memory WHERE scope='bot' AND bot_id=$1 FOR UPDATE",bot).unwrap_or_else(||json!({"about":[],"topics":[]}));
+        if content != current["bot"]["content"] {
+            return Ok(());
+        }
+        let mut used = current["tokens"].as_u64().unwrap_or(1500) as usize;
+        let Some(lines) = content["topics"].as_array_mut() else {
+            return Ok(());
+        };
+        let ts = now();
+        let mut changed = false;
+        for row in rows {
+            if lines.len() >= 100 {
+                break;
+            }
+            let key = string(&row, "id");
+            let reference = format!("memory:{key}");
+            if lines.iter().any(|v| v["ref"] == reference) {
+                continue;
+            }
+            let title = clip(
+                &string(&row, "title")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace(" — ", " - "),
+                80,
+            );
+            let summary = clip(
+                &string(&row, "summary")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                200,
+            );
+            let cost = tokens(&format!("\n- {title} — {summary} ({reference})"));
+            if used + cost > 1498
+                || title.is_empty()
+                || summary.is_empty()
+                || validate_content(&title, &summary).is_err()
+            {
+                continue;
+            }
+            used += cost;
+            changed = true;
+            lines.push(json!({"title":title,"line":summary,"ref":reference}));
+            if row["owner"] == "user" {
+                exec!(self,"INSERT INTO app.user_topic_indexed(wid,topic_id,bot_id,title,summary,indexed_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5)
+                    ON CONFLICT(wid,topic_id,bot_id) DO UPDATE SET title=excluded.title,summary=excluded.summary,indexed_at=excluded.indexed_at",key,bot,title,summary,ts);
+            } else {
+                exec!(
+                    self,
+                    "UPDATE app.assistant_topics SET indexed_title=$2,indexed_summary=$3,indexed_at=$4 WHERE topic_id=$1",
+                    key,
+                    title,
+                    summary,
+                    ts
+                );
+            }
+        }
+        if changed {
+            exec!(self,"INSERT INTO app.assistant_core_memory VALUES(app.current_wid(),'bot',$1,$2,1,$3)
+                ON CONFLICT(wid,scope,bot_id) DO UPDATE SET content=excluded.content,version=assistant_core_memory.version+1,updated_at=excluded.updated_at",bot,content.to_string(),ts);
+        }
+        Ok(())
+    }
+}

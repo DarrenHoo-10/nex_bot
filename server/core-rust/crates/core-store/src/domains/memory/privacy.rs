@@ -270,6 +270,11 @@ impl PgWrite {
      UNION SELECT topic_id,parent_id FROM app.assistant_topics WHERE parent_id IS NOT NULL),
      affected(k) AS (SELECT unnest($1::text[]) UNION SELECT b FROM links JOIN affected ON k=a) SELECT k FROM affected",keys);
         self.drop_refs(&ids, &[]).await?;
+        exec!(
+            self,
+            "DELETE FROM app.topic_pairs_judged WHERE a=ANY($1) OR b=ANY($1)",
+            &ids
+        );
         for table in [
             "assistant_topic_members",
             "assistant_topic_moves",

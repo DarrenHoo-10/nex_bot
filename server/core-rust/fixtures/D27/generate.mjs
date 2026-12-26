@@ -24,11 +24,12 @@ for (let n=0; n<112; n++) {
     pair:term, single:a, long:term+'发布计划', mixed:term+' APi'+v,
     traditional:'週報'+b, path:'src/m'+v+'/foo-bar.rs', identifier:'sys_'+v,
     numeric:String(v), punctuation:'☆'.repeat(n+1), unicode:rare+'工作',
-    repeated:term+' '+term, missing:'unindexed'+v
+    repeated:term+' '+term, missing:'unindexed'+v,
+    multiPair:term+' 发布', duplicateTitle:'归档'+a, supplementary:rare, separated:a+' '+b+' 版'
   };
   const docs = [[term,'用户偏好 '+v],['计划',term+'发布计划'],[term+'发布',term+' '+term],
     ['週報'+b,'週報整理 '+a],[queries.path,'版本 '+v],['api'+v,queries.identifier],
-    ['旧向量',rare+'工作'],['归档',term]];
+    [queries.duplicateTitle,rare+'工作'],[queries.duplicateTitle,term]];
   store.transaction(()=>{
     for (const [i,[title,content]] of docs.entries()) {
       const id=String(i);

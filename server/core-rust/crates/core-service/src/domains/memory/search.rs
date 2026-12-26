@@ -81,12 +81,7 @@ impl Results {
     }
 }
 fn topic_vote(all: &[Row], query: &str, vector: Option<&Vector>) -> Vec<String> {
-    let normalize = |s: &str| {
-        s.to_lowercase()
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>()
-    };
+    let normalize = normalize_topic;
     let q = normalize(query);
     let mut named = vec![];
     let mut nearest = vec![];
@@ -769,7 +764,7 @@ fn legacy_query_matrix() {
         counts.values().sum::<usize>() * 3,
         start.elapsed()
     );
-    assert_eq!(counts.len(), 12);
+    assert_eq!(counts.len(), 16);
     assert!(counts.values().all(|n| *n > 100));
     assert!(diff.is_empty());
 }

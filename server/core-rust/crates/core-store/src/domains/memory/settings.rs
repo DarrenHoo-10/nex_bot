@@ -84,7 +84,7 @@ impl<M: Send> PgTx<M> {
      'historyRange',(SELECT jsonb_build_object('first',min(created_at),'last',max(created_at)) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq<=a.cursor_seq),
      'imports',coalesce((SELECT jsonb_agg(to_jsonb(i)-'wid'-'legacy_seq') FROM app.assistant_memory_imports i WHERE bot_id=$1),'[]'),
      'steps',coalesce((SELECT jsonb_agg(to_jsonb(i)-'wid') FROM app.assistant_memory_steps i WHERE bot_id=$1),'[]'),
-     'migration',(SELECT to_jsonb(i)-'wid' FROM app.assistant_memory_migrations i WHERE bot_id=$1 LIMIT 1))",bot);
+     'migration',(SELECT to_jsonb(i)-'wid' FROM app.assistant_memory_migrations i WHERE bot_id=$1 ORDER BY (state='running') DESC, (name='topics-v1') DESC,name LIMIT 1))",bot);
         let reader = Reader {
             owner,
             bot,

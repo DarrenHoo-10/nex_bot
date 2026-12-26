@@ -52,7 +52,11 @@ impl PgWrite {
                 );
                 return Ok(true);
             }
-            (kind, rows) = self.next_topics(owner, bot).await?;
+            if let Some(batch) = self.cleanup_next(owner, bot).await? {
+                (kind, rows) = batch;
+            } else {
+                (kind, rows) = self.next_topics(owner, bot).await?;
+            }
             if rows.is_empty() {
                 kind = "episode";
                 rows=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
@@ -222,6 +226,8 @@ impl PgWrite {
         let kind = string(&w, "kind");
         let sources: Vec<Value> = if matches!(kind, "topic" | "topic-correction" | "migrate") {
             self.topic_batch(owner, bot, kind).await?
+        } else if matches!(kind, "classes-v1" | "dedupe-v1") {
+            self.cleanup_batch(owner, bot, kind).await?
         } else if kind == "message-deletion" {
             self.review_batch(owner, bot).await?
         } else {
@@ -276,6 +282,10 @@ impl PgWrite {
         }
         if kind == "message-deletion" {
             self.review_result(owner, &sources[0], output).await?;
+        } else if kind == "classes-v1" {
+            self.reclassify(bot, &sources, output).await?;
+        } else if kind == "dedupe-v1" {
+            self.fold_pair(bot, &sources, output).await?;
         } else if kind == "migrate" {
             self.triage(bot, &sources, output).await?;
         } else if matches!(kind, "topic" | "topic-correction") {
@@ -311,22 +321,21 @@ impl PgWrite {
                 let content = required(item, "content", 10000)?;
                 validate_content(title, content)?;
                 let mut refs = Vec::new();
+                let mut user_source = false;
 
                 for source in item["sources"].as_array().ok_or(CoreError::Invalid)? {
                     let src = sources
                         .iter()
                         .find(|v| v["id"] == *source)
                         .ok_or(CoreError::Forbidden)?;
+                    user_source |= src["role"] == "user";
                     refs.push(json!({"id":source,"hash":hash(src["content"].as_str().ok_or(CoreError::Invalid)?)}));
                 }
                 if refs.is_empty() {
                     return Err(CoreError::Invalid);
                 }
-                let k = if item["kind"] == "experience" {
-                    "experience"
-                } else {
-                    "fact"
-                };
+                let (k, by, about) =
+                    super::cleanup::classify(item, string(item, "kind"), user_source);
                 let ident = id();
                 let sensitivity = if restricted(title)
                     || restricted(content)
@@ -340,9 +349,9 @@ impl PgWrite {
                 } else {
                     "normal"
                 };
-                let added=exec!(self,"INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at,sensitivity)
-        SELECT app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$7,$8 WHERE NOT EXISTS(
-          SELECT FROM app.assistant_memories WHERE bot_id=$2 AND (status='deleted' AND title=$4 OR status='active' AND kind=$3 AND content=$5))",&ident,bot,k,title,content,json!(refs).to_string(),ts,sensitivity);
+                let added=exec!(self,"INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at,sensitivity,asserted_by,about)
+        SELECT app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10 WHERE NOT EXISTS(
+          SELECT FROM app.assistant_memories WHERE bot_id=$2 AND (status='deleted' AND title=$4 OR status='active' AND kind=$3 AND content=$5))",&ident,bot,k,title,content,json!(refs).to_string(),ts,sensitivity,by,about);
                 if added == 0 {
                     continue;
                 }
@@ -371,6 +380,12 @@ impl PgWrite {
                     );
                 }
             }
+        }
+        if matches!(
+            kind,
+            "topic" | "topic-correction" | "dedupe-v1" | "message-deletion"
+        ) {
+            self.index_fresh_topics(owner, bot).await?;
         }
         exec!(
             self,
