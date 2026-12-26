@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { chmodSync, realpathSync } from "node:fs";
 import { configuredDictationProvider } from "./dictation/configuration.ts";
 import { NEX_USER_ORIGIN, type UpstreamSession } from "./identity-provider.ts";
+import type { VerifiedLoginOptions } from "./identity.ts";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1017,6 +1018,17 @@ function legacyInventory(store: App["store"]) {
   }
   return JSON.stringify([...keys].sort());
 }
+function legacyLoginOptions(value: unknown): VerifiedLoginOptions | undefined {
+  if (value === undefined) return undefined;
+  requireLegacy(value !== null && typeof value === "object" && !Array.isArray(value));
+  const options: VerifiedLoginOptions = {};
+  for (const [key, field] of Object.entries(value)) {
+    if (key === "isNewAccount" && typeof field === "boolean") options.isNewAccount = field;
+    else if (key === "suggestedNickname" && typeof field === "string") options.suggestedNickname = field;
+    else requireLegacy(false);
+  }
+  return options;
+}
 async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, response: ServerResponse, feishu?: LegacyFeishu) {
   const { env, entry: { app, subject }, pathname, digest } = input;
   const data = await legacyPayload(request, digest, env);
@@ -1028,6 +1040,7 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
       upstream?.subject === subject && upstream.expiresAt > Date.now() && typeof data.name === "string" &&
       (!data.instanceHash || typeof data.instanceHash === "string" && keyPattern.test(data.instanceHash)));
     const name = data.name, instanceHash = data.instanceHash as string | undefined;
+    const options = legacyLoginOptions(data.options);
     const login = store.transaction(() => {
       // acceptVerified joins this transaction, including the receipt and the
       // pending digest. A lost response must never issue another session.
@@ -1046,7 +1059,7 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
         store.run("INSERT INTO user_sessions(id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at) VALUES(?,?,?,?, 'local','local',?,?)",
           store.session, store.workspace, store.owner, hash(randomBytes(32).toString("base64url")), at, at + 60_000);
       }
-      const result = identity.acceptVerified(upstream, { name, instanceHash });
+      const result = identity.acceptVerified(upstream, { name, instanceHash }, options);
       if (linking) store.run("UPDATE user_sessions SET revoked_at=? WHERE id=? AND protocol='local' AND revoked_at IS NULL", Date.now(), store.session);
       store.run("UPDATE legacy_grants SET reply=NULL WHERE until_ms<=?", Date.now());
       store.run("INSERT INTO legacy_grants VALUES(?,?,?,?,?,?)", grant, digest, result.sessionId, hash(result.token),
