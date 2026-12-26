@@ -65,18 +65,21 @@ impl TaskModels<PgWrite> for Fake {
                 return Err(CoreError::Forbidden);
             }
             Ok(TaskModel {
-                connection_id: selection["connectionId"]
-                    .as_str()
-                    .unwrap_or("fixture")
-                    .into(),
+                selection: core_wire::domains::models::Selection {
+                    connection_id: selection["connectionId"]
+                        .as_str()
+                        .unwrap_or("fixture")
+                        .into(),
+                    bot_default: selection["botDefault"] == true || selection == &json!({}),
+                    reasoning: selection["reasoning"].as_str().unwrap_or("high").into(),
+                    model: selection["model"].as_str().unwrap_or("mock").into(),
+                    provider: "openai".into(),
+                    endpoint: "http://127.0.0.1:1".into(),
+                },
                 version: 7,
-                model: selection["model"].as_str().unwrap_or("mock").into(),
-                provider: "openai".into(),
-                endpoint: "http://127.0.0.1:1".into(),
                 api_protocol: ApiProtocol::OpenaiCompletions,
                 auth_scheme: AuthScheme::Bearer,
                 image_input: false,
-                reasoning: None,
                 context_window: 100000,
                 max_output_tokens: 1000,
                 context_budget: Some(64000),
@@ -1038,6 +1041,17 @@ async fn selected_connection_and_limits_are_pinned_before_runner_start() {
         let saved:(String,i64,String)=sqlx::query_as("SELECT model_connection_id,model_connection_version,model_id FROM app.task_runs WHERE id=$1")
             .bind(&run.id).fetch_one(&db.admin).await.unwrap();
         assert_eq!(saved,("saved".into(),7,"chosen".into()));
+        let pinned=d.store.read(&d.ctx).await.unwrap().saved_selection("t").await.unwrap().unwrap();
+        assert_eq!(pinned["connectionId"],"saved");
+        assert_eq!(pinned["model"],"chosen");
+        assert!(pinned.get("botDefault").is_none());
+        assert!(pinned.get("apiKey").is_none());
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.chat_dispatch SET selection='{}'").await;
+        let mut tx=d.tx().await;
+        tx.recover_runs(&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let (_,resumed)=d.claim(false).await;
+        assert_eq!(resumed.model,"chosen");
     }).await;
 }
 

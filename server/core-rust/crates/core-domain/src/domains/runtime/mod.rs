@@ -2,7 +2,7 @@
 pub mod catalog;
 use crate::{domains::conversations::Pending, ports::Call, session::v1::Snapshot};
 use catalog::{Grants, Prompt};
-use core_wire::runner::v1::*;
+use core_wire::{domains::models::Selection, runner::v1::*};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -40,14 +40,12 @@ pub trait TaskModels<W>: Send + Sync {
 }
 
 pub struct TaskModel {
-    pub connection_id: String,
+    /// D15's resolved, credential-free selection. Persist the exact default
+    /// marker and reasoning value, even when the provider uses a fallback.
+    pub selection: Selection,
     pub version: i64,
-    pub model: String,
-    pub provider: String,
-    pub endpoint: String,
     pub api_protocol: ApiProtocol,
     pub auth_scheme: AuthScheme,
-    pub reasoning: Option<Reasoning>,
     pub image_input: bool,
     pub context_window: u32,
     pub max_output_tokens: u32,
@@ -73,9 +71,9 @@ pub struct RunOptions {
 
 impl TaskModel {
     pub fn plan(self, options: RunOptions) -> crate::Result<Plan> {
-        if self.connection_id.trim().is_empty()
+        if self.selection.connection_id.trim().is_empty()
             || self.version <= 0
-            || self.model.trim().is_empty()
+            || self.selection.model.trim().is_empty()
             || self.context_window == 0
             || self.max_output_tokens == 0
             || self.context_budget == Some(0)
@@ -84,7 +82,7 @@ impl TaskModel {
             return Err(crate::CoreError::Invalid);
         }
         Ok(Plan {
-            connection: self.connection_id,
+            selection: self.selection.clone(),
             connection_version: self.version,
             start: StartRun {
                 conversation_id: String::new(),
@@ -98,14 +96,17 @@ impl TaskModel {
                 api_protocol: self.api_protocol,
                 auth_scheme: self.auth_scheme,
                 policy_ref: options.policy_ref,
-                provider: self.provider,
-                endpoint: self.endpoint,
-                model: self.model,
+                provider: self.selection.provider,
+                endpoint: self.selection.endpoint,
+                model: self.selection.model,
                 system_prompt: options.system_prompt,
                 volatile_prompt: options.volatile_prompt,
                 context_window: self.context_window,
                 max_output_tokens: self.max_output_tokens,
-                reasoning: self.reasoning,
+                reasoning: Some(
+                    serde_json::from_value(Value::String(self.selection.reasoning))
+                        .map_err(|_| crate::CoreError::Invalid)?,
+                ),
                 image_input: self.image_input,
                 context_budget: self.context_budget,
                 calibration: self.calibration,
@@ -125,7 +126,7 @@ impl TaskModel {
 }
 pub struct Plan {
     pub start: StartRun,
-    pub connection: String,
+    pub selection: Selection,
     pub connection_version: i64,
 }
 pub struct Permit {

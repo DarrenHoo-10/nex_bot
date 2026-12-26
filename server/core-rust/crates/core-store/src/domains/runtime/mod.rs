@@ -121,12 +121,14 @@ impl PgWrite {
                 MaintainReason::Prepare
             }
         });
+        let saved = self.saved_selection(&model_task).await?;
+        let needs_pin = saved.is_none();
         let mut work = Candidate {
             conversation,
             bot,
             runtime,
             task: (!maintenance).then(|| model_task.clone()),
-            selection,
+            selection: saved.unwrap_or(selection),
             reason,
             estimate,
         };
@@ -232,6 +234,9 @@ impl PgWrite {
         }
         let run_id = id();
         let generation = if let Some(task) = &work.task {
+            if needs_pin {
+                self.remember_selection(task, &plan.selection).await?;
+            }
             let row:Option<(i64,)>=get!(self,"UPDATE app.tasks SET status='running',run_generation=run_generation+1,version=version+1
               WHERE id=$1 AND status='queued' AND ended_at IS NULL RETURNING run_generation",task);
             let Some((generation,)) = row else {
@@ -240,7 +245,7 @@ impl PgWrite {
             exec!(self,"INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,
                worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
                VALUES(app.current_wid(),$1,$2,'personal',$3,$4,$5,$6,$7,$1,$8,$9,$10,'active',$11)",
-               &run_id,task,owner,&work.conversation,&work.bot,&work.runtime,generation,plan.connection,plan.connection_version,&plan.start.model,time);
+               &run_id,task,owner,&work.conversation,&work.bot,&work.runtime,generation,plan.selection.connection_id,plan.connection_version,&plan.start.model,time);
             self.adopt_legacy_calls(task).await?;
             generation
         } else {
