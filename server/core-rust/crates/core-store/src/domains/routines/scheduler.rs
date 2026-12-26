@@ -67,9 +67,12 @@ impl PgWrite {
         self.routines_lock().await?;
         let wid = self.context().wid();
         let Some(row)=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(o)||jsonb_build_object('active',b.status='active' AND r.deleted_at IS NULL,
-            'ended',t.ended_at,'summary',t.result_summary,'result',t.status) FROM app.routine_occurrences o
+            'ended',t.ended_at,'summary',CASE WHEN f.task_id IS NULL THEN t.result_summary END,
+            'forgotten',f.task_id IS NOT NULL,'result',t.status) FROM app.routine_occurrences o
             JOIN app.agent_routines r ON r.wid=o.wid AND r.id=o.routine_id JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id
-            JOIN app.tasks t ON t.wid=o.wid AND t.id=o.task_id WHERE o.wid=$1 AND o.task_id=$2 FOR UPDATE OF o")
+            JOIN app.tasks t ON t.wid=o.wid AND t.id=o.task_id
+            LEFT JOIN app.memory_forgotten_tasks f ON f.wid=t.wid AND f.task_id=t.id
+            WHERE o.wid=$1 AND o.task_id=$2 FOR UPDATE OF o")
             .bind(wid).bind(task).fetch_optional(self.connection()).await.map_err(db_error)? else{return Ok(false)};
         if row["status"] != "running" || row["ended"].is_null() {
             return Ok(true);
@@ -88,7 +91,8 @@ impl PgWrite {
         sqlx::query("UPDATE app.routine_occurrence_attempts SET status=$3,error=$4,finished_at=$5 WHERE wid=$1 AND task_id=$2")
             .bind(wid).bind(task).bind(result).bind(&public).bind(ended).execute(self.connection()).await.map_err(db_error)?;
         let retry = ended + retry_delay(attempt);
-        let again = result == "failed"
+        let again = row["forgotten"] != true
+            && result == "failed"
             && row["active"] == true
             && attempt < n(&row, "max_attempts")?
             && row["expires_at"].as_i64().is_none_or(|e| retry <= e)
@@ -98,7 +102,7 @@ impl PgWrite {
             .execute(self.connection()).await.map_err(db_error)?;
         if again {
             port.audit(self,"routine.retry_scheduled",s(&row,"routine_id")?,json!({"occurrenceId":row["id"],"taskId":task,"attempt":attempt,"maxAttempts":row["max_attempts"],"delayMs":retry_delay(attempt),"retryAt":retry})).await?
-        } else {
+        } else if row["forgotten"] != true {
             port.report(self, task).await?
         }
         self.notify_on_commit(DUE);

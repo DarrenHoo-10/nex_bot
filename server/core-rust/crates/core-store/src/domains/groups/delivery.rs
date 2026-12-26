@@ -29,9 +29,10 @@ impl PgWrite {
         trusted(self.context())?;
         let now = self.group_lock().await?;
         let wid = self.context().wid();
-        let row:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(d)||jsonb_build_object('result',t.status,'ended',t.ended_at,'summary',t.result_summary,
+        let row:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(d)||jsonb_build_object('result',t.status,'ended',t.ended_at,'summary',CASE WHEN f.task_id IS NULL THEN t.result_summary END,'forgotten',f.task_id IS NOT NULL,
             'stopped',r.stopped,'route',m.route,'removed',m.deleted_at) FROM app.group_deliveries d JOIN app.tasks t ON t.wid=d.wid AND t.id=d.task_id
             JOIN app.group_roots r ON r.wid=d.wid AND r.id=d.root_id JOIN app.group_messages m ON m.wid=d.wid AND m.id=d.message_id
+            LEFT JOIN app.memory_forgotten_tasks f ON f.wid=t.wid AND f.task_id=t.id
             WHERE d.wid=$1 AND d.task_id=$2 FOR UPDATE OF d")
             .bind(wid).bind(task).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(d) = row else {
@@ -47,7 +48,7 @@ impl PgWrite {
             !r.archived() && d["stopped"] == 0 && d["removed"].is_null() && r.member(bot).is_some();
         let ok =
             d["result"] == "succeeded" && (d["route"] != "discuss" || !result.trim().is_empty());
-        let status = if !allowed || d["result"] == "cancelled" {
+        let status = if !allowed || d["forgotten"] == true || d["result"] == "cancelled" {
             "stopped"
         } else if ok {
             "done"
