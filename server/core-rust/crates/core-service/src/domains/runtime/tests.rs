@@ -520,6 +520,10 @@ async fn compact_proof_backoff_and_background_preemption() {
         assert!(view.blocked("r").await.unwrap().is_empty());
         drop(view);
         compact.compact_mode=CompactMode::ActivatePrepared;
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.session_checkpoint SET privacy_epoch=privacy_epoch+1").await;
+        assert!(matches!(d.tx().await.compact_run(&bg,&compact,5,&Fake).await,Err(CoreError::StaleFence)));
+        assert!(d.store.read(&d.ctx).await.unwrap().prepared("c").await.unwrap().is_none());
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.session_checkpoint SET privacy_epoch=privacy_epoch-1").await;
         let mut wrong=compact.clone();
         wrong.branch_head="sibling".into();
         assert!(matches!(d.tx().await.compact_run(&bg,&wrong,5,&Fake).await,Err(CoreError::StaleFence)));

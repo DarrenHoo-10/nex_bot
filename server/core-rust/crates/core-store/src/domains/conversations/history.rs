@@ -285,26 +285,7 @@ impl PgRead {
             ));
         }
         if let Some(id) = q.strip_prefix("entry:") {
-            let found:Option<(Value,)>=get!(self,"SELECT e.payload FROM app.session_event e JOIN app.conversations c ON c.id=e.conversation_id
-             WHERE e.event_id=$1 AND c.bot_id=$2 AND c.status<>'deleted' AND e.kind NOT IN ('redaction','session_start','branch') LIMIT 1",id,bot);
-            return Ok(json!(
-                found
-                    .map(|(p,)| {
-                        let body = p["content"]
-                            .as_array()
-                            .map(|parts| {
-                                parts
-                                    .iter()
-                                    .filter_map(|x| x["text"].as_str())
-                                    .collect::<String>()
-                            })
-                            .or_else(|| p["summary"].as_str().map(String::from))
-                            .unwrap_or_default();
-                        json!({"id":id,"content":body})
-                    })
-                    .into_iter()
-                    .collect::<Vec<_>>()
-            ));
+            return self.history_entry(bot, id, hooks).await;
         }
         let (value, condition) = match q.strip_prefix("message:") {
             Some(id) => (id.into(), "m.id=$2"),
@@ -391,4 +372,89 @@ impl PgRead {
 }
 fn values(v: Vec<(Value,)>) -> Vec<Value> {
     v.into_iter().map(|(m,)| m).collect()
+}
+
+impl PgRead {
+    async fn history_entry(&mut self, bot: &str, id: &str, hooks: &Services) -> Result<Value> {
+        use core_domain::session::v1::{Checkpoint, Event, Snapshot, VERSION};
+        // Group membership and even the group itself may have disappeared.
+        // A dedicated execution still carries the immutable task origin.
+        let scope:Option<(String,String,String,i64,i64)>=get!(self,
+            "SELECT c.id,cp.branch_head,cp.branch_id,cp.through,cp.privacy_epoch
+             FROM app.session_event e JOIN app.conversations c ON c.id=e.conversation_id
+             JOIN LATERAL (SELECT * FROM app.session_checkpoint WHERE conversation_id=c.id
+               ORDER BY through DESC LIMIT 1) cp ON true
+             WHERE e.event_id=$1 AND c.bot_id=$2 AND c.status<>'deleted'
+               AND e.kind NOT IN ('redaction','session_start','branch')
+               AND NOT EXISTS (SELECT FROM app.group_conversations g WHERE g.conversation_id=c.id)
+               AND NOT EXISTS (WITH RECURSIVE lineage(id) AS (
+                   SELECT id FROM app.tasks WHERE conversation_id=c.id
+                   UNION SELECT parent.id FROM lineage l
+                     JOIN app.tasks t ON t.id=l.id
+                     LEFT JOIN app.a2a_messages a ON a.child_task_id=t.id
+                     LEFT JOIN app.agent_jobs j ON j.conversation_id=t.conversation_id
+                     CROSS JOIN LATERAL (VALUES(a.parent_task_id),(j.origin_task_id)) parent(id)
+                     WHERE parent.id IS NOT NULL)
+                   SELECT FROM lineage l
+                   WHERE EXISTS(SELECT FROM app.group_task_origins g WHERE g.task_id=l.id AND g.execution=1)
+                      OR EXISTS(SELECT FROM app.group_deliveries d WHERE d.task_id=l.id))
+             ORDER BY c.legacy_seq LIMIT 1",id,bot);
+        let Some((conv, head, branch, through, epoch)) = scope else {
+            return Ok(json!([]));
+        };
+        if hooks.group_execution(self, &conv).await? {
+            return Ok(json!([]));
+        }
+        let mut history = Snapshot {
+            schema_version: VERSION,
+            events: self.session_structure(&conv, through).await?,
+            anchor: None,
+            applied_input_ids: vec![],
+            consumed_input_ids: vec![],
+            progress_length: 0,
+            checkpoint: Checkpoint {
+                schema_version: VERSION,
+                conversation_id: conv.clone(),
+                through: through as u64,
+                branch_id: branch,
+                branch_head: head,
+                privacy_epoch: epoch as u64,
+                summary_id: None,
+                model: String::new(),
+                pending_call_ids: val!(
+                    self,
+                    "SELECT ARRAY(SELECT call_id FROM app.pending_tool
+                    WHERE conversation_id=$1 AND through=$2)",
+                    &conv,
+                    through
+                ),
+                pending_input_ids: vec![],
+            },
+        };
+        history.project_history().map_err(|_| CoreError::Invalid)?;
+        if !history
+            .events
+            .iter()
+            .any(|e| e.event_id == id && !matches!(e.event, Event::Redaction { .. }))
+        {
+            return Ok(json!([]));
+        }
+        let p: Value = val!(
+            self,
+            "SELECT payload FROM app.session_event WHERE conversation_id=$1 AND event_id=$2",
+            conv,
+            id
+        );
+        let body = if let Some(result) = p.get("result") {
+            match result {
+                Value::String(text) => text.clone(),
+                value => value.to_string(),
+            }
+        } else if let Some(parts) = p["content"].as_array() {
+            parts.iter().filter_map(|x| x["text"].as_str()).collect()
+        } else {
+            p["summary"].as_str().unwrap_or_default().to_owned()
+        };
+        Ok(json!([{"id":id,"content":body}]))
+    }
 }

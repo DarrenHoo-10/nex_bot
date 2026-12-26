@@ -575,13 +575,34 @@ async fn random_forks_tool_pairs_and_concurrent_withdrawals() {
                 &request,
                 json!({"kind":"assistant","payload":{"content":[{"type":"tool_request","name":"f","providerId":request,"callId":request,"arguments":{"value":tool}}]}}),
             );
+            // Fork between the request and result, then withdraw on
+            // the original sibling. Both the tool and an intervening
+            // compaction on the common prefix must disappear on the fork.
+            let sibling_withdrawal = round % 5 == 2 || roll(8) == 0;
+            let between = format!("between{round}");
+            if sibling_withdrawal {
+                let seq = h.checkpoint.through;
+                append(&mut h, &between, summary(seq, seq, seq, &tool));
+            }
             append(
                 &mut h,
                 &result,
                 json!({"kind":"tool_result","payload":{"callId":request,"outcome":"succeeded","result":tool,"media":[]}}),
             );
             markers.insert(request.clone(), tool.clone());
-            markers.insert(result.clone(), tool);
+            markers.insert(result.clone(), tool.clone());
+            if sibling_withdrawal {
+                withdraw(&mut h, &result, ["deleted", "forgotten"][roll(2)]);
+                let fork = format!("tool-fork{round}");
+                append(
+                    &mut h,
+                    &fork,
+                    json!({"kind":"branch","payload":{"from_event_id":between,"branch_id":fork}}),
+                );
+                h.events.last_mut().unwrap().parent_id = Some(between);
+                h.checkpoint.branch_id = fork;
+                forbidden.insert(tool);
+            }
             let last = format!("tail{round}");
             append(&mut h, &last, text("visible tail"));
             let n = h.checkpoint.through;
@@ -840,4 +861,55 @@ async fn imported_deletion_reaches_real_pi_without_legacy_summary_or_excerpt() {
     let request = model_payload(&supervisor, run).await;
     assert!(request.contains("SURVIVING-MESSAGE"));
     assert!(!request.contains("ERASED-MARKER"));
+}
+
+#[test]
+fn recheck_sibling_result_withdrawal_invalidates_shared_tool_summary() {
+    let mut h = spec().history;
+    append(
+        &mut h,
+        "req",
+        json!({"kind":"tool_request","payload":{"callId":"c","name":"f","providerId":"p","arguments":{"secret":"LEAK"}}}),
+    );
+    append(&mut h, "between", summary(1, 1, 1, "LEAK"));
+    append(
+        &mut h,
+        "res",
+        json!({"kind":"tool_result","payload":{"callId":"c","outcome":"succeeded","result":"LEAK","media":[]}}),
+    );
+    append(
+        &mut h,
+        "fork",
+        json!({"kind":"branch","payload":{"from_event_id":"between","branch_id":"other"}}),
+    );
+    h.events.last_mut().unwrap().parent_id = Some("between".into());
+    withdraw(&mut h, "res", "forgotten");
+    h.events.last_mut().unwrap().parent_id = Some("res".into());
+    h.checkpoint.branch_head = "fork".into();
+    h.checkpoint.branch_id = "other".into();
+    let mut old = Some(prepared("req", "between", 2));
+    h.project_for(&mut old).unwrap();
+    assert!(h.checkpoint.summary_id.is_none());
+    assert!(old.is_none());
+    assert!(!serde_json::to_string(&h).unwrap().contains("LEAK"));
+}
+
+#[test]
+fn recheck_forgotten_tail_does_not_expose_deleted_nodes() {
+    let mut h = spec().history;
+    append(
+        &mut h,
+        "hidden",
+        json!({"kind":"redaction","payload":{"event_ids":["hidden"],"reason":"deleted","privacy_epoch":1}}),
+    );
+    withdraw(&mut h, "hidden", "forgotten");
+    h.checkpoint.privacy_epoch = 2;
+    h.project().unwrap();
+    assert!(
+        !h.events
+            .iter()
+            .find(|e| e.event_id == "hidden")
+            .unwrap()
+            .visible()
+    );
 }

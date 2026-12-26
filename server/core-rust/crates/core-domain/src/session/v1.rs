@@ -257,6 +257,20 @@ impl Snapshot {
         &mut self,
         prepared: &mut Option<core_wire::runner::v1::PreparedHandover>,
     ) -> Result<(), SessionError> {
+        self.project_inner(prepared, true)
+    }
+
+    /// An explicit history reference may point behind the context cut.
+    /// Apply the same lineage and privacy rules without cutting the prefix.
+    pub fn project_history(&mut self) -> Result<(), SessionError> {
+        self.project_inner(&mut None, false)
+    }
+
+    fn project_inner(
+        &mut self,
+        prepared: &mut Option<core_wire::runner::v1::PreparedHandover>,
+        cut: bool,
+    ) -> Result<(), SessionError> {
         use std::collections::{HashMap, HashSet};
         if self.anchor.is_some() {
             self.validate_anchor()?;
@@ -311,6 +325,24 @@ impl Snapshot {
         }) {
             return Err(SessionError::InvalidCoverage);
         }
+        // Tombstones can live on a different branch from either half of
+        // the exchange. Collect the latest explicit withdrawal per call
+        // while the event map still includes every branch.
+        let mut withdrawn_calls = HashMap::<String, u64>::new();
+        for (id, &at) in &withdrawn_at {
+            if let Some(record) = records.get(id) {
+                let mut mark = |call: &str| {
+                    let latest = withdrawn_calls.entry(call.to_owned()).or_default();
+                    *latest = (*latest).max(at);
+                };
+                for request in record.event.calls() {
+                    mark(&request.call_id);
+                }
+                if let Event::ToolResult(result) = &record.event {
+                    mark(&result.call_id);
+                }
+            }
+        }
         let mut next = Some(cp.branch_head.clone());
         while let Some(id) = next {
             if self.anchor.as_ref().is_some_and(|a| a.parent_id == id) {
@@ -354,21 +386,21 @@ impl Snapshot {
         // Orphans are hidden but do not manufacture a new withdrawal.
         let pending: HashSet<_> = cp.pending_call_ids.iter().cloned().collect();
         let mut hidden = HashMap::new();
-        for (call, &i) in &calls {
-            let request = &self.events[i];
-            let result = results.get(call).map(|&j| &self.events[j]);
-            let cause = withdrawn_at
-                .get(&request.event_id)
+        for call in calls.keys() {
+            let cause = withdrawn_calls
+                .get(call)
                 .copied()
-                .max(result.and_then(|r| withdrawn_at.get(&r.event_id).copied()))
-                .or_else(|| (result.is_none() && !pending.contains(call)).then_some(0));
+                .or_else(|| (!results.contains_key(call) && !pending.contains(call)).then_some(0));
             if let Some(at) = cause {
                 hidden.insert(call.clone(), at);
             }
         }
         for call in results.keys() {
             if !calls.contains_key(call) {
-                hidden.insert(call.clone(), 0);
+                hidden.insert(
+                    call.clone(),
+                    withdrawn_calls.get(call).copied().unwrap_or(0),
+                );
             }
         }
         self.checkpoint.pending_call_ids.retain(|id| {
@@ -426,7 +458,19 @@ impl Snapshot {
             if !projected && (direct.is_some() || stale) {
                 record.event = Event::Redaction {
                     event_ids: vec![id.clone()],
-                    reason: masked.get(id).copied().unwrap_or(RedactionReason::Deleted),
+                    // A trailing Forgotten withdrawal may name both the
+                    // visible message and already deleted derived events.
+                    reason: if matches!(
+                        record.event,
+                        Event::Redaction {
+                            reason: RedactionReason::Deleted,
+                            ..
+                        }
+                    ) {
+                        RedactionReason::Deleted
+                    } else {
+                        masked.get(id).copied().unwrap_or(RedactionReason::Deleted)
+                    },
                     privacy_epoch: cp.privacy_epoch,
                 };
                 record.source_ref = None;
@@ -446,7 +490,9 @@ impl Snapshot {
         {
             *prepared = None;
         }
-        self.cut_prefix(&calls)?;
+        if cut {
+            self.cut_prefix(&calls)?;
+        }
         self.validate_anchor()
     }
 
