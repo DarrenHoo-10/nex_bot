@@ -167,8 +167,9 @@ async fn change_cursor(stream: &mut reqwest::Response, pending: &mut Vec<u8>) ->
     }
 }
 
-#[derive(Clone, Copy)]
+mod compare;
 enum End {
+    Compare(compare::Peer),
     Logout,
     Drain,
     RevokeLease,
@@ -301,6 +302,9 @@ async fn scenario(db: Database, end: End) {
         "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
     )
     .await;
+    if let End::Compare(peer) = &end {
+        peer.seed(&db, &wctx, &wf).await;
+    }
     // Imported devices already have an issued credential and G index.
     // New pairing is kept unavailable until the versioned publisher is wired.
     let owner = core_domain::domains::devices::Owner {
@@ -450,6 +454,9 @@ async fn scenario(db: Database, end: End) {
     assert_eq!(login.status(), 200);
     let login = login.json::<Value>().await.unwrap();
     let token = login["token"].as_str().unwrap();
+    if let End::Compare(peer) = &end {
+        compare::replay(&client, &peer.origin, &origin, token).await;
+    }
     for request in [
         post("/api/client/push/register"),
         post("/api/connectors/save"),
@@ -705,7 +712,7 @@ async fn scenario(db: Database, end: End) {
             upstream.abort();
             return;
         }
-        End::Logout => {
+        End::Logout | End::Compare(_) => {
             let logout = post("/api/auth/logout")
                 .bearer_auth(token)
                 .json(&json!({}))

@@ -1,0 +1,72 @@
+// A disposable old server for the Rust differential test. Do not execute a
+// checkout entry point (it could read a real user's configuration).
+import { registerHooks, stripTypeScriptTypes, syncBuiltinESMExports } from 'node:module';
+import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { basename, dirname, resolve } from 'node:path';
+import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { Socket } from 'node:net';
+
+const [worktree, dependencies, revision] = process.argv.slice(2);
+if (!/^[0-9a-f]{40}$/.test(revision)) throw Error('missing legacy revision');
+const sourceRoot = pathToFileURL(resolve('fixture-source')).href + '/';
+const manifest = pathToFileURL(resolve(dependencies, 'package.json')).href;
+const source = (file) => execFileSync('git', ['show', revision + ':' + file], {
+  cwd: worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 << 20,
+});
+if (!/^(nex-compose|compose-legacy)-/.test(basename(process.cwd())) ||
+    existsSync('synthetic-data') || existsSync('fixture-source')) throw Error('expected a fresh fixture directory');
+// CoreStore and the bundled skills read assets with fs, outside the module loader.
+const assets = execFileSync('git', ['ls-tree', '-r', '--name-only', revision, '--', 'server/personal-os'], {
+  cwd: worktree, encoding: 'utf8',
+});
+for (const file of assets.split(/\r?\n/)) {
+  if (!/^server\/personal-os\/(?:[-\w]+\.sql|skills\/[-\w]+\/SKILL\.md)$/.test(file)) continue;
+  const target = resolve('fixture-source', file);
+  mkdirSync(dirname(target), {recursive:true});
+  writeFileSync(target, source(file), {flag:'wx'});
+}
+registerHooks({
+  resolve(name, context, next) {
+    if (name.startsWith(sourceRoot)) return { url: name, shortCircuit: true };
+    if (!context.parentURL?.startsWith(sourceRoot)) return next(name, context);
+    if (!name.startsWith('.')) return next(name, { ...context, parentURL: manifest });
+    const url = new URL(name, context.parentURL).href;
+    if (!url.startsWith(sourceRoot)) throw Error('unexpected fixture import');
+    return { url, shortCircuit: true };
+  },
+  load(url, context, next) {
+    if (!url.startsWith(sourceRoot)) return next(url, context);
+    const file = decodeURIComponent(url.slice(sourceRoot.length));
+    const formats = 'apps/apple/Packages/NexClientKit/Sources/NexClientKit/Resources/file-formats.json';
+    if ((!/^(server|shared|src)\/[-a-zA-Z0-9_./]+$/.test(file) && file !== formats) || file.split('/').includes('..')) {
+      throw Error('invalid fixture path: ' + file);
+    }
+    if (file.endsWith('.json')) return {format:'json', shortCircuit:true, source:source(file)};
+    const text = source(file);
+    return { format: 'module', shortCircuit: true, source: file.endsWith('.ts')
+      ? stripTypeScriptTypes(text, {mode: 'transform', sourceUrl: url}) : text };
+  },
+});
+
+// The fixture only serves inbound localhost requests. It never needs a
+// provider, a release mirror or any other outgoing network connection.
+Socket.prototype.connect = function () { throw Error('fixture outbound disabled'); };
+globalThis.fetch = async () => { throw Error('fixture outbound disabled'); };
+syncBuiltinESMExports();
+const { createPersonalApp } = await import(sourceRoot + 'server/personal-os/index.ts');
+const app = await createPersonalApp({
+  dir: resolve('synthetic-data'), key: randomBytes(32), token: 'synthetic-desktop-token',
+  host: '127.0.0.1', port: 0, identity: false, memoryRuntime: false,
+  hostDevice: false, hostComputer: false, dictationProvider: null,
+});
+app.todos.setDailyPanel('enable');
+const pref = app.store.get("SELECT value_json,version,updated_at FROM user_preferences WHERE key='todo.dailyPanel'");
+if (!pref || app.todos.list().length !== 0) throw Error('unexpected SQLite fixture');
+process.stdout.write('READY ' + JSON.stringify({origin:app.origin, pref}) + '\n');
+process.stdin.resume();
+process.stdin.once('end', async () => {
+  await app.close();
+  process.exit(0);
+});

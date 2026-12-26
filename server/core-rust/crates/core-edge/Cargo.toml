@@ -44,7 +44,7 @@ libc.workspace = true
 [dev-dependencies]
 sqlx.workspace = true
 core-service = { path = "../core-service", features = ["compose-fixtures"] }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util","process"] }
 tokio-tungstenite = "=0.29.0"
 tower.workspace = true
 core-store = { path = "../core-store", features = ["test-support"] }
