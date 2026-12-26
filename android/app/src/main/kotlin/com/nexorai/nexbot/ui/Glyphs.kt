@@ -12,6 +12,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -156,5 +157,23 @@ fun DocumentGlyph(size: Dp = 24.dp, color: Color, background: Color) {
         )
         drawLine(color, Offset(left + width * 0.22f, top + height * 0.38f), Offset(left + width * 0.78f, top + height * 0.38f), size.toPx() * 0.07f, StrokeCap.Round)
         drawLine(color, Offset(left + width * 0.22f, top + height * 0.58f), Offset(left + width * 0.68f, top + height * 0.58f), size.toPx() * 0.07f, StrokeCap.Round)
+    }
+}
+
+@Composable
+fun EyeGlyph(color: Color, crossed: Boolean, size: Dp = 18.dp) {
+    Canvas(Modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val stroke = Stroke(width = w * 0.08f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val eye = Path().apply {
+            moveTo(w * 0.09f, h * 0.5f)
+            cubicTo(w * 0.22f, h * 0.24f, w * 0.78f, h * 0.24f, w * 0.91f, h * 0.5f)
+            cubicTo(w * 0.78f, h * 0.76f, w * 0.22f, h * 0.76f, w * 0.09f, h * 0.5f)
+            close()
+        }
+        drawPath(eye, color, style = stroke)
+        drawCircle(color, radius = w * 0.13f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+        if (crossed) drawLine(color, Offset(w * 0.14f, h * 0.14f), Offset(w * 0.86f, h * 0.86f), w * 0.08f, StrokeCap.Round)
     }
 }

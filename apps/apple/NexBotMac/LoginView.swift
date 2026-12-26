@@ -6,13 +6,14 @@ struct LoginView: View {
     @Environment(AppModel.self) private var model
     @State private var email = ""
     @State private var password = ""
+    @State private var showPassword = false
     @State private var phone = ""
     @State private var code = ""
     @State private var mode: LoginMode?
     @FocusState private var focus: Field?
     private enum Field { case email, password, phone, code }
 
-    private var currentMode: LoginMode { LoginMode.current(mode, model.loginMethods) }
+    private var currentMode: LoginMode? { LoginMode.current(mode, model.loginMethods) }
 
     private var privacyURL: URL { CoreOrigin.privacyPolicyURL(for: model.origin) }
 
@@ -35,21 +36,29 @@ struct LoginView: View {
             model.cancelSMSLogin()
             await model.loadLoginMethods()
         }
+        .onChange(of: currentMode) {
+            showPassword = false
+            focusFirstField()
+        }
     }
 
     private var loginCard: some View {
         VStack(alignment: .leading, spacing: 0) {
-            BrandMark(size: 56)
-            Text("登录 NexBot").font(Theme.font(26, weight: .semibold)).padding(.top, 26)
+            HStack(spacing: 12) {
+                BrandMark(size: 40)
+                Text("登录 NexBot").font(Theme.font(23, weight: .semibold))
+            }
 
             if let choice = model.accountChoice {
                 AccountChoiceView(model: model, choice: choice)
                     .padding(.top, 20)
-                    .onAppear { password = ""; code = ""; focus = nil }
+                    .onAppear { password = ""; showPassword = false; code = ""; focus = nil }
             } else {
-                form
+                if currentMode != nil { form }
                 // Outside the form: its 取消 stays usable while a browser sign-in is pending.
-                if model.loginMethods.google || model.loginMethods.apple { ExternalSignIn(model: model).padding(.top, 16) }
+                if model.loginMethods.hasExternalSignIn || model.isWaitingForBrowser {
+                    ExternalSignIn(model: model).padding(.top, currentMode == nil ? 22 : 16)
+                }
             }
             if case .loggedOut(let error?) = model.phase {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -62,77 +71,126 @@ struct LoginView: View {
                     .buttonStyle(.link).font(Theme.font(12)).padding(.top, 10)
                     .disabled(model.isLoggingIn || model.isSendingCode)
             }
+            if model.accountChoice == nil {
+                HStack(spacing: 6) {
+                    Text("没有账号？").foregroundStyle(Theme.muted)
+                    Button("去注册") { NSWorkspace.shared.open(CoreOrigin.registerURL) }
+                        .buttonStyle(.plain).foregroundStyle(Theme.brandInk)
+                }
+                .font(Theme.font(13)).frame(maxWidth: .infinity).padding(.top, 14)
+                .disabled(model.isLoggingIn || model.isSendingCode)
+            }
         }
-        .padding(36)
+        .padding(34)
         .frame(width: 420)
         .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
     }
 
-    private func field<C: View>(_ label: String, active: Bool, @ViewBuilder _ content: () -> C) -> some View {
+    private func field<C: View>(_ label: String, active: Bool, trailingPadding: CGFloat = 14, @ViewBuilder _ content: () -> C) -> some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
             Text(label).font(Theme.font(12, weight: .medium))
             content()
                 .textFieldStyle(.plain).font(Theme.font(14)).autocorrectionDisabled()
-                .padding(.horizontal, 14).frame(height: 44)
+                .padding(.leading, 14).padding(.trailing, trailingPadding).frame(height: 44)
                 .background(Theme.card, in: shape)
-                .overlay(shape.strokeBorder(Theme.borderStrong, lineWidth: 1))
+                .overlay(
+                    shape.strokeBorder(active ? Theme.brand : Theme.borderStrong, lineWidth: active ? 1.2 : 1)
+                        .allowsHitTesting(false)
+                )
+                .overlay(
+                    shape.stroke(active ? Theme.brandRing.opacity(0.55) : .clear, lineWidth: 3)
+                        .allowsHitTesting(false)
+                )
         }
     }
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if model.loginMethods.sms && model.loginMethods.password {
-                Picker("登录方式", selection: Binding(get: { currentMode }, set: { mode = $0 })) {
-                    Text("手机号").tag(LoginMode.phone)
+            if model.loginMethods.password && model.loginMethods.sms {
+                Picker("登录方式", selection: Binding(get: { currentMode ?? .password }, set: { mode = $0 })) {
                     Text("邮箱").tag(LoginMode.password)
+                    Text("手机号").tag(LoginMode.phone)
                 }
                 .pickerStyle(.segmented).labelsHidden()
             }
-            if currentMode == .phone { phoneFields } else { passwordFields }
+            switch currentMode {
+            case .password?: passwordFields
+            case .phone?: phoneFields
+            case nil: EmptyView()
+            }
         }
-        .padding(.top, 28)
+        .padding(.top, 22)
         .disabled(model.isLoggingIn || model.isSendingCode)
         .onAppear { focusFirstField() }
-        .onChange(of: currentMode) { focusFirstField() }
     }
 
     private func focusFirstField() {
-        if currentMode == .phone { if phone.isEmpty { focus = .phone } } else if email.isEmpty { focus = .email }
+        switch currentMode {
+        case .phone?:
+            if phone.isEmpty { focus = .phone }
+        case .password?:
+            if email.isEmpty { focus = .email }
+        case nil:
+            focus = nil
+        }
     }
 
     // MARK: 邮箱 + 密码
 
     @ViewBuilder private var passwordFields: some View {
         field("邮箱", active: focus == .email) {
-            TextField("", text: $email, prompt: Text("输入你的邮箱").foregroundStyle(Theme.muted.opacity(0.7)))
+            TextField("", text: $email, prompt: Text("输入邮箱地址").foregroundStyle(Theme.muted.opacity(0.7)))
                 .textContentType(.username)
                 .focused($focus, equals: .email)
                 .onSubmit { focus = .password }
+                .accessibilityLabel("邮箱")
         }
-        field("密码", active: focus == .password) {
-            SecureField("", text: $password, prompt: Text("输入密码").foregroundStyle(Theme.muted.opacity(0.7)))
+        field("密码", active: focus == .password, trailingPadding: 8) {
+            HStack(spacing: 6) {
+                Group {
+                    let prompt = Text("输入密码").foregroundStyle(Theme.muted.opacity(0.7))
+                    if showPassword {
+                        TextField("", text: $password, prompt: prompt)
+                    } else {
+                        SecureField("", text: $password, prompt: prompt)
+                    }
+                }
                 .textContentType(.password)
                 .focused($focus, equals: .password)
                 .onSubmit(submit)
+                .accessibilityLabel("密码")
+                Button { togglePasswordVisibility() } label: {
+                    Image(systemName: showPassword ? "eye.slash" : "eye")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(showPassword ? "隐藏密码" : "显示密码")
+                .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
+            }
         }
         loginButton(enabled: canSubmit, action: submit)
-
-        HStack(spacing: 6) {
-            Text("没有账号？").foregroundStyle(Theme.muted)
-            Button("去注册") { NSWorkspace.shared.open(URL(string: "https://user.nexorai.com.cn/register/nexbot")!) }
-                .buttonStyle(.plain).foregroundStyle(Theme.brandInk)
-        }
-        .font(Theme.font(13)).frame(maxWidth: .infinity).padding(.top, 8)
     }
 
     private var canSubmit: Bool {
         !model.isLoggingIn && !email.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty
     }
 
+    private func togglePasswordVisibility() {
+        let wasFocused = focus == .password
+        showPassword.toggle()
+        if wasFocused {
+            Task { focus = .password }
+        }
+    }
+
     private func submit() {
         let account = email, secret = password
         password = ""  // cleared after every attempt
+        showPassword = false
         guard !account.trimmingCharacters(in: .whitespaces).isEmpty, !secret.isEmpty else { return }
         Task { await model.login(account: account, password: secret) }
     }
@@ -141,25 +199,38 @@ struct LoginView: View {
 
     @ViewBuilder private var phoneFields: some View {
         field("手机号", active: focus == .phone) {
-            TextField("", text: $phone, prompt: Text("输入手机号").foregroundStyle(Theme.muted.opacity(0.7)))
-                .focused($focus, equals: .phone)
-                .onSubmit(sendCode)
-        }
-        field("验证码", active: focus == .code) {
             HStack(spacing: 10) {
-                TextField("", text: $code, prompt: Text("输入验证码").foregroundStyle(Theme.muted.opacity(0.7)))
+                Text("+86")
+                    .font(Theme.font(14, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.foreground)
+                    .fixedSize()
+                Rectangle()
+                    .fill(Theme.borderStrong)
+                    .frame(width: 1, height: 17)
+                    .accessibilityHidden(true)
+                TextField("", text: $phone, prompt: Text("输入手机号").foregroundStyle(Theme.muted.opacity(0.7)))
+                    .focused($focus, equals: .phone)
+                    .onSubmit(sendCode)
+                    .accessibilityLabel("手机号")
+            }
+        }
+        field("短信验证码", active: focus == .code) {
+            HStack(spacing: 10) {
+                TextField("", text: $code, prompt: Text("输入 6 位验证码").foregroundStyle(Theme.muted.opacity(0.7)))
                     .textContentType(.oneTimeCode)
                     .onChange(of: code) { _, value in code = AppModel.smsCodeInput(value) }
                     .focused($focus, equals: .code)
                     .onSubmit(verify)
+                    .accessibilityLabel("短信验证码")
+                Rectangle()
+                    .fill(Theme.borderStrong)
+                    .frame(width: 1, height: 17)
+                    .accessibilityHidden(true)
                 SMSCodeButton(model: model, phone: phone, action: sendCode)
             }
         }
         loginButton(enabled: canVerify, action: verify)
-        if model.loginMethods.password {
-            Button("已有邮箱账号？用邮箱登录") { mode = .password; focus = .email }
-                .buttonStyle(.link).font(Theme.font(13)).frame(maxWidth: .infinity)
-        }
     }
 
     private var canVerify: Bool {

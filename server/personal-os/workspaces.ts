@@ -842,7 +842,7 @@ export async function createWorkspaceService(options: AppOptions) {
         if (!target || target === primary) return false;
         await target.handleRequest(request, response); return true;
       }
-      if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback", "/api/client/identity", "/api/client/downloads", "/api/client/update"].includes(route) || route.startsWith("/api/client/installer/") || !route.startsWith("/api/")) return false;
+      if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback", "/api/auth/register/code", "/api/auth/register", "/api/client/identity", "/api/client/downloads", "/api/client/update"].includes(route) || route.startsWith("/api/client/installer/") || !route.startsWith("/api/")) return false;
       let token = request.headers.authorization?.replace(/^Bearer /, "") ?? request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) ?? "";
       if (route === "/api/session" && request.method === "POST") token = String((await requestBody(request)).token ?? "");
       const target = workspaceForSession(token);

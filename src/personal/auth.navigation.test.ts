@@ -240,6 +240,22 @@ it("keeps web login in the header and hero, separate from the installer and mobi
   expect(host.querySelectorAll('.home-others a[href$="/releases"]')).toHaveLength(3);
 });
 
+it("opens the standalone registration page from the homepage and defaults to email on both screens", async () => {
+  fixture.api.mockImplementation(async route => route === "client/identity"
+    ? { loginMethods: ["sms", "password", "browser:google", "browser:apple"] }
+    : { authenticated: false, initialized: true });
+  await render();
+  expect(host.querySelector(".home-nav-actions a[href='#register']")).not.toBeNull();
+  expect(host.querySelector(".login-signup a")?.getAttribute("href")).toBe("#register");
+  await navigate("#register");
+  expect(host.querySelector(".registration-screen h1")?.textContent).toBe("注册 NexBot");
+  expect(host.querySelector(".login-tabs [aria-pressed=true]")?.textContent).toBe("邮箱");
+  expect(host.querySelector(".login-signup a")?.getAttribute("href")).toBe("#login");
+  await navigate("#login");
+  expect(host.querySelector(".registration-screen")).toBeNull();
+  expect(host.querySelector(".home-auth .login-tabs [aria-pressed=true]")?.textContent).toBe("邮箱");
+});
+
 it("focuses the email input when the login dialog opens instead of leaving focus on the close button (U7)", async () => {
   let resolveMethods!: (value: { loginMethods: string[] }) => void;
   const methodsPromise = new Promise<{ loginMethods: string[] }>((resolve) => { resolveMethods = resolve; });

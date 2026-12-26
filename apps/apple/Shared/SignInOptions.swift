@@ -7,20 +7,6 @@ import AppKit
 import UIKit
 #endif
 
-/// The form of the login card: 手机号 (default when the Core offers it) or 邮箱 + 密码.
-enum LoginMode: Hashable {
-    case phone, password
-
-    /// The chosen mode while the Core offers it, else the default.
-    static func current(_ chosen: LoginMode?, _ methods: LoginMethods) -> LoginMode {
-        switch chosen {
-        case .phone? where methods.sms: return .phone
-        case .password? where methods.password: return .password
-        default: return methods.sms ? .phone : .password
-        }
-    }
-}
-
 /// 获取验证码 with the resend countdown of the code sent to `phone`.
 struct SMSCodeButton: View {
     let model: AppModel
@@ -36,7 +22,7 @@ struct SMSCodeButton: View {
             Button(action: action) {
                 Text(title(sent: sent != nil, wait: wait))
                     .font(Self.codeFont).monospacedDigit()
-                    .foregroundStyle(enabled ? Theme.brand : Theme.muted)
+                    .foregroundStyle(enabled ? Theme.brandInk : Theme.muted)
                     .fixedSize()
                     .chatHitTarget()
             }
@@ -73,12 +59,15 @@ struct ExternalSignIn: View {
 
     var body: some View {
         let methods = model.loginMethods
-        if methods.google || methods.apple {
-            VStack(spacing: 12) {
-                HStack(spacing: 12) {
-                    Rectangle().fill(Theme.borderStrong).frame(height: 1)
-                    Text("或").font(Self.smallFont).foregroundStyle(Theme.muted)
-                    Rectangle().fill(Theme.borderStrong).frame(height: 1)
+        if methods.hasExternalSignIn || model.isWaitingForBrowser {
+            VStack(spacing: 10) {
+                if methods.hasPrimaryForm {
+                    HStack(spacing: 12) {
+                        Rectangle().fill(Theme.border).frame(height: 1)
+                        Text("或").font(Self.smallFont).foregroundStyle(Theme.muted)
+                        Rectangle().fill(Theme.border).frame(height: 1)
+                    }
+                    .padding(.bottom, 2)
                 }
                 if model.isWaitingForBrowser {
                     HStack(spacing: 8) {
@@ -86,13 +75,13 @@ struct ExternalSignIn: View {
                         Text("正在浏览器中登录…").font(Self.smallFont).foregroundStyle(Theme.muted)
                         Spacer(minLength: 0)
                         Button("取消", action: cancelBrowser)
-                            .buttonStyle(.plain).font(Self.smallFont.weight(.semibold)).foregroundStyle(Theme.brand)
+                            .buttonStyle(.plain).font(Self.smallFont.weight(.semibold)).foregroundStyle(Theme.brandInk)
                     }
                     .frame(height: 44)
                 } else {
                     if methods.google {
                         Button { signInWithBrowser("google") } label: {
-                            Text("使用 Google 登录").font(Self.labelFont).foregroundStyle(Theme.foreground)
+                            Text("使用 Google 继续").font(Self.labelFont).foregroundStyle(Theme.foreground)
                                 .frame(maxWidth: .infinity).frame(height: 44)
                                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.borderStrong))
@@ -126,8 +115,8 @@ struct ExternalSignIn: View {
     private var appleBrowserLabel: some View {
         let dark = scheme == .dark
         return HStack(spacing: 6) {
-            Image(systemName: "applelogo").font(Self.labelFont)
-            Text("通过 Apple 登录").font(Self.labelFont)
+            Image(systemName: "applelogo").font(Self.labelFont).accessibilityHidden(true)
+            Text("使用 Apple 继续").font(Self.labelFont)
         }
         .foregroundStyle(dark ? Color.black : Color.white)
         .frame(maxWidth: .infinity).frame(height: 44)
@@ -424,7 +413,7 @@ private struct AppleIDButtonHost: UIViewRepresentable {
     func makeCoordinator() -> AppleIDButtonTarget { AppleIDButtonTarget(action: action) }
 
     func makeUIView(context: Context) -> ASAuthorizationAppleIDButton {
-        let button = ASAuthorizationAppleIDButton(authorizationButtonType: .signIn, authorizationButtonStyle: style)
+        let button = ASAuthorizationAppleIDButton(authorizationButtonType: .continue, authorizationButtonStyle: style)
         button.cornerRadius = 12
         button.addTarget(context.coordinator, action: #selector(AppleIDButtonTarget.tap), for: .touchUpInside)
         return button

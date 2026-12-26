@@ -7,7 +7,7 @@ import { UserAvatar, useEditUserAvatar } from "./components/UserAvatar";
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, desktop, getSessionAuthVersion, isSessionVersionNewer, resetSessionAuthVersion, updateSessionAuthVersion, type SessionAuthVersion } from "./api";
 import { clearLocalCache, purgeLocalCache } from "./local-content-cache";
-import { LoginMethods, SignupLink, type LoginSession } from "./LoginMethods";
+import { LoginMethods, RegistrationPage, SignupLink, type LoginSession } from "./LoginMethods";
 import { privacyPolicyUrl } from "./privacy-url";
 export type { LoginSession } from "./LoginMethods";
 
@@ -102,12 +102,14 @@ export function AccountControls() {
 }
 
 function isHomeRoute() { return !desktop && ["#home", "#top", "#features", "#platforms", "#start", "#login"].includes(window.location.hash); }
+function isRegisterRoute() { return !desktop && window.location.hash === "#register"; }
 
 export function LoginGate({ children, initialStatus }: { children: ReactNode; initialStatus?: Promise<IdentityStatus | undefined> }) {
   const startup = useRef(initialStatus);
   const [home, setHome] = useState(isHomeRoute);
+  const [registering, setRegistering] = useState(isRegisterRoute);
   useEffect(() => {
-    const navigate = () => setHome(isHomeRoute());
+    const navigate = () => { setHome(isHomeRoute()); setRegistering(isRegisterRoute()); };
     window.addEventListener("hashchange", navigate);
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
@@ -418,7 +420,7 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
   /** Every sign-in method ends here with Core's login result, exactly as the password path always has. */
   async function finish(session: LoginSession) {
     await desktop?.rememberLogin?.(session);
-    if (!desktop) { history.replaceState(null, "", `${location.pathname}${location.search}#workspace`); setHome(false); }
+    if (!desktop) { history.replaceState(null, "", `${location.pathname}${location.search}#workspace`); setHome(false); setRegistering(false); }
     ++generation.current;
     checkInFlight.current = undefined;
     await refresh();
@@ -497,7 +499,8 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
       void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开隐私政策，请稍后重试"));
     }
   }}>隐私政策</a></div>;
-  const card = <section className="login-card"><BrandMark size={56}/><h1>登录 NexBot</h1>{loading ? <><p role="status">正在检查登录状态…</p>{errorLine}<SignupLink setError={setError}/></> : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button>{errorLine}<SignupLink setError={setError}/></> : <LoginMethods passwordOnly={!status?.initialized} error={error} setError={setError} finish={finish}/>}{privacyLink}</section>;
+  if (registering) return <RegistrationPage finish={finish} available={!!status?.initialized} privacyLink={privacyLink}/>;
+  const card = <section className="login-card"><BrandMark size={40}/><h1>登录 NexBot</h1>{loading ? <><p role="status">正在检查登录状态…</p>{errorLine}<SignupLink setError={setError}/></> : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button>{errorLine}<SignupLink setError={setError}/></> : <LoginMethods passwordOnly={!status?.initialized} error={error} setError={setError} finish={finish}/>}{privacyLink}</section>;
   // Browsers get the public homepage; desktop and Android shells keep the bare login screen.
   if (!desktop) return <Suspense fallback={splash}><HomePage login={card}/></Suspense>;
   return <main className="login-screen">{card}</main>;

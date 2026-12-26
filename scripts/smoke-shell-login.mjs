@@ -80,7 +80,6 @@ async function launch() {
 }
 async function showEmailLogin(instance) {
   await until(() => instance.evaluate("!!document.querySelector('body.ready #checking[hidden]')"));
-  await instance.evaluate("document.querySelector('#tabs:not([hidden]) [data-method=password][aria-pressed=false]')?.click()");
   await until(() => instance.evaluate("!!document.querySelector('#connection:not([hidden]) #connect:enabled')?.checkVisibility()"));
   if (await instance.evaluate("document.querySelector('#origin').value") !== core.origin) throw new Error("Login is not targeting the fixture Core");
 }
@@ -96,12 +95,13 @@ try {
     await first.command("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
     await first.command("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
     if (await first.evaluate("/后端|高级/.test(document.body.innerText)||document.querySelector('#origin').type!=='hidden'")) throw new Error("Login still exposes connection settings");
-    if (!await first.evaluate("document.querySelector('h1').textContent==='登录 NexBot'&&document.querySelector('#name').type==='hidden'&&document.querySelector('#signup #register')?.checkVisibility()&&document.querySelector('#signup').textContent==='没有账号？去注册'&&getComputedStyle(document.querySelector('#connect')).backgroundColor==='rgb(53, 105, 232)'")) throw new Error("Shell login does not match the new design");
+    if (!await first.evaluate("document.querySelector('h1').textContent==='登录 NexBot'&&document.querySelector('#name').type==='hidden'&&document.querySelector('#signup #register')?.checkVisibility()&&document.querySelector('#signup').textContent==='没有账号？去注册'&&!document.querySelector('#sms-note')&&document.querySelector('#email').placeholder==='输入邮箱地址'&&document.querySelector('.login-password .login-reveal')?.checkVisibility()&&getComputedStyle(document.querySelector('#connect')).backgroundColor==='rgb(53, 105, 232)'")) throw new Error("Shell login does not match the new design");
     await capture(first, "personal-client-mac", "shell-login.png");
+    if (!await first.evaluate("(()=>{const input=document.querySelector('#password'),btn=document.querySelector('.login-password .login-reveal');input.value='sample';btn.click();const shown=input.type==='text'&&btn.getAttribute('aria-pressed')==='true'&&btn.getAttribute('aria-label')==='隐藏密码';btn.click();const hidden=input.type==='password'&&btn.getAttribute('aria-pressed')==='false'&&btn.getAttribute('aria-label')==='显示密码';input.value='';btn.blur();return shown&&hidden})()")) throw new Error("Shell login password reveal toggle failed");
   }
   if (await first.evaluate("!!document.querySelector('.workspace-brand')||typeof window.nex.configureNode!=='undefined'")) throw new Error("Shell exposes business/device state without login");
   if (!await first.evaluate("window.nex.deviceState().then(s=>s.available===false&&!s.deviceId,()=>true)")) throw new Error("Unauthenticated renderer can inspect device state");
-  await login(first, "wrong"); await until(() => first.evaluate("document.querySelector('#error').textContent.includes('密码')&&document.querySelector('#password').value===''"));
+  await login(first, "wrong"); await until(() => first.evaluate("document.querySelector('#error').textContent.includes('密码')&&document.querySelector('#password').value===''&&document.querySelector('#password').type==='password'"));
   const savedFiles = () => [path.join(profile, "daemon", "session.bin"), path.join(profile, "connection.bin")].filter(existsSync);
   if (savedFiles().length > 0) throw new Error("Failed login was persisted");
   cases.push("mandatory-shell-login", "no-unauthenticated-device-access", "wrong-password-cleared");

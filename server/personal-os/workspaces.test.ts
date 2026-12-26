@@ -341,3 +341,40 @@ it("routes signed GitHub deliveries to the account that created the monitor thro
   expect(child.store.all(sql)).toHaveLength(1);
   expect(f.app.store.all(sql)).toHaveLength(0);
 });
+
+it("routes anonymous registration to primary even with a child workspace cookie and provisions only on later login", async () => {
+  const f = await fixture();
+  f.provider.state.nexbotSessions = true;
+  const other = (await f.login()).data;
+  expect(f.app.workspaces.size).toBe(1);
+
+  const codeResponse = await fetch(f.app.origin + "/api/auth/register/code", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: "nex=" + other.token },
+    body: JSON.stringify({ email: "brandnew@example.test" }),
+  });
+  expect(codeResponse.status).toBe(202);
+  expect(codeResponse.headers.get("set-cookie")).toBeNull();
+  expect(await codeResponse.json()).toEqual({ status: "accepted" });
+
+  const code = f.provider.state.registerCodes.get("brandnew@example.test");
+  expect(code).toMatch(/^[0-9]{6}$/);
+
+  const registerResponse = await fetch(f.app.origin + "/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: "nex=" + other.token },
+    body: JSON.stringify({ email: "brandnew@example.test", displayName: "新账号", code, password: "brand-new-password" }),
+  });
+  expect(registerResponse.status).toBe(201);
+  expect(registerResponse.headers.get("set-cookie")).toBeNull();
+  expect(await registerResponse.json()).toEqual({ status: "registered" });
+  expect(f.provider.state.registerRequests.every((entry) => entry.cookie === undefined && entry.csrf === undefined)).toBe(true);
+  // Registration itself never opens a workspace or auto-signs in.
+  expect(f.app.workspaces.size).toBe(1);
+
+  // Signing in later with the newly registered account provisions its isolated workspace.
+  const signedIn = await f.login("brandnew@example.test", "brand-new-password");
+  expect(signedIn.status).toBe(200);
+  expect(f.app.workspaces.size).toBe(2);
+  expect((await f.api("state", signedIn.data.token)).data.bots).toEqual([]);
+});

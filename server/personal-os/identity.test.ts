@@ -602,3 +602,245 @@ describe("browser and Apple sign-in", () => {
     expect((await request(app, "state", undefined, { Authorization: `Bearer ${sessions[0]!.token}` })).status).toBe(200);
   });
 });
+
+describe("email registration", () => {
+  const postRaw = (
+    app: Awaited<ReturnType<typeof createPersonalApp>>,
+    route: string,
+    data: unknown,
+    headers: Record<string, string> = {},
+  ) => new Promise<{ status: number; body: Record<string, unknown>; setCookie: string[] | undefined }>((resolve, reject) => {
+    const payload = JSON.stringify(data);
+    const target = new URL(app.origin + "/api/" + route);
+    const req = httpRequest(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: target.pathname,
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), ...headers },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          try {
+            resolve({
+              status: res.statusCode ?? 0,
+              body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+              setCookie: res.headers["set-cookie"],
+            });
+          } catch {
+            resolve({ status: res.statusCode ?? 0, body: {}, setCookie: res.headers["set-cookie"] });
+          }
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(payload);
+  });
+
+  it("proxies email registration without forwarding upstream cookies/CSRF, auto-login, or persisting privacy", async () => {
+    const { app, provider, root } = await fixture();
+    expect((await login(app, await bootstrap(app))).status).toBe(200);
+    const sessionsBefore = Number(app.store.get("SELECT COUNT(*) n FROM user_sessions")!.n);
+    const txnsBefore = Number(app.store.get("SELECT COUNT(*) n FROM login_transactions")!.n);
+    const email = "newbie@example.test";
+    const displayName = "新注册用户";
+    const password = " reg password 123 ";
+    const strayHeaders = {
+      Cookie: "nex=forged-token; user_session=forged-upstream",
+      Authorization: "Bearer forged-token",
+      "X-CSRF-Token": "forged-csrf",
+    };
+
+    const sent = await request(app, "auth/register/code", { email: "  Newbie@Example.Test  ", role: "admin", invite: "IGNORED" }, strayHeaders);
+    expect(sent.status).toBe(202);
+    expect(sent.body).toEqual({ status: "accepted" });
+    expect(sent.cookie).toBeUndefined();
+    expect(provider.state.registerRequests.at(-1)).toEqual({
+      route: "/v1/nexbot/register/code",
+      body: { email },
+      cookie: undefined,
+      csrf: undefined,
+      origin: provider.origin,
+    });
+
+    const code = provider.state.registerCodes.get(email);
+    expect(code).toMatch(/^[0-9]{6}$/);
+
+    const registered = await request(
+      app,
+      "auth/register",
+      { email: "  Newbie@Example.Test ", displayName: `  ${displayName}  `, code, password, role: "admin", handle: "admin" },
+      strayHeaders,
+    );
+    expect(registered.status).toBe(201);
+    expect(registered.body).toEqual({ status: "registered" });
+    expect(registered.cookie).toBeUndefined();
+    expect(provider.state.registerRequests.at(-1)).toEqual({
+      route: "/v1/nexbot/register",
+      body: { email, displayName, code, password },
+      cookie: undefined,
+      csrf: undefined,
+      origin: provider.origin,
+    });
+
+    // No auto-login, no local session or login transaction created, and no private input stored on disk.
+    expect(Number(app.store.get("SELECT COUNT(*) n FROM user_sessions")!.n)).toBe(sessionsBefore);
+    expect(Number(app.store.get("SELECT COUNT(*) n FROM login_transactions")!.n)).toBe(txnsBefore);
+    expect((await request(app, "auth/status")).body).toMatchObject({ authenticated: false });
+    for (const file of ["core.db", "core.db-wal"]) {
+      try {
+        const bytes = readFileSync(path.join(root, file));
+        for (const secret of [email, displayName, code!, password]) {
+          expect(bytes.includes(Buffer.from(secret))).toBe(false);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+
+    // Requesting a code for an already-registered email still returns 202 without enumerating accounts.
+    const existingCode = await request(app, "auth/register/code", { email: "owner@example.test" });
+    expect(existingCode.status).toBe(202);
+    expect(existingCode.body).toEqual({ status: "accepted" });
+    expect(provider.state.registerCodes.has("owner@example.test")).toBe(false);
+  });
+
+  it("maps legacy invite errors to 409 invite_required and distinguishes already-registered email and upstream errors", async () => {
+    const { app, provider } = await fixture({ trustProxy: true });
+    expect((await login(app, await bootstrap(app))).status).toBe(200);
+    const payload = { email: "fresh@example.test", displayName: "用户", code: "123456", password: "valid-password" };
+
+    for (const legacy of [
+      { status: 403, error: "invalid_invite" },
+      { status: 503, error: "registration_unavailable" },
+    ]) {
+      provider.state.registerError = legacy;
+      const codeRes = await request(app, "auth/register/code", { email: payload.email }, { "X-Forwarded-For": "10.0.10.1" });
+      expect(codeRes.status).toBe(409);
+      expect(codeRes.body).toEqual({ error: "请前往用户中心使用邀请码注册", code: "invite_required" });
+
+      const regRes = await request(app, "auth/register", payload, { "X-Forwarded-For": "10.0.10.1" });
+      expect(regRes.status).toBe(409);
+      expect(regRes.body).toEqual({ error: "请前往用户中心使用邀请码注册", code: "invite_required" });
+    }
+
+    provider.state.registerError = { status: 409, error: "conflict" };
+    const conflict = await request(app, "auth/register", payload, { "X-Forwarded-For": "10.0.10.2" });
+    expect(conflict.status).toBe(409);
+    expect(conflict.body).toEqual({ error: "该邮箱已注册，请直接登录" });
+
+    provider.state.registerError = undefined;
+    const wrongCode = await request(app, "auth/register", payload, { "X-Forwarded-For": "10.0.10.2" });
+    expect(wrongCode.status).toBe(401);
+    expect(wrongCode.body).toEqual({ error: "邮箱验证码错误或已过期" });
+
+    provider.state.registerError = { status: 503, error: "email_unavailable" };
+    const mailDown = await request(app, "auth/register/code", { email: payload.email }, { "X-Forwarded-For": "10.0.10.2" });
+    expect(mailDown.status).toBe(503);
+    expect(mailDown.body).toEqual({ error: "邮件暂时无法发送，请稍后重试", code: "identity_unavailable" });
+
+    provider.state.registerError = { status: 429, error: "rate_limited" };
+    expect((await request(app, "auth/register/code", { email: payload.email }, { "X-Forwarded-For": "10.0.10.3" })).status).toBe(429);
+    expect((await request(app, "auth/register", payload, { "X-Forwarded-For": "10.0.10.3" })).status).toBe(429);
+
+    provider.state.registerError = undefined;
+    provider.state.nexbotSessions = false;
+    const oldUpstream = await request(app, "auth/register/code", { email: payload.email }, { "X-Forwarded-For": "10.0.10.3" });
+    expect(oldUpstream.status).toBe(503);
+    expect(oldUpstream.body).toEqual({ error: "邮箱注册暂未开放", code: "identity_unavailable" });
+  });
+
+  it("validates registration inputs locally before contacting the user center", async () => {
+    const { app, provider } = await fixture({ trustProxy: true });
+    expect((await login(app, await bootstrap(app))).status).toBe(200);
+    const ip = (n: number) => ({ "X-Forwarded-For": `10.0.20.${n}` });
+    const base = { email: "valid@example.test", displayName: "合法昵称", code: "123456", password: "valid-password" };
+
+    for (const email of ["", "not-an-email", "a\nb@example.test", `${"a".repeat(250)}@b.com`]) {
+      expect((await request(app, "auth/register/code", { email }, ip(1))).status).toBe(400);
+      expect((await request(app, "auth/register", { ...base, email }, ip(2))).status).toBe(400);
+    }
+    for (const displayName of ["", "   ", "bad\nname", "名".repeat(81)]) {
+      expect((await request(app, "auth/register", { ...base, displayName }, ip(3))).status).toBe(400);
+    }
+    for (const code of ["", "12345", "1234567", "12345a"]) {
+      expect((await request(app, "auth/register", { ...base, code }, ip(4))).status).toBe(400);
+    }
+    for (const password of ["short7", "密".repeat(43)]) {
+      expect((await request(app, "auth/register", { ...base, password }, ip(5))).status).toBe(400);
+    }
+    expect(provider.state.registerCodeCount).toBe(0);
+    expect(provider.state.registerCount).toBe(0);
+  });
+
+  it("enforces auth/start policy, origin, HTTPS, IP attestation, rate limits, and refuses unconfigured or uninitialized Cores", async () => {
+    // 1. Unconfigured Core (identity disabled) never opens registration routes.
+    const unconfiguredRoot = mkdtempSync(path.join(os.tmpdir(), "nex-login-fixture-"));
+    const unconfigured = await createPersonalApp({ dir: unconfiguredRoot, key: randomBytes(32), token: "synthetic-bootstrap", memoryRuntime: false, identity: false });
+    try {
+      expect((await request(unconfigured, "auth/register/code", { email: "newbie@example.test" })).status).toBe(401);
+      expect((await request(unconfigured, "auth/register", { email: "newbie@example.test", displayName: "新用户", code: "123456", password: "valid-password" })).status).toBe(401);
+    } finally {
+      await unconfigured.close();
+      rmSync(unconfiguredRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+
+    // 2. Uninitialized Core (owner not linked yet) refuses registration without calling upstream.
+    const unlinked = await fixture();
+    const boot = await bootstrap(unlinked.app);
+    expect((await request(unlinked.app, "auth/register/code", { email: "newbie@example.test" })).status).toBe(409);
+    expect((await request(unlinked.app, "auth/register/code", { email: "newbie@example.test" }, boot)).status).toBe(409);
+    expect((await request(unlinked.app, "auth/register", { email: "newbie@example.test", displayName: "新用户", code: "123456", password: "valid-password" }, boot)).status).toBe(409);
+    expect(unlinked.provider.state.registerCodeCount).toBe(0);
+    expect(unlinked.provider.state.registerCount).toBe(0);
+
+    // 3. Cross-origin, cross-site, non-JSON, remote HTTP 426, and rate limiting.
+    const trusted = await fixture({ trustProxy: true });
+    expect((await login(trusted.app, await bootstrap(trusted.app))).status).toBe(200);
+    expect((await request(trusted.app, "auth/register/code", { email: "a@example.test" }, { Origin: "https://evil.example" })).status).toBe(403);
+    expect((await request(trusted.app, "auth/register", { email: "a@example.test", displayName: "A", code: "123456", password: "valid-password" }, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
+    const plain = await fetch(trusted.app.origin + "/api/auth/register/code", { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ email: "a@example.test" }) });
+    expect(plain.status).toBe(403);
+    expect((await request(trusted.app, "auth/register/code", { email: "a@example.test" }, { "X-Forwarded-For": "203.0.113.9" })).status).toBe(426);
+    expect((await request(trusted.app, "auth/register", { email: "a@example.test", displayName: "A", code: "123456", password: "valid-password" }, { "X-Forwarded-For": "203.0.113.9" })).status).toBe(426);
+    expect(trusted.provider.state.registerCodeCount).toBe(0);
+    expect(trusted.provider.state.registerCount).toBe(0);
+
+    for (let attempt = 0; attempt < 20; attempt++) {
+      expect((await request(trusted.app, "auth/register/code", { email: "a@example.test" }, { "X-Forwarded-For": "10.0.30.1" })).status).toBe(202);
+    }
+    expect((await request(trusted.app, "auth/register/code", { email: "a@example.test" }, { "X-Forwarded-For": "10.0.30.1" })).status).toBe(429);
+    expect((await request(trusted.app, "auth/register/code", { email: "a@example.test" }, { "X-Forwarded-For": "10.0.30.2" })).status).toBe(202);
+
+    // 4. Configured IP attestation vouches for valid forwarded client IPs and never attests loopback/empty proxy headers.
+    const secret = randomBytes(32);
+    const pub = await fixture({ publicOrigin: "https://bot.example.test", trustProxy: true, userServiceSecret: secret });
+    pub.provider.state.coreSecret = secret;
+    expect((await login(pub.app, await bootstrap(pub.app))).status).toBe(200);
+    pub.provider.state.attestations.length = 0;
+
+    const loopbackHeader = await postRaw(pub.app, "auth/register/code", { email: "attested@example.test" }, { Host: "bot.example.test", "X-Forwarded-For": "127.0.0.1" });
+    expect(loopbackHeader.status).toBe(202);
+    expect(pub.provider.state.attestations).toEqual([]);
+
+    const codeReq = await postRaw(pub.app, "auth/register/code", { email: "attested@example.test" }, { Host: "bot.example.test", "X-Forwarded-For": "203.0.113.42" });
+    expect(codeReq.status).toBe(202);
+    expect(codeReq.setCookie).toBeUndefined();
+    expect(pub.provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/register/code", ip: "203.0.113.42" });
+
+    const code = pub.provider.state.registerCodes.get("attested@example.test");
+    const regReq = await postRaw(
+      pub.app,
+      "auth/register",
+      { email: "attested@example.test", displayName: "验证用户", code, password: "valid-password" },
+      { Host: "bot.example.test", "X-Forwarded-For": "203.0.113.42" },
+    );
+    expect(regReq.status).toBe(201);
+    expect(regReq.body).toEqual({ status: "registered" });
+    expect(regReq.setCookie).toBeUndefined();
+    expect(pub.provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/register", ip: "203.0.113.42" });
+  });
+});

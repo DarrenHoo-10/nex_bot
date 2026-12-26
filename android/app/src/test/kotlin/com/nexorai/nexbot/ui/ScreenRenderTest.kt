@@ -3,7 +3,18 @@ package com.nexorai.nexbot.ui
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.nexorai.nexbot.core.ApprovalRow
@@ -20,6 +31,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
@@ -145,23 +157,118 @@ class ScreenRenderTest {
     }
 
     @Test
-    fun `renders the phone login with browser sign-in`() {
+    fun `defaults to email on the left, toggles password visibility, and switches to phone login`() {
+        val opened = mutableListOf<String>()
+        val handler = object : UriHandler {
+            override fun openUri(uri: String) {
+                opened.add(uri)
+            }
+        }
+        compose.setContent {
+            CompositionLocalProvider(LocalUriHandler provides handler) {
+                NexTheme {
+                    ConnectScreen(
+                        Repository.UiState(
+                            phase = Repository.Phase.Login,
+                            loginMethods = listOf("sms", "password", "browser:google", "browser:apple", "apple"),
+                            loginMethodsFor = DefaultOrigin,
+                        ),
+                        onLogin = { _, _, _ -> },
+                    )
+                }
+            }
+        }
+        val emailTab = hasText("邮箱").and(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
+        val phoneTab = hasText("手机号").and(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
+        compose.onNode(emailTab).assertIsSelected()
+        compose.onNodeWithText("输入邮箱地址").assertExists()
+        compose.onNodeWithContentDescription("显示密码").assertExists().performClick()
+        compose.onNodeWithContentDescription("隐藏密码").assertExists()
+        compose.onNodeWithText("使用 Google 继续").assertExists()
+        compose.onNodeWithText("使用 Apple 继续").assertExists()
+        compose.onNodeWithText("去注册").assertExists().performClick()
+        compose.onNodeWithText("隐私政策").assertExists().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(RegisterUrl, "$DefaultOrigin/privacy.html"), opened)
+        }
+        save("connect-email")
+
+        compose.onNode(phoneTab).performClick()
+        compose.onNode(phoneTab).assertIsSelected()
+        compose.onNodeWithText("+86").assertExists()
+        compose.onNodeWithText("短信验证码").assertExists()
+        compose.onNodeWithText("获取验证码").assertExists()
+        compose.onAllNodesWithText("已有邮箱账号？用邮箱登录").assertCountEquals(0)
+        compose.onNodeWithText("去注册").assertExists()
+        save("connect-phone")
+
+        compose.onNode(emailTab).performClick()
+        compose.onNode(emailTab).assertIsSelected()
+        compose.onNodeWithContentDescription("显示密码").assertExists()
+    }
+
+    @Test
+    fun `degrades cleanly when Core offers only SMS or only browser sign-in`() {
         compose.setContent {
             NexTheme {
                 ConnectScreen(
                     Repository.UiState(
                         phase = Repository.Phase.Login,
-                        loginMethods = listOf("password", "sms", "browser:google", "browser:apple", "apple"),
+                        loginMethods = listOf("sms"),
                         loginMethodsFor = DefaultOrigin,
                     ),
                     onLogin = { _, _, _ -> },
                 )
             }
         }
+        compose.onNodeWithText("+86").assertExists()
         compose.onNodeWithText("获取验证码").assertExists()
-        compose.onNodeWithText("使用 Google 账号登录").assertExists()
-        compose.onNodeWithText("通过 Apple 登录").assertExists()
-        save("connect-phone")
+        compose.onAllNodesWithText("邮箱").assertCountEquals(0)
+        compose.onAllNodesWithText("使用 Google 继续").assertCountEquals(0)
+    }
+
+    @Test
+    fun `browser-only methods hide tabs, forms, and divider`() {
+        compose.setContent {
+            NexTheme {
+                ConnectScreen(
+                    Repository.UiState(
+                        phase = Repository.Phase.Login,
+                        loginMethods = listOf("browser:google"),
+                        loginMethodsFor = DefaultOrigin,
+                    ),
+                    onLogin = { _, _, _ -> },
+                )
+            }
+        }
+        compose.onNodeWithText("使用 Google 继续").assertExists()
+        compose.onAllNodesWithText("使用 Apple 继续").assertCountEquals(0)
+        compose.onAllNodesWithText("或").assertCountEquals(0)
+        compose.onAllNodesWithText("邮箱").assertCountEquals(0)
+        compose.onAllNodesWithText("手机号").assertCountEquals(0)
+        compose.onNodeWithText("去注册").assertExists()
+    }
+
+    @Test
+    fun `saved phone keeps email first and strips duplicate +86 when switching to phone`() {
+        compose.setContent {
+            NexTheme {
+                ConnectScreen(
+                    Repository.UiState(
+                        phase = Repository.Phase.Login,
+                        connection = StoredConnection(origin = DefaultOrigin, account = "+86 13800000000"),
+                        loginMethods = listOf("password", "sms"),
+                        loginMethodsFor = DefaultOrigin,
+                    ),
+                    onLogin = { _, _, _ -> },
+                )
+            }
+        }
+        compose.onNode(hasText("邮箱").and(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))).assertIsSelected()
+        compose.onNodeWithText("手机号").performClick()
+        compose.onNodeWithText("+86").assertExists()
+        compose.onNodeWithText("13800000000").assertExists()
+        compose.onNodeWithText("获取验证码").assertExists()
     }
 
     @Test

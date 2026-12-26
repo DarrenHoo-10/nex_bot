@@ -217,6 +217,56 @@ final class AuthTests: XCTestCase {
         XCTAssertFalse(LoginMethods(["sms"]).password)
     }
 
+    func testLoginModeDefaultsToEmailAndDegradesToAvailableCapabilities() {
+        for flow in [LoginMethods.AppleFlow.native, .browser] {
+            let all = LoginMethods(["sms", "password", "browser:google", "browser:apple", "apple"], appleFlow: flow)
+            XCTAssertEqual(all.formModes, [.password, .phone], "email is left/default and phone is right")
+            XCTAssertTrue(all.hasPrimaryForm)
+            XCTAssertTrue(all.hasExternalSignIn)
+            XCTAssertEqual(LoginMode.current(nil, all), .password)
+            XCTAssertEqual(LoginMode.current(.password, all), .password)
+            XCTAssertEqual(LoginMode.current(.phone, all), .phone)
+        }
+
+        let passwordOnly = LoginMethods(["password"])
+        XCTAssertEqual(passwordOnly.formModes, [.password])
+        XCTAssertTrue(passwordOnly.hasPrimaryForm)
+        XCTAssertFalse(passwordOnly.hasExternalSignIn)
+        XCTAssertEqual(LoginMode.current(nil, passwordOnly), .password)
+        XCTAssertEqual(LoginMode.current(.phone, passwordOnly), .password)
+
+        let smsOnly = LoginMethods(["sms"])
+        XCTAssertEqual(smsOnly.formModes, [.phone])
+        XCTAssertTrue(smsOnly.hasPrimaryForm)
+        XCTAssertFalse(smsOnly.hasExternalSignIn)
+        XCTAssertEqual(LoginMode.current(nil, smsOnly), .phone)
+        XCTAssertEqual(LoginMode.current(.password, smsOnly), .phone)
+
+        let googleOnly = LoginMethods(["browser:google"])
+        XCTAssertEqual(googleOnly.formModes, [])
+        XCTAssertFalse(googleOnly.hasPrimaryForm)
+        XCTAssertTrue(googleOnly.hasExternalSignIn)
+        XCTAssertNil(LoginMode.current(nil, googleOnly))
+        XCTAssertNil(LoginMode.current(.password, googleOnly))
+        XCTAssertNil(LoginMode.current(.phone, googleOnly))
+
+        let nativeAppleOnly = LoginMethods(["apple"], appleFlow: .native)
+        XCTAssertFalse(nativeAppleOnly.hasPrimaryForm)
+        XCTAssertTrue(nativeAppleOnly.hasExternalSignIn)
+        XCTAssertNil(LoginMode.current(nil, nativeAppleOnly))
+
+        let browserAppleOnly = LoginMethods(["browser:apple"], appleFlow: .browser)
+        XCTAssertFalse(browserAppleOnly.hasPrimaryForm)
+        XCTAssertTrue(browserAppleOnly.hasExternalSignIn)
+        XCTAssertNil(LoginMode.current(nil, browserAppleOnly))
+
+        let unsupportedOnly = LoginMethods(["one-time-code"])
+        XCTAssertEqual(unsupportedOnly.formModes, [.password])
+        XCTAssertEqual(LoginMode.current(nil, unsupportedOnly), .password)
+
+        XCTAssertEqual(CoreOrigin.registerURL.absoluteString, "https://bot.nexorai.com.cn/#register")
+    }
+
     func testAppleThroughTheBrowserNeedsBrowserApple() async throws {
         let core = methodsCore()
         let login = try await service(core).0.startBrowser(origin: core.origin.string, name: "Mac", provider: "apple")

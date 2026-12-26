@@ -452,7 +452,7 @@ try {
   await textButton("退出登录", "document.querySelector('.account-logout-modal')");
   await until(() => evaluate("!!document.querySelector('.login-form')")); await screenshot("login-light");
   if (!await evaluate("document.querySelector('.login-card h1').textContent==='登录 NexBot'&&document.querySelector('.login-signup').textContent==='没有账号？去注册'&&!/PERSONAL AI OS|连接你的 Agent/.test(document.querySelector('.login-card').innerText)")) throw new Error("Login copy is not simplified");
-  if (!await evaluate("document.querySelector('.login-signup a').href==='https://user.nexorai.com.cn/register/nexbot'")) throw new Error("Registration link is missing");
+  if (!await evaluate("document.querySelector('.login-signup a').hash==='#register'")) throw new Error("Registration link is missing");
   cases.push("styled-logout-confirm-cancel-and-confirm", "simplified-login-registration-link");
   if (exceptions.length) throw new Error("Renderer exceptions: " + exceptions.join(","));
   await command("Emulation.setDeviceMetricsOverride", { width: 1200, height: 1160, deviceScaleFactor: 1, mobile: false });
