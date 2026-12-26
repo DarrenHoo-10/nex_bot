@@ -280,6 +280,11 @@ impl MemoryPorts<PgRead, PgWrite> for Inbox {
                 assert!(w.input[0]["id"].is_string());
                 return Ok(());
             }
+            if w.kind == "episode" {
+                assert_eq!(w.input.as_array().unwrap().len(), 1);
+                assert_eq!(w.input[0]["id"], "msg");
+                return Ok(());
+            }
             assert_eq!(w.kind, "retain");
             assert_eq!(w.input[0]["id"], "msg");
             Ok(())
@@ -1118,6 +1123,49 @@ async fn fallback_failure_settles_original_and_owner_can_close_accepted() {
 }
 
 #[tokio::test]
+async fn sensitive_pages_advance_only_their_own_cursor_and_never_leave_the_store() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"DELETE FROM app.assistant_topic_evidence; DELETE FROM app.assistant_topics; DELETE FROM app.assistant_memories;
+           INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1);
+           UPDATE app.message SET seq=130,created_ms=130 WHERE id='msg';
+           INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms)
+           SELECT app.current_wid(),'secret'||i,'a','fixture',i,'chat','user','message','hidden'||i,'password=sample-only',i FROM generate_series(1,129) i;
+           INSERT INTO app.assistant_memory_imports(wid,id,bot_id,from_seq,to_seq) VALUES(app.current_wid(),'import','a',1,130);
+           INSERT INTO app.conversation_topic_marks(wid,conversation_id,input_seq,created_at) VALUES(app.current_wid(),'chat',130,1)").await;
+        for import in [true,false] {
+            for n in 1..=6 {
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+                let progress:(i64,i64,i64)=sqlx::query_as("SELECT cursor_seq,coalesce((SELECT from_seq FROM app.assistant_memory_imports),0),(SELECT count(*) FROM app.memory_work) FROM app.assistant_memory_settings WHERE bot_id='a'").fetch_one(tx.connection()).await.unwrap();
+                assert_eq!(progress,if import{(0,n*20+1,0)}else{(n*20,0,0)});
+                tx.commit().await.unwrap();
+            }
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+            let id:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE kind='retain' AND source_ids=ARRAY['msg']").fetch_one(tx.connection()).await.unwrap();
+            assert!(tx.memory_complete("fixture",&id,&json!({"items":[]}),&Inbox).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+        let scanned:i64=sqlx::query_scalar("SELECT scan_seq FROM app.conversation_topic_marks").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(scanned,128);
+        tx.commit().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+        let id:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE kind='episode' AND source_ids=ARRAY['msg']").fetch_one(tx.connection()).await.unwrap();
+        assert!(tx.memory_complete("fixture",&id,&json!({"title":"概况","summary":"安全内容"}),&Inbox).await.unwrap());
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.conversation_topic_marks").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(count,0);
+        tx.commit().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
 async fn resumes_utf16_offset_in_import_and_regular_extraction() {
     isolated(|db|async move{
         let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
@@ -1127,7 +1175,7 @@ async fn resumes_utf16_offset_in_import_and_regular_extraction() {
          INSERT INTO app.assistant_memory_imports(wid,id,bot_id,from_seq,to_seq,\"offset\") VALUES(app.current_wid(),'import','a',2,1,3)").await;
         for (import,offset,expected) in [(true,3,8003),(true,8003,0),(false,3,8003),(false,8003,0)]{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            let parts=tx.retain_sources("a",1,1,offset,import,&[]).await.unwrap();
+            let (parts,_)=tx.retain_sources("a",1,1,offset,import,&[]).await.unwrap();
             assert!(string(&parts[0],"content").starts_with("乙"));
             assert_eq!(parts[0]["nextOffset"],expected);
             assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
