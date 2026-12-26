@@ -239,7 +239,6 @@ async fn connection(r: Run) -> Result<Option<Instant>> {
         recover(&r).await?;
         return Ok(Some(Instant::now()));
     }
-    let mut tx = store.write(&r.context, &r.fence).await?;
     let wid = r.context.wid();
     let abandoned: Vec<_> = ORPHANS
         .lock()
@@ -250,15 +249,27 @@ async fn connection(r: Run) -> Result<Option<Instant>> {
         .collect();
     if !abandoned.is_empty() {
         for (_, _, g) in &abandoned {
-            tx.feishu_disconnect(app, *g).await?;
+            store
+                .register_result(
+                    &r.context,
+                    &r.fence,
+                    &SocketClosed {
+                        app,
+                        generation: *g,
+                    },
+                )
+                .await?;
         }
-        tx.commit().await?;
         ORPHANS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k| !abandoned.contains(k));
         return Ok(Some(Instant::now()));
     }
+    if r.stop.is_cancelled() {
+        return Ok(None);
+    }
+    let mut tx = store.write(&r.context, &r.fence).await?;
     let creds = tx.channel_credentials(app, &cfg.cipher).await?;
     let generation = Uuid::new_v4();
     tx.claim_feishu_socket(app, generation).await?;
