@@ -10,7 +10,7 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
-    domains::approvals::Auto,
+    domains::approvals::{Auto, ReviewResult},
     postgres::{PgRead, PgWrite},
 };
 use core_wire::public::LegacyResponse;
@@ -139,7 +139,7 @@ pub const JOBS: &[jobs::Job] = &[
         name: REVIEW,
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| Box::pin(run_reviews(run)),
     },
 ];
@@ -164,7 +164,19 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
         let process = |attempt| async {
             let attempt = attempt;
             let mut tx = store.write(&run.context, &run.fence).await?;
-            let job = tx.start_review(auto, &attempt).await?;
+            let job = match tx.start_review(auto, &attempt).await {
+                Ok(job) => job,
+                Err(e @ core_domain::CoreError::StaleFence) => return Err(e),
+                Err(e) => {
+                    drop(tx);
+                    let mut release = store.write(&run.context, &run.fence).await?;
+                    release
+                        .abandon_review_claim(&attempt, matches!(e, core_domain::CoreError::Busy))
+                        .await?;
+                    release.commit().await?;
+                    return Err(e);
+                }
+            };
             tx.commit().await?;
             if let Some(job) = job {
                 let response =
@@ -172,19 +184,25 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
                         .await
                         .ok()
                         .and_then(Result::ok);
-                let mut tx = store.write(&run.context, &run.fence).await?;
-                if let Err(error) = tx
-                    .complete_review(auto, &attempt, &job, response.as_ref())
-                    .await
-                {
-                    if matches!(error, core_domain::CoreError::StaleFence) {
-                        return Err(error);
+                let prepared = match store.read(&run.context).await {
+                    Ok(mut snapshot) => snapshot.prepare_vault_masks(auto.key).await.ok(),
+                    Err(core_domain::CoreError::StaleFence) => {
+                        return Err(core_domain::CoreError::StaleFence);
                     }
-                    drop(tx);
-                    tx = store.write(&run.context, &run.fence).await?;
-                    tx.release_unconfirmed_review(auto, &attempt, &job).await?;
-                }
-                tx.commit().await?;
+                    Err(_) => None,
+                };
+                let record = ReviewResult {
+                    auto,
+                    attempt: &attempt,
+                    job: &job,
+                    response: response.as_ref(),
+                    prepared: prepared.as_ref(),
+                };
+                // An exhausted registration leaves the original in-flight record
+                // for recover_reviews. Never call the model to obtain a replay.
+                store
+                    .register_result(&run.context, &run.fence, &record)
+                    .await?;
             }
             Ok::<(), core_domain::CoreError>(())
         };

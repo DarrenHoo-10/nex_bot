@@ -1,5 +1,33 @@
 use super::*;
 use monitor::{Event, accepted};
+pub(super) const CLEANUP:[(&str,i64);3]=[
+    ("DELETE FROM app.personal_connector_deliveries WHERE wid=$1 AND ctid = ANY(ARRAY
+        (SELECT ctid FROM app.personal_connector_deliveries WHERE wid=$1 AND delivered_at<$2 ORDER BY delivered_at LIMIT 500 FOR UPDATE SKIP LOCKED))",604800000),
+    ("DELETE FROM app.connector_matches WHERE wid=$1 AND ctid = ANY(ARRAY
+        (SELECT ctid FROM app.connector_matches WHERE wid=$1 AND seen_at<$2 ORDER BY seen_at LIMIT 500 FOR UPDATE SKIP LOCKED))",604800000),
+    ("DELETE FROM app.connector_work WHERE wid=$1 AND ctid = ANY(ARRAY
+        (SELECT ctid FROM app.connector_work WHERE wid=$1 AND result IS NOT NULL AND (result->>'unknown') IS DISTINCT FROM 'true'
+        AND created_at<$2 ORDER BY created_at LIMIT 500 FOR UPDATE SKIP LOCKED))",3600000),
+];
+#[derive(Debug, PartialEq)]
+pub enum HookAnswer {
+    Reply(monitor::HookResult),
+    Identify(String),
+}
+impl PgRead {
+    pub async fn connector_monitors(&mut self, svc: &Services<'_>) -> Result<Value> {
+        let session = subject(self)?;
+        if !svc.port.check_session(self, &session.0, session.1).await? {
+            return Err(CoreError::Unauthorized);
+        }
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM
+            (SELECT id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,ignore_branches_json,delivery,enabled,interval_seconds,
+            secret_enc IS NOT NULL AS has_secret,last_run_at,last_error,version,created_at,legacy_seq
+            FROM app.personal_connector_monitors WHERE wid=$1) m ORDER BY created_at,legacy_seq")
+            .bind(self.context().wid()).fetch_all(self.connection()).await.map_err(db_error)?;
+        Ok(json!({"monitors":rows.iter().map(monitor::view).collect::<Vec<_>>()}))
+    }
+}
 impl PgWrite {
     async fn monitor_row(&mut self, id: &str) -> Result<Value> {
         sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m WHERE m.wid=$1 AND id=$2 FOR UPDATE")
@@ -17,10 +45,6 @@ impl PgWrite {
         if !svc.port.session(self, &session.0, session.1).await? {
             return Err(CoreError::Unauthorized);
         }
-        if action == "list" {
-            let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m WHERE wid=$1 ORDER BY created_at,legacy_seq").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
-            return Ok(json!({"monitors":rows.iter().map(monitor::view).collect::<Vec<_>>()}));
-        }
         let prev = if action == "save" && (v["id"].is_null() || v["id"] == "") {
             Value::Null
         } else {
@@ -32,6 +56,7 @@ impl PgWrite {
         let mid = prev["id"].as_str().map_or_else(id, str::to_owned);
         match action {
             "delete" => {
+                self.close_unknown_work(svc, &mid, Some("scan")).await?;
                 svc.port
                     .route(self, RouteChange::Monitor(&mid, false))
                     .await?;
@@ -188,7 +213,7 @@ impl PgWrite {
         if let Some(identity)=&e.shared&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.connector_matches WHERE wid=$1 AND monitor_id=$2 AND identity=$3 AND fingerprint=$4 AND paired)")
             .bind(wid).bind(mid).bind(identity).bind(&e.fingerprint).fetch_one(self.connection()).await.map_err(db_error)?{return Ok(())}
         if !self
-            .record_delivery(mid, &e.fingerprint, e.kind, &summary, now)
+            .record_delivery(mid, &e.fingerprint, &e.kind, &summary, now)
             .await?
         {
             return Ok(());
@@ -202,7 +227,7 @@ impl PgWrite {
             if paired {
                 sqlx::query("INSERT INTO app.connector_matches(wid,monitor_id,identity,fingerprint,via_hook,seen_at,paired) VALUES($1,$2,$3,$4,$5,$6,true)
                 ON CONFLICT(wid,monitor_id,identity,fingerprint) DO UPDATE SET seen_at=$6,paired=true").bind(wid).bind(mid).bind(identity).bind(&e.fingerprint).bind(hook).bind(now).execute(self.connection()).await.map_err(db_error)?;
-                sqlx::query("DELETE FROM app.personal_connector_deliveries WHERE wid=$1 AND monitor_id=$2 AND fingerprint=$3").bind(wid).bind(mid).bind(&e.fingerprint).execute(self.connection()).await.map_err(db_error)?;
+                // Keep both old-format fingerprints for a rollback to the legacy sender.
                 return Ok(());
             }
             sqlx::query("INSERT INTO app.connector_matches(wid,monitor_id,identity,fingerprint,via_hook,seen_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(wid,monitor_id,identity,fingerprint) DO UPDATE SET paired=false,seen_at=$6,via_hook=$5")
@@ -238,33 +263,30 @@ impl<M: Send> crate::postgres::PgTx<M> {
     }
 }
 impl PgWrite {
-    pub async fn github_hook(
-        &mut self,
-        svc: &Services<'_>,
-        h: &Hook<'_>,
-    ) -> Result<monitor::HookResult> {
+    pub async fn github_hook(&mut self, svc: &Services<'_>, h: &Hook<'_>) -> Result<HookAnswer> {
+        use HookAnswer::{Identify, Reply};
         let now = self.connector_lock().await?;
         let mid = h.monitor;
         if !self.known_hook(mid).await? {
-            return Ok(Err("unknown monitor"));
+            return Ok(Reply(Err("unknown monitor")));
         }
         let row = self.monitor_row(mid).await?;
         let m = monitor::view(&row);
         let p = match monitor::payload(h, svc.key.decrypt(get(&row, "secret_enc")?)?.as_bytes()) {
             Ok(p) => p,
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => return Ok(Reply(Err(reason))),
         };
         let repo = clipped(&p["repository"]["full_name"], 250);
         if !monitor::watched(&m, &repo) {
-            return Ok(Ok(accepted("repo not watched")));
+            return Ok(Reply(Ok(accepted("repo not watched"))));
         }
         let fingerprint = format!(
             "webhook:{}",
-            sha(if h.delivery.is_empty() {
-                std::str::from_utf8(h.raw).unwrap_or_default()
+            if h.delivery.is_empty() {
+                sha(&String::from_utf8_lossy(h.raw))
             } else {
-                h.delivery
-            })
+                sha(h.delivery)
+            }
         );
         let kind = format!("webhook.{}", prefix(h.event, 64));
         let summary = json!({"repo":repo,"deliveryId":prefix(h.delivery,100),"hookId":h.hook,"outcome":if h.event=="ping"{"received"}else{"processed"}});
@@ -273,80 +295,233 @@ impl PgWrite {
             let state = decode(&row, "state_json");
             let login = c["account"]
                 .as_str()
-                .or_else(|| state["accountLogin"].as_str())
+                .filter(|_| !c["checked_at"].is_null())
+                .or_else(|| {
+                    state["accountLogin"]
+                        .as_str()
+                        .filter(|_| state["accountStamp"] == stamp(&c))
+                })
                 .unwrap_or("");
+            if login.is_empty()
+                && matches!(
+                    (h.event, p["action"].as_str()),
+                    ("issue_comment", Some("created")) | ("pull_request", Some("review_requested"))
+                )
+            {
+                // A fresh PAT may not have been tested or scanned yet. Only
+                // signed, watched events can request this bounded /user lookup.
+                let prior:Option<String>=sqlx::query_scalar("SELECT id FROM app.connector_work
+                    WHERE wid=$1 AND operation='identify' AND result IS NULL AND monitor_id=$2 AND target=$3 AND stamp=$4 AND version=$5 LIMIT 1")
+                    .bind(self.context().wid()).bind(mid).bind(get(&c,"id")?).bind(stamp(&c)).bind(num(&c,"version")?).fetch_optional(self.connection()).await.map_err(db_error)?;
+                let ticket = match prior {
+                    Some(id) => id,
+                    None => {
+                        self.queue_connector(
+                            svc,
+                            work::Intent::connector("identify", &c, &json!({"monitorId":mid}))?,
+                            now,
+                        )
+                        .await?
+                    }
+                };
+                return Ok(Identify(ticket));
+            }
             let e = match monitor::webhook(&m, h, &p, &repo, login) {
                 Ok(e) => e,
-                Err(reason) => return Ok(Ok(accepted(reason))),
+                Err(reason) => return Ok(Reply(Ok(accepted(reason)))),
             };
             if !self
                 .record_delivery(mid, &fingerprint, &kind, &summary.to_string(), now)
                 .await?
             {
-                return Ok(Ok(accepted("")));
+                return Ok(Reply(Ok(accepted(""))));
             }
             self.deliver_monitor(svc, &m, e, true, now).await?;
         } else {
             self.record_delivery(mid, &fingerprint, &kind, &summary.to_string(), now)
                 .await?;
         }
-        Ok(Ok(accepted("")))
+        Ok(Reply(Ok(accepted(""))))
     }
-    pub async fn connector_tick(&mut self, svc: &Services<'_>) -> Result<()> {
+    pub async fn connector_tick(&mut self, svc: &Services<'_>) -> Result<bool> {
         job(self)?;
         let now = self.connector_lock().await?;
         let wid = self.context().wid();
         self.recover_effects().await?;
-        self.expire_connectors(svc, now).await?;
-        for sql in [
-            "DELETE FROM app.personal_connector_deliveries WHERE wid=$1 AND delivered_at<$2",
-            "DELETE FROM app.connector_matches WHERE wid=$1 AND seen_at<$2",
-        ] {
-            sqlx::query(sql)
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut more = self.expire_connectors(svc, now).await?;
+        more |= self.admit_scans(svc, now).await?;
+        for (sql, age) in CLEANUP {
+            if self.batch_full() {
+                return Ok(true);
+            }
+            self.begin_item().await?;
+            let removed = sqlx::query(sql)
                 .bind(wid)
-                .bind(now - 604800000)
+                .bind(now - age)
+                .execute(self.connection())
+                .await
+                .map_err(db_error);
+            if let crate::domains::routines::WorkflowItem::Done(done) =
+                self.finish_maintenance(removed).await?
+            {
+                more |= done.rows_affected() == 500;
+            }
+        }
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut page = self.workflow_page("connectors.monitors").await?;
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m JOIN app.personal_connectors c ON (c.wid,c.id)=(m.wid,m.connector_id)
+ WHERE m.wid=$1 AND c.enabled=1 AND c.provider='github' AND c.credential IS NOT NULL AND m.enabled=1 AND (m.last_run_at IS NULL OR m.last_run_at+m.interval_seconds*1000<=$2)
+ AND c.error IS DISTINCT FROM $5 AND (c.scan_retry_at IS NULL OR c.scan_retry_at<=$2)
+ AND NOT EXISTS(SELECT FROM app.connector_work w WHERE w.wid=c.wid AND w.operation='refresh' AND w.target=c.id AND w.version=c.version AND w.result IS NULL)
+ AND NOT EXISTS(SELECT FROM app.connector_work w WHERE w.wid=m.wid AND w.operation='scan' AND w.target=m.id AND w.result IS NULL)
+ AND ($3::bigint IS NULL OR (coalesce(m.last_run_at,-1),m.legacy_seq)>($3,$4))
+ ORDER BY m.last_run_at NULLS FIRST,m.legacy_seq LIMIT 20").bind(wid).bind(now).bind(page.after[0].as_i64()).bind(page.after[1].as_i64()).bind(GH_REFRESH_UNKNOWN).fetch_all(self.connection()).await.map_err(db_error)?;
+        let full = rows.len() == 20;
+        for m in rows {
+            if self.batch_full() {
+                break;
+            }
+            let mid = get(&m, "id")?;
+            self.begin_item().await?;
+            let result = async {
+                sqlx::query(
+                    "SELECT FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2 FOR UPDATE",
+                )
+                .bind(wid)
+                .bind(mid)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+                self.schedule_monitor_scan(svc, &m, now).await
+            }
+            .await;
+            let item = self.finish_workflow_item(result).await?;
+            page.advance(
+                json!([m["last_run_at"].as_i64().unwrap_or(-1), m["legacy_seq"]]),
+                &item,
+            );
+            if item.failed() {
+                sqlx::query("UPDATE app.personal_connector_monitors SET last_error='轮询失败',last_run_at=$3 WHERE wid=$1 AND id=$2")
+                    .bind(wid).bind(mid).bind(now).execute(self.connection()).await.map_err(db_error)?;
+            }
+        }
+        more |= page.finish(self, full).await?;
+        Ok(more)
+    }
+    async fn schedule_monitor_scan(
+        &mut self,
+        svc: &Services<'_>,
+        m: &Value,
+        now: i64,
+    ) -> Result<String> {
+        let c = self.connector(get(m, "connector_id")?).await?;
+        let credentials = secret(svc, &c, now)?;
+        let same = c["scan_stamp"] == stamp(&c);
+        let refreshed = same && c["scan_refreshed"] == true;
+        if refreshable("github", &credentials)
+            && ((same && !refreshed)
+                || credentials["expiresAt"]
+                    .as_i64()
+                    .is_none_or(|at| at <= now + 60000))
+        {
+            return self.refresh_connector(svc, &c, now).await;
+        }
+        let data = json!({"monitor":monitor::view(m),"state":decode(m,"state_json"),"connector":c["id"],"version":c["version"],"refreshed":refreshed});
+        self.queue_connector(
+            svc,
+            work::Intent {
+                op: "scan",
+                target: get(m, "id")?,
+                version: num(m, "version")?,
+                stamp: stamp(&c),
+                provider: "github",
+                args: &data,
+            },
+            now,
+        )
+        .await
+    }
+    /// Recover a committed observation even when its sender lost the COMMIT
+    /// reply. Recheck the monitor and credential before admitting any task.
+    async fn admit_scans(&mut self, svc: &Services<'_>, now: i64) -> Result<bool> {
+        let wid = self.context().wid();
+        if self.batch_full() {
+            return Ok(true);
+        }
+        let mut page = self.workflow_page("connectors.admit").await?;
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(w) FROM app.connector_work w
+            WHERE wid=$1 AND pending_scan IS NOT NULL AND ($2::bigint IS NULL OR (created_at,id)>($2,$3)) ORDER BY created_at,id LIMIT 4",
+        )
+        .bind(wid).bind(page.after[0].as_i64()).bind(page.after[1].as_str())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let more = rows.len() == 4;
+        for r in rows {
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
+            let applied = async {
+                sqlx::query("SELECT FROM app.connector_work WHERE wid=$1 AND id=$2 FOR UPDATE")
+                    .bind(wid)
+                    .bind(get(&r, "id")?)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                if !self.valid_work(svc, &r, now).await? {
+                    return Ok(json!({"error":CHANGED}));
+                }
+                let data: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)
+                    .map_err(|_| CoreError::Internal)?;
+                let scan = serde_json::from_str(&svc.key.decrypt(get(&r, "pending_scan")?)?)
+                    .map_err(|_| CoreError::Internal)?;
+                self.apply_scan(svc, &data["monitor"], scan, get(&r, "stamp")?, now)
+                    .await?;
+                sqlx::query(
+                    "UPDATE app.personal_connectors SET scan_stamp=NULL,scan_refreshed=false
+                    WHERE wid=$1 AND id=$2 AND scan_stamp=$3 AND scan_refreshed",
+                )
+                .bind(wid)
+                .bind(get(&data, "connector")?)
+                .bind(get(&r, "stamp")?)
                 .execute(self.connection())
                 .await
                 .map_err(db_error)?;
+                Ok(json!({"ok":true}))
+            }
+            .await;
+            use crate::domains::routines::WorkflowItem;
+            let item = self.finish_workflow_item(applied).await?;
+            page.advance(json!([r["created_at"], r["id"]]), &item);
+            let result = match item {
+                WorkflowItem::Deferred => continue,
+                WorkflowItem::Done(answer) => answer,
+                WorkflowItem::Failed => {
+                    sqlx::query("UPDATE app.personal_connector_monitors SET last_error='轮询失败',last_run_at=$3
+                        WHERE wid=$1 AND id=$2 AND version=$4").bind(wid).bind(get(&r,"target")?)
+                        .bind(now).bind(num(&r,"version")?).execute(self.connection()).await.map_err(db_error)?;
+                    json!({"error":"轮询失败"})
+                }
+            };
+            sqlx::query("UPDATE app.connector_work SET result=$3,material=NULL,pending_scan=NULL WHERE wid=$1 AND id=$2")
+                .bind(wid).bind(get(&r,"id")?).bind(result).execute(self.connection()).await.map_err(db_error)?;
+            self.notify_on_commit("connector.result");
         }
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m JOIN app.personal_connectors c ON (c.wid,c.id)=(m.wid,m.connector_id)
- WHERE m.wid=$1 AND c.enabled=1 AND c.provider='github' AND c.credential IS NOT NULL AND m.enabled=1 AND (m.last_run_at IS NULL OR m.last_run_at+m.interval_seconds*1000<=$2)
- AND NOT EXISTS(SELECT FROM app.connector_work w WHERE w.wid=m.wid AND w.operation='scan' AND w.target=m.id AND w.result IS NULL)
- ORDER BY m.last_run_at NULLS FIRST,m.legacy_seq LIMIT 20 FOR UPDATE OF m").bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
-        for m in rows {
-            let mid = get(&m, "id")?;
-            let c = self.connector(get(&m, "connector_id")?).await?;
-            let data = json!({"monitor":monitor::view(&m),"state":decode(&m,"state_json"),"connector":c["id"],"version":c["version"]});
-            self.queue_connector(
-                svc,
-                work::Intent {
-                    op: "scan",
-                    target: mid,
-                    version: num(&m, "version")?,
-                    stamp: stamp(&c),
-                    provider: "github",
-                    args: &data,
-                },
-                now,
-            )
-            .await?;
-            sqlx::query(
-                "UPDATE app.personal_connector_monitors SET last_run_at=$3 WHERE wid=$1 AND id=$2",
-            )
-            .bind(wid)
-            .bind(mid)
-            .bind(now)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        }
-        Ok(())
+        page.finish(self, more).await
     }
-    pub(super) async fn apply_scan(
+    async fn apply_scan(
         &mut self,
         svc: &Services<'_>,
         m: &Value,
         mut scan: monitor::Scan,
+        credential_stamp: &str,
         now: i64,
     ) -> Result<()> {
         let wid = self.context().wid();
@@ -359,7 +534,8 @@ impl PgWrite {
             self.deliver_monitor(svc, m, event, false, now).await?
         }
         scan.state["accountLogin"] = json!(scan.login);
-        sqlx::query("UPDATE app.personal_connector_monitors SET last_error=NULL,state_json=$3 WHERE wid=$1 AND id=$2 AND version=$4").bind(wid).bind(mid).bind(scan.state.to_string()).bind(num(m,"version")?).execute(self.connection()).await.map_err(db_error)?;
+        scan.state["accountStamp"] = json!(credential_stamp);
+        sqlx::query("UPDATE app.personal_connector_monitors SET last_error=NULL,state_json=$3,last_run_at=$5 WHERE wid=$1 AND id=$2 AND version=$4").bind(wid).bind(mid).bind(scan.state.to_string()).bind(num(m,"version")?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
 }

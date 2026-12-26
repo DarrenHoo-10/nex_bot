@@ -7,35 +7,43 @@ use std::sync::LazyLock;
 // JS word boundaries are ASCII, even alongside non-ASCII surrounding text.
 static DIRECT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r#"(?i)\{\{secret:|(?-u:\b)sec_[a-z2-7]{12}\.|-----[^\n]*PRIVATE KEY|bearer\s+\S+|(?:password|passwd|token|secret|api[_ -]?key|cookie|authorization|验证码|密码|口令|密钥)["']?\s*[:=：]\s*["']?\S+|(?-u:\bsk-[\w-]{16,})"#
+    r#"(?i)(?-u:\{\{secret:|\bsec_[a-z2-7]{12}\.)|-----[^\n]*(?-u:PRIVATE KEY)|(?-u:bearer)\s+\S+|(?:(?-u:password|passwd|token|secret|api[_ -]?key|cookie|authorization)|验证码|密码|口令|密钥)["']?\s*[:=：]\s*["']?\S+|(?-u:\bsk-[\w-]{16,})"#
 ).expect("direct credentials")
 });
 static TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r#"(?-u:\b(?:sk-[\w-]{16,}|xai-[\w-]{20,}|gsk_[A-Za-z0-9]{40,}|csk-[A-Za-z0-9]{32,}|hf_[A-Za-z0-9]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abposr]-[A-Za-z0-9-]{20,}|AKIA[0-9A-Z]{16}\b|AIza[\w-]{30,}|npm_[A-Za-z0-9]{20,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}\b))|"#,
-    r#"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)-----END [A-Z ]*PRIVATE KEY-----|"#,
+    r#"(?-u:\bBearer)\s+[A-Za-z0-9._~+/=-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)-----END [A-Z ]*PRIVATE KEY-----|"#,
     r#"(?i)(?-u:\b[a-z][a-z0-9+.-]*)://[^\s/:@'"]+:[^\s/@'"«»]+@|"#,
     r#"(?-u:\b(?:[a-z0-9_-]*_)?(?:api[_-]?key|secret|token|password|passwd|authorization|auth[_-]?token|access[_-]?key|private[_-]?key)s?)["']?\s*[=:]\s*(?:[a-z0-9._~+/=-]{8,}|"[a-z0-9._~+/=-]{8,}"|'[a-z0-9._~+/=-]{8,}')|"#,
     r#"(?-u:\b[a-z][a-z0-9_-]*[_-]keys?)=(?:[a-z0-9._~+/=-]+|"[a-z0-9._~+/=-]+"|'[a-z0-9._~+/=-]+')|"#,
-    r#"--(?:token|password|passwd|api-key|apikey|secret|access-key|auth-token)(?:=|\s+)(?:[a-z0-9._~+/=]|"[a-z0-9._~+/=][a-z0-9._~+/=-]*"|'[a-z0-9._~+/=][a-z0-9._~+/=-]*')"#
+    r#"--(?-u:token|password|passwd|api-key|apikey|secret|access-key|auth-token)(?:=|\s+)(?:[a-z0-9._~+/=]|"[a-z0-9._~+/=][a-z0-9._~+/=-]*"|'[a-z0-9._~+/=][a-z0-9._~+/=-]*')"#
 )).expect("redactSecretsInText")
 });
 static DEVICE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u:\bom[dg]_[\w-]{43})").expect("device"));
 static NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)token|secret|password|passwd|apikey|api_key|authorization|(^|[_.-])keys?$|^omb_(gate_upstream|remote_mcp_server)$").expect("key name")
+    Regex::new(r"(?i-u:token|secret|password|passwd|apikey|api_key|authorization|(^|[_.-])keys?$|^omb_(gate_upstream|remote_mcp_server)$)").expect("key name")
 });
 static MARKER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^«redacted [0-9]+ chars»$").expect("already masked"));
 
 fn redact_text(s: &str) -> bool {
-    s.encode_utf16().take(8).count() == 8
-        && (TEXT.is_match(s)
-            || DEVICE.find_iter(s).any(|m| {
-                s.as_bytes()
-                    .get(m.end())
-                    .is_none_or(|b| !b.is_ascii_alphanumeric() && !b"_-".contains(b))
-            }))
+    s.encode_utf16().take(8).count() == 8 && (TEXT.is_match(s) || device_credential(s))
+}
+fn device_credential(s: &str) -> bool {
+    // A rejected candidate can contain the start of the next valid token.
+    let mut at = 0;
+    while let Some(m) = DEVICE.find_at(s, at) {
+        if s.as_bytes()
+            .get(m.end())
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && !b"_-".contains(b))
+        {
+            return true;
+        }
+        at = m.start() + 1;
+    }
+    false
 }
 fn named(name: &str, s: &str) -> bool {
     NAME.is_match(name) && !MARKER.is_match(s)

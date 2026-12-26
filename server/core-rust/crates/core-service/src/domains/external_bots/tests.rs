@@ -75,6 +75,153 @@ impl RequestAuth for Owner {
         Box::pin(async move { Ok(context(self.0, self.1.clone()).await) })
     }
 }
+impl<T: Send> MailReader<T> for Fake {
+    fn unread<'a>(&'a self, _: &'a mut T, _: &'a str, _: i64) -> Pending<'a, Unread> {
+        Box::pin(async { Ok(Unread { count: 0, seq: 0 }) })
+    }
+    fn organization_task<'a>(&'a self, _: &'a mut T, _: &'a str) -> Pending<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+impl Mail<PgWrite> for Fake {
+    fn read<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        bot: &'a str,
+        _: i64,
+        _: i64,
+    ) -> Pending<'a, Vec<DmMessage>> {
+        Box::pin(async move {
+            Ok(vec![DmMessage {
+                bot_id: bot.into(),
+                topic: None,
+                seq: 1,
+                role: DmRole::User,
+                id: "msg".into(),
+                content: "hello".into(),
+                created_at: 42,
+                source_key: None,
+                sender_bot_id: None,
+                files: vec![DmFile {
+                    id: "file".into(),
+                    name: "file".into(),
+                    mime: "text/plain".into(),
+                    size: 10,
+                }],
+            }])
+        })
+    }
+    fn visible<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async { Ok(Some("visible".into())) })
+    }
+    fn intervening<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Pending<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn published<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        source: &'a str,
+    ) -> Pending<'a, Option<Published>> {
+        Box::pin(async move {
+            Ok(source.ends_with(":duplicate").then(|| Published {
+                message_id: "prev".into(),
+                conversation_id: "dm".into(),
+                seq: 1,
+                duplicate: true,
+            }))
+        })
+    }
+    fn attachment_name<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        bot: &'a str,
+        session: &'a str,
+        id: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async move {
+            assert_eq!(bot, "b");
+            assert_eq!(session, "ext-bot:b");
+            Ok((id == "file").then(|| "a[b]".into()))
+        })
+    }
+    fn publish<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        m: Publish<'a>,
+    ) -> Pending<'a, Published> {
+        Box::pin(async move {
+            assert_eq!(m.session, Some("ext-bot:b"));
+            assert_eq!(m.content, "text\n\n[a_b_](/api/attachments/file)");
+            Ok(Published {
+                message_id: "m".into(),
+                conversation_id: "dm".into(),
+                seq: 2,
+                duplicate: false,
+            })
+        })
+    }
+    fn return_mail<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: ReturnMail<'a>,
+    ) -> Pending<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+    fn start_mail<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pending<'a, Started> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
+impl<T: Send> ExternalReader<T> for Fake {
+    fn device<'a>(&'a self, _: &'a mut T, id: &'a str) -> Pending<'a, Option<Device>> {
+        Box::pin(async move {
+            Ok((id == "offline").then_some(Device {
+                online: false,
+                calls: 0,
+                running: 0,
+                sessions: 0,
+            }))
+        })
+    }
+    fn group_workers<'a>(&'a self, _: &'a mut T, roots: &'a [String]) -> Pending<'a, Vec<String>> {
+        Box::pin(async move {
+            Ok(if roots.iter().any(|r| r == "lead") {
+                vec!["team-worker".into(), "ops-worker".into()]
+            } else {
+                vec![]
+            })
+        })
+    }
+    fn resource<'a>(&'a self, _: &'a mut T, r: Resource<'a>) -> Pending<'a, Output> {
+        Box::pin(async move {
+            match r.operation {
+                Op::Recall | Op::Search | Op::Rename | Op::DeleteSecret | Op::RequestSecret => {
+                    Ok(Output::Json(r.input.clone()))
+                }
+                Op::Memory | Op::EditMemory => Ok(Output::Json(
+                    json!({"scope":"workspace","sensitivity":"normal","id":r.object}),
+                )),
+                _ => Err(CoreError::Forbidden),
+            }
+        })
+    }
+    fn result<'a>(&'a self, _: &'a mut T, _: &'a Bot, _: &'a str) -> Pending<'a, Output> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
 impl Runtime<PgWrite> for Fake {
     fn directory<'a>(&'a self, _: &'a mut PgWrite, _: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async { Err(CoreError::Forbidden) })
@@ -93,26 +240,38 @@ impl Runtime<PgWrite> for Fake {
     ) -> Pending<'a, Option<(String, String)>> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
-    fn device<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Option<Device>> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
-    fn mail<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, op: Mail<'a>) -> Pending<'a, Value> {
-        Box::pin(async move {
-            assert!(matches!(op, Mail::Unread { after: 0 }));
-            Ok(json!({"count":0,"seq":0}))
-        })
-    }
-    fn resource<'a>(&'a self, _: &'a mut PgWrite, _: Resource<'a>) -> Pending<'a, Output> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
-    fn result<'a>(&'a self, _: &'a mut PgWrite, _: &'a Bot, _: &'a str) -> Pending<'a, Output> {
+    fn organize<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: i64,
+        _: Option<&'a Value>,
+    ) -> Pending<'a, Value> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
 impl net::Transport for Fake {
     fn fetch<'a>(&'a self, r: net::Fetch<'a>) -> Pending<'a, net::Received> {
         Box::pin(async move {
-            assert_eq!(r.method, "GET");
+            assert!(matches!(r.method, "GET" | "HEAD"));
+            assert!(r.body.is_none());
+            if r.url.path() == "/connect-timeout" {
+                return Err(CoreError::Timeout);
+            }
+            r.transmission.mark_sent();
+            if r.url.path() == "/timeout" {
+                return Err(CoreError::UnknownEffect);
+            }
+            if r.url.path() == "/downgrade" {
+                return Ok(net::Received {
+                    status: 302,
+                    location: Some("http://fixture.example/".into()),
+                    content_type: String::new(),
+                    text: String::new(),
+                    truncated: false,
+                });
+            }
             Ok(net::Received {
                 status: 200,
                 location: None,
@@ -124,6 +283,9 @@ impl net::Transport for Fake {
     }
     fn resolve<'a>(&'a self, host: &'a str) -> Pending<'a, Vec<std::net::IpAddr>> {
         Box::pin(async move {
+            if host == "private.example" {
+                return Ok(vec!["10.0.0.1".parse().expect("ip")]);
+            }
             assert_eq!(host, "fixture.example");
             Ok(vec!["1.1.1.1".parse().expect("ip")])
         })
@@ -131,6 +293,7 @@ impl net::Transport for Fake {
     fn post<'a>(&'a self, r: net::Post<'a>) -> Pending<'a, u16> {
         Box::pin(async move {
             assert_eq!(r.addresses.len(), 1);
+            r.transmission.mark_sent();
             let t = r
                 .signature
                 .strip_prefix("t=")
@@ -167,6 +330,7 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
         .with_service(VaultKey::from_root(&[9; 32], None).expect("key"))
         .with_service(External {
             port: Box::new(Fake),
+            reader: Box::new(Fake),
             transport: Box::new(Fake),
             origin: "https://test.example".into(),
             groups: None,
@@ -279,6 +443,53 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
             .0,
             401
         );
+        for path in [
+            "/api/ext/v1/memory/recall?q=x&limit=5",
+            "/api/ext/v1/kb/search?q=x&limit=5",
+        ] {
+            let (s, v) = http("GET", path, "authorization", "Bearer nbext_fixture", "").await;
+            assert_eq!(s, 200);
+            assert_eq!(v["limit"], 5);
+        }
+        for (path, body, expected) in [
+            ("/api/ext/v1/secrets/sec_a", r#"{"version":3}"#, 3),
+            ("/api/ext/v1/secrets/sec_a?version=5", "", 5),
+        ] {
+            let (s, v) = http(
+                "DELETE",
+                path,
+                "authorization",
+                "Bearer nbext_fixture",
+                body,
+            )
+            .await;
+            assert_eq!(s, 200);
+            assert_eq!(v["expectedVersion"], expected);
+        }
+        let (_,v)=rpc(r#"{"method":"tools/call","id":1,"params":{"name":"nex_secret_delete","arguments":{"secretId":"sec_x","version":4}}}"#).await;
+        let payload: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().expect("text"))
+                .expect("JSON");
+        assert_eq!(payload["expectedVersion"], 4);
+        let (_, v) = http(
+            "PATCH",
+            "/api/ext/v1/memory/memory:m1",
+            "authorization",
+            "Bearer nbext_fixture",
+            "{}",
+        )
+        .await;
+        assert_eq!(v["id"], "m1");
+        let (status,offline)=rpc(r#"{"id":4,"method":"tools/call","params":{"name":"nex_device_wake","arguments":{"deviceId":"offline"}}}"#).await;
+        assert_eq!(status, 200);
+        let response: Value = serde_json::from_str(
+            offline["result"]["content"][0]["text"]
+                .as_str()
+                .expect("MCP text"),
+        )
+        .expect("wake result");
+        assert_eq!(response["status"], "offline");
+        assert_eq!(response["detail"], "该设备未配置远程唤醒");
         let poll = http(
             "GET",
             "/api/ext/v1/signal?wait=20",
@@ -307,6 +518,170 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
                 .await
                 .expect("prompt revocation");
         assert_eq!(status, 401);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn policy_failure_is_terminal_bad_envelopes_are_isolated_and_literals_bypass_dns() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let owner = context(db.wid, Principal::User("local-owner".into())).await;
+        let actor = Principal::ExternalBot("b".into());
+        let f = owner.claim(&store, &call()).await.expect("fence");
+        let state = AppState::new(
+            CancellationToken::new(),
+            Config {
+                core_id: "test".into(),
+                now: SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Owner(db.wid, actor.clone())),
+        )
+        .with_service(VaultKey::from_root(&[9; 32], None).expect("key"))
+        .with_service(External {
+            port: Box::new(Fake),
+            reader: Box::new(Fake),
+            transport: Box::new(Fake),
+            origin: "https://test.example".into(),
+            groups: None,
+            signals: Signals::default(),
+        });
+        let key = state.service::<VaultKey>().expect("key");
+        let ext = state.service::<External>().expect("port");
+        let svc = ext.services(&key);
+        let auth = sha("nbext_fixture");
+        db.seed(&store,&owner,&f,&format!("INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+          INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
+          INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at,wake_status,wake_url,wake_secret_enc)
+          VALUES(app.current_wid(),'b','muse','{auth}',1,1,'active','https://[2606:4700:4700::1111]/notify','{}')",key.encrypt("fixture").expect("enc"))).await;
+        let job = context(db.wid, Principal::Job(WAKE.into())).await;
+        let run = async || {
+            (JOBS[2].run)(jobs::Run {
+                state: state.clone(),
+                context: job.clone(),
+                fence: f.clone(),
+                stop: CancellationToken::new(),
+                phase: jobs::Phase::Tick,
+            })
+            .await
+            .expect("worker");
+        };
+        let mut owner_tx = store.write(&owner, &f).await.expect("write");
+        let Output::Pending(bad) = owner_tx
+            .external_owner(&svc, Op::Wake, &json!({"botId":"b"}))
+            .await
+            .expect("ticket")
+        else {
+            panic!("bad ticket")
+        };
+        owner_tx.commit().await.expect("commit");
+        db.seed(&store,&owner,&f,&format!("UPDATE app.external_wakes SET envelope='invalid' WHERE wid=app.current_wid() AND id='{bad}'")).await;
+        let mut tx = store.write(&owner, &f).await.expect("write");
+        let Output::Pending(good) = tx
+            .external_owner(&svc, Op::Wake, &json!({"botId":"b"}))
+            .await
+            .expect("ticket")
+        else {
+            panic!("ticket")
+        };
+        tx.commit().await.expect("commit");
+        run().await;
+        let mut tx = store.write(&owner, &f).await.expect("read");
+        for (receipt, ok) in [(&bad, false), (&good, true)] {
+            assert_eq!(
+                tx.wake_result(receipt, None)
+                    .await
+                    .expect("lookup")
+                    .expect("settled")["ok"],
+                ok
+            );
+        }
+        drop(tx);
+        for (url, method, reason) in [
+            (
+                "https://private.example/",
+                "GET",
+                "不允许访问本机或私有网络地址",
+            ),
+            (
+                "https://fixture.example/downgrade",
+                "GET",
+                "不允许从 HTTPS 降级重定向到 HTTP",
+            ),
+            ("https://[2606:4700:4700::1111]/test", "HEAD", ""),
+            ("https://fixture.example/connect-timeout", "GET", "请求超时"),
+            ("https://fixture.example/timeout", "GET", "unknown"),
+        ] {
+            let ctx = context(db.wid, actor.clone()).await;
+            let mut tx = store.write(&ctx, &f).await.expect("write");
+            let req = Request {
+                op: Op::Fetch,
+                object: String::new(),
+                sub: String::new(),
+                data: json!({"url":url,"method":method,"body":"must not be sent"}),
+            };
+            let Output::Pending(ticket) = tx.external_api(&svc, &auth, &req).await.expect("queue")
+            else {
+                panic!("pending")
+            };
+            tx.commit().await.expect("commit");
+            run().await;
+            let mut tx = store.write(&ctx, &f).await.expect("read");
+            let result = tx.external_fetch_result(&svc, &ticket, &auth).await;
+            match reason {
+                "" => assert_eq!(result.expect("received").expect("response")["text"], ""),
+                "unknown" => assert_eq!(result, Err(CoreError::UnknownEffect)),
+                message => assert_eq!(result.expect_err("refusal").public().message, message),
+            }
+            drop(tx);
+            let mut tx = store.write(&job, &f).await.expect("ledger");
+            assert_eq!(
+                tx.external_cutover().await.expect("cut").uncertain,
+                reason == "unknown"
+            );
+        }
+        // Start a real online wait, then release it after the first check.
+        let waiting = Run {
+            state: &state,
+            ctx: &owner,
+            call: &call(),
+            external: &ext,
+            svc: ext.services(&key),
+        };
+        let r = Request {
+            op: Op::Wake,
+            object: String::new(),
+            sub: String::new(),
+            data: json!({"deviceId":"offline","waitOnlineMs":15000.0}),
+        };
+        let sent = || Output::Json(json!({"ok":true,"detail":"已发送"}));
+        let cancel = async {
+            sleep(Duration::from_millis(100)).await;
+            db.seed(&store,&owner,&f,"INSERT INTO app.external_holds VALUES(app.current_wid(),'offline','b',jsonb_build_object('release',true))").await;
+        };
+        let (answer, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(waiting.complete(&r, None, sent()), cancel)
+        })
+        .await
+        .expect("cancel before deadline");
+        let Output::Json(v) = answer.expect("cancel") else {
+            panic!("cancelled")
+        };
+        assert_eq!(v, json!({"ok":false,"detail":"唤醒已取消","online":false}));
+        db.seed(
+            &store,
+            &owner,
+            &f,
+            "DELETE FROM app.external_holds WHERE wid=app.current_wid()",
+        )
+        .await;
+        state.shutdown.cancel();
+        assert!(matches!(
+            timeout(Duration::from_secs(1), waiting.complete(&r, None, sent())).await,
+            Ok(Err(CoreError::StaleFence))
+        ));
     }
     isolated(scenario).await;
 }

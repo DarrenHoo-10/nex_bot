@@ -110,6 +110,39 @@ async fn saves_race_and_daily_preference_is_idempotent() {
         let f = ctx.claim(&store, &call()).await.expect("claim");
         db.seed(&store, &ctx, &f, SEED).await;
         assert!(db.other.read(&ctx).await.is_err());
+        let member = auth
+            .authorize(
+                RouteId("/api/todos/save"),
+                &request("member", "save", &json!({})).into_parts().0,
+                &call(),
+            )
+            .await
+            .expect("member");
+        let mut untrusted = store.write(&member, &f).await.expect("same workspace");
+        assert_eq!(
+            untrusted.todo_list_tool(&Fixture::default(), TODAY).await,
+            Err(CoreError::Forbidden)
+        );
+        let save_tool = Tool {
+            id: "untrusted",
+            name: "todo.save",
+            hash: "fixture",
+            bot: None,
+            task: None,
+            conversation: None,
+        };
+        assert_eq!(
+            untrusted
+                .todo_tool(
+                    &Fixture::default(),
+                    &save_tool,
+                    &json!({"title":"ignored"}),
+                    TODAY
+                )
+                .await,
+            Err(CoreError::Forbidden)
+        );
+        drop(untrusted);
         let state = AppState::new(
             CancellationToken::new(),
             Config {

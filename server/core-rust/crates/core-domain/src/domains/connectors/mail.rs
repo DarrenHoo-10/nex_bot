@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::vault::Masks;
 fn mail_id(s: &Value) -> Result<&str> {
     s.as_str()
         .filter(|s| {
@@ -42,7 +43,8 @@ pub fn validate(tool: &str, v: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn message(m: &Value, limit: usize) -> Value {
+fn message(m: &Value, limit: usize, masks: &Masks) -> Value {
+    let clipped = |v: &Value, n| prefix(&masks.redact(v.as_str().unwrap_or_default()), n);
     let payload = &m["payload"];
     let header = |name: &str| {
         payload["headers"]
@@ -88,17 +90,31 @@ fn message(m: &Value, limit: usize) -> Value {
         let mime = part["mimeType"].as_str().unwrap_or("");
         if part["filename"].as_str().is_some_and(|s| !s.is_empty()) {
             if files.len() < 20 {
-                files.push(json!({"name":clipped(&part["filename"],200),"mimeType":prefix(mime,100),"size":body["size"].as_u64().unwrap_or_default()}))
+                files.push(json!({"name":clipped(&part["filename"],200),"mimeType":prefix(&masks.redact(mime),100),"size":body["size"].as_u64().unwrap_or_default()}))
             } else {
                 truncated = true
             }
         } else if let Some(data) = body["data"].as_str()
             && matches!(mime, "text/plain" | "text/html")
         {
-            truncated |= data.len() > 200000;
-            let b = prefix(data, 200000);
+            let cut = data.len() > 200000;
+            truncated |= cut;
+            // Base64url is ASCII. A cut at a complete quartet can still
+            // split a decoded secret, or a multibyte character within it.
+            let Some(b) = data.get(..data.len().min(200000)) else {
+                continue;
+            };
             if let Ok(bytes) = URL_SAFE_NO_PAD.decode(b.trim_end_matches('=')) {
-                let decoded = String::from_utf8_lossy(&bytes).into_owned();
+                let mut decoded = String::from_utf8_lossy(&bytes);
+                let decoded = if cut {
+                    if decoded.ends_with(char::REPLACEMENT_CHARACTER) {
+                        decoded.to_mut().pop();
+                    }
+                    // Drop the unflushed suffix: it can be a partial match.
+                    masks.stream().push(&decoded)
+                } else {
+                    masks.redact(&decoded)
+                };
                 if mime == "text/plain" {
                     plain.push(decoded)
                 } else {
@@ -118,7 +134,7 @@ fn message(m: &Value, limit: usize) -> Value {
         }
     }
     let as_html = plain.is_empty() && !html.is_empty();
-    let content = if as_html { html } else { plain }.join("\n");
+    let content = masks.redact(&if as_html { html } else { plain }.join("\n"));
     view["body"] = json!(prefix(&content, limit));
     view["bodyFormat"] = json!(if as_html { "html" } else { "text" });
     view["truncated"] = json!(truncated || content.encode_utf16().count() > limit);
@@ -138,13 +154,23 @@ pub(super) async fn read(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or(CoreError::Unauthorized)?;
+    let masks = Masks::literals(
+        [
+            Some(token),
+            creds["refreshToken"].as_str(),
+            c.google.as_ref().map(|x| x.secret.as_str()),
+        ]
+        .into_iter()
+        .flatten(),
+        "[redacted]",
+    );
     let get = async |path: String| {
         provider::checked(
             t.request(provider::api(&format!("{GMAIL}{path}"), token))
                 .await?,
         )
     };
-    let result = match tool {
+    let mut result = match tool {
         "gmail.search" => {
             let count = args["maxResults"].as_u64().unwrap_or(10) as usize;
             let path = {
@@ -169,9 +195,9 @@ pub(super) async fn read(
                 .take(count)
             {
                 let id = mail_id(&m["id"])?;
-                messages.push(message(&get(format!("messages/{id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Date")).await?,0));
+                messages.push(message(&get(format!("messages/{id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Date")).await?,0,&masks));
             }
-            json!({"messages":messages,"nextPageToken":page["nextPageToken"].as_str().filter(|s|!s.is_empty()).map(|s|prefix(s,2048)),"resultSizeEstimate":page["resultSizeEstimate"].as_u64().unwrap_or(messages.len() as u64)})
+            json!({"messages":messages,"nextPageToken":page["nextPageToken"].as_str().filter(|s|!s.is_empty()).map(|s|prefix(&masks.redact(s),2048)),"resultSizeEstimate":page["resultSizeEstimate"].as_u64().unwrap_or(messages.len() as u64)})
         }
         "gmail.read" => message(
             &get(format!(
@@ -180,6 +206,7 @@ pub(super) async fn read(
             ))
             .await?,
             24000,
+            &masks,
         ),
         _ => {
             let thread = get(format!(
@@ -187,39 +214,33 @@ pub(super) async fn read(
                 mail_id(&args["threadId"])?
             ))
             .await?;
-            let all = thread["messages"]
-                .as_array()
-                .ok_or_else(|| invalid("Gmail 返回的会话无效"))?;
-            let mut list: Vec<_> = all
-                .iter()
-                .filter(|x| x.is_object())
-                .take(20)
-                .map(|m| message(m, 2500))
-                .collect();
-            while !list.is_empty() && json!(list).to_string().encode_utf16().count() > 60000 {
-                list.pop();
-            }
-            let mut v = json!({"id":clipped(&thread["id"],200),"messages":list,"truncated":list.len()<all.len()});
-            if let Some(next) = all.get(list.len()) {
-                v["nextMessageId"] = json!(clipped(&next["id"], 200))
-            }
-            v
+            thread_view(&thread, &masks)?
         }
     };
-    let mut wire = result.to_string();
-    for field in [
-        Some(token),
-        creds["refreshToken"].as_str(),
-        c.google.as_ref().map(|x| x.secret.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|s| !s.is_empty())
-    {
-        let literal = json!(field).to_string();
-        wire = wire.replace(&literal[1..literal.len() - 1], "[redacted]");
+    Masks::redact_strings(&mut result, |s| masks.redact(s));
+    Ok(result)
+}
+fn thread_view(thread: &Value, masks: &Masks) -> Result<Value> {
+    let all = thread["messages"]
+        .as_array()
+        .ok_or_else(|| invalid("Gmail 返回的会话无效"))?;
+    let mut list: Vec<_> = all
+        .iter()
+        .filter(|x| x.is_object())
+        .take(20)
+        .map(|m| message(m, 2500, masks))
+        .collect();
+    while !list.is_empty() && json!(list).to_string().encode_utf16().count() > 60000 {
+        list.pop();
     }
-    serde_json::from_str(&wire).map_err(|_| CoreError::Internal)
+    let mut v = json!({"id":prefix(&masks.redact(thread["id"].as_str().unwrap_or_default()),200),"messages":list,"truncated":list.len()<all.len()});
+    if let Some(next) = all.get(list.len()) {
+        v["nextMessageId"] = json!(prefix(
+            &masks.redact(next["id"].as_str().unwrap_or_default()),
+            200
+        ))
+    }
+    Ok(v)
 }
 #[cfg(test)]
 mod tests {
@@ -230,9 +251,32 @@ mod tests {
         assert!(validate("gmail.read", &json!({"messageId":"../../users"})).is_err());
         assert!(validate("gmail.search", &json!({"maxResults":21})).is_err());
         let mail = json!({"payload":{"parts":[{"mimeType":"text/html","body":{"data":"YQ=="}},{"mimeType":"text/plain","body":{"data":"aGVsbG8="}},{"filename":"a","mimeType":"text/plain","body":{"data":"YmFk","size":3}}]}});
-        let m = message(&mail, 3);
+        let m = message(&mail, 3, &Masks::default());
         assert_eq!(m["body"], "hel");
         assert_eq!(m["truncated"], true);
         assert_eq!(m["attachments"][0]["name"], "a");
+    }
+
+    #[test]
+    fn mail_redacts_before_field_body_thread_and_encoded_chunk_limits() {
+        let token = "SENSITIVE-FIXTURE-BOUNDARY";
+        let masks = Masks::literals([token], "[redacted]");
+        let crossing = |n: usize| format!("{}{token}", "x".repeat(n - 9));
+        let part = |n| json!({"mimeType":"text/plain","body":{"data":URL_SAFE_NO_PAD.encode(crossing(n))}});
+        let mut mail = json!({"snippet":crossing(300),"payload":{"headers":[
+            {"name":"Subject","value":crossing(500)},{"name":"From","value":crossing(500)},
+            {"name":"To","value":crossing(500)}],
+            "parts":[part(24000),{"filename":crossing(200)}]}});
+        let view = message(&mail, 24000, &masks);
+        assert!(view["body"].as_str().expect("body").ends_with("[redacted"));
+        assert!(!view.to_string().contains("SENSITIVE"));
+        mail["payload"]["parts"][0] = part(2500);
+        let thread = thread_view(&json!({"messages":vec![mail;20]}), &masks).expect("thread");
+        assert_eq!(thread["truncated"], true);
+        assert!(!thread["messages"].as_array().expect("list").is_empty());
+        assert!(!thread.to_string().contains("SENSITIVE"));
+        let body = message(&json!({"payload":part(150000)}), 160000, &masks);
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["body"].as_str().expect("trimmed").len(), 150000 - 9);
     }
 }

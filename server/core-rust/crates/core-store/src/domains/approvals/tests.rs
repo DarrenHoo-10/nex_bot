@@ -130,10 +130,7 @@ impl Reviewer<PgWrite> for Fixture {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
-const SEED: &str =
-    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','local-owner','active');";
+const SEED: &str = include_str!("../../../../../fixtures/D09/approval-parents.sql");
 #[tokio::test]
 async fn click_race_revocation_expiry_and_interrupted_device() {
     async fn scenario(db: crate::postgres::fixture::Database) {
@@ -313,7 +310,6 @@ async fn model_rechecks_input_watermark_and_consumes_once() {
             if changed {
                 p.0.fetch_add(1, Ordering::Relaxed);
             }
-            let mut tx = store.write(&ctx, &f).await.expect("write");
             let result = Completion {
                 output: r#"{"decision":"allow","reason":"ok"}"#.into(),
                 input: 2,
@@ -321,9 +317,42 @@ async fn model_rechecks_input_watermark_and_consumes_once() {
                 cache_read: 0,
                 cache_write: 0,
             };
-            tx.complete_review(&auto, &a, &job, Some(&result))
+            let registration = ReviewResult {
+                auto: &auto,
+                attempt: &a,
+                job: &job,
+                response: Some(&result),
+                prepared: None,
+            };
+            store
+                .register_result(&ctx, &f, &registration)
                 .await
                 .expect("complete");
+            store
+                .register_result(&ctx, &f, &registration)
+                .await
+                .expect("same answer after lost commit");
+            let different = Completion {
+                input: 3,
+                output: result.output.clone(),
+                output_tokens: 1,
+                cache_read: 0,
+                cache_write: 0,
+            };
+            assert_eq!(
+                store
+                    .register_result(
+                        &ctx,
+                        &f,
+                        &ReviewResult {
+                            response: Some(&different),
+                            ..registration
+                        }
+                    )
+                    .await,
+                Err(CoreError::Conflict)
+            );
+            let mut tx = store.write(&ctx, &f).await.expect("read result");
             let history = tx.approval_history(&key).await.expect("history");
             assert_eq!(
                 history[0]["decision"],
@@ -470,6 +499,182 @@ async fn sparse_approval_history_retains_the_last_hundred_requests() {
                 .all(|rows| rows[0]["id"].as_i64() > rows[1]["id"].as_i64())
         );
         tx.commit().await.expect("done");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn cancellation_and_approval_decision_share_one_workflow_lock() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        let port = Fixture(AtomicI64::new(0));
+        let hash = "a".repeat(64);
+        let mut tx = store.write(&ctx, &f).await.expect("setup");
+        let id = tx
+            .propose_approval("race", &hash, 1)
+            .await
+            .expect("propose");
+        tx.commit().await.expect("proposed");
+        let mut cancel = store.write(&ctx, &f).await.expect("cancel");
+        cancel.lock_workflow().await.expect("lock");
+        let mut click = store.write(&ctx, &f).await.expect("owner");
+        let d = Decision {
+            id: &id,
+            hash: &hash,
+            session: "s",
+            discuss: false,
+            allow: true,
+            remember: false,
+            via: Via::Owner,
+        };
+        let mut waiting = std::pin::pin!(click.decide_approval(&port, &d));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert!(cancel.cancel_approval("race").await.expect("cancelled"));
+        cancel.commit().await.expect("commit");
+        assert!(waiting.await.is_err());
+    }
+    isolated(scenario).await;
+}
+#[tokio::test]
+async fn latest_approval_uses_index_on_ten_thousand_rows() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        // The history below spans 500 distinct tool calls, with 20 cards per call.
+        db.seed(&store, &ctx, &f, "INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,
+            conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,
+            tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+            SELECT wid,'call'||n,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+                assistant_entry_id,'call'||n,tool_name,tool_version,target_kind,target_id,arguments_json,
+                canonical_envelope,argument_hash,'rejected',created_at
+            FROM app.tool_calls CROSS JOIN generate_series(0,499) AS n
+            WHERE wid=app.current_wid() AND id='call'").await;
+        for first in (1..=10000).step_by(500) {
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
+            SELECT app.current_wid(),n::text,'call'||(n%500),'personal','local-owner',repeat('a',64),1,'expired',n,n+1
+            FROM generate_series({first},{})n",first+499)).await;
+            store.renew(&ctx, &f).await.expect("renew");
+        }
+        sqlx::query("ANALYZE app.approvals")
+            .execute(&db.admin)
+            .await
+            .expect("stats");
+        let mut tx = store.read(&ctx).await.expect("read");
+        let plan: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN (COSTS OFF) SELECT id,argument_hash,bot_policy_version FROM app.approvals
+            WHERE wid=$1 AND tool_call_id=$2 ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
+        )
+        .bind(db.wid)
+        .bind("call1")
+        .fetch_all(tx.connection())
+        .await
+        .expect("plan");
+        println!("{plan:?}");
+        assert!(plan.join(" ").contains("approval_call_latest"));
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn failed_preparation_releases_only_its_claim_and_a_new_secret_invalidates_masks() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let ctx = workspace(db.wid, 1).0;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let key = VaultKey::from_root(&[42; 32], None).expect("key");
+        let p = Fixture(AtomicI64::new(0));
+        let auto = Auto {
+            key: &key,
+            runtime: &p,
+            reviewer: &p,
+        };
+        let mut tx = store.write(&ctx, &fence).await.expect("settings");
+        tx.save_approval_config(
+            &auto,
+            &json!({"enabled":true,"script":"","selection":null,"version":0}),
+        )
+        .await
+        .expect("config");
+        for name in ["busy", "invalid", "ok"] {
+            let id = tx
+                .propose_approval(name, &"a".repeat(64), 1)
+                .await
+                .expect("card");
+            let review = p
+                .current(&mut tx, "NexBot", &id)
+                .await
+                .expect("context")
+                .expect("live");
+            tx.queue_review(&auto, &review).await.expect("queue");
+        }
+        let attempts = tx.claim_due(REVIEW, 3).await.expect("claims");
+        assert_eq!(attempts.len(), 3);
+        tx.commit().await.expect("commit");
+        let mut tx = store.write(&ctx, &fence).await.expect("release");
+        tx.abandon_review_claim(&attempts[0], true)
+            .await
+            .expect("retry");
+        tx.abandon_review_claim(&attempts[1], false)
+            .await
+            .expect("manual");
+        let states: Vec<String> = sqlx::query_scalar(
+            "SELECT state FROM app.outbox WHERE wid=$1 AND kind=$2 ORDER BY state",
+        )
+        .bind(db.wid)
+        .bind(REVIEW)
+        .fetch_all(tx.connection())
+        .await
+        .expect("states");
+        assert_eq!(states, ["cancelled", "claimed", "ready"]);
+        let job = tx
+            .start_review(&auto, &attempts[2])
+            .await
+            .expect("start")
+            .expect("job");
+        tx.commit().await.expect("started");
+        let masks = store
+            .read(&ctx)
+            .await
+            .expect("snapshot")
+            .prepare_vault_masks(&key)
+            .await
+            .expect("prepare");
+        let mut tx = store.write(&ctx, &fence).await.expect("insert");
+        let body = json!({"scene":"new","form":{"fields":[{"type":"password","label":"PIN","key":"p"}]},"values":{"p":"newlyadded"}});
+        tx.vault_create(
+            &key,
+            &body,
+            "user",
+            &crate::domains::vault::Audit::app("user", None),
+        )
+        .await
+        .expect("secret");
+        tx.commit().await.expect("added");
+        let mut tx = store.write(&ctx, &fence).await.expect("answer");
+        let result = Completion {
+            output: r#"{"decision":"allow","reason":"newlyadded"}"#.into(),
+            input: 1,
+            output_tokens: 1,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        tx.complete_prepared_review(&auto, &attempts[2], &job, Some(&result), Some(&masks))
+            .await
+            .expect("complete");
+        let history = tx.approval_history(&key).await.expect("log");
+        assert_eq!(history[0]["decision"], "ask");
+        assert!(!json!(history).to_string().contains("newlyadded"));
+        tx.commit().await.expect("commit");
     }
     isolated(scenario).await;
 }

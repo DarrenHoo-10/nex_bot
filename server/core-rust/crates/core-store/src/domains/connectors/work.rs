@@ -1,4 +1,27 @@
 use super::*;
+use crate::{
+    events::RequestHash,
+    postgres::registration::{Registration, sealed},
+};
+/// Only the database session checks and audit hooks are used for settlement.
+/// Transport calls and monitor task admission are outside the retry scope.
+pub struct ConnectorResult<'a> {
+    pub svc: &'a Services<'a>,
+    pub attempt: &'a Attempt,
+    pub reply: &'a Completion,
+}
+impl sealed::Sealed for ConnectorResult<'_> {}
+impl Registration for ConnectorResult<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        if matches!(self.reply, Completion::Busy) {
+            return Err(CoreError::Invalid);
+        }
+        tx.settle_connector(self.svc, self.attempt, self.reply.clone())
+            .await
+    }
+}
+
 pub(super) struct Intent<'a> {
     pub op: &'static str,
     pub provider: &'a str,
@@ -29,10 +52,33 @@ impl<'a> Intent<'a> {
         }
     }
 }
+pub(super) fn request_hash(args: &Value) -> String {
+    sha(&core_domain::legacy_digest::canonical(args))
+}
 fn auth(op: &str) -> bool {
     matches!(op, "exchange" | "device_begin" | "device_poll")
 }
 impl PgWrite {
+    /// End the local wait only. An audit record and the original unknown
+    /// outbox attempt survive. No claim of upstream success or failure is made.
+    pub(super) async fn close_unknown_work(
+        &mut self,
+        svc: &Services<'_>,
+        target: &str,
+        operation: Option<&str>,
+    ) -> Result<()> {
+        let closed:Vec<String>=sqlx::query_scalar("UPDATE app.connector_work SET result=jsonb_build_object('closedUnknown',true)
+            WHERE wid=$1 AND ctid=ANY(ARRAY(SELECT ctid FROM app.connector_work
+                WHERE wid=$1 AND target=$2 AND result->>'unknown'='true' AND ($3::text IS NULL OR operation=$3) LIMIT 32))
+            RETURNING id")
+            .bind(self.context().wid()).bind(target).bind(operation).fetch_all(self.connection()).await.map_err(db_error)?;
+        for ticket in closed {
+            svc.port
+                .audit(self, "connector.unknown.closed", &ticket)
+                .await?;
+        }
+        Ok(())
+    }
     pub(super) async fn queue_connector(
         &mut self,
         svc: &Services<'_>,
@@ -40,12 +86,20 @@ impl PgWrite {
         now: i64,
     ) -> Result<String> {
         let wid = self.context().wid();
+        if matches!(w.op, "refresh" | "scan" | "identify" | "test" | "mail") {
+            self.close_unknown_work(svc, w.target, Some(w.op)).await?;
+        }
         let source = if w.op == "mail" {
             format!("gmail:{}", get(w.args, "call")?)
         } else {
             id()
         };
-        let key = EffectKey::new(WORK, &source, w.target, 0)?;
+        let key = EffectKey::new(
+            WORK,
+            &source,
+            w.target,
+            u32::from(w.op == "mail" && w.args["refreshed"] == true),
+        )?;
         let ticket = sha(key.as_str());
         let session = self.context().session();
         let (sid, sv) = (
@@ -53,9 +107,9 @@ impl PgWrite {
             session.map(|s| s.version as i64),
         );
         let material = svc.key.encrypt_json(w.args)?;
-        sqlx::query("INSERT INTO app.connector_work(wid,id,operation,provider,target,version,stamp,material,created_at,session_id,session_version,request_hash)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
- .bind(wid).bind(&ticket).bind(w.op).bind(w.provider).bind(w.target).bind(w.version).bind(w.stamp).bind(material).bind(now).bind(sid).bind(sv).bind(sha(&w.args.to_string())).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("INSERT INTO app.connector_work(wid,id,operation,provider,target,version,stamp,material,created_at,session_id,session_version,request_hash,revoke_account,monitor_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,lower($13),$14)")
+ .bind(wid).bind(&ticket).bind(w.op).bind(w.provider).bind(w.target).bind(w.version).bind(w.stamp).bind(material).bind(now).bind(sid).bind(sv).bind(request_hash(w.args)).bind(if w.op=="revoke"{w.args["account"].as_str()}else{None}).bind(w.args["monitorId"].as_str()).execute(self.connection()).await.map_err(db_error)?;
         self.enqueue(Effect {
             wid,
             key,
@@ -66,6 +120,26 @@ impl PgWrite {
         .await?;
         self.notify_on_commit(WORK);
         Ok(ticket)
+    }
+    pub(super) async fn warn_github_refresh(
+        &mut self,
+        target: &str,
+        version: i64,
+        stamp: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE app.personal_connectors SET error=$5 WHERE wid=$1 AND provider='github'
+            AND id=$2 AND version=$3 AND encode(sha256(convert_to(credential,'UTF8')),'hex')=$4",
+        )
+        .bind(self.context().wid())
+        .bind(target)
+        .bind(version)
+        .bind(stamp)
+        .bind(GH_REFRESH_UNKNOWN)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
     }
     pub(super) async fn refresh_connector(
         &mut self,
@@ -81,10 +155,17 @@ impl PgWrite {
         self.queue_connector(svc, Intent::connector("refresh", row, &Value::Null)?, now)
             .await
     }
+}
+impl<M: Send> PgTx<M> {
     pub async fn connector_result(&mut self, id: &str) -> Result<Option<Value>> {
-        let (op,provider,sid,ver,answer):(String,String,Option<String>,Option<i64>,Option<Value>)=sqlx::query_as("SELECT operation,provider,session_id,session_version,result FROM app.connector_work WHERE wid=$1 AND id=$2")
+        let (op,provider,sid,ver,answer,monitor):(String,String,Option<String>,Option<i64>,Option<Value>,Option<String>)=sqlx::query_as("SELECT operation,provider,session_id,session_version,result,monitor_id FROM app.connector_work WHERE wid=$1 AND id=$2")
  .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         match self.context().principal() {
+            Principal::Callback(s)
+                if op == "identify"
+                    && monitor
+                        .as_deref()
+                        .is_some_and(|m| s.strip_prefix("github.hook:") == Some(m)) => {}
             Principal::Callback(s) if op == "exchange" && s == &format!("oauth.{provider}") => {}
             Principal::User(user)
                 if user == "local-owner"
@@ -98,6 +179,13 @@ impl PgWrite {
             }
         }
         if let Some(ref a) = answer {
+            if a["busy"] == true {
+                return Err(CoreError::Legacy {
+                    status: 503,
+                    message: "服务繁忙，请稍后重试".into(),
+                    code: None,
+                });
+            }
             if let Some(e) = a["error"].as_str() {
                 return Err(CoreError::Legacy {
                     status: 400,
@@ -105,9 +193,11 @@ impl PgWrite {
                     code: None,
                 });
             }
-            if a["unknown"] == true {
+            if a["unknown"] == true || a["closedUnknown"] == true {
                 return if op == "revoke" {
                     Ok(Some(warning(&provider)))
+                } else if op == "refresh" && provider == "github" {
+                    Err(invalid(GH_REFRESH_UNKNOWN))
                 } else {
                     Err(CoreError::UnknownEffect)
                 };
@@ -120,16 +210,24 @@ impl PgWrite {
         if a.kind != WORK || sha(a.key.as_str()) != a.payload_ref {
             return Err(CoreError::Forbidden);
         }
-        sqlx::query_scalar(
-            "SELECT to_jsonb(w) FROM app.connector_work w WHERE wid=$1 AND id=$2 FOR UPDATE",
-        )
-        .bind(self.context().wid())
-        .bind(&a.payload_ref)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)
+        sqlx::query_scalar("SELECT to_jsonb(w) FROM app.connector_work w WHERE wid=$1 AND id=$2")
+            .bind(self.context().wid())
+            .bind(&a.payload_ref)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
     }
-    async fn valid_work(&mut self, svc: &Services<'_>, r: &Value, now: i64) -> Result<bool> {
+}
+impl<M: Send> PgTx<M>
+where
+    for<'a> Services<'a>: SessionCheck<PgTx<M>>,
+{
+    pub(super) async fn valid_work(
+        &mut self,
+        svc: &Services<'_>,
+        r: &Value,
+        now: i64,
+    ) -> Result<bool> {
         let wid = self.context().wid();
         let target = get(r, "target")?;
         let op = get(r, "operation")?;
@@ -141,8 +239,7 @@ impl PgWrite {
         }
         if let Some(session) = r["session_id"].as_str()
             && !svc
-                .port
-                .session(self, session, num(r, "session_version")?)
+                .check_session(self, session, num(r, "session_version")?)
                 .await?
         {
             return Ok(false);
@@ -152,7 +249,7 @@ impl PgWrite {
  AND (target IS NULL OR EXISTS(SELECT FROM app.personal_connectors c WHERE c.wid=o.wid AND c.id=o.target AND c.version=o.target_version AND c.provider=o.provider))")
  .bind(wid).bind(target).bind(get(r,"provider")?).bind(now).bind(if op=="device_begin"{"pending"}else{"exchanging"}).fetch_optional(self.connection()).await.map_err(db_error)?;
             return match state {
-                Some((session, ver)) => svc.port.session(self, &session, ver).await,
+                Some((session, ver)) => svc.check_session(self, &session, ver).await,
                 None => Ok(false),
             };
         }
@@ -160,6 +257,13 @@ impl PgWrite {
             let args: Value = serde_json::from_str(&svc.key.decrypt(get(r, "material")?)?)
                 .map_err(|_| CoreError::Internal)?;
             if !self.mail_active(get(&args, "task")?).await? {
+                return Ok(false);
+            }
+        }
+        if op == "identify" {
+            let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2 AND connector_id=$3 AND enabled=1 AND secret_enc IS NOT NULL)")
+                .bind(wid).bind(get(r,"monitor_id")?).bind(target).fetch_one(self.connection()).await.map_err(db_error)?;
+            if !current {
                 return Ok(false);
             }
         }
@@ -175,12 +279,12 @@ impl PgWrite {
         } else {
             (target.to_owned(), num(r, "version")?)
         };
-        let active:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(c) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$4 AND (enabled=1 OR $5='test') FOR SHARE")
+        let active:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('credential',credential) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$4 AND (enabled=1 OR $5 IN ('test','refresh'))")
  .bind(wid).bind(&cid).bind(version).bind(get(r,"provider")?).bind(op).fetch_optional(self.connection()).await.map_err(db_error)?;
         Ok(active.is_some_and(|v| stamp(&v) == r["stamp"]))
     }
     pub async fn connector_live(&mut self, svc: &Services<'_>, a: &Attempt) -> Result<bool> {
-        let now = self.connector_lock().await?;
+        let now = self.connector_now().await?;
         let row = self.work_row(a).await?;
         let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND state='sending' AND claim_until>clock_timestamp())")
  .bind(self.context().wid()).bind(a.key.as_str()).bind(a.attempt_id).fetch_one(self.connection()).await.map_err(db_error)?;
@@ -189,6 +293,8 @@ impl PgWrite {
         }
         self.valid_work(svc, &row, now).await
     }
+}
+impl PgWrite {
     pub async fn start_connector(
         &mut self,
         svc: &Services<'_>,
@@ -217,7 +323,12 @@ impl PgWrite {
                 target
             };
             let row = self.connector(id).await?;
-            args["credential"] = secret(svc, &row, now)?;
+            let Ok(credential) = secret(svc, &row, now) else {
+                self.end_work(a, &json!({"error":CHANGED}), Outcome::Failed)
+                    .await?;
+                return Ok(None);
+            };
+            args["credential"] = credential;
             args["url"] = row["url"].clone();
             args["transport"] = row["transport"].clone();
         }
@@ -235,19 +346,52 @@ impl PgWrite {
         self.notify_on_commit("connector.result");
         Ok(())
     }
-    pub async fn settle_connector(
+    /// The transport has not run. Requeue through the normal outbox budget.
+    pub async fn defer_unsent_connector(&mut self, svc: &Services<'_>, a: &Attempt) -> Result<()> {
+        self.settle_connector(svc, a, Completion::Busy).await
+    }
+    pub(super) async fn settle_connector(
         &mut self,
         svc: &Services<'_>,
         a: &Attempt,
         completion: Completion,
     ) -> Result<()> {
+        job(self)?;
+        if !matches!(completion, Completion::Busy) {
+            let bytes = zeroize::Zeroizing::new(
+                serde_json::to_vec(&completion).map_err(|_| CoreError::Internal)?,
+            );
+            if !self
+                .new_workflow_result(a, WORK, RequestHash::of(&bytes))
+                .await?
+            {
+                return Ok(());
+            }
+        }
         let now = self.connector_lock().await?;
         let wid = self.context().wid();
         let r = self.work_row(a).await?;
+        if !r["result"].is_null() {
+            return Err(CoreError::Conflict);
+        }
         let target = get(&r, "target")?;
         let op = get(&r, "operation")?;
         let p = get(&r, "provider")?;
         let version = num(&r, "version")?;
+        if matches!(completion, Completion::Busy) {
+            // Validation failed before any I/O. Only the first unsent request may be returned to the queue.
+            self.finish(a, Outcome::RetryNotExecuted).await?;
+            let exhausted=sqlx::query("UPDATE app.connector_work SET result='{\"busy\":true}',material=NULL
+                WHERE wid=$1 AND id=$2 AND EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND effect_key=$3 AND state='failed')")
+                .bind(wid).bind(&a.payload_ref).bind(a.key.as_str()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+            if exhausted > 0 {
+                if auth(op) {
+                    self.oauth_error(target, "服务繁忙，请稍后重试").await?;
+                }
+                self.notify_on_commit("connector.result");
+            }
+            return Ok(());
+        }
         let mut outcome = if matches!(completion, Completion::Unknown) {
             Outcome::Unknown
         } else if matches!(completion, Completion::Denied | Completion::Failed(_)) {
@@ -262,6 +406,23 @@ impl PgWrite {
             return self.end_work(a, &json!({"error":CHANGED}), outcome).await;
         }
         let result = match completion {
+            Completion::Unknown => {
+                if p == "github" && op == "refresh" {
+                    self.warn_github_refresh(target, version, get(&r, "stamp")?)
+                        .await?;
+                }
+                if auth(op) {
+                    self.oauth_error(target, "连接结果未确认，请重新连接")
+                        .await?;
+                }
+                json!({"unknown":true})
+            }
+            Completion::Value(v) if op == "identify" => {
+                sqlx::query("UPDATE app.personal_connector_monitors SET state_json=(state_json::jsonb || jsonb_build_object('accountLogin',$3::text,'accountStamp',$4::text))::text
+                    WHERE wid=$1 AND id=$2 AND connector_id=$5")
+                    .bind(wid).bind(get(&r,"monitor_id")?).bind(get(&v,"account")?).bind(get(&r,"stamp")?).bind(target).execute(self.connection()).await.map_err(db_error)?;
+                json!({"ok":true})
+            }
             Completion::Value(v) if op == "mail" => {
                 json!({"encrypted":svc.key.encrypt_json(&v)?})
             }
@@ -269,10 +430,14 @@ impl PgWrite {
             Completion::Value(v) if op == "revoke" => v,
             Completion::Value(v) if op == "refresh" => {
                 let enc = svc.key.encrypt_json(&v["credential"])?;
-                let n=sqlx::query("UPDATE app.personal_connectors SET credential=$4 WHERE wid=$1 AND id=$2 AND version=$3 AND provider='gmail' AND enabled=1")
- .bind(wid).bind(target).bind(version).bind(enc).execute(self.connection()).await.map_err(db_error)?;
+                let refreshed = (p == "github").then(|| sha(&enc));
+                let n=sqlx::query("UPDATE app.personal_connectors SET credential=$4,error=NULL,scan_stamp=$6,scan_refreshed=$6::text IS NOT NULL,scan_retry_at=NULL WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$5")
+ .bind(wid).bind(target).bind(version).bind(enc).bind(p).bind(refreshed).execute(self.connection()).await.map_err(db_error)?;
                 if n.rows_affected() != 1 {
                     return Err(CoreError::Conflict);
+                }
+                if p == "github" {
+                    self.notify_on_commit(TICK);
                 }
                 json!({"ok":true})
             }
@@ -280,7 +445,11 @@ impl PgWrite {
                 let row = self.connector(target).await?;
                 let old = row["account"].as_str();
                 let next = v["account"].as_str();
-                if old.zip(next).is_some_and(|(o, n)| {
+                if old.is_none() && next.is_some() && sqlx::query_scalar::<_,bool>(
+                    "SELECT EXISTS(SELECT FROM app.personal_connectors WHERE wid=$1 AND provider=$2 AND id<>$3 AND lower(account)=lower($4))")
+                    .bind(wid).bind(p).bind(target).bind(next).fetch_one(self.connection()).await.map_err(db_error)? {
+                    json!({"error":"此账号已连接，请在已有连接中重新授权"})
+                } else if old.zip(next).is_some_and(|(o, n)| {
                     if p == "gmail" {
                         o != n
                     } else {
@@ -296,27 +465,55 @@ impl PgWrite {
                 }
             }
             Completion::Scan(scan) if op == "scan" => {
-                let data: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)
-                    .map_err(|_| CoreError::Internal)?;
-                self.apply_scan(svc, &data["monitor"], scan, now).await?;
-                json!({"ok":true})
+                // Admission can create tasks. Register only the encrypted observation.
+                // A null result keeps the existing single-flight constraint active.
+                self.finish(a, Outcome::Sent(&a.payload_ref)).await?;
+                sqlx::query("UPDATE app.connector_work SET pending_scan=$3 WHERE wid=$1 AND id=$2")
+                    .bind(wid)
+                    .bind(&a.payload_ref)
+                    .bind(svc.key.encrypt_json(&scan)?)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                self.notify_on_commit(TICK);
+                return Ok(());
             }
             other => {
-                let denied = matches!(other, Completion::Denied)
-                    || op == "refresh" && matches!(other, Completion::Unknown);
+                let denied = matches!(other, Completion::Denied);
                 let message = match other {
                     Completion::Failed(s) => s,
                     Completion::Denied if p == "github" => GH_AUTH,
                     Completion::Denied => GMAIL_AUTH,
                     _ => failure(p),
                 };
+                // A scan's first denial schedules one shared refresh in
+                // the next tick. Registration itself performs no external I/O.
+                if denied && op == "scan" && p == "github" {
+                    let args: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)
+                        .map_err(|_| CoreError::Internal)?;
+                    let cid = get(&args, "connector")?;
+                    let row = self.connector(cid).await?;
+                    if args["refreshed"] != true && refreshable(p, &secret(svc, &row, now)?) {
+                        sqlx::query("UPDATE app.personal_connectors SET scan_stamp=$3,scan_refreshed=false
+                            WHERE wid=$1 AND id=$2 AND (scan_stamp IS DISTINCT FROM $3 OR scan_refreshed)")
+                            .bind(wid).bind(cid).bind(get(&r,"stamp")?).execute(self.connection()).await.map_err(db_error)?;
+                        self.notify_on_commit(TICK);
+                        return self
+                            .end_work(a, &json!({"refreshRequired":true}), Outcome::Failed)
+                            .await;
+                    }
+                }
+                if op == "refresh" && p == "github" && !denied {
+                    sqlx::query("UPDATE app.personal_connectors SET scan_retry_at=$3 WHERE wid=$1 AND id=$2")
+                        .bind(wid).bind(target).bind(now+60000).execute(self.connection()).await.map_err(db_error)?;
+                }
                 if op == "revoke" {
                     warning(p)
                 } else if auth(op) {
                     self.oauth_error(target, message).await?
-                } else if op == "test"
-                    && p == "gmail"
+                } else if matches!(op, "test" | "mail")
                     && denied
+                    && refreshable(p, &secret(svc, &self.connector(target).await?, now)?)
                     && serde_json::from_str::<Value>(&svc.key.decrypt(get(&r, "material")?)?)
                         .map_err(|_| CoreError::Internal)?["refreshed"]
                         != true
@@ -326,9 +523,9 @@ impl PgWrite {
                     json!({"refresh":ticket})
                 } else {
                     if op == "scan" {
-                        sqlx::query("UPDATE app.personal_connector_monitors SET last_error=$3 WHERE wid=$1 AND id=$2").bind(wid).bind(target).bind(message).execute(self.connection()).await.map_err(db_error)?;
+                        sqlx::query("UPDATE app.personal_connector_monitors SET last_error=$3,last_run_at=$4 WHERE wid=$1 AND id=$2").bind(wid).bind(target).bind(message).bind(now).execute(self.connection()).await.map_err(db_error)?;
                     }
-                    if denied || op == "test" {
+                    if denied && p != "mcp" {
                         let (cid, ver) = if op == "scan" {
                             let args: Value =
                                 serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)
@@ -337,8 +534,8 @@ impl PgWrite {
                         } else {
                             (target.to_owned(), version)
                         };
-                        sqlx::query("UPDATE app.personal_connectors SET error=$4,credential=CASE WHEN $5 THEN NULL ELSE credential END,version=CASE WHEN $5 THEN version+1 ELSE version END WHERE wid=$1 AND id=$2 AND version=$3")
- .bind(wid).bind(cid).bind(ver).bind(message).bind(denied).execute(self.connection()).await.map_err(db_error)?;
+                        sqlx::query("UPDATE app.personal_connectors SET error=$4,credential=NULL,version=version+1 WHERE wid=$1 AND id=$2 AND version=$3")
+ .bind(wid).bind(cid).bind(ver).bind(message).execute(self.connection()).await.map_err(db_error)?;
                     }
                     if matches!(outcome, Outcome::Sent(_)) {
                         outcome = Outcome::Failed
@@ -347,6 +544,13 @@ impl PgWrite {
                 }
             }
         };
+        if let Some(message) = result["error"].as_str() {
+            outcome = Outcome::Failed;
+            if op == "test" {
+                sqlx::query("UPDATE app.personal_connectors SET error=$4 WHERE wid=$1 AND id=$2 AND version=$3")
+                    .bind(wid).bind(target).bind(version).bind(message).execute(self.connection()).await.map_err(db_error)?;
+            }
+        }
         self.end_work(a, &result, outcome).await
     }
 }

@@ -60,6 +60,177 @@ async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
 }
 
 struct Adapter;
+impl<T: Send> MailReader<T> for Adapter {
+    fn unread<'a>(&'a self, _: &'a mut T, _: &'a str, _: i64) -> Pending<'a, Unread> {
+        Box::pin(async { Ok(Unread { count: 0, seq: 0 }) })
+    }
+    fn organization_task<'a>(&'a self, _: &'a mut T, _: &'a str) -> Pending<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+impl Mail<PgWrite> for Adapter {
+    fn read<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        bot: &'a str,
+        _: i64,
+        _: i64,
+    ) -> Pending<'a, Vec<DmMessage>> {
+        Box::pin(async move {
+            Ok(vec![DmMessage {
+                bot_id: bot.into(),
+                topic: None,
+                seq: 1,
+                role: DmRole::User,
+                id: "msg".into(),
+                content: "hello".into(),
+                created_at: 42,
+                source_key: None,
+                sender_bot_id: None,
+                files: vec![DmFile {
+                    id: "file".into(),
+                    name: "file".into(),
+                    mime: "text/plain".into(),
+                    size: 10,
+                }],
+            }])
+        })
+    }
+    fn visible<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async { Ok(Some("visible".into())) })
+    }
+    fn intervening<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Pending<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn published<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        source: &'a str,
+    ) -> Pending<'a, Option<Published>> {
+        Box::pin(async move {
+            Ok(source.ends_with(":duplicate").then(|| Published {
+                message_id: "prev".into(),
+                conversation_id: "dm".into(),
+                seq: 1,
+                duplicate: true,
+            }))
+        })
+    }
+    fn attachment_name<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        bot: &'a str,
+        session: &'a str,
+        id: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async move {
+            assert_eq!(bot, "b");
+            assert_eq!(session, "ext-bot:b");
+            Ok((id == "file").then(|| "a[b]".into()))
+        })
+    }
+    fn publish<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        m: Publish<'a>,
+    ) -> Pending<'a, Published> {
+        Box::pin(async move {
+            assert_eq!(m.session, Some("ext-bot:b"));
+            assert_eq!(m.content, "text\n\n[a_b_](/api/attachments/file)");
+            Ok(Published {
+                message_id: "m".into(),
+                conversation_id: "dm".into(),
+                seq: 2,
+                duplicate: false,
+            })
+        })
+    }
+    fn return_mail<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: ReturnMail<'a>,
+    ) -> Pending<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+    fn start_mail<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pending<'a, Started> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
+impl<T: Send> ExternalReader<T> for Adapter {
+    fn device<'a>(&'a self, _: &'a mut T, id: &'a str) -> Pending<'a, Option<Device>> {
+        Box::pin(async move {
+            assert!(matches!(id, "device" | "busy-device"));
+            Ok(Some(Device {
+                online: true,
+                calls: i64::from(id == "busy-device"),
+                sessions: 0,
+                running: 0,
+            }))
+        })
+    }
+    fn group_workers<'a>(&'a self, _: &'a mut T, roots: &'a [String]) -> Pending<'a, Vec<String>> {
+        Box::pin(async move {
+            Ok(if roots.iter().any(|r| r == "lead") {
+                vec!["team-worker".into(), "ops-worker".into()]
+            } else {
+                vec![]
+            })
+        })
+    }
+    fn resource<'a>(&'a self, _: &'a mut T, r: Resource<'a>) -> Pending<'a, Response> {
+        Box::pin(async move {
+            assert_eq!(r.actor.id, "b");
+            assert!(r.input.get("botId").is_none());
+            Ok(Response::Json(match r.operation {
+                Op::Todos => json!({"todos":[]}),
+                Op::Memory | Op::EditMemory => {
+                    if r.operation == Op::EditMemory {
+                        assert_eq!(r.input["sourceKind"], "external_bot");
+                        assert_eq!(r.input["sourceRef"], "ext-bot:b");
+                        assert_eq!(r.input["excludeBotScope"], true);
+                    }
+                    match r.object {
+                        "absent" => json!({"scope":"workspace"}),
+                        "private" => json!({"scope":"bot","sensitivity":"normal"}),
+                        "missing" => json!({"sensitivity":"normal"}),
+                        _ => json!({"id":r.object,"scope":"project","sensitivity":"normal"}),
+                    }
+                }
+                Op::Sessions => {
+                    let all = ["lead", "team-worker", "ops-worker"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .chain((0..44).map(|n| format!("session{n}")))
+                        .filter(|k| !r.excluded_sessions.contains(k))
+                        .collect::<Vec<_>>();
+                    json!({"total":all.len(),"sessions":all.iter().take(40).map(|k|json!({"key":k})).collect::<Vec<_>>()})
+                }
+                Op::Session | Op::SendCli | Op::Interrupt => json!({"key":r.object}),
+                Op::Recall | Op::Search | Op::RequestSecret | Op::Rename | Op::DeleteSecret => {
+                    r.input.clone()
+                }
+                _ => return Err(CoreError::Forbidden),
+            }))
+        })
+    }
+    fn result<'a>(&'a self, _: &'a mut T, _: &'a Bot, _: &'a str) -> Pending<'a, Response> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
 impl Runtime<PgWrite> for Adapter {
     fn directory<'a>(&'a self, _: &'a mut PgWrite, v: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -106,39 +277,14 @@ impl Runtime<PgWrite> for Adapter {
             Ok(Some(("device".into(), "fixture".into())))
         })
     }
-    fn device<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, Option<Device>> {
-        Box::pin(async move {
-            assert_eq!(id, "device");
-            Ok(Some(Device {
-                online: true,
-                calls: 0,
-                sessions: 0,
-                running: 0,
-            }))
-        })
-    }
-    fn mail<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, op: Mail<'a>) -> Pending<'a, Value> {
-        Box::pin(async move {
-            match op {
-                Mail::Unread { after } => {
-                    assert_eq!(after, 0);
-                    Ok(json!({"count":0,"seq":0}))
-                }
-                Mail::Visible(_) => Ok(json!("visible")),
-                Mail::Intervening(_) => Ok(json!(false)),
-                _ => Err(CoreError::Forbidden),
-            }
-        })
-    }
-    fn resource<'a>(&'a self, _: &'a mut PgWrite, r: Resource<'a>) -> Pending<'a, Response> {
-        Box::pin(async move {
-            assert_eq!(r.actor.id, "b");
-            assert!(r.input.get("botId").is_none());
-            assert_eq!(r.operation, Op::Todos);
-            Ok(Response::Json(json!({"todos":[]})))
-        })
-    }
-    fn result<'a>(&'a self, _: &'a mut PgWrite, _: &'a Bot, _: &'a str) -> Pending<'a, Response> {
+    fn organize<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: i64,
+        _: Option<&'a Value>,
+    ) -> Pending<'a, Value> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
@@ -166,7 +312,7 @@ async fn seed<'a>(
     let store = db.store().await;
     let f = ctx.claim(&store, &call()).await.expect("claim");
     assert!(db.other.write(&ctx, &f).await.is_err());
-    db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');").await;
+    db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version) VALUES(app.current_wid(),'device','personal','local-owner','test','linux','1','bound','{}',1,1);").await;
     let svc = Services {
         key,
         port: &Adapter,
@@ -328,22 +474,75 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         };
         tx.commit().await.expect("save");
         let mut tx = store.write(&operator, &f).await.expect("dispatch");
+        tx.lock_workflow().await.expect("claim before dispatch");
         let a = tx.claim_due(WAKE, 1).await.expect("due").remove(0);
-        let job = tx
-            .external_dispatch(&svc, &a)
-            .await
-            .expect("material")
-            .expect("live");
+        tx.commit().await.expect("claimed");
+        let mut sweep = store.write(&operator, &f).await.expect("sweep");
+        sweep.lock_workflow().await.expect("workflow before bot");
+        sweep.ext_row("b").await.expect("bot");
+        let mut tx = store.write(&operator, &f).await.expect("dispatch");
+        let job = {
+            let mut dispatch = std::pin::pin!(tx.external_dispatch(&svc, &a));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(65), &mut dispatch)
+                    .await
+                    .is_err()
+            );
+            // Without the workflow lock the dispatcher already owns the wake
+            // row while it is blocked on the bot held by sweep.
+            sqlx::query("SELECT FROM app.external_wakes WHERE wid=$1 AND id=$2 FOR UPDATE NOWAIT")
+                .bind(db.wid)
+                .bind(&ticket)
+                .fetch_one(sweep.connection())
+                .await
+                .expect("no inverted wake lock");
+            sweep.commit().await.expect("release");
+            dispatch.await.expect("material").expect("live")
+        };
         assert!(
             tx.sending_external(&svc, &a, &job)
                 .await
                 .expect("preflight")
         );
         tx.commit().await.expect("send");
-        let mut tx = store.write(&operator, &f).await.expect("finish");
-        tx.finish_external(&a, &job, Some(204))
+        let mut a = a;
+        let reply = ExternalResult::Wake(&a, &job, Some(204));
+        store
+            .register_result(&operator, &f, &reply)
             .await
             .expect("confirmed");
+        let cursor = async || {
+            let mut read = store.read(&operator).await.expect("snapshot");
+            sqlx::query_scalar::<_, i64>("SELECT cursor_value FROM app.sync_head WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(read.connection())
+                .await
+                .expect("cursor")
+        };
+        let once = cursor().await;
+        store
+            .register_result(&operator, &f, &reply)
+            .await
+            .expect("repeat");
+        assert_eq!(
+            store
+                .register_result(&operator, &f, &ExternalResult::Wake(&a, &job, Some(503)))
+                .await,
+            Err(CoreError::Conflict)
+        );
+        a.attempt_id = Uuid::new_v4();
+        assert_eq!(
+            store
+                .register_result(&operator, &f, &ExternalResult::Wake(&a, &job, Some(204)))
+                .await,
+            Err(CoreError::StaleFence)
+        );
+        assert_eq!(
+            cursor().await,
+            once,
+            "replay or conflict emitted another event"
+        );
+        let mut tx = store.write(&operator, &f).await.expect("finish");
         assert_eq!(
             tx.wake_result(&ticket, None)
                 .await
@@ -358,6 +557,7 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
             .expect("hold");
         tx.commit().await.expect("enqueued");
         let mut tx = store.write(&operator, &f).await.expect("dispatch");
+        tx.lock_workflow().await.expect("claim before dispatch");
         let a = tx.claim_due(WAKE, 1).await.expect("due").remove(0);
         let job = tx
             .external_dispatch(&svc, &a)
@@ -373,6 +573,20 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         let store = db.fresh_store().await;
         let f = device.claim(&store, &call()).await.expect("claim");
         let mut tx = store.write(&device, &f).await.expect("status");
+        tx.lock_workflow().await.expect("order");
+        sqlx::query("UPDATE app.external_holds SET state=state-'pending' WHERE wid=$1")
+            .bind(db.wid)
+            .execute(tx.connection())
+            .await
+            .expect("pending window expired");
+        let wrong = json!({"lease":id(),"seq":hold["leaseSeq"],"startedAt":1});
+        let unrecognized = tx
+            .external_hold_status(&Adapter, "device", &wrong)
+            .await
+            .expect("wrong lease");
+        assert!(unrecognized["latestLeaseId"].is_null());
+        let mut lease = lease;
+        lease["startedAt"] = json!(1);
         let info = tx
             .external_hold_status(&Adapter, "device", &lease)
             .await
@@ -391,6 +605,15 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         tx.lock_workflow().await.expect("recover and release");
         tx.recover_effects().await.expect("recover");
         assert!(tx.unknown_attempt(&a.key).await.expect("unknown").is_some());
+        let ack: bool = sqlx::query_scalar(
+            "SELECT result->>'acknowledged'='true' FROM app.external_wakes WHERE wid=$1 AND id=$2",
+        )
+        .bind(db.wid)
+        .bind(&a.payload_ref)
+        .fetch_one(tx.connection())
+        .await
+        .expect("acknowledged");
+        assert!(ack);
         assert!(tx.claim_due(WAKE, 2).await.expect("no replay").is_empty());
         let reply = json_response(
             tx.external_owner(&svc, Op::Sleep, &json!({"deviceId":"device"}))
@@ -398,6 +621,7 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
                 .expect("sleep"),
         );
         assert_eq!(reply["state"], "releasing");
+
         sqlx::query("INSERT INTO app.external_bot_delegations(wid,call_id,bot_id,sender_id,conversation_id,session_id,message_id,message_seq,created_at)
  SELECT app.current_wid(),'call'||n,'b','sender','conv','session','m'||n,n,floor(extract(epoch from clock_timestamp())*1000) FROM generate_series(1,2) n")
  .execute(tx.connection()).await.expect("pending");
@@ -424,7 +648,19 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
                 .expect("replay")
                 .is_none()
         );
+        tx.match_external_reply(&Adapter, "b", "fifo", &json!({"replyToSeq":null}))
+            .await
+            .expect("null reference");
+        assert!(
+            tx.take_external_reply(&Adapter, "call1", "b")
+                .await
+                .expect("fifo")
+                .is_some()
+        );
         tx.commit().await.expect("close");
     }
     isolated(scenario).await;
 }
+
+#[path = "review_tests.rs"]
+mod review_tests;

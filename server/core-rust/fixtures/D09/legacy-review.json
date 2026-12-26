@@ -16,6 +16,16 @@
   ],
   "sensitive": [
     {
+      "text": "omd_old-omd_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
+      "text": "omg_old-omg_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+      "sensitive": true,
+      "excerpt": "[敏感内容已省略]"
+    },
+    {
       "text": "",
       "sensitive": false,
       "excerpt": ""

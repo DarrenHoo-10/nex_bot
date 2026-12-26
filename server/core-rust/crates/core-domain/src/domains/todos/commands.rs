@@ -31,7 +31,7 @@ pub fn optional(v: &Value, max: usize) -> Result<&str> {
         .map(str::trim)
         .ok_or_else(|| invalid("请输入有效内容（长度超出限制或类型不正确）"))
 }
-fn date(v: &Value) -> Result<&str> {
+pub(super) fn date(v: &Value) -> Result<&str> {
     let s = optional(v, 10)?;
     if s.is_empty() {
         return Ok("");

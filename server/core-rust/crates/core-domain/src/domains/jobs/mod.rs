@@ -63,6 +63,8 @@ pub fn num(v: &Value, k: &str) -> Result<i64> {
 }
 #[derive(Default)]
 pub struct Facts {
+    /// D08 resolves the current round's origin, independent of a channel session.
+    pub from_external_bot: bool,
     pub pending: bool,
     pub leased: bool,
     pub worker: bool,
@@ -81,6 +83,10 @@ pub struct Transcript {
 /// D03/D07/D08/D04. Return facts for the given round under the same snapshot.
 /// Visual lookup checks the transcript entry's conversation and forgetting marker.
 pub trait Reader<T>: Send + Sync {
+    fn context<'a>(&'a self, tx: &'a mut T, task: &'a str) -> Pending<'a, ToolContext>;
+    /// Workspace-scoped D08 workers already admitted while their task is still
+    /// marked queued. Resolve once per running/queued page before LIMIT.
+    fn worker_tasks<'a>(&'a self, tx: &'a mut T) -> Pending<'a, Vec<String>>;
     fn facts<'a>(
         &'a self,
         tx: &'a mut T,
@@ -117,6 +123,7 @@ pub struct Message<'a> {
     pub content: String,
 }
 pub struct ToolContext {
+    pub from_external_bot: bool,
     pub private: bool,
     pub external: bool,
     pub topic: Option<String>,
@@ -179,7 +186,6 @@ pub trait Runtime<T>: Reader<T> {
         exclude: Option<&'a str>,
         device: &'a str,
     ) -> Pending<'a, Sources>;
-    fn context<'a>(&'a self, tx: &'a mut T, task: &'a str) -> Pending<'a, ToolContext>;
     fn release_leases<'a>(&'a self, tx: &'a mut T, task: &'a str) -> Pending<'a, ()>;
     fn free_resource<'a>(&'a self, tx: &'a mut T, resource: &'a str)
     -> Pending<'a, Option<String>>;

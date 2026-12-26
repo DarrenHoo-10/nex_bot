@@ -7,11 +7,7 @@ fn shared(row: RowView<'_>) -> Result<bool> {
 
 fn classify(value: &Value) -> Result<bool> {
     match value {
-        Value::Text(id)
-            if id.starts_with("identity-login:") || id.starts_with("identity-session:") =>
-        {
-            Ok(true)
-        }
+        Value::Text(id) if crate::mapping::identity::identity_secret(id) => Ok(true),
         Value::Text(id)
             if matches!(
                 id.as_str(),
@@ -52,19 +48,8 @@ fn secret_kind(id: &str) -> &str {
 }
 
 pub const TABLES: &[Mapping] = &[
-    Mapping {
-        disposition: Disposition::Split,
-        filter: shared,
-        ..Mapping::copy(
-            "secrets",
-            "control.secrets",
-            &["id"],
-            &[
-                Column::new("id", Kind::Text),
-                Column::new("ciphertext", Kind::Ciphertext),
-            ],
-        )
-    },
+    // D02 alone imports identity-session and identity-login. The filtered
+    // count in this mapping's audit must equal its share of the split.
     Mapping {
         disposition: Disposition::Split,
         filter: |row| Ok(!shared(row)?),
@@ -264,6 +249,7 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                 let identity = key.encrypt("fixture").expect("identity");
                 for id in [
                     "identity-session:test",
+                    "identity-login:test",
                     "vault:sec_aaaaaaaaaaaa",
                     "node-config",
                     "host-node-pair",
@@ -283,10 +269,6 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                 }
             }
             db.phase("IMPORTING").await;
-            sqlx::query("SELECT control.provision_vault_roles()")
-                .execute(&db.admin)
-                .await
-                .expect("grant");
             let secrets = crate::import::Secrets::from_root(&[77; 32], None).expect("key");
             let mut plan = Plan {
                 wid: db.wid,
@@ -295,6 +277,13 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                 secrets: Some(&secrets),
                 seal: false,
             };
+            let mut tables = TABLES.to_vec();
+            tables.push(
+                *crate::mapping::identity::TABLES
+                    .iter()
+                    .find(|m| m.target == "control.identity_secrets")
+                    .expect("D02 split"),
+            );
             for seal in [false, true] {
                 plan.seal = seal;
                 let report = plan
@@ -302,13 +291,19 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                         &db.import,
                         &[Snapshot {
                             path: &path,
-                            tables: TABLES,
+                            tables: &tables,
                         }],
                         |_| true,
                     )
                     .await
                     .expect("import");
-                assert_eq!(report.checked, 8);
+                assert_eq!(report.checked, 9);
+                let audit = report
+                    .mappings
+                    .iter()
+                    .find(|m| m.target == "app.secrets")
+                    .expect("vault audit");
+                assert_eq!(audit.filtered, 2);
                 let saved = sqlx::query_scalar::<_, String>(
                     "SELECT ciphertext FROM app.secrets WHERE id='vault:sec_aaaaaaaaaaaa'",
                 )
@@ -324,13 +319,15 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                 );
             }
 
-            assert_eq!(
-                sqlx::query_scalar::<_, String>("SELECT id FROM control.secrets")
-                    .fetch_one(&db.admin)
-                    .await
-                    .expect("shared"),
-                "identity-session:test"
-            );
+            let counts: (i64, i64) = sqlx::query_as(
+                "SELECT
+                (SELECT count(*) FROM control.identity_secrets WHERE id LIKE 'identity-%'),
+                (SELECT count(*) FROM app.secrets WHERE id LIKE 'identity-%')",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .expect("one authority");
+            assert_eq!(counts, (2, 0));
             assert_eq!(
                 sqlx::query_scalar::<_, String>(
                     "SELECT id FROM app.secrets WHERE id='node-config'"
@@ -348,7 +345,7 @@ INSERT INTO vault_items VALUES('sec_aaaaaaaaaaaa','personal','local-owner','exam
                 9351
             );
             assert!(
-                sqlx::query("SELECT * FROM control.secrets")
+                sqlx::query("SELECT * FROM control.identity_secrets")
                     .execute(&db.runtime)
                     .await
                     .is_err()

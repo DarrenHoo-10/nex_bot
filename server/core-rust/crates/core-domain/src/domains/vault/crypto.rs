@@ -25,9 +25,7 @@ impl VaultKey {
         self.0.encrypt_json(value)
     }
     pub fn decrypt(&self, ciphertext: &str) -> Result<Zeroizing<String>> {
-        self.0
-            .decrypt(ciphertext)
-            .map_err(|_| error(500, "密钥密文解密失败"))
+        self.0.decrypt(ciphertext)
     }
     pub fn seal(&self, id: &str, values: &Values) -> Result<String> {
         self.encrypt_json(&Envelope {
@@ -37,7 +35,9 @@ impl VaultKey {
         })
     }
     pub fn open(&self, id: &str, ciphertext: &str) -> Result<Values> {
-        let clear = self.decrypt(ciphertext)?;
+        let clear = self
+            .decrypt(ciphertext)
+            .map_err(|_| error(500, "密钥密文解密失败"))?;
         let envelope: Envelope<BTreeMap<String, String>> =
             serde_json::from_str(&clear).map_err(|_| error(500, "密钥密文校验失败"))?;
         let values = Values(envelope.values);
@@ -54,6 +54,10 @@ fn envelope_is_item_bound_and_output_redacts_longest_first() {
         ("a".into(), "short".into()),
         ("b".into(), "shorter".into()),
     ]));
+    assert!(matches!(
+        key.decrypt("bad"),
+        Err(crate::CoreError::Internal)
+    ));
     let encrypted = key.seal("a", &v).expect("seal");
     assert!(key.open("b", &encrypted).is_err());
     assert_eq!(

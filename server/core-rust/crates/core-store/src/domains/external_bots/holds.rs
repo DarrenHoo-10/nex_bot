@@ -5,14 +5,43 @@ fn active(d: &Device, s: &mut Value, now: i64) -> bool {
     }
     d.calls > 0 || (d.sessions > 0 && now - s["busy"].as_i64().unwrap_or(now) < 1_800_000)
 }
-fn expire(s: &mut Value, now: i64) {
-    for (name, ttl) in [("current", 660000), ("pending", 25000)] {
+// A new pending command supersedes every older issuance. The longer
+// issuance window is for acknowledgements after pending has expired.
+fn issued(s: &Value, lease: &str) -> bool {
+    !lease.is_empty()
+        && (s["pending"]["leaseId"] == lease
+            || (s["pending"].is_null() && s["issued"]["leaseId"] == lease))
+}
+pub(super) fn expire(s: &mut Value, now: i64) {
+    if s["unknown"] == true {
+        // Old rows may have lost pending. last is the Core-issued lease sequence.
+        let until = s["unknownUntil"].as_i64().unwrap_or_else(|| {
+            s["pending"]["startedAt"]
+                .as_i64()
+                .or_else(|| s["last"].as_i64())
+                .unwrap_or(0)
+                .saturating_add(660000)
+        });
+        if now >= until {
+            s["unknown"] = json!(false);
+            s["retryAt"] = json!(0);
+        }
+    }
+    for (name, ttl) in [("current", 660000), ("pending", 25000), ("issued", 660000)] {
         if s[name]["startedAt"]
             .as_i64()
             .is_some_and(|t| now - t >= ttl)
         {
             s[name] = Value::Null
         }
+    }
+    if s["release"] == true
+        && s["current"].is_null()
+        && s["pending"].is_null()
+        && s["unknown"] != true
+        && s["releasedAt"].as_i64().unwrap_or(0).saturating_add(660000) <= now
+    {
+        s["release"] = json!(false);
     }
 }
 impl PgWrite {
@@ -44,7 +73,10 @@ impl PgWrite {
             .device(self, device)
             .await?
             .ok_or(CoreError::Forbidden)?;
-        let seq = integer(&input["seq"]).unwrap_or(0);
+        let seq = match input.get("seq") {
+            None => 0,
+            Some(value) => integer(value).ok_or_else(|| invalid("租约序号无效"))?,
+        };
         if seq < 0 || seq > now + 60000 {
             return Err(invalid("租约序号无效"));
         }
@@ -61,38 +93,47 @@ impl PgWrite {
             return Err(invalid("租约编号无效"));
         }
         let release = s["release"] == true;
-        if !lease.is_empty() && d.online && !release {
-            if s["pending"]["leaseId"] == lease {
-                s["current"] = s["pending"].take();
-                s["retryAt"] = json!(0);
-                s["failures"] = json!(0);
-                s["unknown"] = json!(false)
-            } else if s["pending"].is_null()
-                && (s["current"].is_null() || seq > s["current"]["leaseSeq"].as_i64().unwrap_or(0))
-            {
-                let start = integer(&input["startedAt"])
-                    .filter(|n| *n > 0)
-                    .unwrap_or(now)
-                    .min(now);
-                let next = if seq > 0 { seq } else { start };
-                if now - start < 660000 && next > s["accepted"].as_i64().unwrap_or(0) {
-                    s["current"] = json!({"leaseId":lease,"leaseSeq":next,"startedAt":start});
-                    s["last"] = json!(next.max(s["last"].as_i64().unwrap_or_default()));
-                    s["unknown"] = json!(false)
-                }
+        let matches = issued(&s, lease);
+        if !lease.is_empty() && !matches && s["current"]["leaseId"] != lease {
+            // Device sequence numbers never establish authority or extend a lease.
+            return Ok(json!({"deviceId":device,"online":d.online,"active":false,
+                "activeCalls":d.calls,"activeSessions":d.sessions,"release":true,"superseded":true,
+                "latestLeaseId":s["current"]["leaseId"],"serverTime":now}));
+        }
+        if matches && d.online && !release {
+            s["current"] = if s["pending"].is_null() {
+                s["issued"].take()
+            } else {
+                s["pending"].take()
+            };
+            s["issued"] = Value::Null;
+            s["retryAt"] = json!(0);
+            s["failures"] = json!(0);
+            s["unknown"] = json!(false);
+            if let Some(receipt) = s["receipt"].as_str() {
+                sqlx::query(
+                    "UPDATE app.external_wakes SET envelope=NULL,
+                        result=jsonb_build_object('ok',true,'detail','已发送','acknowledged',true)
+                        WHERE wid=$1 AND id=$2 AND bot_id=$3 AND kind='hold'",
+                )
+                .bind(self.context().wid())
+                .bind(receipt)
+                .bind(&bot)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
             }
         }
         if s["current"].is_object() {
-            s["accepted"] = s["current"]["leaseSeq"].clone()
+            s["accepted"] = s["current"]["leaseSeq"].clone();
+            if s["unknown"] != true {
+                s["renewing"] = json!(false);
+            }
         }
-        let superseded = !lease.is_empty()
-            && s["current"].is_object()
-            && s["current"]["leaseId"] != lease
-            && s["pending"]["leaseId"] != lease;
         let active = active(&d, &mut s, now);
         self.save_slots(&bot, device, &s).await?;
         Ok(
-            json!({"deviceId":device,"online":d.online,"active":active,"activeCalls":d.calls,"activeSessions":d.sessions,"release":release||superseded,"superseded":superseded,"latestLeaseId":s["current"]["leaseId"],"serverTime":now}),
+            json!({"deviceId":device,"online":d.online,"active":active,"activeCalls":d.calls,"activeSessions":d.sessions,"release":release,"superseded":false,"latestLeaseId":s["current"]["leaseId"],"serverTime":now}),
         )
     }
     pub(super) async fn external_sleep(&mut self, port: &Port, device: &str) -> Result<Value> {
@@ -106,13 +147,15 @@ impl PgWrite {
         if d.sessions > 0 || d.calls > 0 {
             return Err(error(409, "设备有活跃会话或调用，暂不能休眠"));
         }
-        if s["pending"].is_null() && s["current"].is_null() {
+        if s["pending"].is_null() && s["current"].is_null() && s["unknown"] != true {
             if d.online {
                 return Err(error(409, "设备没有可释放的保活租约"));
             }
             return Ok(json!({"ok":true,"state":"asleep"}));
         }
         s["release"] = json!(true);
+        s["releasedAt"] = json!(self.external_now().await?);
+        s["renewing"] = json!(false);
         self.save_slots(&bot, device, &s).await?;
         Ok(json!({"ok":true,"state":"releasing"}))
     }
@@ -131,13 +174,29 @@ impl PgWrite {
         let view = |ok: bool, detail: &str| {
             Response::Json(json!({"ok":ok,"detail":detail,"online":d.online}))
         };
+        let info = self.device_wake_info(device).await?;
+        if !info.as_ref().is_some_and(|i| i.wakeable) {
+            return Ok(view(
+                false,
+                info.as_ref()
+                    .and_then(|i| i.wake_error.as_deref())
+                    .unwrap_or("该设备未配置远程唤醒"),
+            ));
+        }
         let Some((bot, mut s)) = self.slots(device).await? else {
             return Ok(view(false, "该设备未配置远程唤醒"));
         };
         if s["pending"].is_object()
+            && s["release"] != true
             && let Some(k) = s["receipt"].as_str()
         {
-            return Ok(Response::Pending(k.into()));
+            let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.external_wakes w JOIN app.outbox o ON (o.wid,o.payload_ref)=(w.wid,w.id)
+               WHERE w.wid=$1 AND w.id=$2 AND w.kind='hold' AND o.kind='external.wake'
+               AND (w.result->>'ok'='true' OR (w.result IS NULL AND o.state IN ('ready','claimed','sending'))))")
+               .bind(self.context().wid()).bind(k).fetch_one(self.connection()).await.map_err(db_error)?;
+            if live {
+                return Ok(Response::Pending(k.into()));
+            }
         }
         if !force && d.online {
             return Ok(view(true, "设备已在线"));
@@ -163,10 +222,13 @@ impl PgWrite {
             .await?;
         if let Response::Pending(ref k) = result {
             s["pending"] = json!({"leaseId":lease,"startedAt":now,"leaseSeq":seq});
+            s["issued"] = s["pending"].clone();
             s["receipt"] = json!(k);
             s["last"] = json!(seq);
             s["release"] = json!(false);
+            s["renewing"] = json!(s["current"].is_object() || s["renewing"] == true);
             s["unknown"] = json!(true);
+            s["unknownUntil"] = json!(now + 660000);
             self.save_slots(&bot, device, &s).await?
         }
         Ok(result)
@@ -189,11 +251,15 @@ impl PgWrite {
         let device = get(&v, "deviceId")?;
         if let Some((bot, mut s)) = self.slots(device).await?
             && bot == job.bot
-            && s["pending"]["leaseId"] == v["leaseId"]
+            && issued(&s, get(&v, "leaseId")?)
         {
             s["unknown"] = json!(status.is_none());
             if status.is_some_and(|code| !(200..300).contains(&code)) {
-                s["pending"] = Value::Null
+                s["pending"] = Value::Null;
+                s["issued"] = Value::Null;
+            }
+            if status.is_some() {
+                s["renewing"] = json!(false);
             }
             let failures = s["failures"].as_i64().unwrap_or_default() + 1;
             s["failures"] = json!(failures);
@@ -208,12 +274,51 @@ impl PgWrite {
         }
         Ok(())
     }
-    pub async fn renew_external(&mut self, svc: &Services<'_>) -> Result<()> {
+    pub async fn record_external_presence(
+        &mut self,
+        rows: &[(String, bool, String, i64)],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        trusted(self.context())?;
+        let now = self.ext_lock().await?;
+        let values=rows.iter().map(|(bot,signal,digest,at)|json!({"bot":bot,"signal":signal,"digest":digest,"at":(*at).min(now)})).collect::<Vec<_>>();
+        sqlx::query("WITH seen AS (SELECT x.bot,max(x.at) AS at,max(x.at) FILTER(WHERE x.signal) AS signal_at
+                FROM jsonb_to_recordset($2::jsonb) AS x(bot text,signal boolean,digest text,at bigint)
+                JOIN app.external_bots b ON b.wid=$1 AND b.bot_id=x.bot
+                WHERE x.digest=CASE WHEN x.signal THEN b.signal_key_hash ELSE b.token_hash END GROUP BY x.bot)
+            UPDATE app.external_bots e SET last_seen_at=greatest(e.last_seen_at,s.at),
+                signal_last_seen_at=greatest(e.signal_last_seen_at,s.signal_at)
+            FROM seen s WHERE e.wid=$1 AND e.bot_id=s.bot AND
+                (s.at>=coalesce(e.last_seen_at,0)+60000 OR s.signal_at>=coalesce(e.signal_last_seen_at,0)+45000)")
+            .bind(self.context().wid()).bind(json!(values)).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn renew_external(&mut self, svc: &Services<'_>) -> Result<bool> {
         trusted(self.context())?;
         let now = self.ext_lock().await?;
         let wid = self.context().wid();
-        sqlx::query("UPDATE app.external_bot_pairing_codes SET status='expired' WHERE wid=$1 AND status='pending' AND expires_at<=$2").bind(wid).bind(now).execute(self.connection()).await.map_err(db_error)?;
-        let ids:Vec<String>=sqlx::query_scalar("SELECT device_id FROM app.external_holds WHERE wid=$1 AND (jsonb_typeof(state->'current')='object' OR jsonb_typeof(state->'pending')='object')").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
+        let expired=sqlx::query("UPDATE app.external_bot_pairing_codes SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
+            SELECT ctid FROM app.external_bot_pairing_codes WHERE wid=$1 AND status='pending' AND expires_at<=$2
+            ORDER BY expires_at LIMIT 128))").bind(wid).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let mut ids:Vec<String>=sqlx::query_scalar("SELECT device_id FROM app.external_holds WHERE wid=$1 AND sweep_at<=$2
+            AND (jsonb_typeof(state->'current')='object' OR jsonb_typeof(state->'pending')='object' OR state->>'unknown'='true'
+            OR state->>'renewing'='true' OR state->>'release'='true') ORDER BY sweep_at, device_id LIMIT 33")
+            .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        let more = ids.len() > 32;
+        if more {
+            ids.truncate(32);
+            sqlx::query(
+                "UPDATE app.external_holds SET sweep_at=$3 WHERE wid=$1 AND device_id=ANY($2)",
+            )
+            .bind(wid)
+            .bind(&ids)
+            .bind(now + 30000)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
         for device in ids {
             let Some((bot, mut s)) = self.slots(&device).await? else {
                 continue;
@@ -221,21 +326,35 @@ impl PgWrite {
             let Some(d) = svc.port.device(self, &device).await? else {
                 continue;
             };
-            let renew = s["current"]["startedAt"]
-                .as_i64()
-                .is_some_and(|t| now - t >= 580000)
+            let renew = (s["renewing"] == true
+                || s["current"]["startedAt"]
+                    .as_i64()
+                    .is_some_and(|t| now - t >= 580000))
                 && s["pending"].is_null()
                 && s["release"] != true
                 && s["unknown"] != true
                 && s["retryAt"].as_i64().unwrap_or_default() <= now
                 && d.online
                 && active(&d, &mut s, now);
+            if s["renewing"] == true && s["unknown"] != true {
+                s["renewing"] = json!(false);
+            }
             self.save_slots(&bot, &device, &s).await?;
             if renew {
                 self.external_hold(svc, &device, true).await?;
             }
         }
-        sqlx::query("UPDATE app.external_wakes SET envelope=NULL,result='{\"ok\":false,\"detail\":\"唤醒暂时失败，请稍后重试\"}' WHERE wid=$1 AND created_at<$2 AND envelope IS NOT NULL").bind(wid).bind(now-120000).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        // Expired sends are inconclusive. Do not treat an absent ACK as an
+        // upstream rejection. Keep the attempt metadata until reconciliation.
+        let closed=sqlx::query("UPDATE app.external_wakes SET envelope=NULL,result='{\"unknown\":true}'
+            WHERE wid=$1 AND ctid=ANY(ARRAY(SELECT w.ctid FROM app.external_wakes w
+            WHERE w.wid=$1 AND w.envelope IS NOT NULL AND w.result IS NULL AND w.created_at<$2
+            AND EXISTS(SELECT FROM app.outbox o WHERE o.wid=w.wid AND o.kind='external.wake' AND o.payload_ref=w.id AND o.state='unknown')
+            ORDER BY w.created_at LIMIT 128))").bind(wid).bind(now-120000).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let removed=sqlx::query("DELETE FROM app.external_wakes WHERE wid=$1 AND ctid=ANY(ARRAY(
+            SELECT w.ctid FROM app.external_wakes w WHERE w.wid=$1 AND w.created_at<$2 AND w.result IS NOT NULL
+            AND EXISTS(SELECT FROM app.outbox o WHERE o.wid=w.wid AND o.kind='external.wake' AND o.payload_ref=w.id AND o.state IN ('sent','failed'))
+            ORDER BY w.created_at LIMIT 256))").bind(wid).bind(now-604800000).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        Ok(more || expired == 128 || closed == 128 || removed == 256)
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 impl PgWrite {
-    async fn change_members(
+    pub(super) async fn change_members(
         &mut self,
         port: &Port,
         id: &str,

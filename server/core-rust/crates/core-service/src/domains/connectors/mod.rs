@@ -16,15 +16,14 @@ use core_domain::{
             provider::{self, Transport},
             *,
         },
-        external_bots::net,
         todos::Pending,
         vault::VaultKey,
     },
 };
 use core_store::{
     Store, WriteTx,
-    domains::connectors::Services,
-    postgres::{Attempt, PgWrite},
+    domains::connectors::{ConnectorPort, HookAnswer, Services},
+    postgres::Attempt,
 };
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
@@ -34,7 +33,7 @@ mod worker;
 pub use worker::JOBS;
 pub struct Connectors {
     pub config: Config,
-    pub port: Box<dyn Runtime<PgWrite>>,
+    pub port: Box<dyn ConnectorPort>,
     pub transport: Box<dyn Transport>,
 }
 impl Connectors {
@@ -60,14 +59,18 @@ pub const ROUTES: &[Route] = &[
     change("/api/connectors/grant"),
     change("/api/connectors/toggle"),
     change("/api/connectors/delete"),
-    change("/api/connector-monitors/list"),
+    Route::new("/api/connector-monitors/list", Timeout::Normal, || {
+        post(list).put(list).patch(list).delete(list)
+    })
+    .csrf(Csrf::Json("Invalid connector request"))
+    .authenticate_only(),
     change("/api/connector-monitors/save"),
     change("/api/connector-monitors/toggle"),
     change("/api/connector-monitors/delete"),
     Route::new("/api/connectors/oauth/status", Timeout::Normal, || {
         get(status)
     })
-    .write(),
+    .authenticate_only(),
     Route::new(
         "/api/connectors/oauth/google/callback",
         Timeout::Long,
@@ -80,25 +83,30 @@ pub const ROUTES: &[Route] = &[
         || get(callback),
     )
     .write(),
-    Route::new("/hooks/github/{monitor}", Timeout::Normal, || post(hook)).write(),
+    Route::new("/hooks/github/{monitor}", Timeout::Normal, || post(hook))
+        .write()
+        .errors(hook_error),
 ];
 fn ok(body: Value) -> Response {
     legacy(LegacyResponse { status: 200, body })
 }
-async fn wait(
-    state: &AppState,
-    ctx: &WorkspaceContext,
-    f: &WriteFence,
-    ticket: &str,
-) -> Result<Value> {
+async fn wait(state: &AppState, ctx: &WorkspaceContext, ticket: &str) -> Result<Value> {
     let until = Instant::now() + Duration::from_secs(55);
     let mut notices = state.store()?.subscribe();
     loop {
-        let mut tx = state.store()?.write(ctx, f).await?;
-        let answer = tx.connector_result(ticket).await?;
-        tx.commit().await?;
-        if let Some(v) = answer {
-            return Ok(v);
+        let read = async {
+            state
+                .store()?
+                .read(ctx)
+                .await?
+                .connector_result(ticket)
+                .await
+        };
+        match read.await {
+            Ok(Some(v)) => return Ok(v),
+            Ok(None) => {}
+            Err(CoreError::Busy) if Instant::now() < until => {}
+            Err(e) => return Err(e),
         }
         if Instant::now() >= until {
             return Err(CoreError::Timeout);
@@ -129,17 +137,20 @@ async fn write(
         .strip_prefix("/api/connectors/")
         .ok_or(CoreError::Invalid)?;
     if action == "save"
-        && !svc.config.allow_private
-        && data["provider"] != "github"
-        && data.get("url").is_some()
+        && state
+            .store()?
+            .read(&ctx)
+            .await?
+            .connector_needs_dns(data)
+            .await?
     {
-        let url = connector_url(&data["url"], false)?;
-        let host = public_host(&url)?;
-        net::checked_dns(
-            timeout(Duration::from_secs(10), port.transport.resolve(&host))
-                .await
-                .map_err(|_| CoreError::Timeout)??,
-        )?;
+        let url = connector_url(&data["url"], svc.config.allow_private)?;
+        timeout(
+            Duration::from_secs(10),
+            connector_addresses(&*port.transport, &url, svc.config.allow_private),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout)??;
     }
     let mut refreshed = false;
     loop {
@@ -155,7 +166,7 @@ async fn write(
         let refresh = match answer {
             Answer::Done(v) => return Ok(ok(v)),
             Answer::Pending(id) => {
-                let v = wait(&state, &ctx, &f, &id).await?;
+                let v = wait(&state, &ctx, &id).await?;
                 if let Some(ticket) = v["refresh"].as_str() {
                     ticket.into()
                 } else {
@@ -167,28 +178,59 @@ async fn write(
         if refreshed {
             return Err(core_domain::domains::todos::invalid(GMAIL_AUTH).into());
         }
-        wait(&state, &ctx, &f, &refresh).await?;
+        wait(&state, &ctx, &refresh).await?;
         refreshed = true;
     }
 }
 async fn status(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
-    Required(f): Required<WriteFence>,
     LegacyQuery(data): LegacyQuery<Value>,
 ) -> std::result::Result<Response, ApiError> {
     owner(&ctx)?;
     let port = state.service::<Connectors>()?;
     let key = state.service::<VaultKey>()?;
-    let mut tx = state.store()?.write(&ctx, &f).await?;
-    let Answer::Done(v) = tx
-        .connector_command(&port.services(&key), "oauth/status", &data)
+    let value = state
+        .store()?
+        .read(&ctx)
         .await?
-    else {
-        return Err(CoreError::Internal.into());
-    };
-    tx.commit().await?;
-    Ok(ok(v))
+        .connector_status(&port.services(&key), &data)
+        .await?;
+    Ok(ok(value))
+}
+async fn list(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    _: LegacyJson<Value>,
+) -> std::result::Result<Response, ApiError> {
+    owner(&ctx)?;
+    let port = state.service::<Connectors>()?;
+    let key = state.service::<VaultKey>()?;
+    let value = state
+        .store()?
+        .read(&ctx)
+        .await?
+        .connector_monitors(&port.services(&key))
+        .await?;
+    Ok(ok(value))
+}
+fn transient(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Busy
+            | CoreError::Timeout
+            | CoreError::StaleFence
+            | CoreError::Legacy { status: 503, .. }
+    )
+}
+fn hook_error(error: CoreError) -> Response {
+    if transient(&error) {
+        return legacy(LegacyResponse {
+            status: 503,
+            body: json!({"accepted":false,"reason":"webhook failure"}),
+        });
+    }
+    crate::http::errors::github(error)
 }
 async fn callback(
     State(state): State<AppState>,
@@ -212,15 +254,18 @@ async fn callback(
             .await?;
         tx.commit().await?;
         if let Some(id) = ticket {
-            Ok(wait(&state, &ctx, &f, &id).await?["ok"] == true)
+            Ok(wait(&state, &ctx, &id).await?["ok"] == true)
         } else {
             Ok(false)
         }
     }
     .await;
+    let busy = result.as_ref().is_err_and(transient);
     let good = result.unwrap_or(false);
     (
-        if good {
+        if busy {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else if good {
             StatusCode::OK
         } else {
             StatusCode::BAD_REQUEST
@@ -280,16 +325,29 @@ async fn hook(
         };
         let port = state.service::<Connectors>()?;
         let key = state.service::<VaultKey>()?;
-        let mut tx = state.store()?.write(&ctx, &f).await?;
-        let outcome = tx.github_hook(&port.services(&key), &request).await?;
-        tx.commit().await?;
-        Ok(match outcome {
-            Ok(body) => legacy(LegacyResponse { status: 202, body }),
-            Err(reason) => reject(reason),
-        })
+        for attempt in 0..=1 {
+            let mut tx = state.store()?.write(&ctx, &f).await?;
+            let outcome = tx.github_hook(&port.services(&key), &request).await?;
+            if attempt == 1 && matches!(outcome, HookAnswer::Identify(_)) {
+                return Err(CoreError::Busy);
+            }
+            tx.commit().await?;
+            match outcome {
+                HookAnswer::Reply(Ok(body)) => {
+                    return Ok(legacy(LegacyResponse { status: 202, body }));
+                }
+                HookAnswer::Reply(Err(reason)) => return Ok(reject(reason)),
+                HookAnswer::Identify(ticket) => {
+                    wait(&state, &ctx, &ticket)
+                        .await
+                        .map_err(|_| CoreError::Busy)?;
+                }
+            }
+        }
+        Err(CoreError::Busy)
     }
     .await;
-    result.unwrap_or_else(|_| reject("webhook failure"))
+    result.unwrap_or_else(hook_error)
 }
 
 #[cfg(test)]

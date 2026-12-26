@@ -1,27 +1,4 @@
--- D16. Keep the two authorities physically separate, even for the original workspace.
-CREATE TABLE control.secrets (
-  wid uuid REFERENCES control.workspace, id text NOT NULL, ciphertext text NOT NULL,
-  PRIMARY KEY(wid,id), CHECK(id LIKE 'identity-login:%' OR id LIKE 'identity-session:%')
-);
-SELECT control.protect_shared('control.secrets');
-SELECT control.guard('control.secrets');
-CREATE CONSTRAINT TRIGGER edge_changed AFTER INSERT OR UPDATE OR DELETE ON control.secrets
-  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION control.edge_changed();
-
--- Invoke as migration owner after control.provision until the shared grant list includes this table.
-CREATE FUNCTION control.provision_vault_roles() RETURNS void LANGUAGE plpgsql AS $$
-DECLARE r record;
-BEGIN
-  FOR r IN SELECT p.login,p.purpose FROM control.principal p JOIN pg_roles g
-    ON g.oid=p.role_oid AND g.rolname=p.login WHERE p.purpose IN ('edge','import')
-  LOOP
-    EXECUTE format('GRANT %s ON control.secrets TO %I',
-      CASE WHEN r.purpose='edge' THEN 'SELECT,INSERT,UPDATE,DELETE' ELSE 'SELECT,INSERT' END,r.login);
-  END LOOP;
-END $$;
-REVOKE EXECUTE ON FUNCTION control.provision_vault_roles FROM PUBLIC;
-SELECT control.provision_vault_roles();
-
+-- D16. Identity secrets are owned exclusively by D02.
 CREATE TABLE app.secrets (
   wid uuid REFERENCES control.workspace, id text NOT NULL, ciphertext text NOT NULL,
   PRIMARY KEY(wid,id), CHECK(id NOT LIKE 'identity-%')

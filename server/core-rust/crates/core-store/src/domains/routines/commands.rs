@@ -22,6 +22,17 @@ impl PgWrite {
         let bot = text(&data["botId"], 100)?;
         let name = text(&data["name"], 100)?;
         let prompt = text(&data["prompt"], 16000)?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM app.external_bots WHERE wid=$1 AND bot_id=$2)",
+        )
+        .bind(self.context().wid())
+        .bind(bot)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?
+        {
+            return Err(invalid("外部助手不支持例行任务"));
+        }
         port.ensure(self, bot).await?;
         let id = if data["id"].is_string() {
             text(&data["id"], 100)?.to_owned()
@@ -55,16 +66,7 @@ impl PgWrite {
         if !matches!(task, "reminder" | "monitor" | "report" | "action") {
             return Err(invalid("任务类型无效"));
         }
-        let valid: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM pg_timezone_names WHERE lower(name)=lower($1))",
-        )
-        .bind(zone)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)?;
-        if !valid {
-            return Err(invalid("时区无效"));
-        }
+        let calendar = Zone::parse(zone)?;
         let mut interval = None;
         let mut local = None;
         let mut run_at = None;
@@ -95,7 +97,7 @@ impl PgWrite {
             "daily" => {
                 let time = text(&data["localTime"], 5)?;
                 local = Some(time);
-                Some(self.next_daily(time, zone, now).await?)
+                Some(calendar.next(time, now)?)
             }
             _ => return Err(invalid("不支持的执行计划")),
         };
@@ -170,7 +172,7 @@ impl PgWrite {
                 let client = text(&data["clientId"], 100)?;
                 let bot = s(&row, "bot_id")?;
                 port.ensure(self, bot).await?;
-                let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND status='active')")
+                let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND status='active' AND NOT EXISTS(SELECT FROM app.external_bots WHERE wid=$1 AND bot_id=$2))")
                     .bind(wid).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
                 if !active {
                     return Err(invalid("助手已归档"));
@@ -193,10 +195,7 @@ impl PgWrite {
                 if enabled && due.is_none_or(|t| t <= now) {
                     due = Some(match s(&row, "schedule_kind")? {
                         "once" => return Err(invalid("一次性任务已到期，请重新设置执行时间")),
-                        "daily" => {
-                            self.next_daily(s(&row, "local_time")?, s(&row, "time_zone")?, now)
-                                .await?
-                        }
+                        "daily" => next_daily(s(&row, "local_time")?, s(&row, "time_zone")?, now)?,
                         _ => now + n(&row, "interval_ms")?,
                     })
                 }
@@ -220,6 +219,9 @@ impl PgWrite {
         args: &Value,
         zone: &str,
     ) -> Result<Value> {
+        if call["tool_name"] == "routine.list" {
+            return self.routine_list_tool(call).await;
+        }
         let now = self.routines_lock().await?;
         let wid = self.context().wid();
         let key = s(call, "id")?;
@@ -233,9 +235,6 @@ impl PgWrite {
             if digest != hash {
                 return Err(invalid("例行任务调用身份冲突"));
             }
-            if action == "list" {
-                return Ok(json!({"routines":self.routines().await?}));
-            }
             if let Some(id) = v["routine"]["id"].as_str()
                 && self
                     .plan(id)
@@ -246,9 +245,7 @@ impl PgWrite {
             }
             return Ok(v);
         }
-        let result = if action == "list" {
-            json!({"routines":self.routines().await?})
-        } else {
+        let result = {
             let mut input = args.clone();
             let id = if action == "save" && args["routineId"].is_null() {
                 format!("tool:{key}")
@@ -312,5 +309,50 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         Ok(result)
+    }
+}
+
+impl PgWrite {
+    /// D27 calls within the same locked transaction as the forget plan.
+    pub async fn redact_routine_receipts(&mut self, task_ids: &[String]) -> Result<()> {
+        trusted(self.context())?;
+        if task_ids.is_empty() {
+            return Ok(());
+        }
+        self.lock_workflow().await?;
+        sqlx::query(r#"UPDATE app.routine_tool_receipts SET result_json='{"forgotten":true}'
+          WHERE wid=$1 AND result_json<>'{"forgotten":true}' AND call_id IN (
+            SELECT id FROM app.tool_calls WHERE wid=$1 AND task_id=ANY($2)
+            UNION ALL
+            SELECT c.id FROM app.routine_origins o JOIN app.tool_calls c
+                ON c.wid=o.wid AND c.tool_name='routine.save' AND c.target_id=o.routine_id
+                WHERE o.wid=$1 AND o.task_id=ANY($2)
+            UNION ALL
+            SELECT c.id FROM app.routine_origins o JOIN app.tool_calls c
+                ON c.wid=o.wid AND c.tool_name='routine.save' AND c.id=regexp_replace(o.routine_id,'^tool:','')
+                WHERE o.wid=$1 AND o.task_id=ANY($2)
+          )"#).bind(self.context().wid()).bind(task_ids).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn routine_list_tool(&mut self, call: &Value) -> Result<Value> {
+        trusted(self.context())?;
+        if call["tool_name"] != "routine.list" {
+            return Err(CoreError::Forbidden);
+        }
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT argument_hash FROM app.routine_tool_receipts WHERE wid=$1 AND call_id=$2",
+        )
+        .bind(self.context().wid())
+        .bind(s(call, "id")?)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if previous.is_some_and(|old| call["argument_hash"] != old) {
+            return Err(invalid("例行任务调用身份冲突"));
+        }
+        Ok(json!({"routines":self.routines().await?}))
     }
 }
