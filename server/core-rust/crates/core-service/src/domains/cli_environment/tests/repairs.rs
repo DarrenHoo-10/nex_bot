@@ -108,7 +108,7 @@ async fn receipt_distinguishes_unreachable_absent_and_delivered() {
         let f = setup(&db).await;
         assert_eq!(f.install().await["code"], "unknown");
         // A negative response from an already detached socket is insufficient.
-        for mode in [1, 6, 7, 10, 0, 0, 0] {
+        for mode in [1, 6, 7, 10, 0, 0, 0, 0] {
             f.lookup(mode).await;
             f.fake.mode.store(0, Ordering::SeqCst);
             assert_eq!(f.install().await["code"], "busy");
@@ -739,6 +739,106 @@ async fn concurrent_one_shot_calls_use_replay_or_elect_one_retry_after_rollback(
         }
         assert_eq!(fake.exec.load(Ordering::SeqCst), 5);
         assert_eq!(fake.replay.load(Ordering::SeqCst), 3);
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn harness_unknown_stops_after_eight_checks_and_closes_only_the_confirmed_operation() {
+    use core_store::domains::cli_environment::{DeviceResult, Evidence};
+    async fn run(db: Database) {
+        let f = setup(&db).await;
+        let fake = &f.fake;
+        let store = &fake.store;
+        let ctx = &f.run.context;
+        let fence = &f.run.fence;
+        let status = || request(&f.app, "harnesses/status", Some(json!({"deviceId":"a"})));
+        let close = |id: Uuid, engine: &str, confirm: bool| {
+            request(
+                &f.app,
+                "harnesses/close",
+                Some(json!({"deviceId":"a","engine":engine,"opId":id,"confirm":confirm})),
+            )
+        };
+        assert_eq!(f.install().await["code"], "unknown");
+        let old = f.unresolved().await.pop().unwrap();
+        for checks in 0..=8 {
+            let (http, body) = status().await;
+            assert_eq!(http, 200);
+            let rec = &body["pendingOperations"][0];
+            assert_eq!(rec["opId"], old.source.to_string());
+            assert_eq!(rec["checks"], checks);
+            assert_eq!(rec["stopped"], checks == 8);
+            assert_eq!(rec["operation"], "harness_install");
+            assert_eq!(rec["engine"], "pi");
+            assert!(rec.get("actor").is_none());
+            assert!(rec.get("socket").is_none());
+            if checks < 8 {
+                f.lookup(0).await;
+            }
+        }
+        assert!(f.unresolved().await.is_empty());
+        assert_eq!(f.install().await["code"], "busy");
+        assert_ne!(close(old.source, "pi", false).await.0, 200);
+        assert_ne!(close(old.source, "codex", true).await.0, 200);
+        assert_ne!(close(Uuid::new_v4(), "pi", true).await.0, 200);
+        assert_eq!(fake.audited.load(Ordering::SeqCst), 0);
+        fake.mode.store(1, Ordering::SeqCst);
+        assert_eq!(
+            status().await.1["pendingOperations"][0]["opId"],
+            old.source.to_string()
+        );
+        let sent = fake.sent.load(Ordering::SeqCst);
+        for _ in 0..2 {
+            let (http, body) = close(old.source, "pi", true).await;
+            assert_eq!((http, &body["state"]), (200, &json!("closed_unknown")));
+        }
+        assert_eq!(fake.sent.load(Ordering::SeqCst), sent);
+        assert_eq!(fake.audited.load(Ordering::SeqCst), 1);
+        fake.mode.store(0, Ordering::SeqCst);
+        assert!(status().await.1.get("pendingOperations").is_none());
+        let upgrade = || {
+            request(
+                &f.app,
+                "harnesses/upgrade",
+                Some(json!({"deviceId":"a","engine":"pi"})),
+            )
+        };
+        assert_eq!(upgrade().await.1["code"], "unknown");
+        let new = f.unresolved().await.pop().unwrap();
+        assert_ne!(old.source, new.source);
+        assert_eq!(new.name, "harness_upgrade");
+        let answer = json!({"engine":"pi","version":"v1"});
+        let mut late = DeviceResult {
+            row: &old,
+            current: Some(fake.socket),
+            proof: Evidence::Answer(&answer),
+            audit: fake.as_ref(),
+            id: Uuid::new_v4(),
+        };
+        let saved = store.register_result(ctx, fence, &late).await.unwrap();
+        assert!(saved.evidence_only && !saved.projected);
+        late.id = Uuid::new_v4();
+        assert_eq!(
+            store.register_result(ctx, fence, &late).await.unwrap(),
+            saved
+        );
+        late.proof = Evidence::Negative(Code::CliMissing);
+        assert_eq!(
+            store.register_result(ctx, fence, &late).await,
+            Err(CoreError::Conflict)
+        );
+        assert_eq!(fake.audited.load(Ordering::SeqCst), 1);
+        assert_eq!(close(old.source, "pi", true).await.0, 200);
+        assert_eq!(f.install().await["code"], "busy");
+        assert_eq!(f.unresolved().await[0].source, new.source);
+        assert_eq!(close(new.source, "pi", true).await.0, 200);
+        assert_eq!(fake.audited.load(Ordering::SeqCst), 2);
+        assert_eq!(f.install().await["code"], "unknown");
+        db.seed(store,ctx,fence,&format!("DO $$ BEGIN IF NOT EXISTS(
+            SELECT FROM app.cli_environment_ops WHERE wid=app.current_wid() AND op_id='{}' AND state='failed'
+            AND error_code='closed_unknown' AND result_hash IS NOT NULL AND result_id='{}'
+        ) THEN RAISE EXCEPTION 'late evidence changed verdict'; END IF; END $$",old.source,saved.id)).await;
     }
     isolated(run).await
 }

@@ -285,6 +285,11 @@ impl Audit for Fake {
             {
                 return Err(CoreError::Busy);
             }
+            if action == "cli.harness_close_unknown" {
+                assert_eq!(info["code"], "closed_unknown");
+                assert!(info["opId"].is_string());
+                self.audited.fetch_add(1, Ordering::SeqCst);
+            }
             if action == "cli.harness_install_result" || action == "cli.git" {
                 self.audited.fetch_add(1, Ordering::SeqCst);
             }
@@ -563,7 +568,7 @@ async fn workspace_routes_and_nex_receipts() {
         )
         .with_service(services)
         .with_service(dcp::Router::new(fake.clone(), providers));
-        assert_eq!(ROUTES.len(), 30);
+        assert_eq!(ROUTES.len(), 31);
         let app = http::router(&[ROUTES], state.clone());
         let input = |device| dcp::Incoming {
             state: &state,

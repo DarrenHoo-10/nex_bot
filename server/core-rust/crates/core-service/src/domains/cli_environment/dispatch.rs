@@ -356,6 +356,7 @@ impl Request<'_> {
                 e.clone()
             }),
         };
+        let mut accepted = read;
         if !read {
             let row = Receipt {
                 source,
@@ -365,7 +366,7 @@ impl Request<'_> {
                 name: name.into(),
                 engine: engine.clone(),
             };
-            recovery::finish(self, &row, &result).await?;
+            accepted = recovery::finish(self, &row, &result).await?;
         }
         if name == "auth_cancel" {
             return Ok(json!({"ok":true}));
@@ -394,7 +395,8 @@ impl Request<'_> {
             }
             return Ok(visible);
         }
-        if (name == "harness_install" || name == "harness_status" && refresh)
+        if accepted
+            && (name == "harness_install" || name == "harness_status" && refresh)
             && let Ok(raw) = raw
             && raw["capability"].is_object()
             && self
