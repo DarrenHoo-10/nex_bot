@@ -224,6 +224,8 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
                 secrets: None,
                 seal: false,
             };
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, TABLES)
+                .await;
             for _ in 0..2 {
                 let report = plan
                     .run(

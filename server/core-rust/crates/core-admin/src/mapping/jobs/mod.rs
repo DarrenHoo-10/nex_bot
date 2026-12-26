@@ -187,6 +187,8 @@ INSERT INTO job_archive_batches VALUES('batch','b','req','h','manual',NULL,'arch
                 secrets: None,
                 seal: false,
             };
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, TABLES)
+                .await;
             for _ in 0..2 {
                 let report = plan
                     .run(

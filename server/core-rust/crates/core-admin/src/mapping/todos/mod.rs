@@ -126,6 +126,8 @@ INSERT INTO todo_tool_receipts VALUES('t','h','x');"#).expect("schema");
                 secrets: None,
                 seal: false,
             };
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, &tables)
+                .await;
             for _ in 0..2 {
                 let report = plan
                     .run(

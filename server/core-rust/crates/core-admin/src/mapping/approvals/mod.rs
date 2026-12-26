@@ -197,6 +197,8 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
                 secrets: Some(&secrets),
                 seal: false,
             };
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, TABLES)
+                .await;
             for seal in [false, true] {
                 plan.seal = seal;
                 let report = plan

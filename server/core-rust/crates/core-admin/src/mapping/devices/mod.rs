@@ -204,6 +204,8 @@ mod tests {
                 path: &path,
                 tables: TABLES,
             }];
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, TABLES)
+                .await;
             let report = plan.run(&db.import, &snapshots, |_| true).await;
             std::fs::remove_file(path).unwrap();
             assert_eq!(report.unwrap().inserted, 7);
