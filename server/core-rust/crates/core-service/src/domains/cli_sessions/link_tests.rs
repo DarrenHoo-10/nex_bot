@@ -351,6 +351,14 @@ async fn native_suggestion_is_persisted_before_watchers_see_it() {
         let v = events.try_recv().unwrap();
         assert_eq!(v["source"], "native");
         assert_eq!(v["sourceTurnId"], "t");
+        for text in ["next", "conflicting"] {
+            history(
+                &h,
+                socket,
+                json!({"type":"cli.suggestion","sourceTurnId":"t:ended","text":text}),
+            )
+            .await;
+        }
         assert!(events.try_recv().is_err());
         assert!(
             h.0.store

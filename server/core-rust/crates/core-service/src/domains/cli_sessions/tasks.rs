@@ -3,6 +3,7 @@ mod models;
 mod suggestions;
 mod supervise;
 mod translation;
+use core_domain::access::WriteFence;
 use core_domain::legacy_digest::hash;
 use core_store::domains::cli_sessions::State as TaskState;
 
@@ -208,9 +209,15 @@ impl Hub {
             .cli_take_task(kind, Some(&source), c)
             .await?
             .ok_or(CoreError::Busy)?;
+        let fence = tx.fence().clone();
         tx.commit().await?;
-        self.execute(ctx, &task, call).await.map_err(|e| {
-            if kind == "translation" {
+        self.execute(ctx, &fence, &task, call).await.map_err(|e| {
+            if kind == "translation"
+                && !matches!(
+                    e,
+                    CoreError::Busy | CoreError::UnknownEffect | CoreError::StaleFence
+                )
+            {
                 CoreError::CLI_TRANSLATION_FAILED
             } else {
                 e
@@ -228,7 +235,13 @@ impl Hub {
         }
         Ok(json!({"ok":true}))
     }
-    async fn run_effect(&self, ctx: &WorkspaceContext, t: &Task, call: &Call) -> Result<Value> {
+    async fn run_effect(
+        &self,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        t: &Task,
+        call: &Call,
+    ) -> Result<Value> {
         if t.kind == "attention" {
             return self.0.store.read(ctx).await?.cli_attention().await;
         }
@@ -241,7 +254,7 @@ impl Hub {
         if t.kind == "translation" {
             let mut call = call.clone();
             call.deadline = call.deadline.min(Instant::now() + Duration::from_secs(45));
-            return self.translate(ctx, t, &call).await;
+            return self.translate(ctx, fence, t, &call).await;
         }
         let port = self.assistance()?;
         let v = if t.reconcile {
@@ -251,33 +264,55 @@ impl Hub {
         };
         Ok(v)
     }
-    async fn execute(&self, ctx: &WorkspaceContext, t: &Task, call: &Call) -> Result<Value> {
-        let mut res = tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::UnknownEffect),_=tokio::time::sleep_until(call.deadline)=>Err(CoreError::UnknownEffect),v=self.run_effect(ctx,t,call)=>v};
-        let mut tx = self.write(&self.0.job, &self.call()).await?;
-        tx.lock_workflow().await?;
-        if t.kind == "attention"
-            && t.input["mobile"] == true
-            && let Ok(v) = &mut res
-        {
-            let mobile = tx.cli_mobile_batch(now_ms()).await?;
-            if !mobile.is_empty() {
-                v["mobileCompletions"] = json!(mobile)
+    async fn execute(
+        &self,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        t: &Task,
+        call: &Call,
+    ) -> Result<Value> {
+        let mut res = tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::UnknownEffect),_=tokio::time::sleep_until(call.deadline)=>Err(CoreError::UnknownEffect),v=self.run_effect(ctx,fence,t,call)=>v};
+        let first = if t.kind == "attention" {
+            // Local projections have no external effect to register.
+            let mut tx = self.0.store.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
+            if t.input["mobile"] == true
+                && let Ok(v) = &mut res
+            {
+                let mobile = tx.cli_mobile_batch(now_ms()).await?;
+                if !mobile.is_empty() {
+                    v["mobileCompletions"] = json!(mobile);
+                }
             }
-        }
-        let emit_step = if t.kind == "next_step"
+            tx.cli_finish(t, &res, &self.0.cipher).await?;
+            tx.commit().await?;
+            true
+        } else {
+            let id = Uuid::new_v4();
+            let record = CliResult {
+                id,
+                cipher: &self.0.cipher,
+                result: Completion::Task(t, &res),
+            };
+            self.0.store.register_result(ctx, fence, &record).await? == id
+        };
+        let emit_step = if first
+            && t.kind == "next_step"
             && let Ok(v) = &res
         {
-            self.next_allowed(&mut tx, t, v).await?
+            self.next_allowed(&mut self.0.store.read(ctx).await?, t, v)
+                .await?
         } else {
             false
         };
-        tx.cli_finish(t, &res, &self.0.cipher).await?;
-        tx.commit().await?;
         let mut v = res?;
         if t.kind == "translation"
             && let Some(m) = v.as_object_mut()
         {
             m.remove("_cache");
+        }
+        if !first {
+            return Ok(v);
         }
         if t.kind == "supervision" && v.get("questions").is_some() {
             let requests = self
@@ -346,6 +381,9 @@ impl Hub {
             }
         }
         for _ in 0..32 {
+            if run.stop.is_cancelled() {
+                break;
+            }
             // Acquire before claiming any action and retain ownership until
             // its result commits. A refused handoff must not consume the job.
             let _exclusive = if kind == "supervision" {
@@ -366,7 +404,7 @@ impl Hub {
                 cancel: run.stop.child_token(),
                 deadline: Instant::now() + Duration::from_secs(60),
             };
-            if self.execute(ctx, &task, &call).await.is_err() {
+            if self.execute(ctx, &run.fence, &task, &call).await.is_err() {
                 eprintln!("CLI {kind} task deferred or failed")
             }
         }
