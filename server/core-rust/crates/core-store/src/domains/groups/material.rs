@@ -1,5 +1,24 @@
 use super::*;
 impl PgWrite {
+    /// Shared D13 rendering for active external deliveries and their webhook previews.
+    pub(in crate::domains) async fn group_inbox_material(
+        &mut self,
+        svc: &Services<'_>,
+        msg: &Value,
+        bot: &str,
+        joined: i64,
+        stage: &str,
+    ) -> Result<String> {
+        let room = self.room(svc.port, get(msg, "group_id")?).await?;
+        let member = room
+            .member(bot)
+            .filter(|m| m.bot.external && !room.archived() && m.joined == joined)
+            .ok_or(CoreError::Forbidden)?;
+        let body = self
+            .group_material(&room, msg, member, stage, 0, None)
+            .await?;
+        self.vault_redact(svc.key, &body).await
+    }
     async fn group_opinions(
         &mut self,
         room: &Room,
@@ -27,7 +46,11 @@ impl PgWrite {
         for (bot, id, author, content, status, detail) in rows {
             let name = room.member(&bot).map_or(&bot, |m| &m.bot.name);
             if let (Some(id), Some(author), Some(content)) = (id, author, content) {
-                lines.push(format!("{author} [{id}] {}", prefix(&content, limit)))
+                if handoff {
+                    lines.push(format!("{name} · [{id}] {}", prefix(&content, limit)))
+                } else {
+                    lines.push(format!("{author} [{id}] {}", prefix(&content, limit)))
+                }
             } else if handoff {
                 let detail = match status.as_str() {
                     "failed" => failure(&detail),
@@ -119,11 +142,14 @@ impl PgWrite {
         }
         if let Some(quote) = msg["quote_id"].as_str() {
             let q:Option<(String,String,i64,Option<String>)>=sqlx::query_as("SELECT q.author,q.content,q.seq,d.message_id FROM app.group_messages q LEFT JOIN app.group_deliveries d
-                ON d.wid=q.wid AND d.task_id=q.source_task AND d.group_id=q.group_id AND d.stage='summary'
+                ON d.wid=q.wid AND d.task_id=q.source_task AND d.group_id=q.group_id AND d.stage='summary' AND d.status='done'
+                AND EXISTS(SELECT FROM app.group_messages question WHERE question.wid=d.wid AND question.id=d.message_id AND question.group_id=d.group_id AND question.route='discuss')
                 WHERE q.wid=$1 AND q.id=$2 AND q.group_id=$3 AND q.deleted_at IS NULL AND q.seq>$4")
                 .bind(wid).bind(quote).bind(&r.group).bind(bot.joined).fetch_optional(self.connection()).await.map_err(db_error)?;
             if let Some((author, body, at, prior)) = q {
-                if let Some(prior) = prior {
+                if external && discussion && stage == "opinion" {
+                    lines.push(format!("引用：{body}"));
+                } else if let Some(prior) = prior {
                     if discussion && (stage=="respond" || (stage=="summary"&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.group_deliveries WHERE wid=$1 AND group_id=$2 AND message_id=$3 AND stage='respond')").bind(wid).bind(&r.group).bind(id).fetch_one(self.connection()).await.map_err(db_error)?)) {
                         let question:Option<String>=sqlx::query_scalar("SELECT content FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND id=$3 AND deleted_at IS NULL AND seq>$4")
                             .bind(wid).bind(&r.group).bind(&prior).bind(bot.joined).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -137,15 +163,13 @@ impl PgWrite {
                         }
                         lines.push(format!("上一轮收尾：{body}"))
                     } else {
-                        if external && let Some(lead) = r.lead.as_ref().filter(|l| **l != bot.id) {
+                        if external && !discussion && let Some(lead) = r.lead.as_ref().filter(|l| **l != bot.id) {
                             lines.push(format!(
                                 "需要写代码时请用 mentions 转交负责 Bot（{lead}）。"
                             ))
                         }
                         lines.push(format!("引用收尾：{body}"))
                     }
-                } else if external && discussion {
-                    lines.push(format!("引用：{body}"))
                 } else if !external && at > through {
                     lines.push(format!(
                         "引用 {}",

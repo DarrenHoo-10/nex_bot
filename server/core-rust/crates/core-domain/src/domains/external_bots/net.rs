@@ -1,10 +1,11 @@
 use super::*;
+use crate::domains::vault::Masks;
 use regex::Regex;
 use ring::hmac;
 use serde::Serialize;
 use std::net::IpAddr;
 use std::sync::LazyLock;
-use url::Url;
+use url::{Host, Url};
 
 pub fn public(ip: IpAddr) -> bool {
     match ip.to_canonical() {
@@ -45,7 +46,15 @@ pub fn address(raw: &str, hook: bool) -> Result<Url> {
         .ok_or_else(bad)?
         .trim_matches(['[', ']'])
         .trim_end_matches('.');
-    if let Ok(ip) = host.parse() {
+    static NUMERIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}$").expect("constant")
+    });
+    if NUMERIC.is_match(host) {
+        let normalized = Url::parse(&format!("http://{host}/")).map_err(|_| bad())?;
+        if !matches!(normalized.host(),Some(Host::Ipv4(ip)) if public(ip.into())) {
+            return Err(bad());
+        }
+    } else if let Ok(ip) = host.parse() {
         if !public(ip) {
             return Err(bad());
         }
@@ -75,21 +84,38 @@ pub fn webhook(raw: &Value) -> Result<String> {
         .map_err(|_| invalid("请使用有效的公网 HTTPS Webhook 地址"))
 }
 pub fn checked_dns(answers: Vec<IpAddr>) -> Result<Vec<IpAddr>> {
-    if answers.is_empty() || !answers.iter().copied().all(public) {
+    if answers.is_empty() {
+        return Err(invalid("无法解析目标域名"));
+    }
+    if !answers.iter().copied().all(public) {
         return Err(invalid("不允许访问本机或私有网络地址"));
     }
     Ok(answers)
+}
+/// Set on the first HTTP request byte written, never on DNS, connect or TLS.
+/// Remains observable by the worker when it drops a timed-out transport future.
+#[derive(Default)]
+pub struct Transmission(std::sync::atomic::AtomicBool);
+impl Transmission {
+    pub fn mark_sent(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release)
+    }
+    pub fn sent(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 /// A transport must connect only to these answers with the original TLS name and no redirects.
 pub struct Post<'a> {
     pub url: &'a Url,
     pub addresses: Vec<IpAddr>,
+    pub transmission: &'a Transmission,
     pub raw: &'a [u8],
     pub signature: String,
 }
 pub struct Fetch<'a> {
     pub url: &'a Url,
     pub addresses: Vec<IpAddr>,
+    pub transmission: &'a Transmission,
     pub method: &'a str,
     pub headers: &'a Value,
     pub body: Option<&'a str>,
@@ -103,9 +129,21 @@ pub struct Received {
 }
 pub trait Transport: Send + Sync {
     /// Exactly one pinned hop. No redirects, cookies, environment proxy or retry. Bound decoded bytes at 2 MiB.
+    /// Both fetch and post must mark transmission at the first write.
     fn fetch<'a>(&'a self, request: Fetch<'a>) -> Pending<'a, Received>;
     fn resolve<'a>(&'a self, host: &'a str) -> Pending<'a, Vec<IpAddr>>;
     fn post<'a>(&'a self, request: Post<'a>) -> Pending<'a, u16>;
+}
+pub async fn destinations(t: &dyn Transport, url: &Url) -> Result<Vec<IpAddr>> {
+    let answers = match url.host().ok_or(CoreError::Invalid)? {
+        Host::Ipv4(ip) => vec![ip.into()],
+        Host::Ipv6(ip) => vec![ip.into()],
+        Host::Domain(name) => t
+            .resolve(name)
+            .await
+            .map_err(|_| invalid("无法解析目标域名"))?,
+    };
+    checked_dns(answers)
 }
 pub fn signature(key: &[u8], seconds: i64, body: &[u8]) -> String {
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);
@@ -233,13 +271,16 @@ pub fn redirect(
     if hops >= 10 {
         return Err(invalid("重定向次数过多"));
     }
-    let next = address(
-        current
-            .join(location)
-            .map_err(|_| invalid("重定向地址无效"))?
-            .as_str(),
-        false,
-    )?;
+    let next = current
+        .join(location)
+        .map_err(|_| invalid("重定向地址无效"))?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(invalid(if secret {
+            "带密钥的请求不允许重定向到非 HTTP(S) 协议"
+        } else {
+            "重定向地址仅支持 http:// 或 https:// 协议"
+        }));
+    }
     if current.scheme() == "https" && next.scheme() == "http" {
         return Err(invalid("不允许从 HTTPS 降级重定向到 HTTP"));
     }
@@ -247,6 +288,7 @@ pub fn redirect(
     if secret && cross {
         return Err(invalid("带密钥的请求不允许跨源重定向"));
     }
+    let next = address(next.as_str(), false)?;
     let method = args["method"]
         .as_str()
         .unwrap_or("GET")
@@ -259,7 +301,7 @@ pub fn redirect(
             .ok_or(CoreError::Invalid)?
             .remove("body");
     }
-    let keep = !convert && args.get("body").is_some() && !matches!(method.as_str(), "GET" | "HEAD");
+    let keep = !convert && args["body"].is_string() && !matches!(method.as_str(), "GET" | "HEAD");
     if let Some(h) = args["headers"].as_object_mut() {
         h.retain(|k, _| {
             let key = k.to_ascii_lowercase();
@@ -346,16 +388,101 @@ pub fn substitute(
     Ok(())
 }
 pub fn readable(s: &str) -> String {
-    static TAGS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new("(?is)<script[^>]*>.*?</script>|<style[^>]*>.*?</style>|<[^>]*>")
-            .expect("constant")
+    static NOISE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        let mut v = vec![Regex::new(r"(?s)<!--.*?-->").expect("constant")];
+        for tag in ["script", "style", "noscript", "template", "svg", "iframe"] {
+            v.push(Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}>")).expect("constant"));
+        }
+        v
     });
-    TAGS.replace_all(s, " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .replace("&nbsp;", " ")
+    static NL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)<(?:br|hr)\s*/?>|</(?:p|div|section|article|main|header|footer|aside|nav|li|ul|ol|tr|table|h[1-6]|pre|blockquote|dd|dt)>|<(?:h[1-6]|li|tr)\b[^>]*>").expect("constant")
+    });
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").expect("constant"));
+    static ENTITY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"&(?:#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z]+);").expect("constant"));
+    static SPACE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[ \t\f\x0b]+").expect("constant"));
+    static EDGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" *\n *").expect("constant"));
+    static GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").expect("constant"));
+    let mut html = s.to_owned();
+    for pattern in NOISE.iter() {
+        if let std::borrow::Cow::Owned(next) = pattern.replace_all(&html, " ") {
+            html = next;
+        }
+    }
+    let html = NL.replace_all(&html, "\n");
+    let raw = TAG.replace_all(&html, " ");
+    let decoded = ENTITY
+        .replace_all(&raw, |cap: &regex::Captures<'_>| {
+            let token = &cap[0];
+            let name = token[1..token.len() - 1].to_ascii_lowercase();
+            let ch = match name.as_str() {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                "hellip" => Some('…'),
+                "copy" => Some('©'),
+                _ => name
+                    .strip_prefix("#x")
+                    .and_then(|s| u32::from_str_radix(s, 16).ok())
+                    .or_else(|| name.strip_prefix('#')?.parse().ok())
+                    .and_then(char::from_u32),
+            };
+            ch.map_or_else(|| token.to_owned(), |c| c.to_string())
+        })
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    GAP.replace_all(
+        &EDGE.replace_all(&SPACE.replace_all(&decoded, " "), "\n"),
+        "\n\n",
+    )
+    .trim()
+    .to_owned()
+}
+/// Bound the body again at the adapter boundary. A byte cut is not an EOF.
+pub fn response(url: &str, head: bool, res: Received, masks: &Masks, max: usize) -> Value {
+    const MAX: usize = 2 * 1024 * 1024;
+    static HTML: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:text/html|application/xhtml\+xml)\b").expect("constant")
+    });
+    let mut hits = 0;
+    let url = masks.redact_counted(url, &mut hits);
+    let content_type = masks.redact_counted(&res.content_type, &mut hits);
+    let cut = !head && (res.truncated || res.text.len() > MAX);
+    let mut text = String::new();
+    if !head {
+        let mut stream = masks.stream();
+        let end = res.text.floor_char_boundary(res.text.len().min(MAX));
+        text = stream.push(&res.text[..end]);
+        if cut {
+            stream.discard()
+        } else {
+            text.push_str(&stream.flush());
+        }
+        hits += stream.count;
+        if HTML.is_match(&res.content_type) {
+            let plain = readable(&text);
+            let mut stream = masks.stream();
+            text = stream.push(&plain);
+            if cut {
+                stream.discard()
+            } else {
+                text.push_str(&stream.flush());
+            }
+            hits += stream.count;
+        }
+    }
+    let n = text.encode_utf16().count();
+    let mut result = json!({"status":res.status,"ok":(200..300).contains(&res.status),"url":url,"contentType":content_type,
+        "text":prefix(&text,max),"totalChars":n,"truncated":cut||n>max});
+    if hits > 0 {
+        result["masked"] = json!(hits);
+    }
+    result
 }

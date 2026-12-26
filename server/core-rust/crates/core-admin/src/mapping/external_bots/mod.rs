@@ -149,6 +149,12 @@ pub fn prepare_return(
     {
         return Ok(false);
     }
+    // Clear nullable unique keys first, so an exchange between two identities
+    // doesn't depend on row order. Transaction rollback restores them on error.
+    tx.execute(
+        "UPDATE external_bots SET linked_device_id=NULL,signal_key_hash=NULL",
+        [],
+    )?;
     tx.execute("DELETE FROM external_bot_pairing_codes", [])?;
     tx.execute("DELETE FROM external_bot_group_cursors", [])?;
     tx.execute("DELETE FROM external_bot_delegations", [])?;
@@ -309,7 +315,7 @@ CREATE INDEX external_delegations_open ON external_bot_delegations(bot_id,messag
                 .await
                 .expect("cut")
             };
-            let ledger = core_domain::domains::external_bots::ReturnLedger {
+            let mut ledger = core_domain::domains::external_bots::ReturnLedger {
                 wid: db.wid,
                 cut_epoch: 1,
                 uncertain: false,
@@ -329,6 +335,21 @@ CREATE INDEX external_delegations_open ON external_bot_delegations(bot_id,messag
                     !prepare_return(&mut copy, (db.wid, 1), Some(&ledger), false)
                         .expect("unverified")
                 );
+                let mut second = ledger.bots[0].clone();
+                second["bot_id"] = serde_json::json!("c");
+                second["token_hash"] = serde_json::json!(sha("fixture:c"));
+                second["signal_key_hash"] = ledger.bots[0]["signal_key_hash"].clone();
+                second["linked_device_id"] = serde_json::json!("old");
+                ledger.bots[0]["signal_key_hash"] = serde_json::json!(sha("fixture:signal"));
+                ledger.bots[0]["linked_device_id"] = serde_json::json!("other");
+                ledger.bots.push(second);
+                copy.execute(
+                    "UPDATE external_bots SET linked_device_id='old' WHERE bot_id='b'",
+                    [],
+                )
+                .expect("old link");
+                copy.execute("INSERT INTO external_bots(bot_id,workspace_id,owner_user_id,platform,token_hash,signal_key_hash,linked_device_id,created_at,updated_at)
+                    VALUES('c','personal','local-owner','muse',?1,?2,'other',1,2)",[sha("fixture:c"),sha("fixture:signal")]).expect("second");
                 for _ in 0..2 {
                     assert!(
                         prepare_return(&mut copy, (db.wid, 1), Some(&ledger), true)

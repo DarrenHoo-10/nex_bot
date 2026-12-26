@@ -19,7 +19,11 @@ use core_domain::{
         vault::VaultKey,
     },
 };
-use core_store::{Store, WriteTx, domains::external_bots::Services, postgres::PgWrite};
+use core_store::{
+    Store, WriteTx,
+    domains::external_bots::Services,
+    postgres::{PgRead, PgWrite},
+};
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
 use std::{
@@ -38,6 +42,7 @@ pub use routes::ROUTES;
 pub use worker::JOBS;
 pub struct External {
     pub port: Box<dyn Runtime<PgWrite>>,
+    pub reader: Box<dyn MailReader<PgRead>>,
     pub transport: Box<dyn net::Transport>,
     pub origin: String,
     pub groups: Option<Arc<crate::domains::groups::Groups>>,
@@ -119,9 +124,13 @@ impl Run<'_> {
             _=sleep(Duration::from_secs(1))=>false,
             notice=rx.recv()=>{if notice.is_ok_and(|n|n.topic!=SIGNAL){continue}false}
             };
-            let mut tx = self.write().await?;
-            let latest = tx.external_signal(&self.svc, hash, true).await?;
-            tx.commit().await?;
+            let latest = self
+                .state
+                .store()?
+                .read(self.ctx)
+                .await?
+                .external_signal_read(&*external.reader, hash)
+                .await?;
             if end || latest != first || Instant::now() >= until {
                 return Ok(latest);
             }
@@ -177,7 +186,7 @@ impl Run<'_> {
                         v["result"] = task["result"].clone();
                         break;
                     }
-                    sleep(Duration::from_millis(350)).await;
+                    tokio::select! {_=self.state.shutdown.cancelled()=>return Err(CoreError::StaleFence),_=sleep(Duration::from_millis(350))=>{}}
                 }
             }
             if matches!(r.op, Op::DeviceWake | Op::Wake) {
@@ -190,23 +199,15 @@ impl Run<'_> {
                     let wait = if r.op == Op::DeviceWake {
                         60000
                     } else {
-                        r.data["waitOnlineMs"].as_u64().unwrap_or(0).min(60000)
+                        clamp(&r.data["waitOnlineMs"], 0, 0, 60000) as u64
                     };
                     let deadline = Instant::now() + Duration::from_millis(wait);
-                    let online = loop {
+                    let (online, wakeable) = loop {
                         let mut tx = self.write().await?;
-                        if let Some(hash) = auth {
-                            tx.external_api(
-                                &self.svc,
-                                hash,
-                                &Request {
-                                    op: Op::Mcp,
-                                    object: String::new(),
-                                    sub: String::new(),
-                                    data: Value::Null,
-                                },
-                            )
-                            .await?;
+                        let (wakeable, released) = tx.external_wait_state(device, auth).await?;
+                        if v["detail"] == "唤醒已取消" || (released && v["ok"] == true) {
+                            *v = json!({"ok":false,"detail":"唤醒已取消","online":false});
+                            break (false, wakeable);
                         }
                         let online = self
                             .svc
@@ -216,9 +217,9 @@ impl Run<'_> {
                             .is_some_and(|d| d.online);
                         tx.commit().await?;
                         if online || v["ok"] != true || Instant::now() >= deadline {
-                            break online;
+                            break (online, wakeable);
                         }
-                        sleep(Duration::from_millis(250)).await;
+                        tokio::select! {_=self.state.shutdown.cancelled()=>return Err(CoreError::StaleFence),_=sleep(Duration::from_millis(250))=>{}}
                     };
                     if v["ok"] == true && v["detail"] == "已发送" {
                         v["detail"] = json!(if online {
@@ -235,7 +236,7 @@ impl Run<'_> {
                         v["deviceId"] = json!(device);
                         v["status"] = json!(if online {
                             "online"
-                        } else if v["detail"] == "该设备未配置远程唤醒" {
+                        } else if !wakeable {
                             "offline"
                         } else {
                             "sleeping"
@@ -367,7 +368,10 @@ async fn handle(
     if op == Op::DeleteSecret
         && let Some(n) = version
     {
-        data["expectedVersion"] = json!(core_domain::domains::routines::integer(n))
+        data["expectedVersion"] = json!(
+            core_domain::domains::routines::integer(n)
+                .ok_or_else(|| error(400, "密钥版本号无效"))?
+        )
     }
     let port = state.service::<External>()?;
     let key = state.service::<VaultKey>()?;

@@ -91,3 +91,96 @@ fn mcp_catalog_matches_dispatch() {
         Ok(mcp::Rpc::Immediate(None))
     ));
 }
+
+#[test]
+fn fetch_masks_fields_counts_only_hits_and_discards_cut_prefixes() {
+    use crate::domains::vault::{Masks, merge};
+    let form = json!({"fields":(["a","b","c","d","e"].map(|key|json!({"key":key,"label":key,"type":"text"})))});
+    let data = merge(
+        &form,
+        &json!({"a":"true","b":"text","c":"200","d":"status","e":"trailing-secret"}),
+        None,
+    )
+    .expect("values");
+    let mut masks = Masks::default();
+    masks.include(&data);
+    let res = |text: &str, truncated| Received {
+        content_type: "text/plain".into(),
+        status: 200,
+        text: text.into(),
+        truncated,
+        location: None,
+    };
+    let v = response(
+        "https://fixture.example/status",
+        false,
+        res("true text 200 [已隐藏] trailing-se", true),
+        &masks,
+        1000,
+    );
+    assert_eq!(
+        v,
+        json!({"url":"https://fixture.example/[已隐藏]","contentType":"[已隐藏]/plain","ok":true,"status":200,
+       "text":"[已隐藏] [已隐藏] 200 [已隐藏] ","totalChars":"[已隐藏] [已隐藏] 200 [已隐藏] ".encode_utf16().count(),"masked":4,"truncated":true})
+    );
+    let mut body = " ".repeat(2 * 1024 * 1024 - 8);
+    body.push_str("trailing-secret");
+    let mut r = res(&body, false);
+    r.content_type = "application/xhtml+xml".into();
+    let v = response("https://fixture.example/", false, r, &masks, 100);
+    assert_eq!(v["text"], "");
+    assert_eq!(v["truncated"], true);
+    let v = response(
+        "https://fixture.example/",
+        false,
+        res("trailing-se", false),
+        &masks,
+        100,
+    );
+    assert_eq!(v["text"], "trailing-se");
+}
+#[test]
+fn html_entities_network_numeric_hosts_and_no_body_redirect() {
+    assert_eq!(
+        readable(
+            "<p>A &quot;&apos;&mdash;&#169;&#x2026;</p><noscript>n</noscript><svg>v</svg><iframe>x</iframe><template>t</template><p>B<br>C</p>"
+        ),
+        "A \"'—©…\nB\nC"
+    );
+    for raw in [
+        "https://0x7f.1../",
+        "https://0177.0.0.1../",
+        "https://2130706433../",
+    ] {
+        assert!(address(raw, false).is_err());
+        assert!(address(raw, true).is_err());
+    }
+    let u = address("https://a.example", false).expect("public");
+    for status in [307, 308] {
+        let mut v =
+            json!({"method":"POST","body":null,"headers":{"Content-Type":"binary","Accept":"ok"}});
+        redirect(&u, "https://b.example", false, 0, &mut v, status).expect("cross");
+        assert_eq!(v["headers"], json!({"Accept":"ok"}));
+    }
+}
+#[test]
+fn save_ref_selects_edit_and_supersede_requires_identity() {
+    let call = |args: Value| {
+        mcp::request(
+            &json!({"method":"tools/call","params":{"name":"nex_memory_save","arguments":args}}),
+        )
+    };
+    for args in [
+        json!({"id":"memory:m1"}),
+        json!({"ref":"memory:m1"}),
+        json!({"id":" ","ref":"m1"}),
+    ] {
+        let mcp::Rpc::Call(req) = call(args).expect("edit") else {
+            panic!("call")
+        };
+        assert_eq!((req.op, req.object.as_str()), (Op::EditMemory, "m1"));
+    }
+    for args in [json!({"expectedVersion":1}), json!({"supersede":true})] {
+        assert!(call(args).is_err());
+    }
+}

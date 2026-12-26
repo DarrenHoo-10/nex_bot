@@ -272,3 +272,62 @@ async fn recover_continues_past_first_page_of_queued_workers() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn external_summary_matches_preview_and_respects_previous_round_upper_bound() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[2; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        db.seed(&store,&ctx,&f,"UPDATE app.group_messages SET route='discuss' WHERE wid=app.current_wid() AND id='old';
+            INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending,source_task,quote_id)
+            SELECT app.current_wid(),m,'one','root','author',body,'[]','discuss','',1,0,task,q FROM
+            (VALUES (1,'valid','opinion','v',NULL),(2,'failed','private-failure','f',NULL),(3,'prior','prior summary','s','old'),(4,'late','late-canary','v',NULL),(5,'next','new question',NULL,'prior'),(6,'reply','next opinion','a',NULL))x(i,m,body,task,q) ORDER BY i;
+            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt)
+            SELECT app.current_wid(),task,'one','root',msg,bot,stage,status,'',task,1,1 FROM
+            (VALUES('v','old','b','opinion','done'),('f','old','c','opinion','failed'),('s','old','b','summary','done'),('a','next','b','respond','done'),('ext:1:delivery','next','d','summary','running')) x(task,msg,bot,stage,status);").await;
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("workflow");
+        let msg: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(m) FROM app.group_messages m WHERE m.wid=$1 AND id='next'",
+        )
+        .bind(db.wid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("question");
+        let text = tx
+            .group_inbox_material(&svc, &msg, "d", 0, "summary")
+            .await
+            .expect("inbox");
+        let k = EffectKey::new("groups.external", "ext:1:delivery:1", "d", 0).expect("key");
+        assert_eq!(
+            text,
+            tx.external_group_material(&svc, "ext:1:delivery", &k)
+                .await
+                .expect("preview")
+        );
+        for expected in [
+            "本轮发言：",
+            "author [reply] next opinion",
+            "缺席：c",
+            "原问题：ask",
+            "上一轮意见：",
+            "author [valid] opinion",
+            "上一轮收尾：prior summary",
+        ] {
+            assert!(text.contains(expected), "{expected} in {text}");
+        }
+        assert!(!text.contains("private-failure") && !text.contains("late-canary"));
+        assert!(
+            tx.group_inbox_material(&svc, &msg, "d", 999999, "summary")
+                .await
+                .is_err()
+        );
+        tx.commit().await.expect("done");
+    }
+    isolated(scenario).await;
+}

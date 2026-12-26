@@ -118,7 +118,11 @@ impl Masks {
         (out, pos)
     }
     pub fn redact(&self, text: &str) -> String {
-        self.scan(text, true, &mut 0).0
+        self.redact_counted(text, &mut 0)
+    }
+    /// Count only replacements, even when the input contains literal mask labels.
+    pub fn redact_counted(&self, text: &str, count: &mut usize) -> String {
+        self.scan(text, true, count).0
     }
     pub fn stream(&self) -> StreamMasker<'_> {
         StreamMasker {

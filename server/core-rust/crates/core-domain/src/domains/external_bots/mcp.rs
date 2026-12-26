@@ -122,7 +122,7 @@ pub fn request(v: &Value) -> Result<Rpc> {
                 }
                 Peer => object = text(&data["botId"], 100)?.into(),
                 Task => object = text(&data["taskId"], 100)?.into(),
-                Memory | EditMemory => object = text(&data["id"], 100)?.into(),
+                Memory | EditMemory => object = memory_id(text(&data["id"], 100)?)?.into(),
                 Toc | Page | NewPage => {
                     object = text(&data["book"], 200)?.into();
                     sub = data["page"].as_str().unwrap_or("").into();
@@ -130,11 +130,22 @@ pub fn request(v: &Value) -> Result<Rpc> {
                         op = EditPage
                     }
                 }
-                NewTodo | SaveMemory
-                    if data["id"].as_str().is_some_and(|s| !s.trim().is_empty()) =>
-                {
+                NewTodo if data["id"].as_str().is_some_and(|s| !s.trim().is_empty()) => {
                     object = text(&data["id"], 100)?.into();
-                    op = if op == NewTodo { EditTodo } else { EditMemory }
+                    op = EditTodo
+                }
+                SaveMemory => {
+                    if let Some(id) = ["id", "ref"]
+                        .iter()
+                        .find_map(|k| data[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    {
+                        object = memory_id(id)?.to_owned();
+                        op = EditMemory;
+                    } else if data["supersede"] == true || data.get("expectedVersion").is_some() {
+                        return Err(invalid(
+                            "supersede 和 expectedVersion 仅用于修改已有记忆，请传入 id",
+                        ));
+                    }
                 }
                 DeviceWake => object = text(&data["deviceId"], 100)?.into(),
                 Session | SendCli => object = text(&data["key"], 300)?.into(),

@@ -30,7 +30,10 @@ impl PgWrite {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let Some(bot) = rebind
-                    && self.ext_row(bot).await?.is_none_or(|r| r["platform"] != p)
+                    && self
+                        .ext_row(bot)
+                        .await?
+                        .is_none_or(|r| r["status"] != "active" || r["platform"] != p)
                 {
                     return Err(error(404, "外部 Bot 不存在"));
                 }
@@ -83,15 +86,8 @@ impl PgWrite {
                 if self.ext_row(b).await?.is_none() {
                     return Err(error(404, "外部 Bot 不存在"));
                 }
-                svc.port.directory(self, Directory::Revoke(b)).await?;
+                self.remove_external(svc.port, b).await?;
                 svc.port.lifecycle(self, Lifecycle::Remove(b)).await?;
-                sqlx::query("DELETE FROM app.external_bots WHERE wid=$1 AND bot_id=$2")
-                    .bind(wid)
-                    .bind(b)
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-                self.notify_on_commit(SIGNAL);
                 json!({"ok":true})
             }
             Sleep => {
@@ -151,7 +147,10 @@ impl PgWrite {
         .ok_or(CoreError::Internal)?;
         let rebind = row["rebind_bot_id"].as_str();
         if let Some(b) = rebind
-            && self.ext_row(b).await?.is_none_or(|r| r["platform"] != p)
+            && self
+                .ext_row(b)
+                .await?
+                .is_none_or(|r| r["status"] != "active" || r["platform"] != p)
         {
             return Err(error(404, "待重新绑定的外部 Bot 不存在"));
         }
