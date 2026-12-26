@@ -356,7 +356,10 @@ impl PgWrite {
             .get(s(&critic, "session_key"))
             .unwrap_or(&V::Null);
         let reviewing = g["phase"] == "reviewing";
-        if reviewing && g["action"] == "review" && critic["status"] != "starting" {
+        if reviewing
+            && matches!(g["action"].as_str(), Some("review" | "recheck"))
+            && critic["status"] != "starting"
+        {
             // Wait for a complete device snapshot before treating a missing
             // session as gone. Replacement invalidates the current Git token.
             let ready = facts.devices.iter().any(|d| {

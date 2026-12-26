@@ -10,8 +10,11 @@ impl PgWrite {
         trusted(self.context())?;
         self.lock_workflow().await?;
         let rows:Vec<(String,String,String,String)>=sqlx::query_as("SELECT id,bot_id,group_message_id,answer_ref
-            FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND group_id=$1 AND status='needs_user'
-            AND group_message_id IS NOT NULL AND answer_ref IS NOT NULL ORDER BY id FOR UPDATE")
+            FROM app.bot_cli_dispatches d WHERE d.wid=app.current_wid() AND d.group_id=$1 AND d.status='needs_user'
+            AND d.group_message_id IS NOT NULL AND d.answer_ref IS NOT NULL AND NOT d.send_uncertain
+            AND NOT EXISTS (SELECT FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+              WHERE e.wid=d.wid AND e.bot_dispatch_id=d.id AND e.operation='bot-send'
+              AND o.state IN ('ready','claimed','sending','unknown')) ORDER BY d.id FOR UPDATE")
             .bind(group).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(rows
             .into_iter()
@@ -33,13 +36,12 @@ impl PgWrite {
         let bot = s(a, "botId");
         let sent = a["sentAt"].as_i64();
         let now = self.team_time().await?;
-        if matches!(op, "stop" | "transfer") {
+        if op == "stop" {
             for dispatch in rows!(
                 self,
-                "SELECT to_jsonb(id) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND group_id=$1 AND status IN ('running','needs_user','reviewing') AND ($2::text IS NULL OR group_root_id=$2) AND ($3::text IS NULL OR bot_id<>$3)",
+                "SELECT to_jsonb(id) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND group_id=$1 AND status IN ('running','needs_user','reviewing') AND ($2::text IS NULL OR group_root_id=$2) FOR UPDATE",
                 group,
-                root,
-                a["leadId"].as_str()
+                root
             ) {
                 self.team_close_scope(
                     closure::Scope::Dispatch(dispatch.as_str().ok_or(CoreError::Invalid)?),
@@ -111,17 +113,45 @@ impl PgWrite {
             ),
             "stop" => exec!(
                 self,
-                "UPDATE app.bot_cli_dispatches SET status='cancelled',answer_ref=NULL,updated_at=$3 WHERE wid=app.current_wid() AND group_id=$1 AND ($2::text IS NULL OR group_root_id=$2) AND status IN ('running','needs_user','reviewing')",
+                "UPDATE app.bot_cli_dispatches SET status='cancelled',send_uncertain=false,answer_ref=NULL,updated_at=$3 WHERE wid=app.current_wid() AND group_id=$1 AND ($2::text IS NULL OR group_root_id=$2) AND status IN ('running','needs_user','reviewing')",
                 group,
                 root,
                 now
             ),
             "transfer" => {
-                let lead = a["leadId"].as_str().ok_or(CoreError::Invalid)?;
+                let lead = a["leadId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or(CoreError::Invalid)?;
+                // A send authorized by the outgoing lead cannot be carried
+                // forward as live work after its receipt has been closed.
+                let cancelled =
+                    rows!(self,
+                    "UPDATE app.bot_cli_dispatches d SET status='cancelled',send_uncertain=false,
+                      conversation_id=NULL,session_id=NULL,shots_off=1,shots_json=NULL,
+                      answer_ref=NULL,answer_text=NULL,answer_at=NULL,answered_id=NULL,updated_at=$3
+                     WHERE d.wid=app.current_wid() AND d.group_id=$1 AND d.bot_id<>$2
+                       AND d.status IN ('running','needs_user','reviewing')
+                       AND (d.send_uncertain OR EXISTS (
+                         SELECT FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+                         WHERE e.wid=d.wid AND e.bot_dispatch_id=d.id AND e.operation='bot-send'
+                           AND o.state IN ('ready','claimed','sending','unknown')))
+                     RETURNING to_jsonb(d.id)", group,lead,now);
+                for id in &cancelled {
+                    self.team_close_scope(
+                        closure::Scope::Dispatch(id.as_str().ok_or(CoreError::Invalid)?),
+                        now,
+                    )
+                    .await?;
+                }
                 // D13 validates the quoted message and moves its delivery before
                 // this callback. Never adopt a new or unverified reference.
-                let answers = a["answers"].as_array().ok_or(CoreError::Invalid)?;
-                exec!(self,
+                let answers = match a.get("answers") {
+                    Some(V::Array(items)) => items.as_slice(),
+                    None => &[],
+                    _ => return Err(CoreError::Invalid),
+                };
+                cancelled.len() as u64 + exec!(self,
                     "WITH moves AS (SELECT item->>'id' AS id,item->>'answerRef' AS answer
                         FROM jsonb_array_elements($4::jsonb) item),
                     accepted AS (SELECT d.id FROM app.bot_cli_dispatches d JOIN moves m ON m.id=d.id AND m.answer=d.answer_ref

@@ -39,7 +39,8 @@ impl PgWrite {
         for e in effects {
             let key = s(&e, "effect_key");
             let prior = s(&e, "state");
-            let pending = matches!(prior, "ready" | "claimed");
+            // A ready lookup describes an older, possibly completed action.
+            let pending = matches!(prior, "ready" | "claimed") && e["lookup_only"] == false;
             let reason = if pending {
                 "操作发出前已取消"
             } else {

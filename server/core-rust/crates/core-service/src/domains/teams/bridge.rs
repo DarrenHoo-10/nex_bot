@@ -157,17 +157,19 @@ fn deferred(code: &str, wait_online: bool) -> Value {
 }
 fn response(op: &Value, outcome: Result<Value>) -> Value {
     let unknown = || json!({"ok":false,"status":"unknown","uncertain":true});
+    let mail = op["op"] == "send" && op["mode"] != "steer";
     let mut v = match outcome {
         Ok(v) if v.is_object() => v,
         Err(CoreError::Cli {
             code: CliErrorCode::Busy,
             message,
         }) if message.starts_with("handoff_start_unknown:") => return unknown(),
+        Err(CoreError::Busy) if mail => return deferred("busy", false),
         Err(CoreError::Cli {
-            code: code @ (CliErrorCode::DeviceOffline | CliErrorCode::Busy),
+            code: code @ (CliErrorCode::DeviceOffline | CliErrorCode::Busy | CliErrorCode::Paused),
             ..
-        }) if op["op"] == "send" && op["mode"] != "steer" => {
-            return deferred(code.details().1, false);
+        }) if mail => {
+            return deferred(code.details().1, code == CliErrorCode::DeviceOffline);
         }
         Err(CoreError::Cli {
             code: CliErrorCode::Unknown | CliErrorCode::DeviceOffline | CliErrorCode::HcUnavailable,
@@ -178,10 +180,9 @@ fn response(op: &Value, outcome: Result<Value>) -> Value {
         }
         _ => return unknown(),
     };
-    if op["op"] == "send"
-        && op["mode"] != "steer"
+    if mail
         && v["ok"] == false
-        && matches!(v["code"].as_str(), Some("busy" | "syncing"))
+        && matches!(v["code"].as_str(), Some("busy" | "syncing" | "paused"))
         && v["status"].is_null()
         && v["outboxId"].is_null()
         && v["uncertain"] != true
@@ -192,10 +193,13 @@ fn response(op: &Value, outcome: Result<Value>) -> Value {
     if v["notExecuted"] == true
         && matches!(
             v["code"].as_str(),
-            Some("device_offline" | "syncing" | "busy")
+            Some("device_offline" | "syncing" | "busy" | "paused")
         )
     {
         v["retryable"] = true.into();
+        if mail && v["code"] == "device_offline" {
+            v["waitOnline"] = true.into();
+        }
     }
     // The lookup adapter returns the original operation's sourceKey. A
     // transport error is never proof that the device rejected the operation.
@@ -366,6 +370,10 @@ pub(super) async fn invoke(
         90
     };
     let result = await_device(state, Duration::from_secs(timeout), future).await;
+    // A failed receipt query says nothing about the original submission.
+    if lookup && result.is_err() {
+        return Ok(json!({"ok":false,"status":"unknown","uncertain":true}));
+    }
     Ok(response(op, result))
 }
 
@@ -412,7 +420,11 @@ mod tests {
     #[test]
     fn only_definite_unsent_mail_can_retry() {
         let mail = json!({"op":"send","id":"team-mail:m"});
-        for code in [CliErrorCode::DeviceOffline, CliErrorCode::Busy] {
+        for code in [
+            CliErrorCode::DeviceOffline,
+            CliErrorCode::Busy,
+            CliErrorCode::Paused,
+        ] {
             let v = response(
                 &mail,
                 Err(CoreError::Cli {
@@ -423,7 +435,29 @@ mod tests {
             assert_eq!(v["notExecuted"], true);
             assert_eq!(v["retryable"], true);
             assert_eq!(v["code"], code.details().1);
+            assert_eq!(v["waitOnline"], code == CliErrorCode::DeviceOffline);
         }
+        assert_eq!(
+            response(&mail, Err(CoreError::Busy)),
+            deferred("busy", false)
+        );
+        assert_eq!(
+            response(&mail, Err(CoreError::UnknownEffect))["uncertain"],
+            true
+        );
+        for op in [
+            json!({"op":"send","mode":"steer"}),
+            json!({"op":"bot-send"}),
+        ] {
+            assert_eq!(response(&op, Err(CoreError::Busy))["uncertain"], true);
+        }
+        assert_eq!(
+            response(
+                &mail,
+                Ok(json!({"ok":false,"code":"device_offline","notExecuted":true}))
+            )["waitOnline"],
+            true
+        );
         assert_eq!(response(&mail, Err(CoreError::Timeout))["uncertain"], true);
         assert_eq!(
             response(&mail, Ok(json!({"ok":false,"code":"device_offline"})))["uncertain"],
