@@ -2,6 +2,11 @@ use super::*;
 use tokio::sync::Notify;
 
 #[tokio::test]
+async fn g_revocation_during_image_generation_discards_paid_bytes_with_a_receipt() {
+    isolated(|db| late_image(db, "", "session_revoked", false)).await;
+}
+
+#[tokio::test]
 async fn cancelling_an_in_flight_task_discards_the_paid_image() {
     isolated(|db| late_image(db, "status='cancelling'", "cancelled", false)).await;
 }
@@ -111,21 +116,30 @@ async fn late_image(db: Database, update: &str, reason: &str, during_retry: bool
                 .await
                 .unwrap();
         }
-        db.seed(
-            store,
-            &ctx,
-            &fence,
-            &format!("UPDATE app.tasks SET {update} WHERE id='image-task'"),
-        )
-        .await;
+        if reason == "session_revoked" {
+            links.remote_denied.store(true, Ordering::SeqCst);
+        } else {
+            db.seed(
+                store,
+                &ctx,
+                &fence,
+                &format!("UPDATE app.tasks SET {update} WHERE id='image-task'"),
+            )
+            .await;
+        }
         if !during_retry {
             release.notify_one();
         }
     };
     let (result, _) = tokio::join!(models.generate(store, &ctx, &fence, "paid", &args), change);
-    assert!(
-        matches!(result,Err(CoreError::Legacy { status:409, message, .. }) if message.contains("已丢弃"))
-    );
+    if reason == "session_revoked" {
+        assert!(matches!(result, Err(CoreError::Forbidden)));
+        links.remote_denied.store(false, Ordering::SeqCst);
+    } else {
+        assert!(
+            matches!(result,Err(CoreError::Legacy { status:409, message, .. }) if message.contains("已丢弃"))
+        );
+    }
     assert_eq!(
         links.image_writes.load(Ordering::Relaxed),
         usize::from(during_retry)
@@ -141,7 +155,7 @@ async fn late_image(db: Database, update: &str, reason: &str, during_retry: bool
 
     // A lost acknowledgment must reproduce the discard, even if the task
     // is now running again. Neither path can save or return the bytes.
-    if reason != "superseded" {
+    if !matches!(reason, "superseded" | "session_revoked") {
         assert!(matches!(
             models
                 .generate(store, &ctx, &fence, "inactive", &args)

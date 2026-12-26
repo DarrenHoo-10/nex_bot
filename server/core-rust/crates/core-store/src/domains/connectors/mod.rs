@@ -24,6 +24,8 @@ mod mail;
 mod monitors;
 pub use monitors::HookAnswer;
 mod oauth;
+mod verification;
+pub use verification::SessionCheck as VerifiedSession;
 mod work;
 pub use work::ConnectorResult;
 /// The sender and API use both kinds of transaction. Only writes may

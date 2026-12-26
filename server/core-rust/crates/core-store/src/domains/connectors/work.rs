@@ -7,6 +7,7 @@ use crate::{
 /// Transport calls and monitor task admission are outside the retry scope.
 pub struct ConnectorResult<'a> {
     pub svc: &'a Services<'a>,
+    pub verified: &'a VerifiedSession,
     pub attempt: &'a Attempt,
     pub reply: &'a Completion,
 }
@@ -17,7 +18,7 @@ impl Registration for ConnectorResult<'_> {
         if matches!(self.reply, Completion::Busy) {
             return Err(CoreError::Invalid);
         }
-        tx.settle_connector(self.svc, self.attempt, self.reply.clone())
+        tx.settle_connector(self.svc, self.verified, self.attempt, self.reply.clone())
             .await
     }
 }
@@ -79,6 +80,35 @@ impl PgWrite {
         }
         Ok(())
     }
+    /// Only for an attempt whose transport has not started. Keep OAuth
+    /// material and the original work ticket, fenced by the claim identity.
+    pub async fn defer_unsent_connector(&mut self, a: &Attempt) -> Result<()> {
+        self.lock_workflow().await?;
+        job(self)?;
+        if a.kind != WORK || sha(a.key.as_str()) != a.payload_ref {
+            return Err(CoreError::Forbidden);
+        }
+        let n = sqlx::query(
+            "UPDATE app.outbox SET state='ready',claim_epoch=NULL,attempt_id=NULL,
+            claim_until=NULL,due_at=clock_timestamp()+interval '1 second'
+            WHERE wid=$1 AND kind=$2 AND effect_key=$3 AND attempt_id=$4 AND claim_epoch=$5
+              AND state IN ('claimed','sending')",
+        )
+        .bind(self.context().wid())
+        .bind(WORK)
+        .bind(a.key.as_str())
+        .bind(a.attempt_id)
+        .bind(self.fence().epoch() as i64)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?
+        .rows_affected();
+        if n != 1 {
+            return Err(CoreError::StaleFence);
+        }
+        Ok(())
+    }
+
     pub(super) async fn queue_connector(
         &mut self,
         svc: &Services<'_>,
@@ -225,6 +255,7 @@ where
     pub(super) async fn valid_work(
         &mut self,
         svc: &Services<'_>,
+        verified: &VerifiedSession,
         r: &Value,
         now: i64,
     ) -> Result<bool> {
@@ -237,21 +268,28 @@ where
         if op == "revoke" {
             return Ok(true);
         }
-        if let Some(session) = r["session_id"].as_str()
-            && !svc
-                .check_session(self, session, num(r, "session_version")?)
-                .await?
-        {
-            return Ok(false);
-        }
         if auth(op) {
             let state:Option<(String,i64)>=sqlx::query_as("SELECT session_id,session_version FROM app.connector_oauth o WHERE wid=$1 AND id=$2 AND provider=$3 AND expires_at>$4 AND status=$5
  AND (target IS NULL OR EXISTS(SELECT FROM app.personal_connectors c WHERE c.wid=o.wid AND c.id=o.target AND c.version=o.target_version AND c.provider=o.provider))")
  .bind(wid).bind(target).bind(get(r,"provider")?).bind(now).bind(if op=="device_begin"{"pending"}else{"exchanging"}).fetch_optional(self.connection()).await.map_err(db_error)?;
             return match state {
-                Some((session, ver)) => svc.check_session(self, &session, ver).await,
-                None => Ok(false),
+                Some((session, ver))
+                    if verified.allows(wid, &session, ver)
+                        && (r["session_id"].is_null()
+                            || (r["session_id"] == session && r["session_version"] == ver)) =>
+                {
+                    svc.check_session(self, &session, ver).await
+                }
+                _ => Ok(false),
             };
+        }
+        if let Some(session) = r["session_id"].as_str() {
+            let version = num(r, "session_version")?;
+            if !verified.allows(wid, session, version)
+                || !svc.check_session(self, session, version).await?
+            {
+                return Ok(false);
+            }
         }
         if op == "mail" {
             let args: Value = serde_json::from_str(&svc.key.decrypt(get(r, "material")?)?)
@@ -283,7 +321,12 @@ where
  .bind(wid).bind(&cid).bind(version).bind(get(r,"provider")?).bind(op).fetch_optional(self.connection()).await.map_err(db_error)?;
         Ok(active.is_some_and(|v| stamp(&v) == r["stamp"]))
     }
-    pub async fn connector_live(&mut self, svc: &Services<'_>, a: &Attempt) -> Result<bool> {
+    pub async fn connector_live(
+        &mut self,
+        svc: &Services<'_>,
+        verified: &VerifiedSession,
+        a: &Attempt,
+    ) -> Result<bool> {
         let now = self.connector_now().await?;
         let row = self.work_row(a).await?;
         let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND state='sending' AND claim_until>clock_timestamp())")
@@ -291,13 +334,14 @@ where
         if !current {
             return Ok(false);
         }
-        self.valid_work(svc, &row, now).await
+        self.valid_work(svc, verified, &row, now).await
     }
 }
 impl PgWrite {
     pub async fn start_connector(
         &mut self,
         svc: &Services<'_>,
+        verified: &VerifiedSession,
         a: &Attempt,
     ) -> Result<Option<Task>> {
         let now = self.connector_lock().await?;
@@ -306,7 +350,7 @@ impl PgWrite {
             .await?;
         let op = get(&row, "operation")?;
         let target = get(&row, "target")?;
-        if !self.valid_work(svc, &row, now).await? {
+        if !self.valid_work(svc, verified, &row, now).await? {
             if auth(op) {
                 self.oauth_error(target, STALE).await?;
             }
@@ -346,13 +390,10 @@ impl PgWrite {
         self.notify_on_commit("connector.result");
         Ok(())
     }
-    /// The transport has not run. Requeue through the normal outbox budget.
-    pub async fn defer_unsent_connector(&mut self, svc: &Services<'_>, a: &Attempt) -> Result<()> {
-        self.settle_connector(svc, a, Completion::Busy).await
-    }
     pub(super) async fn settle_connector(
         &mut self,
         svc: &Services<'_>,
+        verified: &VerifiedSession,
         a: &Attempt,
         completion: Completion,
     ) -> Result<()> {
@@ -399,7 +440,7 @@ impl PgWrite {
         } else {
             Outcome::Sent(&a.payload_ref)
         };
-        if !self.valid_work(svc, &r, now).await? {
+        if !self.valid_work(svc, verified, &r, now).await? {
             if auth(op) {
                 self.oauth_error(target, STALE).await?;
             }

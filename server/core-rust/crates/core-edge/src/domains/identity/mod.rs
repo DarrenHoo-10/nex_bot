@@ -76,6 +76,11 @@ pub struct Bindings {
     pub events: Arc<dyn IdentityChanges>,
 }
 type Flights<T> = Mutex<HashMap<String, std::sync::Weak<tokio::sync::OnceCell<T>>>>;
+#[derive(Clone, Copy)]
+enum Reservation<'a> {
+    Challenge(&'a PendingLogin, i64),
+    AutoGrant(Uuid, &'a Upstream),
+}
 async fn flight<T>(flights: &Flights<T>, id: &str) -> Arc<tokio::sync::OnceCell<T>> {
     let mut table = flights.lock().await;
     table.retain(|_, v| v.strong_count() > 0);
@@ -205,17 +210,26 @@ impl Gateway {
         kind: &str,
         reference: &str,
         call: &Call,
-        claim: Option<(&PendingLogin, i64)>,
+        claim: Option<Reservation<'_>>,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let (id, value) = self
+        let (id, value, fence) = self
             .send_interactive(kind, reference, call, claim, work)
             .await?;
         // A provider acknowledgement is an audit record only. It is never
         // consulted to skip business processing on a later login.
-        let mut tx = self.write(call).await?;
-        tx.finish_identity_effect(&id, "done").await?;
-        tx.commit().await?;
+        self.store
+            .register_result(
+                &self.ctx,
+                &fence,
+                &InteractiveReceipt {
+                    id: &id,
+                    kind,
+                    state: "done",
+                    ticket: None,
+                },
+            )
+            .await?;
         Ok(value)
     }
     async fn send_interactive<T>(
@@ -223,25 +237,35 @@ impl Gateway {
         kind: &str,
         reference: &str,
         call: &Call,
-        claim: Option<(&PendingLogin, i64)>,
+        claim: Option<Reservation<'_>>,
         work: impl Future<Output = Result<T>>,
-    ) -> Result<(String, T)> {
+    ) -> Result<(String, T, core_domain::access::WriteFence)> {
         let id = Uuid::new_v4().to_string();
         let mut tx = self.write(call).await?;
-        if let Some((p, max)) = claim {
-            tx.claim_login(p, max).await?;
-        }
+        let fence = tx.fence().clone();
+        let pending = match claim {
+            Some(Reservation::Challenge(p, max)) => {
+                tx.claim_login(p, max).await?;
+                Some(p)
+            }
+            Some(Reservation::AutoGrant(target, upstream)) => {
+                tx.reserve_auto_grant(reference, target, upstream, &self.vault)
+                    .await?;
+                None
+            }
+            None => None,
+        };
         tx.begin_interactive(&id, kind, reference).await?;
         if let Err(e) = tx.commit().await {
-            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            self.unsent(&id, pending).await?;
             return Err(e);
         }
         if let Err(e) = call.check().and_then(|_| self.fault(14)) {
-            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            self.unsent(&id, pending).await?;
             return Err(e);
         }
         let failure = match work.await {
-            Ok(value) => return Ok((id, value)),
+            Ok(value) => return Ok((id, value, fence)),
             Err(e) => e,
         };
         if matches!(
@@ -251,18 +275,35 @@ impl Gateway {
                 ..
             }
         ) {
-            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            self.unsent(&id, pending).await?;
             return Err(provider::unreachable());
         }
         let state = match &failure {
+            CoreError::Forbidden if matches!(claim, Some(Reservation::AutoGrant(..))) => "failed",
             CoreError::Identity {
                 status: 400..=499, ..
             } => "failed",
             _ => "unknown",
         };
-        let mut tx = self.write(call).await?;
-        tx.finish_identity_effect(&id, state).await?;
-        tx.commit().await?;
+        let receipt = self
+            .store
+            .register_result(
+                &self.ctx,
+                &fence,
+                &InteractiveReceipt {
+                    id: &id,
+                    kind,
+                    state,
+                    ticket: None,
+                },
+            )
+            .await;
+        if matches!(claim, Some(Reservation::AutoGrant(..)))
+            && (state == "unknown" || receipt.is_err())
+        {
+            return Err(CoreError::UnknownEffect);
+        }
+        receipt?;
         Err(failure)
     }
 }
@@ -348,17 +389,43 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Arc<Gateway>>()?;
+            if run.stop.is_cancelled() {
+                return Ok(None);
+            }
             g.exchanged.lock().await.retain(|_, e| e.expires > now());
-            let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+            let store = run.state.store()?;
+            let mut tx = store.write(&run.context, &run.fence).await?;
+            if run.stop.is_cancelled() {
+                return Ok(None);
+            }
+            let attempt = Uuid::new_v4();
             let next = tx
-                .maintain_identity(matches!(&run.phase, http::jobs::Phase::Recover))
+                .maintain_identity_until(
+                    matches!(&run.phase, http::jobs::Phase::Recover),
+                    &run.stop,
+                    attempt,
+                )
                 .await?;
+            if run.stop.is_cancelled() {
+                return Ok(None);
+            }
             tx.commit().await?;
             if let Some((id, cipher)) = next {
-                let result = g.revoke_pending(&id, cipher).await;
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.finish_revoke(&id, result).await?;
-                tx.commit().await?;
+                let outcome = g.revoke_pending(&id, cipher, &run.stop).await;
+                store
+                    .register_result(
+                        &run.context,
+                        &run.fence,
+                        &DispatchReceipt {
+                            id: &id,
+                            attempt,
+                            outcome,
+                        },
+                    )
+                    .await?;
+            }
+            if run.stop.is_cancelled() {
+                return Ok(None);
             }
             if let Ok(checks) = run.state.service::<DeletionVerifier>() {
                 let call = Call {
@@ -378,25 +445,38 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
 }];
 
 impl Gateway {
-    async fn revoke_pending(&self, id: &str, cipher: Option<String>) -> Option<bool> {
+    async fn revoke_pending(
+        &self,
+        id: &str,
+        cipher: Option<String>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> DispatchOutcome {
+        if stop.is_cancelled() {
+            return DispatchOutcome::RevocationNotSent;
+        }
         let held = cipher.and_then(|cipher| {
-            if id.starts_with("logout:") {
+            if id.starts_with("logout:") || id.starts_with("register_revoke:") {
                 self.vault.open::<Upstream>(&cipher).ok().map(Some)
             } else {
                 self.vault
                     .open::<Challenge>(&cipher)
                     .ok()
-                    .map(|c| c.upstream)
+                    // A legacy grant may already own the upstream session.
+                    // Expiring its challenge cannot prove non-delivery.
+                    .map(|c| if c.legacy_grant { None } else { c.upstream })
             }
         });
-        match held {
+        if stop.is_cancelled() {
+            return DispatchOutcome::RevocationNotSent;
+        }
+        DispatchOutcome::Revoked(match held {
             Some(Some(s)) => Some(self.provider.revoke(&s).await.is_ok()),
             Some(None) => Some(true),
             None => {
                 eprintln!("WARN: retiring unusable identity revocation");
                 None
             }
-        }
+        })
     }
 }
 async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::Instant>> {
@@ -406,23 +486,45 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
     let mut unavailable = Vec::new();
     let mut unavailable_logouts = Vec::new();
     let mut unavailable_holds = Vec::new();
+    let store = run.state.store()?;
     for _ in 0..32 {
-        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+        if run.stop.is_cancelled() {
+            break;
+        }
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        if run.stop.is_cancelled() {
+            break;
+        }
+        let attempt = Uuid::new_v4();
         let Some((change, target)) = tx
-            .claim_available_change(&unavailable, &unavailable_logouts, &unavailable_holds)
+            .claim_available_change(
+                &unavailable,
+                &unavailable_logouts,
+                &unavailable_holds,
+                &run.stop,
+                attempt,
+            )
             .await?
         else {
             break;
         };
+        if run.stop.is_cancelled() {
+            break;
+        }
         tx.commit().await?;
         let call = Call {
             cancel: run.stop.child_token(),
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
         };
-        let result = tokio::time::timeout_at(call.deadline, g.deliver_change(&change, &call)).await;
-        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-        match result.unwrap_or(Err(CoreError::Timeout)) {
-            Ok(()) => tx.finish_identity_effect(&change.id, "done").await?,
+        let result = if run.stop.is_cancelled() {
+            Err(CoreError::Busy)
+        } else {
+            tokio::time::timeout_at(call.deadline, g.deliver_change(&change, &call))
+                .await
+                .unwrap_or(Err(CoreError::Timeout))
+        };
+        let outcome = match result {
+            Ok(()) => DispatchOutcome::Delivered,
             Err(error) => {
                 let rejection = Rejection::from_error(&error);
                 if rejection.is_none() {
@@ -443,10 +545,20 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
                     };
                     unavailable.extend_from_slice(kinds);
                 }
-                tx.retry_change(&change.id, rejection).await?;
+                DispatchOutcome::Retry(rejection)
             }
-        }
-        tx.commit().await?;
+        };
+        store
+            .register_result(
+                &run.context,
+                &run.fence,
+                &DispatchReceipt {
+                    id: &change.id,
+                    attempt,
+                    outcome,
+                },
+            )
+            .await?;
     }
     Ok(None)
 }

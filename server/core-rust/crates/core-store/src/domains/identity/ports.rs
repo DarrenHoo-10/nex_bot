@@ -24,10 +24,14 @@ pub trait ModelEvents: Send + Sync {
     fn changed<'a>(&'a self, tx: &'a mut PgWrite, event: m::Change<'a>) -> Pending<'a, ()>;
 }
 pub struct ModelLinks<T> {
+    pub auth: std::sync::Arc<dyn m::SessionCheck>,
     pub events: T,
     pub network: m::network::Network,
 }
 impl<T: ModelEvents> m::Links<PgWrite, PgRead> for ModelLinks<T> {
+    fn recheck<'a>(&'a self, ctx: &'a core_domain::access::WorkspaceContext) -> Pending<'a, ()> {
+        self.auth.recheck(ctx)
+    }
     fn image_task<'a>(&'a self, tx: &'a mut PgWrite, operation: &'a str) -> Pending<'a, String> {
         self.events.image_task(tx, operation)
     }
@@ -90,8 +94,29 @@ pub trait ConnectorEvents: Send + Sync {
         version: i64,
     ) -> Pending<'a, Value>;
 }
-pub struct ConnectorLinks<T>(pub T);
+/// Connector callbacks and device-flow completions may run without a user
+/// request. A W projection alone cannot establish that G still accepts it.
+pub trait ConnectorSessionCheck: Send + Sync {
+    fn active<'a>(
+        &'a self,
+        ctx: &'a core_domain::access::WorkspaceContext,
+        id: &'a str,
+        version: i64,
+    ) -> Pending<'a, bool>;
+}
+pub struct ConnectorLinks<T> {
+    pub events: T,
+    pub auth: std::sync::Arc<dyn ConnectorSessionCheck>,
+}
 impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
+    fn active<'a>(
+        &'a self,
+        ctx: &'a core_domain::access::WorkspaceContext,
+        id: &'a str,
+        version: i64,
+    ) -> Pending<'a, bool> {
+        self.auth.active(ctx, id, version)
+    }
     fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
         Box::pin(tx.check_projection(id, version, true))
     }
@@ -103,7 +128,7 @@ impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
         tx: &'a mut PgWrite,
         event: c::Delivery<'a>,
     ) -> Pending<'a, Option<String>> {
-        self.0.deliver(tx, event)
+        self.events.deliver(tx, event)
     }
     fn audit<'a>(
         &'a self,
@@ -111,7 +136,7 @@ impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
         action: &'static str,
         id: &'a str,
     ) -> Pending<'a, ()> {
-        self.0.audit(tx, action, id)
+        self.events.audit(tx, action, id)
     }
     fn finance_test<'a>(
         &'a self,
@@ -119,6 +144,6 @@ impl<T: ConnectorEvents> c::Runtime<PgWrite> for ConnectorLinks<T> {
         id: &'a str,
         version: i64,
     ) -> Pending<'a, Value> {
-        self.0.finance_test(tx, id, version)
+        self.events.finance_test(tx, id, version)
     }
 }

@@ -475,7 +475,10 @@ impl PgWrite {
                     .fetch_one(self.connection())
                     .await
                     .map_err(db_error)?;
-                if !self.valid_work(svc, &r, now).await? {
+                if !self
+                    .valid_work(svc, &VerifiedSession::background(wid), &r, now)
+                    .await?
+                {
                     return Ok(json!({"error":CHANGED}));
                 }
                 let data: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)

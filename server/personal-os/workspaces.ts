@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { chmodSync, realpathSync } from "node:fs";
 import { configuredDictationProvider } from "./dictation/configuration.ts";
 import { NEX_USER_ORIGIN, type UpstreamSession } from "./identity-provider.ts";
+import type { VerifiedLoginOptions } from "./identity.ts";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -27,7 +28,8 @@ type App = Awaited<ReturnType<typeof createPersonalApp>>;
 export async function createWorkspaceService(options: AppOptions) {
   if (options.identity === false) throw new Error("账号工作区必须启用 NexorAI 登录");
   const dictationGlobalLimit: DictationConcurrencyLimit = { active: 0, max: 8 };
-  const primary = await createPersonalApp({ ...options, hostDevice: false, accountWorkspaces: true, isAdmin: true, dictationGlobalLimit });
+  const phoneLoginEnabled = options.phoneLoginEnabled ?? (process.env.NEXBOT_ENABLE_PHONE_LOGIN === "1");
+  const primary = await createPersonalApp({ ...options, phoneLoginEnabled, hostDevice: false, accountWorkspaces: true, isAdmin: true, dictationGlobalLimit });
   const workspaces = new Map<string, App>(), pending = new Map<string, Promise<App>>();
   const deleting = new Set<string>(), quarantined = new Set<string>(), retiredKeys = new Set<string>(), retiring = new Set<Promise<void>>();
   const directory = path.join(options.dir, "account-workspaces");
@@ -357,7 +359,7 @@ export async function createWorkspaceService(options: AppOptions) {
       // Subject-derived directory names are server-owned; never accept a path from HTTP.
       const keyMaterial = createHmac("sha256", options.key).update("nexbot-workspace-v1:" + key).digest();
       // Every workspace has its own authenticated stream handler and borrows the Core's recognizer.
-      const app = await createPersonalApp({ ...options, dictationProvider: primary.dictation.provider ?? null, dictationGlobalLimit, dir, key: keyMaterial, token: randomBytes(32).toString("base64url"),
+      const app = await createPersonalApp({ ...options, phoneLoginEnabled, dictationProvider: primary.dictation.provider ?? null, dictationGlobalLimit, dir, key: keyMaterial, token: randomBytes(32).toString("base64url"),
         listen: false, serviceOrigin: primary.origin, publicCoreId, hostDevice: false, accountWorkspaces: true, isAdmin: false });
       const subject = existingSubject(app);
       if (subject && workspaceKey(String(subject)) !== key) { await app.close(); throw new Error("工作区身份索引不一致"); }
@@ -773,12 +775,12 @@ export async function createWorkspaceService(options: AppOptions) {
       const session = await target.finance.accept(grant, () => target.agents.finance().botId, target !== primary);
       target.runtime.startRecovered(); target.changed(); return session;
     };
-    primary.identity!.routeVerified = async (upstream, client) => {
+    primary.identity!.routeVerified = async (upstream, client, loginOptions) => {
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
       if (isDeletedSubject(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
       const target = existingSubject(primary) === upstream.subject ? primary : await load(workspaceKey(upstream.subject));
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
-      const login = target.identity!.acceptVerified(upstream, client);
+      const login = target.identity!.acceptVerified(upstream, client, loginOptions);
       target.runtime.startRecovered(); target.changed(); return login;
     };
     primary.setRequestRouter(async (request, response) => {
@@ -846,7 +848,7 @@ export async function createWorkspaceService(options: AppOptions) {
         if (!target || target === primary) return false;
         await target.handleRequest(request, response); return true;
       }
-      if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback", "/api/auth/register/code", "/api/auth/register", "/api/client/identity", "/api/client/downloads", "/api/client/update"].includes(route) || route.startsWith("/api/client/installer/") || !route.startsWith("/api/")) return false;
+      if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback", "/api/auth/email/continue", "/api/auth/register/code", "/api/auth/register", "/api/client/identity", "/api/client/downloads", "/api/client/update"].includes(route) || route.startsWith("/api/client/installer/") || !route.startsWith("/api/")) return false;
       let token = request.headers.authorization?.replace(/^Bearer /, "") ?? request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) ?? "";
       if (route === "/api/session" && request.method === "POST") token = String((await requestBody(request)).token ?? "");
       const target = workspaceForSession(token);
@@ -1016,6 +1018,17 @@ function legacyInventory(store: App["store"]) {
   }
   return JSON.stringify([...keys].sort());
 }
+function legacyLoginOptions(value: unknown): VerifiedLoginOptions | undefined {
+  if (value === undefined) return undefined;
+  requireLegacy(value !== null && typeof value === "object" && !Array.isArray(value));
+  const options: VerifiedLoginOptions = {};
+  for (const [key, field] of Object.entries(value)) {
+    if (key === "isNewAccount" && typeof field === "boolean") options.isNewAccount = field;
+    else if (key === "suggestedNickname" && typeof field === "string") options.suggestedNickname = field;
+    else requireLegacy(false);
+  }
+  return options;
+}
 async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, response: ServerResponse, feishu?: LegacyFeishu) {
   const { env, entry: { app, subject }, pathname, digest } = input;
   const data = await legacyPayload(request, digest, env);
@@ -1023,10 +1036,39 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
   requireLegacy(identity);
   if (pathname === "/internal/legacy/accept") {
     const grant = data.grantId, upstream = data.upstream as UpstreamSession;
-    requireLegacy(!env.sessionId && typeof grant === "string" && uuidPattern.test(grant) &&
-      upstream?.subject === subject && upstream.expiresAt > Date.now() && typeof data.name === "string" &&
+    requireLegacy(!env.sessionId && !env.sessionVersion && typeof grant === "string" && uuidPattern.test(grant));
+    if ("cancel" in data) {
+      requireLegacy(data.cancel === true && Object.keys(data).length === 2);
+      // G owns upstream cleanup. Fence a delayed accept even if its grant
+      // has not arrived yet. The receipt outlives the encrypted reply.
+      const result = store.transaction(() => {
+        const old = store.get("SELECT session_id,pending_hash FROM legacy_grants WHERE id=?", grant);
+        if (!old) {
+          store.run("INSERT INTO legacy_grants VALUES(?,?, '', '', NULL, 0)", grant, digest);
+          return { status: "absent" };
+        }
+        if (!old.session_id) return { status: "absent" };
+        const sid = String(old.session_id);
+        requireLegacy(sid !== store.session);
+        const session = store.get("SELECT * FROM user_sessions WHERE id=?", sid);
+        if (session && session.revoked_at == null) {
+          requireLegacy(session.workspace_id === store.workspace && session.user_id === store.owner &&
+            session.protocol === "native-v1" && session.version === 1 && session.token_hash === old.pending_hash);
+          store.run("UPDATE user_sessions SET revoked_at=?,version=version+1 WHERE id=?", Date.now(), sid);
+          if (session.upstream_session_ref) store.run("DELETE FROM secrets WHERE id=?", session.upstream_session_ref);
+          store.audit("identity.logout", "session", sid, { reason: "undelivered_grant" });
+        }
+        store.run("DELETE FROM legacy_refresh WHERE sid=?", sid);
+        store.run("UPDATE legacy_grants SET reply=NULL,until_ms=0 WHERE id=?", grant);
+        return { status: "revoked", sid: session && session.revoked_at == null ? sid : undefined };
+      });
+      if (result.sid) { identity.onSessionLost?.(result.sid); app.changed(); }
+      return legacyJson(response, 200, { grantId: grant, status: result.status });
+    }
+    requireLegacy(upstream?.subject === subject && upstream.expiresAt > Date.now() && typeof data.name === "string" &&
       (!data.instanceHash || typeof data.instanceHash === "string" && keyPattern.test(data.instanceHash)));
     const name = data.name, instanceHash = data.instanceHash as string | undefined;
+    const options = legacyLoginOptions(data.options);
     const login = store.transaction(() => {
       // acceptVerified joins this transaction, including the receipt and the
       // pending digest. A lost response must never issue another session.
@@ -1045,7 +1087,10 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
         store.run("INSERT INTO user_sessions(id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at) VALUES(?,?,?,?, 'local','local',?,?)",
           store.session, store.workspace, store.owner, hash(randomBytes(32).toString("base64url")), at, at + 60_000);
       }
-      const result = identity.acceptVerified(upstream, { name, instanceHash });
+      const issued = identity.acceptVerified(upstream, { name, instanceHash }, options);
+      const result = options?.isNewAccount
+        ? { ...issued, needsNickname: store.nicknameOnboardingState().pending }
+        : issued;
       if (linking) store.run("UPDATE user_sessions SET revoked_at=? WHERE id=? AND protocol='local' AND revoked_at IS NULL", Date.now(), store.session);
       store.run("UPDATE legacy_grants SET reply=NULL WHERE until_ms<=?", Date.now());
       store.run("INSERT INTO legacy_grants VALUES(?,?,?,?,?,?)", grant, digest, result.sessionId, hash(result.token),

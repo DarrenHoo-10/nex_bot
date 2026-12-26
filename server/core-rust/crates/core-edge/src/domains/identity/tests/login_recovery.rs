@@ -1,0 +1,388 @@
+use super::*;
+use std::time::Duration;
+
+async fn browser(f: &Fixture, code: &str) -> (Value, String) {
+    let (_, p) = run(
+        &f.public,
+        req(
+            "/api/auth/start",
+            "",
+            Some(json!({"method":"browser","provider":"google"})),
+        ),
+        200,
+    )
+    .await;
+    let url = url::Url::parse(p["authorizeUrl"].as_str().unwrap()).unwrap();
+    let state = url.query_pairs().find(|(key, _)| key == "state").unwrap().1;
+    (p, format!("/api/auth/callback?state={state}&code={code}"))
+}
+fn poll(p: &Value) -> Request {
+    req("/api/auth/poll", "", Some(p.clone()))
+}
+fn respond(p: &Value) -> Request {
+    req("/api/auth/respond", "", Some(p.clone()))
+}
+const CODE: &str = "zyxwvutsrqponmlk";
+
+#[tokio::test]
+async fn waiting_polls_do_not_lock_and_the_callback_waits_for_a_racing_holder() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let (p, url) = browser(&f, CODE).await;
+        let held =
+            f.g.exchange_lock(p["transactionId"].as_str().unwrap())
+                .await
+                .lock_owned()
+                .await;
+        let mut forged = p.clone();
+        forged["bindingToken"] = json!("wrong-browser");
+        run(&f.public, poll(&forged), 401).await;
+        let (_, body) = run(&f.public, poll(&p), 202).await;
+        assert_eq!(body["status"], "pending");
+        let mut callback = Box::pin(run(&f.public, req(&url, "", None), 200));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(90), &mut callback)
+                .await
+                .is_err()
+        );
+        drop(held);
+        callback.await;
+        run(&f.public, poll(&p), 200).await;
+        assert_eq!(f.counts.exchange.load(SeqCst), 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn lost_or_mismatched_exchange_is_terminal_without_redeeming_again() {
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        for (index, mode) in ["lost", "binding", "version", "expired"]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut p, url) = browser(&f, CODE).await;
+            let id = p["transactionId"].as_str().unwrap().to_owned();
+            inject(&f, 15);
+            run(&f.public, req(&url, "", None), 503).await;
+            match mode {
+                "lost" => f.g.exchanged.lock().await.clear(),
+                "expired" => f.g.exchanged.lock().await.get_mut(&id).unwrap().expires = now() - 1,
+                _ => {
+                    let change = if mode == "binding" {
+                        p["bindingToken"] = json!("changed");
+                        format!("client_binding_hash='{}'", hash("changed"))
+                    } else {
+                        "version=version+1".to_owned()
+                    };
+                    db.seed(
+                        &f.g.store,
+                        &f.g.ctx,
+                        &fence,
+                        &format!("UPDATE control.login_transactions SET {change} WHERE id='{id}'"),
+                    )
+                    .await;
+                }
+            }
+            for _ in 0..2 {
+                let (_, body) = run(&f.public, poll(&p), 409).await;
+                assert_eq!(body["error"], "登录状态已中断，请重新登录");
+            }
+            run(&f.public, req(&url, "", None), 200).await;
+            assert_eq!(f.counts.exchange.load(SeqCst), index + 1);
+            assert!(f.g.exchanged.lock().await.is_empty());
+        }
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn temporary_status_failures_keep_the_session_until_verification_recovers() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let (p, url) = browser(&f, CODE).await;
+        run(&f.public, req(&url, "", None), 200).await;
+        for status in [503, 502, 429] {
+            f.counts.session_response.store(status, SeqCst);
+            run(&f.public, poll(&p), 503).await;
+            let pending =
+                f.g.read()
+                    .await
+                    .unwrap()
+                    .pending_login(p["transactionId"].as_str(), None, &f.g.vault, None)
+                    .await
+                    .unwrap();
+            assert!(pending.secret.upstream.is_some());
+            assert_eq!(pending.version, 2);
+            assert_eq!(f.counts.logout.load(SeqCst), 0);
+        }
+        run(&f.public, poll(&p), 200).await;
+        assert_eq!(f.counts.exchange.load(SeqCst), 1);
+        for (index, (upstream, status)) in [(401, 401), (1, 409)].into_iter().enumerate() {
+            let (p, url) = browser(&f, CODE).await;
+            run(&f.public, req(&url, "", None), 200).await;
+            f.counts.session_response.store(upstream, SeqCst);
+            run(&f.public, poll(&p), status).await;
+            run(&f.public, poll(&p), status).await;
+            assert_eq!(f.counts.logout.load(SeqCst), index + 1);
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cache_limit_precedes_exchange_and_expired_entries_are_removed_on_insert() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let (first, url) = browser(&f, CODE).await;
+        inject(&f, 15);
+        run(&f.public, req(&url, "", None), 503).await;
+        {
+            let mut cache = f.g.exchanged.lock().await;
+            let item = cache
+                .get(first["transactionId"].as_str().unwrap())
+                .unwrap()
+                .clone();
+            for n in 1..login::MAX_EXCHANGES {
+                cache.insert(n.to_string(), item.clone());
+            }
+        }
+        let (second, url) = browser(&f, CODE).await;
+        run(&f.public, req(&url, "", None), 503).await;
+        assert_eq!(f.counts.exchange.load(SeqCst), 1);
+        assert_eq!(f.g.exchanged.lock().await.len(), login::MAX_EXCHANGES);
+        f.g.exchanged.lock().await.get_mut("1").unwrap().expires = now() - 1;
+        run(&f.public, req(&url, "", None), 200).await;
+        assert_eq!(f.counts.exchange.load(SeqCst), 2);
+        assert!(!f.g.exchanged.lock().await.contains_key("1"));
+        run(&f.public, poll(&second), 200).await;
+        run(&f.public, poll(&first), 200).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn lost_commit_ack_reads_back_the_held_exchange_and_keeps_the_claimed_version() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let (p, url) = browser(&f, CODE).await;
+        inject(&f, 16);
+        run(&f.public, req(&url, "", None), 200).await;
+        assert!(f.g.exchanged.lock().await.is_empty());
+        let held =
+            f.g.read()
+                .await
+                .unwrap()
+                .pending_login(p["transactionId"].as_str(), None, &f.g.vault, None)
+                .await
+                .unwrap();
+        assert_eq!((held.version, held.attempts), (2, 1));
+        assert!(held.secret.upstream.is_some());
+        run(&f.public, poll(&p), 200).await;
+        assert_eq!(f.counts.exchange.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn saving_a_cached_exchange_does_not_move_the_pending_version_backwards() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let (p, url) = browser(&f, CODE).await;
+        let id = p["transactionId"].as_str().unwrap();
+        inject(&f, 15);
+        run(&f.public, req(&url, "", None), 503).await;
+        let _guard = f.g.exchange_lock(id).await.lock_owned().await;
+        let mut claimed =
+            f.g.read()
+                .await
+                .unwrap()
+                .pending_login(Some(id), None, &f.g.vault, None)
+                .await
+                .unwrap();
+        let version = claimed.version;
+        assert_eq!(version, 2);
+        f.g.save_exchange(&mut claimed, provider::EXCHANGE, &call())
+            .await
+            .unwrap();
+        let stored =
+            f.g.read()
+                .await
+                .unwrap()
+                .pending_login(Some(id), None, &f.g.vault, None)
+                .await
+                .unwrap();
+        assert_eq!(claimed.version, version);
+        assert_eq!(stored.version, version);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sms_and_apple_reuse_successful_credential_exchanges_when_storage_is_busy() {
+    isolated(|db| async move {
+        let f = sms_fixture(&db).await;
+        f.counts.apple_enabled.store(true, SeqCst);
+        let (_, mut sms) = run(
+            &f.public,
+            req(
+                "/api/auth/start",
+                "",
+                Some(json!({"method":"sms","account":"+1234567890"})),
+            ),
+            200,
+        )
+        .await;
+        sms["code"] = json!("123456");
+        f.counts.resume.notify_one();
+        inject(&f, 15);
+        run(&f.public, respond(&sms), 503).await;
+        let (_, choice) = run(&f.public, respond(&sms), 200).await;
+        assert_eq!(choice["status"], "choose_account");
+        assert_eq!(f.counts.code.load(SeqCst), 1);
+        let (_, mut apple) = run(
+            &f.public,
+            req("/api/auth/start", "", Some(json!({"method":"apple"}))),
+            200,
+        )
+        .await;
+        apple["identityToken"] = json!("a.b.c");
+        inject(&f, 10);
+        run(&f.public, respond(&apple), 503).await;
+        run(&f.public, respond(&apple), 200).await;
+        assert_eq!(f.counts.apple_exchanges.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn choice_and_password_retry_only_the_local_issue_after_busy() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let (p, url) = browser(&f, "choose-account-1234").await;
+        run(&f.public, req(&url, "", None), 200).await;
+        let (_, mut choice) = run(&f.public, poll(&p), 200).await;
+        assert_eq!(choice["status"], "choose_account");
+        choice["choice"] = json!("register");
+        f.counts.resume.notify_one();
+        inject(&f, 15);
+        run(&f.public, respond(&choice), 503).await;
+        inject(&f, 10);
+        run(&f.public, respond(&choice), 503).await;
+        let mut changed = choice.clone();
+        changed["choice"] = json!("link");
+        changed["email"] = json!("other@example.org");
+        changed["password"] = json!("fixture");
+        run(&f.public, respond(&changed), 401).await;
+        run(&f.public, respond(&choice), 200).await;
+        run(&f.public, respond(&choice), 401).await;
+        let (_, mut password) = run(
+            &f.public,
+            req(
+                "/api/auth/start",
+                "",
+                Some(json!({"account":"one@example.org"})),
+            ),
+            200,
+        )
+        .await;
+        password["password"] = json!("fixture");
+        inject(&f, 10);
+        run(&f.public, respond(&password), 503).await;
+        run(&f.public, respond(&password), 200).await;
+        assert_eq!(f.counts.exchange.load(SeqCst), 1);
+        assert_eq!(f.counts.password_exchanges.load(SeqCst), 1);
+        assert_eq!(f.counts.choice.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn ambiguous_legacy_accept_reuses_the_identical_grant_and_never_revokes() {
+    async fn scenario(db: Database) {
+        let grants = Arc::new(Mutex::new(HashMap::<String, (Value, Value)>::new()));
+        let receipts = grants.clone();
+        let interrupted = call();
+        let cancel = interrupted.cancel.clone();
+        let node = Router::new().route(
+            "/internal/legacy/accept",
+            post(move |Json(data): Json<Value>| {
+                let receipts = receipts.clone();
+                let cancel = cancel.clone();
+                async move {
+                    let id = data["grantId"].as_str().unwrap().to_owned();
+                    let mut saved = receipts.lock().await;
+                    let first = saved.is_empty();
+                    let row = saved.entry(id).or_insert_with(|| {
+                        let login = json!({
+                            "coreId": "core", "protocol": "native-v1", "version": 1,
+                            "sessionId": "legacy-session", "token": "legacy-result",
+                            "expiresAt": now() + 60000
+                        });
+                        (data.clone(), login)
+                    });
+                    assert_eq!(row.0, data);
+                    let login = row.1.clone();
+                    drop(saved);
+                    if first {
+                        // N has committed. Disconnect before G can receive the reply.
+                        cancel.cancel();
+                        return std::future::pending().await;
+                    }
+                    Json(login)
+                }
+            }),
+        );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let (p, url) = browser(&f, "old-account-12345").await;
+        run(&f.public, req(&url, "", None), 200).await;
+        let result =
+            f.g.login(
+                "/api/auth/poll",
+                p.clone(),
+                f.g.configuration().await.unwrap(),
+                ClientRequest {
+                    ip: None,
+                    origin: &f.g.origin,
+                },
+                None,
+                &interrupted,
+            )
+            .await;
+        assert!(matches!(result, Err(CoreError::Busy)));
+        assert!(interrupted.cancel.is_cancelled());
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        let attempts = || async {
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT count(*) FILTER(WHERE state IN ('sending','unknown')),
+                        count(*) FILTER(WHERE state='closed' AND resolution='grant_confirmed'),
+                        count(*) FILTER(WHERE state='done')
+                 FROM control.identity_effect WHERE kind='accept'",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap()
+        };
+        assert_eq!(attempts().await, (1, 0, 0));
+        // The profile changes while retrying. A busy directory write and
+        // a lost COMMIT reply must still use the exact original grant.
+        f.counts.public_account.store(true, SeqCst);
+        inject(&f, 18);
+        run(&f.public, poll(&p), 503).await;
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        assert_eq!(attempts().await, (2, 0, 0));
+        inject(&f, 19);
+        let (_, login) = run(&f.public, poll(&p), 200).await;
+        assert_eq!(login["token"], "legacy-result");
+        assert_eq!(grants.lock().await.len(), 1);
+        assert_eq!(f.counts.exchange.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        assert!(alive(&f, "legacy-result").await);
+        assert_eq!(attempts().await, (0, 2, 1));
+    }
+    isolated(scenario).await
+}

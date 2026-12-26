@@ -1,6 +1,7 @@
 use super::*;
 use core_store::domains::connectors::ConnectorResult;
 use futures_util::{StreamExt, stream};
+use std::sync::atomic::{AtomicBool, Ordering};
 pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: TICK,
@@ -30,6 +31,9 @@ pub const JOBS: &[jobs::Job] = &[
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| {
             Box::pin(async move {
+                if run.stop.is_cancelled() {
+                    return Ok(None);
+                }
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 tx.lock_workflow().await?;
                 tx.recover_effects().await?;
@@ -38,6 +42,9 @@ pub const JOBS: &[jobs::Job] = &[
                 }
                 let tasks = tx.claim_due(WORK, 4).await?;
                 let full = tasks.len() == 4;
+                if run.stop.is_cancelled() {
+                    return Ok(None);
+                }
                 tx.commit().await?;
                 let results = stream::iter(tasks)
                     .map(|a| dispatch(&run, a))
@@ -59,7 +66,8 @@ struct Checked<'a> {
     port: &'a Connectors,
     key: &'a VaultKey,
     attempt: &'a Attempt,
-    sent: std::sync::atomic::AtomicBool,
+    verified: &'a VerifiedSession,
+    sent: AtomicBool,
 }
 impl Checked<'_> {
     async fn validate(&self) -> Result<()> {
@@ -78,11 +86,17 @@ impl Checked<'_> {
         }
     }
     async fn check(&self) -> Result<()> {
+        let mut verified = self.verified.clone();
+        if self.sent.load(Ordering::Acquire) {
+            recheck(&mut verified, &self.run.context, &*self.port.port)
+                .await
+                .map_err(|_| CoreError::UnknownEffect)?;
+        }
         let store = self.run.state.store()?;
         store.validate(&self.run.context, &self.run.fence).await?;
         let mut tx = store.read(&self.run.context).await?;
         if !tx
-            .connector_live(&self.port.services(self.key), self.attempt)
+            .connector_live(&self.port.services(self.key), &verified, self.attempt)
             .await?
         {
             return Err(CoreError::Forbidden);
@@ -95,7 +109,7 @@ impl Transport for Checked<'_> {
         Box::pin(async move {
             self.validate().await?;
             let limit = req.limit;
-            self.sent.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.sent.store(true, Ordering::SeqCst);
             let reply = self.port.transport.request(req).await?;
             if reply.body.to_string().len() > limit {
                 return Err(CoreError::TooLarge);
@@ -118,7 +132,7 @@ impl Transport for Checked<'_> {
     ) -> Pending<'a, Value> {
         Box::pin(async move {
             self.validate().await?;
-            self.sent.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.sent.store(true, Ordering::SeqCst);
             self.port
                 .transport
                 .mcp(url, transport, credentials, pinned)
@@ -126,20 +140,40 @@ impl Transport for Checked<'_> {
         })
     }
 }
+async fn defer(run: &jobs::Run, a: &Attempt) -> Result<()> {
+    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+    tx.defer_unsent_connector(a).await?;
+    tx.commit().await?;
+    Ok(())
+}
 async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
-    if run.stop.is_cancelled() {
-        // Still claimed, so the next boot can safely return it to ready.
-        return Ok(());
-    }
     let store = run.state.store()?;
     let port = run.state.service::<Connectors>()?;
     let key = run.state.service::<VaultKey>()?;
     let svc = port.services(&key);
+    if run.stop.is_cancelled() {
+        return defer(run, &a).await;
+    }
+    let mut verified = store
+        .read(&run.context)
+        .await?
+        .connector_work_session(&a)
+        .await?;
+    let check = tokio::select! {
+        _=run.stop.cancelled()=>return defer(run,&a).await,
+        result=verified.recheck(&run.context,svc.port)=>result,
+    };
+    match check {
+        Err(CoreError::Busy | CoreError::Timeout) => return defer(run, &a).await,
+        other => other?,
+    }
     let mut tx = store.write(&run.context, &run.fence).await?;
     if run.stop.is_cancelled() {
+        tx.defer_unsent_connector(&a).await?;
+        tx.commit().await?;
         return Ok(());
     }
-    let task = tx.start_connector(&svc, &a).await?;
+    let task = tx.start_connector(&svc, &verified, &a).await?;
     tx.commit().await?;
     let Some(task) = task else { return Ok(()) };
     let guarded = Checked {
@@ -147,7 +181,8 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
         port: &port,
         key: &key,
         attempt: &a,
-        sent: false.into(),
+        verified: &verified,
+        sent: AtomicBool::new(false),
     };
     let secs = match task.operation.as_str() {
         "revoke" => 10,
@@ -160,7 +195,7 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
     // leaving the registration budget (5s) and one renewal interval (5s).
     let draining = async {
         run.stop.cancelled().await;
-        if guarded.sent.load(std::sync::atomic::Ordering::Relaxed) {
+        if guarded.sent.load(Ordering::SeqCst) {
             sleep(crate::http::DRAIN_TIMEOUT / 3).await;
         }
     };
@@ -170,19 +205,20 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
         result = timeout(Duration::from_secs(secs), provider::execute(&guarded, svc.config, &task)) =>
             result.unwrap_or(provider::Completion::Busy),
     };
-    let answer = if matches!(answer, provider::Completion::Busy)
-        && guarded.sent.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        provider::Completion::Unknown
-    } else {
-        answer
-    };
+    let answer =
+        if matches!(answer, provider::Completion::Busy) && guarded.sent.load(Ordering::SeqCst) {
+            provider::Completion::Unknown
+        } else {
+            answer
+        };
     if matches!(answer, provider::Completion::Busy) {
-        let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.defer_unsent_connector(&svc, &a).await?;
-        return tx.commit().await.map(|_| ());
+        return defer(run, &a).await;
+    }
+    if guarded.sent.load(Ordering::Acquire) {
+        recheck(&mut verified, &run.context, svc.port).await?;
     }
     let record = ConnectorResult {
+        verified: &verified,
         svc: &svc,
         attempt: &a,
         reply: &answer,
