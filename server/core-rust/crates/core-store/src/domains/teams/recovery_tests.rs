@@ -200,6 +200,80 @@ async fn review_replacement_waits_for_sync_and_rebinds_dependencies_before_cance
 }
 
 #[tokio::test]
+async fn baseline_refreshes_pending_card_and_weak_accept_requires_a_second_check() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut opening = start("baseline");
+        opening.args["review"] = "pi".into();
+        let mut facts = facts();
+        let first = tx.team_call(&opening, &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        let launch = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        let session = "dev:pi:worker";
+        tx.team_settle(&cipher, launch, &json!({"ok":true,"sessionKey":session}))
+            .await
+            .unwrap();
+        facts.sessions.insert(
+            session.into(),
+            json!({"online":true,"state":"idle","cwd":"/tree"}),
+        );
+        let author = tx.team_worker(run, "pi-1").await.unwrap();
+        let worker = s(&author, "id");
+        let gate = tx.team_gate(worker).await.unwrap();
+        let version = json!({"cwd":"/tree","head":"h","fingerprint":"weak"});
+        let token = json!({"key":session,"cwd":author["cwd"],"base":author["base_ref"],"runId":run,
+            "phase":gate["phase"],"action":gate["action"],"reviewer":gate["reviewer"],"round":gate["round"],
+            "inputs":gate["implementer_inputs"],"updated":gate["updated_at"]});
+        facts.probes.insert(
+            worker.into(),
+            json!({"token":token,"version":version,"strong":false}),
+        );
+        let now = tx.team_time().await.unwrap();
+        tx.team_advance(&cipher, &facts, &gate, now).await.unwrap();
+        let mail = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(mail.operation["payload"]["cwd"], "/tree");
+        assert_eq!(mail.operation["card"]["baseRef"], "h");
+        tx.team_settle(&cipher, mail, &json!({"ok":true}))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE app.cli_team_reviews SET phase='needs_decision',decision_id='token',decision_kind='error',
+            implementer_inputs=1,version_json=$1,decision_reason=$2")
+            .bind(version.to_string()).bind(cipher.encrypt("decision").unwrap()).execute(tx.connection()).await.unwrap();
+        let gate = tx.team_gate(worker).await.unwrap();
+        let mid = tx.team_decision_notice(&cipher, &gate, now).await.unwrap();
+        let token = &mut facts.probes.get_mut(worker).unwrap()["token"];
+        *token = json!({"key":session,"cwd":"/tree","base":"h","runId":run,"phase":gate["phase"],
+            "reviewer":gate["reviewer"],"round":gate["round"],"inputs":1,"updated":gate["updated_at"],"decision":"token"});
+        let mut decide = start("accept-first");
+        decide.command = "decide".into();
+        decide.args = json!({"worker":"pi-1","decision":"accept","assignmentId":"token"});
+        assert_eq!(
+            tx.team_call(&decide, &facts, &cipher).await.unwrap()["ok"],
+            false
+        );
+        decide.request_id = Some("accept-second".into());
+        decide.call_id = "accept-second".into();
+        assert_eq!(
+            tx.team_call(&decide, &facts, &cipher).await.unwrap()["ok"],
+            true
+        );
+        let payload: V =
+            sqlx::query_scalar("SELECT payload_json::jsonb FROM app.cli_team_mail WHERE id=$1")
+                .bind(mid)
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+        assert!(payload["decidedAt"].is_number());
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn review_timeout_releases_both_worker_slots() {
     async fn scenario(db: Database) {
         let ctx = context(db.wid).await;

@@ -85,6 +85,28 @@ pub(super) fn review_spec(a: &V) -> std::result::Result<Option<V>, &'static str>
         json!({"engine":engine,"model":a["reviewModel"],"effort":a["reviewEffort"],"rounds":rounds}),
     )))
 }
+pub(super) fn review_target(cfg: &V, device: &V, spec: &mut V) -> std::result::Result<(), String> {
+    let engine = s(spec, "engine");
+    if !strings(&cfg["enabledEngines"], ENGINES.len())
+        .iter()
+        .any(|e| e == engine)
+    {
+        return Err(format!("{} 已在协作设置中停用", views::label(engine)));
+    }
+    if device["online"] == true
+        && !strings(&device["engines"], ENGINES.len())
+            .iter()
+            .any(|e| e == engine)
+    {
+        return Err(format!("目标电脑未安装 {engine}"));
+    }
+    if spec["model"].is_string() {
+        let model = models::resolve(&device["catalogs"][engine], engine, s(spec, "model"), false)
+            .map_err(|_| "未找到唯一的审查模型，请用 nex models 核对 --review-model")?;
+        spec["model"] = json!(model);
+    }
+    Ok(())
+}
 fn remote(platform: &str, cwd: &str) -> bool {
     let normalized = cwd.replace('\\', "/");
     let drive = normalized.as_bytes();
@@ -268,13 +290,13 @@ impl PgWrite {
         if d["syncing"] == true {
             return Ok(retry("目标设备正在同步状态，请稍后重试"));
         }
-        for e in std::iter::once(engine.as_str()).chain(review.iter().map(|v| s(v, "engine"))) {
-            let display = views::label(e);
-            if !strings(&cfg["enabledEngines"], 4).iter().any(|x| x == e) {
+        {
+            let display = views::label(&engine);
+            if !strings(&cfg["enabledEngines"], ENGINES.len()).contains(&engine) {
                 return Ok(fail(format!("{display} 已在协作设置中停用")));
             }
-            if d["online"] == true && !strings(&d["engines"], 4).iter().any(|x| x == e) {
-                return Ok(fail(format!("目标电脑未安装 {e}")));
+            if d["online"] == true && !strings(&d["engines"], ENGINES.len()).contains(&engine) {
+                return Ok(fail(format!("目标电脑未安装 {engine}")));
             }
         }
         let catalog = if let Some(account) = &account {
@@ -292,16 +314,9 @@ impl PgWrite {
             Err(err) => return Ok(fail(err)),
         };
         if let Some(spec) = &mut review
-            && spec["model"].is_string()
+            && let Err(reason) = review_target(&cfg, d, spec)
         {
-            let eng = s(spec, "engine");
-            let result = models::resolve(&d["catalogs"][eng], eng, s(spec, "model"), false);
-            let Ok(m) = result else {
-                return Ok(fail(
-                    "未找到唯一的审查模型，请用 nex models 核对 --review-model",
-                ));
-            };
-            spec["model"] = json!(m)
+            return Ok(fail(reason));
         }
         if !s(a, "effort").is_empty() && !valid_effort(&engine, s(a, "effort")) {
             return Ok(fail(format!("{engine} 不支持推理强度：{}", s(a, "effort"))));

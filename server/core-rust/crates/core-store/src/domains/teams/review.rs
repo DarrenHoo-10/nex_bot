@@ -50,6 +50,26 @@ fn hint(name: &str, g: &V, reason: &str) -> String {
         }
     )
 }
+fn same_version(raw: &str, current: &V) -> bool {
+    let Ok(mut prior) = serde_json::from_str::<V>(raw) else {
+        return false;
+    };
+    if !prior.is_object() || !current.is_object() {
+        return false;
+    }
+    // Legacy reviewSnapshot serialized optional fields as null. The adapter
+    // can omit them. Compare structured values, including all nested changes.
+    for key in ["changes", "head", "base"] {
+        if prior[key].is_null() && current[key].is_null() {
+            if let Some(value) = current.get(key) {
+                prior[key] = value.clone();
+            } else if let Some(map) = prior.as_object_mut() {
+                map.remove(key);
+            }
+        }
+    }
+    prior == *current
+}
 fn idle(session: &V) -> bool {
     session["online"] == true
         && session["state"] == "idle"
@@ -235,7 +255,23 @@ impl PgWrite {
             "extend" => {
                 let (phase, action, step) = next(&gate, replacement.is_some());
                 let old = self.team_member(s(&gate, "reviewer")).await?;
-                if let Some(spec) = replacement {
+                if let Some(mut spec) = replacement {
+                    let Some(device) = c
+                        .facts
+                        .devices
+                        .iter()
+                        .find(|d| d["id"] == w["device_id"] && d["online"] == true)
+                    else {
+                        return Ok(fail("设备不在线"));
+                    };
+                    if !c.facts.synced || device["syncing"] == true {
+                        return Ok(retry("目标设备正在同步状态，请稍后重试"));
+                    }
+                    if let Err(reason) =
+                        dispatch::review_target(&self.team_settings().await?, device, &mut spec)
+                    {
+                        return Ok(fail(reason));
+                    }
                     self.team_replace(c.cipher, &gate, &w, spec, c.now).await?
                 } else if matches!(s(&old, "status"), "failed" | "stopped") {
                     self.team_replace(c.cipher, &gate, &w, old, c.now).await?
@@ -265,17 +301,25 @@ impl PgWrite {
                         "无法确认实现者空闲或目录版本，请等待空闲后重新核对再裁决",
                     ));
                 }
-                let version = snapshot.ok_or(CoreError::Conflict)?.to_string();
-                if gate["decision_version_json"]
-                    .as_str()
-                    .or(gate["version_json"].as_str())
-                    != Some(&version)
+                let version = snapshot.ok_or(CoreError::Conflict)?;
+                let incomplete = gate["implementer_inputs"].as_i64().unwrap_or(0) > 0
+                    && gate["decision_version_json"].is_null()
+                    && !c
+                        .facts
+                        .probes
+                        .get(worker)
+                        .is_some_and(|v| v["strong"] == true);
+                if incomplete
+                    || !gate["decision_version_json"]
+                        .as_str()
+                        .or(gate["version_json"].as_str())
+                        .is_some_and(|v| same_version(v, version))
                 {
                     exec!(
                         self,
                         "UPDATE app.cli_team_reviews SET decision_version_json=$2 WHERE wid=app.current_wid() AND implementer=$1",
                         worker,
-                        version
+                        version.to_string()
                     );
                     return Ok(fail("目录版本已变化，请重新核对后再裁决。"));
                 }
@@ -413,6 +457,7 @@ impl PgWrite {
                 version["head"].as_str(),
                 version["cwd"].as_str()
             );
+            self.team_refresh_baseline(cipher, &author, version).await?;
             exec!(
                 self,
                 "UPDATE app.cli_team_reviews SET action=NULL,stalled_at=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
@@ -422,7 +467,7 @@ impl PgWrite {
             return Ok(());
         }
         if g["action"] == "recheck"
-            && parse(g, "version_json") == *version
+            && same_version(s(g, "version_json"), version)
             && facts.probes.get(owner).is_some_and(|v| v["strong"] == true)
         {
             exec!(
@@ -515,6 +560,30 @@ impl PgWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn imported_version_ignores_object_order_and_absent_changes_only() {
+        let legacy = r#"{"cwd":"a","head":"h","base":null,"changes":null,"fingerprint":"v"}"#;
+        let mut current = json!({"base":null,"cwd":"a","fingerprint":"v","head":"h"});
+        assert!(same_version(legacy, &current));
+        current["changes"] = json!([]);
+        assert!(!same_version(legacy, &current));
+        current["changes"] = V::Null;
+        current["fingerprint"] = "other".into();
+        assert!(!same_version(legacy, &current));
+        assert!(!same_version("bad", &current));
+    }
+    #[test]
+    fn replacement_requires_enabled_and_installed_engine_and_unambiguous_model() {
+        let cfg = json!({"enabledEngines":["pi"]});
+        let d = json!({"online":true,"engines":["pi"],"catalogs":{"pi":{"models":[{"id":"m1","label":"first"},{"id":"m2","label":"second"}]}}});
+        let mut spec = json!({"engine":"pi","model":"first"});
+        assert!(dispatch::review_target(&json!({}), &d, &mut spec).is_err());
+        assert!(dispatch::review_target(&cfg, &json!({"online":true}), &mut spec).is_err());
+        dispatch::review_target(&cfg, &d, &mut spec).unwrap();
+        assert_eq!(spec["model"], "m1");
+        spec["model"] = "missing".into();
+        assert!(dispatch::review_target(&cfg, &d, &mut spec).is_err());
+    }
     #[test]
     fn reviewer_queue_or_directory_can_invalidate_the_reservation() {
         let w = json!({"status":"active"});

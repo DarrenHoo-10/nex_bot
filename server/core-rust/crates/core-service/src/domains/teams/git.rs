@@ -67,7 +67,7 @@ async fn probe(
     let version = version(&token, now, &info)?;
     Some((
         token["implementer"].as_str()?.to_owned(),
-        json!({"token":token,"version":version,"strong":info["fingerprint"].is_string()}),
+        json!({"token":token,"version":version,"strong":info["fingerprint"].as_str().is_some_and(|s|!s.is_empty())}),
     ))
 }
 pub(super) async fn refresh(

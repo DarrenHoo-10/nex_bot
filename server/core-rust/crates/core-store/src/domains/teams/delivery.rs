@@ -1,6 +1,49 @@
 use super::*;
 
 impl PgWrite {
+    /// A recovered worktree can first report the parent directory. While
+    /// action=baseline still fences claims, refresh both durable copies.
+    pub(super) async fn team_refresh_baseline(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        worker: &V,
+        version: &V,
+    ) -> Result<()> {
+        let cwd = version["cwd"].as_str().unwrap_or_else(|| s(worker, "cwd"));
+        let base = version["head"].as_str().or(worker["base_ref"].as_str());
+        let row=one!(self,"UPDATE app.cli_team_mail m SET payload_json=(coalesce(payload_json::jsonb,'{}') ||
+            jsonb_build_object('cwd',$3::text,'baseRef',$4::text))::text
+            WHERE wid=app.current_wid() AND id=(SELECT id FROM app.cli_team_mail WHERE wid=app.current_wid()
+            AND run_id=$1 AND recipient=$2 AND type='task' AND status='pending' ORDER BY seq DESC LIMIT 1)
+            RETURNING to_jsonb(m.id)",s(worker,"run_id"),format!("worker:{}",s(worker,"id")),cwd,base);
+        let Some(mid) = row.as_str() else {
+            return Ok(());
+        };
+        let effect = one!(
+            self,
+            "SELECT to_jsonb(e) FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+            WHERE e.wid=app.current_wid() AND e.mail_id=$1 AND e.operation='send'
+            AND NOT e.lookup_only AND o.state='ready' LIMIT 1",
+            mid
+        );
+        if let Some(payload) = effect["payload"].as_str() {
+            let mut op: V = cipher.decrypt_json(payload)?;
+            for field in ["payload", "card"] {
+                if !op[field].is_null() && !op[field].is_object() {
+                    return Err(CoreError::Invalid);
+                }
+                op[field]["cwd"] = cwd.into();
+                op[field]["baseRef"] = json!(base);
+            }
+            exec!(
+                self,
+                "UPDATE app.cli_team_effects SET payload=$2 WHERE wid=app.current_wid() AND effect_key=$1",
+                s(&effect, "effect_key"),
+                cipher.encrypt_json(&op)?
+            );
+        }
+        Ok(())
+    }
     /// Only a definite refusal *before* enqueue can reach this path. Do not
     /// use the outbox's finite transport retries for offline team members.
     pub(super) async fn team_defer_mail(
