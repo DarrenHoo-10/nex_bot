@@ -32,22 +32,28 @@ impl<M: Send> PgTx<M> {
         let at = now();
         match op {
             "held" | "dial" => {
-                // Do not begin a bounded connection attempt on an expiring
-                // provisional lease. Verified owners must already be seeded.
-                if one!(
+                let lease = one!(
                     self,
-                    "SELECT to_jsonb(connector_id) FROM control.wecom_registry
-                    WHERE wid=$1 AND wecom_bot_id=$2 AND target_wid=$3 AND connector_id=$4
-                      AND (expires_at IS NULL OR ($5 AND expires_at>$6))",
+                    "SELECT jsonb_build_array(target_wid=$3 AND connector_id=$4,expires_at)
+                     FROM control.wecom_registry WHERE wid=$1 AND wecom_bot_id=$2
+                       AND (expires_at IS NULL OR expires_at>$5)",
                     account,
                     target,
                     id,
-                    op == "dial",
-                    at + 30000
-                )
-                .is_none()
-                {
+                    at
+                );
+                let Some(lease) = lease else {
+                    return Err(CoreError::NotFound);
+                };
+                if lease[0] != true {
                     return Err(invalid(DUPLICATE));
+                }
+                if let Some(expiry) = lease[1].as_i64() {
+                    // Never extend a live provisional claim on reconnect.
+                    // Wait for expiry if there is too little time to dial.
+                    if op == "held" || expiry <= at + 30000 {
+                        return Err(CoreError::Busy);
+                    }
                 }
             }
             "available" => {
@@ -289,7 +295,7 @@ impl PgWrite {
             _ => Err(CoreError::Invalid),
         }
     }
-    pub async fn wecom_take_claim(&mut self, r: &Receiver) -> Result<bool> {
+    async fn wecom_confirm_claim(&mut self, r: &Receiver) -> Result<bool> {
         self.lock_workflow().await?;
         Ok(run!(
             self,

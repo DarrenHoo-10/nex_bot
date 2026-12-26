@@ -302,8 +302,10 @@ async fn generation_dedupe_recovery() {
             assert_eq!(row["enabled"], enabled);
             assert_eq!(row["version"], version + 1);
             let current = Receiver::from_row(&row).unwrap();
-            assert_eq!(tx.wecom_take_claim(&current).await.unwrap(), enabled);
-            assert!(!tx.wecom_take_claim(&current).await.unwrap());
+            assert!(!tx.wecom_confirm_claim(&r).await.unwrap());
+            assert_eq!(tx.wecom_app("c").await.unwrap()["request_claim"], enabled);
+            assert_eq!(tx.wecom_confirm_claim(&current).await.unwrap(), enabled);
+            assert!(!tx.wecom_confirm_claim(&current).await.unwrap());
             tx.commit().await.unwrap();
         }
         let current = Receiver::from_row(
@@ -351,7 +353,7 @@ async fn generation_dedupe_recovery() {
             .read(&ctx)
             .await
             .unwrap()
-            .wecom_releases(now())
+            .wecom_releases(now(), &[])
             .await
             .unwrap();
         assert_eq!(releases, [("c".to_string(), "w".to_string())]);
@@ -363,7 +365,7 @@ async fn generation_dedupe_recovery() {
                 .read(&ctx)
                 .await
                 .unwrap()
-                .wecom_releases(now())
+                .wecom_releases(now(), &[])
                 .await
                 .unwrap(),
             releases
@@ -405,7 +407,7 @@ async fn generation_dedupe_recovery() {
                 .read(&ctx)
                 .await
                 .unwrap()
-                .wecom_releases(now())
+                .wecom_releases(now(), &[])
                 .await
                 .unwrap()
                 .is_empty()
@@ -419,7 +421,7 @@ async fn generation_dedupe_recovery() {
                 .read(&ctx)
                 .await
                 .unwrap()
-                .wecom_releases(now())
+                .wecom_releases(now(), &[])
                 .await
                 .unwrap(),
             releases
@@ -441,7 +443,7 @@ async fn generation_dedupe_recovery() {
                 .read(&ctx)
                 .await
                 .unwrap()
-                .wecom_releases(now())
+                .wecom_releases(now(), &[])
                 .await
                 .unwrap()
                 .is_empty()
@@ -531,6 +533,14 @@ async fn cutover_is_atomic_and_cannot_steal_another_accounts_connection() {
                 .is_err()
         );
 
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO control.wecom_registry(wid,wecom_bot_id,target_wid,connector_id)
+             VALUES(app.current_wid(),'obsolete',app.current_wid(),'former')",
+        )
+        .await;
         let created = now() - 5000;
         snapshot.accounts.insert(
             other,
@@ -554,11 +564,11 @@ async fn cutover_is_atomic_and_cannot_steal_another_accounts_connection() {
         );
         assert!(reg(other, "claim", "occupied", "old").await.is_err());
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM control.wecom_registry")
-                .fetch_one(&db.admin)
+            sqlx::query_scalar::<_, String>("SELECT wecom_bot_id FROM control.wecom_registry")
+                .fetch_all(&db.admin)
                 .await
                 .unwrap(),
-            0
+            ["obsolete"]
         );
         snapshot.accounts.insert(db.wid, vec![]);
         snapshot.cut_epoch = 2;
@@ -583,6 +593,10 @@ async fn cutover_is_atomic_and_cannot_steal_another_accounts_connection() {
         let (first, second) = tokio::join!(setup(), setup());
         first.unwrap();
         second.unwrap();
+        assert_eq!(
+            reg(db.wid, "dial", "obsolete", "former").await,
+            Err(CoreError::NotFound)
+        );
 
         assert!(reg(Uuid::new_v4(), "claim", "fresh", "bad").await.is_err());
         reg(other, "held", "occupied", "old").await.unwrap();
@@ -597,8 +611,28 @@ async fn cutover_is_atomic_and_cannot_steal_another_accounts_connection() {
         .unwrap();
         assert_eq!(expiry, created + WINDOW);
         db.seed(&store,&ctx,&fence,"UPDATE control.wecom_registry SET expires_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint+20000 WHERE wecom_bot_id='recent'").await;
-        assert!(reg(other, "dial", "recent", "temp").await.is_err());
+        assert_eq!(
+            reg(other, "dial", "recent", "temp").await,
+            Err(CoreError::Busy)
+        );
+        assert_eq!(
+            reg(db.wid, "dial", "recent", "new").await,
+            Err(invalid(DUPLICATE))
+        );
         assert!(reg(db.wid, "claim", "recent", "new").await.is_err());
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE control.wecom_registry SET expires_at=1 WHERE wecom_bot_id='recent'",
+        )
+        .await;
+        assert_eq!(
+            reg(other, "dial", "recent", "temp").await,
+            Err(CoreError::NotFound)
+        );
+        reg(other, "claim", "recent", "temp").await.unwrap();
+        reg(other, "dial", "recent", "temp").await.unwrap();
         reg(db.wid, "claim", "expired", "new").await.unwrap();
         for op in ["claim", "held", "dial", "verify"] {
             assert!(reg(db.wid, op, "occupied", "primary").await.is_err());
@@ -720,12 +754,22 @@ async fn incremental_queue_isolates_receivers_and_excludes_active_reviews() {
         assert!(tx.wecom_reconcile("orphan", "missing").await.unwrap());
         assert!(!tx.wecom_reconcile("orphan", "missing").await.unwrap());
         tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_releases(now(), &["missing".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             store
                 .read(&ctx)
                 .await
                 .unwrap()
-                .wecom_releases(now())
+                .wecom_releases(now(), &[])
                 .await
                 .unwrap(),
             [("missing".into(), "orphan".into())]

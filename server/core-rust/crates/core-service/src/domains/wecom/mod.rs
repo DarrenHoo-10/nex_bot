@@ -120,8 +120,8 @@ async fn change(
         }
     } else if (op == "toggle" && d["enabled"] == true) || (op == "save" && prev["enabled"] == true)
     {
-        // Only an explicit configuration change may restart an expired
-        // provisional claim. Automatic reconnects never renew it.
+        // Check for another owner before accepting the configuration.
+        // A live provisional lease keeps its original expiry.
         let check = if prev["verified_at"].is_number() {
             "held"
         } else {
@@ -204,6 +204,30 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| Box::pin(supervise(run)),
     },
 ];
+async fn prepare_dial<'a>(
+    row: &Value,
+    reg: impl Fn(&'static str) -> Reply<'a, ()>,
+    confirm: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    if row["verified_at"].is_number() {
+        return reg("held").await;
+    }
+    if row["request_claim"] == true {
+        reg("claim").await?;
+        confirm.await?;
+    }
+    match reg("dial").await {
+        // Only an absent or expired provisional claim can be reacquired.
+        // G checks for a competing owner atomically, then we recheck the
+        // remaining lifetime before touching the socket.
+        Err(CoreError::NotFound) => {
+            reg("claim").await?;
+            reg("dial").await
+        }
+        result => result,
+    }
+}
+
 struct Channel {
     api: Arc<Wecom>,
     run: Arc<jobs::Run>,
@@ -260,23 +284,11 @@ impl Channel {
                     .update(self.run.context.wid(), op, &self.r.account, &self.r.id)
             };
             let session = async {
-                if row["request_claim"] == true {
-                    let mut tx = self.write().await?;
-                    let claim = tx.wecom_take_claim(&self.r).await?;
-                    tx.commit().await?;
-                    if claim {
-                        reg("claim").await?
-                    }
-                }
                 // G requires >30s remaining at dial. Bound preflight,
                 // handshake and verify to 20s from before that check.
                 // On timeout the socket drops before the lease can expire.
                 let socket = timeout(Duration::from_secs(20), async {
-                    if row["verified_at"].is_number() {
-                        reg("held").await?
-                    } else {
-                        reg("dial").await?
-                    }
+                    prepare_dial(&row, reg, self.register(ChannelResult::Claimed(&self.r))).await?;
                     self.row().await?;
                     let secret = self.api.key.decrypt(s(&row["bot_secret"]))?;
                     let socket = transport::connect(ENDPOINT, &self.r.account, &secret).await?;
@@ -306,7 +318,10 @@ impl Channel {
             if session == Err(CoreError::Conflict) || session == Err(invalid(DUPLICATE)) {
                 self.status("error", Some("此机器人已在其他位置连接"))
                     .await?;
-                return std::future::pending().await;
+                // The other owner may release its registration without a
+                // local configuration update. Recheck at a bounded rate.
+                sleep(Duration::from_secs(30)).await;
+                continue;
             }
             if session == Err(CoreError::Unauthorized) {
                 auth += 1
@@ -364,6 +379,33 @@ async fn supervise(run: jobs::Run) -> Result<Option<Instant>> {
     workers.shutdown().await;
     result
 }
+// A stale row or corrupt configuration belongs to just this receiver.
+// A lost writer fence, on the other hand, invalidates the entire snapshot.
+async fn collect_receivers<F: Future<Output = Result<()>>>(
+    page: &[Value],
+    desired: &mut HashMap<String, Receiver>,
+    recover: bool,
+    update: impl Fn(Receiver, bool) -> F,
+) -> Result<()> {
+    for row in page {
+        if row["enabled"] != true {
+            continue;
+        }
+        let Ok(r) = Receiver::from_row(row) else {
+            continue;
+        };
+        let disable = row["bot_status"] != "active";
+        if disable || recover {
+            if let Err(CoreError::StaleFence) = update(r, disable).await {
+                return Err(CoreError::StaleFence);
+            }
+        } else {
+            desired.insert(r.id.clone(), r);
+        }
+    }
+    Ok(())
+}
+
 async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Option<Instant>> {
     let run = Arc::new(run);
     let api = run.state.service::<Wecom>()?;
@@ -375,7 +417,7 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
     let mut audit = Instant::now();
     let mut after = String::new();
     loop {
-        let pass: Result<bool> = async {
+        let pass = async {
             if Instant::now() >= prune {
                 loop {
                     let mut tx = db.write(&run.context, &run.fence).await?;
@@ -391,16 +433,10 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             let mut desired = HashMap::new();
             loop {
                 let page = db.read(&run.context).await?.wecom_page(&cursor).await?;
-                for row in &page {
-                    cursor = s(&row["connector_id"]).into();
-                    let r = Receiver::from_row(row)?;
-                    // Verified registrations are seeded by G even when disabled.
-                    // Each worker checks its own registration before every dial.
-                    if row["enabled"] != true {
-                        continue;
-                    }
-                    if row["bot_status"] != "active" {
-                        let mut tx = db.write(&run.context, &run.fence).await?;
+                let (run, api) = (&run, &api);
+                collect_receivers(&page, &mut desired, recover, |r, disable| async move {
+                    let mut tx = db.write(&run.context, &run.fence).await?;
+                    if disable {
                         tx.wecom_change(
                             "toggle",
                             &r.id,
@@ -409,16 +445,15 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
                             api.chat.as_ref(),
                         )
                         .await?;
-                        tx.commit().await?;
-                        continue;
-                    }
-                    if recover {
-                        let mut tx = db.write(&run.context, &run.fence).await?;
-                        tx.wecom_status(&r, "idle", None).await?;
-                        tx.commit().await?;
                     } else {
-                        desired.insert(r.id.clone(), r);
+                        tx.wecom_status(&r, "idle", None).await?;
                     }
+                    tx.commit().await?;
+                    Ok(())
+                })
+                .await?;
+                if let Some(row) = page.last() {
+                    cursor = s(&row["connector_id"]).into();
                 }
                 if page.len() < 64 {
                     break;
@@ -469,21 +504,26 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             // Bound a whole page by one network timeout, then rescan desired
             // receivers before the next page to honor concurrent deletions.
             let through = now();
-            let batch = db.read(&run.context).await?.wecom_releases(through).await?;
+            // Deletion can race this pass. Filter before LIMIT so a full
+            // page of running sockets neither spins nor delays other releases.
+            let running: Vec<_> = active.keys().cloned().collect();
+            let batch = db
+                .read(&run.context)
+                .await?
+                .wecom_releases(through, &running)
+                .await?;
             let replies = futures_util::future::join_all(batch.iter().map(|(id, bot)| {
                 let api = &api;
                 let wid = run.context.wid();
-                let stopped = !active.contains_key(id);
                 async move {
-                    let acknowledged = stopped
-                        && matches!(
-                            timeout(
-                                Duration::from_secs(5),
-                                api.registry.update(wid, "release", bot, id)
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        );
+                    let acknowledged = matches!(
+                        timeout(
+                            Duration::from_secs(5),
+                            api.registry.update(wid, "release", bot, id)
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    );
                     (id, bot, acknowledged)
                 }
             }))
@@ -501,31 +541,37 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
                 )
                 .await?;
             }
-            Ok(batch.len() == 32)
-        }
-        .await;
-        match pass {
-            Ok(_) if recover => return Ok(None),
-            Ok(true) if !run.stop.is_cancelled() => continue,
-            // A failed read is not an empty desired set. Retain workers
-            // and retry with a fresh snapshot on the next supervisor pass.
-            Err(CoreError::Busy | CoreError::Timeout) if !recover => (),
-            Err(e) => return Err(e),
+            Ok::<_, CoreError>(batch.len() == 32)
+        };
+        // Include the registry audit, the whole release page and its receipt
+        // writes in cancellation. Unregistered releases remain due on restart.
+        match run.stop.run_until_cancelled(pass).await {
+            None => break,
+            Some(Ok(_)) if recover => return Ok(None),
+            Some(Ok(true)) => continue,
+            Some(Err(e)) if recover || e == CoreError::StaleFence => return Err(e),
+            // A failed snapshot is not an empty desired set. Retain healthy
+            // workers and wait before retrying.
             _ => (),
         }
         tokio::select! {
-            _=run.stop.cancelled()=>{
-                workers.shutdown().await;
-                for (r,_) in active.values(){
-                    let mut tx=db.write(&run.context,&run.fence).await?;
-                    if tx.wecom_status(r,"idle",None).await.is_ok(){tx.commit().await?;}
-                }
-                return Ok(None)
-            }
+            _=run.stop.cancelled()=>break,
             _=api.changed.notified()=>(),
             _=sleep(Duration::from_secs(15))=>()
         }
     }
+    workers.shutdown().await;
+    let _ = timeout(Duration::from_secs(4), async {
+        for (r, _) in active.values() {
+            let mut tx = db.write(&run.context, &run.fence).await?;
+            if tx.wecom_status(r, "idle", None).await.is_ok() {
+                tx.commit().await?;
+            }
+        }
+        Ok::<_, CoreError>(())
+    })
+    .await;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -570,5 +616,87 @@ mod tests {
         ));
         assert!(!active.contains_key("replace"));
         assert!(active.contains_key("keep"));
+    }
+
+    #[tokio::test]
+    async fn claim_is_acknowledged_only_after_success_and_expiry_is_recoverable() {
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        let fail = |op| -> Reply<'_, ()> {
+            calls.borrow_mut().push(op);
+            Box::pin(async { Err(CoreError::Timeout) })
+        };
+        let row = json!({"request_claim":true});
+        let confirm = || async {
+            calls.borrow_mut().push("confirm");
+            Ok(())
+        };
+        assert_eq!(
+            prepare_dial(&row, fail, confirm()).await,
+            Err(CoreError::Timeout)
+        );
+        assert_eq!(calls.take(), ["claim"]);
+        let ok = |op| -> Reply<'_, ()> {
+            calls.borrow_mut().push(op);
+            Box::pin(async { Ok(()) })
+        };
+        prepare_dial(&row, ok, confirm()).await.unwrap();
+        assert_eq!(calls.take(), ["claim", "confirm", "dial"]);
+        for error in [CoreError::NotFound, invalid(DUPLICATE), CoreError::Busy] {
+            let reg = |op| -> Reply<'_, ()> {
+                let first = calls.borrow().is_empty();
+                calls.borrow_mut().push(op);
+                let result = if first { Err(error.clone()) } else { Ok(()) };
+                Box::pin(async move { result })
+            };
+            let result = prepare_dial(&json!({}), reg, confirm()).await;
+            if error == CoreError::NotFound {
+                result.unwrap();
+                assert_eq!(calls.take(), ["dial", "claim", "dial"]);
+            } else {
+                assert_eq!(result, Err(error));
+                assert_eq!(calls.take(), ["dial"]);
+                // Next pass after release can connect without another save.
+                prepare_dial(&json!({}), ok, confirm()).await.unwrap();
+                assert_eq!(calls.take(), ["dial"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn damaged_and_racing_rows_do_not_stop_the_healthy_receiver() {
+        let row = |id, status| {
+            json!({"enabled":true, "bot_status":status,"connector_id":id,
+            "bot_id":"assistant","wecom_bot_id":id,"receiver_generation":1,"version":1})
+        };
+        let page = [
+            row("race", "disabled"),
+            row("", "active"),
+            row("healthy", "active"),
+        ];
+        for error in [
+            invalid(STALE),
+            invalid(CHANGED),
+            CoreError::Conflict,
+            CoreError::Invalid,
+            CoreError::Busy,
+        ] {
+            let mut desired = HashMap::new();
+            collect_receivers(&page, &mut desired, false, |_, _| async {
+                Err(error.clone())
+            })
+            .await
+            .unwrap();
+            assert_eq!(desired.len(), 1);
+            assert!(desired.contains_key("healthy"));
+        }
+        let mut desired = HashMap::new();
+        assert_eq!(
+            collect_receivers(&page, &mut desired, true, |_, _| async {
+                Err(CoreError::StaleFence)
+            })
+            .await,
+            Err(CoreError::StaleFence)
+        );
     }
 }

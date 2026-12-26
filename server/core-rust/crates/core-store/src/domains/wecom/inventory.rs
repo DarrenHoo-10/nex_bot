@@ -39,6 +39,9 @@ impl PgWrite {
             // Replaying the original manifest cannot resurrect a released bot.
             return Ok(());
         }
+        // The validated manifest is complete for this edge. Only a new cut
+        // replaces its registry. A conflict below rolls back the deletion too.
+        run!(self, "DELETE FROM control.wecom_registry WHERE wid=$1");
         let now = now();
         for (target, rows) in &snapshot.accounts {
             self.wecom_enroll_empty(*target).await?;
@@ -141,13 +144,18 @@ impl crate::postgres::PgRead {
         Ok(one!(self,"SELECT to_jsonb(cut_id) FROM control.wecom_cutover WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3",cut,epoch as i64).is_some())
     }
 
-    pub async fn wecom_releases(&mut self, through: i64) -> Result<Vec<(String, String)>> {
+    pub async fn wecom_releases(
+        &mut self,
+        through: i64,
+        running: &[String],
+    ) -> Result<Vec<(String, String)>> {
         sqlx::query_as(
             "SELECT connector_id,wecom_bot_id FROM app.wecom_releases WHERE wid=$1 AND due_at<=$2
-             ORDER BY due_at,connector_id LIMIT 32",
+             AND connector_id <> ALL($3) ORDER BY due_at,connector_id LIMIT 32",
         )
         .bind(self.context().wid())
         .bind(through)
+        .bind(running)
         .fetch_all(self.connection())
         .await
         .map_err(db_error)

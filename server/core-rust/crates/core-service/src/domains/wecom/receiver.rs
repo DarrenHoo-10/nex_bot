@@ -20,11 +20,24 @@ async fn dispatch<E, F: Future<Output = ()>>(
     }
     while active.next().await.is_some() {}
 }
-async fn periodically<F: Future<Output = Result<()>>>(mut scan: impl FnMut() -> F) {
-    loop {
+async fn periodically<F: Future<Output = Result<()>>>(out: &Output, mut scan: impl FnMut() -> F) {
+    while !out.is_closed() {
+        // A queued write may just have become provably unsent. Finish its
+        // receipt before observing the disconnect between scans.
         let _ = scan().await;
-        sleep(Duration::from_secs(15)).await;
+        tokio::select! {
+            _ = out.closed() => break,
+            _ = sleep(Duration::from_secs(15)) => (),
+        }
     }
+}
+
+async fn drain(
+    callbacks: impl Future<Output = ()>,
+    answers: impl Future<Output = ()>,
+    approvals: impl Future<Output = ()>,
+) {
+    tokio::join!(callbacks, answers, approvals);
 }
 impl Channel {
     pub(super) async fn process(
@@ -61,11 +74,13 @@ impl Channel {
                 _ => (),
             }
         });
-        tokio::select! {
-            _=callbacks=>Ok(()),
-            _=periodically(||self.scan_answers(out))=>Ok(()),
-            _=periodically(||self.scan_approvals(out))=>Ok(()),
-        }
+        drain(
+            callbacks,
+            periodically(out, || self.scan_answers(out)),
+            periodically(out, || self.scan_approvals(out)),
+        )
+        .await;
+        Ok(())
     }
     async fn receive(&self, out: &Output, m: Incoming) -> Result<()> {
         let mut tx = self.write().await?;
@@ -433,10 +448,14 @@ mod tests {
             Some("click")
         );
         let (scanned, mut scans) = mpsc::channel(2);
-        let scan = tokio::spawn(periodically(move || {
-            let _ = scanned.try_send(());
-            async { Err(CoreError::Busy) }
-        }));
+        let (out, _requests) = mpsc::channel(1);
+        let scan = tokio::spawn(async move {
+            periodically(&out, move || {
+                let _ = scanned.try_send(());
+                async { Err(CoreError::Busy) }
+            })
+            .await
+        });
         for _ in 0..2 {
             assert!(
                 timeout(Duration::from_secs(16), scans.recv())
@@ -448,5 +467,43 @@ mod tests {
         assert!(!worker.is_finished());
         worker.abort();
         scan.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_drains_both_queued_receipts_after_callbacks_end() {
+        let (out, mut requests) = mpsc::channel(2);
+        let (events, input) = mpsc::channel::<()>(1);
+        let (record, mut receipts) = mpsc::channel(2);
+        let scan = || async {
+            let outcome = transport::send(
+                &out,
+                "chat",
+                "",
+                &json!({"markdown":"test"}),
+                ("test", Uuid::new_v4()),
+            )
+            .await;
+            sleep(Duration::from_millis(20)).await;
+            record.try_send(outcome).unwrap();
+            Ok(())
+        };
+        let disconnect = async move {
+            let first = requests.recv().await.unwrap();
+            let second = requests.recv().await.unwrap();
+            drop((events, requests, first, second));
+        };
+        let process = drain(
+            dispatch(input, |_| async {}),
+            periodically(&out, scan),
+            periodically(&out, scan),
+        );
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(disconnect, process);
+        })
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(receipts.try_recv(), Ok(Outcome::NotSent)));
+        }
     }
 }

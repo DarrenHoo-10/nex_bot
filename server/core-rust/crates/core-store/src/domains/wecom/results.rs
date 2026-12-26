@@ -4,6 +4,7 @@ use crate::postgres::registration::{Registration, sealed};
 /// Completed actions from the socket or registry. Neither transport is
 /// available here, including on a retry after losing a COMMIT response.
 pub enum ChannelResult<'a> {
+    Claimed(&'a Receiver),
     Connected(&'a Receiver),
     Receipt {
         key: &'a str,
@@ -24,6 +25,11 @@ impl Registration for ChannelResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
         match *self {
+            Self::Claimed(r) => {
+                // A replay or a later configuration must not consume a new request.
+                tx.wecom_confirm_claim(r).await?;
+                Ok(())
+            }
             Self::Connected(r) => {
                 tx.lock_workflow().await?;
                 let app = one!(
