@@ -335,6 +335,19 @@ pub async fn load(
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
 
+### D07、D08 事务与恢复
+
+涉及任务的命令或跨域回调，最外层事务先调用 `tx.lock_workflow().await?`。随后按 Bot ID 排序锁定收件箱，再处理会话、任务和输入。内层重复调用只检查标志。调用方不得等到审批、设备回执或消息行已锁定才申请工作流锁。工具发出前的登记和结果提交分别使用短事务，网络派发在事务外。流式回复无需工作流锁。消息导出用 PgRead，群聊导出由 `Hooks::export_group` 在同一只读快照完成。
+
+停止任务时仅解除该任务的未决工具占用。已发出的操作若无法证实结果，调用记录和发件箱继续保留 unknown，取消时写入 tool.closed_unknown 审计。后续对话不再申请执行或等待这次操作。迟到的有效凭据仍可用于对账。后台到期、停止和调用清理分别按 8、32、64 条处理，满批立即续跑。每条使用独立保存点，失败时仅将固定分类、对象键、重试次数和下次检查时间写入 `app.runtime_batch_retry`，不保存异常正文。该机制只重试本地收尾。
+
+### 组 9 切换步骤中的遗忘核销与会话恢复
+
+1. 冻结前按工作区执行旧 Core 的遗忘日志重放及后续清理，等待遗忘规则全部完成。用对应工作区的 `Secrets` 调用 `core_admin::import::verify_forget_state`，参数依次是只读 core.db 连接、工作区目录、可选密钥。旧版保留已完成的加密 `forget-journal.json`。检查每个日志 ID 都有 completed 记录，同时拒绝 pending、cleaning、日志损坏、缺少密钥或缺少对应规则。失败时回到旧 Core 处理，禁止跳过或删除日志。
+2. 停止写入后再次核销。同一次冻结中用 Backup API 复制 core.db、runtime.db，原工作区若有日志就将它原样放在该工作区的 core.db 副本旁。逐区核对日志存在性和摘要，不能把未复制当作源端不存在。`Plan::run` 在装载前及封存前重复核销。使用新的映射版本，禁止续接旧版未完成的会话导入批次。
+3. 在同一个 Plan 声明核心表和 `mapping::runtime::PROJECTIONS`，由所属域登记 `memory_forget_rules`、`memory_forgotten_tasks` 和 `group_projection_cleanup`。`Plan::run` 在核验后、封存前从这两份只读快照自动转换会话。普通表对账通过后仍须核对 `Report.sessions`。先用 `seal=false` 试导入。核对占位、清理重建、丢弃及保留的预备交接和检查点数量。按 `unmatched_inputs`、`unmatched_history`、`unmatched_messages` 分别记录缺少原消息依据的输入、历史引用和普通执行记录数量，逐项解释后才用同一批次封存。报告不包含 ID 和正文。
+4. 旧版私聊和话题删除可能只改 agent_messages。转换时同时对照删除时间、遗忘和替换标记、任务遗忘表、输入及任务来源，原位置写占位。缺失原始输入或找不到对应消息的显式历史引用也写占位。无会话删除痕迹时保留有输入收据或仅存在于执行器的普通记录并计数，有删除痕迹时隐藏无法核实的记录。群聊清理队列命中的运行直接跳过旧投影、预备交接和旧检查点，只从按序可见的消息恢复，禁止另从 stock_history_compactions 回填。检查旧准备绑定的分支头以及旧摘要、交接、节选的零水位，抽样对照模型请求后再切换。
+
 ### 保留 SQLite 写入顺序
 
 冻结写入后用 SQLite Backup API 直接生成一致副本，关闭副本再导入。同时保留 `sqlite_sequence` 和使用旧行号的分页、删除及迁移进度。普通表的隐式行号可能因 `VACUUM` 改变，取快照前后不要做 `VACUUM`、`VACUUM INTO`、导出重建、补列或重新插入。已重排的副本无法从主键或时间戳推回原行号。
@@ -371,7 +384,7 @@ INSERT INTO app.notes(wid,id,body) VALUES(app.current_wid(),$1,$2)
   RETURNING legacy_seq;
 ```
 
-- 命名键按实际目标列调用，例如 `SELECT control.attach_legacy_seq('app.group_messages','seq')`。旧 agent_topic_inputs.position 在当前目标映射为 legacy_seq，auto_approval_log 和 cli_agent_spans 用 id。0010 已挂接 todo_events.id。sync_events 仍用同步头，不挂接此机制。
+- 命名键按实际目标列调用，例如 `SELECT control.attach_legacy_seq('app.group_messages','seq')`。旧 agent_topic_inputs.position 在当前目标映射为 legacy_seq，运行时按 legacy_seq 排队。auto_approval_log 和 cli_agent_spans 用 id。0010 已挂接 todo_events.id。sync_events 仍用同步头，不挂接此机制。
 - 运行角色只执行服务内固定 SQL，外部输入只作绑定参数，不能向外开放任意 SQL 执行。PostgreSQL 系统咨询锁函数保留原权限。若开放任意 SQL，调用者可以持有序列使用的咨询锁，阻塞其他区的取号或封存。
 - 首次挂接和导入显式值必须小于 1,000,000,000,000。已挂接表重跑时允许业务增长，要求下一号不超过 JS 安全整数 9,007,199,254,740,991。封存逐表核对装载记录、登记列和水位，按 wid 复查实装最大值严格小于 next_seq，全部通过才开始推进。
 - 空工作区无需初始化。导入显式写原号，封存先核验水位列、登记、守卫和触发器。最后才对每张表短暂互斥，序列只前进不回拨。重复挂接、同一批次重复调用 finish_batch 和新切换代次重新封存均不会重置序列。封存过的批次不可重新装载。切回后再切须由控制器建立新代次，另行准备好空目标。
