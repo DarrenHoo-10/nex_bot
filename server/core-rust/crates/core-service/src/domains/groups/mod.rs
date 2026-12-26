@@ -63,6 +63,22 @@ async fn read(
         .as_str()
         .strip_prefix("/api/groups/")
         .ok_or(core_domain::CoreError::NotFound)?;
+    if op == "file" {
+        let file = state
+            .store()?
+            .read(&ctx)
+            .await?
+            .group_file_snapshot(
+                &*groups.1,
+                core_domain::domains::todos::text(&input.value["groupId"], 100)?,
+                core_domain::domains::todos::text(&input.value["attachmentId"], 100)?,
+            )
+            .await?;
+        let body = tokio::task::spawn_blocking(move || file.open(&key))
+            .await
+            .map_err(|_| core_domain::CoreError::Internal)??;
+        return Ok(legacy(LegacyResponse { status: 200, body }));
+    }
     let body = state
         .store()?
         .read(&ctx)
@@ -85,11 +101,32 @@ async fn handle(
         port: &*groups.0,
         key: &key,
     };
-    let mut tx = state.store()?.write(&ctx, &fence).await?;
     let op = path
         .as_str()
         .strip_prefix("/api/groups/")
         .ok_or(core_domain::CoreError::NotFound)?;
+    if op == "upload" {
+        let groups = groups.clone();
+        let key = key.clone();
+        let group = core_domain::domains::todos::text(&input.value["groupId"], 100)?.to_owned();
+        let value = input.value;
+        let file = tokio::task::spawn_blocking(move || {
+            core_store::domains::groups::PreparedUpload::prepare(
+                &Services {
+                    port: &*groups.0,
+                    key: &key,
+                },
+                &value,
+            )
+        })
+        .await
+        .map_err(|_| core_domain::CoreError::Internal)??;
+        let mut tx = state.store()?.write(&ctx, &fence).await?;
+        let body = tx.store_group_upload(&svc, &group, file).await?;
+        tx.commit().await?;
+        return Ok(legacy(LegacyResponse { status: 200, body }));
+    };
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
     let body = tx.group_command(&svc, op, &input.value).await?;
     tx.commit().await?;
     Ok(legacy(LegacyResponse { status: 200, body }))
