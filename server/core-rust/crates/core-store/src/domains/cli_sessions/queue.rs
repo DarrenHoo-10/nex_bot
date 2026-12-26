@@ -72,9 +72,21 @@ pub(super) const READY_HEADS: &str = "SELECT w.session_key FROM app.cli_agent_wo
  JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
  JOIN LATERAL (SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND status IN ('pending','claimed','uncertain') ORDER BY CASE WHEN status IN ('claimed','uncertain') THEN 0 WHEN revises_message_id IS NOT NULL OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1) h ON h.status='pending'
  WHERE w.wid=app.current_wid() AND w.device_id=ANY($1) AND w.deleted_at IS NULL AND w.pending_handoff_json IS NULL AND w.archived=0 AND q.paused=0
+ AND (h.delivery='steer' OR h.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
  AND (s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting'))) ORDER BY h.created_at,w.id LIMIT 32";
 
 impl<M> PgTx<M> {
+    pub async fn cli_entry_view(&mut self, id: &str, c: &WorkspaceCipher) -> Result<Value> {
+        let row: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::NotFound)?;
+        Ok(json!({"entry":entry(row,c)?}))
+    }
     pub async fn cli_queue(&mut self, key: &str, cipher: &WorkspaceCipher) -> Result<Value> {
         let (wb,k,p,reason):(String,String,i64,Option<String>)=sqlx::query_as("SELECT w.id,coalesce(w.session_key,''),coalesce(q.paused,0),q.pause_reason FROM app.cli_agent_workbench w LEFT JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id WHERE w.wid=app.current_wid() AND (w.id=$1 OR w.session_key=$1) AND w.deleted_at IS NULL ORDER BY w.updated_at DESC,w.legacy_seq DESC LIMIT 1")
  .bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
@@ -166,12 +178,8 @@ impl PgWrite {
                 return Err(CoreError::Busy);
             }
         }
-        if b["delivery"] == "steer"
-            && state == "waiting"
-            && b.get("questionId").is_none()
-            && b["interruptWaiting"] != true
-        {
-            return Err(CoreError::Busy);
+        if b["delivery"] == "steer" {
+            self.cli_guidance(key, b, value).await?;
         }
         if b["delivery"]=="steer"&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason='stopped')")
  .bind(&wb).fetch_one(self.connection()).await.map_err(db_error)?{return Err(CoreError::Busy)}
@@ -223,8 +231,10 @@ impl PgWrite {
         let row:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(o)||jsonb_build_object('state',s.state) FROM app.cli_agent_outbox o JOIN app.cli_agent_queue_state q ON o.wid=q.wid AND o.workbench_id=q.workbench_id JOIN app.cli_agent_sessions s ON o.wid=s.wid AND o.session_key=s.key
  JOIN app.cli_agent_workbench w ON w.wid=o.wid AND w.id=o.workbench_id
  WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND o.session_key=$2 AND w.pending_handoff_json IS NULL AND w.archived=0 AND q.paused=0 AND o.status IN ('pending','uncertain','claimed')
+        AND ($3::text IS NULL OR o.id=$3 OR o.status IN ('claimed','uncertain'))
+        AND (o.status<>'pending' OR o.delivery='steer' OR o.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
  ORDER BY CASE WHEN o.status IN ('claimed','uncertain') THEN 0 WHEN o.revises_message_id IS NOT NULL OR o.delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
- .bind(wb).bind(key).fetch_optional(self.connection()).await.map_err(db_error)?;
+ .bind(wb).bind(key).bind(expected).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(row) = row else { return Ok(None) };
         let steer = row["delivery"] == "steer";
         if row["status"] != "pending" {
@@ -248,6 +258,26 @@ impl PgWrite {
             return Ok(None);
         }
 
+        let after = b["afterInterrupt"].is_string();
+        if after
+            && (b["afterInterrupt"] != json!(socket)
+                || !matches!(row["state"].as_str(), Some("idle" | "waiting"))
+                || self.cli_pending_card(key).await?)
+        {
+            self.cli_return_entry(&row, &b, cipher).await?;
+            return Ok(None);
+        }
+        if steer && !after {
+            if let Err(error) = self.cli_guidance(key, &b, text(&b)?).await {
+                if expected.is_none() && matches!(error, CoreError::Cli { .. }) {
+                    self.cli_return_entry(&row, &b, cipher).await?;
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        } else if !replace && self.cli_pending_card(key).await? {
+            return Ok(None);
+        }
         let mut args = json!({"ref":r,"text":text(&b)?,"clientMessageId":row["client_message_id"]});
         let mut op = if steer && row["state"] == "running" {
             "steer"
@@ -255,11 +285,12 @@ impl PgWrite {
             "send"
         };
         let mut timeout = 70000;
-        if let Some(question) = b["questionId"].as_str() {
-            if !steer || row["state"] != "waiting" {
-                return Err(CoreError::Conflict);
-            }
-            args = json!({"id":question,"decision":"deny","message":format!("用户取消了当前提问，改为以下指示：\n{}",text(&b)?)});
+        if b["interruptWaiting"] == true {
+            op = "interrupt";
+            args = json!({"ref":r});
+            timeout = 10000;
+        } else if let Some(question) = b["questionId"].as_str() {
+            args = json!({"id":question,"decision":"deny","message":steering::guidance(text(&b)?)});
             if self.cli_answer(&args, cipher).await? != key {
                 return Err(CoreError::Conflict);
             }
@@ -284,7 +315,7 @@ impl PgWrite {
             }
         }
         let entry = field(&row, "id")?;
-        if !r.starts_with("codex:") {
+        if !r.starts_with("codex:") && matches!(op, "send" | "steer") {
             self.cli_baseline(key, entry).await?;
         }
         let req = Operation {
@@ -301,7 +332,9 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         };
         sqlx::query("UPDATE app.cli_agent_outbox SET status='claimed',op_id=$2,updated_at=$3,version=version+1 WHERE wid=app.current_wid() AND id=$1").bind(entry).bind(&id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-        self.cli_pastes(key, &id, &b, cipher).await?;
+        if matches!(op, "send" | "steer") {
+            self.cli_pastes(key, &id, &b, cipher).await?;
+        }
         Ok(Some(Dispatch {
             device: device.into(),
             op: op.into(),
@@ -423,41 +456,59 @@ impl PgWrite {
         {
             return Err(CoreError::Conflict);
         }
+        let mut b: Value = cipher.decrypt_json(field(&row, "body")?)?;
+        if action != "queue/withdraw"
+            && (recovery::strict(&row, &b)
+                || b["actor"].as_str().is_some_and(|a| a.starts_with("bot:")))
+        {
+            return Err(CoreError::Invalid);
+        }
         if action == "queue/steer" {
-            let state: Option<String> = sqlx::query_scalar(
-                "SELECT state FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1",
-            )
-            .bind(field(&row, "session_key")?)
-            .fetch_optional(self.connection())
-            .await
-            .map_err(db_error)?;
-            if state.as_deref() != Some("running")
-                && !(state.as_deref() == Some("waiting") && data.get("questionId").is_some())
-            {
+            let key = field(&row, "session_key")?;
+            if b.get("claudeSettings").is_some() {
+                return Err(CoreError::Busy);
+            }
+            if data.get("key").is_some() && data["key"] != key {
                 return Err(CoreError::Conflict);
             }
-            if let Some(expected) = data["expectedTurnId"].as_str() {
-                let last:Option<String>=sqlx::query_scalar("SELECT turn_id FROM app.cli_agent_turns WHERE wid=app.current_wid() AND session_key=$1 AND outcome='open' ORDER BY started_at DESC,legacy_seq DESC LIMIT 1").bind(field(&row,"session_key")?).fetch_optional(self.connection()).await.map_err(db_error)?;
-                if last.as_deref() != Some(expected) {
-                    return Err(CoreError::Conflict);
+            let state:String=sqlx::query_scalar("SELECT s.state FROM app.cli_agent_sessions s JOIN app.cli_agent_workbench w ON w.wid=s.wid AND w.session_key=s.key AND w.deleted_at IS NULL
+            JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id AND q.paused=0
+            WHERE s.wid=app.current_wid() AND s.key=$1 AND w.id=$2 AND w.pending_handoff_json IS NULL FOR UPDATE OF s,q")
+            .bind(key).bind(field(&row,"workbench_id")?).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Busy)?;
+            if let Some(expected) = data["expectedTurnId"]
+                .as_str()
+                .filter(|_| key.contains(":codex:"))
+            {
+                if state != "running" {
+                    return Err(CoreError::Cli {
+                        code: core_wire::public::CliErrorCode::TurnChanged,
+                        message: "".into(),
+                    });
+                }
+                self.cli_expected_turn(key, expected, cipher).await?;
+                b["expectedTurnId"] = json!(expected)
+            }
+            self.cli_guidance(key, data, text(&b)?).await?;
+            if state == "idle" {
+                return Ok(json!({"entry":entry(row,cipher)?}));
+            }
+            b["fromQueue"] = json!(true);
+            for k in ["questionId", "interruptWaiting"] {
+                if let Some(v) = data.get(k) {
+                    b[k] = v.clone()
                 }
             }
         }
-        let mut b: Value = cipher.decrypt_json(field(&row, "body")?)?;
-        if action == "queue/steer" && data["questionId"].is_string() {
-            b["questionId"] = data["questionId"].clone();
-        }
         if action == "queue/edit" {
-            b["text"] = json!(text(data)?);
-            if let Some(m) = b.as_object_mut() {
-                m.remove("pasteRanges");
-            }
+            b = steering::edit_body(&b, text(data)?)
         }
         let updated:Value=sqlx::query_scalar("UPDATE app.cli_agent_outbox AS q SET status=CASE WHEN $2='queue/withdraw' THEN 'withdrawn' WHEN $2='queue/edit' THEN 'pending' ELSE status END,op_id=CASE WHEN $2='queue/edit' THEN NULL ELSE op_id END,error_code=CASE WHEN $2='queue/edit' THEN NULL ELSE error_code END,
- delivery=CASE WHEN $2='queue/steer' THEN 'steer' ELSE delivery END,body=$3,version=version+1,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 RETURNING to_jsonb(q)")
+ delivery=CASE WHEN $2='queue/steer' THEN 'steer' WHEN $2='queue/edit' AND delivery='steer' THEN 'queue' ELSE delivery END,body=$3,version=version+1,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 RETURNING to_jsonb(q)")
  .bind(id).bind(action).bind(cipher.encrypt_json(&b)?).bind(now_ms()).fetch_one(self.connection()).await.map_err(db_error)?;
         if action == "queue/withdraw" {
-            self.cli_clear_pause(field(&row, "workbench_id")?, row["status"] == "uncertain")
+            sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason='stopped' AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status IN ('pending','claimed','failed','uncertain'))")
+            .bind(field(&row,"workbench_id")?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            self.cli_clear_pause(field(&row, "workbench_id")?, false)
                 .await?
         }
         Ok(json!({"entry":entry(updated,cipher)?}))

@@ -231,13 +231,16 @@ impl Hub {
                     tx.cli_connected(d, socket).await?;
                     let op = string(&v, "opId")?;
                     let before = tx.cli_op_status(op).await?;
+                    let key = tx.cli_queue_key(op).await?;
                     let valid = tx.cli_reply(d, &v, &self.0.cipher).await?;
                     let after = tx.cli_op_status(op).await?;
-                    let key = tx.cli_queue_key(string(&v, "opId")?).await?;
                     tx.commit().await?;
                     round.reply(string(&v, "opId")?, valid);
                     self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                     if let Some(key) = key {
+                        if v["result"]["outcome"] == "interrupted" && before != after {
+                            let _ = self.pump(&key).await;
+                        }
                         let _ = self.publish_queue(&key).await;
                     }
                     if valid

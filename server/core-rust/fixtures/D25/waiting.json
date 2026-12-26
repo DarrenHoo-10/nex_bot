@@ -1,0 +1,163 @@
+{
+  "sequences": [
+    {
+      "waiting": {
+        "questionId": "q"
+      },
+      "frames": [
+        {
+          "type": "cli.op",
+          "opId": "op1",
+          "op": "answer",
+          "args": {
+            "id": "q",
+            "decision": "deny",
+            "message": "用户取消了当前提问，改为以下指示：\nfollow up"
+          },
+          "deadlineMs": 10000
+        }
+      ]
+    },
+    {
+      "waiting": {
+        "interruptWaiting": true
+      },
+      "frames": [
+        {
+          "type": "cli.op",
+          "opId": "op1",
+          "op": "interrupt",
+          "args": {
+            "ref": "claude:x"
+          },
+          "deadlineMs": 10000
+        },
+        {
+          "type": "cli.op",
+          "opId": "op2",
+          "op": "send",
+          "args": {
+            "ref": "claude:x",
+            "text": "follow up",
+            "clientMessageId": "client"
+          },
+          "deadlineMs": 70000
+        }
+      ]
+    },
+    {
+      "waiting": {},
+      "frames": [
+        {
+          "type": "cli.op",
+          "opId": "op1",
+          "op": "steer",
+          "args": {
+            "ref": "claude:x",
+            "text": "follow up",
+            "clientMessageId": "client"
+          },
+          "deadlineMs": 70000
+        }
+      ]
+    }
+  ],
+  "previous": "A😊bc X尾文",
+  "ranges": [
+    {
+      "start": 1,
+      "length": 2
+    },
+    {
+      "start": 3,
+      "length": 2
+    },
+    {
+      "start": 7,
+      "length": 2
+    }
+  ],
+  "edits": [
+    {
+      "text": "A😊bc X尾文",
+      "kept": [
+        {
+          "start": 1,
+          "length": 2
+        },
+        {
+          "start": 3,
+          "length": 2
+        },
+        {
+          "start": 7,
+          "length": 2
+        }
+      ]
+    },
+    {
+      "text": "A😊bc -++X尾文",
+      "kept": [
+        {
+          "start": 1,
+          "length": 2
+        },
+        {
+          "start": 3,
+          "length": 2
+        },
+        {
+          "start": 10,
+          "length": 2
+        }
+      ]
+    },
+    {
+      "text": "😊bc X尾文",
+      "kept": [
+        {
+          "start": 0,
+          "length": 2
+        },
+        {
+          "start": 2,
+          "length": 2
+        },
+        {
+          "start": 6,
+          "length": 2
+        }
+      ]
+    },
+    {
+      "text": "A😊b X尾文",
+      "kept": [
+        {
+          "start": 1,
+          "length": 2
+        },
+        {
+          "start": 6,
+          "length": 2
+        }
+      ]
+    },
+    {
+      "text": "a",
+      "kept": null
+    },
+    {
+      "text": "A😊bc X尾",
+      "kept": [
+        {
+          "start": 1,
+          "length": 2
+        },
+        {
+          "start": 3,
+          "length": 2
+        }
+      ]
+    }
+  ]
+}

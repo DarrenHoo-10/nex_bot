@@ -21,7 +21,7 @@ fn human(actor: &str) -> bool {
 }
 fn settled(row: &Value, b: &Value, success: bool, result: &Value, late: bool) -> &'static str {
     if !success {
-        return if b["regenerate"] == true {
+        return if b["regenerate"] == true || strict(row, b) {
             "withdrawn"
         } else {
             "failed"
@@ -141,7 +141,41 @@ impl PgWrite {
             return Ok(());
         }
         let mut b: Value = c.decrypt_json(field(&row, "body")?)?;
-        let status = settled(&row, &b, state == "succeeded", result, late);
+        let interrupt = b["interruptWaiting"] == true;
+        if interrupt
+            && state == "succeeded"
+            && !late
+            && self
+                .cli_after_interrupt(&row, &mut b, op_id, result, c)
+                .await?
+        {
+            return Ok(());
+        }
+        let success = state == "succeeded" && !interrupt;
+        let code = if interrupt && state == "succeeded" {
+            Some("turn_changed")
+        } else {
+            code
+        };
+        if !success && !late && b["regenerate"] != true && !strict(&row, &b) && row["seq"] != 0 {
+            let protected = field(&row, "session_key")?.contains(":codex:")
+                && (code == Some("read_only") || b["expectedTurnId"].is_string());
+            if !protected
+                && (b["fromQueue"] == true
+                    || (!interrupt
+                        && b.get("questionId").is_none()
+                        && (matches!(code, Some("device_offline" | "busy" | "paused"))
+                            || (row["delivery"] == "steer" && code == Some("turn_changed")))))
+            {
+                self.cli_return_entry(&row, &b, c).await?;
+                return Ok(());
+            }
+        }
+        if success && !late {
+            self.cli_wait_for_turn(field(&row, "session_key")?, op_id, result)
+                .await?;
+        }
+        let status = settled(&row, &b, success, result, late);
         let mut ack = None;
         if status == "sent"
             && (result["nativeQueued"] == true

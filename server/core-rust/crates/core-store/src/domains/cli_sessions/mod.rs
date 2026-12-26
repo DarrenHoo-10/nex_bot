@@ -112,6 +112,7 @@ impl PgWrite {
     pub async fn cli_link(&mut self, device: &str, socket: Uuid) -> Result<()> {
         sqlx::query("INSERT INTO app.cli_links(wid,device_id,socket) VALUES(app.current_wid(),$1,$2) ON CONFLICT(wid,device_id) DO UPDATE SET socket=excluded.socket")
  .bind(device).bind(socket).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("DELETE FROM app.cli_turn_wait WHERE wid=app.current_wid() AND split_part(session_key,':',1)=$1 AND socket<>$2").bind(device).bind(socket).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("UPDATE app.cli_agent_ops SET status='unknown',finished_at=$2 WHERE wid=app.current_wid() AND device_id=$1 AND status='sent'")
  .bind(device).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
@@ -183,6 +184,7 @@ impl PgWrite {
 }
 mod ops;
 mod recovery;
+mod steering;
 mod turns;
 pub use ops::*;
 mod queue;

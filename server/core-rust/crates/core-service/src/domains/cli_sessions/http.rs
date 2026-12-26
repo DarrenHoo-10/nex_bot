@@ -461,47 +461,30 @@ impl Hub {
                 let v = self.op(ctx, &source, d, path, args, call).await?;
                 Ok(select(&v, &["key", "cwd"]))
             }
-            "steer-waiting" if b.get("entryId").is_some() && b["questionId"].is_string() => {
-                let mut tx = self.write(ctx, call).await?;
-                let result = tx.cli_edit("queue/steer", &b, c).await?;
-                tx.commit().await?;
-                Ok(result)
+            "queue/steer" => {
+                if b.get("questionId").is_some() || b.get("interruptWaiting").is_some() {
+                    return Err(CoreError::Invalid);
+                }
+                self.steer_entry(ctx, &b, call).await
             }
             "send" | "regenerate" | "steer-waiting" => {
-                let (d, r) = split(&key)?;
                 if path == "steer-waiting" {
-                    if b["questionId"].is_string() == (b["interruptWaiting"] == true) {
+                    if !((b.get("questionId").is_none() && b["interruptWaiting"] == true)
+                        || (b.get("interruptWaiting").is_none()
+                            && b["questionId"]
+                                .as_str()
+                                .is_some_and(|q| (1..=128).contains(&q.encode_utf16().count()))))
+                    {
                         return Err(CoreError::Invalid);
                     }
-                    if b["interruptWaiting"] == true {
-                        if b.get("entryId").is_some() {
-                            return Err(CoreError::Invalid);
-                        }
-                        let req = string(&b, "requestId")?;
-                        let interrupted = self
-                            .op(
-                                ctx,
-                                &format!("waiting:{req}"),
-                                d,
-                                "interrupt",
-                                json!({"ref":r}),
-                                call,
-                            )
-                            .await?;
-                        if interrupted["outcome"] != "interrupted"
-                            || !self
-                                .0
-                                .store
-                                .read(ctx)
-                                .await?
-                                .cli_requests(Some(&key), c)
-                                .await?
-                                .is_empty()
-                        {
-                            return Err(err(CliErrorCode::TurnChanged));
-                        }
+                    if b.get("entryId").is_some() {
+                        return self.steer_entry(ctx, &b, call).await;
                     }
+                    b["delivery"] = json!("steer");
+                } else if b.get("questionId").is_some() || b.get("interruptWaiting").is_some() {
+                    return Err(CoreError::Invalid);
                 }
+                let (d, r) = split(&key)?;
                 let text = string(&b, "text")?;
                 if text.len() > 32768 {
                     return Err(CoreError::TooLarge);
@@ -519,16 +502,6 @@ impl Hub {
                     && (b["delivery"] != "send" || !b["revisesMessageId"].is_string())
                 {
                     return Err(CoreError::Invalid);
-                }
-                if path == "steer-waiting" {
-                    if b["questionId"].is_string() == (b["interruptWaiting"] == true) {
-                        return Err(CoreError::Invalid);
-                    }
-                    b["delivery"] = if b["interruptWaiting"] == true {
-                        json!("send")
-                    } else {
-                        json!("steer")
-                    };
                 }
                 let mut safe = select(
                     &b,
@@ -612,7 +585,10 @@ impl Hub {
                 };
                 tx.commit().await?;
                 if let Some(k) = changed {
-                    self.publish_queue(&k).await?
+                    self.publish_queue(&k).await?;
+                    if matches!(path, "queue/resume" | "queue/withdraw") {
+                        let _ = self.pump(&k).await;
+                    }
                 }
                 Ok(v)
             }

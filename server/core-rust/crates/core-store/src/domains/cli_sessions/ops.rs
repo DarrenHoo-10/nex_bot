@@ -87,9 +87,13 @@ impl PgWrite {
         }
         self.cli_connected(req.device, req.socket).await?;
         let id = Uuid::new_v4().to_string();
-        let key = req.args["ref"]
+        let mut key = req.args["ref"]
             .as_str()
             .map(|r| format!("{}:{r}", req.device));
+        if req.op == "answer" {
+            key=Some(sqlx::query_scalar("SELECT session_key FROM app.cli_agent_requests WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND expires_at>$3 FOR UPDATE")
+            .bind(field(req.args,"id")?).bind(req.device).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?);
+        }
         let mut meta = json!({});
         for k in [
             "ref",

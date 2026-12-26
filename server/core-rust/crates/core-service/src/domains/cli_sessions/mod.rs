@@ -8,6 +8,7 @@ mod link;
 mod pi_time;
 mod queries;
 mod recovery;
+mod steering;
 mod stream;
 mod tasks;
 mod terminal;
@@ -462,6 +463,36 @@ impl Hub {
             return self.team_steer(tx, key, body).await;
         }
         let v = tx.cli_submit(key, &body, &self.0.cipher).await?;
+        if body["delivery"] == "steer" && v["status"] == "pending" && v["version"] == 1 {
+            let (socket, via) = self.ready_steer(key)?;
+            let active = self
+                .links()?
+                .get(device)
+                .and_then(|l| l.sessions.get(key))
+                .is_some_and(|s| s["state"] != "idle");
+            if active {
+                let id = string(&v, "messageId")?;
+                let mut op = tx
+                    .cli_claim_for(key, socket, via.as_deref(), &self.0.cipher, Some(id))
+                    .await?
+                    .ok_or(CoreError::Busy)?;
+                if matches!(op.op.as_str(), "send" | "steer") {
+                    self.deliver_media(&mut tx, device, &mut op.args).await?;
+                }
+                let result = tx
+                    .cli_send_receipt(
+                        key,
+                        string(&body, "requestId")?,
+                        string(&body, "clientMessageId")?,
+                    )
+                    .await?;
+                tx.commit().await?;
+                self.register_images(&op.args).await?;
+                self.dispatch(op, socket)?;
+                self.publish_queue(key).await?;
+                return Ok(result);
+            }
+        }
         if let Some(text) = body["text"]
             .as_str()
             .filter(|s| s.contains("/api/cli-agents/images/"))
@@ -506,6 +537,8 @@ impl Hub {
             tx.commit().await?;
             self.register_images(&op.args).await?;
             self.dispatch(op, socket)?;
+        } else {
+            tx.commit().await?;
         }
         Ok(())
     }

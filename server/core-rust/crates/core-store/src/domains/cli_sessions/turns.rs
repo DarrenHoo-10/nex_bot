@@ -12,6 +12,7 @@ impl PgWrite {
         if n.rows_affected() == 0 {
             return Ok(false);
         }
+        sqlx::query("DELETE FROM app.cli_turn_wait WHERE wid=app.current_wid() AND session_key=$1 AND (turn IS NULL OR turn=$2)").bind(key).bind(turn).execute(self.connection()).await.map_err(db_error)?;
         if v["reason"] == "error"
             && matches!(
                 session_key(key).and_then(|(_, r)| r.split(':').next()),
