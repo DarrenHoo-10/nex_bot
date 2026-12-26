@@ -6,7 +6,7 @@
 
 ## 冻结目录导入
 
-切换控制器应先建好分区和写权，将关闭的 SQLite 备份与分区 UUID、批准的账号目录键交给 `core_admin::mapping::identity::directory::prepare_directory`。账号键取旧版 JSON 数组 [issuer, subject] 的 SHA-256 小写十六进制值。参数依次为独占且权限受限的新目录、主账号 Frozen、12 份旧区 Frozen、issuer、冻结时间毫秒和 G 短码索引密钥。输入不能带未合并的 WAL。禁止使用运行中数据库。目标分区须与切换清单一致。
+切换控制器应先建好分区和写权，将关闭的 SQLite 备份与分区 UUID、批准的账号目录键交给 `core_admin::mapping::identity::directory::prepare_directory`。账号键取旧版 JSON 数组 [issuer, subject] 的 SHA-256 小写十六进制值。参数依次为独占且权限受限的新目录、主账号 Frozen、旧区 Frozen 列表、独立批准的旧区 (UUID, 账号键) 清单、issuer、冻结时间毫秒和 G 短码索引密钥。清单须非空且与备份逐项匹配，禁止重复分区或账号。输入不能带未合并的 WAL。禁止使用运行中数据库。
 
 - G 导入用 `Prepared::snapshots(g_mappings)`，其中 g_mappings 是完整 G 源表映射，含 identity::TABLES。沿用导入内核的 Plan 和原主库密文校验。对照 Counts 的 expired、missing、sessions、resources。保存同一批次的两个文件与计数直至导入封存，续跑沿用已有文件，不重建。一次失败后不能采用半成品。
 - W 导入在原主账号快照的映射列表加入 identity::WORKSPACE，提供 app.users、memberships、user_sessions、client_sessions，均带本区 wid。G 独占身份密文，W 不导入账户令牌摘要。0990 的 APNs 外键和 app.apns_revoke 触发器定义见 0203 末尾的接入说明。

@@ -142,17 +142,25 @@ pub fn prepare_directory(
     out: &Path,
     primary: &Frozen<'_>,
     legacy: &[Frozen<'_>],
+    approved: &[(Uuid, &str)],
     issuer: &str,
     at: i64,
     key: &Key,
 ) -> Result<Prepared> {
     let mut ids = BTreeSet::new();
-    if legacy.len() != 12
+    let inventory: BTreeSet<_> = approved.iter().copied().collect();
+    let mut accounts = BTreeSet::new();
+    if approved.is_empty()
+        || approved.len() != legacy.len()
+        || inventory.len() != approved.len()
+        || legacy
+            .iter()
+            .any(|a| !inventory.contains(&(a.target, a.account)))
         || issuer.is_empty()
         || at <= 0
         || std::iter::once(primary)
             .chain(legacy)
-            .any(|a| a.target.is_nil() || !ids.insert(a.target))
+            .any(|a| a.target.is_nil() || !ids.insert(a.target) || !accounts.insert(a.account))
     {
         return Err(Error::Invalid);
     }
@@ -270,7 +278,7 @@ impl Index<'_> {
             FROM device_credentials c JOIN devices d ON d.id=c.device_id WHERE d.status='bound' AND c.status='active' AND c.access_expires_at>?1
             UNION ALL SELECT 'ext',e.token_hash,e.bot_id,1,253402300799000 FROM external_bots e JOIN bots b ON b.id=e.bot_id WHERE b.status='active'
             UNION ALL SELECT 'signal',e.signal_key_hash,e.bot_id,1,253402300799000 FROM external_bots e JOIN bots b ON b.id=e.bot_id WHERE b.status='active' AND e.signal_key_hash IS NOT NULL
-            UNION ALL SELECT 'github',id,'github.hook:'||id,1,253402300799000 FROM personal_connector_monitors
+            UNION ALL SELECT 'github',id,'github.hook:'||id,1,253402300799000 FROM personal_connector_monitors WHERE enabled=1
             UNION ALL SELECT 'ext_pair',code_hash,'ext_pair',1,expires_at FROM external_bot_pairing_codes WHERE status='pending' AND expires_at>?1
             ORDER BY 1,2")?;
         let mut rows = resources.query([self.at])?;
