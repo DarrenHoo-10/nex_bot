@@ -1520,6 +1520,17 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(upgrade);
       this.insert("schema_migrations", { version: 142, checksum: hash(upgrade), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=143")) this.transaction(() => {
+      // Runs snapshot their limits. Keep the message history, including the current hour's usage.
+      const upgrade = `
+        CREATE INDEX IF NOT EXISTS cli_team_mail_run_time ON cli_team_mail(run_id, created_at);
+        UPDATE cli_team_runs SET limits_json=json_set(limits_json,'$.mailPerHour',1000),
+          limit_hit=CASE WHEN limit_hit='已达到每小时协作消息上限（60 条）' THEN NULL ELSE limit_hit END
+        WHERE status IN ('active','paused') AND json_valid(limits_json)
+          AND json_extract(limits_json,'$.mailPerHour')=60;`;
+      this.db.exec(upgrade);
+      this.insert("schema_migrations", { version: 143, checksum: hash(upgrade), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

@@ -806,9 +806,9 @@ public struct CliTeamLimits: Sendable, Hashable, Codable {
     public var idlePauseHours: Int
     public var circuitBreakerFailures: Int
 
-    public static let defaults = CliTeamLimits(mailPerHour: 60, idlePauseHours: 24, circuitBreakerFailures: 3)
+    public static let defaults = CliTeamLimits()
 
-    public init(mailPerHour: Int = 60, idlePauseHours: Int = 24, circuitBreakerFailures: Int = 3) {
+    public init(mailPerHour: Int = 1000, idlePauseHours: Int = 24, circuitBreakerFailures: Int = 3) {
         self.mailPerHour = max(1, mailPerHour)
         self.idlePauseHours = max(1, idlePauseHours)
         self.circuitBreakerFailures = max(1, circuitBreakerFailures)

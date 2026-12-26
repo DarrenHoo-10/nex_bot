@@ -242,7 +242,7 @@ export const DEFAULT_TEAM_SETTINGS: CliTeamSettings = {
   defaultPermissions: { claude: "default", codex: "default", agy: "default", pi: "full" },
   script: "",
   limits: {
-    mailPerHour: 60,
+    mailPerHour: 1000,
     idlePauseHours: 24,
     circuitBreakerFailures: 3,
   },

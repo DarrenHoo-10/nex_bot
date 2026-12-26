@@ -20,6 +20,9 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 - **多协议模型与工具生态**：支持跨供应商配置对话、记忆、翻译与备用模型，接入 MCP 连接器、飞书多应用与金融话题助手。
 
 ### NexAgent · 随时接管电脑上的编程 Agent
+
+每场协作最多可同时保留 20 个工人。主会话和工人共享每小时 1000 条协作消息的额度，按最近 60 分钟滚动计算。
+
 - **统一管理主流 CLI**：支持 **Claude Code、Codex、Antigravity CLI、ZCode**，按「电脑 → 项目 → 会话」整理，支持项目拖动排序、按时间浏览与全文搜索。
 - **随时新建与接管**：直接选择目录、运行工具、模型、推理强度、权限模式与 Git Worktree 发起新会话，或随时续接已停止的本机 CLI 与终端会话。
 - **统一协作**：NexBot 托管会话和能被准确识别的原生 Claude Code、Codex、Antigravity、ZCode 会话都能用 `nex start` 派工、`nex send` 跟进。原生入口只开放团队命令：Codex 可用 `nexbot_native` MCP，终端用 `~/.nexbot/bin/nex`（PowerShell：`& "$HOME\.nexbot\bin\nex.cmd"`）代替 `nex`。无法主动推送时，启用了提示钩子的 Codex 和 Claude Code 会在下一轮用户发言时拉取未送达的汇报；也可用 `nex inbox` 查看。
