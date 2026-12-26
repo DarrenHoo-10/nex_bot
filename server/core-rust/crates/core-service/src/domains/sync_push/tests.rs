@@ -393,9 +393,18 @@ async fn stream_resume_and_scope() {
  UPDATE app.sync_head SET privacy_epoch=1 WHERE wid=app.current_wid()",
         )
         .await;
-        let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.prune_sync().await.unwrap();
-        tx.commit().await.unwrap();
+        let mut batches = 0;
+        loop {
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            let more = tx.prune_sync().await.unwrap();
+            tx.commit().await.unwrap();
+            batches += 1;
+            if !more {
+                break;
+            }
+            assert!(batches < 100);
+        }
+        assert!(batches > 1);
         let snapshot = store
             .read(&ctx)
             .await
@@ -447,7 +456,7 @@ async fn registration_idempotent_dispatch_and_revoke() {
             "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
         )
         .await;
-        let cipher = crypto::Cipher::new(&[1; 32]).unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap();
         let r=Registration::parse(&json!({"token":"ab".repeat(32),"platform":"ios","environment":"sandbox","bundleId":"example","cliEnabled":true,"replyBotIds":["b","b"]}),"example").unwrap();
         assert_eq!(r.reply, ["b"]);
         let now = now_ms();
@@ -465,7 +474,7 @@ async fn registration_idempotent_dispatch_and_revoke() {
         let attempt = tx.claim_due("push", 2).await.unwrap().pop().unwrap();
         let reference = serde_json::from_str(&attempt.payload_ref).unwrap();
         let address = tx.push_address(&reference).await.unwrap().unwrap();
-        assert_eq!(*cipher.open(&address.ciphertext).unwrap(), r.token);
+        assert_eq!(*cipher.decrypt(&address.ciphertext).unwrap(), r.token);
         tx.unregister_push("fixture").await.unwrap();
         assert!(tx.push_address(&reference).await.unwrap().is_none());
         tx.commit().await.unwrap();
@@ -562,7 +571,7 @@ async fn dispatch_all_channels_once_without_network() {
             "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
         )
         .await;
-        let cipher = crypto::Cipher::new(&[1; 32]).unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap();
         let r=Registration::parse(&json!({"token":"ab".repeat(32),"activityToken":"ac".repeat(32),"platform":"ios","environment":"production","bundleId":"example","cliEnabled":true,"replyBotIds":[]}),"example").unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let now = now_ms() - 2000;
@@ -583,7 +592,7 @@ async fn dispatch_all_channels_once_without_network() {
             let p = PushRef {
                 channel,
                 version: Uuid::new_v4(),
-                digest: crypto::hash("test"),
+                digest: hash("test"),
                 event: "reply:1".into(),
                 expires_ms: now + 60000,
             };
@@ -806,7 +815,7 @@ async fn preflight_never_records_an_apns_failure() {
             projection: source,
             push: Some(Push {
                 topic: Some("example".into()),
-                cipher: crypto::Cipher::new(&[1; 32]).unwrap(),
+                cipher: WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap(),
                 directory: mock.clone(),
                 provider: mock.clone(),
             }),
@@ -839,7 +848,7 @@ async fn preflight_never_records_an_apns_failure() {
                     Channel::Apns
                 },
                 version,
-                digest: crypto::hash(if activity {
+                digest: hash(if activity {
                     r.activity.as_ref().unwrap()
                 } else {
                     &r.token
@@ -894,7 +903,7 @@ async fn preflight_never_records_an_apns_failure() {
             });
             instance.push = Some(Push {
                 topic: Some("example".into()),
-                cipher: crypto::Cipher::new(&[1; 32]).unwrap(),
+                cipher: WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap(),
                 directory: mock.clone(),
                 provider: mock.clone(),
             });

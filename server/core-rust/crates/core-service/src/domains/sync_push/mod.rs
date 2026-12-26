@@ -7,7 +7,10 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use core_domain::{CoreError, access::WorkspaceContext, domains::sync_push::*, ports::Call};
+use core_domain::{
+    CoreError, access::WorkspaceContext, domains::sync_push::*, legacy_crypto::WorkspaceCipher,
+    legacy_digest::hash, ports::Call,
+};
 use core_store::{Store, WriteTx, postgres::PgRead};
 use core_wire::{domains::sync_push::Query, public::LegacyResponse};
 pub use events::Streams;
@@ -23,7 +26,7 @@ pub struct Sync {
 }
 pub struct Push {
     pub topic: Option<String>,
-    pub cipher: crypto::Cipher,
+    pub cipher: WorkspaceCipher,
     pub directory: Arc<dyn Directory>,
     pub provider: Arc<dyn Notifications>,
 }
@@ -43,14 +46,21 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "sync.prune",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(15)),
+        schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.prune_sync().await?;
+                let more = tx.prune_sync().await?;
                 tx.commit().await?;
-                Ok(None)
+                Ok(Some(
+                    tokio::time::Instant::now()
+                        + if more {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(15)
+                        },
+                ))
             })
         },
     },
