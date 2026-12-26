@@ -418,6 +418,7 @@ impl<M> crate::postgres::PgTx<M> {
         lock: bool,
     ) -> Result<Vec<SelectionRow>> {
         let mut sql=String::from("SELECT m.id,CASE WHEN EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id)
+          OR EXISTS(SELECT FROM app.chat_hidden_messages h WHERE h.id=m.id)
           THEN '[已遗忘]' ELSE m.content END,m.role,m.created_ms,m.deleted_ms,coalesce(to_jsonb(b)->>'name','Agent')
           FROM app.message m JOIN app.bots b ON b.id=coalesce(m.sender_bot_id,m.bot_id)
           WHERE m.bot_id=$1 AND m.id=ANY($2) AND NOT EXISTS(SELECT FROM app.conversations WHERE id=m.conversation_id AND status='deleted')

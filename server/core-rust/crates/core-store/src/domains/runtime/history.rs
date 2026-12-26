@@ -6,6 +6,13 @@ impl PgRead {
         conversation: &str,
         through: i64,
     ) -> Result<Vec<SessionEvent>> {
+        if val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.conversations WHERE id=$1 AND status='deleted')",
+            conversation
+        ) {
+            return Err(CoreError::StaleFence);
+        }
         type Meta = (i64, String, Option<String>, i32, String, Value, i64);
         let meta:Vec<Meta>=rows!(self,"SELECT seq,event_id,parent_id,schema_version,kind,metadata,created_ms FROM app.session_event
            WHERE conversation_id=$1 AND seq<=$2 ORDER BY seq",conversation,through);

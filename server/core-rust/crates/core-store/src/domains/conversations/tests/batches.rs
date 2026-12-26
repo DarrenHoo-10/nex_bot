@@ -30,49 +30,274 @@ async fn forward_500_retains_sequence_and_provenance_over_batch_boundaries() {
     }).await;
 }
 
+async fn drain(store: &PgStore, c: &WorkspaceContext, f: &WriteFence) -> bool {
+    let mut tx = store.write(c, f).await.unwrap();
+    let moved = tx.drain_erasure().await.unwrap();
+    tx.commit().await.unwrap();
+    moved
+}
+
+async fn assert_unreadable(store: &PgStore, c: &WorkspaceContext, conv: &str, copy: &str) {
+    let mut r = store.read(c).await.unwrap();
+    assert_eq!(
+        r.search_chat("WITHDRAWN", None, &Local).await.unwrap()["results"],
+        json!([])
+    );
+    assert_eq!(
+        r.search_history("b", "WITHDRAWN", &Local).await.unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        r.search_history("b", "entry:old", &Local).await.unwrap(),
+        json!([])
+    );
+    assert!(r.transcript(conv).await.is_err());
+    assert!(r.topic_tasks("b", conv).await.is_err());
+    assert!(r.session_structure(conv, 1).await.is_err());
+    assert!(
+        r.export_messages(
+            Selection {
+                bot_id: Some("b".into()),
+                message_ids: vec![copy.into()],
+                ..Default::default()
+            },
+            &Local
+        )
+        .await
+        .is_err()
+    );
+    let messages = r
+        .chat_messages(
+            History {
+                bot: "b".into(),
+                ..Default::default()
+            },
+            &Local,
+        )
+        .await
+        .unwrap();
+    assert!(!messages.to_string().contains("WITHDRAWN"));
+}
+
 #[tokio::test]
-async fn topic_limit_fails_before_cancellation_then_bounded_deletion_finishes() {
+async fn topic_2000_hides_copies_before_purge_and_resumes_after_restart() {
     isolated(|db|async move{
         let (store,c,f)=setup(&db).await;
-        let sent=send(&store,&c,&f,submission("topic","start",Some("new"))).await.unwrap();
-        let conv=&sent.conversation_id;
-        db.seed(&store,&c,&f,&format!("INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id)
-            SELECT app.current_wid(),'m'||i,'personal','b','fixture',i,'assistant','message',
-            'body-'||i,'source:'||i,100,'{conv}' FROM generate_series(2,501) i;
-            UPDATE app.inbox SET next_seq=502 WHERE bot_id='b'")).await;
+        let first=send(&store,&c,&f,submission("topic","WITHDRAWN",Some("new"))).await.unwrap();
+        let conv=&first.conversation_id;
+        send(&store,&c,&f,submission("waiting","WITHDRAWN",Some(conv))).await.unwrap();
+        for start in (3..=2000).step_by(100) {
+            let end=(start+99).min(2000);
+            db.seed(&store,&c,&f,&format!("INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id)
+                SELECT app.current_wid(),'m'||i,'personal','b','fixture',i,'assistant','message',
+                'WITHDRAWN-'||i,'source:'||i,100,'{conv}' FROM generate_series({start},{end}) i;
+                UPDATE app.inbox SET next_seq={} WHERE bot_id='b'",end+1)).await;
+        }
+        db.seed(&store,&c,&f,&format!(r#"
+            INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+            SELECT wid,conversation_id,1,'old',event_id,1,'notice','{{"role":"user","content":[{{"type":"text","text":"WITHDRAWN"}}]}}',1
+            FROM app.session_event WHERE seq=0 AND conversation_id='{conv}';
+            UPDATE app.session_checkpoint SET branch_head='old',through=1 WHERE conversation_id='{conv}';
+            UPDATE app.session_branch SET head_id='old' WHERE conversation_id='{conv}';
+            INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,created_at)
+               VALUES(app.current_wid(),'legacy','{conv}','user','WITHDRAWN','legacy',1);
+        "#)).await;
         let mut tx=store.write(&c,&f).await.unwrap();
-        assert!(tx.delete_topic("b",conv,&Local).await.is_err());
-        let untouched:bool=sqlx::query_scalar("SELECT status='queued' FROM app.tasks").fetch_one(tx.connection()).await.unwrap();
-        assert!(untouched);
-        drop(tx);
-        let mut tx=store.write(&c,&f).await.unwrap();
-        tx.revoke_chat("b",&["m2".to_owned()],true,&Local).await.unwrap();
+        tx.message_action("forward",Selection{bot_id:Some("b".into()),target_bot_id:Some("b".into()),
+            message_ids:vec!["m2000".into()],client_id:"copy".into(),mode:"individual".into(),..Default::default()},&Local).await.unwrap();
         tx.commit().await.unwrap();
+        let copy:String=sqlx::query_scalar("SELECT copy FROM app.chat_copies").fetch_one(&db.admin).await.unwrap();
+        let started=Instant::now();
         let mut tx=store.write(&c,&f).await.unwrap();
         tx.delete_topic("b",conv,&Local).await.unwrap();
         tx.commit().await.unwrap();
-        let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.message WHERE content<>'[已遗忘]'")
-            .fetch_one(&db.admin).await.unwrap();
-        assert_eq!(count,0);
+        eprintln!("D07 2000 topic + forward, commit {:?}",started.elapsed());
+        assert!(started.elapsed()<std::time::Duration::from_secs(2));
+        let state:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)
+            AND EXISTS(SELECT FROM app.tasks WHERE status='cancelling')
+            AND NOT EXISTS(SELECT FROM app.agent_topic_inputs WHERE status='pending')
+            AND (SELECT privacy_epoch>0 FROM app.sync_head)
+            AND EXISTS(SELECT FROM app.message WHERE content LIKE 'WITHDRAWN%')").fetch_one(&db.admin).await.unwrap();
+        assert!(state);
+        assert_unreadable(&store,&c,conv,&copy).await;
+        for _ in 0..16{assert!(drain(&store,&c,&f).await);}
+        let left:i64=sqlx::query_scalar("SELECT count(*) FROM app.message WHERE content LIKE 'WITHDRAWN%'").fetch_one(&db.admin).await.unwrap();
+        assert!((1..2000).contains(&left));
+        assert_unreadable(&store,&c,conv,&copy).await;
+        // Abandon the next page before commit. A new fence must see its work.
+        let mut abandoned=store.write(&c,&f).await.unwrap();
+        assert!(abandoned.drain_erasure().await.unwrap());
+        drop(abandoned);
+        db.phase("RUST_ACTIVE").await;
+        let fresh=workspace(db.wid,1).0;
+        let reopened=db.fresh_store().await;
+        let new_f=fresh.claim(&reopened,&call()).await.unwrap();
+        assert_unreadable(&reopened,&fresh,conv,&copy).await;
+        let (page,(),asked)=tokio::join!(
+            drain(&reopened,&fresh,&new_f),
+            async{let mut tx=reopened.write(&fresh,&new_f).await.unwrap();
+                tx.delete_topic("b",conv,&Local).await.unwrap();
+                tx.commit().await.unwrap();},
+            send(&reopened,&fresh,&new_f,submission("fresh","NEW QUESTION",None)));
+        assert!(page);
+        let asked=asked.unwrap();
+        assert_ne!(asked.conversation_id,*conv);
+        let mut steps=0;
+        while drain(&reopened,&fresh,&new_f).await{steps+=1; assert!(steps<60);}
+        assert_unreadable(&reopened,&fresh,conv,&copy).await;
+        let done:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)
+            AND NOT EXISTS(SELECT FROM app.chat_erase_batch)
+            AND NOT EXISTS(SELECT FROM app.message WHERE content LIKE 'WITHDRAWN%')
+            AND NOT EXISTS(SELECT FROM app.transcript WHERE content LIKE 'WITHDRAWN%')
+            AND NOT EXISTS(SELECT FROM app.agent_topic_inputs WHERE content LIKE 'WITHDRAWN%')
+            AND NOT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%WITHDRAWN%')
+            AND EXISTS(SELECT FROM app.message WHERE content='NEW QUESTION')").fetch_one(&db.admin).await.unwrap();
+        assert!(done);
     }).await;
 }
 
 #[tokio::test]
-async fn a_large_copy_graph_cannot_be_partially_erased() {
+async fn single_deletion_with_large_copy_graph_and_concurrent_repeat() {
     isolated(|db|async move{
         let (store,c,f)=setup(&db).await;
-        let sent=send(&store,&c,&f,submission("topic","keep",Some("new"))).await.unwrap();
-        db.seed(&store,&c,&f,&format!("INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms)
-            SELECT app.current_wid(),'m'||i,'personal','b','fixture',i,'user','message',
-            'copy','source:'||i,100 FROM generate_series(2,1001) i;
-            UPDATE app.inbox SET next_seq=1002 WHERE bot_id='b';
-            INSERT INTO app.chat_copies(wid,original,copy)
-            SELECT app.current_wid(),'{}','m'||i FROM generate_series(2,1001) i",sent.message_id)).await;
+        let sent=send(&store,&c,&f,submission("topic","WITHDRAWN",Some("new"))).await.unwrap();
+        for start in (2..=1001).step_by(100){
+            db.seed(&store,&c,&f,&format!("INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms)
+                SELECT app.current_wid(),'m'||i,'personal','b','fixture',i,'user','message','WITHDRAWN','source:'||i,100
+                FROM generate_series({start},{end}) i;
+                UPDATE app.inbox SET next_seq={next} WHERE bot_id='b';
+                INSERT INTO app.chat_copies(wid,original,copy)
+                SELECT app.current_wid(),'{msg}','m'||i FROM generate_series({start},{end}) i",
+                end=start+99,next=start+100,msg=sent.message_id)).await;
+        }
+        let delete=||async{
+            let mut tx=store.write(&c,&f).await.unwrap();
+            tx.revoke_chat("b",std::slice::from_ref(&sent.message_id),true,&Local).await.unwrap();
+            tx.commit().await.unwrap()
+        };
+        delete().await;
+        let mut r=store.read(&c).await.unwrap();
+        assert_eq!(r.search_chat("WITHDRAWN",None,&Local).await.unwrap()["results"],json!([]));
+        assert!(r.export_messages(Selection{bot_id:Some("b".into()),message_ids:vec!["m999".into()],..Default::default()},&Local).await.is_err());
+        drop(r);
+        let (moved,_,new)=tokio::join!(drain(&store,&c,&f),delete(),send(&store,&c,&f,submission("again","fresh",Some(&sent.conversation_id))));
+        assert!(moved);
+        new.unwrap();
+        for _ in 0..20{if !drain(&store,&c,&f).await{break;}}
+        let state:(i64,i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE content='WITHDRAWN'),count(*) FILTER(WHERE content='fresh'),
+            (SELECT count(*) FROM app.message_deletion_jobs WHERE completed_at IS NOT NULL) FROM app.message")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(state,(0,1,1));
+    }).await;
+}
+
+fn assert_indexed_events(plan: &Value) {
+    if plan["Relation Name"] == "session_event"
+        && plan["Actual Loops"].as_f64().unwrap_or_default() > 0.0
+    {
+        assert_ne!(plan["Node Type"], "Seq Scan", "session_event was scanned");
+        let read = plan["Actual Rows"].as_f64().unwrap_or_default()
+            + plan["Rows Removed by Filter"].as_f64().unwrap_or_default();
+        assert!(read < 50.0, "unbounded session lookup {read}");
+    }
+    if let Some(children) = plan["Plans"].as_array() {
+        for child in children {
+            assert_indexed_events(child);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ten_thousand_events_withdraw_one_using_indexes() {
+    isolated(|db|async move{
+        let (store,c,f)=setup(&db).await;
+        let first=send(&store,&c,&f,submission("origin","SECRET",None)).await.unwrap();
+        let conv=&first.conversation_id;
+        let mid=&first.message_id;
+        for n in 0..100{
+            if n%5==0 {store.renew(&c,&f).await.unwrap();}
+            if n==10 || n==50 {
+                sqlx::query("ANALYZE app.session_event").execute(&db.admin).await.unwrap();
+            }
+            let start=n*100+1;
+            db.seed(&store,&c,&f,&format!(r#"
+              SET CONSTRAINTS ALL IMMEDIATE;
+              INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref)
+              SELECT app.current_wid(),'{conv}',i,'e'||i,
+                 CASE WHEN i=1 THEN (SELECT event_id FROM app.session_event WHERE conversation_id='{conv}' AND seq=0)
+                   ELSE 'e'||(i-1) END,1,'notice',
+                 jsonb_build_object('role','user','content',jsonb_build_array(jsonb_build_object('type','text','text',CASE WHEN i=1 THEN 'SECRET' ELSE 'KEEP' END))),10,
+                 CASE WHEN i=1 THEN 'message:{mid}' ELSE 'message:keep'||i END
+              FROM generate_series({start},{end}) i;
+              INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids)
+                SELECT app.current_wid(),'{conv}',i,'e'||i,'mock','{{}}' FROM generate_series({start},{end}) i;
+            "#,end=start+99)).await;
+        }
+        db.seed(&store,&c,&f,"UPDATE app.session_branch SET head_id='e10000'").await;
+        for table in ["session_event","session_checkpoint","chat_unowned","chat_provenance"]{
+            sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
+        }
+        let mut r=store.read(&c).await.unwrap();
+        let plan:Value=sqlx::query_scalar(concat!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ",include_str!("../withdrawal_targets.sql")))
+            .bind(std::slice::from_ref(conv)).bind(vec![mid.clone(),format!("message:{mid}")]).bind(vec![first.task_id.clone().unwrap()])
+            .fetch_one(r.connection()).await.unwrap();
+        let root=&plan[0]["Plan"];
+        let mut indexes=vec![];
+        collect_indexes(root,&mut indexes);
+        eprintln!("D07 10000 target rows={} indexes={indexes:?} ms={} hits={}",root["Actual Rows"],plan[0]["Execution Time"],root["Shared Hit Blocks"]);
+        assert_eq!(root["Actual Rows"],1);
+        drop(r);
+        store.renew(&c,&f).await.unwrap();
+        let started=Instant::now();
         let mut tx=store.write(&c,&f).await.unwrap();
-        assert!(tx.delete_topic("b",&sent.conversation_id,&Local).await.is_err());
-        let unchanged:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.message WHERE content='[已遗忘]')
-            AND NOT EXISTS(SELECT FROM app.message_deletion_jobs) AND (SELECT status='queued' FROM app.tasks)")
-            .fetch_one(tx.connection()).await.unwrap();
-        assert!(unchanged);
+        tx.revoke_chat("b",std::slice::from_ref(mid),true,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        eprintln!("D07 10000 single deletion through commit {:?}",started.elapsed());
+        assert!(started.elapsed()<std::time::Duration::from_secs(2));
+        let state:(i64,i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE kind='notice'),count(*) FILTER(WHERE kind='redaction'),
+            (SELECT count(*) FROM app.session_checkpoint WHERE privacy_epoch>0) FROM app.session_event")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(state,(9999,2,2));
+        assert!(indexes.iter().any(|i|matches!(*i,"chat_source_ref"|"session_origin")));
+        assert_indexed_events(root);
+    }).await;
+}
+
+#[tokio::test]
+async fn many_unowned_events_are_hidden_while_another_turn_is_accepted() {
+    isolated(|db|async move{
+        let (store,c,f)=setup(&db).await;
+        let first=send(&store,&c,&f,submission("origin","WITHDRAWN",None)).await.unwrap();
+        let conv=&first.conversation_id;
+        for n in 0..10{
+            if n%4==0 {store.renew(&c,&f).await.unwrap();}
+            let start=n*420+1;
+            db.seed(&store,&c,&f,&format!(r#"
+              INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+              SELECT app.current_wid(),'{conv}',i,'a'||i,
+                CASE WHEN i=1 THEN (SELECT event_id FROM app.session_event WHERE conversation_id='{conv}' AND seq=0)
+                     ELSE 'a'||(i-1) END,1,'assistant','{{"content":[{{"type":"text","text":"WITHDRAWN"}}]}}',10
+                FROM generate_series({start},{end}) i;
+            "#,end=start+419)).await;
+        }
+        db.seed(&store,&c,&f,"UPDATE app.session_branch SET head_id='a4200';
+             UPDATE app.session_checkpoint SET through=4200,branch_head='a4200';
+             UPDATE app.tasks SET status='succeeded',ended_at=created_at+1").await;
+        let mut tx=store.write(&c,&f).await.unwrap();
+        tx.revoke_chat("b",&[first.message_id],true,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read=store.read(&c).await.unwrap();
+        assert_eq!(read.search_history("b","entry:a4200",&Local).await.unwrap(),json!([]));
+        drop(read);
+        let new=send(&store,&c,&f,submission("fresh","new",None)).await.unwrap();
+        assert_eq!(new.conversation_id,*conv);
+        db.seed(&store,&c,&f,&format!(r#"INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+           SELECT wid,conversation_id,4202,'post',head_id,1,'assistant','{{"content":[{{"type":"text","text":"FRESH"}}]}}',20
+           FROM app.session_branch WHERE conversation_id='{conv}'"#)).await;
+        for _ in 0..75 {if !drain(&store,&c,&f).await{break;}}
+        let state:(i64,i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE payload::text LIKE '%WITHDRAWN%'),
+            count(*) FILTER(WHERE payload::text LIKE '%FRESH%'),(SELECT count(*) FROM app.chat_erase_batch) FROM app.session_event")
+           .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(state,(0,1,0));
     }).await;
 }

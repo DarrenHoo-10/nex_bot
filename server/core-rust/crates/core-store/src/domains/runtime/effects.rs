@@ -229,7 +229,8 @@ impl PgWrite {
         let record: Option<(String, String, String, String, String, i64)> = get!(
             self,
             "SELECT task_id,tool_name,arguments_json,argument_hash,target_id,version
-           FROM app.tool_calls WHERE id=$1 AND retention_stage=0 FOR UPDATE",
+           FROM app.tool_calls c WHERE id=$1 AND retention_stage=0
+           AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=c.task_id) FOR UPDATE",
             call
         );
         let (task, action, args, hash, target, version) = record.ok_or(CoreError::NotFound)?;

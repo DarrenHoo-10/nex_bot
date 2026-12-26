@@ -789,7 +789,11 @@ pub(crate) async fn import_sessions(
                      kind text,payload jsonb,source_ref text,created_ms bigint,work_tokens bigint,task text)),
                    saved AS (INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens)
                    SELECT app.current_wid(),conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens FROM data ORDER BY seq
-                   ON CONFLICT(wid,conversation_id,seq) DO NOTHING RETURNING event_id)
+                   ON CONFLICT(wid,conversation_id,seq) DO NOTHING RETURNING event_id),
+                   unowned AS (INSERT INTO app.chat_unowned
+                     SELECT app.current_wid(),conversation_id,event_id FROM data JOIN saved USING(event_id)
+                     WHERE task IS NULL AND (kind IN ('assistant','tool_request','tool_result')
+                       OR (kind='notice' AND (source_ref IS NULL OR source_ref NOT LIKE 'message:%'))))
                    INSERT INTO app.chat_provenance SELECT app.current_wid(),conversation_id,event_id,task FROM data JOIN saved USING(event_id) WHERE task IS NOT NULL")
                     .bind(json!(&records)).execute(&mut *tx).await?;
 

@@ -197,9 +197,9 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
                 .iter()
                 .map(|s| s.strip_prefix("message:").unwrap_or(s.as_str()))
                 .collect();
-            let data:Vec<(String,String,String,i64,bool,bool)>=rows!(tx,"SELECT id,content,to_char(to_timestamp(created_ms/1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),seq,
- coalesce(task_id=$1,false),EXISTS(SELECT FROM app.chat_copies WHERE copy=m.id) FROM app.message m
- WHERE bot_id=$2 AND conversation_id=$3 AND (id=ANY($4) OR (task_id=$1 AND role='user')) AND deleted_ms IS NULL AND id IS DISTINCT FROM $5
+            let data:Vec<(String,String,String,i64,bool,bool)>=rows!(tx,"SELECT id,content,to_char(to_timestamp(created_at/1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),seq,
+ coalesce(task_id=$1,false),EXISTS(SELECT FROM app.chat_copies WHERE copy=m.id) FROM app.chat_visible m
+ WHERE bot_id=$2 AND conversation_id=$3 AND (id=ANY($4) OR (task_id=$1 AND role='user')) AND m.content<>'[已遗忘]' AND id IS DISTINCT FROM $5
  AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id) ORDER BY seq",task,bot,conversation,&ids,exclude);
             if ids
                 .iter()

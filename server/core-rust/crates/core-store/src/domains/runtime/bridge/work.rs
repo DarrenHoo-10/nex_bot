@@ -7,6 +7,13 @@ async fn transcript<M: Send>(
     conversation: &str,
     task: Option<&str>,
 ) -> Result<jobs::Transcript> {
+    if val!(
+        tx,
+        "SELECT EXISTS(SELECT FROM app.conversations WHERE id=$1 AND status='deleted')",
+        conversation
+    ) {
+        return Err(CoreError::NotFound);
+    }
     let tasks=values(rows!(tx,"SELECT jsonb_build_object('id',id,'status',status,'objective',objective,'result_summary',result_summary,
         'created_at',created_at,'ended_at',ended_at,'version',version) FROM app.tasks t WHERE conversation_id=$1 AND ($2::text IS NULL OR t.id=$2)
         AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id) ORDER BY created_at,legacy_seq",conversation,task));
@@ -195,6 +202,7 @@ coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$1)
     ) -> Pending<'a, Option<(String, Value)>> {
         Box::pin(async move {
             let row:Option<(String,String)>=get!(tx,"SELECT conversation_id,content FROM app.transcript m WHERE id=$1 AND source_key LIKE 'visual:%'
+AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.id=m.conversation_id AND c.status='deleted')
 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id)",entry);
             row.map(|(conv, body)| {
                 Ok((
