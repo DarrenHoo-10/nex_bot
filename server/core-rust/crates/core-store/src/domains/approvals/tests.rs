@@ -417,7 +417,7 @@ async fn sparse_approval_history_retains_the_last_hundred_requests() {
         )
         .await
         .expect("config");
-        let body = key.encrypt(b"{}").expect("history");
+        let body = key.encrypt("{}").expect("history");
         // Interleaved gaps simulate deleted history or numbers consumed by other workspaces.
         sqlx::query(
             "INSERT INTO app.auto_approval_log(wid,source,request_id,created_at,body)

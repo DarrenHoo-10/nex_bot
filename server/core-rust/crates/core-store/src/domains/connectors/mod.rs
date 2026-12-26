@@ -60,11 +60,9 @@ fn secret(svc: &Services<'_>, row: &Value, now: i64) -> Result<Value> {
     };
     let plain = svc.key.decrypt(encrypted)?;
     if p == "mcp" {
-        return Ok(json!(
-            std::str::from_utf8(&plain).map_err(|_| CoreError::Internal)?
-        ));
+        return Ok(json!(plain.as_str()));
     }
-    credential(p, &plain, now)
+    credential(p, plain.as_bytes(), now)
 }
 impl PgWrite {
     async fn connector_lock(&mut self) -> Result<i64> {
@@ -253,7 +251,7 @@ impl PgWrite {
         }
         let token = optional(&v["token"], 4096)?;
         let encrypted = if !token.is_empty() {
-            Some(svc.key.encrypt(token.as_bytes())?)
+            Some(svc.key.encrypt(token)?)
         } else if v["clearToken"] == true || prev["url"] != url || prev["transport"] != transport {
             None
         } else {

@@ -104,7 +104,11 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|_| CoreError::Internal)?
             .as_secs() as i64;
-        let signature = net::signature(&key.decrypt(&job.key)?, seconds, job.raw.as_bytes());
+        let signature = net::signature(
+            key.decrypt(&job.key)?.as_bytes(),
+            seconds,
+            job.raw.as_bytes(),
+        );
         store.validate(&run.context, &run.fence).await?;
         timeout(
             Duration::from_secs(10),

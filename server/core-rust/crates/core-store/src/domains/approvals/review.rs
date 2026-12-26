@@ -27,7 +27,7 @@ impl<M: Send> PgTx<M> {
             .bind(self.context().wid()).fetch_optional(self.connection()).await.map_err(db_error)?
             .unwrap_or_else(||json!({"enabled":false,"version":0,"selection":null}));
         settings["script"] = if let Some(cipher) = settings["script"].as_str() {
-            json!(std::str::from_utf8(&key.decrypt(cipher)?).map_err(|_| CoreError::Internal)?)
+            json!(key.decrypt(cipher)?.as_str())
         } else {
             json!("")
         };
@@ -44,8 +44,8 @@ impl<M: Send> PgTx<M> {
         .map_err(db_error)?;
         rows.into_iter()
             .map(|(id, body)| {
-                let mut value: Value = serde_json::from_slice(&key.decrypt(&body)?)
-                    .map_err(|_| CoreError::Internal)?;
+                let mut value: Value =
+                    serde_json::from_str(&key.decrypt(&body)?).map_err(|_| CoreError::Internal)?;
                 if !value.is_object() {
                     return Err(CoreError::Internal);
                 }
@@ -71,7 +71,7 @@ impl<M: Send> PgTx<M> {
         .map_err(db_error)?;
         let Some(cipher) = row else { return Ok(None) };
         let v: Value =
-            serde_json::from_slice(&key.decrypt(&cipher)?).map_err(|_| CoreError::Internal)?;
+            serde_json::from_str(&key.decrypt(&cipher)?).map_err(|_| CoreError::Internal)?;
         Ok(v["reason"]
             .as_str()
             .filter(|_| v["decision"] == "ask")
@@ -120,7 +120,7 @@ impl PgWrite {
                 .map_err(db_error)?;
         } else {
             sqlx::query("INSERT INTO app.auto_approval_scripts VALUES($1,$2) ON CONFLICT(wid) DO UPDATE SET script=excluded.script")
-                .bind(wid).bind(auto.key.encrypt(script.as_bytes())?).execute(self.connection()).await.map_err(db_error)?;
+                .bind(wid).bind(auto.key.encrypt(script)?).execute(self.connection()).await.map_err(db_error)?;
         }
         sqlx::query("UPDATE app.approval_reviews SET deadline=0 WHERE wid=$1")
             .bind(wid)
@@ -154,7 +154,7 @@ impl PgWrite {
         let masks = self.vault_masks(key).await?;
         let body = json!({"decision":result.decision,"reason":result.reason,"source":r.source,"tool":excerpt(&r.tool,120,&masks),
             "summary":excerpt(&r.summary,360,&masks),"model":model,"version":version,"createdAt":start,"elapsedMs":now.saturating_sub(start).max(0)});
-        let cipher = key.encrypt(body.to_string().as_bytes())?;
+        let cipher = key.encrypt_json(&body)?;
         sqlx::query(
             "INSERT INTO app.auto_approval_log(wid,source,request_id,created_at,body)
             VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid,source,request_id) DO NOTHING",

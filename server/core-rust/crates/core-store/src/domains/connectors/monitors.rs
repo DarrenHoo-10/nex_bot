@@ -109,10 +109,7 @@ impl PgWrite {
                 } else {
                     None
                 };
-                let encrypted = secret
-                    .as_ref()
-                    .map(|s| svc.key.encrypt(s.as_bytes()))
-                    .transpose()?;
+                let encrypted = secret.as_ref().map(|s| svc.key.encrypt(s)).transpose()?;
                 sqlx::query("INSERT INTO app.personal_connector_monitors AS m(wid,id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,ignore_branches_json,delivery,interval_seconds,secret_enc,created_at)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(wid,id) DO UPDATE SET connector_id=$3,bot_id=$4,name=$5,repos_json=$6,ci_mode=$7,muted_repos_json=$8,ignore_branches_json=$9,delivery=$10,interval_seconds=$11,secret_enc=coalesce($12,m.secret_enc),version=m.version+1")
  .bind(wid).bind(&mid).bind(connector).bind(bot).bind(name).bind(json!(repos).to_string()).bind(ci).bind(json!(muted).to_string()).bind(json!(branches).to_string()).bind(mode).bind(interval).bind(encrypted).bind(now).execute(self.connection()).await.map_err(db_error)?;
@@ -253,7 +250,7 @@ impl PgWrite {
         }
         let row = self.monitor_row(mid).await?;
         let m = monitor::view(&row);
-        let p = match monitor::payload(h, &svc.key.decrypt(get(&row, "secret_enc")?)?) {
+        let p = match monitor::payload(h, svc.key.decrypt(get(&row, "secret_enc")?)?.as_bytes()) {
             Ok(p) => p,
             Err(reason) => return Ok(Err(reason)),
         };

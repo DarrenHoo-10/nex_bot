@@ -54,7 +54,7 @@ impl PgWrite {
         };
         sqlx::query("INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,state_hash,verifier,redirect,target,target_version,expires_at,status)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending')")
- .bind(wid).bind(&id).bind(&session.0).bind(session.1).bind(p).bind((!device).then_some(&hash)).bind(svc.key.encrypt(verifier.as_bytes())?).bind(&uri).bind(target).bind(version).bind(expires).execute(self.connection()).await.map_err(db_error)?;
+ .bind(wid).bind(&id).bind(&session.0).bind(session.1).bind(p).bind((!device).then_some(&hash)).bind(svc.key.encrypt(&verifier)?).bind(&uri).bind(target).bind(version).bind(expires).execute(self.connection()).await.map_err(db_error)?;
         if device {
             return self
                 .queue_connector(svc, Intent::oauth("device_begin", p, &id, &json!({})), now)
@@ -130,7 +130,7 @@ impl PgWrite {
         }
         if let Some(d) = v["device"].as_str() {
             let device: Value =
-                serde_json::from_slice(&svc.key.decrypt(d)?).map_err(|_| CoreError::Internal)?;
+                serde_json::from_str(&svc.key.decrypt(d)?).map_err(|_| CoreError::Internal)?;
             out["userCode"] = device["userCode"].clone();
             out["verificationUri"] = device["verificationUri"].clone()
         }
@@ -189,7 +189,7 @@ impl PgWrite {
             return Ok(None);
         }
         let verifier = svc.key.decrypt(get(&r, "verifier")?)?;
-        let args = json!({"code":code,"verifier":std::str::from_utf8(&verifier).map_err(|_|CoreError::Internal)?,"redirect":r["redirect"]});
+        let args = json!({"code":code,"verifier":verifier.as_str(),"redirect":r["redirect"]});
         self.queue_connector(svc, Intent::oauth("exchange", p, id, &args), now)
             .await
             .map(Some)
@@ -216,7 +216,7 @@ impl PgWrite {
         let devices:Vec<(String,String)>=sqlx::query_as("SELECT id,device FROM app.connector_oauth WHERE wid=$1 AND status='pending' AND device IS NOT NULL AND poll_after<=$2 FOR UPDATE").bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
         for (id, d) in devices {
             let device: Value =
-                serde_json::from_slice(&svc.key.decrypt(&d)?).map_err(|_| CoreError::Internal)?;
+                serde_json::from_str(&svc.key.decrypt(&d)?).map_err(|_| CoreError::Internal)?;
             sqlx::query("UPDATE app.connector_oauth SET status='exchanging',poll_after=NULL WHERE wid=$1 AND id=$2").bind(wid).bind(&id).execute(self.connection()).await.map_err(db_error)?;
             self.queue_connector(
                 svc,
@@ -249,7 +249,7 @@ impl PgWrite {
             let expires = num(&old, "expires_at")?.min(num(answer, "expiresAt")?);
             let interval = num(answer, "intervalMs")?;
             sqlx::query("UPDATE app.connector_oauth SET device=$3,interval_ms=$4,poll_after=$5,expires_at=$6,verifier=NULL WHERE wid=$1 AND id=$2")
- .bind(wid).bind(id).bind(svc.key.encrypt(answer.to_string().as_bytes())?).bind(interval).bind(now+interval).bind(expires).execute(self.connection()).await.map_err(db_error)?;
+ .bind(wid).bind(id).bind(svc.key.encrypt_json(answer)?).bind(interval).bind(now+interval).bind(expires).execute(self.connection()).await.map_err(db_error)?;
             self.notify_on_commit(TICK);
             return Ok(
                 json!({"id":id,"expiresAt":expires,"userCode":answer["userCode"],"verificationUri":answer["verificationUri"]}),
@@ -296,9 +296,7 @@ impl PgWrite {
                 )
                 .await;
         }
-        let credential = svc
-            .key
-            .encrypt(answer["credential"].to_string().as_bytes())?;
+        let credential = svc.key.encrypt_json(&answer["credential"])?;
         let n=sqlx::query("INSERT INTO app.personal_connectors AS c(wid,id,name,provider,account,url,transport,credential,tools_json,checked_at,created_at) VALUES($1,$2,$3,$4,$5,$6,'http',$7,$8,$9,$9)
  ON CONFLICT(wid,id) DO UPDATE SET credential=$7,account=$5,tools_json=$8,checked_at=$9,version=c.version+1,error=NULL WHERE c.version=$10 AND c.provider=$4")
  .bind(wid).bind(&cid).bind(if p=="gmail"{"Gmail"}else{"GitHub"}).bind(p).bind(account).bind(if p=="gmail"{GMAIL}else{GITHUB}).bind(credential).bind(tools(p)?.to_string()).bind(now).bind(old["target_version"].as_i64()).execute(self.connection()).await.map_err(db_error)?;
