@@ -657,6 +657,21 @@ async fn ambiguous_inbox_delivery_does_not_start_a_second_worker() {
     assert!(!tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
     let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.memory_changes WHERE action='memory.closed-unknown'").fetch_one(tx.connection()).await.unwrap();
     assert_eq!(count,1);
+    let paused=tx.memory_monitor("fixture","a").await.unwrap();
+    assert_eq!(paused["settings"]["paused"],true);
+    assert_eq!(paused["settings"]["next_attempt"],9_007_199_254_740_991i64);
+    let version=tx.memory_settings("fixture").await.unwrap()["version"].clone();
+    sqlx::query("INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,last_seq,created_at)
+        VALUES(app.current_wid(),'other-work','b','retain','{}','unchanged',1,0,0)").execute(tx.connection()).await.unwrap();
+    tx.save_memory_settings("fixture",&json!({"resumeBotId":"a"})).await.unwrap();
+    assert_eq!(tx.memory_settings("fixture").await.unwrap()["version"],version);
+    let active=tx.memory_monitor("fixture","a").await.unwrap();
+    assert_eq!(active["settings"]["paused"],false);
+    assert_eq!(active["settings"]["next_attempt"],0);
+    assert!(active["settings"]["last_error"].is_null());
+    assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+    let other:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE bot_id='b'").fetch_one(tx.connection()).await.unwrap();
+    assert_eq!(other,"other-work");
     tx.commit().await.unwrap();
  }).await;
 }
