@@ -113,7 +113,11 @@ impl PgWrite {
         }
         page.finish(self, full).await
     }
-    pub async fn cancel_connector_session(&mut self, port: &Port, session: &str) -> Result<()> {
+    pub async fn cancel_connector_session(
+        &mut self,
+        port: &dyn Runtime<PgWrite>,
+        session: &str,
+    ) -> Result<()> {
         if !matches!(self.context().principal(), Principal::Job(_))
             && owner(self.context())?.id != session
         {
@@ -148,7 +152,7 @@ impl PgWrite {
 impl PgRead {
     pub async fn connector_status(&mut self, svc: &Services<'_>, input: &Value) -> Result<Value> {
         let session = subject(self)?;
-        if !svc.port.session(self, &session.0, session.1).await? {
+        if !svc.port.check_session(self, &session.0, session.1).await? {
             return Err(CoreError::Unauthorized);
         }
         let id = text(&input["id"], 100)?;

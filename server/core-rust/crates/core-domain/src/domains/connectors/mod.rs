@@ -67,10 +67,11 @@ pub struct Delivery<'a> {
     pub task: bool,
 }
 pub trait SessionCheck<T>: Send + Sync {
-    fn session<'a>(&'a self, tx: &'a mut T, id: &'a str, version: i64) -> Pending<'a, bool>;
+    fn check_session<'a>(&'a self, tx: &'a mut T, id: &'a str, version: i64) -> Pending<'a, bool>;
 }
-/// Session revocation is checked in the same transaction as the protected read or write.
-pub trait Runtime<T, R>: SessionCheck<T> + SessionCheck<R> {
+/// Write-side port also used by identity when revoking a session.
+pub trait Runtime<T>: Send + Sync {
+    fn session<'a>(&'a self, tx: &'a mut T, id: &'a str, version: i64) -> Pending<'a, bool>;
     fn route<'a>(&'a self, tx: &'a mut T, change: RouteChange<'a>) -> Pending<'a, ()>;
     fn deliver<'a>(&'a self, tx: &'a mut T, event: Delivery<'a>) -> Pending<'a, Option<String>>;
     fn audit<'a>(&'a self, tx: &'a mut T, action: &'static str, id: &'a str) -> Pending<'a, ()>;

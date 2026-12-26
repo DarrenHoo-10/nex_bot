@@ -220,7 +220,7 @@ impl<M: Send> PgTx<M> {
 }
 impl<M: Send> PgTx<M>
 where
-    Port: SessionCheck<PgTx<M>>,
+    for<'a> Services<'a>: SessionCheck<PgTx<M>>,
 {
     pub(super) async fn valid_work(
         &mut self,
@@ -239,8 +239,7 @@ where
         }
         if let Some(session) = r["session_id"].as_str()
             && !svc
-                .port
-                .session(self, session, num(r, "session_version")?)
+                .check_session(self, session, num(r, "session_version")?)
                 .await?
         {
             return Ok(false);
@@ -250,7 +249,7 @@ where
  AND (target IS NULL OR EXISTS(SELECT FROM app.personal_connectors c WHERE c.wid=o.wid AND c.id=o.target AND c.version=o.target_version AND c.provider=o.provider))")
  .bind(wid).bind(target).bind(get(r,"provider")?).bind(now).bind(if op=="device_begin"{"pending"}else{"exchanging"}).fetch_optional(self.connection()).await.map_err(db_error)?;
             return match state {
-                Some((session, ver)) => svc.port.session(self, &session, ver).await,
+                Some((session, ver)) => svc.check_session(self, &session, ver).await,
                 None => Ok(false),
             };
         }

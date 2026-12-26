@@ -4,6 +4,7 @@ use core_domain::{
     access::{Grant, GrantVerifier, Session, SignedEnvelope, Verification, WorkspaceContext},
     ports::{Authorize, Call},
 };
+use core_store::postgres::PgWrite;
 use core_store::postgres::fixture::{Database, call, isolated};
 use core_wire::{
     internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
@@ -71,7 +72,7 @@ struct Mock {
     exchange: Option<Arc<Exchange>>,
 }
 impl<M: Send> SessionCheck<core_store::postgres::PgTx<M>> for Mock {
-    fn session<'a>(
+    fn check_session<'a>(
         &'a self,
         _: &'a mut core_store::postgres::PgTx<M>,
         id: &'a str,
@@ -80,7 +81,10 @@ impl<M: Send> SessionCheck<core_store::postgres::PgTx<M>> for Mock {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
 }
-impl Runtime<PgWrite, PgRead> for Mock {
+impl Runtime<PgWrite> for Mock {
+    fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
+        self.check_session(tx, id, version)
+    }
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
             match change {

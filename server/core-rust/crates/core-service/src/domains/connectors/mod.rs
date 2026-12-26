@@ -23,8 +23,8 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
-    domains::connectors::{HookAnswer, Services},
-    postgres::{Attempt, PgRead, PgWrite},
+    domains::connectors::{ConnectorPort, HookAnswer, Services},
+    postgres::Attempt,
 };
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ mod worker;
 pub use worker::JOBS;
 pub struct Connectors {
     pub config: Config,
-    pub port: Box<dyn Runtime<PgWrite, PgRead>>,
+    pub port: Box<dyn ConnectorPort>,
     pub transport: Box<dyn Transport>,
 }
 impl Connectors {

@@ -63,7 +63,7 @@ use core_domain::domains::connectors::provider;
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Mock(AtomicUsize);
 impl<M: Send> SessionCheck<crate::postgres::PgTx<M>> for Mock {
-    fn session<'a>(
+    fn check_session<'a>(
         &'a self,
         _: &'a mut crate::postgres::PgTx<M>,
         id: &'a str,
@@ -72,7 +72,10 @@ impl<M: Send> SessionCheck<crate::postgres::PgTx<M>> for Mock {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
 }
-impl Runtime<PgWrite, PgRead> for Mock {
+impl Runtime<PgWrite> for Mock {
+    fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
+        self.check_session(tx, id, version)
+    }
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
             match change {
@@ -175,7 +178,7 @@ fn config() -> Config {
         allow_private: false,
     }
 }
-const SEED: &str = "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()); INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active'); INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');";
+const SEED: &str = "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()); INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active'); INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','local-owner','active');";
 #[tokio::test]
 async fn oauth_consume_refresh_race_and_revocation() {
     async fn scenario(db: Database) {
@@ -1034,6 +1037,89 @@ async fn locked_oauth_expiry_does_not_hold_other_sessions() {
                 .await
                 .expect("expired");
         assert_eq!(count, 0);
+    }
+    isolated(scenario).await;
+}
+
+impl crate::domains::identity::ConnectorEvents for Mock {
+    fn deliver<'a>(&'a self, tx: &'a mut PgWrite, d: Delivery<'a>) -> Pending<'a, Option<String>> {
+        Runtime::deliver(self, tx, d)
+    }
+    fn audit<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        event: &'static str,
+        id: &'a str,
+    ) -> Pending<'a, ()> {
+        Runtime::audit(self, tx, event, id)
+    }
+    fn finance_test<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        version: i64,
+    ) -> Pending<'a, Value> {
+        Runtime::finance_test(self, tx, id, version)
+    }
+}
+
+#[tokio::test]
+async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+            INSERT INTO app.user_sessions VALUES(app.current_wid(),'owner','personal','local-owner','native-v1',9007199254740991,NULL,1)").await;
+        let link = crate::domains::identity::ConnectorLinks(Mock(AtomicUsize::new(0)));
+        let port: &Port = &link;
+        let mut read = store.read(&ctx).await.expect("read");
+        assert!(
+            port.check_session(&mut read, "owner", 1)
+                .await
+                .expect("valid")
+        );
+        assert!(
+            !port
+                .check_session(&mut read, "owner", 2)
+                .await
+                .expect("wrong version")
+        );
+        let mut write = store.write(&ctx, &f).await.expect("write");
+        write.lock_workflow().await.expect("lock");
+        assert!(port.session(&mut write, "owner", 1).await.expect("valid"));
+        let mut revoke = store.write(&ctx, &f).await.expect("revoke");
+        let update = "UPDATE app.user_sessions SET revoked_at=1 WHERE wid=$1 AND id='owner'";
+        assert_eq!(
+            sqlx::query(update)
+                .bind(db.wid)
+                .execute(revoke.connection())
+                .await
+                .map_err(db_error)
+                .err(),
+            Some(CoreError::Busy)
+        );
+        drop(revoke);
+        write.commit().await.expect("unlock");
+        let mut revoke = store.write(&ctx, &f).await.expect("revoke");
+        sqlx::query(update)
+            .bind(db.wid)
+            .execute(revoke.connection())
+            .await
+            .expect("snapshot does not lock");
+        revoke.commit().await.expect("revoked");
+        drop(read);
+        let mut read = store.read(&ctx).await.expect("new snapshot");
+        assert!(
+            !port
+                .check_session(&mut read, "owner", 1)
+                .await
+                .expect("revoked")
+        );
+        let mut write = store.write(&ctx, &f).await.expect("new write");
+        write.lock_workflow().await.expect("lock");
+        assert!(!port.session(&mut write, "owner", 1).await.expect("revoked"));
     }
     isolated(scenario).await;
 }

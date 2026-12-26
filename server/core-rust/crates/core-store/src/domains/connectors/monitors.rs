@@ -17,7 +17,7 @@ pub enum HookAnswer {
 impl PgRead {
     pub async fn connector_monitors(&mut self, svc: &Services<'_>) -> Result<Value> {
         let session = subject(self)?;
-        if !svc.port.session(self, &session.0, session.1).await? {
+        if !svc.port.check_session(self, &session.0, session.1).await? {
             return Err(CoreError::Unauthorized);
         }
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM
