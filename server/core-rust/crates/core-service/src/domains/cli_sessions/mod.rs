@@ -34,6 +34,8 @@ mod steering;
 mod stream;
 mod switch;
 mod tasks;
+mod teams;
+pub use teams::TeamHooks;
 mod terminal;
 mod timeline;
 use super::devices::Gateway;
@@ -130,6 +132,7 @@ struct Inner {
     dropped_frames: std::sync::atomic::AtomicU64,
     segment_ids: Mutex<segments::ShortIds>,
     queries: Mutex<queries::PendingReads>,
+    teams: OnceLock<Arc<dyn TeamHooks>>,
     assistance: OnceLock<Arc<dyn Assistance>>,
     drafts: Mutex<HashMap<String, i64>>,
     files: OnceLock<Files>,
@@ -204,6 +207,7 @@ impl Hub {
             dropped_frames: Default::default(),
             segment_ids: Mutex::default(),
             queries: Mutex::default(),
+            teams: OnceLock::new(),
             assistance: OnceLock::new(),
             drafts: Mutex::default(),
             files: OnceLock::new(),
@@ -626,7 +630,14 @@ impl Hub {
         {
             return self.team_steer(tx, key, body, call).await;
         }
-        let v = tx.cli_submit(key, &body, &self.0.cipher).await?;
+        let hooks = self.0.teams.get().filter(|_| human);
+        if hooks.is_some() {
+            tx.lock_workflow().await?;
+        }
+        let (v, created) = tx.cli_submit_once(key, &body, &self.0.cipher).await?;
+        if created && let Some(hooks) = hooks {
+            hooks.team_user_input(&mut tx, key).await?;
+        }
         if body["delivery"] == "steer" && v["status"] == "pending" && v["version"] == 1 {
             let (socket, via) = self.ready_steer(key)?;
             let active = self
@@ -878,7 +889,17 @@ pub const JOBS: &[jobs::Job] = &[
             Box::pin(async move {
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    let more = tx.cli_expire().await?;
+                    let h = run.state.service::<Hub>()?;
+                    if h.0.teams.get().is_some() {
+                        tx.lock_workflow().await?;
+                    }
+                    let expired = tx.cli_expire().await?;
+                    let more = expired.len() == 100;
+                    if let Some(hooks) = h.0.teams.get() {
+                        for (key, id) in expired {
+                            hooks.team_request_closed(&mut tx, &key, &id).await?;
+                        }
+                    }
                     tx.commit().await?;
                     if !more {
                         break;

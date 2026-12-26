@@ -529,3 +529,142 @@ async fn answered_triage_is_reserved_once_and_pushes_resolution_before_reply() {
     }
     isolated(run).await;
 }
+
+#[derive(Default)]
+struct TeamFixture(Mutex<Vec<Value>>);
+impl TeamHooks for TeamFixture {
+    fn authorize<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a Value,
+        _: &'a Value,
+        _: &'a Value,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn team_receipt_ready<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        op: &'a str,
+        id: &'a str,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(json!([op, id]));
+            Ok(true)
+        })
+    }
+    fn team_approval_held<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pending<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+    fn team_request_created<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        v: &'a Value,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(v.clone());
+            Ok(true)
+        })
+    }
+    fn team_request_closed<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        key: &'a str,
+        id: &'a str,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(json!([key, id]));
+            Ok(())
+        })
+    }
+    fn team_user_input<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+#[tokio::test]
+async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let job = &h.0.job;
+        let hooks = Arc::new(TeamFixture::default());
+        h.bind_teams(hooks.clone()).unwrap();
+        let key = "d:pi:test";
+        let now = now_ms();
+        let mut events = h.0.events.subscribe();
+        let request = json!({"type":"cli.request","ref":"pi:test","id":"card","tool":"Write","kind":"permission","summary":"test","expiresAt":1});
+        history(&h, socket, request.clone()).await;
+        history(&h, socket, request).await;
+        assert!(events.try_recv().is_err());
+        let held = hooks.0.lock().unwrap().clone();
+        assert_eq!(held.len(), 1);
+        assert!(held[0]["expiresAt"].as_i64().unwrap() >= now + 7200000);
+        assert!(
+            h.query(job, "requests", json!({"key":key}), &call())
+                .await
+                .unwrap()["requests"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let mut incoming = IncomingFrames::new(Round::default());
+        h.receive_frame(
+            "d",
+            socket,
+            &mut incoming,
+            &mut json!({"type":"cli.request.resolved","id":"card","by":"terminal"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hooks.0.lock().unwrap()[1], json!([key, "card"]));
+        let mut tx = h.write(job, &call()).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let req = Operation {
+            source: "team:start:test",
+            device: "d",
+            actor: "team",
+            op: "start",
+            socket,
+            args: &json!({"engine":"pi","cwd":"/tmp"}),
+            via: None,
+            timeout: 5000,
+        };
+        let Reservation::New(id) = tx.cli_reserve(&req, &h.0.cipher).await.unwrap() else {
+            panic!()
+        };
+        let action = json!({"op":"start","deviceId":"d","id":"start-test"});
+        tx.cli_bind_team_effect(&action, Some(&id), None, false)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut unknown =
+            json!({"type":"cli.reply","opId":id,"ok":false,"error":{"code":"unknown"}});
+        h.receive_frame("d", socket, &mut incoming, &mut unknown)
+            .await
+            .unwrap();
+        assert_eq!(hooks.0.lock().unwrap().len(), 2);
+        assert_eq!(
+            h.reconcile_team(job, &action).await.unwrap()["status"],
+            "unknown"
+        );
+        for _ in 0..2 {
+            let mut ok = json!({"type":"cli.reply","opId":id,"ok":true,"result":{"ref":"pi:test"}});
+            h.receive_frame("d", socket, &mut incoming, &mut ok)
+                .await
+                .unwrap();
+        }
+        let proof = h.reconcile_team(job, &action).await.unwrap();
+        assert_eq!(proof["sourceKey"], "start-test");
+        assert_eq!(proof["key"], key);
+        assert_eq!(
+            &hooks.0.lock().unwrap()[2..],
+            &[json!(["start", "start-test"])]
+        );
+    }
+    isolated(run).await;
+}

@@ -23,8 +23,9 @@ impl Hub {
         let family = Family::parse(kind);
         let reply = kind.replace(".call", ".result");
         let key = v["ref"].as_str().map(|r| format!("{d}:{r}"));
+        let team_call = kind == "cli.team.call";
         let stamp = key.as_ref().and_then(|k| self.nex_stamp(k, socket));
-        if kind == "cli.team.call"
+        if team_call
             && !self.links().is_ok_and(|links| {
                 links.get(d).is_some_and(|l| {
                     l.socket == socket
@@ -51,6 +52,16 @@ impl Hub {
             .unwrap_or_else(|_| (fallback(), None));
         let mut delivery = Delivery(cleanup);
         if !is_call || !self.current(d, socket) || self.0.store.revoked().is_cancelled() {
+            return;
+        }
+        if team_call
+            && let Some(k) = key.as_deref()
+            && (!self.links().is_ok_and(|links| {
+                links.get(d).is_some_and(|l| {
+                    l.ready && l.sessions.get(k).is_some_and(|s| s["state"] != "stopped")
+                })
+            }) || self.nex_stamp(k, socket) != stamp)
+        {
             return;
         }
         let mut original = response.is_object() && response["ok"].is_boolean();

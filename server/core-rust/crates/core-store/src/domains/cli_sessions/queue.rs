@@ -186,6 +186,14 @@ impl PgWrite {
         b: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<Value> {
+        self.cli_submit_once(key, b, cipher).await.map(|(v, _)| v)
+    }
+    pub async fn cli_submit_once(
+        &mut self,
+        key: &str,
+        b: &Value,
+        cipher: &WorkspaceCipher,
+    ) -> Result<(Value, bool)> {
         let value = text(b)?;
         if let Some(ranges) = b.get("pasteRanges") {
             paste_layout(value, ranges)?;
@@ -216,12 +224,12 @@ impl PgWrite {
         let digest = hash(&shape);
         if let Some(fp)=sqlx::query_scalar::<_,String>("SELECT fingerprint FROM app.cli_agent_send_requests WHERE wid=app.current_wid() AND request_id=$1").bind(req).fetch_optional(self.connection()).await.map_err(db_error)?{
  if fp!=shape&&fp!=digest{return Err(CoreError::Conflict)}
- return self.cli_send_receipt(key,req,client).await.map_err(|e|if e==CoreError::NotFound{CoreError::Conflict}else{e})
+ return self.cli_send_receipt(key,req,client).await.map(|v|(v,false)).map_err(|e|if e==CoreError::NotFound{CoreError::Conflict}else{e})
  }
         if let Some(prior)=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND client_message_id=$2 AND status<>'withdrawn'").bind(&wb).bind(client).fetch_optional(self.connection()).await.map_err(db_error)?{
  let stored:Value=cipher.decrypt_json(field(&prior,"body")?)?;
  if stored["claudeSettings"]!=b["claudeSettings"]||key.contains(":codex:")&&(stored["text"]!=b["text"]||prior["session_key"]!=key)||b["regenerate"]==true&&(stored["regenerate"]!=true||stored["text"]!=b["text"]||prior["revises_message_id"]!=b["revisesMessageId"]){return Err(CoreError::Conflict)}
- return self.cli_send_receipt(field(&prior,"session_key")?,field(&prior,"request_id")?,client).await
+ return self.cli_send_receipt(field(&prior,"session_key")?,field(&prior,"request_id")?,client).await.map(|v|(v,false))
  }
         let state: String = sqlx::query_scalar(
             "SELECT coalesce((SELECT state FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1),'stopped')",
@@ -288,7 +296,9 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
-        self.cli_send_receipt(key, req, client).await
+        self.cli_send_receipt(key, req, client)
+            .await
+            .map(|v| (v, true))
     }
     pub async fn cli_claim(
         &mut self,

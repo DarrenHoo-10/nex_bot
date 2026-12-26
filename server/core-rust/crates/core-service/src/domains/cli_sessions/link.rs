@@ -272,6 +272,10 @@ impl Hub {
                     return Ok(());
                 }
                 let mut tx = self.write(job, &self.call()).await?;
+                let team = self.0.teams.get().filter(|_| v["full"] == true);
+                if team.is_some() {
+                    tx.lock_workflow().await?;
+                }
                 tx.cli_connected(d, socket).await?;
                 let removes = tx.cli_directory(d, v).await?;
                 let accepted = tx.cli_visible_upserts(d, v).await?;
@@ -280,6 +284,16 @@ impl Hub {
                 } else {
                     vec![]
                 };
+                if let Some(hooks) = team {
+                    for (key, id) in &orphans {
+                        hooks.team_request_closed(&mut tx, key, id).await?;
+                    }
+                    for (key, id) in tx.cli_held_requests(d).await? {
+                        if !hooks.team_approval_held(&mut tx, &key, &id).await? {
+                            tx.cli_hold_request(&key, &id, false).await?;
+                        }
+                    }
+                }
                 tx.commit().await?;
                 if self.current(d, socket) {
                     for (key, id) in orphans {
@@ -362,13 +376,37 @@ impl Hub {
                 }
 
                 let mut tx = self.write(job, &self.call()).await?;
+                let team = self.0.teams.get();
+                if team.is_some() {
+                    tx.lock_workflow().await?;
+                }
                 tx.cli_connected(d, socket).await?;
                 let op = string(v, "opId")?;
+                let bound = if team.is_some() {
+                    tx.cli_late_team_effect(op).await?
+                } else {
+                    None
+                };
                 let before = tx.cli_op_status(op).await?;
                 let key = tx.cli_queue_key(op).await?;
                 let card = tx.cli_reply_card(d, op).await?;
                 let valid = tx.cli_reply(d, v, &self.0.cipher).await?;
                 let after = tx.cli_op_status(op).await?;
+                if let Some(hooks) = team
+                    && before != after
+                {
+                    if let Some((key, id)) = &card
+                        && after.as_deref() != Some("failed")
+                    {
+                        hooks.team_request_closed(&mut tx, key, id).await?;
+                    }
+                    if valid
+                        && matches!(after.as_deref(), Some("succeeded" | "failed"))
+                        && let Some((kind, source)) = bound
+                    {
+                        hooks.team_receipt_ready(&mut tx, &kind, &source).await?;
+                    }
+                }
                 tx.commit().await?;
                 round.reply(string(v, "opId")?, valid);
                 if let Some((key, id)) = card
@@ -458,11 +496,20 @@ impl Hub {
                     return Err(CoreError::Invalid);
                 }
                 let mut tx = self.write(job, &self.call()).await?;
+                let team = self.0.teams.get();
+                if team.is_some() {
+                    tx.lock_workflow().await?;
+                }
                 tx.cli_connected(d, socket).await?;
                 if let Some(key) = tx
                     .cli_resolve(string(v, "id")?, d, string(v, "by")?)
                     .await?
                 {
+                    if let Some(hooks) = team {
+                        hooks
+                            .team_request_closed(&mut tx, &key, string(v, "id")?)
+                            .await?;
+                    }
                     tx.commit().await?;
                     self.emit(
                         json!({"type":"request.resolved","key":key,"id":v["id"],"by":v["by"]}),
@@ -563,6 +610,45 @@ impl Hub {
             tx.commit().await?;
             return Ok(());
         }
+        if v["type"] == "cli.request" {
+            let created = tx.cli_event(key, v, &self.0.cipher, "", "").await?;
+            let mut held = false;
+            if let Some(expires) = created
+                && let Some(hooks) = self.0.teams.get()
+            {
+                let mut req = http::select(
+                    v,
+                    &[
+                        "id",
+                        "kind",
+                        "tool",
+                        "summary",
+                        "detail",
+                        "trust",
+                        "always",
+                        "sensitive",
+                    ],
+                );
+                req["key"] = json!(key);
+                req["expiresAt"] = json!(expires);
+                held = hooks.team_request_created(&mut tx, key, &req).await?;
+                if held {
+                    tx.cli_hold_request(key, string(v, "id")?, true).await?;
+                }
+            }
+            tx.commit().await?;
+            if created.is_some() && !held && self.current(d, socket) {
+                let requests = self
+                    .0
+                    .store
+                    .read(job)
+                    .await?
+                    .cli_requests(Some(key), &self.0.cipher)
+                    .await?;
+                self.emit(json!({"type":"requests","key":key,"requests":requests}));
+            }
+            return Ok(());
+        }
         let g = self.gateway()?;
         if v["type"] == "cli.turn"
             && (!self.current(d, socket) || !tx.cli_accept_end(key, v).await?)
@@ -576,16 +662,6 @@ impl Hub {
             tx.cli_plan_turn(key, v, &self.0.cipher).await?;
         }
         tx.commit().await?;
-        if v["type"] == "cli.request" {
-            let requests = self
-                .0
-                .store
-                .read(job)
-                .await?
-                .cli_requests(Some(key), &self.0.cipher)
-                .await?;
-            self.emit(json!({"type":"requests","key":key,"requests":requests}));
-        }
         Ok(())
     }
 }

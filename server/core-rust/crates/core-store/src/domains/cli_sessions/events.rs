@@ -7,14 +7,14 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         workspace: &str,
         owner: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<i64>> {
         let now = now_ms();
         match field(v, "type")? {
             "cli.request" => {
                 let id = field(v, "id")?;
                 session_key(key).ok_or(CoreError::Invalid)?;
                 if field(v, "tool")?.starts_with("nexbot:") {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if id.is_empty()
                     || id.len() > 128
@@ -22,10 +22,8 @@ impl PgWrite {
                 {
                     return Err(CoreError::Invalid);
                 }
-                let expires = counter(&v["expiresAt"])?.min(now + 7_200_000);
-                if expires <= now {
-                    return Ok(());
-                }
+                // A reconnect must neither inherit the device clock nor renew a hold.
+                let expires = now + 7_200_000;
                 let session=sqlx::query("SELECT key FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1 FOR UPDATE")
                   .bind(key).fetch_optional(self.connection()).await.map_err(db_error)?;
                 if session.is_none() {
@@ -35,7 +33,7 @@ impl PgWrite {
                    WHERE wid=app.current_wid() AND session_key=$1 AND status='pending' AND expires_at>$2 LIMIT 50) cards")
                    .bind(key).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
                 if count >= 50 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let mut extra = json!({});
                 for k in ["options", "questions", "detail", "always"] {
@@ -44,8 +42,9 @@ impl PgWrite {
                     }
                 }
 
-                sqlx::query("INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,'pending',$7,$8) ON CONFLICT DO NOTHING")
+                let created=sqlx::query("INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,'pending',$7,$8) ON CONFLICT DO NOTHING")
  .bind(id).bind(key).bind(field(v,"kind")?).bind(field(v,"tool")?).bind(cipher.encrypt_json(&json!({"summary":field(v,"summary")?}))?).bind(cipher.encrypt_json(&extra)?).bind(now).bind(expires).execute(self.connection()).await.map_err(db_error)?;
+                return Ok((created.rows_affected() == 1).then_some(expires));
             }
             "cli.turns" => {
                 let offset = now - counter(&v["deviceNow"])?;
@@ -98,12 +97,20 @@ impl PgWrite {
             }
             _ => return Err(CoreError::Invalid),
         }
+        Ok(None)
+    }
+    pub async fn cli_hold_request(&mut self, key: &str, id: &str, held: bool) -> Result<()> {
+        sqlx::query("UPDATE app.cli_agent_requests SET team_held=$3 WHERE wid=app.current_wid() AND session_key=$1 AND id=$2 AND status='pending' AND team_held<>$3 AND tool NOT LIKE 'nexbot:%'")
+            .bind(key).bind(id).bind(held).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
-    pub async fn cli_expire(&mut self) -> Result<bool> {
-        let rows=sqlx::query("UPDATE app.cli_agent_requests SET status='expired',decided_by='timeout' WHERE wid=app.current_wid() AND id IN(SELECT id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND status='pending' AND expires_at<=$1 ORDER BY expires_at,id LIMIT 100 FOR UPDATE SKIP LOCKED)")
- .bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-        Ok(rows.rows_affected() == 100)
+    pub async fn cli_held_requests(&mut self, device: &str) -> Result<Vec<(String, String)>> {
+        sqlx::query_as("SELECT session_key,id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND split_part(session_key,':',1)=$1 AND status='pending' AND team_held")
+          .bind(device).fetch_all(self.connection()).await.map_err(db_error)
+    }
+    pub async fn cli_expire(&mut self) -> Result<Vec<(String, String)>> {
+        sqlx::query_as("UPDATE app.cli_agent_requests SET status='expired',decided_by='timeout' WHERE wid=app.current_wid() AND id IN(SELECT id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND status='pending' AND expires_at<=$1 ORDER BY expires_at,id LIMIT 100 FOR UPDATE SKIP LOCKED) RETURNING session_key,id")
+ .bind(now_ms()).fetch_all(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_resolve(
         &mut self,
@@ -217,7 +224,7 @@ impl<M> PgTx<M> {
         key: Option<&str>,
         cipher: &WorkspaceCipher,
     ) -> Result<Vec<Value>> {
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM app.cli_agent_requests r WHERE wid=app.current_wid() AND status='pending' AND expires_at>$1 AND ($2::text IS NULL OR session_key=$2) ORDER BY created_at,id LIMIT 500").bind(now_ms()).bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM app.cli_agent_requests r WHERE wid=app.current_wid() AND status='pending' AND NOT team_held AND expires_at>$1 AND ($2::text IS NULL OR session_key=$2) ORDER BY created_at,id LIMIT 500").bind(now_ms()).bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
         rows.iter().map(|r|{
  let s:Value=cipher.decrypt_json(field(r,"summary_json")?)?;
  let mut view=json!({"id":r["id"],"key":r["session_key"],"kind":r["kind"],"tool":r["tool"],"summary":s["summary"],"createdAt":r["created_at"],"expiresAt":r["expires_at"]});

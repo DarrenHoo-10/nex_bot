@@ -7,7 +7,7 @@ impl<M> PgTx<M> {
         let now = now_ms();
         let mut v:Value=sqlx::query_scalar("WITH asked AS (
             SELECT DISTINCT session_key FROM app.cli_agent_requests
-            WHERE wid=app.current_wid() AND status='pending' AND expires_at>$3
+            WHERE wid=app.current_wid() AND status='pending' AND NOT team_held AND expires_at>$3
         ), active AS (
             SELECT key,state FROM app.cli_agent_sessions
             WHERE wid=app.current_wid() AND device_id=ANY($1) AND hidden=0 AND state IN ('running','waiting')

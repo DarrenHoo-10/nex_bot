@@ -433,3 +433,38 @@ async fn nex_confirmation_is_bound_to_one_session_and_denial_is_durable() {
     }
     isolated(run).await
 }
+
+#[tokio::test]
+async fn trusted_team_entry_requires_matching_device_and_both_generations() {
+    async fn run(db: Database) {
+        let (hub, _, device, socket) = prepare(&db).await;
+        let wrong = context(db.wid, Principal::Device("other".into())).await;
+        let own = hub.team_caller(&device, socket, KEY).unwrap();
+        assert_eq!(
+            hub.team_caller(&wrong, socket, KEY),
+            Err(CoreError::Forbidden)
+        );
+        let f = hub.0.job.claim(&hub.0.store, &call()).await.unwrap();
+        let operation = json!({"op":"start","id":"forged","deviceId":"d","args":{}});
+        assert_eq!(
+            hub.perform_device(&hub.0.job, &f, socket, &operation).await,
+            Err(CoreError::Forbidden)
+        );
+        assert_eq!(
+            hub.perform_device(&device, &f, Uuid::new_v4(), &operation)
+                .await,
+            Err(CoreError::Busy)
+        );
+        assert_eq!(
+            hub.perform_device(&device, &f, socket, &operation).await,
+            Err(CoreError::MissingService)
+        );
+        hub.links().unwrap().insert("d".into(), link(socket));
+        assert_ne!(hub.team_caller(&device, socket, KEY).unwrap(), own);
+        hub.links()
+            .unwrap()
+            .insert("d".into(), link(Uuid::new_v4()));
+        assert_eq!(hub.team_caller(&device, socket, KEY), Err(CoreError::Busy));
+    }
+    isolated(run).await;
+}

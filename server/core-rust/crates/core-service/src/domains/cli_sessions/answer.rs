@@ -3,7 +3,7 @@ use super::*;
 const DISCUSS: &str = "用户想先讨论，暂不执行，请等待用户的下一条消息。";
 const SKIP: &str = "用户跳过了本次提问，请按你的最佳判断继续。";
 
-fn native_answer(card: &Value, b: &Value) -> Result<(Value, Option<&'static str>)> {
+pub(super) fn native_answer(card: &Value, b: &Value) -> Result<(Value, Option<&'static str>)> {
     let id = string(b, "id")?;
     let decision = string(b, "decision")?;
     let question = card["kind"] == "question";

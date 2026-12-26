@@ -1134,9 +1134,16 @@ async fn card_limits_denial_retry_and_uncertain_answer() {
         }
         let rows = tx.cli_requests(Some(key), &c).await.unwrap();
         assert_eq!(rows.len(), 50);
-        assert!(rows.iter().all(|r| r["id"] != "q0"
-            && r["id"] != "q51"
-            && r["expiresAt"].as_i64().unwrap() <= now_ms() + 7200000));
+        assert!(rows.iter().any(|r| r["id"] == "q0"));
+        assert!(rows.iter().all(|r| r["id"] != "q51"
+            && r["expiresAt"].as_i64().unwrap() == r["createdAt"].as_i64().unwrap() + 7200000));
+        tx.cli_hold_request(key, "q0", true).await.unwrap();
+        assert_eq!(tx.cli_requests(Some(key), &c).await.unwrap().len(), 49);
+        assert_eq!(
+            tx.cli_held_requests("d").await.unwrap(),
+            vec![(key.into(), "q0".into())]
+        );
+        tx.cli_hold_request(key, "q0", false).await.unwrap();
         let a = json!({"decision":"allow","id":"q1"});
         let b = json!({"decision":"deny","id":"q1"});
         let mut req = Operation {
