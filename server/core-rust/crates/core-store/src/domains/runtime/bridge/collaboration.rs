@@ -261,7 +261,7 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
             let _ = origin(tx, task).await?;
             let row: Option<(String,)> = get!(
                 tx,
-                "SELECT content FROM app.transcript WHERE task_id=$1 AND role='assistant' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
+                "SELECT content FROM app.chat_visible_transcript WHERE task_id=$1 AND role='assistant' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
                 task
             );
             Ok(row

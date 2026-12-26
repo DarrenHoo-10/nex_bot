@@ -166,7 +166,7 @@ impl PgRead {
           'stream_progress',nullif(tr.stream_progress,''),'kept_bot_id',CASE WHEN m.source_key LIKE 'job-keep:%' THEN split_part(m.source_key,':',2) END,
           'a2a_direction',CASE WHEN a.id IS NOT NULL THEN substr(split_part(m.source_key,':',1),5) END,
           'a2a_peer_id',CASE WHEN m.bot_id=a.sender_bot_id THEN a.receiver_bot_id WHEN m.bot_id=a.receiver_bot_id THEN a.sender_bot_id END))
-          FROM app.message m LEFT JOIN app.transcript tr ON m.role<>'user' AND tr.task_id=m.task_id AND (tr.source_key=m.source_key OR m.source_key='legacy:'||tr.id)
+          FROM app.message m LEFT JOIN app.chat_visible_transcript tr ON m.role<>'user' AND tr.task_id=m.task_id AND (tr.source_key=m.source_key OR m.source_key='legacy:'||tr.id)
           LEFT JOIN app.a2a_messages a ON m.source_key LIKE 'a2a-%' AND a.id=split_part(m.source_key,':',2)
           WHERE m.id=ANY($1)",ids);
         for (id, extra) in extras {
@@ -240,7 +240,7 @@ impl PgRead {
         if !exists {
             return Err(error(404, "会话不存在"));
         }
-        let messages:Vec<(Value,)>=rows!(self,"SELECT to_jsonb(m)-'wid'-'legacy_seq' FROM app.transcript m
+        let messages:Vec<(Value,)>=rows!(self,"SELECT to_jsonb(m)-'wid'-'legacy_seq' FROM app.chat_visible_transcript m
          WHERE conversation_id=$1 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY created_at,legacy_seq",conversation);
         let streaming:Vec<(Value,)>=rows!(self,"SELECT jsonb_build_object('taskId',id,'text',stream_text) FROM app.tasks t JOIN app.chat_dispatch d ON d.task_id=t.id
          WHERE t.conversation_id=$1 AND t.status='running' AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id)",conversation);

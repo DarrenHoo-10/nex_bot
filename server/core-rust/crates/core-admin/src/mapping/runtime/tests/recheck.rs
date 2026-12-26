@@ -375,3 +375,35 @@ async fn withdrawing_unlinked_main_inbox_message_fences_legacy_handover_only_the
         assert!(fenced);
     }).await;
 }
+
+#[tokio::test]
+async fn imported_taskless_copies_are_linked_even_after_the_legacy_delete_job_finished() {
+    isolated(|db| async move {
+        import(&db,"UPDATE agent_messages SET source_key='feishu-report:import',deleted_at=90,task_id=NULL WHERE id='x';
+            UPDATE agent_messages SET source_key='legacy:a',task_id=NULL,conversation_id=NULL WHERE id='z';
+            UPDATE transcript SET source_key='feishu-report:import',stream_progress='PRIVATE-PROGRESS' WHERE id='z';",false).await;
+        db.phase("RUST_ACTIVE").await;
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()) ON CONFLICT DO NOTHING").await;
+        let before=store.read(&ctx).await.unwrap().transcript("c").await.unwrap();
+        assert_eq!(before["messages"].as_array().unwrap().len(),1);
+        assert!(!before.to_string().contains("PRIVATE-PROGRESS"));
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.revoke_chat("b",&["z".into()],true,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        for phase in 0..2 {
+            let value=store.read(&ctx).await.unwrap().transcript("c").await.unwrap();
+            assert_eq!(value["messages"],json!([]));
+            if phase==0 {
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                assert!(tx.drain_erasure().await.unwrap());
+                tx.commit().await.unwrap();
+            }
+        }
+        let clean:bool=sqlx::query_scalar("SELECT bool_and(content='[已遗忘]' AND stream_progress IS NULL)
+           AND NOT EXISTS(SELECT FROM app.chat_transcript_erase) FROM app.transcript").fetch_one(&db.admin).await.unwrap();
+        assert!(clean);
+    }).await;
+}

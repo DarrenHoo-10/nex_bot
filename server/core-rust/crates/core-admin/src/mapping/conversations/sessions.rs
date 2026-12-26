@@ -664,6 +664,10 @@ pub(crate) async fn import_sessions(
         .fetch_optional(&mut *tx)
         .await?;
         let Some((runtime, conv, seq, removed, private)) = next else {
+            // Keep the verified copy intact on resume. Imported tombstones
+            // fence their taskless copies before the first runtime read.
+            sqlx::query("INSERT INTO app.chat_transcript_erase SELECT * FROM app.chat_transcript_stale ON CONFLICT DO NOTHING")
+                .execute(&mut *tx).await?;
             // Rebuild mappings are not generic copies. Check explicitly
             // for leftover rows on replay before allowing the batch to seal.
             let (events,preparations,checkpoints,proofs):(i64,i64,i64,i64)=sqlx::query_as(
