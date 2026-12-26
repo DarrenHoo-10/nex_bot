@@ -47,7 +47,7 @@ impl Hub {
         self.deliver_media(&mut tx, d, &mut op.args).await?;
         let claimed = tx.cli_team_receipt(key, &req, &actor, c).await?;
         self.commit_dispatch(tx, op, socket, call).await?;
-        self.publish_queue(key).await?;
+        let _ = self.publish_queue(key).await;
         Ok(claimed)
     }
     fn idle_generation(&self, key: &str) -> Result<Option<Uuid>> {

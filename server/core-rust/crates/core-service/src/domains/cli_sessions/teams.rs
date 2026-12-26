@@ -222,10 +222,11 @@ impl Hub {
         }
         match kind {
             "withdraw" => {
+                let k = key.ok_or(CoreError::Invalid)?;
                 tx.cli_team_withdraw(a, c).await?;
                 recheck()?;
                 tx.commit().await?;
-                self.publish_queue(key.ok_or(CoreError::Invalid)?).await?;
+                let _ = self.publish_queue(k).await;
             }
             "publish-requests" => {
                 let k = key.ok_or(CoreError::Invalid)?;
@@ -402,7 +403,7 @@ impl Hub {
                 let timeout = dispatch.timeout;
                 self.commit_dispatch(tx, dispatch, target, &call).await?;
                 if let Some(k) = key {
-                    self.publish_queue(k).await?;
+                    let _ = self.publish_queue(k).await;
                 }
                 // Resolve the outcome from the durable binding, never the
                 // waiter's transport error or the current device directory.
