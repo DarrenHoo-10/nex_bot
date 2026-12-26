@@ -100,3 +100,6 @@ CREATE TRIGGER wecom_immutable_origin BEFORE UPDATE ON app.personal_wecom_task_o
 -- personal_wecom_messages(wid,task_id) -> tasks ON DELETE SET NULL (task_id).
 
 CREATE INDEX wecom_message_candidate ON app.message(wid,created_ms,legacy_seq) WHERE deleted_ms IS NULL AND role IN ('assistant','system');
+
+SELECT control.register_bot_table('app.personal_wecom_apps','清理','停止接收并解除绑定，随连接器一起删除');
+SELECT control.register_bot_table('app.personal_wecom_task_origins','清理','只清除回复地址，来源不可改写，随任务删除');

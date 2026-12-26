@@ -72,3 +72,5 @@ END $$;
 -- Integration FKs: stock_history_aliases(wid,bot_id) -> bots; (wid,conversation_id) -> conversations.
 -- stock_history_compactions(wid,conversation_id) -> conversations; stock_history_messages(wid,message_id) -> message.
 -- Binding retains connector_id after removal to reject reuse of the same delegation.
+
+SELECT control.register_bot_table('app.stock_history_aliases','清理','删除历史会话的对应关系');
