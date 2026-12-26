@@ -95,7 +95,15 @@ pub(super) fn public_text<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     let Some(filter) = FILTER.as_ref() else {
         return fallback;
     };
-    if let Some(index) = filter.matches(value).iter().next()
+    let mut units = 0;
+    let end = value
+        .char_indices()
+        .find_map(|(i, c)| {
+            units += c.len_utf16();
+            (units > 4096).then_some(i)
+        })
+        .unwrap_or(value.len());
+    if let Some(index) = filter.matches(&value[..end]).iter().next()
         && let Some((_, message)) = RULES.get(index)
     {
         return message;

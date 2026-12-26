@@ -181,6 +181,14 @@ pub fn prefix(s: &str, max: usize) -> String {
         })
         .collect()
 }
+pub fn memory_id(id: &str) -> Result<&str> {
+    let id = id.trim();
+    let id = id.strip_prefix("memory:").unwrap_or(id);
+    if id.is_empty() || id.encode_utf16().count() > 100 {
+        return Err(invalid("记忆编号无效"));
+    }
+    Ok(id)
+}
 pub fn path(s: &str) -> String {
     s.bytes()
         .map(|b| {
@@ -263,39 +271,15 @@ pub enum Lifecycle<'a> {
     Rename(&'a str, &'a str),
     Remove(&'a str),
 }
-pub enum Mail<'a> {
-    Unread {
-        after: i64,
-    },
-    Read {
-        after: i64,
-        limit: i64,
-    },
-    Publish {
-        role: &'a str,
-        source: &'a str,
-        content: &'a str,
-        sender: Option<&'a str>,
-        files: &'a [String],
-    },
-    Visible(&'a str),
-    Intervening(i64),
-    Return {
-        conversation: &'a str,
-        session: &'a str,
-        source: &'a str,
-        content: &'a str,
-        notice: bool,
-    },
-    Organize {
-        chat: &'a str,
-        limit: i64,
-        answer: Option<&'a Value>,
-    },
-    Start {
-        client: &'a str,
-        content: &'a str,
-    },
+mod mail;
+pub use mail::*;
+pub struct DeviceWakeInfo {
+    pub wakeable: bool,
+    pub wake_state: &'static str,
+    pub wake_error: Option<String>,
+    pub external_bot_id: String,
+    pub external_bot_platform: String,
+    pub external_bot_name: String,
 }
 pub struct File {
     pub name: String,
@@ -309,14 +293,19 @@ pub enum Response {
 }
 /// The routing key and object are separate from user input. No authorization field can be
 /// overridden by a JSON property. For I/O, return a committed receipt and wait outside SQL.
+/// Principal stays ExternalBot. D14 enforces attachment ownership, D15/D26
+/// exclude bot scope and non-workspace shelves. D25 uses DISPATCH_PERMISSIONS,
+/// bot:<id> audit attribution and the external assistant origin prefix.
 pub struct Resource<'a> {
     pub actor: &'a Bot,
     pub operation: Op,
     pub object: &'a str,
     pub sub: &'a str,
     pub input: &'a Value,
+    /// D23/D25 exclude these keys and hidden sessions BEFORE count and LIMIT 40.
+    pub excluded_sessions: &'a [String],
 }
-pub trait Runtime<T>: Send + Sync {
+pub trait Runtime<T>: Mail<T> {
     fn directory<'a>(&'a self, tx: &'a mut T, change: Directory<'a>) -> Pending<'a, ()>;
     fn lifecycle<'a>(
         &'a self,
@@ -329,7 +318,18 @@ pub trait Runtime<T>: Send + Sync {
         hashed: &'a str,
     ) -> Pending<'a, Option<(String, String)>>;
     fn device<'a>(&'a self, tx: &'a mut T, id: &'a str) -> Pending<'a, Option<Device>>;
-    fn mail<'a>(&'a self, tx: &'a mut T, bot: &'a str, op: Mail<'a>) -> Pending<'a, Value>;
+    /// D15 owns organization task visibility and completion receipts.
+    fn organize<'a>(
+        &'a self,
+        tx: &'a mut T,
+        bot: &'a str,
+        chat: &'a str,
+        limit: i64,
+        answer: Option<&'a Value>,
+    ) -> Pending<'a, Value>;
+    /// D23/D25 expand group session IDs through cli_team_workers and cli_agent_ops.
+    /// If expansion is unavailable, return an error rather than an empty list.
+    fn group_workers<'a>(&'a self, tx: &'a mut T, roots: &'a [String]) -> Pending<'a, Vec<String>>;
     fn resource<'a>(&'a self, tx: &'a mut T, r: Resource<'a>) -> Pending<'a, Response>;
     fn result<'a>(
         &'a self,

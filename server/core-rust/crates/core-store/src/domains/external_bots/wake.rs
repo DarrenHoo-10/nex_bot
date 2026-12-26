@@ -219,6 +219,7 @@ impl PgWrite {
         a: &Attempt,
     ) -> Result<Option<Dispatch>> {
         trusted(self.context())?;
+        self.lock_workflow().await?;
         if a.kind != WAKE || sha(a.key.as_str()) != a.payload_ref {
             return Err(CoreError::Forbidden);
         }
@@ -228,8 +229,18 @@ impl PgWrite {
             self.finish(a, Outcome::Failed).await?;
             return Ok(None);
         };
-        let (url, raw, key): (String, String, String) =
-            serde_json::from_str(&svc.key.decrypt(&envelope)?).map_err(|_| CoreError::Internal)?;
+        let decoded = svc.key.decrypt(&envelope).and_then(|raw| {
+            serde_json::from_str::<(String, String, String)>(&raw).map_err(|_| CoreError::Internal)
+        });
+        let Ok((url, raw, key)) = decoded else {
+            return self.fail_bad_envelope(a).await;
+        };
+        if serde_json::from_str::<Value>(&raw).ok().is_none_or(|v| {
+            !v.is_object()
+                || (kind == "hold" && (!v["deviceId"].is_string() || !v["leaseId"].is_string()))
+        }) {
+            return self.fail_bad_envelope(a).await;
+        }
         let job = Dispatch {
             url,
             raw,
@@ -246,11 +257,36 @@ impl PgWrite {
         {
             self.sending(a).await?;
             self.finish(a, Outcome::Failed).await?;
-            self.store_wake_result(&a.payload_ref, &json!({"stale":true}))
-                .await?;
+            self.stale_result(&job, a).await?;
             return Ok(None);
         }
         Ok(Some(job))
+    }
+    async fn fail_bad_envelope(&mut self, a: &Attempt) -> Result<Option<Dispatch>> {
+        self.sending(a).await?;
+        self.finish(a, Outcome::Failed).await?;
+        self.clear_unsent_hold(&a.payload_ref).await?;
+        self.store_wake_result(
+            &a.payload_ref,
+            &json!({"ok":false,"detail":FAILED,"error":{"status":400,"message":"请求失败"}}),
+        )
+        .await?;
+        Ok(None)
+    }
+    async fn clear_unsent_hold(&mut self, id: &str) -> Result<bool> {
+        let cancelled:Option<bool>=sqlx::query_scalar("UPDATE app.external_holds SET state=state||jsonb_build_object('pending',NULL,'unknown',false,'renewing',false)
+            WHERE wid=$1 AND state->>'receipt'=$2 RETURNING coalesce(state->>'release'='true',false)")
+            .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?;
+        Ok(cancelled == Some(true))
+    }
+    async fn stale_result(&mut self, job: &Dispatch, a: &Attempt) -> Result<()> {
+        let cancelled = job.kind == "hold" && self.clear_unsent_hold(&a.payload_ref).await?;
+        let value = if cancelled {
+            json!({"ok":false,"detail":"唤醒已取消","online":false})
+        } else {
+            json!({"stale":true})
+        };
+        self.store_wake_result(&a.payload_ref, &value).await
     }
     async fn valid_external_dispatch(
         &mut self,
@@ -279,9 +315,9 @@ impl PgWrite {
  JOIN app.group_messages m ON (m.wid,m.group_id,m.id)=(d.wid,d.group_id,d.message_id)
  JOIN app.native_groups g ON (g.wid,g.id)=(m.wid,m.group_id)
  JOIN app.group_members b ON (b.wid,b.bot_id,b.group_id)=(d.wid,d.bot_id,d.group_id)
- JOIN app.external_bot_group_cursors c ON (c.wid,c.bot_id,c.group_id)=(d.wid,d.bot_id,d.group_id)
+ LEFT JOIN app.external_bot_group_cursors c ON (c.wid,c.bot_id,c.group_id)=(d.wid,d.bot_id,d.group_id)
  JOIN app.group_roots r ON (r.wid,r.id)=(d.wid,d.root_id)
- WHERE o.kind='groups.external' AND o.wid=$1 AND d.group_id=$2 AND d.bot_id=$3 AND d.status='running' AND d.external_unread=1 AND g.archived=0 AND r.stopped=0 AND m.deleted_at IS NULL AND m.seq>c.joined_seq
+ WHERE o.kind='groups.external' AND o.wid=$1 AND d.group_id=$2 AND d.bot_id=$3 AND d.status='running' AND d.external_unread=1 AND g.archived=0 AND r.stopped=0 AND m.deleted_at IS NULL AND m.seq>coalesce(c.joined_seq,0)
  AND o.state='sent'").bind(self.context().wid()).bind(group).bind(&job.bot).fetch_all(self.connection()).await.map_err(db_error)?;
             for (key, delivery, attempt) in keys {
                 let live = EffectKey::new(
@@ -299,11 +335,7 @@ impl PgWrite {
             return Ok(false);
         }
         if let Some(message) = v["messageId"].as_str() {
-            return Ok(svc
-                .port
-                .mail(self, &job.bot, Mail::Visible(message))
-                .await?
-                .is_string());
+            return Ok(svc.port.visible(self, &job.bot, message).await?.is_some());
         }
         Ok(true)
     }
@@ -314,10 +346,7 @@ impl PgWrite {
         job: &Dispatch,
     ) -> Result<bool> {
         trusted(self.context())?;
-        // Fetch resolves vault references in this transaction after marking the attempt.
-        if job.kind == "fetch" {
-            self.lock_workflow().await?;
-        }
+        self.lock_workflow().await?;
         self.sending_for(
             a,
             Duration::from_secs(if job.kind == "fetch" { 40 } else { 15 }),
@@ -328,8 +357,7 @@ impl PgWrite {
             .await?
         {
             self.finish(a, Outcome::Failed).await?;
-            self.store_wake_result(&a.payload_ref, &json!({"stale":true}))
-                .await?;
+            self.stale_result(job, a).await?;
             return Ok(false);
         }
         Ok(true)
@@ -348,6 +376,7 @@ impl PgWrite {
         trusted(self.context())?;
         let now = self.external_now().await?;
         let wid = self.context().wid();
+        self.lock_workflow().await?;
         let ok = status.is_some_and(|s| (200..300).contains(&s));
         let permanent = matches!(status, Some(401 | 404 | 410));
         self.finish(

@@ -1,32 +1,39 @@
 use super::*;
-use core_domain::domains::groups::instruction;
+
 const UNREAD:&str="WITH unseen AS (
  SELECT g.id,g.name,m.seq FROM app.group_members gm JOIN app.native_groups g ON (g.wid,g.id)=(gm.wid,gm.group_id)
- JOIN app.external_bot_group_cursors c ON (c.wid,c.group_id,c.bot_id)=(gm.wid,gm.group_id,gm.bot_id)
+ LEFT JOIN app.external_bot_group_cursors c ON (c.wid,c.group_id,c.bot_id)=(gm.wid,gm.group_id,gm.bot_id)
  JOIN app.group_messages m ON (m.wid,m.group_id)=(g.wid,g.id)
  WHERE gm.wid=$1 AND gm.bot_id=$2 AND g.archived=0 AND m.deleted_at IS NULL
- AND m.seq>greatest(c.read_seq,c.joined_seq) AND m.sender_id IS DISTINCT FROM gm.bot_id
+ AND m.seq>greatest(coalesce(c.read_seq,0),coalesce(c.joined_seq,0)) AND m.sender_id IS DISTINCT FROM gm.bot_id
  UNION ALL
  SELECT g.id,g.name,m.seq FROM app.group_deliveries d JOIN app.group_messages m ON (d.wid,d.message_id,d.group_id)=(m.wid,m.id,m.group_id)
  JOIN app.native_groups g ON (g.wid,g.id)=(m.wid,m.group_id)
  JOIN app.group_members gm ON (gm.wid,gm.group_id,gm.bot_id)=(g.wid,g.id,d.bot_id)
- JOIN app.external_bot_group_cursors c ON (c.wid,c.group_id,c.bot_id)=(gm.wid,gm.group_id,gm.bot_id)
+ LEFT JOIN app.external_bot_group_cursors c ON (c.wid,c.group_id,c.bot_id)=(gm.wid,gm.group_id,gm.bot_id)
  WHERE d.wid=$1 AND d.bot_id=$2 AND d.status='running' AND d.external_unread=1 AND g.archived=0
- AND m.deleted_at IS NULL AND m.seq>c.joined_seq AND (m.seq<=c.read_seq OR m.sender_id=d.bot_id)
+ AND m.deleted_at IS NULL AND m.seq>coalesce(c.joined_seq,0) AND (m.seq<=coalesce(c.read_seq,0) OR m.sender_id=d.bot_id)
  ) SELECT id,name,count(*),max(seq) FROM unseen GROUP BY id,name ORDER BY id";
-impl PgWrite {
+impl<M: Send> PgTx<M> {
     /// D13 uses this boundary even when its local marker predates the imported membership.
     pub async fn external_joined(&mut self, group: &str, bot: &str) -> Result<i64> {
-        sqlx::query_scalar("SELECT joined_seq FROM app.external_bot_group_cursors WHERE wid=$1 AND group_id=$2 AND bot_id=$3")
+        sqlx::query_scalar("SELECT coalesce(c.joined_seq,0) FROM app.group_members m LEFT JOIN app.external_bot_group_cursors c USING(wid,group_id,bot_id) WHERE m.wid=$1 AND m.group_id=$2 AND m.bot_id=$3")
  .bind(self.context().wid()).bind(group).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Forbidden)
     }
+}
+impl PgWrite {
     pub async fn external_membership(
         &mut self,
         group: &str,
         bot: &str,
         joined: Option<i64>,
     ) -> Result<()> {
-        // The membership triggers install and remove both cursor columns, including for direct DML.
+        self.lock_workflow().await?;
+        if joined.is_none() {
+            sqlx::query("DELETE FROM app.external_bot_group_cursors WHERE wid=$1 AND group_id=$2 AND bot_id=$3")
+                .bind(self.context().wid()).bind(group).bind(bot).execute(self.connection()).await.map_err(db_error)?;
+            return Ok(());
+        }
         let cursor:Option<i64>=sqlx::query_scalar("SELECT joined_seq FROM app.external_bot_group_cursors WHERE wid=$1 AND group_id=$2 AND bot_id=$3")
  .bind(self.context().wid()).bind(group).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
         if cursor != joined {
@@ -49,19 +56,36 @@ impl PgWrite {
         row: &Value,
         signal: bool,
     ) -> Result<Value> {
+        self.inbox_view(svc.port, row, signal).await
+    }
+}
+impl PgRead {
+    pub async fn external_signal_read(
+        &mut self,
+        port: &dyn MailReader<Self>,
+        hash: &str,
+    ) -> Result<Value> {
+        let Principal::ExternalBot(id) = self.context().principal() else {
+            return Err(CoreError::Forbidden);
+        };
+        let row:Value=sqlx::query_scalar("SELECT jsonb_build_object('bot_id',e.bot_id,'inbox_read_seq',e.inbox_read_seq)
+            FROM app.external_bots e JOIN app.bots b ON (e.wid,e.bot_id)=(b.wid,b.id)
+            WHERE e.wid=$1 AND e.bot_id=$2 AND e.signal_key_hash=$3 AND b.status='active' AND b.owner_user_id='local-owner'")
+            .bind(self.context().wid()).bind(id.clone()).bind(hash).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(401,"信号密钥已失效"))?;
+        self.inbox_view(port, &row, true).await
+    }
+}
+impl<M: Send> PgTx<M> {
+    async fn inbox_view(
+        &mut self,
+        port: &dyn MailReader<Self>,
+        row: &Value,
+        signal: bool,
+    ) -> Result<Value> {
         let bot = get(row, "bot_id")?;
-        let dm = svc
-            .port
-            .mail(
-                self,
-                bot,
-                Mail::Unread {
-                    after: num(row, "inbox_read_seq")?,
-                },
-            )
-            .await?;
-        let mut total = num(&dm, "count")?;
-        let dm_seq = num(&dm, "seq")?;
+        let dm = port.unread(self, bot, num(row, "inbox_read_seq")?).await?;
+        let mut total = dm.count;
+        let dm_seq = dm.seq;
         let mut group_seq = 0;
         let mut chats = vec![];
         if total > 0 {
@@ -81,9 +105,10 @@ impl PgWrite {
             )
         }
         let mut task = String::new();
-        if let Some(t) = dm["task"].as_str().and_then(|s| s.strip_prefix("task:")) {
+        let task_chat = port.organization_task(self, bot).await?;
+        if let Some(t) = task_chat.as_deref().and_then(|s| s.strip_prefix("task:")) {
             task = format!(":{t}");
-            chats.push(json!({"chatId":dm["task"],"kind":"task","name":"后台整理任务","unread":1}))
+            chats.push(json!({"chatId":task_chat,"kind":"task","name":"后台整理任务","unread":1}))
         }
         if signal {
             let wake = !chats.is_empty();
@@ -93,85 +118,13 @@ impl PgWrite {
         }
         Ok(json!({"botId":bot,"you":row["bot_name"],"idle":chats.is_empty(),"chats":chats}))
     }
+}
+impl PgWrite {
     async fn external_boundary(&mut self, bot: &str, group: &str) -> Result<(i64, i64)> {
-        sqlx::query_as("SELECT c.read_seq,c.joined_seq FROM app.external_bot_group_cursors c
- JOIN app.group_members m USING(wid,bot_id,group_id) JOIN app.native_groups g ON (g.wid,g.id)=(m.wid,m.group_id)
- WHERE c.wid=$1 AND c.bot_id=$2 AND c.group_id=$3 AND g.archived=0 FOR UPDATE OF c FOR SHARE OF g,m")
+        sqlx::query_as("SELECT coalesce(c.read_seq,0),coalesce(c.joined_seq,0) FROM app.group_members m
+            JOIN app.native_groups g ON (g.wid,g.id)=(m.wid,m.group_id) LEFT JOIN app.external_bot_group_cursors c ON (c.wid,c.group_id,c.bot_id)=(m.wid,m.group_id,m.bot_id)
+            WHERE m.wid=$1 AND m.bot_id=$2 AND m.group_id=$3 AND g.archived=0 FOR SHARE OF g,m")
  .bind(self.context().wid()).bind(bot).bind(group).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(403,"无权访问此群聊"))
-    }
-    async fn external_material(&mut self, row: &Value, joined: i64, bot: &str) -> Result<String> {
-        let wid = self.context().wid();
-        let group = get(row, "group_id")?;
-        let content = get(row, "content")?;
-        let Some(stage) = row["stage"].as_str() else {
-            return Ok(content.into());
-        };
-        if stage == "fallback" {
-            return Ok(format!("{}\n{content}", get(row, "note")?));
-        }
-        let mut lines = vec![];
-        let discussion = row["route"] == "discuss";
-        if discussion {
-            lines.extend([
-                instruction(stage).to_string(),
-                "只讨论，不动手。只回一条纯文字，不带 mentions 或附件。".into(),
-                content.to_owned(),
-            ]);
-        }
-        let mut question = get(row, "id")?.to_owned();
-        if let Some(q) = row["quote_id"].as_str() {
-            let quoted:Option<(String,Option<String>,Option<String>)>=sqlx::query_as("SELECT m.content,d.message_id,g.lead_bot_id FROM app.group_messages m
- JOIN app.native_groups g ON (g.wid,g.id)=(m.wid,m.group_id)
- LEFT JOIN app.group_deliveries d ON d.wid=m.wid AND d.group_id=m.group_id AND d.task_id=m.source_task AND d.stage='summary'
- AND EXISTS (SELECT FROM app.group_messages a WHERE a.wid=d.wid AND a.group_id=d.group_id AND a.id=d.message_id AND a.route='discuss' AND a.seq>$4 AND a.deleted_at IS NULL)
- WHERE m.wid=$1 AND m.group_id=$2 AND m.id=$3 AND m.seq>$4 AND m.deleted_at IS NULL")
- .bind(wid).bind(group).bind(q).bind(joined).fetch_optional(self.connection()).await.map_err(db_error)?;
-            if let Some((body, source, lead)) = quoted {
-                if discussion && stage == "opinion" {
-                    lines.push(format!("引用：{body}"))
-                } else if let Some(src) = source {
-                    if !discussion && stage != "return" {
-                        let relay = lead.filter(|s| s != bot).map_or(String::new(), |s| {
-                            format!("\n需要写代码时请用 mentions 转交负责 Bot（{s}）。")
-                        });
-                        return Ok(format!("{content}{relay}\n\n引用收尾：{body}"));
-                    }
-                    if stage == "respond" {
-                        question = src;
-                        lines.push(format!("引用收尾：{body}"))
-                    }
-                }
-            }
-        }
-        if stage == "return" || stage == "summary" || stage == "respond" {
-            let answers:Vec<(String,Option<String>,Option<String>,String)>=sqlx::query_as("SELECT coalesce(to_jsonb(b)->>'name',d.bot_id),m.id,left(m.content,1800),d.status FROM app.group_deliveries d
- JOIN app.bots b ON (b.wid,b.id)=(d.wid,d.bot_id) LEFT JOIN app.group_messages m ON m.wid=d.wid AND m.group_id=d.group_id AND m.source_task=d.task_id AND m.seq>$4 AND m.deleted_at IS NULL
- WHERE d.wid=$1 AND d.group_id=$2 AND d.message_id=$3 AND (($5 AND d.stage='handoff') OR (NOT $5 AND d.stage IN ('opinion','respond'))) ORDER BY d.legacy_seq,m.seq")
- .bind(wid).bind(group).bind(question).bind(joined).bind(stage=="return").fetch_all(self.connection()).await.map_err(db_error)?;
-            let n = 12000 / answers.len().max(1);
-            if stage == "return" {
-                lines.push(
-                    "被点名的成员已结束本轮回复。以下是资料，请结合用户目标继续或收尾。".into(),
-                )
-            }
-            for (name, id, text, status) in answers {
-                let a = match (id, text) {
-                    (Some(i), Some(t)) => format!("[{i}] {}", prefix(&t, n)),
-                    _ if status == "stopped" => "已停止".into(),
-                    _ => "无回复".into(),
-                };
-                lines.push(format!("{name} · {a}"))
-            }
-            if stage == "return" {
-                lines.push(content.into());
-                return Ok(lines.join("\n"));
-            }
-        }
-        Ok(if discussion {
-            lines.join("\n\n")
-        } else {
-            content.into()
-        })
     }
     pub(super) async fn external_read(
         &mut self,
@@ -184,60 +137,39 @@ impl PgWrite {
         let wid = self.context().wid();
         let limit = limit.clamp(1, 100);
         if chat.starts_with("task:") {
-            return svc
-                .port
-                .mail(
-                    self,
-                    bot,
-                    Mail::Organize {
-                        chat,
-                        limit,
-                        answer: None,
-                    },
-                )
-                .await;
+            return svc.port.organize(self, bot, chat, limit, None).await;
         }
         let mut messages = vec![];
         let mut view = json!({"chatId":chat,"kind":"dm"});
         if chat == "dm" {
             let prev = num(row, "inbox_read_seq")?;
-            let rows = svc
-                .port
-                .mail(
-                    self,
-                    bot,
-                    Mail::Read {
-                        after: prev,
-                        limit: limit + 1,
-                    },
-                )
-                .await?;
-            let rows = rows.as_array().ok_or(CoreError::Internal)?;
+            let rows = svc.port.read(self, bot, prev, limit + 1).await?;
             view["hasMore"] = json!(rows.len() > limit as usize);
             let mut high = prev;
             for m in rows.iter().take(limit as usize) {
-                let role = get(m, "role")?;
-                let seq = num(m, "seq")?;
-                if m["bot_id"] != bot || !m["topic"].is_null() || seq <= high {
+                let seq = m.seq;
+                if m.bot_id != bot || m.topic.is_some() || seq <= high {
                     return Err(CoreError::Forbidden);
                 }
-                let author = match role {
-                    "assistant" => json!({"role":"assistant","name":row["bot_name"],"you":true}),
-                    "system"
-                        if m["source_key"].as_str().is_some_and(|s| {
+                let author = match m.role {
+                    DmRole::Assistant => {
+                        json!({"role":"assistant","name":row["bot_name"],"you":true})
+                    }
+                    DmRole::System
+                        if m.source_key.as_deref().is_some_and(|s| {
                             s.starts_with("secret-submit:") || s.starts_with("secret-dismiss:")
                         }) =>
                     {
                         json!({"role":"system","human":false})
                     }
-                    "user" if m["sender_bot_id"].is_string() => {
-                        json!({"role":"assistant","id":m["sender_bot_id"],"human":false})
+                    DmRole::User if m.sender_bot_id.is_some() => {
+                        json!({"role":"assistant","id":m.sender_bot_id,"human":false})
                     }
-                    "user" => json!({"role":"owner","human":true,"yourOwner":true}),
+                    DmRole::User => json!({"role":"owner","human":true,"yourOwner":true}),
                     _ => return Err(CoreError::Forbidden),
                 };
-                let mut v = json!({"messageId":m["id"],"seq":seq,"text":m["content"],"createdAt":m["created_at"],"new":role!="assistant","author":author});
-                attach(&mut v, &m["files"], None)?;
+                let mut v = json!({"messageId":m.id,"seq":seq,"text":m.content,"createdAt":m.created_at,"new":!matches!(m.role,DmRole::Assistant),"author":author});
+                attach(&mut v, &json!(m.files), None)?;
                 messages.push(v);
                 high = seq
             }
@@ -262,7 +194,12 @@ impl PgWrite {
                 } else {
                     json!({"name":m["author"],"id":m["sender_id"],"human":false,"you":m["sender_id"]==bot})
                 };
-                let content = self.external_material(m, joined, bot).await?;
+                let content = if let Some(stage) = m["stage"].as_str() {
+                    self.group_inbox_material(&svc.group()?, m, bot, joined, stage)
+                        .await?
+                } else {
+                    get(m, "content")?.to_owned()
+                };
                 let mentions: Value =
                     serde_json::from_str(get(m, "mentions")?).map_err(|_| CoreError::Internal)?;
                 let mut v = json!({"seq":m["seq"],"createdAt":m["created_at"],"new":m["delivery"].is_string()||m["sender_id"]!=bot,"text":content,"mentions":mentions,"deliveryId":m["delivery"],"author":author});
@@ -274,7 +211,7 @@ impl PgWrite {
                 high = high.max(num(m, "seq")?)
             }
             if high > prev {
-                sqlx::query("UPDATE app.external_bot_group_cursors SET read_seq=greatest(read_seq,$4) WHERE wid=$1 AND bot_id=$2 AND group_id=$3").bind(wid).bind(bot).bind(group).bind(high).execute(self.connection()).await.map_err(db_error)?;
+                sqlx::query("INSERT INTO app.external_bot_group_cursors AS c(wid,bot_id,group_id,read_seq,joined_seq) VALUES($1,$2,$3,$4,0) ON CONFLICT(wid,bot_id,group_id) DO UPDATE SET read_seq=greatest(c.read_seq,c.joined_seq,excluded.read_seq)").bind(wid).bind(bot).bind(group).bind(high).execute(self.connection()).await.map_err(db_error)?;
             }
         }
         view["messages"] = json!(messages);
@@ -290,14 +227,12 @@ impl PgWrite {
         if chat.starts_with("task:") {
             return svc
                 .port
-                .mail(
+                .organize(
                     self,
                     &bot.id,
-                    Mail::Organize {
-                        chat,
-                        limit: 0,
-                        answer: Some(v.get("text").filter(|t| !t.is_null()).unwrap_or(v)),
-                    },
+                    chat,
+                    0,
+                    Some(v.get("text").filter(|t| !t.is_null()).unwrap_or(v)),
                 )
                 .await;
         }
@@ -315,27 +250,51 @@ impl PgWrite {
         };
         if chat == "dm" {
             let source = format!("ext-bot-reply:{}:{key}", bot.id);
+            if let Some(prior) = svc.port.published(self, &bot.id, &source).await? {
+                return Ok(
+                    json!({"ok":true,"chatId":chat,"messageId":prior.message_id,"seq":prior.seq,"duplicate":true}),
+                );
+            }
+            let session = format!("ext-bot:{}", bot.id);
+            let mut body = content.to_owned();
+            for file in &files {
+                let name = svc
+                    .port
+                    .attachment_name(self, &bot.id, &session, file)
+                    .await?
+                    .ok_or_else(|| invalid("附件不可用或已绑定，请重新上传"))?;
+                let path = format!("/api/attachments/{file}");
+                if !content.contains(&path) {
+                    if !body.is_empty() {
+                        body.push_str("\n\n")
+                    }
+                    body.push_str(&format!(
+                        "[{}]({path})",
+                        name.replace(['[', ']', '\\'], "_")
+                    ));
+                }
+            }
             let m = svc
                 .port
-                .mail(
+                .publish(
                     self,
                     &bot.id,
-                    Mail::Publish {
-                        role: "assistant",
+                    Publish {
+                        role: DmRole::Assistant,
                         source: &source,
-                        content,
+                        content: &body,
                         sender: Some(&bot.id),
                         files: &files,
+                        session: Some(&session),
                     },
                 )
                 .await?;
-            let mut out =
-                json!({"ok":true,"chatId":chat,"messageId":m["messageId"],"seq":m["seq"]});
-            if m["duplicate"] == true {
+            let mut out = json!({"ok":true,"chatId":chat,"messageId":m.message_id,"seq":m.seq});
+            if m.duplicate {
                 out["duplicate"] = json!(true)
             } else {
-                self.match_external_reply(svc.port, &bot.id, get(&m, "messageId")?, v)
-                    .await?
+                self.match_external_reply(svc.port, &bot.id, &m.message_id, v)
+                    .await?;
             }
             return Ok(out);
         }

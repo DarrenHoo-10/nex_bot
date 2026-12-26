@@ -88,12 +88,33 @@ impl PgWrite {
         }
         Ok(true)
     }
-    pub async fn reject_external_fetch(&mut self, a: &Attempt) -> Result<()> {
+    /// Known refusal. Store only reviewed policy copy, never a transport diagnostic.
+    pub async fn reject_external_fetch(
+        &mut self,
+        a: &Attempt,
+        started: bool,
+        err: &CoreError,
+    ) -> Result<()> {
         trusted(self.context())?;
-        self.sending(a).await?;
+        if !started {
+            self.sending(a).await?;
+        }
         self.finish(a, Outcome::Failed).await?;
-        self.store_wake_result(&a.payload_ref, &json!({"rejected":true}))
-            .await
+        let (status, message) = match err {
+            CoreError::Legacy {
+                status, message, ..
+            }
+            | CoreError::Identity {
+                status, message, ..
+            } => (*status, message.as_ref()),
+            CoreError::Forbidden => (403, "无权访问"),
+            _ => (400, "请求失败"),
+        };
+        self.store_wake_result(
+            &a.payload_ref,
+            &json!({"error":{"status":status,"message":message}}),
+        )
+        .await
     }
     pub async fn finish_external_fetch(
         &mut self,
@@ -121,6 +142,20 @@ impl PgWrite {
         let v:Option<Value>=sqlx::query_scalar("SELECT result FROM app.external_wakes WHERE wid=$1 AND id=$2 AND bot_id=$3 AND kind='fetch'")
  .bind(self.context().wid()).bind(id).bind(get(&bot,"bot_id")?).fetch_one(self.connection()).await.map_err(db_error)?;
         let Some(v) = v else { return Ok(None) };
+        if let Some(message) = v["error"]["message"].as_str() {
+            let status = v["error"]["status"]
+                .as_u64()
+                .filter(|n| (400..600).contains(n))
+                .unwrap_or(400) as u16;
+            return Err(CoreError::Legacy {
+                status,
+                message: message.to_owned().into(),
+                code: None,
+            });
+        }
+        if v["stale"] == true {
+            return Err(error(409, "唤醒配置已变化"));
+        }
         let raw = svc
             .key
             .decrypt(v["response"].as_str().ok_or(CoreError::UnknownEffect)?)?;

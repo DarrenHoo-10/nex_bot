@@ -15,6 +15,29 @@ pub struct Reply {
     pub body: Value,
     pub modified: String,
 }
+/// A transport must obtain the bearer token from this guard for each
+/// destination, including SSE endpoint events. Never forward it on redirects.
+pub struct McpCredentials<'a> {
+    origin: url::Origin,
+    token: &'a str,
+}
+impl<'a> McpCredentials<'a> {
+    fn new(url: &str, token: &'a str) -> Result<Self> {
+        Ok(Self {
+            origin: Url::parse(url).map_err(|_| CoreError::Invalid)?.origin(),
+            token,
+        })
+    }
+    pub fn token_for(&self, destination: &Url) -> Result<&'a str> {
+        if destination.origin() != self.origin
+            || !destination.username().is_empty()
+            || destination.password().is_some()
+        {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(self.token)
+    }
+}
 /// One bounded exchange, no redirects, implicit retries, diagnostics or response logging.
 /// The workspace sender revalidates the operation immediately before each request.
 pub trait Transport: Send + Sync {
@@ -24,7 +47,7 @@ pub trait Transport: Send + Sync {
         &'a self,
         url: &'a str,
         transport: &'a str,
-        token: &'a str,
+        credentials: McpCredentials<'a>,
         pinned: Vec<std::net::IpAddr>,
     ) -> Pending<'a, Value>;
 }
@@ -34,7 +57,9 @@ pub struct Task {
     pub args: Value,
     pub now: i64,
 }
+#[derive(Clone)]
 pub enum Completion {
+    Busy,
     Value(Value),
     Scan(Scan),
     Denied,
@@ -94,6 +119,7 @@ pub(super) fn checked(response: Reply) -> Result<Value> {
         200..=299 => Ok(response.body),
         401 => Err(CoreError::Unauthorized),
         429 => Err(CoreError::RateLimited),
+        404 => Err(CoreError::NotFound),
         _ => Err(CoreError::Invalid),
     }
 }
@@ -144,7 +170,18 @@ fn oauth_token(gmail: bool, r: Value, old: &Value, now: i64) -> Result<Value> {
             ttl,
         )
     } else {
-        ("", 180 * 86400)
+        let refresh = r
+            .get("refresh_token")
+            .map(secret)
+            .transpose()?
+            .unwrap_or("");
+        (
+            refresh,
+            r["expires_in"]
+                .as_i64()
+                .filter(|n| (1..=180 * 86400).contains(n))
+                .unwrap_or(180 * 86400),
+        )
     };
     Ok(json!({"accessToken":access,"refreshToken":refresh,"scope":scope,"expiresAt":now+ttl*1000}))
 }
@@ -222,7 +259,7 @@ async fn perform(t: &dyn Transport, c: &Config, task: &Task) -> Result<Completio
                     json!({"pending":true,"slow":resp.body["error"]=="slow_down"}),
                 ));
             }
-            if resp.body["error"] == "invalid_grant" {
+            if matches!(resp.status, 200 | 400 | 401) && resp.body["error"] == "invalid_grant" {
                 return Ok(Completion::Denied);
             }
             if resp.body["error"] == "access_denied" {
@@ -292,9 +329,20 @@ async fn perform(t: &dyn Transport, c: &Config, task: &Task) -> Result<Completio
                 )?
             };
             let token = old.as_str().unwrap_or("");
-            let items = t
-                .mcp(&url, text(&v["transport"], 10)?, token, pinned)
+            let mut items = t
+                .mcp(
+                    &url,
+                    text(&v["transport"], 10)?,
+                    McpCredentials::new(&url, token)?,
+                    pinned,
+                )
                 .await?;
+            if !token.is_empty() {
+                // Redact before clipping descriptions to avoid exposing a token prefix.
+                crate::domains::vault::Masks::redact_strings(&mut items, |s| {
+                    s.replace(token, "[redacted]")
+                });
+            }
             let mut names = HashSet::new();
             let mut valid = vec![];
             for tool in items.as_array().ok_or(CoreError::Invalid)? {
@@ -319,13 +367,10 @@ async fn perform(t: &dyn Transport, c: &Config, task: &Task) -> Result<Completio
             if valid.len() > 200 || all.encode_utf16().count() > 256000 {
                 return Err(CoreError::Invalid);
             }
-            let tools: Value = if token.is_empty() {
-                json!(valid)
-            } else {
-                serde_json::from_str(&all.replace(token, "[redacted]"))
-                    .map_err(|_| CoreError::Invalid)?
-            };
-            json!({"tools":tools})
+            json!({"tools":valid})
+        }
+        "identify" if p == "github" => {
+            json!({"account":account(t,p,secret(&old["accessToken"])?).await?})
         }
         "test" => {
             json!({"account":account(t,p,secret(&old["accessToken"])?).await?,"tools":tools(p)?})
@@ -348,7 +393,14 @@ async fn perform(t: &dyn Transport, c: &Config, task: &Task) -> Result<Completio
 pub async fn execute(t: &dyn Transport, c: &Config, task: &Task) -> Completion {
     match perform(t, c, task).await {
         Ok(v) => v,
+        Err(CoreError::Busy | CoreError::StaleFence) => Completion::Busy,
         Err(CoreError::Unauthorized) => Completion::Denied,
+        Err(CoreError::NotFound) if task.provider == "gmail" && task.operation == "mail" => {
+            Completion::Failed("未找到这封邮件")
+        }
+        Err(CoreError::RateLimited) if task.provider == "gmail" => {
+            Completion::Failed("Gmail 请求过于频繁，请稍后重试")
+        }
         Err(CoreError::UnknownEffect | CoreError::Timeout) => Completion::Unknown,
         Err(CoreError::RateLimited) => Completion::Failed("GitHub 请求过于频繁，请稍后重试"),
         Err(CoreError::Legacy {
@@ -486,8 +538,12 @@ async fn scan(t: &dyn Transport, token: &str, m: &Value, mut state: Value) -> Re
                     {
                         continue;
                     }
-                    let Ok(detail) = get(t, u.path(), token).await else {
-                        continue;
+                    let detail = match get(t, u.path(), token).await {
+                        Ok(v) => v,
+                        Err(
+                            e @ (CoreError::Busy | CoreError::StaleFence | CoreError::Unauthorized),
+                        ) => return Err(e),
+                        Err(_) => continue,
                     };
                     if !detail["conclusion"].as_str().is_some_and(monitor::failed)
                         && !detail["conclusions"]
@@ -503,11 +559,7 @@ async fn scan(t: &dyn Transport, token: &str, m: &Value, mut state: Value) -> Re
                 }
                 _ => continue,
             };
-            let shared = url
-                .rsplit('/')
-                .next()
-                .filter(|s| s.parse::<u64>().is_ok())
-                .unwrap_or("");
+            let shared = monitor::notification_id(kind, &repo, &url);
             events.push(
                 Event::new(
                     kind,
@@ -515,7 +567,7 @@ async fn scan(t: &dyn Transport, token: &str, m: &Value, mut state: Value) -> Re
                     if url.is_empty() { &title } else { &url },
                     format!("{repo}：{title}"),
                 )
-                .alias(&repo, shared),
+                .alias(&repo, &shared),
             );
         }
     }
@@ -573,7 +625,7 @@ async fn scan(t: &dyn Transport, token: &str, m: &Value, mut state: Value) -> Re
             {
                 continue;
             }
-            let (commit, pending, failures) = checks(t, token, &repo, n).await?;
+            let (_, pending, failures) = checks(t, token, &repo, n).await?;
             if pending {
                 continue;
             }
@@ -595,8 +647,7 @@ async fn scan(t: &dyn Transport, token: &str, m: &Value, mut state: Value) -> Re
                         "{repo}（{base}）CI 失败：#{n} {title} —— {}",
                         failures.join("、")
                     ),
-                )
-                .alias(&repo, &commit);
+                );
                 if state["ciFingerprints"][&key] != event.fingerprint {
                     state["ciFingerprints"][&key] = json!(event.fingerprint);
                     events.push(event)
@@ -611,4 +662,118 @@ async fn scan(t: &dyn Transport, token: &str, m: &Value, mut state: Value) -> Re
         clear,
         login,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Mock(u16);
+    impl Transport for Mock {
+        fn request<'a>(&'a self, _: Request) -> Pending<'a, Reply> {
+            Box::pin(async move {
+                if self.0 == 0 {
+                    return Err(CoreError::Busy);
+                }
+                Ok(Reply {
+                    status: self.0,
+                    body: json!({"id":"id1","snippet":"id access-\"key\\string","payload":{"mimeType":"text/plain"}}),
+                    modified: String::new(),
+                })
+            })
+        }
+        fn resolve<'a>(&'a self, _: &'a str) -> Pending<'a, Vec<std::net::IpAddr>> {
+            Box::pin(async { Ok(vec!["1.1.1.1".parse().expect("ip")]) })
+        }
+        fn mcp<'a>(
+            &'a self,
+            url: &'a str,
+            _: &'a str,
+            credentials: McpCredentials<'a>,
+            _: Vec<std::net::IpAddr>,
+        ) -> Pending<'a, Value> {
+            Box::pin(async move {
+                let origin = Url::parse(url).expect("base");
+                assert!(
+                    credentials
+                        .token_for(
+                            &origin
+                                .join("https://other.example/endpoint")
+                                .expect("other")
+                        )
+                        .is_err()
+                );
+                let token = credentials.token_for(&origin.join("/endpoint").expect("path"))?;
+                Ok(
+                    json!([{"name":"tool","description":token,"inputSchema":{"type":"object","properties":{"type":{"enum":[token,true,42]}}}}]),
+                )
+            })
+        }
+    }
+    fn config() -> Config {
+        Config {
+            origin: "https://example.invalid".into(),
+            google: None,
+            github: None,
+            allow_private: false,
+        }
+    }
+    fn mail() -> Task {
+        Task {
+            provider: "gmail".into(),
+            operation: "mail".into(),
+            now: 1,
+            args: json!({"credential":{"accessToken":"access-\"key\\string","refreshToken":"id"},"tool":"gmail.read","parameters":{"messageId":"id1"}}),
+        }
+    }
+    #[tokio::test]
+    async fn provider_errors_distinguish_busy_denial_and_rate_limits() {
+        for (status, message) in [
+            (429, "Gmail 请求过于频繁，请稍后重试"),
+            (404, "未找到这封邮件"),
+        ] {
+            assert!(
+                matches!(execute(&Mock(status),&config(),&mail()).await,Completion::Failed(s) if s==message)
+            )
+        }
+        assert!(matches!(
+            execute(&Mock(0), &config(), &mail()).await,
+            Completion::Busy
+        ));
+        assert!(matches!(
+            execute(&Mock(401), &config(), &mail()).await,
+            Completion::Denied
+        ));
+    }
+    #[tokio::test]
+    async fn redact_escaped_secrets_in_values_only() {
+        let Completion::Value(mail) = execute(&Mock(200), &config(), &mail()).await else {
+            panic!("read")
+        };
+        assert_eq!(mail["snippet"], "[redacted] [redacted]");
+        assert!(mail.get("id").is_some());
+        for token in ["escaped-\"key\\string", "type"] {
+            let task = Task {
+                provider: "mcp".into(),
+                operation: "test".into(),
+                now: 1,
+                args: json!({"credential":token,"transport":"sse","url":"https://public.example/path"}),
+            };
+            let Completion::Value(v) = execute(&Mock(200), &config(), &task).await else {
+                panic!("tools")
+            };
+            assert_eq!(v["tools"][0]["description"], "[redacted]");
+            let schema = &v["tools"][0]["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            assert_eq!(
+                schema["properties"]["type"]["enum"],
+                json!(["[redacted]", true, 42])
+            );
+        }
+    }
+    #[test]
+    fn private_mode_still_rejects_mapped_link_local_and_unspecified() {
+        for ip in ["::ffff:169.254.10.11", "::ffff:0.0.0.0", "fe80::1", "::"] {
+            assert!(connector_url(&json!(format!("https://[{ip}]/")), true).is_err());
+        }
+    }
 }

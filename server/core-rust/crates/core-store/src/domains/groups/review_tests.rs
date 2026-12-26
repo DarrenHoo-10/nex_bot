@@ -1,0 +1,371 @@
+use super::*;
+use crate::postgres::PgStore;
+use core_domain::access::WriteFence;
+use std::time::Duration;
+
+async fn setup(db: &Database) -> (PgStore, WorkspaceContext, WriteFence) {
+    let ctx = context(db.wid).await;
+    let store = db.store().await;
+    let fence = ctx.claim(&store, &call()).await.expect("claim");
+    db.seed(&store, &ctx, &fence, SEED).await;
+    db.seed(&store,&ctx,&fence,"INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'d','muse',repeat('f',64),1,1);
+    INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id)
+    SELECT app.current_wid(),g,g,'{}',1,0,0,1,'b' FROM unnest(ARRAY['one','two']) g;
+    INSERT INTO app.group_members(wid,group_id,bot_id,position,manager)
+    SELECT app.current_wid(),g,id,p,0 FROM unnest(ARRAY['one','two']) g CROSS JOIN (VALUES ('b',1),('d',2),('c',3)) x(id,p);
+    INSERT INTO app.group_roots VALUES(app.current_wid(),'root',0,0,'owner',0);
+    INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
+    VALUES(app.current_wid(),'old','one','root','owner','ask','[]','quiet','',1,0);
+    INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) SELECT app.current_wid(),'conv'||t,'b','local-owner','open' FROM unnest(ARRAY['t','t2','t3','late']) t;
+    INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+    SELECT app.current_wid(),t,'b','local-owner','conv'||t,'running',1,100 FROM unnest(ARRAY['t','t2','t3','late']) t;").await;
+    (store, ctx, fence)
+}
+
+#[tokio::test]
+async fn source_cli_labels_protect_cross_group_send() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.bind_group_session("private-session", "one")
+            .await
+            .expect("cli");
+        sqlx::query("INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt)
+            VALUES($1,'source','one','root','old','b','reply','running','','t',0,1)").bind(db.wid).execute(tx.connection()).await.expect("source");
+        sqlx::query("INSERT INTO app.group_task_origins VALUES($1,'t','root','one',1)")
+            .bind(db.wid)
+            .execute(tx.connection())
+            .await
+            .expect("origin");
+        tx.group_tool(
+            &svc,
+            &json!({"id":"op","tool_name":"group.send","task_id":"t","bot_id":"b"}),
+            &json!({"groupId":"two","content":"private-session","mentions":["d"]}),
+            "owner",
+        )
+        .await
+        .expect("send");
+        let raw: String = sqlx::query_scalar(
+            "SELECT content FROM app.group_messages WHERE wid=$1 AND group_id='two'",
+        )
+        .bind(db.wid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("stored");
+        assert_eq!(raw, "[filtered]");
+        tx.commit().await.expect("sent");
+        let mut read = store.read(&ctx).await.expect("read");
+        let view = read
+            .read_group(&p, &svc, "history", &json!({"groupId":"two"}))
+            .await
+            .expect("history");
+        assert!(!view.to_string().contains("private-session"));
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn transfer_fences_review_consent_and_moves_only_the_live_answer() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        db.seed(&store,&ctx,&f,"INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,quote_id,route,note,created_at,return_pending)
+          VALUES(app.current_wid(),'answer','one','root','owner','pending answer','[]','old','quiet','',2,0);
+          INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt,dispatch_id)
+          SELECT app.current_wid(),id,'one','root',message,'b',stage,status,'',task,0,1,dispatch FROM (VALUES
+           ('review','old','review:1','running','t','dispatch'),('consent','old','consent:allow:1','running','t2',NULL),
+           ('pending','old','review:2','queued',NULL,'dispatch'),('answer','answer','reply','running','t3',NULL)) x(id,message,stage,status,task,dispatch)").await;
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.group_command(
+            &svc,
+            "update",
+            &json!({"groupId":"one","clientId":"lead","version":1,"leadId":"c"}),
+        )
+        .await
+        .expect("transfer");
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.tasks WHERE wid=$1 AND status='cancelled'",
+        )
+        .bind(db.wid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("cancelled");
+        assert_eq!(count, 3);
+        let moved:bool=sqlx::query_scalar("SELECT bool_and(CASE WHEN id='answer' THEN bot_id='c' AND attempt=2 AND status='queued' AND task_id IS NULL ELSE status='stopped' END) FROM app.group_deliveries WHERE wid=$1").bind(db.wid).fetch_one(tx.connection()).await.expect("new owner");
+        assert!(moved);
+        sqlx::query("INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt,dispatch_id)
+          VALUES($1,'stale','one','root','old','b','review:late','running','','late',0,1,'x')").bind(db.wid).execute(tx.connection()).await.expect("late review");
+        sqlx::query("UPDATE app.tasks SET status='succeeded',ended_at=2,result_summary='stale result' WHERE wid=$1 AND id='late'").bind(db.wid).execute(tx.connection()).await.expect("finish");
+        tx.settle_group(&svc, "late").await.expect("settle");
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM app.group_deliveries WHERE wid=$1 AND id='stale'",
+        )
+        .bind(db.wid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("guard");
+        assert_eq!(status, "stopped");
+        tx.commit().await.expect("done");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn bot_retirement_queues_before_group_write_while_history_remains_readable() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        let mut archive = store.write(&ctx, &f).await.expect("archive");
+        archive.lock_workflow().await.expect("D06");
+        sqlx::query("SELECT id FROM app.bots WHERE wid=$1 AND id='b' FOR UPDATE")
+            .bind(db.wid)
+            .execute(archive.connection())
+            .await
+            .expect("bot lock");
+        let mut writer = store.write(&ctx, &f).await.expect("writer");
+        {
+            let input = json!({"groupId":"one","clientId":"send","content":"hello"});
+            let mut write = std::pin::pin!(writer.group_command(&svc, "send", &input));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut write)
+                    .await
+                    .is_err()
+            );
+            let mut read = store.read(&ctx).await.expect("snapshot");
+            for op in ["get", "history", "list", "defaults", "search"] {
+                read.read_group(&p, &svc, op, &json!({"groupId":"one","query":"ask"}))
+                    .await
+                    .expect("no writer lock");
+            }
+            drop(read);
+            sqlx::query("UPDATE app.bots SET status='archived' WHERE wid=$1 AND id='b'")
+                .bind(db.wid)
+                .execute(archive.connection())
+                .await
+                .expect("trigger");
+            archive.commit().await.expect("release");
+            write.await.expect("writer proceeds");
+        }
+        let lead: String = sqlx::query_scalar(
+            "SELECT lead_bot_id FROM app.native_groups WHERE wid=$1 AND id='one'",
+        )
+        .bind(db.wid)
+        .fetch_one(writer.connection())
+        .await
+        .expect("lead");
+        assert_eq!(lead, "c");
+        writer.commit().await.expect("commit");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn bad_delivery_does_not_rollback_other_bot_or_delay_full_cleanup() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("lock");
+        sqlx::query("INSERT INTO app.group_projection_cleanup(wid,runtime_id) SELECT $1,'cleanup:'||n FROM generate_series(1,25)n").bind(db.wid).execute(tx.connection()).await.expect("cleanup");
+        for (bot, content) in [("b", "bad item"), ("c", "ok")] {
+            tx.group_command(
+                &svc,
+                "send",
+                &json!({"groupId":"one","clientId":bot,"content":content,"mentions":[bot]}),
+            )
+            .await
+            .expect("message");
+        }
+        assert!(tx.drain_groups(&svc, false).await.expect("full cleanup"));
+        let statuses: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM app.group_deliveries WHERE wid=$1 ORDER BY legacy_seq",
+        )
+        .bind(db.wid)
+        .fetch_all(tx.connection())
+        .await
+        .expect("rows");
+        assert_eq!(statuses, ["failed", "running"]);
+        tx.commit().await.expect("commit");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn returns_choose_a_live_local_fallback_and_continue_full_batches() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("workflow");
+        sqlx::query("UPDATE app.native_groups SET lead_bot_id=NULL WHERE wid=$1")
+            .bind(db.wid)
+            .execute(tx.connection())
+            .await
+            .expect("old snapshot");
+        sqlx::query("UPDATE app.group_messages SET return_pending=1 WHERE wid=$1")
+            .bind(db.wid)
+            .execute(tx.connection())
+            .await
+            .expect("pending");
+        sqlx::query("INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt) VALUES($1,'h','one','root','old','c','handoff','done','',0,1)").bind(db.wid).execute(tx.connection()).await.expect("handoff");
+        sqlx::query("INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
+           SELECT $1,'pending'||n,'one','root','owner','no reply','[]','quiet','',1,1 FROM generate_series(1,24)n").bind(db.wid).execute(tx.connection()).await.expect("pending batch");
+        assert!(tx.group_returns(&p).await.expect("again"));
+        assert!(!tx.group_returns(&p).await.expect("last"));
+        let lead: String = sqlx::query_scalar(
+            "SELECT bot_id FROM app.group_deliveries WHERE wid=$1 AND stage='return'",
+        )
+        .bind(db.wid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("fallback");
+        assert_eq!(lead, "b");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn recover_continues_past_first_page_of_queued_workers() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        db.seed(&store,&ctx,&f,"INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+            SELECT app.current_wid(),'recover'||i,'b','local-owner','open' FROM generate_series(1,25)i;
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+            SELECT app.current_wid(),'queued'||i,'b','local-owner','recover'||i,'queued',1,100 FROM generate_series(1,25)i;
+            INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
+            SELECT app.current_wid(),'m'||i,'one','root','owner','q','[]','quiet','',1,0 FROM generate_series(1,25)i;
+            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt,task_id)
+            SELECT app.current_wid(),'d'||i,'one','root','m'||i,'b','reply','running','',0,1,'queued'||i FROM generate_series(1,25)i;").await;
+        for (recovery, more, total) in [(true, true, 24), (false, false, 25), (false, false, 25)] {
+            let mut tx = store.write(&ctx, &f).await.expect("tx");
+            assert_eq!(tx.drain_groups(&svc, recovery).await.expect("drain"), more);
+            tx.commit().await.expect("commit");
+            assert_eq!(p.recovered.load(Ordering::Relaxed), total);
+        }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn external_summary_matches_preview_and_respects_previous_round_upper_bound() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[2; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        db.seed(&store,&ctx,&f,"UPDATE app.group_messages SET route='discuss' WHERE wid=app.current_wid() AND id='old';
+            INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending,source_task,quote_id)
+            SELECT app.current_wid(),m,'one','root','author',body,'[]','discuss','',1,0,task,q FROM
+            (VALUES (1,'valid','opinion','v',NULL),(2,'failed','private-failure','f',NULL),(3,'prior','prior summary','s','old'),(4,'late','late-canary','v',NULL),(5,'next','new question',NULL,'prior'),(6,'reply','next opinion','a',NULL))x(i,m,body,task,q) ORDER BY i;
+            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt)
+            SELECT app.current_wid(),task,'one','root',msg,bot,stage,status,'',task,1,1 FROM
+            (VALUES('v','old','b','opinion','done'),('f','old','c','opinion','failed'),('s','old','b','summary','done'),('a','next','b','respond','done'),('ext:1:delivery','next','d','summary','running')) x(task,msg,bot,stage,status);").await;
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("workflow");
+        let msg: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(m) FROM app.group_messages m WHERE m.wid=$1 AND id='next'",
+        )
+        .bind(db.wid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("question");
+        let text = tx
+            .group_inbox_material(&svc, &msg, "d", 0, "summary")
+            .await
+            .expect("inbox");
+        let k = EffectKey::new("groups.external", "ext:1:delivery:1", "d", 0).expect("key");
+        assert_eq!(
+            text,
+            tx.external_group_material(&svc, "ext:1:delivery", &k)
+                .await
+                .expect("preview")
+        );
+        for expected in [
+            "本轮发言：",
+            "author [reply] next opinion",
+            "缺席：c",
+            "原问题：ask",
+            "上一轮意见：",
+            "author [valid] opinion",
+            "上一轮收尾：prior summary",
+        ] {
+            assert!(text.contains(expected), "{expected} in {text}");
+        }
+        assert!(!text.contains("private-failure") && !text.contains("late-canary"));
+        assert!(
+            tx.group_inbox_material(&svc, &msg, "d", 999999, "summary")
+                .await
+                .is_err()
+        );
+        tx.commit().await.expect("done");
+    }
+    isolated(scenario).await;
+}
+#[tokio::test]
+async fn busy_delivery_stays_queued_while_sibling_commits() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("lock");
+        sqlx::query("INSERT INTO app.group_projection_cleanup(wid,runtime_id) SELECT $1,'cleanup:'||n FROM generate_series(1,25)n").bind(db.wid).execute(tx.connection()).await.expect("cleanup");
+        for (bot, content) in [("b", "busy item"), ("c", "ok")] {
+            tx.group_command(
+                &svc,
+                "send",
+                &json!({"groupId":"one","clientId":bot,"content":content,"mentions":[bot]}),
+            )
+            .await
+            .expect("message");
+        }
+        assert!(tx.drain_groups(&svc, false).await.expect("full cleanup"));
+        let statuses: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM app.group_deliveries WHERE wid=$1 ORDER BY legacy_seq",
+        )
+        .bind(db.wid)
+        .fetch_all(tx.connection())
+        .await
+        .expect("rows");
+        assert_eq!(statuses, ["queued", "running"]);
+        assert!(matches!(
+            tx.commit_workflow_batch().await,
+            Err(CoreError::Busy)
+        ));
+    }
+    isolated(scenario).await;
+}

@@ -144,7 +144,7 @@ pub(super) async fn read(
                 .await?,
         )
     };
-    let result = match tool {
+    let mut result = match tool {
         "gmail.search" => {
             let count = args["maxResults"].as_u64().unwrap_or(10) as usize;
             let path = {
@@ -206,7 +206,6 @@ pub(super) async fn read(
             v
         }
     };
-    let mut wire = result.to_string();
     for field in [
         Some(token),
         creds["refreshToken"].as_str(),
@@ -216,10 +215,11 @@ pub(super) async fn read(
     .flatten()
     .filter(|s| !s.is_empty())
     {
-        let literal = json!(field).to_string();
-        wire = wire.replace(&literal[1..literal.len() - 1], "[redacted]");
+        crate::domains::vault::Masks::redact_strings(&mut result, |s| {
+            s.replace(field, "[redacted]")
+        });
     }
-    serde_json::from_str(&wire).map_err(|_| CoreError::Internal)
+    Ok(result)
 }
 #[cfg(test)]
 mod tests {

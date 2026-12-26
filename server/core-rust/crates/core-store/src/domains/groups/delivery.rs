@@ -1,22 +1,24 @@
 use super::*;
+type DrainCursor = (Option<String>, Option<i64>, Option<i64>, bool);
 impl PgWrite {
     pub(super) async fn public_reply(
         &mut self,
         svc: &Services<'_>,
         r: &Room,
+        source: Option<&str>,
         content: &str,
     ) -> Result<String> {
         let content = self.vault_redact(svc.key, content).await?;
-        if !r.outsiders().is_empty()
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT FROM app.group_cli_sessions WHERE wid=$1 AND group_id=$2)",
-            )
-            .bind(self.context().wid())
-            .bind(&r.group)
-            .fetch_one(self.connection())
-            .await
-            .map_err(db_error)?
-        {
+        let source = source.unwrap_or(&r.group);
+        let target_external = !r.outsiders().is_empty();
+        let source_external = if source == r.group {
+            target_external
+        } else {
+            !self.room(svc.port, source).await?.outsiders().is_empty()
+        };
+        if (target_external||source_external) && sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT FROM app.group_cli_sessions WHERE wid=$1 AND (group_id=$2 OR (group_id=$3 AND $4)))"
+        ).bind(self.context().wid()).bind(source).bind(&r.group).bind(target_external).fetch_one(self.connection()).await.map_err(db_error)? {
             let safe = svc.port.public_prose(&content);
             if safe.is_empty() {
                 return Ok("请在协作卡查看进度".into());
@@ -43,8 +45,14 @@ impl PgWrite {
         let r = self.room(svc.port, get(&d, "group_id")?).await?;
         let bot = get(&d, "bot_id")?;
         let result = d["summary"].as_str().unwrap_or("");
-        let allowed =
-            !r.archived() && d["stopped"] == 0 && d["removed"].is_null() && r.member(bot).is_some();
+        let restricted = !d["dispatch_id"].is_null() || get(&d, "stage")?.starts_with("consent:");
+        let current_lead =
+            r.lead.as_deref() == Some(bot) && r.member(bot).is_some_and(|m| !m.bot.external);
+        let allowed = (!restricted || current_lead)
+            && !r.archived()
+            && d["stopped"] == 0
+            && d["removed"].is_null()
+            && r.member(bot).is_some();
         let ok =
             d["result"] == "succeeded" && (d["route"] != "discuss" || !result.trim().is_empty());
         let status = if !allowed || d["result"] == "cancelled" {
@@ -58,7 +66,7 @@ impl PgWrite {
             .bind(wid).bind(task).bind(status).bind(if status=="failed"{failure(result)}else{String::new()}).execute(self.connection()).await.map_err(db_error)?;
         if status == "done" && !result.is_empty() {
             let author = &r.member(bot).ok_or(CoreError::Forbidden)?.bot.name;
-            let body = self.public_reply(svc, &r, result).await?;
+            let body = self.public_reply(svc, &r, None, result).await?;
             let changed=sqlx::query("INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,quote_id,route,note,source_task,created_at,return_pending)
                 SELECT $1,gen_random_uuid()::text,$2,$3,$4,$5,$6,'[]',$7,'quiet','',$8,$9,0 WHERE NOT EXISTS
                 (SELECT FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND source_task=$8)")
@@ -76,7 +84,7 @@ impl PgWrite {
         self.notify_on_commit(DRAIN);
         Ok(true)
     }
-    async fn group_returns(&mut self) -> Result<()> {
+    pub(super) async fn group_returns(&mut self, port: &Port) -> Result<bool> {
         let wid = self.context().wid();
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m)||jsonb_build_object('lead',g.lead_bot_id,'archived',g.archived,'stopped',r.stopped)
             FROM app.group_messages m JOIN app.native_groups g ON m.wid=g.wid AND m.group_id=g.id JOIN app.group_roots r ON m.wid=r.wid AND m.root_id=r.id
@@ -84,6 +92,7 @@ impl PgWrite {
             AND d.stage='handoff' AND d.bot_id IS DISTINCT FROM g.lead_bot_id AND d.status NOT IN ('done','failed','stopped'))
             ORDER BY m.seq LIMIT 24 FOR UPDATE OF m")
             .bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
+        let more = rows.len() == 24;
         for m in rows {
             let id = get(&m, "id")?;
             sqlx::query("UPDATE app.group_messages SET return_pending=0 WHERE wid=$1 AND id=$2")
@@ -95,7 +104,8 @@ impl PgWrite {
             if m["stopped"] == 1 || m["archived"] == 1 || !m["deleted_at"].is_null() {
                 continue;
             }
-            let Some(lead) = m["lead"].as_str() else {
+            let room = self.room(port, get(&m, "group_id")?).await?;
+            let Some(lead) = room.lead.as_deref() else {
                 continue;
             };
             let needed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.group_deliveries d WHERE d.wid=$1 AND d.message_id=$2 AND d.stage='handoff' AND d.bot_id<>$3
@@ -111,7 +121,7 @@ impl PgWrite {
                 sqlx::query("UPDATE app.group_messages SET note='本轮接力已达 20 次上限，未交回负责助手' WHERE wid=$1 AND id=$2").bind(wid).bind(id).execute(self.connection()).await.map_err(db_error)?;
             }
         }
-        Ok(())
+        Ok(more)
     }
     async fn start_group_delivery(
         &mut self,
@@ -218,64 +228,120 @@ impl PgWrite {
         trusted(self.context())?;
         let now = self.group_lock().await?;
         let wid = self.context().wid();
-        let cleanup:Vec<String>=sqlx::query_scalar("SELECT runtime_id FROM app.group_projection_cleanup WHERE wid=$1 ORDER BY runtime_id LIMIT 24 FOR UPDATE")
-            .bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
+        let cursor:Option<DrainCursor>=sqlx::query_as("SELECT cleanup_after,running_after,queued_after,recovering FROM app.group_drain WHERE wid=$1")
+            .bind(wid).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let continuation = cursor.is_some();
+        let (cleanup_after, running_after, queued_after, recovering) =
+            cursor.filter(|_| !recover).unwrap_or_default();
+        let recover = recover || recovering;
+        let cleanup:Vec<String>=sqlx::query_scalar("SELECT runtime_id FROM app.group_projection_cleanup WHERE wid=$1 AND ($2::text IS NULL OR runtime_id>$2) ORDER BY runtime_id LIMIT 24 FOR UPDATE")
+            .bind(wid).bind(cleanup_after).fetch_all(self.connection()).await.map_err(db_error)?;
+        let mut more = cleanup.len() == 24;
+        let next_cleanup = cleanup.get(23).cloned();
         for runtime in cleanup {
-            if svc.port.cleanup(self, &runtime).await? {
-                sqlx::query(
-                    "DELETE FROM app.group_projection_cleanup WHERE wid=$1 AND runtime_id=$2",
-                )
+            self.begin_workflow_item().await?;
+            let outcome = async {
+                if svc.port.cleanup(self, &runtime).await? {
+                    sqlx::query(
+                        "DELETE FROM app.group_projection_cleanup WHERE wid=$1 AND runtime_id=$2",
+                    )
+                    .bind(wid)
+                    .bind(runtime)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                }
+                Ok(())
+            }
+            .await;
+            self.finish_workflow_item(outcome).await?;
+        }
+        let tasks:Vec<(String,bool,i64)>=sqlx::query_as("SELECT t.id,t.ended_at IS NOT NULL,d.legacy_seq FROM app.group_deliveries d JOIN app.tasks t ON d.wid=t.wid AND d.task_id=t.id
+            WHERE d.wid=$1 AND d.status='running' AND (t.ended_at IS NOT NULL OR ($2 AND t.status='queued')) AND ($3::bigint IS NULL OR d.legacy_seq>$3) ORDER BY d.legacy_seq LIMIT 24 FOR UPDATE OF d")
+            .bind(wid).bind(recover).bind(running_after).fetch_all(self.connection()).await.map_err(db_error)?;
+        more |= tasks.len() == 24;
+        let next_running = tasks.get(23).map(|t| t.2);
+        let mut retry_recovery = false;
+        for (task, ended, _) in tasks {
+            self.begin_workflow_item().await?;
+            let outcome = async {
+                if ended {
+                    self.settle_group(svc, &task).await?;
+                } else {
+                    svc.port.task(self, &task, "recover").await?
+                }
+                Ok(())
+            }
+            .await;
+            let item = self.finish_workflow_item(outcome).await?;
+            retry_recovery |=
+                !ended && matches!(item, crate::domains::routines::WorkflowItem::Deferred);
+            if item.failed() {
+                sqlx::query("UPDATE app.group_deliveries SET detail='任务结算待重试' WHERE wid=$1 AND task_id=$2 AND detail IS DISTINCT FROM '任务结算待重试'").bind(wid).bind(task).execute(self.connection()).await.map_err(db_error)?;
+            }
+        }
+        let expired=sqlx::query("UPDATE app.group_deliveries SET status='failed',detail='外部 Bot 未回复' WHERE wid=$1 AND id IN
+            (SELECT id FROM app.group_deliveries WHERE wid=$1 AND status='running' AND task_id LIKE 'ext:%' AND substring(task_id from '^ext:([0-9]{1,16}):')::bigint<$2
+             ORDER BY legacy_seq LIMIT 24 FOR UPDATE)")
+            .bind(wid).bind(now-86400000).execute(self.connection()).await.map_err(db_error)?;
+        more |= expired.rows_affected() == 24;
+        more |= self.group_returns(svc.port).await?;
+        let transitioned=sqlx::query("UPDATE app.group_deliveries SET status='queued' WHERE wid=$1 AND id IN
+            (SELECT s.id FROM app.group_deliveries s WHERE s.wid=$1 AND s.stage='summary' AND s.status='waiting'
+            AND EXISTS(SELECT FROM app.group_deliveries d WHERE d.wid=s.wid AND d.message_id=s.message_id AND d.stage IN ('opinion','respond') AND d.status='done')
+            AND NOT EXISTS(SELECT FROM app.group_deliveries d JOIN app.group_messages m ON d.wid=m.wid AND d.message_id=m.id
+            WHERE d.wid=s.wid AND d.message_id=s.message_id AND d.stage IN ('opinion','respond') AND d.status<>'done' AND (m.route<>'discuss' OR d.status NOT IN ('failed','stopped'))) ORDER BY s.legacy_seq LIMIT 24 FOR UPDATE)")
+            .bind(wid).execute(self.connection()).await.map_err(db_error)?;
+        more |= transitioned.rows_affected() == 24;
+        let transitioned=sqlx::query("UPDATE app.group_deliveries SET status='stopped',detail=$2 WHERE wid=$1 AND id IN
+            (SELECT s.id FROM app.group_deliveries s WHERE s.wid=$1 AND s.stage='summary' AND s.status='waiting'
+            AND EXISTS(SELECT FROM app.group_messages WHERE wid=$1 AND id=s.message_id AND route='discuss')
+            AND NOT EXISTS(SELECT FROM app.group_deliveries d WHERE d.wid=s.wid AND d.message_id=s.message_id AND d.stage IN ('opinion','respond') AND d.status NOT IN ('failed','stopped')) ORDER BY s.legacy_seq LIMIT 24 FOR UPDATE)")
+            .bind(wid).bind(NO_OPINIONS).execute(self.connection()).await.map_err(db_error)?;
+        more |= transitioned.rows_affected() == 24;
+        let queue:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(d)||jsonb_build_object('session',r.session_id,'stopped',r.stopped,'message',to_jsonb(m)-'wid')
+            FROM app.group_deliveries d JOIN app.group_roots r ON d.wid=r.wid AND d.root_id=r.id JOIN app.group_messages m ON d.wid=m.wid AND d.message_id=m.id
+            WHERE d.wid=$1 AND d.status='queued' AND ($2::bigint IS NULL OR d.legacy_seq>$2)
+            AND (EXISTS(SELECT FROM app.external_bots e WHERE e.wid=d.wid AND e.bot_id=d.bot_id) OR (
+            NOT EXISTS(SELECT FROM app.group_deliveries prev WHERE prev.wid=d.wid AND prev.group_id=d.group_id AND prev.bot_id=d.bot_id
+                AND (prev.status='running' OR (prev.status='queued' AND prev.legacy_seq<d.legacy_seq)))
+            AND NOT EXISTS(SELECT FROM app.group_conversations c JOIN app.tasks t ON c.wid=t.wid AND c.conversation_id=t.conversation_id WHERE c.wid=d.wid AND c.group_id=d.group_id AND c.bot_id=d.bot_id AND t.ended_at IS NULL)))
+            ORDER BY d.legacy_seq,d.id LIMIT 24 FOR UPDATE OF d")
+            .bind(wid).bind(queued_after).fetch_all(self.connection()).await.map_err(db_error)?;
+        let next_queued = queue.get(23).and_then(|row| row["legacy_seq"].as_i64());
+        more |= next_queued.is_some();
+        for d in queue {
+            self.begin_workflow_item().await?;
+            let outcome = self.start_group_delivery(svc, &d, now).await;
+            if self.finish_workflow_item(outcome).await?.failed() {
+                sqlx::query("UPDATE app.group_deliveries SET status='failed',detail='投递失败' WHERE wid=$1 AND id=$2 AND status='queued'")
+                 .bind(wid).bind(get(&d,"id")?).execute(self.connection()).await.map_err(db_error)?;
+            }
+        }
+        if retry_recovery
+            || next_cleanup.is_some()
+            || next_running.is_some()
+            || next_queued.is_some()
+        {
+            sqlx::query(
+                "INSERT INTO app.group_drain VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid) DO UPDATE SET
+                cleanup_after=$2,running_after=$3,queued_after=$4,recovering=$5",
+            )
+            .bind(wid)
+            .bind(next_cleanup)
+            .bind(if retry_recovery { None } else { next_running })
+            .bind(next_queued)
+            .bind(retry_recovery || recover && next_running.is_some())
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        } else if continuation {
+            sqlx::query("DELETE FROM app.group_drain WHERE wid=$1")
                 .bind(wid)
-                .bind(runtime)
                 .execute(self.connection())
                 .await
                 .map_err(db_error)?;
-            }
         }
-        let tasks:Vec<(String,bool)>=sqlx::query_as("SELECT t.id,t.ended_at IS NOT NULL FROM app.group_deliveries d JOIN app.tasks t ON d.wid=t.wid AND d.task_id=t.id
-            WHERE d.wid=$1 AND d.status='running' AND (t.ended_at IS NOT NULL OR ($2 AND t.status='queued'))")
-            .bind(wid).bind(recover).fetch_all(self.connection()).await.map_err(db_error)?;
-        for (task, ended) in tasks {
-            if ended {
-                self.settle_group(svc, &task).await?;
-            } else {
-                svc.port.task(self, &task, "recover").await?
-            }
-        }
-        sqlx::query("UPDATE app.group_deliveries SET status='failed',detail='外部 Bot 未回复' WHERE wid=$1 AND status='running'
-            AND task_id LIKE 'ext:%' AND substring(task_id from '^ext:([0-9]{1,16}):')::bigint<$2")
-            .bind(wid).bind(now-86400000).execute(self.connection()).await.map_err(db_error)?;
-        self.group_returns().await?;
-        sqlx::query("UPDATE app.group_deliveries s SET status='queued' WHERE s.wid=$1 AND s.stage='summary' AND s.status='waiting'
-            AND EXISTS(SELECT FROM app.group_deliveries d WHERE d.wid=s.wid AND d.message_id=s.message_id AND d.stage IN ('opinion','respond') AND d.status='done')
-            AND NOT EXISTS(SELECT FROM app.group_deliveries d JOIN app.group_messages m ON d.wid=m.wid AND d.message_id=m.id
-            WHERE d.wid=s.wid AND d.message_id=s.message_id AND d.stage IN ('opinion','respond') AND d.status<>'done' AND (m.route<>'discuss' OR d.status NOT IN ('failed','stopped')))")
-            .bind(wid).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("UPDATE app.group_deliveries s SET status='stopped',detail=$2 WHERE s.wid=$1 AND s.stage='summary' AND s.status='waiting'
-            AND EXISTS(SELECT FROM app.group_messages WHERE wid=$1 AND id=s.message_id AND route='discuss')
-            AND NOT EXISTS(SELECT FROM app.group_deliveries d WHERE d.wid=s.wid AND d.message_id=s.message_id AND d.stage IN ('opinion','respond') AND d.status NOT IN ('failed','stopped'))")
-            .bind(wid).bind(NO_OPINIONS).execute(self.connection()).await.map_err(db_error)?;
-        let queue:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(d)||jsonb_build_object('session',r.session_id,'stopped',r.stopped,'message',to_jsonb(m)-'wid')
-            FROM app.group_deliveries d JOIN app.group_roots r ON d.wid=r.wid AND d.root_id=r.id JOIN app.group_messages m ON d.wid=m.wid AND d.message_id=m.id
-            WHERE d.wid=$1 AND d.status='queued' ORDER BY d.legacy_seq,d.id FOR UPDATE OF d")
-            .bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
-        let mut seen = std::collections::HashSet::new();
-        let mut processed = 0;
-        for d in queue {
-            let group = get(&d, "group_id")?;
-            let bot = get(&d, "bot_id")?;
-            if !seen.insert((group.to_owned(), bot.to_owned()))
-                && !svc.port.bot(self, bot).await?.external
-            {
-                continue;
-            }
-            if self.start_group_delivery(svc, &d, now).await? {
-                processed += 1
-            }
-            if processed >= 24 {
-                break;
-            }
-        }
-        Ok(processed == 24)
+        Ok(more)
     }
 }

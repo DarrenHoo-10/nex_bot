@@ -1,7 +1,7 @@
 use crate::{
     ReadTx, WriteTx,
     events::{Effect, EffectKey},
-    postgres::{Attempt, Outcome, PgWrite, db_error},
+    postgres::{Attempt, Outcome, PgRead, PgTx, PgWrite, db_error},
 };
 use core_domain::{
     CoreError, Result,
@@ -19,6 +19,7 @@ use uuid::Uuid;
 mod api;
 mod chat;
 mod delegate;
+mod devices;
 mod fetch;
 mod holds;
 mod pairing;
@@ -161,9 +162,30 @@ impl PgWrite {
         }
         self.lock_workflow().await?;
         let wid = self.context().wid();
-        let uncertain=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.outbox WHERE wid=$1 AND kind IN ('external.wake','groups.external') AND state NOT IN ('sent','failed'))
- OR EXISTS(SELECT FROM app.external_holds WHERE wid=$1 AND (state->>'unknown'='true' OR state->>'release'='true' OR jsonb_typeof(state->'pending')='object'))").bind(wid).fetch_one(self.connection()).await.map_err(db_error)?;
-        let devices=sqlx::query_scalar("SELECT device_id FROM app.external_holds WHERE wid=$1 AND jsonb_typeof(state->'current')='object'").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
+        let now = self.external_now().await?;
+        // Retain the outbox evidence. A hold ceases to have any authority
+        // after 660s, even if its original sender died before saving a reply.
+        let mut uncertain:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.outbox o
+            LEFT JOIN app.external_wakes w ON w.wid=o.wid AND w.id=o.payload_ref
+            WHERE o.wid=$1 AND o.kind IN ('external.wake','groups.external') AND o.state NOT IN ('sent','failed')
+            AND NOT (o.kind='external.wake' AND o.state='unknown' AND coalesce(w.kind='hold' AND w.created_at<=$2,false)))")
+            .bind(wid).bind(now-660000).fetch_one(self.connection()).await.map_err(db_error)?;
+        let mut devices = vec![];
+        let holds: Vec<(String, Value)> =
+            sqlx::query_as("SELECT device_id,state FROM app.external_holds WHERE wid=$1")
+                .bind(wid)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+        for (device, mut state) in holds {
+            holds::expire(&mut state, now);
+            uncertain |= state["unknown"] == true
+                || state["release"] == true
+                || state["pending"].is_object();
+            if state["current"].is_object() {
+                devices.push(device);
+            }
+        }
         let bots=sqlx::query_scalar("SELECT to_jsonb(e)-'wid' FROM app.external_bots e JOIN app.bots b ON (b.wid,b.id)=(e.wid,e.bot_id) WHERE e.wid=$1 AND b.status='active'").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
         let codes = sqlx::query_scalar(
             "SELECT to_jsonb(c)-'wid' FROM app.external_bot_pairing_codes c WHERE wid=$1",

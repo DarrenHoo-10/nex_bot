@@ -1,43 +1,56 @@
 use crate::import::{Column, Kind, Mapping};
 pub const TABLES: &[Mapping] = &[
-    Mapping::copy(
-        "agent_routines",
-        "app.agent_routines",
-        &["id"],
-        &[
-            Column::legacy_seq(),
-            Column::new("id", Kind::Text),
-            Column::new("bot_id", Kind::Text),
-            Column::new("name", Kind::Text),
-            Column::new("prompt", Kind::Text),
-            Column::new("schedule_kind", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("interval_ms", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("local_time", Kind::Text)
-            },
-            Column::new("time_zone", Kind::Text),
-            Column::new("enabled", Kind::Integer),
-            Column {
-                nullable: true,
-                ..Column::new("next_due_at", Kind::Integer)
-            },
-            Column::new("version", Kind::Integer),
-            Column::new("created_at", Kind::Integer),
-            Column::new("task_kind", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("run_at", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("deleted_at", Kind::Integer)
-            },
-        ],
-    ),
+    Mapping {
+        validate: |row| match row.get("time_zone")? {
+            crate::import::Value::Text(s)
+                if core_domain::domains::routines::Zone::parse(s).is_ok() =>
+            {
+                Ok(())
+            }
+            _ => Err(crate::import::Error::InvalidSource {
+                table: "agent_routines",
+                column: "time_zone",
+            }),
+        },
+        ..Mapping::copy(
+            "agent_routines",
+            "app.agent_routines",
+            &["id"],
+            &[
+                Column::legacy_seq(),
+                Column::new("id", Kind::Text),
+                Column::new("bot_id", Kind::Text),
+                Column::new("name", Kind::Text),
+                Column::new("prompt", Kind::Text),
+                Column::new("schedule_kind", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("interval_ms", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("local_time", Kind::Text)
+                },
+                Column::new("time_zone", Kind::Text),
+                Column::new("enabled", Kind::Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("next_due_at", Kind::Integer)
+                },
+                Column::new("version", Kind::Integer),
+                Column::new("created_at", Kind::Integer),
+                Column::new("task_kind", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("run_at", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("deleted_at", Kind::Integer)
+                },
+            ],
+        )
+    },
     Mapping::copy(
         "routine_occurrences",
         "app.routine_occurrences",
@@ -124,74 +137,8 @@ pub const TABLES: &[Mapping] = &[
     ),
 ];
 
-/// Apply to an isolated rollback candidate only after both schedulers have stopped.
-/// A missing ledger means NODE_SAFE. Old running workers must be fenced separately.
-/// Returns false if the old writer must remain in NODE_SAFE (manual requests cannot be verified).
-pub fn prepare_return(
-    copy: &mut rusqlite::Connection,
-    target: (uuid::Uuid, u64),
-    ledger: Option<&core_domain::domains::routines::Cutover>,
-    at: i64,
-) -> crate::import::Result<bool> {
-    let tx = copy.transaction()?;
-    let running: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM routine_occurrences WHERE status='running')",
-        [],
-        |r| r.get(0),
-    )?;
-    let Some(ledger) =
-        ledger.filter(|l| (l.wid, l.cut_epoch) == target && !l.unsettled && !running)
-    else {
-        tx.execute("UPDATE agent_routines SET enabled=0 WHERE enabled=1", [])?;
-        tx.execute("UPDATE routine_occurrences SET status='cancelled',reason='切换待核对',retry_at=NULL,finished_at=? WHERE status IN ('pending','retrying')",[at])?;
-        tx.commit()?;
-        return Ok(false);
-    };
-    // Never overwrite a changed old definition with a different plan's due time.
-    let old = tx
-        .prepare("SELECT id,version FROM agent_routines")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let covered = old.iter().all(|(id, version)| {
-        ledger
-            .cursors
-            .iter()
-            .any(|c| &c.id == id && c.version == *version)
-    });
-    // A cursor missing from the active ledger may have been retired since the snapshot.
-    tx.execute("UPDATE agent_routines SET enabled=0 WHERE enabled=1", [])?;
-    for c in &ledger.cursors {
-        tx.execute(
-            "UPDATE agent_routines SET enabled=CASE WHEN version=?2 THEN ?3 ELSE 0 END,
-            next_due_at=CASE WHEN version=?2 THEN ?4 ELSE next_due_at END WHERE id=?1",
-            rusqlite::params![c.id, c.version, c.enabled, c.due],
-        )?;
-    }
-    for (plan, due) in &ledger.consumed {
-        tx.execute("UPDATE routine_occurrences SET status='cancelled',reason='切换已处理',retry_at=NULL,finished_at=? WHERE routine_id=? AND scheduled_at=? AND status IN ('pending','retrying')",rusqlite::params![at,plan,due])?;
-    }
-    for (id, plan, due) in &ledger.manual_ids {
-        tx.execute("INSERT OR IGNORE INTO routine_occurrences(id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,reason,finished_at,attempt,max_attempts)
-            SELECT ?1,id,version,?3,'skipped',?4,name,prompt,task_kind,'manual','切换已处理',?4,0,5 FROM agent_routines WHERE id=?2",rusqlite::params![id,plan,due,at])?;
-        let blocked:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_routines WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM routine_occurrences WHERE id=?2)",rusqlite::params![plan,id],|r|r.get(0))?;
-        if blocked {
-            return Err(crate::import::Error::Integrity);
-        }
-    }
-    // A copied retry is a candidate for replay even if its timer has since been disabled.
-    // An old running task needs a separate D08 receipt check, never a scheduler-only restart.
-    let stray: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM routine_occurrences WHERE status IN ('pending','retrying'))",
-        [],
-        |r| r.get(0),
-    )?;
-    if !covered || stray {
-        tx.execute("UPDATE agent_routines SET enabled=0 WHERE enabled=1", [])?;
-        tx.execute("UPDATE routine_occurrences SET status='cancelled',reason='切换待核对',retry_at=NULL,finished_at=? WHERE status IN ('pending','retrying')",[at])?;
-    }
-    tx.commit()?;
-    Ok(covered && !stray)
-}
+mod rollback;
+pub use rollback::{ReturnPlan, prepare_return, routine_cutover};
 
 #[cfg(test)]
 mod tests {
@@ -207,7 +154,7 @@ mod tests {
             {
                 let conn = Connection::open(&path).expect("synthetic");
                 conn.execute_batch(r#"CREATE TABLE agent_routines(id,bot_id,name,prompt,schedule_kind,interval_ms,local_time,time_zone,enabled,next_due_at,version,created_at,task_kind,run_at,deleted_at,PRIMARY KEY(id));
-CREATE TABLE routine_occurrences(id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,expires_at,reason,started_at,finished_at,attempt,max_attempts,retry_at,PRIMARY KEY(id));
+CREATE TABLE routine_occurrences(id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,expires_at,reason,started_at,finished_at,attempt,max_attempts,retry_at,PRIMARY KEY(id),UNIQUE(routine_id,scheduled_at));
 CREATE TABLE routine_occurrence_attempts(occurrence_id,attempt,task_id,status,error,started_at,finished_at,PRIMARY KEY(occurrence_id,attempt));
 CREATE TABLE routine_tool_receipts(call_id,argument_hash,result_json,created_at,PRIMARY KEY(call_id));
 CREATE TABLE routine_origins(routine_id,task_id,PRIMARY KEY(routine_id,task_id));
@@ -221,7 +168,7 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
 
             let plan = Plan {
                 wid: db.wid,
-                version: "routines.3",
+                version: "routines.4",
                 chunk_size: 1,
                 secrets: None,
                 seal: false,
@@ -253,6 +200,9 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
                 let mut ledger = Cutover {
                     wid: db.wid,
                     cut_epoch: 1,
+                    authority_epoch: 7,
+                    frozen_at: 9,
+                    skipped: vec![],
                     unsettled: false,
                     cursors: vec![Cursor {
                         id: "r".into(),
@@ -265,8 +215,9 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
                 };
                 for _ in 0..2 {
                     assert!(
-                        prepare_return(&mut copy, (db.wid, 1), Some(&ledger), 10)
+                        prepare_return(&mut copy, (db.wid, 1, 7), Some(&ledger), 10)
                             .expect("verified")
+                            .safe
                     );
                 }
                 assert_eq!(
@@ -285,15 +236,73 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
                     1
                 );
                 assert!(
-                    !prepare_return(&mut copy, (db.wid, 2), Some(&ledger), 11).expect("wrong cut")
+                    !prepare_return(&mut copy, (db.wid, 2, 7), Some(&ledger), 11)
+                        .expect("wrong cut")
+                        .safe
                 );
                 assert!(
-                    !prepare_return(&mut copy, (uuid::Uuid::new_v4(), 1), Some(&ledger), 11)
+                    !prepare_return(&mut copy, (uuid::Uuid::new_v4(), 1, 7), Some(&ledger), 11)
                         .expect("wrong workspace")
+                        .safe
                 );
+                assert!(
+                    !prepare_return(&mut copy, (db.wid, 1, 8), Some(&ledger), 11)
+                        .expect("stale authority")
+                        .safe
+                );
+                copy.execute_batch("INSERT INTO agent_routines VALUES('s','b','changed','prompt','interval',300000,NULL,'UTC',1,1,2,1,'monitor',NULL,NULL);
+                INSERT INTO routine_occurrences VALUES('pending','r',1,900001,'pending',NULL,1,'name','prompt','monitor','schedule',NULL,NULL,NULL,NULL,0,5,NULL);
+                INSERT INTO routine_occurrences VALUES('backoff','r',1,1200001,'retrying','prev',1,'name','prompt','monitor','schedule',NULL,'retry',1,NULL,1,5,1200002);").expect("pending slots");
+                ledger.cursors.push(Cursor {
+                    id: "s".into(),
+                    version: 3,
+                    due: Some(7),
+                    enabled: true,
+                });
+                ledger.skipped = vec![
+                    ("pending".into(), "r".into(), 900001),
+                    ("backoff".into(), "r".into(), 1200001),
+                ];
+                let result = prepare_return(&mut copy, (db.wid, 1, 7), Some(&ledger), 11)
+                    .expect("selective");
+                assert!(result.safe);
+                assert_eq!(result.frozen, ["s"]);
+                assert_eq!(
+                    copy.query_row(
+                        "SELECT next_due_at FROM agent_routines WHERE id='r' AND enabled=1",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .expect("advanced"),
+                    1500001
+                );
+                assert_eq!(
+                    copy.query_row(
+                        "SELECT count(*) FROM routine_occurrences WHERE status='skipped'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .expect("skipped"),
+                    3
+                );
+                ledger.manual_ids.push(("colliding".into(), "r".into(), 1));
+                assert!(
+                    !prepare_return(&mut copy, (db.wid, 1, 7), Some(&ledger), 11)
+                        .expect("conflict")
+                        .safe
+                );
+                assert_eq!(
+                    copy.query_row("SELECT sum(enabled) FROM agent_routines", [], |r| r
+                        .get::<_, i64>(0))
+                        .expect("fenced"),
+                    0
+                );
+                ledger.manual_ids.pop();
                 ledger.unsettled = true;
                 assert!(
-                    !prepare_return(&mut copy, (db.wid, 1), Some(&ledger), 11).expect("unsettled")
+                    !prepare_return(&mut copy, (db.wid, 1, 7), Some(&ledger), 11)
+                        .expect("unsettled")
+                        .safe
                 );
                 ledger.unsettled = false;
                 copy.execute(
@@ -302,9 +311,15 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
                 )
                 .expect("old worker");
                 assert!(
-                    !prepare_return(&mut copy, (db.wid, 1), Some(&ledger), 11).expect("running")
+                    !prepare_return(&mut copy, (db.wid, 1, 7), Some(&ledger), 11)
+                        .expect("running")
+                        .safe
                 );
-                assert!(!prepare_return(&mut copy, (db.wid, 1), None, 11).expect("safe"));
+                assert!(
+                    !prepare_return(&mut copy, (db.wid, 1, 7), None, 11)
+                        .expect("safe")
+                        .safe
+                );
                 assert_eq!(
                     copy.query_row("SELECT enabled FROM agent_routines", [], |r| r
                         .get::<_, i64>(0))

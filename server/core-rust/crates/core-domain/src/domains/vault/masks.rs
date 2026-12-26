@@ -22,6 +22,19 @@ pub struct Masks {
     order: OnceLock<Vec<usize>>,
 }
 impl Masks {
+    /// Map only string leaves in a typed wire value. Protocol keys, booleans
+    /// and numeric fields are never candidates. Avoid recursion on remote schemas.
+    pub fn redact_strings(value: &mut Value, mut redact: impl FnMut(&str) -> String) {
+        let mut todo = vec![value];
+        while let Some(v) = todo.pop() {
+            match v {
+                Value::String(s) => *s = redact(s),
+                Value::Object(o) => todo.extend(o.values_mut()),
+                Value::Array(a) => todo.extend(a.iter_mut()),
+                _ => {}
+            }
+        }
+    }
     pub fn include(&mut self, values: &Values) {
         use base64::{
             Engine,
@@ -118,7 +131,11 @@ impl Masks {
         (out, pos)
     }
     pub fn redact(&self, text: &str) -> String {
-        self.scan(text, true, &mut 0).0
+        self.redact_counted(text, &mut 0)
+    }
+    /// Count only replacements, even when the input contains literal mask labels.
+    pub fn redact_counted(&self, text: &str, count: &mut usize) -> String {
+        self.scan(text, true, count).0
     }
     pub fn stream(&self) -> StreamMasker<'_> {
         StreamMasker {

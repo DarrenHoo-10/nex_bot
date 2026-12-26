@@ -1,4 +1,11 @@
 use super::*;
+pub(super) const SWEEP_PAGE: &str = "SELECT id,legacy_seq FROM app.agent_jobs WHERE wid=$1 AND ($2::bigint IS NULL OR legacy_seq>$2) ORDER BY legacy_seq LIMIT 100";
+pub(super) fn sweep_query() -> String {
+    selection(
+        "AND j.id=ANY($2)",
+        "SELECT to_jsonb(q)-'wid' FROM jobs q WHERE NOT hidden AND NOT history AND archived_at IS NULL AND round_end IS NOT NULL AND state IN ('failed','blocked','question') AND reported_task=task_id AND message_id IS NOT NULL AND activity<=$3 ORDER BY legacy_seq",
+    )
+}
 impl PgWrite {
     pub async fn change_archive(
         &mut self,
@@ -40,7 +47,21 @@ impl PgWrite {
             return Err(CoreError::Invalid);
         }
         let targets = targets(&input)?;
-        let current = self.jobs(port, Some(bot), None, None).await?;
+        let ids = targets
+            .iter()
+            .map(|v| get(v, "id"))
+            .collect::<Result<Vec<_>>>()?;
+        let rows = sqlx::query_scalar(&selection(
+            "AND j.bot_id=$2 AND j.id=ANY($3)",
+            "SELECT to_jsonb(f)-'wid' FROM facts f WHERE NOT hidden",
+        ))
+        .bind(wid)
+        .bind(bot)
+        .bind(ids)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let current = self.project_jobs(port, rows).await?;
         for mut t in targets {
             let Some(j) = current
                 .iter()
@@ -79,10 +100,31 @@ impl PgWrite {
             .bind(wid).bind(batch).bind(bot).bind(key).bind(signature).bind(source).bind(message).bind(action).bind(result.to_string()).bind(now).execute(self.connection()).await.map_err(db_error)?;
         Ok(result)
     }
-    pub async fn sweep_jobs(&mut self, port: &dyn Reader<Self>) -> Result<()> {
+    pub async fn sweep_jobs(&mut self, port: &dyn Reader<Self>) -> Result<bool> {
         let now = self.job_lock().await?;
         let mut by_bot = std::collections::BTreeMap::<String, Vec<Value>>::new();
-        for j in self.jobs(port, None, None, None).await? {
+        let cursor = self.scan_position("archive").await?.0;
+        let page: Vec<(String, i64)> = sqlx::query_as(SWEEP_PAGE)
+            .bind(self.context().wid())
+            .bind(cursor)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+        let more = page.len() == 100;
+        self.advance_scan("archive", page.last().map(|p| p.1), more, false)
+            .await?;
+        if page.is_empty() {
+            return Ok(false);
+        }
+        let ids: Vec<&str> = page.iter().map(|p| p.0.as_str()).collect();
+        let rows = sqlx::query_scalar(&sweep_query())
+            .bind(self.context().wid())
+            .bind(ids)
+            .bind(now - 24 * HOUR)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+        for j in self.project_jobs(port, rows).await? {
             if j.history || j.view["archiveAt"].as_i64().is_none_or(|t| t > now) {
                 continue;
             }
@@ -94,16 +136,21 @@ impl PgWrite {
         }
         for (bot, list) in by_bot {
             for batch in list.chunks(100) {
-                self.change_archive(
-                    port,
-                    "archive",
-                    &json!({"botId":bot,"targets":batch,"clientId":Uuid::new_v4()}),
-                    "auto",
-                    None,
-                )
-                .await?;
+                self.begin_workflow_item().await?;
+                let outcome = self
+                    .change_archive(
+                        port,
+                        "archive",
+                        &json!({"botId":bot,"targets":batch,"clientId":Uuid::new_v4()}),
+                        "auto",
+                        None,
+                    )
+                    .await;
+                if self.finish_workflow_item(outcome).await?.failed() {
+                    self.record_job_issue("archive", &bot, now).await?;
+                }
             }
         }
-        Ok(())
+        Ok(more)
     }
 }

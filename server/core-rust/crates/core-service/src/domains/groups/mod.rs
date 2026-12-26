@@ -7,32 +7,36 @@ use axum::{
 use core_domain::{
     access::{WorkspaceContext, WriteFence},
     domains::{
-        groups::{DRAIN, Runtime},
+        groups::{DRAIN, Reader, Runtime},
         vault::VaultKey,
     },
 };
-use core_store::{Store, WriteTx, domains::groups::Services, postgres::PgWrite};
+use core_store::{
+    Store, WriteTx,
+    domains::groups::Services,
+    postgres::{PgRead, PgWrite},
+};
 use core_wire::public::LegacyResponse;
 use serde_json::Value;
 use std::time::Duration;
 
-pub struct Groups(pub Box<dyn Runtime<PgWrite>>);
+pub struct Groups(pub Box<dyn Runtime<PgWrite>>, pub Box<dyn Reader<PgRead>>);
 pub const ROUTES: &[Route] = &[
     Route::new("/api/groups/create", Timeout::Normal, || post(handle)),
-    Route::new("/api/groups/defaults", Timeout::Normal, || post(handle)),
+    Route::new("/api/groups/defaults", Timeout::Normal, || post(read)).authenticate_only(),
     Route::new("/api/groups/delete", Timeout::Normal, || post(handle)),
     Route::new("/api/groups/dispatch-consent", Timeout::Normal, || {
         post(handle)
     }),
-    Route::new("/api/groups/file", Timeout::Normal, || post(handle)),
-    Route::new("/api/groups/get", Timeout::Normal, || post(handle)),
-    Route::new("/api/groups/history", Timeout::Normal, || post(handle)),
-    Route::new("/api/groups/list", Timeout::Normal, || post(handle)),
+    Route::new("/api/groups/file", Timeout::Normal, || post(read)).authenticate_only(),
+    Route::new("/api/groups/get", Timeout::Normal, || post(read)).authenticate_only(),
+    Route::new("/api/groups/history", Timeout::Normal, || post(read)).authenticate_only(),
+    Route::new("/api/groups/list", Timeout::Normal, || post(read)).authenticate_only(),
     Route::new("/api/groups/mention", Timeout::Normal, || post(handle)),
     Route::new("/api/groups/read", Timeout::Normal, || post(handle)),
     Route::new("/api/groups/resume", Timeout::Normal, || post(handle)),
     Route::new("/api/groups/retry", Timeout::Normal, || post(handle)),
-    Route::new("/api/groups/search", Timeout::Normal, || post(handle)),
+    Route::new("/api/groups/search", Timeout::Normal, || post(read)).authenticate_only(),
     Route::new("/api/groups/send", Timeout::Normal, || post(handle)),
     Route::new("/api/groups/stop", Timeout::Normal, || post(handle)),
     Route::new("/api/groups/summarize", Timeout::Normal, || post(handle)),
@@ -42,6 +46,31 @@ pub const ROUTES: &[Route] = &[
     }),
     Route::new("/api/groups/upload", Timeout::Upload, || post(handle)).body_limit(36_000_000),
 ];
+
+async fn read(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    path: MatchedPath,
+    input: LegacyJson<Value>,
+) -> Result<Response, ApiError> {
+    let groups = state.service::<Groups>()?;
+    let key = state.service::<VaultKey>()?;
+    let svc = Services {
+        port: &*groups.0,
+        key: &key,
+    };
+    let op = path
+        .as_str()
+        .strip_prefix("/api/groups/")
+        .ok_or(core_domain::CoreError::NotFound)?;
+    let body = state
+        .store()?
+        .read(&ctx)
+        .await?
+        .read_group(&*groups.1, &svc, op, &input.value)
+        .await?;
+    Ok(legacy(LegacyResponse { status: 200, body }))
+}
 
 async fn handle(
     State(state): State<AppState>,
@@ -83,7 +112,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             let more = tx
                 .drain_groups(&svc, matches!(run.phase, jobs::Phase::Recover))
                 .await?;
-            tx.commit().await?;
+            tx.commit_workflow_batch().await?;
             Ok(Some(
                 tokio::time::Instant::now()
                     + if more {

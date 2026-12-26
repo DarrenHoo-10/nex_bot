@@ -1,6 +1,59 @@
 use super::*;
 use Op::*;
+fn memory_visible(row: &Value) -> bool {
+    row["sensitivity"] == "normal" && matches!(row["scope"].as_str(), Some("workspace" | "project"))
+}
+pub(super) fn normalize(op: Op, data: &mut Value) -> Result<()> {
+    let page = match op {
+        Recall => Some((10, 30)),
+        Memories => Some((30, 100)),
+        Search => Some((10, 20)),
+        _ => None,
+    };
+    if let Some((default, max)) = page {
+        data["limit"] = json!(clamp(&data["limit"], default, 1, max));
+    }
+    if matches!(op, RequestSecret | Rename | DeleteSecret) {
+        let version = data
+            .get("expectedVersion")
+            .filter(|v| !v.is_null())
+            .or_else(|| data.get("version"));
+        if let Some(v) = version {
+            let n = integer(v)
+                .filter(|n| v.is_number() && *n >= 1)
+                .ok_or_else(|| invalid("密钥版本号无效"))?;
+            data["expectedVersion"] = json!(n);
+        } else if let Some(obj) = data.as_object_mut() {
+            obj.remove("expectedVersion");
+        }
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove("version");
+        }
+    }
+    if op == SaveMemory && (data["supersede"] == true || data.get("expectedVersion").is_some()) {
+        return Err(invalid(
+            "supersede 和 expectedVersion 仅用于修改已有记忆，请传入 id",
+        ));
+    }
+    Ok(())
+}
 impl PgWrite {
+    async fn cli_exclusions(&mut self, port: &Port, op: Op) -> Result<Vec<String>> {
+        if !matches!(op, Sessions | Session | SendCli | Interrupt) {
+            return Ok(vec![]);
+        }
+        let mut hidden: Vec<String> =
+            sqlx::query_scalar("SELECT session_key FROM app.group_cli_sessions WHERE wid=$1")
+                .bind(self.context().wid())
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+        let workers = port.group_workers(self, &hidden).await?;
+        hidden.extend(workers);
+        hidden.sort_unstable();
+        hidden.dedup();
+        Ok(hidden)
+    }
     pub async fn external_api(
         &mut self,
         svc: &Services<'_>,
@@ -100,8 +153,15 @@ impl PgWrite {
                 return Err(CoreError::Forbidden);
             }
             _ => {
-                self.scope_external(op, object, v).await?;
+                let object = if matches!(op, Memory | EditMemory) {
+                    memory_id(object)?
+                } else {
+                    object
+                };
+                let excluded = self.cli_exclusions(svc.port, op).await?;
+                self.scope_external(op, object, v, &excluded)?;
                 let mut data = v.clone();
+                normalize(op, &mut data)?;
                 if matches!(op, Recall | Search | Books | Secrets)
                     && let Some(q) = v.get("q")
                 {
@@ -120,6 +180,17 @@ impl PgWrite {
                     } else {
                         "workspace"
                     });
+                }
+                if matches!(
+                    op,
+                    NewMemory | SaveMemory | EditMemory | Memory | Recall | Memories
+                ) {
+                    data["excludeBotScope"] = json!(true);
+                    if matches!(op, Memory | EditMemory) {
+                        data["id"] = json!(object);
+                    }
+                }
+                if matches!(op, NewMemory | SaveMemory | EditMemory) {
                     data["sourceKind"] = json!("external_bot");
                     data["sourceRef"] = json!(format!("ext-bot:{}", bot.id));
                 }
@@ -139,6 +210,25 @@ impl PgWrite {
                         attrs.remove(k);
                     }
                 }
+                if op == EditMemory {
+                    let probe = svc
+                        .port
+                        .resource(
+                            self,
+                            Resource {
+                                actor: &bot,
+                                operation: Memory,
+                                object,
+                                sub: "",
+                                input: &json!({"excludeBotScope":true,"id":object}),
+                                excluded_sessions: &[],
+                            },
+                        )
+                        .await?;
+                    if !matches!(probe,Response::Json(ref row) if memory_visible(row)) {
+                        return Err(error(403, "受限记忆不支持外部修改"));
+                    }
+                }
                 let res = svc
                     .port
                     .resource(
@@ -149,69 +239,119 @@ impl PgWrite {
                             object,
                             sub,
                             input: &data,
+                            excluded_sessions: &excluded,
                         },
                     )
                     .await?;
-                return self.scoped_response(op, object, res).await;
+                return self.scoped_response(svc.port, op, object, res).await;
             }
         };
         Ok(Response::Json(out))
     }
-    async fn scope_external(&mut self, op: Op, object: &str, v: &Value) -> Result<()> {
-        match op{
- Session|SendCli|Interrupt=>{
- if object.trim().is_empty()||object.len()>300||sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.group_cli_sessions WHERE wid=$1 AND session_key=$2)").bind(self.context().wid()).bind(object).fetch_one(self.connection()).await.map_err(db_error)?{return Err(error(404,"NexAgent 会话不存在"))}
- }
- Start=>{if text(&v["cwd"],4096)?.split(['\\','/']).any(|p|matches!(p,"."|"..")){return Err(invalid("目录不能包含 . 或 .. 段"))}}
- Find=>{
- if v.get("source").is_some(){return Err(invalid("外部助手不支持查看原话"))}
- let q=v["query"].as_str().is_some_and(|s|!s.trim().is_empty());let open=v["open"].as_str().is_some_and(|s|!s.trim().is_empty());
- if q==open||["query","open"].iter().any(|k|v.get(*k).is_some_and(|n|!n.is_string())){return Err(invalid("query 和 open 必须且只能提供一个非空字符串"))}
- if open&&v.get("project").is_some(){return Err(invalid("open 模式不接受 project 参数"))}
- }
- Fetch=>net::validate_fetch(v)?,
- EditTodo if v["action"].as_str().is_some_and(|a|!matches!(a.trim(),""|"complete"|"reopen"))=>return Err(invalid("仅支持 complete 或 reopen 操作")),
- Todos if v["status"].as_str().is_some_and(|s|!matches!(s.trim().to_ascii_lowercase().as_str(),""|"open"|"all"|"todo"|"running"|"review"|"done"))=>return Err(invalid("待办状态筛选无效")),
- _=>{}
- }
+    fn scope_external(&self, op: Op, object: &str, v: &Value, excluded: &[String]) -> Result<()> {
+        match op {
+            Session | SendCli | Interrupt => {
+                if object.trim().is_empty()
+                    || object.len() > 300
+                    || excluded.iter().any(|s| s == object.trim())
+                {
+                    return Err(error(404, "NexAgent 会话不存在"));
+                }
+            }
+            Start => {
+                if text(&v["cwd"], 4096)?
+                    .split(['\\', '/'])
+                    .any(|p| matches!(p, "." | ".."))
+                {
+                    return Err(invalid("目录不能包含 . 或 .. 段"));
+                }
+            }
+            Find => {
+                if v.get("source").is_some() {
+                    return Err(invalid("外部助手不支持查看原话"));
+                }
+                let q = v["query"].as_str().is_some_and(|s| !s.trim().is_empty());
+                let open = v["open"].as_str().is_some_and(|s| !s.trim().is_empty());
+                if q == open
+                    || ["query", "open"]
+                        .iter()
+                        .any(|k| v.get(*k).is_some_and(|n| !n.is_string()))
+                {
+                    return Err(invalid("query 和 open 必须且只能提供一个非空字符串"));
+                }
+                if open && v.get("project").is_some() {
+                    return Err(invalid("open 模式不接受 project 参数"));
+                }
+            }
+            Fetch => net::validate_fetch(v)?,
+            EditTodo
+                if v["action"]
+                    .as_str()
+                    .is_some_and(|a| !matches!(a.trim(), "" | "complete" | "reopen")) =>
+            {
+                return Err(invalid("仅支持 complete 或 reopen 操作"));
+            }
+            Todos
+                if v["status"].as_str().is_some_and(|s| {
+                    !matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "" | "open" | "all" | "todo" | "running" | "review" | "done"
+                    )
+                }) =>
+            {
+                return Err(invalid("待办状态筛选无效"));
+            }
+            _ => {}
+        }
         Ok(())
     }
     async fn scoped_response(
         &mut self,
+        port: &Port,
         op: Op,
         object: &str,
         mut response: Response,
     ) -> Result<Response> {
+        let excluded = self.cli_exclusions(port, op).await?;
+        if matches!(op, Session | SendCli | Interrupt) {
+            self.scope_external(op, object, &Value::Null, &excluded)?;
+        }
+        if matches!(op, Memory | EditMemory | Memories | Sessions)
+            && !matches!(response, Response::Json(_))
+        {
+            return Err(CoreError::Forbidden);
+        }
         if let Response::Json(ref mut v) = response {
-            if matches!(op, Memory | EditMemory)
-                && v["sensitivity"].as_str().is_some_and(|s| s != "normal")
-            {
-                return Err(error(403, "受限记忆不支持外部读取"));
+            if matches!(op, Memory | EditMemory) && !memory_visible(v) {
+                return Err(error(
+                    403,
+                    if op == EditMemory {
+                        "受限记忆不支持外部修改"
+                    } else {
+                        "受限记忆不支持外部读取"
+                    },
+                ));
             }
-            if op == Memories
-                && let Some(items) = v["items"].as_array_mut()
-            {
-                items.retain(|item| item["sensitivity"] == "normal")
+            if op == Memories {
+                v["items"]
+                    .as_array_mut()
+                    .ok_or(CoreError::Forbidden)?
+                    .retain(memory_visible);
             }
-            if matches!(op, Session | SendCli | Interrupt) {
-                self.scope_external(op, object, &Value::Null).await?
-            }
-            if op == Sessions
-                && let Some(items) = v["sessions"].as_array_mut()
-            {
-                let hidden: Vec<String> = sqlx::query_scalar(
-                    "SELECT session_key FROM app.group_cli_sessions WHERE wid=$1",
-                )
-                .bind(self.context().wid())
-                .fetch_all(self.connection())
-                .await
-                .map_err(db_error)?;
-                items.retain(|item| {
-                    item["key"]
-                        .as_str()
-                        .is_some_and(|s| !hidden.iter().any(|h| h == s))
-                });
-                v["total"] = json!(items.len());
+            if op == Sessions {
+                let rows = v["sessions"].as_array().ok_or(CoreError::Forbidden)?;
+                if rows.len() > 40
+                    || v["total"]
+                        .as_u64()
+                        .is_none_or(|n| rows.len() != n.min(40) as usize)
+                    || rows.iter().any(|item| {
+                        item["key"].as_str().is_none_or(|key| {
+                            key.trim().is_empty() || excluded.iter().any(|s| s == key)
+                        }) || item["hidden"] == true
+                    })
+                {
+                    return Err(CoreError::Forbidden);
+                }
             }
         }
         Ok(response)
@@ -224,9 +364,10 @@ impl PgWrite {
         ticket: &str,
     ) -> Result<Response> {
         let bot = actor(&self.credentials(digest, false, true).await?)?;
-        self.scope_external(r.op, &r.object, &r.data).await?;
+        let excluded = self.cli_exclusions(svc.port, r.op).await?;
+        self.scope_external(r.op, &r.object, &r.data, &excluded)?;
         let res = svc.port.result(self, &bot, ticket).await?;
-        self.scoped_response(r.op, &r.object, res).await
+        self.scoped_response(svc.port, r.op, &r.object, res).await
     }
     pub async fn external_task_wait(&mut self, digest: &str, task: &str) -> Result<Value> {
         self.credentials(digest, false, true).await?;

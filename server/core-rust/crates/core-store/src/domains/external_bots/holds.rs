@@ -5,7 +5,21 @@ fn active(d: &Device, s: &mut Value, now: i64) -> bool {
     }
     d.calls > 0 || (d.sessions > 0 && now - s["busy"].as_i64().unwrap_or(now) < 1_800_000)
 }
-fn expire(s: &mut Value, now: i64) {
+pub(super) fn expire(s: &mut Value, now: i64) {
+    if s["unknown"] == true {
+        // Old rows may have lost pending. last is the Core-issued lease sequence.
+        let until = s["unknownUntil"].as_i64().unwrap_or_else(|| {
+            s["pending"]["startedAt"]
+                .as_i64()
+                .or_else(|| s["last"].as_i64())
+                .unwrap_or(0)
+                .saturating_add(660000)
+        });
+        if now >= until {
+            s["unknown"] = json!(false);
+            s["retryAt"] = json!(0);
+        }
+    }
     for (name, ttl) in [("current", 660000), ("pending", 25000)] {
         if s[name]["startedAt"]
             .as_i64()
@@ -13,6 +27,14 @@ fn expire(s: &mut Value, now: i64) {
         {
             s[name] = Value::Null
         }
+    }
+    if s["release"] == true
+        && s["current"].is_null()
+        && s["pending"].is_null()
+        && s["unknown"] != true
+        && s["releasedAt"].as_i64().unwrap_or(0).saturating_add(660000) <= now
+    {
+        s["release"] = json!(false);
     }
 }
 impl PgWrite {
@@ -44,7 +66,10 @@ impl PgWrite {
             .device(self, device)
             .await?
             .ok_or(CoreError::Forbidden)?;
-        let seq = integer(&input["seq"]).unwrap_or(0);
+        let seq = match input.get("seq") {
+            None => 0,
+            Some(value) => integer(value).ok_or_else(|| invalid("租约序号无效"))?,
+        };
         if seq < 0 || seq > now + 60000 {
             return Err(invalid("租约序号无效"));
         }
@@ -83,7 +108,10 @@ impl PgWrite {
             }
         }
         if s["current"].is_object() {
-            s["accepted"] = s["current"]["leaseSeq"].clone()
+            s["accepted"] = s["current"]["leaseSeq"].clone();
+            if s["unknown"] != true {
+                s["renewing"] = json!(false);
+            }
         }
         let superseded = !lease.is_empty()
             && s["current"].is_object()
@@ -106,13 +134,15 @@ impl PgWrite {
         if d.sessions > 0 || d.calls > 0 {
             return Err(error(409, "设备有活跃会话或调用，暂不能休眠"));
         }
-        if s["pending"].is_null() && s["current"].is_null() {
+        if s["pending"].is_null() && s["current"].is_null() && s["unknown"] != true {
             if d.online {
                 return Err(error(409, "设备没有可释放的保活租约"));
             }
             return Ok(json!({"ok":true,"state":"asleep"}));
         }
         s["release"] = json!(true);
+        s["releasedAt"] = json!(self.external_now().await?);
+        s["renewing"] = json!(false);
         self.save_slots(&bot, device, &s).await?;
         Ok(json!({"ok":true,"state":"releasing"}))
     }
@@ -131,13 +161,29 @@ impl PgWrite {
         let view = |ok: bool, detail: &str| {
             Response::Json(json!({"ok":ok,"detail":detail,"online":d.online}))
         };
+        let info = self.device_wake_info(device).await?;
+        if !info.as_ref().is_some_and(|i| i.wakeable) {
+            return Ok(view(
+                false,
+                info.as_ref()
+                    .and_then(|i| i.wake_error.as_deref())
+                    .unwrap_or("该设备未配置远程唤醒"),
+            ));
+        }
         let Some((bot, mut s)) = self.slots(device).await? else {
             return Ok(view(false, "该设备未配置远程唤醒"));
         };
         if s["pending"].is_object()
+            && s["release"] != true
             && let Some(k) = s["receipt"].as_str()
         {
-            return Ok(Response::Pending(k.into()));
+            let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.external_wakes w JOIN app.outbox o ON (o.wid,o.payload_ref)=(w.wid,w.id)
+               WHERE w.wid=$1 AND w.id=$2 AND w.kind='hold' AND o.kind='external.wake'
+               AND (w.result->>'ok'='true' OR (w.result IS NULL AND o.state IN ('ready','claimed','sending'))))")
+               .bind(self.context().wid()).bind(k).fetch_one(self.connection()).await.map_err(db_error)?;
+            if live {
+                return Ok(Response::Pending(k.into()));
+            }
         }
         if !force && d.online {
             return Ok(view(true, "设备已在线"));
@@ -166,7 +212,9 @@ impl PgWrite {
             s["receipt"] = json!(k);
             s["last"] = json!(seq);
             s["release"] = json!(false);
+            s["renewing"] = json!(s["current"].is_object() || s["renewing"] == true);
             s["unknown"] = json!(true);
+            s["unknownUntil"] = json!(now + 660000);
             self.save_slots(&bot, device, &s).await?
         }
         Ok(result)
@@ -195,6 +243,9 @@ impl PgWrite {
             if status.is_some_and(|code| !(200..300).contains(&code)) {
                 s["pending"] = Value::Null
             }
+            if status.is_some() {
+                s["renewing"] = json!(false);
+            }
             let failures = s["failures"].as_i64().unwrap_or_default() + 1;
             s["failures"] = json!(failures);
             s["retryAt"] = json!(
@@ -213,7 +264,7 @@ impl PgWrite {
         let now = self.ext_lock().await?;
         let wid = self.context().wid();
         sqlx::query("UPDATE app.external_bot_pairing_codes SET status='expired' WHERE wid=$1 AND status='pending' AND expires_at<=$2").bind(wid).bind(now).execute(self.connection()).await.map_err(db_error)?;
-        let ids:Vec<String>=sqlx::query_scalar("SELECT device_id FROM app.external_holds WHERE wid=$1 AND (jsonb_typeof(state->'current')='object' OR jsonb_typeof(state->'pending')='object')").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
+        let ids:Vec<String>=sqlx::query_scalar("SELECT device_id FROM app.external_holds WHERE wid=$1 AND (jsonb_typeof(state->'current')='object' OR jsonb_typeof(state->'pending')='object' OR state->>'unknown'='true' OR state->>'renewing'='true' OR state->>'release'='true')").bind(wid).fetch_all(self.connection()).await.map_err(db_error)?;
         for device in ids {
             let Some((bot, mut s)) = self.slots(&device).await? else {
                 continue;
@@ -221,15 +272,19 @@ impl PgWrite {
             let Some(d) = svc.port.device(self, &device).await? else {
                 continue;
             };
-            let renew = s["current"]["startedAt"]
-                .as_i64()
-                .is_some_and(|t| now - t >= 580000)
+            let renew = (s["renewing"] == true
+                || s["current"]["startedAt"]
+                    .as_i64()
+                    .is_some_and(|t| now - t >= 580000))
                 && s["pending"].is_null()
                 && s["release"] != true
                 && s["unknown"] != true
                 && s["retryAt"].as_i64().unwrap_or_default() <= now
                 && d.online
                 && active(&d, &mut s, now);
+            if s["renewing"] == true && s["unknown"] != true {
+                s["renewing"] = json!(false);
+            }
             self.save_slots(&bot, &device, &s).await?;
             if renew {
                 self.external_hold(svc, &device, true).await?;

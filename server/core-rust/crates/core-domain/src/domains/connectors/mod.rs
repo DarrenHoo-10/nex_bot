@@ -27,6 +27,7 @@ pub const GITHUB: &str = "https://api.github.com";
 pub const MAIL_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
 pub const GH_SCOPE: &str = "repo notifications read:org workflow";
 pub const GMAIL_AUTH: &str = "Gmail 授权已失效，请重新连接";
+pub const GH_REFRESH_UNKNOWN: &str = "GitHub 授权刷新结果未确认，请重新连接";
 pub const GH_AUTH: &str = "GitHub 授权已失效，请重新连接";
 pub fn owner(c: &WorkspaceContext) -> Result<&crate::access::Session> {
     if matches!(c.principal(),Principal::User(id) if id=="local-owner") {
@@ -65,8 +66,11 @@ pub struct Delivery<'a> {
     pub content: &'a str,
     pub task: bool,
 }
-pub trait Runtime<T>: Send + Sync {
+pub trait SessionCheck<T>: Send + Sync {
     fn session<'a>(&'a self, tx: &'a mut T, id: &'a str, version: i64) -> Pending<'a, bool>;
+}
+/// Session revocation is checked in the same transaction as the protected read or write.
+pub trait Runtime<T, R>: SessionCheck<T> + SessionCheck<R> {
     fn route<'a>(&'a self, tx: &'a mut T, change: RouteChange<'a>) -> Pending<'a, ()>;
     fn deliver<'a>(&'a self, tx: &'a mut T, event: Delivery<'a>) -> Pending<'a, Option<String>>;
     fn audit<'a>(&'a self, tx: &'a mut T, action: &'static str, id: &'a str) -> Pending<'a, ()>;
@@ -201,9 +205,12 @@ pub fn connector_url(raw: &Value, private: bool) -> Result<String> {
         }
         if matches!(host, "0.0.0.0" | "::")
             || host.starts_with("169.254.")
-            || host
-                .parse::<std::net::Ipv6Addr>()
-                .is_ok_and(|ip| ip.is_unicast_link_local())
+            || host.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| {
+                ip.is_unicast_link_local()
+                    || ip
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_unspecified() || v4.is_link_local())
+            })
         {
             return Err(invalid("不能连接未指定地址或链路本地地址"));
         }

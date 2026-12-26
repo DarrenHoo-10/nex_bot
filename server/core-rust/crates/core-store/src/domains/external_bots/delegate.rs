@@ -11,7 +11,7 @@ impl PgWrite {
             .get("replyTo")
             .filter(|x| !x.is_null())
             .or_else(|| v.get("replyToMessageId").filter(|x| !x.is_null()))
-            .or_else(|| v.get("replyToSeq"));
+            .or_else(|| v.get("replyToSeq").filter(|x| !x.is_null()));
         let reference = match explicit {
             Some(Value::String(s)) => Some(s.trim().to_owned()),
             Some(n) if n.is_number() && integer(n).is_some() => Some(n.to_string()),
@@ -22,12 +22,11 @@ impl PgWrite {
         let Some((call,msg,seq,at))=sqlx::query_as::<_,(String,String,i64,i64)>("SELECT call_id,message_id,message_seq,created_at FROM app.external_bot_delegations WHERE wid=$1 AND bot_id=$2 AND closed_at IS NULL AND reply_id IS NULL
  AND ($3::text IS NULL OR message_id=$3 OR message_seq::text=$3) ORDER BY message_seq LIMIT 1 FOR UPDATE")
  .bind(wid).bind(bot).bind(&reference).fetch_optional(self.connection()).await.map_err(db_error)? else{return Ok(())};
-        if at + DAY <= self.external_now().await?
-            || port.mail(self, bot, Mail::Visible(&msg)).await?.is_null()
+        if at + DAY <= self.external_now().await? || port.visible(self, bot, &msg).await?.is_none()
         {
             return Ok(());
         }
-        if reference.is_none() && port.mail(self, bot, Mail::Intervening(seq)).await? != false {
+        if reference.is_none() && port.intervening(self, bot, seq).await? {
             return Ok(());
         }
         sqlx::query("UPDATE app.external_bot_delegations SET reply_id=$3 WHERE wid=$1 AND call_id=$2 AND reply_id IS NULL AND closed_at IS NULL").bind(wid).bind(call).bind(reply).execute(self.connection()).await.map_err(db_error)?;
@@ -79,30 +78,32 @@ impl PgWrite {
             .filter(|r| r["status"] == "active")
             .ok_or_else(|| error(404, "目标外部助手不存在或已停用"))?;
         let role = if source.starts_with("secret-") {
-            "system"
+            DmRole::System
         } else {
-            "user"
+            DmRole::User
         };
         let body = if let Some((_, name)) = from {
             format!("[来自 NexBot 助手「{name}」的消息]\n{content}")
         } else {
             content.to_string()
         };
-        let mut msg = svc
+        let published = svc
             .port
-            .mail(
+            .publish(
                 self,
                 bot,
-                Mail::Publish {
+                Publish {
                     role,
                     content: &body,
                     source,
                     sender: from.map(|s| s.0),
                     files: &[],
+                    session: None,
                 },
             )
             .await?;
-        if msg["duplicate"] != true {
+        let mut msg = json!(published);
+        if !published.duplicate {
             let p = Payload::Chat {
                 bot_id: bot,
                 chat_id: "dm",
@@ -144,19 +145,9 @@ impl PgWrite {
         }
         let client = prefix(&format!("ext-bot:{}:{op}", bot.id), 180);
         let label = format!("[来自外部助手「{}」的消息]\n{content}", bot.name);
-        let m = svc
-            .port
-            .mail(
-                self,
-                target,
-                Mail::Start {
-                    client: &client,
-                    content: &label,
-                },
-            )
-            .await?;
+        let m = svc.port.start_mail(self, target, &client, &label).await?;
         Ok(
-            json!({"ok":true,"targetBotId":target,"targetName":name,"external":false,"taskId":m["taskId"],"conversationId":m["conversationId"],"messageId":m["messageId"],"status":"running"}),
+            json!({"ok":true,"targetBotId":target,"targetName":name,"external":false,"taskId":m.task_id,"conversationId":m.conversation_id,"messageId":m.message_id,"status":"running"}),
         )
     }
     /// D08 calls this in the same transaction as the originating tool receipt.
@@ -226,8 +217,8 @@ impl PgWrite {
             return Ok(None);
         };
         let name = get(&ext, "bot_name")?;
-        let body = port.mail(self, target, Mail::Visible(&reply)).await?;
-        let Some(content) = body.as_str() else {
+        let body = port.visible(self, target, &reply).await?;
+        let Some(content) = body.as_deref() else {
             return Ok(None);
         };
         self.close_external_delegation(call).await?;
@@ -264,23 +255,19 @@ impl PgWrite {
                         continue;
                     }
                     let reply = port
-                        .mail(
-                            self,
-                            get(&r, "bot_id")?,
-                            Mail::Visible(get(&r, "reply_id")?),
-                        )
+                        .visible(self, get(&r, "bot_id")?, get(&r, "reply_id")?)
                         .await?;
-                    let Some(body) = reply.as_str() else {
+                    let Some(body) = reply.as_deref() else {
                         self.close_external_delegation(call).await?;
                         continue;
                     };
                     material(name, body)
                 };
-                if port
-                    .mail(
+                if !port
+                    .return_mail(
                         self,
                         sender,
-                        Mail::Return {
+                        ReturnMail {
                             conversation,
                             session: get(&r, "session_id")?,
                             source: &format!("ext-return:{call}"),
@@ -289,7 +276,6 @@ impl PgWrite {
                         },
                     )
                     .await?
-                    != true
                 {
                     continue;
                 }
