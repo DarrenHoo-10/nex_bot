@@ -458,3 +458,104 @@ async fn active_device_can_renew_only_after_uncertain_hold_authority_expires() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn device_sequence_cannot_authorize_an_unissued_or_foreign_hold() {
+    async fn scenario(db: Database) {
+        let key = VaultKey::from_root(&[9; 32], None).expect("key");
+        let (_, _, store) = seed(&db, "grok", &key).await;
+        let device = context(db.wid, Principal::Device("device".into())).await;
+        let f = device.claim(&store, &call()).await.expect("claim");
+        db.seed(&store,&device,&f,"UPDATE app.external_bots SET linked_device_id='device' WHERE wid=app.current_wid();
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'other','local-owner','active');
+            INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at)
+                VALUES(app.current_wid(),'other','grok',repeat('e',64),1,1);").await;
+        let mut tx = store.write(&device, &f).await.expect("write");
+        let now = tx.ext_lock().await.expect("lock");
+        let forged = id();
+        for (bot, origin) in [("b", "busy-device"), ("other", "device"), ("b", "device")] {
+            let lease = id();
+            let state =
+                json!({"last":now,"issued":{"leaseId":lease,"leaseSeq":now,"startedAt":now}});
+            sqlx::query("INSERT INTO app.external_holds(wid,device_id,bot_id,state) VALUES($1,$2,$3,$4) ON CONFLICT(wid,device_id) DO UPDATE SET bot_id=$3,state=$4")
+                .bind(db.wid).bind(origin).bind(bot).bind(&state).execute(tx.connection()).await.expect("issuance");
+            let wrong = if bot == "b" && origin == "device" {
+                &forged
+            } else {
+                &lease
+            };
+            for seq in [0, 1, now, now + 59000] {
+                let r = tx
+                    .external_hold_status(&Adapter, "device", &json!({"lease":wrong,"seq":seq}))
+                    .await
+                    .expect("status");
+                assert_eq!(r["superseded"], true);
+                assert_eq!(r["release"], true);
+                assert!(r["latestLeaseId"].is_null());
+            }
+            let saved: Value = sqlx::query_scalar(
+                "SELECT state FROM app.external_holds WHERE wid=$1 AND device_id=$2 AND bot_id=$3",
+            )
+            .bind(db.wid)
+            .bind(origin)
+            .bind(bot)
+            .fetch_one(tx.connection())
+            .await
+            .expect("unchanged");
+            assert_eq!(saved, state);
+        }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn late_hold_receipts_settle_issued_leases_after_pending_expires() {
+    async fn scenario(db: Database) {
+        let key = VaultKey::from_root(&[9; 32], None).expect("key");
+        let (_, svc, store) = seed(&db, "grok", &key).await;
+        let owner = context(db.wid, Principal::User("local-owner".into())).await;
+        let worker = context(db.wid, Principal::Job(WAKE.into())).await;
+        let f = owner.claim(&store, &call()).await.expect("claim");
+        db.seed(&store,&owner,&f,"UPDATE app.external_bots SET linked_device_id='device',wake_status='active',wake_url='https://test.example' WHERE wid=app.current_wid()").await;
+        for (elapsed, status) in [(26000i64, 500), (60000, 204)] {
+            let mut tx = store.write(&owner, &f).await.expect("issue");
+            let Response::Pending(ticket) = tx
+                .external_owner(&svc, Op::Wake, &json!({"deviceId":"device"}))
+                .await
+                .expect("hold")
+            else {
+                panic!("ticket")
+            };
+            tx.commit().await.expect("queued");
+            let mut tx = store.write(&worker, &f).await.expect("dispatch");
+            tx.lock_workflow().await.expect("lock");
+            let a = tx.claim_due(WAKE, 1).await.expect("claim").remove(0);
+            let job = tx
+                .external_dispatch(&svc, &a)
+                .await
+                .expect("dispatch")
+                .expect("live");
+            assert!(tx.sending_external(&svc, &a, &job).await.expect("send"));
+            tx.commit().await.expect("sent");
+            let mut tx = store.write(&worker, &f).await.expect("age");
+            tx.lock_workflow().await.expect("lock");
+            sqlx::query("UPDATE app.external_holds SET state=jsonb_set(jsonb_set(state,'{pending,startedAt}',to_jsonb((state#>>'{pending,startedAt}')::bigint-$2::bigint)),
+                 '{issued,startedAt}',to_jsonb((state#>>'{issued,startedAt}')::bigint-$2::bigint)) WHERE wid=$1 AND device_id='device'")
+                .bind(db.wid).bind(elapsed).execute(tx.connection()).await.expect("elapsed");
+            tx.commit().await.expect("aged");
+            store
+                .register_result(&worker, &f, &ExternalResult::Wake(&a, &job, Some(status)))
+                .await
+                .expect("receipt");
+            let state:Value=sqlx::query_scalar("SELECT state FROM app.external_holds WHERE wid=$1 AND device_id='device' AND state->>'receipt'=$2")
+                .bind(db.wid).bind(ticket).fetch_one(&db.admin).await.expect("state");
+            assert!(state["pending"].is_null());
+            assert_eq!(state["issued"].is_null(), status == 500);
+            assert_eq!(state["unknown"], false);
+            assert_eq!(state["renewing"], false);
+            let mut tx = store.write(&worker, &f).await.expect("cutover");
+            assert!(!tx.external_cutover().await.expect("fence").uncertain);
+        }
+    }
+    isolated(scenario).await;
+}

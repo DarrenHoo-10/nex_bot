@@ -5,6 +5,13 @@ fn active(d: &Device, s: &mut Value, now: i64) -> bool {
     }
     d.calls > 0 || (d.sessions > 0 && now - s["busy"].as_i64().unwrap_or(now) < 1_800_000)
 }
+// A new pending command supersedes every older issuance. The longer
+// issuance window is for acknowledgements after pending has expired.
+fn issued(s: &Value, lease: &str) -> bool {
+    !lease.is_empty()
+        && (s["pending"]["leaseId"] == lease
+            || (s["pending"].is_null() && s["issued"]["leaseId"] == lease))
+}
 pub(super) fn expire(s: &mut Value, now: i64) {
     if s["unknown"] == true {
         // Old rows may have lost pending. last is the Core-issued lease sequence.
@@ -86,50 +93,35 @@ impl PgWrite {
             return Err(invalid("租约编号无效"));
         }
         let release = s["release"] == true;
-        if !lease.is_empty() && d.online && !release {
-            // Late ACKs use the Core-issued timestamp, even after the short
-            // pending window. An unrelated lease must not clear uncertainty.
-            let matched = if s["pending"]["leaseId"] == lease {
-                Some(s["pending"].take())
-            } else if s["pending"].is_null() && s["issued"]["leaseId"] == lease {
-                Some(s["issued"].clone())
+        let matches = issued(&s, lease);
+        if !lease.is_empty() && !matches && s["current"]["leaseId"] != lease {
+            // Device sequence numbers never establish authority or extend a lease.
+            return Ok(json!({"deviceId":device,"online":d.online,"active":false,
+                "activeCalls":d.calls,"activeSessions":d.sessions,"release":true,"superseded":true,
+                "latestLeaseId":s["current"]["leaseId"],"serverTime":now}));
+        }
+        if matches && d.online && !release {
+            s["current"] = if s["pending"].is_null() {
+                s["issued"].take()
             } else {
-                None
+                s["pending"].take()
             };
-            if let Some(issued) = matched {
-                s["current"] = issued;
-                s["issued"] = Value::Null;
-                s["retryAt"] = json!(0);
-                s["failures"] = json!(0);
-                s["unknown"] = json!(false);
-                if let Some(receipt) = s["receipt"].as_str() {
-                    sqlx::query(
-                        "UPDATE app.external_wakes SET envelope=NULL,
+            s["issued"] = Value::Null;
+            s["retryAt"] = json!(0);
+            s["failures"] = json!(0);
+            s["unknown"] = json!(false);
+            if let Some(receipt) = s["receipt"].as_str() {
+                sqlx::query(
+                    "UPDATE app.external_wakes SET envelope=NULL,
                         result=jsonb_build_object('ok',true,'detail','已发送','acknowledged',true)
                         WHERE wid=$1 AND id=$2 AND bot_id=$3 AND kind='hold'",
-                    )
-                    .bind(self.context().wid())
-                    .bind(receipt)
-                    .bind(&bot)
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-                }
-            } else if s["pending"].is_null()
-                && s["issued"].is_null()
-                && s["unknown"] != true
-                && (s["current"].is_null() || seq > s["current"]["leaseSeq"].as_i64().unwrap_or(0))
-            {
-                // An imported legacy hold can lack a durable issuance row.
-                // Bound its recovery by local observation, never device time.
-                let next = if seq > 0 { seq } else { now };
-                if next > s["accepted"].as_i64().unwrap_or(0)
-                    && next > s["last"].as_i64().unwrap_or_default()
-                    && (seq > 0 || s["accepted"].is_null() && s["receipt"].is_null())
-                {
-                    s["current"] = json!({"leaseId":lease,"leaseSeq":next,"startedAt":now});
-                    s["last"] = json!(next);
-                }
+                )
+                .bind(self.context().wid())
+                .bind(receipt)
+                .bind(&bot)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
             }
         }
         if s["current"].is_object() {
@@ -138,14 +130,10 @@ impl PgWrite {
                 s["renewing"] = json!(false);
             }
         }
-        let superseded = !lease.is_empty()
-            && s["current"].is_object()
-            && s["current"]["leaseId"] != lease
-            && s["pending"]["leaseId"] != lease;
         let active = active(&d, &mut s, now);
         self.save_slots(&bot, device, &s).await?;
         Ok(
-            json!({"deviceId":device,"online":d.online,"active":active,"activeCalls":d.calls,"activeSessions":d.sessions,"release":release||superseded,"superseded":superseded,"latestLeaseId":s["current"]["leaseId"],"serverTime":now}),
+            json!({"deviceId":device,"online":d.online,"active":active,"activeCalls":d.calls,"activeSessions":d.sessions,"release":release,"superseded":false,"latestLeaseId":s["current"]["leaseId"],"serverTime":now}),
         )
     }
     pub(super) async fn external_sleep(&mut self, port: &Port, device: &str) -> Result<Value> {
@@ -263,7 +251,7 @@ impl PgWrite {
         let device = get(&v, "deviceId")?;
         if let Some((bot, mut s)) = self.slots(device).await?
             && bot == job.bot
-            && s["pending"]["leaseId"] == v["leaseId"]
+            && issued(&s, get(&v, "leaseId")?)
         {
             s["unknown"] = json!(status.is_none());
             if status.is_some_and(|code| !(200..300).contains(&code)) {
