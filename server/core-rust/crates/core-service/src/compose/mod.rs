@@ -58,29 +58,26 @@ impl Application {
         if !admission::endpoint(listener.local_addr()?) {
             return Err(io::Error::other("workspace requires loopback"));
         }
-        http::supervise_with(
-            &self.state,
-            JOBS,
-            http::serve(listener, self.router, self.state.shutdown.clone()),
-        )
-        .await
+        self.serve_bound(listener).await
     }
+
     async fn bind(self, addr: SocketAddr) -> io::Result<()> {
-        let shutdown = self.state.shutdown.clone();
-        http::supervise_with(&self.state, JOBS, async move {
-            #[cfg(unix)]
-            if std::env::var_os("CORE_SERVICE_SOCKET").is_some() {
-                let (listener, _socket) = http::private_socket::bind("CORE_SERVICE_SOCKET").await?;
-                return http::serve(listener, self.router, shutdown).await;
-            }
-            http::serve(
-                tokio::net::TcpListener::bind(addr).await?,
-                self.router,
-                shutdown,
-            )
+        #[cfg(unix)]
+        if std::env::var_os("CORE_SERVICE_SOCKET").is_some() {
+            let (listener, _socket) = http::private_socket::bind("CORE_SERVICE_SOCKET").await?;
+            return self.serve_bound(listener).await;
+        }
+        self.serve_bound(tokio::net::TcpListener::bind(addr).await?)
             .await
-        })
-        .await
+    }
+
+    async fn serve_bound<L>(self, listener: L) -> io::Result<()>
+    where
+        L: axum::serve::Listener,
+        L::Addr: std::fmt::Debug,
+    {
+        let server = http::serve(listener, self.router, self.state.shutdown.clone());
+        http::supervise_with(&self.state, JOBS, server).await
     }
 }
 

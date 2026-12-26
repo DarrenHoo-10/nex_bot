@@ -168,7 +168,9 @@ async fn change_cursor(stream: &mut reqwest::Response, pending: &mut Vec<u8>) ->
 }
 
 mod compare;
+mod standalone;
 enum End {
+    Occupied,
     Compare(compare::Peer),
     Logout,
     Drain,
@@ -304,6 +306,26 @@ async fn scenario(db: Database, end: End) {
     .await;
     if let End::Compare(peer) = &end {
         peer.seed(&db, &wctx, &wf).await;
+    }
+    if matches!(end, End::Occupied) {
+        db.seed(
+            &gstore,
+            &ctx,
+            &f,
+            "INSERT INTO control.identity_effect(wid,id,kind,ref,state,updated_at)
+             VALUES(app.current_wid(),'event','rotated','synthetic:1','ready',1)",
+        )
+        .await;
+        db.seed(&db.other, &wctx, &wf,
+            "INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_epoch,attempt_id,claim_until,attempts)
+             VALUES(app.current_wid(),'probe','fixture','local','sending',now(),1,gen_random_uuid(),now(),1)").await;
+        standalone::Programs::new(&db, &dir, &cfg, addr, callback)
+            .await
+            .blocked(&db, public, internal, workspace)
+            .await;
+        old_server.abort();
+        upstream.abort();
+        return;
     }
     // Imported devices already have an issued credential and G index.
     // New pairing is kept unavailable until the versioned publisher is wired.
@@ -668,6 +690,7 @@ async fn scenario(db: Database, end: End) {
         0
     );
     match end {
+        End::Occupied => unreachable!(),
         End::Rotate => {
             // Simulate losing the wake after the receipt was committed. Only
             // the repeated control message should prompt an immediate recheck.

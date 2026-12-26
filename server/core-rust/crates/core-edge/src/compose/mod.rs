@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub wid: Uuid,
@@ -65,45 +66,33 @@ impl Application {
         {
             return Err(io::Error::other("local composition requires loopback"));
         }
-        http::supervise_with(
-            &self.public,
-            &[identity::JOBS],
-            self.listen(public, internal),
-        )
-        .await
+        self.serve_bound(public, internal).await
     }
 
     async fn bind(self, public: SocketAddr, internal: SocketAddr) -> io::Result<()> {
-        http::supervise_with(&self.public, &[identity::JOBS], async {
-            #[cfg(unix)]
-            if std::env::var_os("CORE_EDGE_INTERNAL_SOCKET").is_some() {
-                let (listener, _socket) =
-                    http::private_socket::bind("CORE_EDGE_INTERNAL_SOCKET").await?;
-                return self
-                    .listen(TcpListener::bind(public).await?, listener)
-                    .await;
-            }
-            let private = TcpListener::bind(internal).await?;
-            self.listen(TcpListener::bind(public).await?, private).await
-        })
-        .await
+        let public = TcpListener::bind(public).await?;
+        #[cfg(unix)]
+        if std::env::var_os("CORE_EDGE_INTERNAL_SOCKET").is_some() {
+            let (listener, _socket) =
+                http::private_socket::bind("CORE_EDGE_INTERNAL_SOCKET").await?;
+            return self.serve_bound(public, listener).await;
+        }
+        self.serve_bound(public, TcpListener::bind(internal).await?)
+            .await
     }
-    async fn listen<L>(&self, public: TcpListener, internal: L) -> io::Result<()>
+
+    async fn serve_bound<L>(self, public: TcpListener, internal: L) -> io::Result<()>
     where
         L: axum::serve::Listener,
         L::Addr: std::fmt::Debug,
     {
         let shutdown = self.public.shutdown.clone();
-        serve_pair(
+        let server = serve_pair(
             shutdown.clone(),
             http::serve_tcp(public, crate::router(self.public.clone()), shutdown.clone()),
-            http::serve(
-                internal,
-                crate::internal_router(self.internal.clone()),
-                shutdown,
-            ),
-        )
-        .await
+            http::serve(internal, crate::internal_router(self.internal), shutdown),
+        );
+        http::supervise_with(&self.public, &[identity::JOBS], server).await
     }
 }
 
