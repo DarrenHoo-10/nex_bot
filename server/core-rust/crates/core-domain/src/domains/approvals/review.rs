@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::vault::Masks;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -16,7 +17,7 @@ pub const REVIEW: &str = "approvals.review";
 fn size(s: &str) -> usize {
     s.encode_utf16().count()
 }
-fn clip(s: &str, n: usize) -> String {
+pub(super) fn clip(s: &str, n: usize) -> String {
     let mut len = 0;
     s.chars()
         .take_while(|c| {
@@ -24,48 +25,6 @@ fn clip(s: &str, n: usize) -> String {
             len <= n
         })
         .collect()
-}
-static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-    r#"(?i)\{\{secret:|sec_[a-z2-7]{12}\.|-----[^\n]*PRIVATE KEY|bearer\s+\S+|(?:password|passwd|token|secret|api[_ -]?key|cookie|authorization|access[_-]?key|private[_-]?key|验证码|密码|口令|密钥)s?["']?\s*[:=：]\s*["']?\S+|"#,
-    r#"--(?:token|password|passwd|api-key|apikey|secret|access-key|auth-token)(?:=|\s+)|[_-]keys?=|://[^\s/:@]+:[^\s/@]+@|"#,
-    r#"(?-u:om[dg]_[\w-]{43}|sk-[\w-]{16,}|xai-[\w-]{20,}|gsk_\w{40,}|csk-\w{32,}|hf_\w{30,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|xox[abposr]-[\w-]{20,}|AKIA\w{16}|AIza[\w-]{30,}|npm_\w{20,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})"#
-)).expect("credential patterns")
-});
-static NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)token|secret|password|passwd|apikey|api_key|authorization|(^|[_.-])keys?$|^omb_(gate_upstream|remote_mcp_server)$").expect("key pattern")
-});
-fn sensitive_json(v: &Value) -> bool {
-    match v {
-        Value::String(s) => SENSITIVE.is_match(s),
-        Value::Array(a) => a.iter().any(sensitive_json),
-        Value::Object(m) => {
-            m.iter()
-                .any(|(k, x)| (x.is_string() && NAME.is_match(k)) || sensitive_json(x))
-                || (v["value"].is_string() && v["name"].as_str().is_some_and(|n| NAME.is_match(n)))
-        }
-        _ => false,
-    }
-}
-pub fn sensitive(s: &str) -> bool {
-    SENSITIVE.is_match(s)
-        || (s.trim_start().starts_with(['[', '{'])
-            && serde_json::from_str(s).is_ok_and(|v| sensitive_json(&v)))
-}
-pub fn excerpt(text: &str, limit: usize) -> String {
-    if sensitive(text) {
-        "[敏感内容已省略]".into()
-    } else {
-        clip(text, limit)
-    }
-}
-pub fn app_only(tool: &str, args: &str, blocked: bool) -> bool {
-    blocked
-        || tool.starts_with("secret.")
-        || tool.starts_with("plan.")
-        || args.contains("{{secret:")
-        || args.contains("sec_")
-        || serde_json::from_str::<Value>(args).is_err()
 }
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -143,7 +102,8 @@ pub struct Review {
     pub detail: Option<String>,
     pub expires: i64,
     pub origin: Origin,
-    /// D08/D25 supply the legacy task/session excerpts, never arbitrary runner-supplied context.
+    /// Supply full D08/D25 context strings. Check each excerpt before clipping,
+    /// including credentials which straddle the limit. Never trust runner metadata.
     pub context: Value,
 }
 #[derive(PartialEq, Debug)]
@@ -260,23 +220,74 @@ impl Review {
             _ => false,
         }
     }
-    pub fn prompt(&self, script: &str, model: &Model) -> Option<Prompt> {
-        if self.gate() != Gate::Review {
-            return None;
+    fn excerpts(&self, masks: &Masks) -> Value {
+        fn apply(v: &mut Value, limit: usize, masks: &Masks) {
+            if let Value::String(s) = v {
+                *s = excerpt(s, limit, masks)
+            }
         }
-        let mut content = json!({"tool":self.tool,"summary":self.summary,"context":self.context});
+        let mut context = self.context.clone();
+        match &self.origin {
+            Origin::Bot { .. } => {
+                if let Some(v) = context.get_mut("objective") {
+                    apply(v, 2400, masks)
+                }
+                if let Some(items) = context.get_mut("inputs").and_then(Value::as_array_mut) {
+                    for v in items {
+                        apply(v, 1200, masks)
+                    }
+                }
+            }
+            Origin::Cli(_) => {
+                if let Some(v) = context.pointer_mut("/worker/task") {
+                    apply(v, 3200, masks)
+                }
+                for key in ["messages", "recent"] {
+                    if let Some(items) = context.get_mut(key).and_then(Value::as_array_mut) {
+                        for item in items {
+                            if let Some(v) = item.get_mut("text") {
+                                apply(v, 1200, masks)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        context
+    }
+    pub fn prompt(
+        &self,
+        script: &str,
+        model: &Model,
+        masks: &Masks,
+    ) -> std::result::Result<Prompt, &'static str> {
+        match self.gate() {
+            Gate::Review => {}
+            Gate::Ask(reason) => return Err(reason),
+            _ => return Err("审批已取消或超时"),
+        }
+        let mut content = json!({"tool":self.tool,"summary":self.summary});
         if let Some(detail) = &self.detail {
             content["detail"] = json!(detail)
         }
+        content["context"] = self.excerpts(masks);
         let content = content.to_string();
+        // Only the variable material is subject to vault matching. Protocol and
+        // built-in rules cannot leak a credential entered by the owner.
+        if sensitive(script)
+            || sensitive(&content)
+            || masks.contains(script)
+            || masks.contains(&content)
+            || masks.contains(&self.summary)
+            || self.detail.as_deref().is_some_and(|s| masks.contains(s))
+        {
+            return Err("包含敏感信息");
+        }
         let script = if script.is_empty() {
             DEFAULT_SCRIPT
         } else {
             script
         };
-        if sensitive(script) || sensitive(&content) {
-            return None;
-        }
         let instruction = format!("{PROTOCOL}\n\n工作区审批规则：\n{script}");
         let mut units = 0;
         for c in instruction.encode_utf16().chain(content.encode_utf16()) {
@@ -285,9 +296,9 @@ impl Review {
         let input = (units + 5) / 6 + 128;
         let maximum = 256.min(model.max_output).min(model.context_window / 4);
         if maximum < 1 || input + maximum > model.context_window - 256 {
-            return None;
+            return Err("审批上下文过长");
         }
-        Some(Prompt {
+        Ok(Prompt {
             instruction,
             content,
             max_output: maximum,

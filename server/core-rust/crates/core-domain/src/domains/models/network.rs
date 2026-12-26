@@ -33,10 +33,45 @@ pub fn forbidden(ip: IpAddr) -> bool {
         }
     }
 }
+// Match WHATWG URL handling for decimal, hex and octal IPv4, including
+// numeric spellings which a resolver might accept after removing final dots.
+fn literal(host: &str) -> std::result::Result<Option<IpAddr>, ()> {
+    if let Ok(ip) = host.parse() {
+        return Ok(Some(ip));
+    }
+    let mut parts = host.split('.');
+    if parts.clone().count() > 4
+        || !parts.all(|part| {
+            if let Some(hex) = part.strip_prefix("0x") {
+                !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+            }
+        })
+    {
+        return Ok(None);
+    }
+    match url::Host::parse(host) {
+        Ok(url::Host::Ipv4(ip)) => Ok(Some(IpAddr::V4(ip))),
+        _ => Err(()),
+    }
+}
+
+pub fn image_forbidden(ip: IpAddr) -> bool {
+    matches!(ip.to_canonical(), IpAddr::V4(v) if matches!(v.octets(), [0, ..] | [169, 254, ..]))
+}
+
 pub fn private_name(host: &str) -> bool {
-    let h = host.trim_matches(['[', ']']).trim_end_matches('.');
-    if let Ok(ip) = h.parse() {
-        return forbidden(ip);
+    let normalized = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let h = normalized.as_str();
+    match literal(h) {
+        Ok(Some(ip)) => return forbidden(ip),
+        Err(()) => return true,
+        Ok(None) => {}
     }
     !h.contains('.')
         || h.contains('%')
@@ -54,6 +89,7 @@ pub fn private_name(host: &str) -> bool {
 pub enum Purpose {
     Save,
     List,
+    Image,
     Limits,
 }
 pub fn endpoint(value: &Value, network: &Network, kind: Purpose) -> Result<String> {
@@ -61,11 +97,14 @@ pub fn endpoint(value: &Value, network: &Network, kind: Purpose) -> Result<Strin
         Purpose::Save => text(value, 2048)?,
         _ => value
             .as_str()
-            .filter(|v| kind != Purpose::Limits || v.encode_utf16().count() <= 2048)
+            .filter(|v| {
+                !matches!(kind, Purpose::Limits | Purpose::Image)
+                    || v.encode_utf16().count() <= 2048
+            })
             .ok_or_else(|| fail("请输入有效的 API 基础地址"))?,
     };
     let url = Url::parse(raw).map_err(|_| {
-        fail(if kind == Purpose::List {
+        fail(if matches!(kind, Purpose::List | Purpose::Image) {
             "请输入有效的 API 基础地址"
         } else {
             "Invalid URL"
@@ -87,6 +126,13 @@ pub fn endpoint(value: &Value, network: &Network, kind: Purpose) -> Result<Strin
             (_, true) => "请使用公网 HTTPS 地址",
             _ => "请使用 HTTPS 地址，本机服务可使用 HTTP",
         }));
+    }
+    if kind == Purpose::Image
+        && literal(host.trim_end_matches('.').trim_matches(['[', ']']))
+            .map_err(|_| fail("请输入有效的 API 基础地址"))?
+            .is_some_and(image_forbidden)
+    {
+        return Err(fail("不允许访问本机或私有网络地址"));
     }
     if public && private_name(host) {
         return Err(fail("不允许访问本机或私有网络地址"));

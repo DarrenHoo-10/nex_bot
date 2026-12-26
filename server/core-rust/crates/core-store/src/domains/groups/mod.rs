@@ -23,7 +23,7 @@ mod membership;
 mod messages;
 mod scope;
 pub use scope::ToolPermission;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod tests;
 mod views;
 pub struct Services<'a> {
@@ -37,11 +37,7 @@ fn decode(text: &str) -> Result<Value> {
 }
 impl PgWrite {
     async fn group_lock(&mut self) -> Result<i64> {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('groups:'||$1::uuid::text,0))")
-            .bind(self.context().wid())
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+        self.lock_workflow().await?;
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
@@ -135,7 +131,7 @@ impl PgWrite {
         session: &str,
     ) -> Result<Value> {
         trusted(self.context())?;
-        self.group_lock().await?;
+        self.lock_workflow().await?;
         let task = get(call, "task_id")?;
         let bot = get(call, "bot_id")?;
         let name = get(call, "tool_name")?;
