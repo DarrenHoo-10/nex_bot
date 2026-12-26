@@ -18,6 +18,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 regex.workspace = true
 regress = { version = "0.11", features = ["utf16"] }
+markdown = "=1.0.0"
 ring.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
@@ -31,6 +32,12 @@ indexmap = { version = "=2.15.0", features = ["serde"] }
 uuid = { workspace = true, features = ["v4"] }
 time.workspace = true
 url = "=2.5.9"
+percent-encoding = "2"
+futures-util = { workspace = true, features = ["sink"] }
+prost = "0.14"
+tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls","json"] }
+flate2 = { version="1", default-features=false, features=["zlib-rs"] }
 
 # Changing the time zone rules can move scheduled runs. Recheck legacy
 # fixtures on upgrades. Use only bundled TZif data, never the host zoneinfo.
