@@ -145,3 +145,29 @@ async fn mobile_enqueue_rechecks_a_full_batch_after_a_dispatch_starts() {
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn dispatched_worker_completion_does_not_reach_mobile() {
+    isolated(|db| async move {
+        let ctx = test_context(db.wid, Principal::Job("attention".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,HEAD).await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query("INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+            VALUES(app.current_wid(),'r','dev:pi:lead','dev','work','/src','{}','active',1,50)").execute(tx.connection()).await.unwrap();
+        sqlx::query("INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+            VALUES(app.current_wid(),'w','r','pi-1','pi','dev','dev:pi:worker','/src','default','active',2,30)")
+            .execute(tx.connection()).await.unwrap();
+        let mut result=frame(&[json!("dev:pi:worker")],40);
+        tx.team_filter_mobile_completions(&mut result).await.unwrap();
+        assert!(result.get("mobileCompletions").is_none());
+        let mut attention=frame(&[json!("dev:pi:worker"),json!("dev:pi:lead")],40);
+        tx.team_filter_mobile_completions(&mut attention).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(attention["mobileCompletions"].as_array().unwrap().len(),1);
+        assert_eq!(attention["mobileCompletions"][0]["key"],"dev:pi:lead");
+        assert_eq!(attention["unread"],3);
+    }).await
+}

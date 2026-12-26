@@ -348,7 +348,8 @@ impl Hub {
         {
             let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
             if !mobile.is_empty() {
-                v["mobileCompletions"] = json!(mobile)
+                v["mobileCompletions"] = Value::Array(mobile);
+                tx.team_filter_mobile_completions(v).await?;
             }
         }
         let emit_step = if t.kind == "next_step"
@@ -417,9 +418,12 @@ impl Hub {
             tx.lock_workflow().await?;
             let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
             let mut attention = tx.cli_attention().await?;
-            tx.commit().await?;
             if !mobile.is_empty() {
-                attention["mobileCompletions"] = json!(mobile);
+                attention["mobileCompletions"] = Value::Array(mobile);
+                tx.team_filter_mobile_completions(&mut attention).await?;
+            }
+            tx.commit().await?;
+            if attention.get("mobileCompletions").is_some() {
                 self.emit(attention);
             }
         }
