@@ -9,7 +9,9 @@ use core_domain::domains::{
 use std::sync::Arc;
 mod calls;
 mod collaboration;
+mod origin;
 mod work;
+use origin::external_origin;
 pub struct Bridge<A> {
     pub chat: Arc<Services>,
     pub ports: Arc<Ports>,
@@ -68,7 +70,6 @@ pub trait Jobs: Admission {
 /// D13/D14 own group dispatch state, roster, attachment processing and
 /// deletion. D08 owns cancellation and generation fencing for their tasks.
 pub trait GroupState: Admission {
-    fn joined<'a>(&'a self, tx: &'a mut PgWrite, group: &'a str, bot: &'a str) -> Pending<'a, i64>;
     fn membership<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -197,6 +198,7 @@ pub trait JobFacts<T>: Send + Sync {
         waiting: Option<&'a str>,
     ) -> Pending<'a, (bool, bool, bool)>;
 }
+mod mail;
 mod messages;
 mod review;
-pub use messages::{FileServices, MailServices, TodoServices};
+pub use messages::{FileServices, MailQueries, MailServices, TodoServices};

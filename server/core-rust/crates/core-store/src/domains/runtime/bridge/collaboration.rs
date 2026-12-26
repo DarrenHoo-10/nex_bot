@@ -2,7 +2,10 @@ use super::*;
 fn required<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
     row[key].as_str().ok_or(CoreError::Invalid)
 }
-async fn origin(tx: &mut PgWrite, task: &str) -> Result<(String, String, String)> {
+pub(super) async fn origin<M: Send>(
+    tx: &mut PgTx<M>,
+    task: &str,
+) -> Result<(String, String, String)> {
     get!(
         tx,
         "SELECT t.conversation_id,t.bot_id,t.authorized_session_id FROM app.tasks t WHERE t.id=$1
@@ -226,21 +229,6 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
             })
         })
     }
-    fn context<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, jobs::ToolContext> {
-        Box::pin(async move {
-            let (conv, bot, session) = origin(tx, task).await?;
-            let (private,topic,job):(bool,Option<String>,bool)=get!(tx,"SELECT EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='owner')
- AND NOT EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=$2 AND audience='public'),coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$2),
- (SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$2)),EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='job')",task,conv).ok_or(CoreError::NotFound)?;
-            Ok(jobs::ToolContext {
-                private,
-                topic,
-                job,
-                session,
-                external: self.chat.external(tx, &bot).await?,
-            })
-        })
-    }
     fn release_leases<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
         self.adjacent.release(tx, task)
     }
@@ -270,7 +258,15 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
         })
     }
 }
-impl<A: GroupState> groups::Runtime<PgWrite> for Bridge<A> {
+impl<A: groups::Reader<PgRead>> groups::Reader<PgRead> for Bridge<A> {
+    fn bot<'a>(&'a self, tx: &'a mut PgRead, bot: &'a str) -> Pending<'a, groups::Bot> {
+        self.adjacent.bot(tx, bot)
+    }
+    fn joined<'a>(&'a self, tx: &'a mut PgRead, group: &'a str, bot: &'a str) -> Pending<'a, i64> {
+        Box::pin(tx.external_joined(group, bot))
+    }
+}
+impl<A: GroupState> groups::Reader<PgWrite> for Bridge<A> {
     fn bot<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, groups::Bot> {
         Box::pin(async move {
             self.adjacent
@@ -280,7 +276,16 @@ impl<A: GroupState> groups::Runtime<PgWrite> for Bridge<A> {
         })
     }
     fn joined<'a>(&'a self, tx: &'a mut PgWrite, group: &'a str, bot: &'a str) -> Pending<'a, i64> {
-        self.adjacent.joined(tx, group, bot)
+        Box::pin(tx.external_joined(group, bot))
+    }
+}
+impl<A: GroupState> groups::Runtime<PgWrite> for Bridge<A> {
+    fn pending_answers<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        group: &'a str,
+    ) -> Pending<'a, Vec<core_domain::domains::groups::PendingAnswer>> {
+        Box::pin(tx.team_pending_answers(group))
     }
     fn membership<'a>(
         &'a self,

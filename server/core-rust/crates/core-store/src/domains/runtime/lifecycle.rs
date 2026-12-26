@@ -72,7 +72,7 @@ impl PgWrite {
             };
             self.begin_item().await?;
             let result = self.interrupt_run(&run, RunOutcome::Cancelled, ports).await;
-            self.end_item("expire", &run.id, now(), result.map(|_| true))
+            self.finish_runtime_item("expire", &run.id, now(), result.map(|_| true))
                 .await?;
         }
         Ok(full)
@@ -91,7 +91,7 @@ impl PgWrite {
         for (task,) in &jobs {
             self.begin_item().await?;
             let result = self.finalize_stop(task, ports).await;
-            self.end_item("stop", task, now(), result.map(|_| true))
+            self.finish_runtime_item("stop", task, now(), result.map(|_| true))
                 .await?;
         }
         Ok(jobs.len() as u64)
