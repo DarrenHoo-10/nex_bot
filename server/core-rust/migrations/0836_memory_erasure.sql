@@ -82,6 +82,3 @@ CREATE TABLE app.memory_journal_intents(
 SELECT control.protect('app.memory_journal_intents'),control.guard('app.memory_journal_intents');
 CREATE TRIGGER journal_intent_state AFTER INSERT OR DELETE ON app.memory_journal_intents FOR EACH ROW EXECUTE FUNCTION app.state_event();
 CREATE INDEX memory_history_editor ON app.conversation_note_item_history(wid,edited_by_task_id,conversation_id,item_id);
-CREATE INDEX memory_note_bot ON app.conversation_note_items(wid,bot_id);
-CREATE INDEX memory_history_bot ON app.conversation_note_item_history(wid,bot_id);
-CREATE INDEX memory_handover_bot ON app.conversation_handovers(wid,bot_id);

@@ -426,22 +426,30 @@ pub const TABLES: &[Mapping] = &[
             Column::new("content_hash", Kind::Text),
         ],
     ),
-    Mapping::copy(
-        "memory_forget_rules",
-        "app.memory_forget_rules",
-        &["id"],
-        &[
-            Column::new("id", Kind::Text),
-            Column::new("selector_hash", Kind::Text),
-            Column::new("plan_json", Kind::Text),
-            Column::new("status", Kind::Text),
-            Column::new("created_at", Kind::Integer),
-            Column {
-                nullable: true,
-                ..Column::new("completed_at", Kind::Integer)
-            },
-        ],
-    ),
+    Mapping {
+        // Also fail closed for callers using these mappings without
+        // the workspace-wide journal preflight.
+        validate: |row| match row.get("status")? {
+            Value::Text(status) if status == "completed" => Ok(()),
+            _ => Err(Error::Integrity),
+        },
+        ..Mapping::copy(
+            "memory_forget_rules",
+            "app.memory_forget_rules",
+            &["id"],
+            &[
+                Column::new("id", Kind::Text),
+                Column::new("selector_hash", Kind::Text),
+                Column::new("plan_json", Kind::Text),
+                Column::new("status", Kind::Text),
+                Column::new("created_at", Kind::Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("completed_at", Kind::Integer)
+                },
+            ],
+        )
+    },
     Mapping::copy(
         "memory_forgotten_tasks",
         "app.memory_forgotten_tasks",
@@ -721,11 +729,13 @@ mod tests {
     #[tokio::test]
     async fn memory_import_resume() {
         isolated(|db|async move{
-    let path=std::env::temp_dir().join(format!("test_memory_{}.sqlite",uuid::Uuid::new_v4()));
+    let dir=std::env::temp_dir().join(format!("test_memory_{}",uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path=dir.join("core.db");
     {
       let c=rusqlite::Connection::open_in_memory().unwrap();
       c.execute_batch(include_str!("../../../../../fixtures/D27/legacy.sql")).unwrap();
-      c.execute_batch(r#"INSERT INTO memory_forget_rules VALUES('f','digest','{"documents":["d"],"messages":[],"tasks":[],"bots":[],"selectorHash":"digest","revision":"r"}','pending',1,NULL);
+      c.execute_batch(r#"INSERT INTO memory_forget_rules VALUES('f','digest','{"documents":["d"],"messages":[],"tasks":[],"bots":[],"selectorHash":"digest","revision":"r"}','completed',1,2);
          INSERT INTO memory_forgotten_tasks VALUES('task');
          INSERT INTO memory_vectors VALUES('memory','m','test',1,x'0000803f','hash',0);
          INSERT INTO memory_search VALUES('d','old','body');
@@ -747,11 +757,42 @@ mod tests {
     for _ in 0..2{
        let result=plan.run(&db.import,&[Snapshot{path:&path,tables:TABLES}],|_|true).await.unwrap();
        assert_eq!(result.checked,8);
+       let rule:(String,i64)=sqlx::query_as("SELECT status,completed_at FROM app.memory_forget_rules WHERE wid=$1 AND id='f'")
+           .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+       assert_eq!(rule,("completed".into(),2));
        let rows:Vec<(String,String,Option<Vec<u8>>)>=sqlx::query_as("SELECT c.document_id,c.content,v.vector FROM app.memory_content c LEFT JOIN app.memory_vectors v ON v.wid=c.wid AND v.kind='document' AND v.ref_id=c.document_id WHERE c.wid=$1 ORDER BY c.document_id")
           .bind(db.wid).fetch_all(&db.admin).await.unwrap();
        assert_eq!(rows,vec![("d".into(),String::new(),None),("kept".into(),"unchanged".into(),Some(1f32.to_le_bytes().to_vec()))]);
     }
     std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
    }).await;
+    }
+
+    #[tokio::test]
+    async fn memory_import_rejects_unfinished_forget() {
+        for state in ["pending", "cleaning"] {
+            isolated(move |db| async move {
+                let dir=std::env::temp_dir().join(format!("test_memory_{}",uuid::Uuid::new_v4()));
+                std::fs::create_dir(&dir).unwrap();
+                let path=dir.join("core.db");
+                {
+                    let source=rusqlite::Connection::open_in_memory().unwrap();
+                    source.execute_batch(include_str!("../../../../../fixtures/D27/legacy.sql")).unwrap();
+                    source.execute(r#"INSERT INTO memory_forget_rules VALUES('f','digest','{"documents":[],"messages":[],"tasks":[],"bots":[],"selectorHash":"digest","revision":"r"}',?,1,NULL)"#,[state]).unwrap();
+                    let mut staging=rusqlite::Connection::open(&path).unwrap();
+                    prepare_memory_snapshot(&source,&mut staging,&[]).unwrap();
+                }
+                db.phase("IMPORTING").await;
+                let plan=Plan{wid:db.wid,version:"memory.2",chunk_size:1,secrets:None,seal:false};
+                let result=plan.run(&db.import,&[Snapshot{path:&path,tables:TABLES}],|_|true).await;
+                assert!(matches!(result,Err(Error::Integrity)),"{state}");
+                let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.memory_forget_rules WHERE wid=$1")
+                    .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+                assert_eq!(count,0);
+                std::fs::remove_file(path).unwrap();
+                std::fs::remove_dir(dir).unwrap();
+            }).await;
+        }
     }
 }
