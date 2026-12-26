@@ -312,7 +312,8 @@ SQLite 必须独占静止，前后均检查文件指纹，拒绝任何 `-wal`、
 
 - 在 `crates/core-admin/src/import/catalog.rs` 登记正式映射。同一源表跨域必须是目标各异的 Split，不允许重复省略。缺映射、缺列、额外未声明列、源端外键孤行、不完整快照均阻塞。预检核对已提供的表，完整性验收还须对照域清单、对象和目标反读报告。
 - 密文需要验证解密和转存元数据。GitHub 监视器密钥、翻译缓存密文、旧金融绑定的 renewal 可为 NULL。提醒设置的 encryptedInterests 缺失、NULL 或空串表示没有设置。非空坏密文仍阻塞。按已注册 secrets 拆分谓词检查编号归属，未知种类仅计数。
-- `review` 只对保留的旧 canonical 摘要输入使用 `legacy_digest::has_non_ascii_sort_keys`。同一对象有多个不同的键且含非 ASCII 键时，由对应域对照旧端摘要。嵌套数组内也检查。普通正文、单键对象、Skip 和 Rebuild 不在此列。命中仅提示复核。
+- `review` 只查保留的旧摘要输入。tool_calls.arguments_json、canonical_envelope 和 agent_topics.source_context 的非空内容无法解析为 JSON 时，按表和列列入“无法核对” (`unverifiable_json`)，不阻塞。旧版 agents.ts 和 wecom/module.ts 写入 source_context 时均调用 canonical，按 JSON 核对。合法 JSON 仍用 `legacy_digest::has_non_ascii_sort_keys` 复核多键对象的非 ASCII 键。普通正文、Skip 和 Rebuild 不在此列。
+- `memory.reminders` 必须是合法的 JSON 对象。损坏、空值或其他形状均报 `invalid_json` 并阻塞，避免漏检其中的密文。
 
 #### 运行状态的切换判据
 
@@ -325,21 +326,28 @@ SQLite 必须独占静止，前后均检查文件指纹，拒绝任何 `-wal`、
 | 阻塞 | message_deletion_jobs 未完成，memory_forget_rules 为 pending 或 cleaning，遗忘日志条目缺已完成规则，group_projection_cleanup 非空 | D07、D13、D27 核销半删数据。memory-privacy.ts 保留完成的长期日志 |
 | 阻塞 | bot_lifecycle_operations.phase 非 done，bot_lifecycle_objects 有行，memory_privacy_maintenance.active 非零 | assistant-lifecycle.ts 的删除、重置分多批执行。D06、D27 先完成清理 |
 | 阻塞 | maintenance_runs active，assistant_memory_migrations running，memory_transfers、memory_bank_retirements 正在执行 | D08、D27 等维护、迁移、合并和退役收尾。无单独状态列的主题合并要确认旧执行器已退出 |
-| 阻塞 | tasks、a2a_messages、routine_occurrences 及其 attempts、group_deliveries 正在运行或取消，task_runs active，bot_cli_dispatches running 或 reviewing | D07、D08、D11、D13 核对任务、分派及投递回执 |
+| 阻塞 | tasks、a2a_messages、routine_occurrences 及其 attempts、group_deliveries 正在运行或取消，bot_cli_dispatches running 或 reviewing | D07、D08、D11、D13 核对任务、分派及投递回执 |
+| 阻塞 | task_runs 的 status 为 active、waiting 或 ended_at 为 NULL | 重新启动旧版，等它收尾后正常停止。runtime.ts 会将未结束的运行收为 interrupted。任务等待审批也要检查对应运行 |
+| 阻塞 | cli_team_reviews.action 非 NULL，含空串 | D23 旧版恢复会执行待派发动作。先核对并完成该轮，防止重复启动审查、派工或发信 |
+| 阻塞 | cli_agent_workbench.deleted_at 为空且 pending_handoff_json 非空 | D25 先在旧版完成或取消交接，避免锁住发件箱 |
+| 阻塞 | cli_agent_abandoned_starts 的 stopped=0 或 session_key 为 NULL，关联设备仍有效 | D25 重新启动旧版，让所列设备上线，旧版会自动停止废弃会话。设备 enrolling 和 bound 都未撤销。按设备汇总条数，device_hint 是设备 UUID 的末 12 位，非 UUID 用 SHA-256 前 9 字节的 Base64URL 提示。缺设备表不能推断设备已删除 |
+| 阻塞 | cli_team_mail 已 read，直接或经 delivery_request_id 关联的 cli_agent_outbox 仍 pending | 邮件保持已读。按出箱行去重报 read_mail_pending。原队列可能混有未读邮件，等 D23、D25 证明不会重投。claimed 仍阻塞，uncertain 走不明记录规则 |
 | 阻塞 | status 或 state 为 sending、executing、processing、in_flight、claimed，device_calls delivered 或 running | 含模型调用、工具、发件箱、飞书、企微。先等旧端和设备收尾，租约过期不能证明未执行 |
 | 阻塞 | cli_agent_ops sent，cli_team_mail queued，cli_team_call_receipts in_progress，工人或派发 starting | D23、D25 按 start_op_id、操作号、邮箱回执核对。cli_agent_outbox 的 sent 已交付 |
 | 阻塞 | device_resource_leases 有行，external_bot_delegations.closed_at 为空 | D04、D22 核销资源占用和开放委派，避免新旧双方同时执行 |
 | 域缺口，阻塞 | device_calls unknown | D04 已能原样导入，恢复只处理 delivered、running，调度只领取 ready。现有设备重连会等待历史回执，准入检查仍会拦住新调用。等 D04 解除历史占用并验证旧号禁止重放后再放行 |
 | 带入不明 | group_deliveries unknown、uncertain、needs_reconciliation | D13 原样写入。恢复只处理 running，调度只领取 queued，不生成外部投递 |
 | 域缺口，阻塞 | tasks needs_reconciliation、tool_calls unknown、outbox_events、runtime_input_deliveries、runtime_deliveries、bot_cli_dispatches 结果不明 | 等 D08 正式导入和接管。任务及工具调用已有目标状态约束，仍需验证不会重启任务或发起工具调用 |
-| 域缺口，阻塞 | cli_agent_ops unknown、cli_agent_outbox uncertain、cli_agent_supervision_actions sent 且 reason 为 unknown | 等 D25。监督动作始终保留 sent，禁止再次发送 |
+| 域缺口，阻塞 | cli_agent_ops unknown、cli_agent_outbox uncertain、cli_agent_supervision_actions sent 且 reason 为 unknown 或以 triage: 开头 | 等 D25。supervisor.ts 在唤醒结果不明时保留 triage 原因。监督动作始终保留 sent，禁止再次发送 |
 | 域缺口，阻塞 | cli_team_dispatches、cli_team_call_receipts unknown，cli_team_mail held 且 hold_reason 为 uncertain | 等 D23 按原派发和收据核对，禁止退回 pending |
 | 域缺口，阻塞 | feishu_delivery_parts 结果不明，或 pending 且有 first_post_at，或 pending 且 post_tracking_version 为 0、attempts 大于 0、operation 为 send | 等 D19。曾发送的 pending 投影为 needs_reconciliation，保留 UUID。未发送的 pending 不变 |
 | 域缺口，阻塞 | personal_wecom_outbound unknown | 等 D20。旧端将已写出但没有确认的投递标为 unknown，保留原值。明确遭拒的 retry 另按原规则处理 |
 | 域缺口，阻塞 | 其他无法安全表示或恢复的不明投递、迁移和退役 | 按表等待 D07 消息、D11 例行任务、D17 连接器、D19 飞书、D27 记忆等域接管。保留连接器投递指纹 |
 | 带入 | 外部 Bot 在线 hold 的设备连接 | external-bots.ts 的 current、pending 只存在旧进程内，库中没有可迁移的租约行。D22 等待旧租约释放或超时，再按设备报告的 leaseId、leaseSeq 确认归属，不能主动重发唤醒 |
 | 带入 | cli_agent_sessions running 或 waiting，cli_agent_spans 未关闭的 running 或 waiting | D25 保留 device_id 和会话键，重连按会话键同步实际状态，时间段只作历史记录，不产生新操作 |
-| 带入 | cli_team_runs active 或 paused，工人 active，团队任务和派发 running，cli_team_reviews implementing、reviewing、fixing | D23 按原 lead_key、session_key、worker_id、run_id 和轮次核对设备及既有派发，保留暂停、原任务及审查版本，禁止产生新启动或新轮次 |
+| 带入 | cli_team_runs active 或 paused，工人 active，团队任务和派发 running | D23 按原 lead_key、session_key、worker_id、run_id 和轮次核对设备及既有派发，保留暂停、原任务及审查版本，禁止产生新启动或新轮次 |
+| 带入 | cli_team_reviews.action 为 NULL，phase 为 waiting、implementing、reviewing、fixing 或 needs_decision | D23 的 resume_team 按 phase 和 has_pending_phase 分列。needs_decision 有挂起阶段时保留原进度，无挂起阶段时等待用户决定，均不得自动开启新轮次 |
+| 带入 | cli_agent_abandoned_starts 尚未停止或未拿到会话键，设备已 revoked 或设备行已删除 | D25 分别计为 unstopped_revoked、unstopped_deleted。保留原 stopped 和会话键，启动、重连和调度均不得据此发起动作 |
 | 已过时 | model_invocations.status 为 unknown 且已有 Core 填写的正数 finished_at | runtime.ts 重启时将未完成调用结为结果不明。这是已关闭的用量记录，保留原状态和已知费用，不重发请求。缺结束时间或仍为 in_flight 就阻塞 |
 | 已过时 | assistant_usage、auto_approval_usage、cli_next_step_usage 为 running，创建时间为正且距检查时刻至少 24 小时 | 旧端 assistant-memory.ts、auto-approval.ts、cli-agents/next-step.ts 在重启时标 unknown。取 24 小时安全窗口，未达到、未来或异常时间阻塞。D15、D09、D25 按 unknown 导入并反读，不虚构完成时间、消耗量或补发调用 |
 

@@ -73,12 +73,23 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
         "bot_cli_dispatches" if matches!(status, "running" | "reviewing") => {
             Some(("status", "running_task"))
         }
-        "task_runs" if status == "active" => Some(("status", "running_task")),
+        "task_runs" if matches!(status, "active" | "waiting") || null("ended_at") => {
+            Some(("status", "running_task"))
+        }
         "feishu_delivery_parts" if state == "pending" && history::posted_part(row)? => {
             Some(("state", "unknown_domain_gap"))
         }
-        "cli_agent_supervision_actions" if status == "sent" && text("reason") == "unknown" => {
+        "cli_agent_supervision_actions"
+            if status == "sent"
+                && (text("reason") == "unknown"
+                    || text("reason")
+                        .get(..7)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("triage:"))) =>
+        {
             Some(("status", "unknown_domain_gap"))
+        }
+        "cli_agent_workbench" if null("deleted_at") && !text("pending_handoff_json").is_empty() => {
+            Some(("pending_handoff_json", "pending_handoff"))
         }
         "external_bot_delegations" if null("closed_at") => {
             Some(("closed_at", "unsettled_operation"))
@@ -90,7 +101,16 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
         "cli_team_dispatches" if running => team("worker_id"),
         "cli_team_runs" if matches!(status, "active" | "paused") => team("lead_key"),
         "cli_team_tasks" if running => team("worker_id"),
-        "cli_team_reviews" if matches!(text("phase"), "implementing" | "reviewing" | "fixing") => {
+        // A queued action takes precedence even if the phase looks passive.
+        "cli_team_reviews" if !matches!(row.get_ref("action")?, ValueRef::Null) => {
+            Some(("action", "pending_review_action"))
+        }
+        "cli_team_reviews"
+            if matches!(
+                text("phase"),
+                "waiting" | "implementing" | "reviewing" | "fixing" | "needs_decision"
+            ) =>
+        {
             Some((
                 "phase",
                 if text("run_id").is_empty() {
@@ -116,6 +136,9 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
                 "device_resync"
             },
         )),
+        // Pull can mark the mail read before submit binds its outbox id.
+        // The outbox state is inspected separately, never requeue the mail.
+        "cli_team_mail" if status == "read" => None,
         "cli_team_mail" if status == "held" && text("hold_reason") == "uncertain" => {
             Some(("status", "unknown_domain_gap"))
         }

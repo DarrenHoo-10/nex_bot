@@ -2,6 +2,8 @@ use super::super::tests::{CopyDb, PREFS};
 use super::*;
 use core_domain::legacy_crypto::WorkspaceCipher;
 
+mod cutover;
+
 fn options(db: &CopyDb) -> Options {
     Options {
         core: db.0.clone(),
@@ -298,7 +300,7 @@ fn incomplete_cleanup_in_flight_actions_and_device_recovery_are_distinct() {
         CREATE TABLE cli_agent_sessions(state,key,device_id); INSERT INTO cli_agent_sessions VALUES('running','s','d');
         CREATE TABLE cli_agent_spans(state,session_key,ended_at); INSERT INTO cli_agent_spans VALUES('running','s',NULL),('running','s',1);
         CREATE TABLE cli_team_runs(status,lead_key); INSERT INTO cli_team_runs VALUES('active','s'),('paused','s');
-        CREATE TABLE cli_team_reviews(phase,run_id); INSERT INTO cli_team_reviews VALUES('implementing','r'),('reviewing','r'),('fixing','r');
+        CREATE TABLE cli_team_reviews(phase,run_id,action,pending_phase); INSERT INTO cli_team_reviews VALUES('implementing','r',NULL,NULL),('reviewing','r',NULL,NULL),('fixing','r',NULL,NULL);
         CREATE TABLE cli_team_dispatches(status,worker_id); INSERT INTO cli_team_dispatches VALUES('running','w');
         CREATE TABLE cli_team_workers(status,session_key); INSERT INTO cli_team_workers VALUES('active','s'),('active',NULL);
         CREATE TABLE cli_team_tasks(status,worker_id); INSERT INTO cli_team_tasks VALUES('running','w');");

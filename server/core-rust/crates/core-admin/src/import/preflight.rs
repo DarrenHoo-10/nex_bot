@@ -4,6 +4,7 @@ use source::Source;
 use std::{fs, io::Read, path::PathBuf};
 
 mod columns;
+mod linked;
 pub(super) mod states;
 #[cfg(test)]
 mod tests;
@@ -16,11 +17,27 @@ struct Findings {
     review: Vec<serde_json::Value>,
     carry: Vec<serde_json::Value>,
     carried_unknown: BTreeMap<(&'static str, String), UnknownRange>,
+    reviews: BTreeMap<(&'static str, String, bool), u64>,
+    devices: BTreeMap<&'static str, Vec<serde_json::Value>>,
     stale: Vec<serde_json::Value>,
 }
 
 impl Findings {
     fn add(&mut self, db: &'static str, table: &str, column: &str, code: &'static str) {
+        self.add_count(db, table, column, code, 1);
+    }
+
+    fn add_count(
+        &mut self,
+        db: &'static str,
+        table: &str,
+        column: &str,
+        code: &'static str,
+        n: u64,
+    ) {
+        if n == 0 {
+            return;
+        }
         // Only ordinary schema identifiers may leave the snapshot. In particular,
         // JSON keys, secret id prefixes, exception strings and file names never do.
         let label = |s: &str| {
@@ -33,25 +50,38 @@ impl Findings {
         *self
             .counts
             .entry((db, label(table), label(column), code))
-            .or_default() += 1;
+            .or_default() += n;
     }
 
     fn classify(&mut self) {
         self.counts.retain(|(db,table,column,code),count|{
             let list=match *code {
-                "non_ascii_json_key"=> &mut self.review,
-                "device_resync"|"resume_team"=> &mut self.carry,
+                "non_ascii_json_key"|"unverifiable_json"=> &mut self.review,
+                "device_resync"|"resume_team"|"unstopped_revoked"|"unstopped_deleted"=> &mut self.carry,
                 "usage_unknown"=> &mut self.stale,
                 _=>return true
             };
             list.push(serde_json::json!({"db":db,"table":table,"column":column,"check":code,"count":count}));
             false
         });
+        for ((db, phase, pending), count) in &self.reviews {
+            self.carry.push(serde_json::json!({"db":db, "table":"cli_team_reviews",
+                "column":"phase", "check":"resume_team", "phase":phase, "has_pending_phase":pending, "count":count}));
+        }
     }
     fn output(&self) -> serde_json::Value {
         let checks: Vec<_> = self.counts.iter().map(|((db, table, column, code), count)| {
             let mut item = serde_json::json!({"db":db, "table":table, "column":column, "check":code, "count":count});
             let next = match *code {
+                "running_task" if table=="task_runs" => "重新启动旧版，等它收尾后正常停止",
+                "pending_review_action" => "在旧版核对并完成待派发的审查动作，正常停机后重新取快照。",
+                "pending_handoff" => "让旧版完成或取消工作台交接，正常停机后重新取快照。",
+                "unstopped_device" => {
+                    item["devices"] = serde_json::json!(self.devices.get(db));
+                    "重新启动旧版，让所列设备上线，旧版会自动停止废弃会话。等它收尾后正常停止。"
+                }
+                "read_mail_pending" => "在旧版核对已读邮件的待发条目及同批未读邮件。等 D23、D25 确认不会重复投递后重新预检。",
+                "invalid_json" => "在旧版修复提醒设置，确认是合法 JSON 对象后重新取快照。",
                 "unknown_domain_gap" => {
                     item["domain"] = history::owner(table).into();
                     if table == "device_calls" {
@@ -342,6 +372,7 @@ fn scan_table(
         }
     }
     let cipher = columns::ciphers(name, &maps);
+    linked::inspect(src, db, name, &columns, out)?;
     let sql = format!(
         "SELECT {} FROM {}",
         columns
@@ -358,7 +389,16 @@ fn scan_table(
     let mut unknown_kinds = BTreeSet::new();
     while let Some(row) = rows.next()? {
         if let Some((column, code)) = states::check(name, row)? {
-            if code == "carried_unknown" && !carries_history {
+            if name == "cli_team_reviews" && code == "resume_team" {
+                // states::check only admits the fixed list of passive phases.
+                let pending = !matches!(
+                    row.get_ref("pending_phase")?,
+                    rusqlite::types::ValueRef::Null
+                );
+                *out.reviews
+                    .entry((db, row.get("phase")?, pending))
+                    .or_default() += 1;
+            } else if code == "carried_unknown" && !carries_history {
                 out.add(db, name, column, "unknown_domain_gap");
             } else if code == "carried_unknown" {
                 out.carried_unknown
@@ -392,28 +432,36 @@ fn scan_table(
                 if columns::verify(src, row, &columns, column, keys).is_err() {
                     out.add(db, name, c, "invalid_ciphertext");
                 }
-            } else if let Some(s) = text
-                && s.trim_start().starts_with(['{', '['])
+            } else if digest_input
+                && matches!(
+                    (name, c.as_str()),
+                    ("tool_calls", "arguments_json" | "canonical_envelope")
+                        | ("agent_topics", "source_context")
+                )
+                && !matches!(
+                    cell,
+                    rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Text([])
+                )
             {
-                // runtime.ts:1774/1846 hashes the canonical envelope. Its
-                // arguments are also retained as a separate input. agents.ts
-                // hashes topic options including the retained source context.
-                if digest_input
-                    && matches!(
-                        (name, c.as_str()),
-                        ("tool_calls", "arguments_json" | "canonical_envelope")
-                            | ("agent_topics", "source_context")
-                    )
-                    && let Ok(value) = serde_json::from_str(s)
-                    && core_domain::legacy_digest::has_non_ascii_sort_keys(&value)
-                {
-                    out.add(db, name, c, "non_ascii_json_key");
+                // Both agents.ts and wecom/module.ts write canonical JSON.
+                match text.and_then(|s| serde_json::from_str(s).ok()) {
+                    None => out.add(db, name, c, "unverifiable_json"),
+                    Some(v) if core_domain::legacy_digest::has_non_ascii_sort_keys(&v) => {
+                        out.add(db, name, c, "non_ascii_json_key")
+                    }
+                    Some(_) => {}
                 }
-                if name == "user_preferences"
-                    && c == "value_json"
-                    && row.get_ref("key")?.as_str().ok() == Some("memory.reminders")
-                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(s)
-                    && let Some(enc) = v.get("encryptedInterests").filter(|v| !v.is_null())
+            } else if name == "user_preferences"
+                && c == "value_json"
+                && row.get_ref("key")?.as_str().ok() == Some("memory.reminders")
+            {
+                let Some(serde_json::Value::Object(v)) =
+                    text.and_then(|s| serde_json::from_str(s).ok())
+                else {
+                    out.add(db, name, c, "invalid_json");
+                    continue;
+                };
+                if let Some(enc) = v.get("encryptedInterests").filter(|v| !v.is_null())
                     && !enc
                         .as_str()
                         .is_some_and(|v| v.is_empty() || keys.is_some_and(|k| k.verify(v)))

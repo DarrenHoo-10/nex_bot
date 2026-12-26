@@ -1,6 +1,7 @@
 //! Opt-in compatibility probe. Mirror the live schema shape in an isolated
 //! test database only. These are not the domain migrations or mappings.
 use super::*;
+mod cutover;
 use std::{fs, process::Command, time::Instant};
 
 struct Fixture(PathBuf);
