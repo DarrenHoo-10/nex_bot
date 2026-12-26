@@ -278,6 +278,28 @@ impl Updates for Fixture {
     }
 }
 const SEED: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())";
+// Fixture::prepare stands in for the runtime that owns the task and tool call.
+const CALL_PARENTS: &str = "INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'u','active');
+ INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','w','u','active');
+ INSERT INTO app.conversations(wid,id,workspace_id,bot_id,owner_user_id,status)
+    VALUES(app.current_wid(),'c','w','b','u','open');
+ INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+    VALUES(app.current_wid(),'task','w','b','u','c','running',1,100);
+ INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,
+    runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,
+    model_id,status,started_at)
+    VALUES(app.current_wid(),'run','task','w','u','c','b','session',1,'worker','conn',1,'model','active',1)";
+
+fn tool_parent(device: &str, id: &str) -> String {
+    let device = Uuid::parse_str(device).unwrap();
+    assert!(id.bytes().all(|c| c.is_ascii_alphabetic()));
+    format!("INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
+        runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
+        target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+        VALUES(app.current_wid(),'{id}','task','run','w','u','c','b','session','entry','{id}',
+           'device.info','1','device','{device}','{{}}','{{}}','{}','ready',1)",hash("{}"))
+}
+
 #[tokio::test]
 async fn phone_and_linux_credentials() {
     async fn run(db: Database) {
@@ -431,6 +453,7 @@ async fn lost_ack_restart_and_late_receipt() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let pair = tx
             .pair_device(&owner(), "laptop", None, "windows", None, &[])
@@ -452,6 +475,8 @@ async fn lost_ack_restart_and_late_receipt() {
             .await
             .unwrap();
         tx.commit().await.unwrap();
+        db.seed(&store, &ctx, &f, &tool_parent(&link.device, "op"))
+            .await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let a = tx.device_claim(&key).await.unwrap();
         tx.commit().await.unwrap();
@@ -525,12 +550,17 @@ async fn loopback_call_and_read_only_preview() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let pair = tx
             .pair_device(&owner(), "linux", None, "linux", None, &[])
             .await
             .unwrap();
         tx.commit().await.unwrap();
+        for id in ["op", "cancel"] {
+            db.seed(&store, &ctx, &f, &tool_parent(&pair.device_id, id))
+                .await;
+        }
         let s = Arc::new(Fixture {
             ctx: ctx.clone(),
             device: pair.device_id.clone(),
@@ -923,6 +953,7 @@ async fn recovery_does_not_roll_back_other_devices() {
         let (ctx, _) = workspace(db.wid, 1);
         let fence = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &fence, SEED).await;
+        db.seed(&store, &ctx, &fence, CALL_PARENTS).await;
         let mut devices = vec![];
         for id in ["defer", "recover"] {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
@@ -946,6 +977,8 @@ async fn recovery_does_not_roll_back_other_devices() {
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
+            db.seed(&store, &ctx, &fence, &tool_parent(&link.device, id))
+                .await;
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             let attempt = tx.device_claim(&key).await.unwrap();
             tx.commit().await.unwrap();
@@ -1099,6 +1132,7 @@ async fn attach(tx: &mut PgWrite, machine: &str) -> Link {
     link
 }
 async fn pending_call(
+    db: &Database,
     store: &core_store::postgres::PgStore,
     ctx: &WorkspaceContext,
     f: &WriteFence,
@@ -1118,6 +1152,7 @@ async fn pending_call(
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    db.seed(store, ctx, f, &tool_parent(&link.device, id)).await;
     let mut tx = store.write(ctx, f).await.unwrap();
     tx.lock_workflow().await.unwrap();
     let attempt = tx.device_claim(&key).await.unwrap();
@@ -1135,8 +1170,9 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let machine = "a".repeat(64);
-        let (fixture, old) = pending_call(&store, &ctx, &f, &machine, "op").await;
+        let (fixture, old) = pending_call(&db, &store, &ctx, &f, &machine, "op").await;
         sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE boot IS NOT NULL").execute(&db.admin).await.unwrap();
         let store = db.fresh_store().await;
         let f = ctx.claim(&store, &call()).await.unwrap();
@@ -1227,7 +1263,10 @@ async fn cross_cut_is_quarantined_until_owner_checks_exact_evidence() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        let (fixture, link) = pending_call(&store, &ctx, &f, &"b".repeat(64), "late").await;
+        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "late").await;
+        db.seed(&store, &ctx, &f, &tool_parent(&link.device, "next"))
+            .await;
         db.seed(
             &store,
             &ctx,
@@ -1509,9 +1548,17 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let (first, _full) = connection(attach(&mut tx, &"a".repeat(64)).await);
         tx.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &tool_parent(&first.link.device, "blocked"),
+        )
+        .await;
         let app = device_app(&store, &ctx, &first.link.device);
         let gateway = app.service::<Gateway>().unwrap();
         first.frame(json!({})).unwrap();
@@ -1536,7 +1583,7 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
                 .unwrap(),
             Some(EffectState::Unknown)
         );
-        let (_, other) = pending_call(&store, &ctx, &f, &"b".repeat(64), "other").await;
+        let (_, other) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "other").await;
         let (second, mut rx) = connection(other);
         gateway
             .links

@@ -136,6 +136,11 @@ impl References<PgRead, PgWrite> for Proof {
 const SEED: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
  INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
  INSERT INTO app.bots VALUES(app.current_wid(),'b','fixture','active')";
+const MESSAGES: &str = "INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+    VALUES(app.current_wid(),'b','fixture',3);
+ INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+    VALUES(app.current_wid(),'m','b','fixture',1,'user','message','first','fixture',1),
+          (app.current_wid(),'message','b','fixture',2,'user','message','second','fixture',2)";
 #[tokio::test]
 async fn durable_multipart_and_concurrent_annotations() {
     async fn run(db: core_store::postgres::fixture::Database) {
@@ -299,6 +304,7 @@ async fn isolated_oss_range_withdraw_and_retry() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, MESSAGES).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = Arc::new(LocalOss::default());
         let mut oss = storage("workspace");
@@ -810,6 +816,7 @@ async fn preview_archive_and_annotation_routes() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, MESSAGES).await;
         let root = std::env::temp_dir().join(format!("core_test_{}", Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("note.txt"), "a🦀b").unwrap();
@@ -953,6 +960,7 @@ async fn sweep_isolates_bad_rows_and_bounds_deletion_scan() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, MESSAGES).await;
         db.seed(&store,&ctx,&f,"INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at,message_id)
           VALUES(app.current_wid(),'bad/key','b','fixture','bad','text/plain',1,1,'m'),
                 (app.current_wid(),'abcd','b','fixture','ok','text/plain',1,2,'m')").await;
