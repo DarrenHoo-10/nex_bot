@@ -1665,5 +1665,6 @@ async fn preview_rejects_a_scope_change_between_count_and_ticket() {
     .await;
 }
 
+mod plans;
 mod retirement;
 mod scope;
