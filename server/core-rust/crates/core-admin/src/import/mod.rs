@@ -608,6 +608,8 @@ impl<'a> Import<'a> {
     ) -> Result<()> {
         // No load transaction is open. Re-project one page at a time, even
         // for a large cycle, and never trust a saved checkpoint by itself.
+        let mut chunks = 0_i64;
+        let mut watermarks = 0_i64;
         for table in self.targets.values_mut() {
             let mut verified = 0;
             for index in table.inputs.clone() {
@@ -621,6 +623,7 @@ impl<'a> Import<'a> {
                             .check(&mut tx, dst, input, number as i64, &page)
                             .await?;
                         tx.commit().await?;
+                        chunks += 1;
                         verified += page.rows.len() as i64;
                         self.report.checked += page.rows.len() as u64;
                     }
@@ -634,16 +637,16 @@ impl<'a> Import<'a> {
                 }
             }
             let mut tx = dst.transaction(conn).await?;
-            table
-                .verify(&mut tx, dst, self.inputs[table.inputs[0]].mapping, verified)
-                .await?;
+            let mapping = self.inputs[table.inputs[0]].mapping;
+            table.verify(&mut tx, dst, mapping, verified).await?;
             tx.commit().await?;
+            watermarks += i64::from(mapping.sequence_source().is_some());
             self.report.verified_tables += 1;
             if !progress(&self.report) {
                 return Err(Error::Interrupted);
             }
         }
-        Ok(())
+        dst.check_inventory(conn, chunks, watermarks).await
     }
 }
 

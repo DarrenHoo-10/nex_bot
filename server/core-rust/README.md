@@ -357,7 +357,7 @@ pub async fn load(
 - 按 PG 目标外键跨快照排序，父表在前。多张表互相引用或单表自引用时，每个强连通分量单独开事务。组内先满足不可延迟的依赖，剩下的环必须能延迟。组末立即执行 `SET CONSTRAINTS ALL IMMEDIATE` 并提交。其他表逐页与检查点原子提交，即使外键可延迟也一样。每次运行独占一条连接，每个有数据的目标最多创建一张临时表，分块清空复用，运行结束或取消时关闭连接。
 - 每笔事务默认上限 300 秒。可用 `plan.run_with_cycle_timeout(pool, &files, 600, |_| true).await` 将每个循环组的事务上限改为 600 秒，普通页与核对事务保持 300 秒。配置单位为秒，范围 1 到 2,147,483。
 - 同一工作区只允许一次导入。进程内先检查占用，再用专用 PG 连接获取会话级非阻塞锁，冲突返回 `Error::AlreadyRunning`（已有导入在运行）。JSONB 源值含不支持的 Unicode 零字符或数值超出范围时，`Error::InvalidSource` 仅报告源表和列，不包含字段内容。
-- 装载提交后，在独立事务中逐页按主键反读，对比检查点的源摘要和预期目标摘要。再逐表核对总数、孤儿、最大序号与水位。`inserted` 为本次新增行数，`checked` 为已反读核对行数，`verified_tables` 为已完成汇总核对的目标数。
+- 装载提交后，在独立事务中逐页按主键反读，对比检查点的源摘要和预期目标摘要。再逐表核对总数、孤儿、最大序号与水位。最后按工作区和批次核对检查点及水位总数，拒绝本次未覆盖的旧分块或水位。修改映射仍须升级 `Plan.version`。`inserted` 为本次新增行数，`checked` 为已反读核对行数，`verified_tables` 为已完成汇总核对的目标数。
 - `progress` 在普通页、循环组提交后以及每个核对页、目标汇总完成后调用。返回 false 后可用相同计划续做，已提交块只复核，未提交的循环组整组重做。重跑会重新核对所有页，全部通过才允许 `seal=true` 封存。批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换、校验规则或摘要格式时升级版本。脏批由运维清理重建。
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
@@ -414,7 +414,7 @@ INSERT INTO app.notes(wid,id,body) VALUES(app.current_wid(),$1,$2)
 | `Kind::OptionalCiphertext` | 空串表示没有值，如 `auto_approval_settings.script` 使用默认脚本。filter 仍看到原始空串，可以丢弃该行。保留行时须声明 `nullable: true` 并写入可空目标列，validate 看到 NULL。 |
 | `Kind::OffloadableCiphertext` | 空串表示整文件密文已转存，原样保留。摘要必须为 64 位十六进制 SHA-256。聊天附件通过 attachment_objects 关联，CLI 图片从本行读取。 |
 
-对象键不能为空、首尾不能有空白，键和 ETag 均不能含控制字符。对象键和摘要列必须实际映射，不能放进 ignored。跨表时关联表必须导入且恰好匹配一行。对象路径归属和远端对象内容由领域核对。
+对象键和 ETag 均不能为空、首尾不能有空白，也不能含控制字符。对象键、摘要列和关联两端的键必须实际映射，不能放进 ignored。跨表时关联表必须导入且恰好匹配一行。对象路径归属和远端对象内容由领域核对。
 
 CLI 直传还会在同一列保存 `oss-gcm-v1:` 加密钥密文。只有下面显式声明 `envelope_prefix` 的列允许这种格式。验证时剥去前缀解密，存储和反读时保留全文。此时 ciphertext_hash 为非空 ETag，原样保留双引号。这条规则只用于带前缀的行。常规非空 Base64 密文仍逐条验证。普通可空密文使用 `Kind::Ciphertext` 加 `nullable: true`。
 

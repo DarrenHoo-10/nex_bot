@@ -169,7 +169,7 @@ impl Source {
                         ident(link.local_key)?;
                         ident(link.foreign_key)?;
                         if names.get(link.table).is_none_or(|kind| kind != "table")
-                            || !m.inputs().contains(&link.local_key)
+                            || m.index(link.local_key).is_err()
                         {
                             return Err(Error::Mapping);
                         }
@@ -423,7 +423,7 @@ impl Source {
         };
         let valid = |key: &str, hash: &str| {
             let valid_digest = if envelope {
-                !hash.trim().is_empty() && !hash.chars().any(char::is_control)
+                !hash.is_empty() && hash.trim() == hash && !hash.chars().any(char::is_control)
             } else {
                 hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
             };

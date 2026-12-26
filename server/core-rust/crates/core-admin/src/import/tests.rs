@@ -868,6 +868,28 @@ fn empty_cipher_requires_explicit_metadata_on_row_or_unique_related_row() {
         )
     };
     let maps = [LINKED, OBJECTS];
+    // This time id is a lookup key, not a primary key. Dropping it would
+    // still let the lookup succeed, but the target would lose the association.
+    let non_pk = CopyDb::new(
+        "CREATE TABLE files(pk INTEGER PRIMARY KEY,id TEXT,ciphertext TEXT);
+        CREATE TABLE attachment_objects(attachment_id TEXT,object_key TEXT,ciphertext_hash TEXT);",
+    );
+    const LOST_LOCAL: Mapping = Mapping {
+        ignored: &["id"],
+        ..Mapping::copy(
+            "files",
+            "files",
+            &["pk"],
+            &[
+                Column::new("pk", Kind::Integer),
+                Column::new("ciphertext", offload(true)),
+            ],
+        )
+    };
+    assert!(matches!(
+        source::Source::open(&non_pk.0, &[LOST_LOCAL, OBJECTS]),
+        Err(Error::Mapping)
+    ));
     for (values, good) in [
         ("('a','obj',hex(zeroblob(32)))", true),
         ("('b','obj',hex(zeroblob(32)))", false),
@@ -1034,6 +1056,81 @@ async fn invalid_json_identifies_only_the_source_table_and_column() {
                 .await
                 .expect("reset isolated batch");
         }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn changed_plan_cannot_leave_unverified_chunks_or_watermarks() {
+    const ITEMS: Mapping = Mapping {
+        disposition: Disposition::Split,
+        sequence: Some("id"),
+        ..Mapping::copy(
+            "items",
+            "items",
+            &["id"],
+            &[Column::new("id", Kind::Integer)],
+        )
+    };
+    const EXTRA: Mapping = Mapping {
+        target: "extra",
+        sequence: None,
+        ..ITEMS
+    };
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        let copy = CopyDb::new(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES(1),(2);",
+        );
+        db.admin
+            .execute(
+                format!(
+                    "CREATE TABLE app.items(wid uuid,id bigint,PRIMARY KEY(wid,id));
+            CREATE TABLE app.extra(LIKE app.items INCLUDING ALL);
+            CREATE TABLE app.replaced(LIKE app.items INCLUDING ALL);
+            SELECT control.protect(t::regclass),control.guard(t::regclass)
+            FROM unnest(ARRAY['app.items','app.extra','app.replaced']) t;
+            SELECT control.attach_legacy_seq('app.items','id');{PROVISION}"
+                )
+                .as_str(),
+            )
+            .await
+            .expect("schema");
+        db.phase("IMPORTING").await;
+        let mut plan = plan(db.wid);
+        let original = run(&db, &copy, &[ITEMS, EXTRA], &plan).await.expect("load");
+        assert_eq!(original.chunks, 4);
+        plan.seal = true;
+        for changed in [
+            vec![Mapping::omit("items", Disposition::Skip)],
+            vec![Mapping::omit("items", Disposition::Rebuild)],
+            vec![ITEMS],
+            vec![
+                Mapping {
+                    sequence: None,
+                    ..ITEMS
+                },
+                EXTRA,
+            ],
+            vec![
+                ITEMS,
+                Mapping {
+                    target: "replaced",
+                    ..EXTRA
+                },
+            ],
+        ] {
+            assert!(matches!(
+                run(&db, &copy, &changed, &plan).await,
+                Err(Error::Integrity)
+            ));
+        }
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM control.import_batch WHERE batch_id=$1")
+                .bind(original.batch)
+                .fetch_one(&db.admin)
+                .await
+                .expect("batch");
+        assert_eq!(state, "loading");
     }
     isolated(scenario).await;
 }

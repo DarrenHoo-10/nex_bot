@@ -109,6 +109,30 @@ impl Destination {
         order::groups(&names, &edges)
     }
 
+    // Each expected key was verified exactly once. Equal cardinalities rule
+    // out leftovers from a different plan that reused the same version.
+    pub async fn check_inventory(
+        &self,
+        conn: &mut PgConnection,
+        chunks: i64,
+        watermarks: i64,
+    ) -> Result<()> {
+        let mut tx = self.transaction(conn).await?;
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM control.import_chunk WHERE wid=$1 AND batch_id=$2),
+                    (SELECT count(*) FROM control.import_watermark WHERE wid=$1 AND batch_id=$2)",
+        )
+        .bind(self.wid)
+        .bind(self.batch)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if counts != (chunks, watermarks) {
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
+
     pub async fn finish(&self, conn: &mut PgConnection) -> Result<()> {
         let mut tx = self.transaction(conn).await?;
         sqlx::query("SELECT control.finish_batch($1)")
