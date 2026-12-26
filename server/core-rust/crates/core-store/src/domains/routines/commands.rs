@@ -313,6 +313,23 @@ impl PgWrite {
 }
 
 impl PgWrite {
+    pub(in crate::domains) const REDACT_ROUTINES: &'static str = r#"WITH origins AS MATERIALIZED (
+            SELECT routine_id, regexp_replace(routine_id,'^tool:','') AS call_id
+            FROM app.routine_origins WHERE wid=$1 AND task_id=ANY($2)
+          )
+          UPDATE app.routine_tool_receipts SET result_json='{"forgotten":true}'
+          WHERE wid=$1 AND result_json<>'{"forgotten":true}' AND call_id IN (
+            SELECT id FROM app.tool_calls WHERE wid=$1 AND task_id=ANY($2)
+            UNION ALL
+            SELECT c.id FROM origins o CROSS JOIN LATERAL (
+                SELECT id FROM app.tool_calls WHERE wid=$1 AND target_id=o.routine_id
+                    AND tool_name IN ('routine.save','routine.toggle','routine.run') OFFSET 0
+            ) c
+            UNION ALL
+            SELECT c.id FROM origins o CROSS JOIN LATERAL (
+                SELECT id FROM app.tool_calls WHERE wid=$1 AND id=o.call_id AND tool_name='routine.save' LIMIT 1
+            ) c
+          )"#;
     /// D27 calls within the same locked transaction as the forget plan.
     pub async fn redact_routine_receipts(&mut self, task_ids: &[String]) -> Result<()> {
         trusted(self.context())?;
@@ -320,18 +337,12 @@ impl PgWrite {
             return Ok(());
         }
         self.lock_workflow().await?;
-        sqlx::query(r#"UPDATE app.routine_tool_receipts SET result_json='{"forgotten":true}'
-          WHERE wid=$1 AND result_json<>'{"forgotten":true}' AND call_id IN (
-            SELECT id FROM app.tool_calls WHERE wid=$1 AND task_id=ANY($2)
-            UNION ALL
-            SELECT c.id FROM app.routine_origins o JOIN app.tool_calls c
-                ON c.wid=o.wid AND c.tool_name='routine.save' AND c.target_id=o.routine_id
-                WHERE o.wid=$1 AND o.task_id=ANY($2)
-            UNION ALL
-            SELECT c.id FROM app.routine_origins o JOIN app.tool_calls c
-                ON c.wid=o.wid AND c.tool_name='routine.save' AND c.id=regexp_replace(o.routine_id,'^tool:','')
-                WHERE o.wid=$1 AND o.task_id=ANY($2)
-          )"#).bind(self.context().wid()).bind(task_ids).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query(Self::REDACT_ROUTINES)
+            .bind(self.context().wid())
+            .bind(task_ids)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(())
     }
 }
