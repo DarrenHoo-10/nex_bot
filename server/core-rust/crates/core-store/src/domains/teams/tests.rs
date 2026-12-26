@@ -268,3 +268,6 @@ async fn shared_hourly_allowance_uses_run_snapshot_and_inclusive_cutoff() {
     }
     isolated(scenario).await
 }
+
+#[path = "resilience.rs"]
+mod resilience;
