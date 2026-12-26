@@ -35,6 +35,7 @@ mod stream;
 mod switch;
 mod tasks;
 mod teams;
+pub use core_store::domains::cli_sessions::TeamReceipts;
 pub use teams::TeamHooks;
 mod terminal;
 mod timeline;
@@ -844,7 +845,7 @@ macro_rules! worker {
             name: concat!("cli.", $kind),
             owner: jobs::Owner::Workspace,
             schedule: jobs::Schedule::Every(Duration::from_secs($seconds)),
-            stop: jobs::Stop::Cancel,
+            stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
             run: |run| {
                 Box::pin(async move {
                     run.state.service::<Hub>()?.tick($kind, &run).await?;
@@ -913,7 +914,7 @@ pub const JOBS: &[jobs::Job] = &[
         name: "cli.queue",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(1)),
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| {
             Box::pin(async move {
                 let h = run.state.service::<Hub>()?;
@@ -972,6 +973,9 @@ pub const JOBS: &[jobs::Job] = &[
                         .cli_heads(&devices)
                         .await?
                 {
+                    if run.stop.is_cancelled() {
+                        break;
+                    }
                     if h.pump(&key).await.is_err() {
                         eprintln!("CLI queue dispatch deferred")
                     }

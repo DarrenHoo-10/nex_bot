@@ -485,8 +485,12 @@ impl PgWrite {
         .bind(devices).fetch_all(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_stopped_abandoned(&mut self, op: &str, key: &str) -> Result<()> {
-        sqlx::query("UPDATE app.cli_agent_abandoned_starts SET stopped=1 WHERE wid=app.current_wid() AND op_id=$1 AND session_key=$2")
+        let stopped:i64=sqlx::query_scalar("SELECT stopped FROM app.cli_agent_abandoned_starts WHERE wid=app.current_wid() AND op_id=$1 AND session_key=$2 FOR UPDATE")
+            .bind(op).bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Conflict)?;
+        if stopped == 0 {
+            sqlx::query("UPDATE app.cli_agent_abandoned_starts SET stopped=1 WHERE wid=app.current_wid() AND op_id=$1 AND session_key=$2 AND stopped=0")
         .bind(op).bind(key).execute(self.connection()).await.map_err(db_error)?;
+        }
         Ok(())
     }
     pub(super) async fn cli_withdraw_pending(

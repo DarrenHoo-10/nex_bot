@@ -187,9 +187,11 @@ impl Hub {
                     })
                 )
             {
-                let mut tx = self.write(job, &self.call()).await?;
-                tx.cli_stopped_abandoned(&op, &key).await?;
-                tx.commit().await?;
+                let fence = job.claim(&self.0.store, &self.call()).await?;
+                self.0
+                    .store
+                    .register_result(job, &fence, &StoppedAbandoned { op: &op, key: &key })
+                    .await?;
             }
         }
         Ok(())

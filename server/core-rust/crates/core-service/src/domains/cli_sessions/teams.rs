@@ -8,7 +8,7 @@ use core_store::postgres::PgRead;
 /// inside a workflow transaction and must neither open another tx nor do IO
 /// outside this database. authorize checks the rendered team envelope, the
 /// current run, account and bot/turn ownership against the decrypted intent.
-pub trait TeamHooks: Send + Sync {
+pub trait TeamHooks: TeamReceipts {
     fn team_device_config<'a>(&'a self, tx: &'a mut PgRead, device: &'a str) -> Pending<'a, Value>;
     fn authorize<'a>(
         &'a self,
@@ -17,12 +17,6 @@ pub trait TeamHooks: Send + Sync {
         action: &'a Value,
         live: &'a Value,
     ) -> Pending<'a, ()>;
-    fn team_receipt_ready<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        operation: &'a str,
-        source: &'a str,
-    ) -> Pending<'a, bool>;
     fn team_request_created<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -35,16 +29,16 @@ pub trait TeamHooks: Send + Sync {
         key: &'a str,
         id: &'a str,
     ) -> Pending<'a, bool>;
-    fn team_request_closed<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        key: &'a str,
-        id: &'a str,
-    ) -> Pending<'a, ()>;
     fn team_user_input<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, ()>;
 }
 
 impl Hub {
+    pub(super) fn team_receipts(&self) -> Option<&dyn TeamReceipts> {
+        self.0
+            .teams
+            .get()
+            .map(|hooks| hooks.as_ref() as &dyn TeamReceipts)
+    }
     pub fn bind_teams(&self, hooks: Arc<dyn TeamHooks>) -> Result<()> {
         self.0.teams.set(hooks).map_err(|_| CoreError::Conflict)
     }
@@ -265,10 +259,16 @@ impl Hub {
                     }
                 }
                 recheck()?;
-                let mut tx = self.0.store.write(ctx, fence).await?;
-                tx.lock_workflow().await?;
-                tx.cli_bind_team_effect(a, None, None, true).await?;
-                tx.commit().await?;
+                let socket = self
+                    .links()?
+                    .get(device)
+                    .filter(|l| l.ready)
+                    .ok_or(CoreError::UnknownEffect)?
+                    .socket;
+                self.0
+                    .store
+                    .register_result(ctx, fence, &TeamWake { action: a, socket })
+                    .await?;
             }
             "send" | "start" | "stop" | "approve" => {
                 let device = if let Some(k) = key {

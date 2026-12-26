@@ -118,6 +118,7 @@ impl Hub {
                 CoreError::Invalid
                 | CoreError::TooLarge
                 | CoreError::Conflict
+                | CoreError::InputMismatch
                 | CoreError::NotFound,
             ) => {
                 self.0
@@ -234,12 +235,17 @@ impl Hub {
                 continue;
             }
             pi_time::frame(&mut v);
-            self.frame_result(retry_busy!(self.receive_frame(
-                d,
-                socket,
-                &mut frames,
-                &mut v
-            )))?;
+            // External receipts already have the common bounded registration
+            // policy. Never put an entire transport handler in its retry loop.
+            let result = if matches!(
+                v["type"].as_str(),
+                Some("cli.reply" | "cli.request.resolved")
+            ) {
+                self.receive_frame(d, socket, &mut frames, &mut v).await
+            } else {
+                retry_busy!(self.receive_frame(d, socket, &mut frames, &mut v))
+            };
+            self.frame_result(result)?;
         }
         Ok(())
     }
@@ -380,44 +386,39 @@ impl Hub {
                     return Ok(());
                 }
 
-                let mut tx = self.write(job, &self.call()).await?;
-                let team = self.0.teams.get();
-                if team.is_some() {
-                    tx.lock_workflow().await?;
-                }
-                tx.cli_connected(d, socket).await?;
-                let op = string(v, "opId")?;
-                let bound = if team.is_some() {
-                    tx.cli_late_team_effect(op).await?
-                } else {
-                    None
-                };
-                let before = tx.cli_op_status(op).await?;
-                let key = tx.cli_queue_key(op).await?;
-                let card = tx.cli_reply_card(d, op).await?;
-                let valid = tx.cli_reply(d, v, &self.0.cipher).await?;
-                let after = tx.cli_op_status(op).await?;
-                if let Some(hooks) = team
-                    && before != after
-                {
-                    if let Some((key, id)) = &card
-                        && after.as_deref() != Some("failed")
-                    {
-                        hooks.team_request_closed(&mut tx, key, id).await?;
-                    }
-                    if valid
-                        && matches!(after.as_deref(), Some("succeeded" | "failed"))
-                        && let Some((kind, source)) = bound
-                    {
-                        hooks.team_receipt_ready(&mut tx, &kind, &source).await?;
-                    }
-                }
-                tx.commit().await?;
+                let fence = job.claim(&self.0.store, &self.call()).await?;
+                let RecordedReply {
+                    valid,
+                    status,
+                    changed,
+                    queue: key,
+                    card,
+                } = self
+                    .0
+                    .store
+                    .register_result(
+                        job,
+                        &fence,
+                        &DeviceReply {
+                            observation: Uuid::new_v4(),
+                            device: d,
+                            socket,
+                            frame: v,
+                            cipher: &self.0.cipher,
+                            teams: self.team_receipts(),
+                        },
+                    )
+                    .await?;
                 round.reply(string(v, "opId")?, valid);
+                if !changed && key.is_none() {
+                    // A retry after an ambiguous COMMIT can still wake waiters.
+                    self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
+                    return Ok(());
+                }
                 if let Some((key, id)) = card
-                    && before != after
+                    && changed
                 {
-                    if after.as_deref() == Some("failed") {
+                    if status == "failed" {
                         if let Ok(mut read) = self.0.store.read(job).await
                             && let Ok(rows) = read.cli_requests(Some(&key), &self.0.cipher).await
                         {
@@ -432,15 +433,12 @@ impl Hub {
                 }
                 self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 if let Some(key) = key {
-                    if v["result"]["outcome"] == "interrupted" && before != after {
+                    if v["result"]["outcome"] == "interrupted" && changed {
                         let _ = self.pump(&key).await;
                     }
                     let _ = self.publish_queue(&key).await;
                 }
-                if valid
-                    && before != after
-                    && matches!(after.as_deref(), Some("succeeded" | "failed"))
-                {
+                if valid && changed && matches!(status.as_str(), "succeeded" | "failed") {
                     self.emit(json!({"type":"settled","opId":v["opId"]}));
                 }
             }
@@ -500,22 +498,25 @@ impl Hub {
                 ) {
                     return Err(CoreError::Invalid);
                 }
-                let mut tx = self.write(job, &self.call()).await?;
-                let team = self.0.teams.get();
-                if team.is_some() {
-                    tx.lock_workflow().await?;
-                }
-                tx.cli_connected(d, socket).await?;
-                if let Some(key) = tx
-                    .cli_resolve(string(v, "id")?, d, string(v, "by")?)
-                    .await?
-                {
-                    if let Some(hooks) = team {
-                        hooks
-                            .team_request_closed(&mut tx, &key, string(v, "id")?)
-                            .await?;
-                    }
-                    tx.commit().await?;
+                let fence = job.claim(&self.0.store, &self.call()).await?;
+                let observation = Uuid::new_v4();
+                let (key, origin) = self
+                    .0
+                    .store
+                    .register_result(
+                        job,
+                        &fence,
+                        &ResolvedRequest {
+                            observation,
+                            device: d,
+                            socket,
+                            id: string(v, "id")?,
+                            by: string(v, "by")?,
+                            teams: self.team_receipts(),
+                        },
+                    )
+                    .await?;
+                if origin == observation {
                     self.emit(
                         json!({"type":"request.resolved","key":key,"id":v["id"],"by":v["by"]}),
                     );
@@ -565,6 +566,10 @@ impl Hub {
                     }
                 };
             }
+            if v["type"] == "cli.suggestion" {
+                self.frame_result(self.native_suggestion(key, socket, &v).await)?;
+                continue;
+            }
             self.frame_result(retry_busy!(async {
                 if !self.current(d, socket) {
                     return Ok(());
@@ -592,7 +597,6 @@ impl Hub {
                         }
                         v["type"] = json!("items");
                     }
-                    "cli.suggestion" => return self.native_suggestion(key, socket, &v).await,
                     _ => return self.ingest(d, socket, key, &v).await,
                 }
                 if self.current(d, socket) {

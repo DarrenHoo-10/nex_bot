@@ -1591,3 +1591,94 @@ async fn unknown_jobs_back_off_stop_and_only_resume_for_the_exact_receipt() {
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn registration_retries_only_results_and_keeps_uncertain_attempts_for_recovery() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let cipher = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        connect(&mut tx, socket).await;
+        let req = Operation {
+            source: "reg:start",
+            device: "d",
+            actor: "user",
+            op: "start",
+            socket,
+            args: &json!({"engine":"pi","cwd":"/demo"}),
+            via: None,
+            timeout: 30000,
+        };
+        let Reservation::New(op) = tx.cli_reserve(&req, &cipher).await.unwrap() else {
+            panic!()
+        };
+        tx.commit().await.unwrap();
+        let reply = json!({"type":"cli.reply","opId":op,"ok":true,"result":{"ref":"pi:sample"}});
+        let record = DeviceReply {
+            observation: Uuid::new_v4(),
+            device: "d",
+            socket,
+            frame: &reply,
+            cipher: &cipher,
+            teams: None,
+        };
+        let mut lock = db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.cli_agent_ops IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.register_result(&ctx, &f, &record).await,
+            Err(CoreError::UnknownEffect)
+        ));
+        lock.rollback().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(
+            tx.cli_op_status(&op).await.unwrap().as_deref(),
+            Some("sent")
+        );
+        assert!(matches!(
+            tx.cli_reserve(&req, &cipher).await,
+            Err(CoreError::UnknownEffect)
+        ));
+        tx.commit().await.unwrap();
+
+        let first = store.register_result(&ctx, &f, &record).await.unwrap();
+        assert!(first.changed && first.valid);
+        let retry = store.register_result(&ctx, &f, &record).await.unwrap();
+        assert!(retry.valid && retry.changed);
+        let replay = DeviceReply {
+            observation: Uuid::new_v4(),
+            ..record
+        };
+        let again = store.register_result(&ctx, &f, &replay).await.unwrap();
+        assert!(again.valid && !again.changed);
+        assert_eq!(again.status, first.status);
+        let different = DeviceReply {
+            frame: &json!({"opId":op,"ok":true,"result":{"ref":"pi:wrong"}}),
+            ..record
+        };
+        assert!(matches!(
+            store.register_result(&ctx, &f, &different).await,
+            Err(CoreError::Conflict)
+        ));
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.cli_receipt_by_op(&op, &cipher).await.unwrap().unwrap()["key"],
+            "d:pi:sample"
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_agent_ops WHERE wid=app.current_wid()",
+        )
+        .fetch_one(read.connection())
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+    isolated(run).await;
+}
