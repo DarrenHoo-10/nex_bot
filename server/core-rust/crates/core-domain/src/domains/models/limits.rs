@@ -89,6 +89,27 @@ fn templated(v: &Value, depth: usize) -> bool {
         _ => false,
     }
 }
+fn token_count(value: &Value) -> Option<i64> {
+    // JSON numbers such as 32768.0 are integers to the JS catalog reader.
+    let n = value.as_f64()?;
+    (n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as i64)
+}
+
+fn catalog_api(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    if raw
+        .bytes()
+        .any(|b| matches!(b, 0..=32 | 127 | b'\\' | b'?' | b'#'))
+        || raw
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.split('/').next().is_some_and(|s| s.contains('@')))
+    {
+        return None;
+    }
+    // Only a match key. Never use the catalog to select a network target.
+    network::endpoint(&json!(raw), &Network::Local, Purpose::Limits).ok()
+}
+
 /// Keep only fields used for exact-ID resolution. Packed snapshots already
 /// omit tool_call and id. A bad download must never displace a good cache.
 pub fn trim(raw: Value) -> Option<Value> {
@@ -154,12 +175,21 @@ pub fn trim(raw: Value) -> Option<Value> {
             if !input.contains(&"text") {
                 continue;
             }
-            models.insert(key.clone(),json!({"limit":{"context":m["limit"]["context"],"output":m["limit"]["output"]},"reasoning":m["reasoning"]==true,"modalities":{"input":input}}));
+            let mut model = json!({"reasoning":m["reasoning"]==true,"modalities":{"input":input}});
+            if let Some(context) = token_count(&m["limit"]["context"]) {
+                let mut limit = json!({"context":context});
+                if let Some(output) = token_count(&m["limit"]["output"]) {
+                    limit["output"] = json!(output);
+                }
+                model["limit"] = limit;
+            }
+            models.insert(key.clone(), model);
         }
-        let api = p["api"]
-            .as_str()
-            .filter(|s| s.len() <= 2048 && s.starts_with("https://"));
-        providers.insert(id.clone(), json!({"api":api,"models":models}));
+        let mut provider = json!({"models":models});
+        if let Some(api) = catalog_api(&p["api"]) {
+            provider["api"] = json!(api);
+        }
+        providers.insert(id.clone(), provider);
     }
     providers.sort_keys();
     (!providers.is_empty()).then_some(Value::Object(providers))
