@@ -187,6 +187,12 @@ impl PgWrite {
                     }
                 }
                 if ready {
+                    let w = self.team_member(worker).await?;
+                    if !facts.devices.iter().any(|d| {
+                        d["id"] == w["device_id"] && d["online"] == true && d["syncing"] != true
+                    }) {
+                        continue;
+                    }
                     exec!(
                         self,
                         "UPDATE app.cli_team_reviews SET phase='implementing',updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1 AND phase='waiting'",

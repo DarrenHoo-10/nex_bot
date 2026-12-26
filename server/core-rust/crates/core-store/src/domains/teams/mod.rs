@@ -236,7 +236,7 @@ impl PgWrite {
         let Principal::Device(device) = self.context().principal().clone() else {
             return Err(CoreError::Forbidden);
         };
-        if call.kind != "cli.team.call" || !call.args.is_object() || device != facts.device {
+        if !call.valid() || device != facts.device {
             return Err(CoreError::Invalid);
         }
         if call.command == "open" {

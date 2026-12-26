@@ -111,6 +111,38 @@ pub(super) async fn invoke(
 ) -> Result<Value> {
     let sessions = state.service::<Teams>()?;
     let action = request(op);
+    if !lookup && op["op"] == "start" {
+        let snapshot = sessions.0.snapshot(ctx)?;
+        let device = snapshot.devices.iter().find(|d| d["id"] == op["deviceId"]);
+        if device.is_none_or(|d| d["online"] != true || d["syncing"] == true)
+            || snapshot.automation_paused
+            || !snapshot.synced
+        {
+            return Ok(
+                json!({"ok":false,"notExecuted":true,"retryable":true,"error":"目标设备正在同步状态，请稍后重试"}),
+            );
+        }
+        if let Some(d) = device {
+            let args = &op["args"];
+            if !d["engines"]
+                .as_array()
+                .is_some_and(|list| list.contains(&args["engine"]))
+            {
+                return Ok(json!({"ok":false,"error":"目标电脑没有可派工的协作 Agent。"}));
+            }
+            if !args["accountId"].is_null()
+                && !d["accounts"].as_array().is_some_and(|list| {
+                    list.iter().any(|a| {
+                        a["engine"] == args["engine"]
+                            && a["id"] == args["accountId"]
+                            && (a["isDefault"] == true || a["team"] == true)
+                    })
+                })
+            {
+                return Ok(json!({"ok":false,"error":"所选账号已移除或不再允许协作使用"}));
+            }
+        }
+    }
     let future = if lookup {
         sessions.0.reconcile(ctx, &action)
     } else {

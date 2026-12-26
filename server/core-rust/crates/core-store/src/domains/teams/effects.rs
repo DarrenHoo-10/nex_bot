@@ -124,7 +124,31 @@ impl PgWrite {
             (a.key.clone(), Some(a), None)
         };
         let ciphertext:String=sqlx::query_scalar("SELECT payload FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1").bind(key.as_str()).fetch_one(self.connection()).await.map_err(db_error)?;
-        let op: V = cipher.decrypt_json(&ciphertext)?;
+        let Ok(op) = cipher.decrypt_json::<V>(&ciphertext) else {
+            // Preserve the original envelope and the attempt for manual repair.
+            // A broken row must not monopolize the head of the due queue.
+            if let Some(a) = &attempt {
+                exec!(
+                    self,
+                    "UPDATE app.outbox SET state='failed',claim_until=NULL WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2 AND state='claimed'",
+                    key.as_str(),
+                    a.attempt_id
+                );
+            }
+            exec!(
+                self,
+                "UPDATE app.cli_team_effects SET due_ms=9223372036854775807 WHERE wid=app.current_wid() AND effect_key=$1",
+                key.as_str()
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_runs r SET limit_hit='协作回执无法读取，请人工核对',status='paused',updated_at=$2 FROM app.cli_team_effects e WHERE e.wid=app.current_wid() AND e.wid=r.wid AND e.run_id=r.id AND e.effect_key=$1 AND r.status='active'",
+                key.as_str(),
+                now
+            );
+            self.team_changed(now).await?;
+            return Ok(None);
+        };
         if let Some(a) = &attempt {
             let run = s(&op, "runId");
             if op["lookupOnly"] != true
@@ -146,8 +170,17 @@ impl PgWrite {
                     "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id=$1 AND (status<>'pending' OR hold_reason='pull')",
                     s(&op, "mailId")
                 );
-                if paused || state != "active" || stopped == true || closed == true {
-                    let next = if (state == "paused" || paused && state == "active")
+                // Hand off normal mail in run sequence even when two claimers race.
+                // A steer is addressed to a live turn and never joins this queue.
+                let earlier = op["op"] == "send"
+                    && op["mode"] != "steer"
+                    && one!(
+                        self,
+                        "SELECT to_jsonb(true) FROM app.cli_team_mail m JOIN app.cli_team_mail p ON (m.wid,m.run_id,m.recipient)=(p.wid,p.run_id,p.recipient) AND p.seq<m.seq WHERE m.wid=app.current_wid() AND m.id=$1 AND p.status='pending' AND p.read_at IS NULL AND p.hold_reason IS NULL AND coalesce(p.delivery_request_id,'') NOT LIKE 'team-steer:%' LIMIT 1",
+                        s(&op, "mailId")
+                    ) == true;
+                if paused || earlier || state != "active" || stopped == true || closed == true {
+                    let next = if (state == "paused" || (paused || earlier) && state == "active")
                         && stopped != true
                         && closed != true
                     {
@@ -458,6 +491,29 @@ impl PgWrite {
             ));
         }
         if !cancelled {
+            if !uncertain && reply["notExecuted"] == true && reply["retryable"] == true {
+                exec!(
+                    self,
+                    "DELETE FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND id=$1 AND status IN ('starting','unknown')",
+                    dispatch
+                );
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_tasks SET status='ready',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                    task,
+                    now
+                );
+                let mut data = op["data"].clone();
+                data["deferred"] = true.into();
+                data["status"] = "queued".into();
+                data["permissions"] = "full".into();
+                return Ok(success(
+                    format!(
+                        "{name} 已排队，设备重连或协作恢复后将自动启动。请结束本轮等待，不要重复派活。"
+                    ),
+                    data,
+                ));
+            }
             exec!(
                 self,
                 "UPDATE app.cli_team_dispatches SET status=$2,updated_at=$3,settled_at=CASE WHEN $2='failed' THEN $3 END, failures=failures+CASE WHEN $2='failed' THEN 1 ELSE 0 END WHERE wid=app.current_wid() AND id=$1",

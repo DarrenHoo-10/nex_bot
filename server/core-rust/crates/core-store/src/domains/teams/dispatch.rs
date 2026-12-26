@@ -441,6 +441,7 @@ impl PgWrite {
         }
         self.team_launch(c.cipher,&worker,&task,json!({"data":data,"receipt":c.receipt(),"name":d["name"],"wake":d["status"]=="sleeping","native":c.call.native}),c.now).await?;
         let mut res = unknown(&c.request);
+        res["error"]=format!("启动 {name} 的结果待确认。设备重连后会自动核对；请运行 `nex status` 或 `nex inbox` 核对，不要重复派发。").into();
         data["status"] = "unknown".into();
         res["data"] = data;
         Ok(res)
