@@ -360,7 +360,6 @@ name = "core-domain"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "chrono",
  "core-wire",
  "icu_collator",
  "icu_collator_data",

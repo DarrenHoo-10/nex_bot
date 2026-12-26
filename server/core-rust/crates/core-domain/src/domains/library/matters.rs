@@ -1,16 +1,18 @@
 use super::{content::plain, feed::headline, shelf::number, wiki::*, *};
 use crate::legacy_digest::hash;
-use chrono::{DateTime, Utc};
+use crate::zone::Zone;
 use regex::Regex;
 use serde_json::json;
 use std::{collections::HashSet, sync::LazyLock};
 
+// Matter annotations, turn prompts and the CLI shelf share the Shanghai
+// calendar. A single bundled zone covers all rows, including historical DST.
+static SHANGHAI: LazyLock<Zone> =
+    LazyLock::new(|| Zone::parse("Asia/Shanghai").expect("bundled Shanghai zone"));
+
 pub fn date(at: i64) -> Result<String> {
-    Ok(DateTime::<Utc>::from_timestamp_millis(at)
-        .ok_or(CoreError::Invalid)?
-        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
-        .format("%m-%d")
-        .to_string())
+    let d = SHANGHAI.local_date(at)?;
+    Ok(format!("{:02}-{:02}", d.month(), d.day()))
 }
 fn clean(t: &str) -> &str {
     static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
@@ -502,12 +504,9 @@ pub fn format_date(at: i64) -> String {
     if at == 0 {
         return String::new();
     }
-    DateTime::<Utc>::from_timestamp_millis(at)
-        .map(|t| {
-            t.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
+    SHANGHAI
+        .wall(at)
+        .map(|t| format!("{} {:02}:{:02}", t.date(), t.hour(), t.minute()))
         .unwrap_or_default()
 }
 

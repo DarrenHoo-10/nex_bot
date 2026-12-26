@@ -17,6 +17,9 @@ pub struct Vector {
 pub trait Retrieval: Send + Sync {
     fn lexical(&self, query: &str, fields: &[(&str, &str)], title_weight: u8) -> Vec<usize>;
     fn similarity(&self, query: &Vector, stored: &[u8]) -> Option<f64>;
+    /// None means no provider accepted the batch. Report ambiguous transport
+    /// outcomes as UnknownEffect, Timeout or Internal. Other errors must be
+    /// definite pre-dispatch failures or explicit refusals.
     fn embed<'a>(&'a self, texts: &'a [String]) -> Reply<'a, Option<Vec<Vector>>>;
     fn rerank<'a>(&'a self, query: &'a str, texts: &'a [String]) -> Reply<'a, Option<Vec<f64>>>;
 }

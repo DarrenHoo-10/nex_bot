@@ -1,39 +1,12 @@
 use super::*;
 use core_domain::domains::library::reminders::Reminders;
 impl<M: Send> PgTx<M> {
-    pub async fn library_reminders(
-        &mut self,
-        cipher: &WorkspaceCipher,
-        at: i64,
-    ) -> Result<Reminders> {
+    pub async fn library_reminders(&mut self, cipher: &WorkspaceCipher) -> Result<Reminders> {
         let row=sqlx::query_as::<_,(i64,String)>("SELECT version,value_json FROM app.user_preferences WHERE wid=$1 AND key='memory.reminders'").bind(self.context().wid()).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let mut prefs = match row {
+        match row {
             None => Reminders::load(0, json!({}), cipher),
             Some((v, s)) => Reminders::load(v, parse(&s)?, cipher),
-        }?;
-        let zone = string(&prefs.state["options"]["timeZone"]).to_owned();
-        self.library_offset(&mut prefs, &zone, at).await?;
-        Ok(prefs)
-    }
-    pub async fn library_offset(
-        &mut self,
-        prefs: &mut Reminders,
-        zone: &str,
-        at: i64,
-    ) -> Result<()> {
-        let offset = sqlx::query_scalar::<_, i32>(
-            "WITH t AS (SELECT to_timestamp($2::bigint/1000.0) AS instant)
-             SELECT extract(epoch FROM (timezone(z.name,t.instant)-timezone('UTC',t.instant)))::int
-             FROM pg_timezone_names z,t WHERE lower(z.name)=lower($1) LIMIT 1",
-        )
-        .bind(zone)
-        .bind(at)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| error(400, "提醒时区无效"))?;
-        prefs.set_offset(zone, at, offset);
-        Ok(())
+        }
     }
 }
 impl PgWrite {

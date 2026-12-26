@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 mod catalog;
 mod commands;
+mod embedding;
 mod index;
 mod jobs;
 mod mutations;
@@ -328,5 +329,6 @@ fn block_ids(c: &Value) -> String {
     )
     .to_string()
 }
+pub use embedding::EmbeddingResult;
 pub use index::{StoredVector, Ticket};
 pub use mutations::{Edit, Mutation};

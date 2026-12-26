@@ -488,33 +488,43 @@ async fn automatic_version_coalesces_without_privacy_reset() {
 }
 
 #[tokio::test]
-async fn reminder_uses_routine_zone_offsets_across_dst() {
+async fn reminder_persists_one_zone_across_dst() {
     isolated(|db| async move {
         let ctx = context(db.wid).await;
         let store = db.store().await;
-        let _fence = ctx.claim(&store, &call()).await.unwrap();
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
         let cipher = WorkspaceCipher::from_root(&[42; 32], None).unwrap();
         let mut prefs = reminders::Reminders::load(
-            1,
+            0,
             json!({"options":{"enabled":true,"timeZone":"America/New_York","hour":10}}),
             &cipher,
         )
         .unwrap();
-        let mut tx = store.read(&ctx).await.unwrap();
-        // Ten local o'clock on either side of the spring transition.
-        let before = 1772895600000i64;
+        let before = 1_772_895_600_000i64;
+        let mut writer = store.write(&ctx, &fence).await.unwrap();
+        writer.library_lock().await.unwrap();
+        writer
+            .library_save_reminders(&mut prefs, &cipher, before)
+            .await
+            .unwrap();
+        writer.commit().await.unwrap();
+        let prefs = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .library_reminders(&cipher)
+            .await
+            .unwrap();
         for (delta, hour_ten) in [(0, true), (23, true), (24, false)] {
-            let at = before + delta * 3600000;
-            tx.library_offset(&mut prefs, "America/New_York", at)
-                .await
-                .unwrap();
-            assert_eq!(prefs.due(at).unwrap(), hour_ten)
+            assert_eq!(prefs.due(before + delta * 3600000).unwrap(), hour_ten)
         }
-        assert!(
-            tx.library_offset(&mut prefs, "Invalid/Zone", before)
-                .await
-                .is_err()
-        );
     })
     .await
 }
@@ -714,4 +724,124 @@ async fn forgotten_matter_does_not_resurface_after_body_erasure() {
             assert_eq!(count,0,"{table}");
         }
     }).await;
+}
+
+#[tokio::test]
+async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results() {
+    isolated(|db| async move {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.library_work(wid,kind,ref) VALUES(app.current_wid(),'document','doc')",
+        )
+        .await;
+        let ticket = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .library_ticket("doc")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.library_begin_embedding(&ticket, 1).await.unwrap());
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.library_begin_embedding(&ticket, 2).await.unwrap());
+        tx.commit().await.unwrap();
+        let lines = [work::Line {
+            chunk: -1,
+            line: 0,
+            text: "测试".into(),
+        }];
+        let values = |x| {
+            [Vector {
+                model: "demo".into(),
+                values: vec![x],
+            }]
+        };
+        let one = values(1.0);
+        let other = values(2.0);
+        let first = EmbeddingResult::new(&ticket, &lines, &one, 3, false).unwrap();
+        for _ in 0..2 {
+            store.register_result(&ctx, &fence, &first).await.unwrap();
+        }
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.matter_vectors(wid,document_id,piece,model,dims,vector,content_hash)
+             VALUES(app.current_wid(),'doc',0,'a-older',1,decode('0000803f','hex'),'other')",
+        )
+        .await;
+        let mut remaining = lines.to_vec();
+        store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .library_missing_lines("doc", &mut remaining)
+            .await
+            .unwrap();
+        assert!(remaining.is_empty());
+        let changed = EmbeddingResult::new(&ticket, &lines, &other, 4, false).unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &fence, &changed).await,
+            Err(CoreError::InputMismatch)
+        );
+        let next = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .library_ticket("doc")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.step, 1);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.library_begin_embedding(&next, 5).await.unwrap());
+        tx.commit().await.unwrap();
+        store.register_result(&ctx, &fence, &first).await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        tx.library_invalidate("doc", false).await.unwrap();
+        tx.commit().await.unwrap();
+        let stale = EmbeddingResult::new(&next, &lines, &other, 6, true).unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &fence, &stale).await,
+            Err(CoreError::Conflict)
+        );
+        let current = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .library_due(7)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_ne!(current.token, ticket.token);
+        assert_eq!(current.step, 0);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.library_begin_embedding(&current, 7).await.unwrap());
+        tx.commit().await.unwrap();
+        let last = EmbeddingResult::new(&current, &lines, &other, 8, true).unwrap();
+        store.register_result(&ctx, &fence, &last).await.unwrap();
+        store.register_result(&ctx, &fence, &last).await.unwrap();
+        store.register_result(&ctx, &fence, &first).await.unwrap();
+        let saved: (i64, i64, Vec<u8>) = sqlx::query_as(
+            "SELECT
+            (SELECT count(*) FROM app.inbound_receipt WHERE source='library.index'),
+            (SELECT count(*) FROM app.library_work),vector FROM app.matter_vectors",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(saved, (2, 0, 2.0f32.to_le_bytes().to_vec()));
+    })
+    .await;
 }

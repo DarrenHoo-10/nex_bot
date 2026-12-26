@@ -1,7 +1,7 @@
 use super::*;
 use crate::http::jobs::{Job, Owner, Run, Schedule, Stop};
 use core_domain::domains::library::work::*;
-use core_store::domains::library::Ticket;
+use core_store::domains::library::{EmbeddingResult, Ticket};
 use tokio::time::Instant;
 pub struct Workers(pub Box<dyn Organizer<PgWrite>>);
 pub const JOBS: &[Job] = &[
@@ -9,7 +9,7 @@ pub const JOBS: &[Job] = &[
         name: "library.index",
         owner: Owner::Workspace,
         schedule: Schedule::Due,
-        stop: Stop::Cancel,
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(index(r)),
     },
     Job {
@@ -23,14 +23,14 @@ pub const JOBS: &[Job] = &[
         name: "library.drafts",
         owner: Owner::Workspace,
         schedule: Schedule::Every(Duration::from_secs(60)),
-        stop: Stop::Cancel,
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(compose(r)),
     },
     Job {
         name: "library.matters",
         owner: Owner::Workspace,
         schedule: Schedule::Due,
-        stop: Stop::Cancel,
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(matters_job(r)),
     },
 ];
@@ -81,8 +81,10 @@ async fn process(
     ctx: &WorkspaceContext,
     fence: &WriteFence,
     t: &Ticket,
+    stop: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    let mut tx = state.store()?.read(ctx).await?;
+    let store = state.store()?;
+    let mut tx = store.read(ctx).await?;
     if !tx.library_current(t).await? {
         return Ok(());
     }
@@ -118,56 +120,65 @@ async fn process(
             .await?;
         writer.commit().await?;
     }
-    let all_lines = (t.kind == "backfill").then(|| before.clone());
+    let all_lines = (t.kind == "backfill" || t.step != 0).then(|| before.clone());
     if all_lines.is_some() {
-        state
-            .store()?
+        // Also skip batches committed by a previous worker before a restart.
+        store
             .read(ctx)
             .await?
             .library_missing_lines(&t.id, &mut before)
             .await?;
     }
-    let mut vectors = vec![];
-    for (index, batch) in before.chunks(64).enumerate() {
-        if index != 0 {
-            // Another update can retire this ticket between embedding calls.
-            let mut tx = state.store()?.read(ctx).await?;
-            if !tx.library_current(t).await? {
-                return Ok(());
-            }
-            let current = tx.library_index_view(&*svc.reader, t).await?;
-            if input(&current, t, &*svc.reader)
-                .is_none_or(|(_, lines)| &lines != all_lines.as_ref().unwrap_or(&before))
-            {
-                return Ok(());
-            }
-        }
-        let texts = batch.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
-        let Some(mut data) = svc.retrieval.embed(&texts).await? else {
-            // Metadata is already usable. Keep the outstanding embedding
-            // work retryable when a provider is not configured yet.
-            let mut tx = state.store()?.write(ctx, fence).await?;
-            tx.library_retry(t, now(state)?).await?;
-            tx.commit().await?;
-            return Ok(());
-        };
-        if data.len() != batch.len() || data.iter().any(|v| !v.valid()) {
-            return Err(CoreError::Invalid);
-        }
-        vectors.append(&mut data)
-    }
-    let mut tx = state.store()?.write(ctx, fence).await?;
-    tx.library_lock().await?;
-    let inv = tx.library_index_view(&*svc.memory, t).await?;
-    if let Some((page, latest)) = input(&inv, t, &*svc.memory)
-        && &latest == all_lines.as_ref().unwrap_or(&before)
-    {
-        tx.library_finish_index(t, page, &before, &vectors, now(state)?)
+    if before.is_empty() {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.library_lock().await?;
+        tx.library_finish_index(t, None, &[], &[], now(state)?)
             .await?;
-    } else {
-        tx.library_retry(t, now(state)?).await?
+        tx.commit().await?;
+        return Ok(());
     }
-    tx.commit().await?;
+
+    let mut ticket = t.clone();
+    let batches = before.chunks(64);
+    let count = batches.len();
+    for (index, batch) in batches.enumerate() {
+        let texts = batch.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+        let mut tx = store.write(ctx, fence).await?;
+        if !tx.library_begin_embedding(&ticket, now(state)?).await? || stop.is_cancelled() {
+            // No provider call has started. Dropping this transaction also
+            // releases the candidate on a shutdown before dispatch.
+            return Ok(());
+        }
+        tx.commit().await?;
+        let vectors = match svc.retrieval.embed(&texts).await {
+            Ok(Some(vectors)) => vectors,
+            Err(e @ (CoreError::UnknownEffect | CoreError::Timeout | CoreError::Internal)) => {
+                return Err(e);
+            }
+            not_sent => {
+                // No provider or a definite refusal. Only the reserved step
+                // is released. Earlier successful batches remain committed.
+                let mut tx = store.write(ctx, fence).await?;
+                tx.library_embedding_not_sent(&ticket, now(state)?).await?;
+                tx.commit().await?;
+                return not_sent.map(|_| ());
+            }
+        };
+        // Re-read authorized D27 lines after the wait. The ticket CAS inside
+        // registration protects the gap between this read and every retry.
+        let mut read = store.read(ctx).await?;
+        let current = read.library_index_view(&*svc.reader, &ticket).await?;
+        drop(read);
+        if input(&current, &ticket, &*svc.reader)
+            .is_none_or(|(_, lines)| &lines != all_lines.as_ref().unwrap_or(&before))
+        {
+            return Ok(());
+        }
+        let result =
+            EmbeddingResult::new(&ticket, batch, &vectors, now(state)?, index + 1 == count)?;
+        store.register_result(ctx, fence, &result).await?;
+        ticket.step += 1;
+    }
     Ok(())
 }
 pub(super) async fn sync_page(
@@ -179,7 +190,7 @@ pub(super) async fn sync_page(
 ) -> Result<()> {
     let ticket = state.store()?.read(ctx).await?.library_ticket(id).await?;
     if let Some(ticket) = ticket {
-        process(state, svc, ctx, fence, &ticket).await?
+        process(state, svc, ctx, fence, &ticket, &state.shutdown).await?
     }
     Ok(())
 }
@@ -201,9 +212,12 @@ async fn index(r: Run) -> Result<Option<Instant>> {
             break;
         }
         // Each ticket commits independently. Model latency holds no SQL locks.
-        if let Err(e) = process(&r.state, &svc, &r.context, &r.fence, t).await {
+        if let Err(e) = process(&r.state, &svc, &r.context, &r.fence, t, &r.stop).await {
             if matches!(e, CoreError::StaleFence | CoreError::Forbidden) {
                 return Err(e);
+            }
+            if matches!(e, CoreError::UnknownEffect | CoreError::Timeout) {
+                continue;
             }
             let mut tx = store.write(&r.context, &r.fence).await?;
             tx.library_retry(t, now(&r.state)?).await?;
@@ -219,14 +233,14 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
     let prefs = store
         .read(&r.context)
         .await?
-        .library_reminders(&svc.cipher, at)
+        .library_reminders(&svc.cipher)
         .await?;
     if !prefs.due(at)? && prefs.review_day(at)?.is_none() {
         return Ok(None);
     }
     let mut tx = store.write(&r.context, &r.fence).await?;
     let inv = svc.write(&mut tx).await?;
-    let mut state = tx.library_reminders(&svc.cipher, at).await?;
+    let mut state = tx.library_reminders(&svc.cipher).await?;
     let bot = string(&state.state["options"]["botId"]).to_owned();
     if !inv.source.bots.iter().any(|v| v["id"] == bot) {
         return Ok(None);

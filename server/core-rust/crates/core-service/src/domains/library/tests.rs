@@ -361,17 +361,22 @@ impl Retrieval for Memory {
     fn similarity(&self, _: &Vector, stored: &[u8]) -> Option<f64> {
         Some(f32::from_le_bytes(stored.try_into().ok()?) as f64)
     }
-    fn embed<'a>(&'a self, _: &'a [String]) -> Reply<'a, Option<Vec<Vector>>> {
+    fn embed<'a>(&'a self, texts: &'a [String]) -> Reply<'a, Option<Vec<Vector>>> {
         self.2.fetch_add(1, Ordering::SeqCst);
         if self.5.load(Ordering::SeqCst) {
             return Box::pin(async { Err(CoreError::Timeout) });
         }
         if self.4.load(Ordering::SeqCst) {
-            return Box::pin(async {
-                Ok(Some(vec![Vector {
-                    model: "demo".into(),
-                    values: vec![1.0],
-                }]))
+            return Box::pin(async move {
+                Ok(Some(
+                    texts
+                        .iter()
+                        .map(|_| Vector {
+                            model: "demo".into(),
+                            values: vec![1.0],
+                        })
+                        .collect(),
+                ))
             });
         }
         Box::pin(async {

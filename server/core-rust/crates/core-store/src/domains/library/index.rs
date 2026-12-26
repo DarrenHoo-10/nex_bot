@@ -2,10 +2,12 @@ use super::*;
 use core_domain::legacy_digest::hash;
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct Ticket {
     pub kind: String,
     pub id: String,
     pub token: Uuid,
+    pub step: i64,
 }
 pub struct StoredVector {
     pub id: String,
@@ -16,14 +18,19 @@ pub struct StoredVector {
 }
 impl<M: Send> PgTx<M> {
     pub async fn library_current(&mut self, t: &Ticket) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4)")
-            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).fetch_one(self.connection()).await.map_err(db_error)
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807)")
+            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(t.step).fetch_one(self.connection()).await.map_err(db_error)
     }
     pub async fn library_due(&mut self, now: i64) -> Result<Vec<Ticket>> {
-        let rows=sqlx::query_as::<_,(String,String,Uuid)>("SELECT kind,ref,ticket FROM app.library_work WHERE wid=$1 AND due_at<=$2 ORDER BY due_at,kind,ref LIMIT 16").bind(self.context().wid()).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        let rows=sqlx::query_as::<_,(String,String,Uuid,i64)>("SELECT kind,ref,ticket,step FROM app.library_work WHERE wid=$1 AND due_at<=$2 AND due_at<>9223372036854775807 ORDER BY due_at,kind,ref LIMIT 16").bind(self.context().wid()).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(rows
             .into_iter()
-            .map(|(kind, id, token)| Ticket { kind, id, token })
+            .map(|(kind, id, token, step)| Ticket {
+                kind,
+                id,
+                token,
+                step,
+            })
             .collect())
     }
     pub async fn library_vectors(
@@ -62,8 +69,8 @@ impl<M: Send> PgTx<M> {
 }
 impl PgWrite {
     pub async fn library_current_locked(&mut self, t: &Ticket) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 FOR UPDATE)")
-            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).fetch_one(self.connection()).await.map_err(db_error)
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807 FOR UPDATE)")
+            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(t.step).fetch_one(self.connection()).await.map_err(db_error)
     }
     /// D27 can call this even before its migration has attached source triggers.
     pub async fn library_invalidate(&mut self, id: &str, deleted: bool) -> Result<()> {
@@ -135,12 +142,14 @@ impl PgWrite {
     ) -> Result<bool> {
         let wid = self.context().wid();
         let n = sqlx::query(
-            "DELETE FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4",
+            "DELETE FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4
+               AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807",
         )
         .bind(wid)
         .bind(&t.kind)
         .bind(&t.id)
         .bind(t.token)
+        .bind(t.step)
         .execute(self.connection())
         .await
         .map_err(db_error)?
@@ -154,7 +163,18 @@ impl PgWrite {
             }
             self.library_chunks(p).await?
         }
-        if !vectors.is_empty() && vectors.len() != lines.len() {
+        self.library_write_vectors(t, lines, vectors, now).await?;
+        Ok(true)
+    }
+    pub(super) async fn library_write_vectors(
+        &mut self,
+        t: &Ticket,
+        lines: &[work::Line],
+        vectors: &[Vector],
+        now: i64,
+    ) -> Result<()> {
+        let wid = self.context().wid();
+        if vectors.len() != lines.len() {
             return Err(CoreError::Invalid);
         }
         for (line, v) in lines.iter().zip(vectors) {
@@ -180,24 +200,25 @@ impl PgWrite {
             };
             q.execute(self.connection()).await.map_err(db_error)?;
         }
-        Ok(true)
+        Ok(())
     }
     pub async fn library_retry(&mut self, t: &Ticket, now: i64) -> Result<()> {
-        sqlx::query("UPDATE app.library_work SET failures=failures+1,due_at=$5+least(3600000,1000*(1::bigint<<least(12,failures)::int)) WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4").bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE app.library_work SET failures=failures+1,due_at=$5+least(3600000,1000*(1::bigint<<least(12,failures)::int)) WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$6 AND embedding IS NULL AND due_at<>9223372036854775807").bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(now).bind(t.step).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
 }
 impl<M: Send> PgTx<M> {
     pub async fn library_ticket(&mut self, id: &str) -> Result<Option<Ticket>> {
-        Ok(sqlx::query_scalar(
-            "SELECT ticket FROM app.library_work WHERE wid=$1 AND ref=$2 AND kind='document'",
+        Ok(sqlx::query_as(
+            "SELECT ticket,step FROM app.library_work WHERE wid=$1 AND ref=$2 AND kind='document'",
         )
         .bind(self.context().wid())
         .bind(id)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?
-        .map(|token| Ticket {
+        .map(|(token, step)| Ticket {
+            step,
             kind: "document".into(),
             id: id.into(),
             token,
@@ -221,29 +242,32 @@ impl<M: Send> PgTx<M> {
         id: &str,
         lines: &mut Vec<work::Line>,
     ) -> Result<()> {
-        let mut after = (-1i64, -1i64);
+        // Backfill may encounter several models at one position. An older
+        // model must not hide a matching line committed before a restart.
+        let mut after = (-1i64, -1i64, String::new());
         let mut existing = std::collections::HashSet::new();
         loop {
             let rows = sqlx::query_as::<_, (i64, i64, String)>(
-                "SELECT DISTINCT ON (chunk_index,line_index) chunk_index,line_index,line_hash
+                "SELECT DISTINCT chunk_index,line_index,line_hash
                  FROM (
-                    SELECT chunk_index,line_index,line_hash,model FROM app.document_chunk_vectors
+                    SELECT chunk_index,line_index,line_hash FROM app.document_chunk_vectors
                     WHERE wid=$1 AND document_id=$2
-                    UNION ALL SELECT -1,piece,content_hash,model FROM app.matter_vectors
+                    UNION ALL SELECT -1,piece,content_hash FROM app.matter_vectors
                     WHERE wid=$1 AND document_id=$2
-                 ) v WHERE (chunk_index,line_index)>($3,$4)
-                 ORDER BY chunk_index,line_index,model LIMIT 256",
+                 ) v WHERE (chunk_index,line_index,line_hash)>($3,$4,$5)
+                 ORDER BY chunk_index,line_index,line_hash LIMIT 256",
             )
             .bind(self.context().wid())
             .bind(id)
             .bind(after.0)
             .bind(after.1)
+            .bind(&after.2)
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
             let done = rows.len() < 256;
             for (c, l, h) in rows {
-                after = (c, l);
+                after = (c, l, h.clone());
                 existing.insert((c, l, h));
             }
             if done {

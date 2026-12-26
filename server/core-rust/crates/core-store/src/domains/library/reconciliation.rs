@@ -186,6 +186,10 @@ impl PgWrite {
             .ok_or(CoreError::NotFound)?;
         let kind = string(&row["kind"]);
         let sql=match kind {
+            // Retire just this revision. Keeping its zero-content marker
+            // prevents backfill from silently resending a closed batch.
+            "index"=>"UPDATE app.library_work SET embedding=NULL,due_at=9223372036854775807
+                WHERE wid=$1 AND embedding->>'key'=$2",
             "matters"=>"UPDATE app.matter_state SET covered_until=(inflight#>>'{end,0}')::bigint,covered_turn=inflight#>>'{end,1}',
                 failures=0,retry_until=0,retry_turn='',inflight='{}',next_at=0,last_error='结果不明，已关闭'
                 WHERE wid=$1 AND inflight->>'key'=$2",
@@ -207,7 +211,11 @@ impl PgWrite {
         }
         sqlx::query("INSERT INTO app.library_closed(wid,request_key,kind,actor_digest,closed_at) VALUES($1,$2,$3,$4,$5)")
             .bind(wid).bind(key).bind(kind).bind(hash(&source.owner_user_id)).bind(at).execute(self.connection()).await.map_err(db_error)?;
-        self.notify_on_commit("library.matters");
+        self.notify_on_commit(match kind {
+            "index" => "library.index",
+            "compose" | "review" => "library.drafts",
+            _ => "library.matters",
+        });
         Ok(())
     }
 }
@@ -226,6 +234,7 @@ impl<M: Send> PgTx<M> {
              'detached',detached,'appliedOffset',f->'offset','pageCount',jsonb_array_length(f->'pages'))
              FROM (
               SELECT inflight AS f,'matters' AS kind,false AS detached FROM app.matter_state WHERE wid=$1 AND inflight<>'{}'
+              UNION ALL SELECT embedding,'index',false FROM app.library_work WHERE wid=$1 AND embedding IS NOT NULL
               UNION ALL SELECT inflight,'regroup',false FROM app.matter_sorting WHERE wid=$1 AND inflight<>'{}'
               UNION ALL SELECT inflight,'regroup',true FROM app.library_sort_wait WHERE wid=$1
               UNION ALL SELECT inflight,CASE WHEN review_cipher='' THEN 'compose' ELSE 'review' END,false
