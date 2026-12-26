@@ -75,7 +75,6 @@ async fn monitor<F: Future<Output = core_domain::Result<()>>>(
                 monotonic = attempt;
             }
             Ok(Err(CoreError::StaleFence | CoreError::Forbidden)) => return,
-            // PoolTimedOut is deliberately classified as Internal by the store.
             // A timeout does not prove a lost lease. Never move the start on error.
             Ok(Err(_)) | Err(_) => continue,
         }
@@ -132,7 +131,7 @@ mod tests {
                 attempts.set(attempts.get() + 1);
                 match attempts.get() {
                     1 => std::future::pending().await,
-                    2 => Err(CoreError::Internal),
+                    2 => Err(CoreError::Busy),
                     3 => Err(CoreError::Timeout),
                     4 => Ok(()),
                     _ => Err(CoreError::Forbidden),

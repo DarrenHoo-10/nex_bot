@@ -1,4 +1,14 @@
 use super::*;
+#[derive(Default)]
+struct Calendars(std::collections::HashMap<String, Zone>);
+impl Calendars {
+    fn get(&mut self, name: &str) -> Result<&Zone> {
+        if !self.0.contains_key(name) {
+            self.0.insert(name.to_owned(), Zone::parse(name)?);
+        }
+        self.0.get(name).ok_or(CoreError::Internal)
+    }
+}
 impl PgWrite {
     pub(super) async fn enqueue_occurrence(
         &mut self,
@@ -42,7 +52,7 @@ impl PgWrite {
         }
         Ok(false)
     }
-    async fn advance(&mut self, r: &Value, now: i64) -> Result<()> {
+    async fn advance(&mut self, r: &Value, now: i64, zones: &mut Calendars) -> Result<()> {
         let wid = self.context().wid();
         let id = s(r, "id")?;
         let mut due = n(r, "next_due_at")?;
@@ -56,7 +66,7 @@ impl PgWrite {
             }
             "daily" => {
                 let time = s(r, "local_time")?;
-                let zone = Zone::parse(s(r, "time_zone")?)?;
+                let zone = zones.get(s(r, "time_zone")?)?;
                 let mut candidate = zone.next(time, (due - 1).max(now - 176400000))?;
                 while candidate <= now {
                     due = candidate;
@@ -67,7 +77,7 @@ impl PgWrite {
                 if zone.same_day(due, candidate)? {
                     candidate = zone.next(time, candidate)?;
                 }
-                consumed = self.date_consumed(&zone, id, due, None).await?;
+                consumed = self.date_consumed(zone, id, due, None).await?;
                 Some(candidate)
             }
             _ => return Err(CoreError::Internal),
@@ -186,9 +196,10 @@ impl PgWrite {
         let plans:Vec<Value>=sqlx::query_scalar(&format!("{LIVE} AND r.deleted_at IS NULL AND b.status='active' AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=r.wid AND e.bot_id=r.bot_id) AND r.enabled=1 AND r.next_due_at<=$2 ORDER BY r.next_due_at,r.legacy_seq,r.id LIMIT 32 FOR UPDATE OF r"))
             .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
         let mut more = plans.len() == 32;
+        let mut zones = Calendars::default();
         for plan in plans {
             self.begin_workflow_item().await?;
-            let result = self.advance(&plan, now).await;
+            let result = self.advance(&plan, now, &mut zones).await;
             if self.finish_workflow_item(result).await?.failed() {
                 sqlx::query("UPDATE app.agent_routines SET enabled=0 WHERE wid=$1 AND id=$2")
                     .bind(wid)
@@ -265,7 +276,7 @@ impl PgWrite {
             self.begin_workflow_item().await?;
             let result=async{
                 if o["trigger_source"]=="schedule" && let Some(name)=o["daily_zone"].as_str() &&
-                    self.date_consumed(&Zone::parse(name)?,s(&o,"routine_id")?,n(&o,"scheduled_at")?,Some(id)).await? {
+                    self.date_consumed(zones.get(name)?,s(&o,"routine_id")?,n(&o,"scheduled_at")?,Some(id)).await? {
                     sqlx::query("UPDATE app.routine_occurrences SET status='skipped',reason='当天已执行',retry_at=NULL,finished_at=$3 WHERE wid=$1 AND id=$2")
                         .bind(wid).bind(id).bind(now).execute(self.connection()).await.map_err(db_error)?;
                     return Ok(true);

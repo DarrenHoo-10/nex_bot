@@ -310,7 +310,8 @@ async fn run_loop(
             }
             return result.map(|_| ());
         }
-        let (due, wait_for_notice) = match result {
+        let earliest = Instant::now() + FIRST_RETRY;
+        let (due, wait_for_notice, backoff) = match result {
             Ok(_) if recover => {
                 retry.delay = FIRST_RETRY;
                 recover = false;
@@ -318,14 +319,23 @@ async fn run_loop(
             }
             Ok(Some(next)) => {
                 retry.delay = FIRST_RETRY;
-                (next, wake)
+                (next, wake, false)
             }
-            Ok(None) => (Instant::now() + retry.failed(job, "missing due time"), None),
+            Ok(None) => (
+                Instant::now() + retry.failed(job, "missing due time"),
+                None,
+                false,
+            ),
             Err(error) => {
                 if panic {
                     recover = true;
                 }
-                (Instant::now() + retry.failed(job, reason(&error)), None)
+                let wake = wake.filter(|_| matches!(error, CoreError::Busy | CoreError::Timeout));
+                (
+                    Instant::now() + retry.failed(job, reason(&error)),
+                    wake,
+                    true,
+                )
             }
         };
         tokio::select! {
@@ -333,7 +343,13 @@ async fn run_loop(
             ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
             ()=state.shutdown.cancelled()=>return Ok(()),
             ()=tokio::time::sleep_until(due)=>{},
-            ()=notified(wait_for_notice,context.wid(),job.name)=>{},
+            ()=async {
+                notified(wait_for_notice, context.wid(), job.name).await;
+                if backoff {
+                    // Keep a burst (including our own commits) to one early retry.
+                    tokio::time::sleep_until(earliest).await;
+                }
+            }=>{},
         }
     }
 }

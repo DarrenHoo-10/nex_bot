@@ -53,7 +53,7 @@ pub const JOBS: &[jobs::Job] = &[
         name: WAKE,
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Drain(Duration::from_secs(40)),
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;

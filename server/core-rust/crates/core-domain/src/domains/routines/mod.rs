@@ -1,3 +1,4 @@
+pub use crate::zone::{Zone, next_daily};
 use crate::{
     CoreError, Result,
     access::{Principal, WorkspaceContext},
@@ -5,8 +6,6 @@ use crate::{
     error::task_failure,
 };
 use serde_json::Value;
-mod zone;
-pub use zone::{Zone, next_daily};
 pub const DUE: &str = "routines.due";
 pub const MISSED: &str = "已超过允许迟到时间";
 pub const MODIFIED: &str = "例行任务已修改，请刷新";
@@ -158,4 +157,75 @@ pub struct Cutover {
     pub cursors: Vec<Cursor>,
     pub consumed: Vec<(String, i64)>,
     pub manual_ids: Vec<(String, String, i64)>,
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+    #[test]
+    fn imported_deadlines_keep_their_calendar_date_when_tzdata_changes() {
+        // Old Node/2026b cursors and 2026c wall times differ in opposite directions.
+        for (name, after, imported, next) in [
+            (
+                "Africa/Casablanca",
+                1792069200000,
+                1792137600000,
+                1792141200000,
+            ),
+            (
+                "America/Edmonton",
+                1800032400000,
+                1800115200000,
+                1800111600000,
+            ),
+        ] {
+            let zone = Zone::parse(name).expect("zone");
+            assert_eq!(zone.next("09:00", after), Ok(next), "{name}");
+            assert_eq!(zone.same_day(imported, next), Ok(true), "{name}");
+            assert_eq!(zone.wall(next).expect("scheduled time").hour(), 9);
+        }
+    }
+
+    #[test]
+    fn node_offsets_and_folds() {
+        assert_eq!(jiff_tzdb::VERSION, Some("2026c"));
+        // Unchanged nextDaily samples from origin/dev routines.ts, Node 24 ICU 78.3.
+        for (zone, after, next) in [
+            ("America/Havana", 1800032400000, 1800108000000),
+            ("asia/shanghai", 1800032400000, 1800061200000),
+            ("+08:00", 1800032400000, 1800061200000),
+            ("-05:00", 1800032400000, 1800108000000),
+            ("Australia/Lord_Howe", 1800032400000, 1800050400000),
+            ("Pacific/Chatham", 1800032400000, 1800040500000),
+            ("Europe/London", 1800032400000, 1800090000000),
+        ] {
+            assert_eq!(
+                next_daily("09:00", zone, after).expect(zone),
+                next,
+                "{zone}"
+            );
+        }
+        for bad in [
+            "Factory",
+            "localtime",
+            "right/UTC",
+            "posix/UTC",
+            "+24:00",
+            "UTC+8",
+            "-00:60",
+        ] {
+            assert!(Zone::parse(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            "PST",
+            "SystemV/AST4",
+            "SystemV/EST5EDT",
+            "-05",
+            "−0315",
+            "+23:59",
+            "Asia/Kolkata",
+        ] {
+            assert!(Zone::parse(ok).is_ok(), "{ok}");
+        }
+    }
 }

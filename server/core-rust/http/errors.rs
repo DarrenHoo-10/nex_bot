@@ -24,8 +24,9 @@ pub fn cli(error: CoreError) -> Response {
         CoreError::NotFound => Cli::NotFound,
         CoreError::Conflict => Cli::Conflict,
         CoreError::Invalid => Cli::Invalid,
-        CoreError::Busy => Cli::Busy,
         CoreError::UnknownEffect | CoreError::Timeout => Cli::Unknown,
+        // Device contention arrives as CoreError::Cli { code: Cli::Busy, .. } (409).
+        // Store pressure must retain the generic service-unavailable response.
         other => return api(other),
     };
     public_error(cli_error(code, ""))

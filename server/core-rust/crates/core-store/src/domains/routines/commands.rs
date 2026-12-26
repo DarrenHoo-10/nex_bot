@@ -66,7 +66,7 @@ impl PgWrite {
         if !matches!(task, "reminder" | "monitor" | "report" | "action") {
             return Err(invalid("任务类型无效"));
         }
-        Zone::parse(zone)?;
+        let calendar = Zone::parse(zone)?;
         let mut interval = None;
         let mut local = None;
         let mut run_at = None;
@@ -97,7 +97,7 @@ impl PgWrite {
             "daily" => {
                 let time = text(&data["localTime"], 5)?;
                 local = Some(time);
-                Some(next_daily(time, zone, now)?)
+                Some(calendar.next(time, now)?)
             }
             _ => return Err(invalid("不支持的执行计划")),
         };
