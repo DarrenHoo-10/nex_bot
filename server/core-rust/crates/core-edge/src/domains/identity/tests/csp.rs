@@ -22,6 +22,21 @@ fn site() -> String {
 }
 pub(super) async fn content(uri: Uri) -> Response {
     let path = uri.path();
+    if let Some((mime, disposition)) = uri.query().and_then(|q| q.split_once(':')) {
+        let mut response = Response::builder().header("content-type", mime);
+        for value in match disposition {
+            "download" => vec!["attachment; filename*=UTF-8''report.pdf"],
+            "quoted" => vec!["ATTACHMENT; filename=\"a,b;c\""],
+            "inline" => vec!["inline"],
+            "joined" => vec!["attachment; filename=x, inline"],
+            "duplicate" => vec!["attachment", "inline"],
+            "invalid" => vec!["attachment; filename=\"missing"],
+            _ => vec![],
+        } {
+            response = response.header("content-disposition", value);
+        }
+        return response.body(Body::from("bytes")).unwrap();
+    }
     let mut r = Response::builder()
         .header("content-type", "text/html; charset=utf-8")
         .header("referrer-policy", "no-referrer");
@@ -141,14 +156,76 @@ async fn callback() {
     check("/api/auth/callback", policy.into()).await
 }
 #[tokio::test]
-async fn group_download_keeps_default() {
-    let f = crate::domains::public_assets::template(include_str!(
-        "../../public_assets/templates/theme.txt"
-    ));
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let hash = STANDARD.encode(sha(f.trim_end_matches('\n').as_bytes()));
+async fn group_download_has_a_sandbox_fallback() {
+    check(
+        "/api/ext/v1/groups/group/files/file",
+        "sandbox; default-src 'none'".into(),
+    )
+    .await
+}
 
-    check("/api/ext/v1/groups/group/files/file",format!("default-src 'self'; script-src 'self' 'sha256-{hash}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.feishucdn.com https://*.larksuitecdn.com https://*.feishu.cn https://*.larksuite.com; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")).await
+#[tokio::test]
+async fn only_unambiguous_downloads_bypass_the_inline_content_check() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let l = seed_old(&f, "old").await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.register_resource(
+            "ext",
+            &hash("bot-token"),
+            &Resource {
+                destination: RouteTarget {
+                    wid: l.wid,
+                    target: Target::Legacy,
+                },
+                principal: "owner".into(),
+                version: 1,
+            },
+            now() + 60000,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        for path in [
+            "/api/ext/v1/attachments/id",
+            "/api/ext/v1/groups/group/files/file",
+            "/api/preview/raw",
+        ] {
+            for mime in [
+                "application/pdf",
+                "image/svg+xml",
+                "application/xml",
+                "text/xml",
+                "text/html",
+            ] {
+                for mode in [
+                    "download",
+                    "quoted",
+                    "none",
+                    "inline",
+                    "joined",
+                    "duplicate",
+                    "invalid",
+                ] {
+                    let mut request = req(&format!("{path}?{mime}:{mode}"), "old", None);
+                    if path.starts_with("/api/ext/") {
+                        request
+                            .headers_mut()
+                            .insert("authorization", "Bearer bot-token".parse().unwrap());
+                    }
+                    let response = f.public.clone().oneshot(request).await.unwrap();
+                    if path.starts_with("/api/ext/") && matches!(mode, "download" | "quoted") {
+                        assert_eq!(response.status(), 200);
+                        assert_eq!(response.headers()[CSP], "sandbox; default-src 'none'");
+                        assert_eq!(to_bytes(response.into_body(), 64).await.unwrap(), "bytes");
+                    } else {
+                        assert_eq!(response.status(), 403, "{path} {mime} {mode}");
+                    }
+                }
+            }
+        }
+    })
+    .await
 }
 #[tokio::test]
 async fn missing_sandbox_drops_body() {

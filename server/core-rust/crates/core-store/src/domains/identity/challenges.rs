@@ -203,6 +203,20 @@ impl PgWrite {
         }
         Ok(())
     }
+    pub async fn confirm_browser_exchange(
+        &mut self,
+        id: &str,
+        login: &str,
+        kind: &str,
+    ) -> Result<()> {
+        let changed=sqlx::query("UPDATE control.identity_effect SET state='done',updated_at=$4
+          WHERE wid=app.current_wid() AND id=$1 AND ref=$2 AND kind=$3 AND state IN ('sending','unknown')")
+          .bind(id).bind(login).bind(kind).bind(now()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if changed != 1 {
+            return Err(CoreError::Busy);
+        }
+        Ok(())
+    }
     pub async fn close_login(&mut self, id: &str) -> Result<()> {
         let w = self.context().wid();
         let sql = "UPDATE control.login_transactions SET status='denied',secret_ref=NULL,version=version+1
@@ -286,6 +300,15 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
+        // Auto-login has no challenge row. Once the upstream session has
+        // expired, retire its uncertain cleanup without asserting success.
+        sqlx::query("UPDATE control.identity_effect SET state='closed',resolution='session_expired',updated_at=$2
+            WHERE wid=$1 AND kind='register_revoke' AND state='unknown' AND valid_until<=$2")
+            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='auto_login_closed',updated_at=$2
+            FROM control.identity_effect l WHERE f.wid=$1 AND l.wid=f.wid AND l.id=f.ref AND f.state='unknown'
+            AND f.kind='accept' AND l.kind='register_login' AND l.state IN ('failed','closed')")
+            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         // A consumed, expired or cancelled login cannot be continued. Close
         // its attempt without pretending to know the provider outcome.
         sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='login_closed',updated_at=$2

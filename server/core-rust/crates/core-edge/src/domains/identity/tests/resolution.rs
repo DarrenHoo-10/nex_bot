@@ -191,7 +191,7 @@ async fn negative_directory_evidence_waits_for_the_specific_writer_only() {
 #[tokio::test]
 async fn unsent_sms_claim_is_refunded_and_account_queries_never_enqueue() {
     isolated(|db| async move {
-        let f = fixture(&db).await;
+        let f = sms_fixture(&db).await;
         let (_, mut sms) = run(
             &f.public,
             req(

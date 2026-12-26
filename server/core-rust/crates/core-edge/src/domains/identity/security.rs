@@ -204,7 +204,11 @@ async fn apply(policy: Option<Arc<Security>>, mut req: Request, next: Next) -> R
             .insert(header::CONTENT_LENGTH, data.len().into());
         r = Response::from_parts(parts, Body::from(data));
     }
-    if content.requires_sandbox(&r) && !opaque_sandbox(r.headers()) {
+    if matches!(content, Content::Proxied) && attachment(r.headers()) {
+        r.headers_mut()
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static("sandbox; default-src 'none'"));
+    } else if content.requires_sandbox(&r) && !opaque_sandbox(r.headers()) {
         // Drop the body before the first frame is sent, even for 206/HEAD.
         r = rejected();
     }
@@ -220,6 +224,52 @@ async fn apply(policy: Option<Arc<Security>>, mut req: Request, next: Next) -> R
     h.entry(header::CONTENT_SECURITY_POLICY)
         .or_insert_with(|| policy.policy.clone());
     r
+}
+
+// A second disposition or a comma-joined value is ambiguous. Allow commas
+// and semicolons only inside a quoted filename, never as a second directive.
+fn attachment(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_DISPOSITION).iter();
+    let Some(value) = values.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let (kind, mut rest) = value.split_at(value.find(';').unwrap_or(value.len()));
+    if values.next().is_some() || !kind.trim().eq_ignore_ascii_case("attachment") {
+        return false;
+    }
+    let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    let mut names = HashSet::new();
+    while !rest.is_empty() {
+        let Some((key, val)) = rest.strip_prefix(';').and_then(|v| v.split_once('=')) else {
+            return false;
+        };
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(token) || !names.insert(key.to_ascii_lowercase()) {
+            return false;
+        }
+        let val = val.trim_start();
+        if let Some(quoted) = val.strip_prefix('"') {
+            let mut chars = quoted.chars();
+            loop {
+                match chars.next() {
+                    None => return false,
+                    Some('"') => break,
+                    Some('\\') => {
+                        chars.next();
+                    }
+                    _ => {}
+                }
+            }
+            rest = chars.as_str().trim_start();
+        } else {
+            rest = val.trim_start_matches(token);
+            if val.len() == rest.len() {
+                return false;
+            }
+            rest = rest.trim_start();
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy)]

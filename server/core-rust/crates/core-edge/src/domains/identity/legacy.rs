@@ -188,7 +188,10 @@ impl LegacyAccounts for NodeAccounts {
     }
     fn accept<'a>(&'a self, grant: LegacyGrant<'a>, call: &'a Call) -> Pending<'a, Login> {
         Box::pin(async move {
-            let payload = json!({"grantId":grant.id,"upstream":grant.upstream,"name":grant.name,"instanceHash":grant.instance});
+            let mut payload = json!({"grantId":grant.id,"upstream":grant.upstream,"name":grant.name,"instanceHash":grant.instance});
+            if let Some(suggestion) = grant.new_account {
+                payload["options"] = json!({"isNewAccount":true,"suggestedNickname":suggestion});
+            }
             self.command("/internal/legacy/accept", grant.target, None, payload, call)
                 .await
         })
@@ -337,6 +340,7 @@ mod tests {
                 Json(match uri.path(){
                     "/internal/legacy/accept"=>{
                         assert!(env.session_id.is_none());
+                        assert_eq!(body["options"],json!({"isNewAccount":true,"suggestedNickname":"Demo"}));
                         json!({"token":"synthetic","sessionId":"old","coreId":"public","expiresAt":now()+10000,"protocol":"native-v1","version":1})
                     }
                     "/internal/legacy/delete"=>{
@@ -378,6 +382,7 @@ mod tests {
             id: &Uuid::new_v4().to_string(),
             target: wid,
             upstream: &upstream,
+            new_account: Some("Demo"),
             name: "demo",
             instance: None,
         };

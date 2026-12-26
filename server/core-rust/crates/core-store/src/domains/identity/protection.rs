@@ -198,11 +198,15 @@ fn valid_frame(bytes: &[u8]) -> bool {
         && bytes.len() >= end + 32
         && bytes[end..end + 32] == sha(&bytes[4..end])
 }
+#[derive(Default)]
 struct State {
-    file: Option<File>,
     events: HashSet<String>,
     operations: HashMap<(Uuid, String), Vec<Record>>,
     denied: HashSet<String>,
+}
+#[derive(Default)]
+struct Journal {
+    file: Option<File>,
     repair: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
     fail_next: bool,
@@ -226,6 +230,7 @@ pub struct ProtectionLog {
     cut: Uuid,
     workspace: Option<Uuid>,
     state: Arc<Lock<State>>,
+    journal: Arc<Lock<Journal>>,
 }
 impl ProtectionLog {
     pub fn path(dir: &Path, cut: Uuid, workspace: Option<Uuid>) -> PathBuf {
@@ -282,15 +287,7 @@ impl ProtectionLog {
             }
             File::open(dir).and_then(|f| f.sync_all()).map_err(io)?;
         }
-        let mut state = State {
-            file: None,
-            events: HashSet::new(),
-            operations: HashMap::new(),
-            denied: HashSet::new(),
-            repair: None,
-            #[cfg(any(test, feature = "test-support"))]
-            fail_next: false,
-        };
+        let mut state = State::default();
         if let Tail::Incomplete(offset) = scan(&mut file, cut, |r| {
             if r.action.edge() != workspace.is_none() || workspace.is_some() && r.wid != workspace {
                 return Err(CoreError::Invalid);
@@ -304,11 +301,14 @@ impl ProtectionLog {
             eprintln!("WARN: truncated incomplete final protection record");
         }
         file.sync_all().map_err(io)?;
-        state.file = Some(file);
         Ok(Self {
             cut,
             workspace,
             state: Arc::new(Lock::new(state)),
+            journal: Arc::new(Lock::new(Journal {
+                file: Some(file),
+                ..Default::default()
+            })),
         })
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -316,19 +316,13 @@ impl ProtectionLog {
         Self {
             cut,
             workspace: None,
-            state: Arc::new(Lock::new(State {
-                file: None,
-                denied: HashSet::new(),
-                events: HashSet::new(),
-                operations: HashMap::new(),
-                repair: None,
-                fail_next: false,
-            })),
+            state: Default::default(),
+            journal: Default::default(),
         }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_once(&self) {
-        self.state.lock().unwrap().fail_next = true;
+        self.journal.lock().unwrap().fail_next = true;
     }
     pub fn cut_id(&self) -> Uuid {
         self.cut
@@ -403,9 +397,12 @@ impl ProtectionLog {
         if records.is_empty() {
             return Ok(());
         }
-        let state = self.state.clone();
+        let index = self.state.clone();
+        let journal = self.journal.clone();
         tokio::task::spawn_blocking(move || {
-            let mut state = state.lock().map_err(|_| CoreError::Busy)?;
+            // Serialize file appends, but keep lookups and unrelated session
+            // checks independent of disk latency. Publish only after sync.
+            let mut state = journal.lock().map_err(|_| CoreError::Busy)?;
             if let Some(offset) = state.repair {
                 let file = state.file.as_ref().ok_or(CoreError::Busy)?;
                 file.set_len(offset)
@@ -415,7 +412,12 @@ impl ProtectionLog {
             }
             let mut batch = Vec::new();
             for r in &records {
-                if state.events.contains(&r.event_id) {
+                if index
+                    .lock()
+                    .map_err(|_| CoreError::Busy)?
+                    .events
+                    .contains(&r.event_id)
+                {
                     continue;
                 }
                 let bytes = serde_json::to_vec(&r).map_err(|_| CoreError::Internal)?;
@@ -452,8 +454,9 @@ impl ProtectionLog {
             } else if fail {
                 return Err(CoreError::Busy);
             }
+            let mut index = index.lock().map_err(|_| CoreError::Busy)?;
             for r in records {
-                state.index(r);
+                index.index(r);
             }
             Ok(())
         })
@@ -537,6 +540,14 @@ impl PgWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lookups_do_not_wait_on_the_append_lock() {
+        let log = ProtectionLog::memory(Uuid::new_v4());
+        let _writing = log.journal.lock().unwrap();
+        assert!(log.state.try_lock().is_ok());
+        assert!(log.check(&hash("other")).is_ok());
+        assert!(log.operation(Uuid::new_v4(), "op").unwrap().is_empty());
+    }
     #[tokio::test]
     async fn a_protection_without_a_commit_survives_restart() {
         let dir = std::env::temp_dir().join(format!("d02-{}", Uuid::new_v4()));

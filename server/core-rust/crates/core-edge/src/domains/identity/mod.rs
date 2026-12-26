@@ -90,11 +90,13 @@ pub struct Gateway {
     #[cfg(test)]
     fault: std::sync::atomic::AtomicU8,
     checking: Flights<Result<()>>,
-    callbacks: Flights<(bool, bool)>,
+    callbacks: Flights<Result<(bool, bool)>>,
+    exchanged: Mutex<HashMap<String, login::Exchanged>>,
     store: PgStore,
     ctx: WorkspaceContext,
     network: Network,
     provider: ProviderClient,
+    phone_enabled: bool,
     vault: Vault,
     core_id: String,
     origin: String,
@@ -132,6 +134,7 @@ impl Gateway {
             ctx,
             network,
             provider,
+            phone_enabled: std::env::var("NEXBOT_ENABLE_PHONE_LOGIN").as_deref() == Ok("1"),
             vault,
             core_id: core_id.into(),
             origin: origin.into(),
@@ -139,6 +142,7 @@ impl Gateway {
             bindings,
             checking: Mutex::default(),
             callbacks: Mutex::default(),
+            exchanged: Mutex::default(),
             checked: Mutex::default(),
             budgets: limits::Budgets::default(),
             choices: Mutex::default(),
@@ -281,6 +285,7 @@ pub const ROUTES: &[Route] = &[
     login_route("/api/auth/start"),
     login_route("/api/auth/respond"),
     login_route("/api/auth/poll"),
+    login_route("/api/auth/email/continue"),
     login_route("/api/auth/register"),
     login_route("/api/auth/register/code"),
     login_route("/api/auth/refresh"),
@@ -342,6 +347,7 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Arc<Gateway>>()?;
+            g.exchanged.lock().await.retain(|_, e| e.expires > now());
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
             let next = tx
                 .maintain_identity(matches!(&run.phase, http::jobs::Phase::Recover))

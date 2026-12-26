@@ -6,13 +6,17 @@
 
 ## 冻结目录导入
 
-切换控制器应先建好分区和写权，将关闭的 SQLite 备份与分区 UUID、批准的账号目录键交给 `core_admin::mapping::identity::directory::prepare_directory`。账号键取旧版 JSON 数组 [issuer, subject] 的 SHA-256 小写十六进制值。参数依次为独占且权限受限的新目录、主账号 Frozen、12 份旧区 Frozen、issuer、冻结时间毫秒和 G 短码索引密钥。输入不能带未合并的 WAL。禁止使用运行中数据库。目标分区须与切换清单一致。
+切换控制器应先建好分区和写权，将关闭的 SQLite 备份与分区 UUID、批准的账号目录键交给 `core_admin::mapping::identity::directory::prepare_directory`。账号键取旧版 JSON 数组 [issuer, subject] 的 SHA-256 小写十六进制值。参数依次为独占且权限受限的新目录、主账号 Frozen、旧区 Frozen 列表、独立批准的旧区 (UUID, 账号键) 清单、issuer、冻结时间毫秒和 G 短码索引密钥。清单须非空且与备份逐项匹配，禁止重复分区或账号。输入不能带未合并的 WAL。禁止使用运行中数据库。
 
 - G 导入用 `Prepared::snapshots(g_mappings)`，其中 g_mappings 是完整 G 源表映射，含 identity::TABLES。沿用导入内核的 Plan 和原主库密文校验。对照 Counts 的 expired、missing、sessions、resources。保存同一批次的两个文件与计数直至导入封存，续跑沿用已有文件，不重建。一次失败后不能采用半成品。
 - W 导入在原主账号快照的映射列表加入 identity::WORKSPACE，提供 app.users、memberships、user_sessions、client_sessions，均带本区 wid。G 独占身份密文，W 不导入账户令牌摘要。0990 的 APNs 外键和 app.apns_revoke 触发器定义见 0203 末尾的接入说明。
 - 旧区只读取在线路由需要的字段，不导入旧区业务表和会话密文。设备现存绑定与 Bot 令牌不轮换。旧版进程内存里的未完成 Linux 配对和连接器 OAuth 不在备份中，切换前应等用户操作结束。已绑定设备不受这项限制。
 
 ## 进程组合
+
+手机号登录默认关闭。需要时在 G 启动前设置 `NEXBOT_ENABLE_PHONE_LOGIN=1`，并配置与用户中心共用的服务认证密钥。仅已启用且上游支持时才在登录方式中列出短信。
+
+G 通过已签名的 `/internal/legacy/accept` 传递新账号引导参数。邮箱注册自动登录时 `options` 为 `{"isNewAccount":true,"suggestedNickname":""}`，选择新建账号时建议名取上游显示名，其他情况省略 `options`。N 接收端需在校验签名和请求摘要后将它作为第三个参数交给 `acceptVerified`，与授权回执在同一事务提交。导入 G 时只取主账号的 `user.nickname.onboarding` 偏好。
 
 G 通过 `network.changes(control)` 构造主工作区的 IdentityChanges 发送端。切勿把其他账号的删除与隔离事件发给 W，公共控制事件应由 G 处理。W 的 WorkspaceAuth 注入同一个工作区的 PgStore。G 与 W 之间分别使用独立签名密钥和受限私有套接字，禁止将 /internal 路由挂到公网。
 
@@ -21,6 +25,7 @@ W 组装 DeviceIdentity 与 RemoteDirectory，后者的 nodes 由设备域实现
 ## 结果不明和恢复
 
 - 不在恢复任务中重发注册、短信、换票、账号绑定、注销等对外请求。异常中断的 sending 由进程恢复或 120 秒超时扫描处理。明确未发送的尝试记为 not_dispatched。unknown 不能解释为失败或未发送。
+- 注册回执丢失时提示直接登录。同一邮箱随后成功的密码登录会结清未决注册和自动登录尝试。自动登录失败后的上游撤销单独记录为 register_revoke，结果不明时不补发，原会话过期后结清。
 - 同一对象由用户重新发起时，原交互尝试保留原编号并审计为 closed。注册邮箱和绑定票据使用目录密钥生成摘要。登录挑战耗尽有效期、已取消或已消费时，关联尝试也按 closed 结清。旧令牌刷新使用原回执，不因超时换第二套令牌。
 - 注销单独隔离受影响的旧分区，禁止用活跃会话、HTTP 超时或普通登录状态推断删除结果。G 的可信控制层可注入 DeletionVerifier，查询必须独立于注销命令并匹配原分区、操作 UUID 和非空凭据。查询间隔由 Core 从 5 秒起指数退避，最多十次。不提供核对源时只允许受信控制器带证据调用 Gateway::reconcile_deleted 或 reconcile_not_deleted。后者先确认 N 已解除对应隔离，再在 G 结清。两者都不能向公网开放。
 - 上游退出仍按三次、间隔一分钟处理。达到次数后保留本地封禁和远端未确认的审计，清理本地密文。只读查询不会触发补发。
