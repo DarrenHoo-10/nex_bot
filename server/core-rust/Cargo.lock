@@ -198,6 +198,7 @@ dependencies = [
 name = "core-domain"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "core-wire",
  "regex",
  "ring",
@@ -206,7 +207,9 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

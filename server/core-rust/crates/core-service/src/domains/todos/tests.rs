@@ -291,6 +291,7 @@ async fn check_stream_close(sleep: bool) {
             db.store().await,
             Arc::new(Auth(db.wid)),
         );
+        let state = state.with_service(jobs::Authorization(job_context(db.wid).await));
         let app = http::router(
             &[&[
                 Route::new("/events", Timeout::Stream, || {
@@ -376,31 +377,7 @@ async fn readme_example_oneshot_and_registered_jobs() {
     isolated(|db| async move {
         let store = db.store().await;
         let auth = Arc::new(Auth(db.wid));
-        let raw = serde_json::to_vec(&RouteEnvelope {
-            version: ROUTE_VERSION,
-            wid: db.wid,
-            target: Target::Workspace,
-            route: "JOB /recovery".into(),
-            session_id: None,
-            session_version: None,
-            cut_epoch: 1,
-            request_id: Uuid::new_v4(),
-            deadline: i64::MAX,
-            nonce: "fixture".into(),
-        })
-        .expect("fixture envelope");
-        let ctx = auth
-            .check(
-                SignedEnvelope {
-                    raw: &raw,
-                    signature: b"fixture",
-                },
-                "JOB",
-                RouteId("/recovery"),
-                &call(),
-            )
-            .await
-            .expect("job");
+        let ctx = job_context(db.wid).await;
         let f = ctx.claim(&store, &call()).await.expect("claim");
         db.seed(
             &store,
@@ -589,4 +566,31 @@ async fn due_job_only_wakes_on_committed_topic() {
         assert!(matches!(tasks.join_next().await, Some(Ok(Ok(())))));
     })
     .await;
+}
+async fn job_context(wid: Uuid) -> WorkspaceContext {
+    let auth = Auth(wid);
+    let raw = serde_json::to_vec(&RouteEnvelope {
+        version: ROUTE_VERSION,
+        wid,
+        target: Target::Workspace,
+        route: "JOB /recovery".into(),
+        session_id: None,
+        session_version: None,
+        cut_epoch: 1,
+        request_id: Uuid::new_v4(),
+        deadline: i64::MAX,
+        nonce: "fixture".into(),
+    })
+    .expect("fixture envelope");
+    auth.check(
+        SignedEnvelope {
+            raw: &raw,
+            signature: b"fixture",
+        },
+        "JOB",
+        RouteId("/recovery"),
+        &call(),
+    )
+    .await
+    .expect("job")
 }
