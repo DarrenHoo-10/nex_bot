@@ -112,6 +112,7 @@ pub const TABLES: &[Mapping] = &[
         "app.group_deliveries",
         &["id"],
         &[
+            Column::legacy_seq(),
             Column::new("id", Kind::Text),
             Column::new("group_id", Kind::Text),
             Column::new("root_id", Kind::Text),
@@ -143,10 +144,7 @@ pub const TABLES: &[Mapping] = &[
             "app.group_handoffs",
             &["rowid"],
             &[
-                Column {
-                    target: "legacy_seq",
-                    ..Column::new("rowid", Kind::InternalI64)
-                },
+                Column::legacy_seq(),
                 Column::new("root_id", Kind::Text),
                 Column::new("sender", Kind::Text),
                 Column::new("recipient", Kind::Text),
@@ -158,6 +156,7 @@ pub const TABLES: &[Mapping] = &[
         "app.group_files",
         &["id"],
         &[
+            Column::legacy_seq(),
             Column::new("id", Kind::Text),
             Column::new("group_id", Kind::Text),
             Column {
@@ -216,6 +215,7 @@ pub const TABLES: &[Mapping] = &[
         "app.group_dispatch_waits",
         &["group_id", "root_id"],
         &[
+            Column::legacy_seq(),
             Column::new("group_id", Kind::Text),
             Column::new("bot_id", Kind::Text),
             Column::new("root_id", Kind::Text),
@@ -274,7 +274,7 @@ INSERT INTO group_handoffs VALUES('r','b','c');"#).expect("schema");
             let secrets = crate::import::Secrets::from_root(&[77; 32], None).expect("key");
             let mut plan = Plan {
                 wid: db.wid,
-                version: "groups.2",
+                version: "groups.3",
                 chunk_size: 1,
                 secrets: Some(&secrets),
                 seal: false,

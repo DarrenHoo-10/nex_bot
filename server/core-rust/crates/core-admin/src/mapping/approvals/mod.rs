@@ -32,6 +32,7 @@ pub const TABLES: &[Mapping] = &[
             "app.approvals",
             &["id"],
             &[
+                Column::legacy_seq(),
                 Column::new("id", Kind::Text),
                 Column::new("tool_call_id", Kind::Text),
                 Column::new("workspace_id", Kind::Text),
@@ -192,7 +193,7 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
 
             let mut plan = Plan {
                 wid: db.wid,
-                version: "approvals.2",
+                version: "approvals.3",
                 chunk_size: 1,
                 secrets: Some(&secrets),
                 seal: false,
@@ -211,6 +212,7 @@ INSERT INTO approvals VALUES('id','tool','personal','local-owner','aaaaaaaaaaaaa
                     .await
                     .expect("import");
                 assert_eq!(report.checked, 4);
+                assert_eq!(report.absent_ciphertext_rows, 1);
             }
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.auto_approval_scripts")
