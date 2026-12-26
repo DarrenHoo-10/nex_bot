@@ -100,6 +100,11 @@ impl ToolResultMask<PgWrite> for Fake {
         Box::pin(async move { Ok(()) })
     }
 }
+impl<T> ToolRecheck<T> for Fake {
+    fn recheck<'a>(&'a self, _: &'a mut T, _: &'a Operation) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
 #[allow(unused_variables)]
 impl Dependencies<PgWrite> for Fake {
     fn run_options<'a>(
@@ -177,9 +182,6 @@ impl Dependencies<PgWrite> for Fake {
         })
     }
     fn approval<'a>(&'a self, tx: &'a mut PgWrite, op: &'a Operation) -> Pending<'a, ()> {
-        Box::pin(async move { Ok(()) })
-    }
-    fn recheck<'a>(&'a self, tx: &'a mut PgWrite, op: &'a Operation) -> Pending<'a, ()> {
         Box::pin(async move { Ok(()) })
     }
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {
@@ -757,10 +759,10 @@ use core_store::domains::{
     conversations::fixture::Local,
     runtime::bridge::{self, Bridge},
 };
-impl bridge::ToolPolicy for Fake {
+impl<T> bridge::ToolPolicy<T> for Fake {
     fn policy<'a>(
         &'a self,
-        _: &'a mut PgWrite,
+        _: &'a mut T,
         _: &'a Operation,
         _: bool,
     ) -> Pending<'a, bridge::Policy> {
@@ -776,7 +778,7 @@ impl bridge::ToolPolicy for Fake {
             })
         })
     }
-    fn secret<'a>(&'a self, _: &'a mut PgWrite, _: &'a Operation) -> Pending<'a, Option<Value>> {
+    fn secret<'a>(&'a self, _: &'a mut T, _: &'a Operation) -> Pending<'a, Option<Value>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -1380,3 +1382,5 @@ async fn real_pi_does_not_receive_forwarded_topic_while_erasure_is_pending() {
 }
 
 mod registration;
+
+mod wake;

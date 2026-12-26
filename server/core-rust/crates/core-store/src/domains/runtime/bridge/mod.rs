@@ -9,10 +9,14 @@ use core_domain::domains::{
 use std::sync::Arc;
 mod calls;
 mod collaboration;
+mod wake;
 mod work;
+pub trait DevicePorts: Dependencies<PgWrite> + ToolRecheck<PgRead> {}
+impl<T: Dependencies<PgWrite> + ToolRecheck<PgRead>> DevicePorts for T {}
+
 pub struct Bridge<A> {
     pub chat: Arc<Services>,
-    pub ports: Arc<Ports>,
+    pub ports: Arc<dyn DevicePorts>,
     pub adjacent: A,
 }
 /// D04 and D06 lock the live policy, installation and resource facts. D16
@@ -26,14 +30,16 @@ pub struct Policy {
     pub mismatch: bool,
     pub phone_allowed: bool,
 }
-pub trait ToolPolicy: Send + Sync {
+/// For PgRead verify secret access and version, returning None. Only the
+/// locked PgWrite path may resolve the secret and record its use.
+pub trait ToolPolicy<T = PgWrite>: Send + Sync {
     fn policy<'a>(
         &'a self,
-        tx: &'a mut PgWrite,
+        tx: &'a mut T,
         op: &'a Operation,
         remember: bool,
     ) -> Pending<'a, Policy>;
-    fn secret<'a>(&'a self, tx: &'a mut PgWrite, op: &'a Operation) -> Pending<'a, Option<Value>>;
+    fn secret<'a>(&'a self, tx: &'a mut T, op: &'a Operation) -> Pending<'a, Option<Value>>;
 }
 /// D06/D15 handle local readiness, capacity, identity and recruitment.
 pub trait Admission: Send + Sync {

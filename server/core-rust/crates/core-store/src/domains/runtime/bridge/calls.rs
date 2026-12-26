@@ -107,35 +107,8 @@ impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
     fn prepare<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, devices::Operation> {
         Box::pin(async move {
             tx.lock_workflow().await?;
-            let op = tx.operation(id).await?;
-            device_attempt(tx, id).await?;
-            let row:Option<(String,String,String)>=get!(tx,"SELECT t.bot_id,t.conversation_id,c.canonical_envelope FROM app.tool_calls c
-             JOIN app.tasks t ON t.id=c.task_id JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation
-             WHERE c.id=$1 AND c.delivery_run=l.run_id AND t.status='running' AND l.owner_epoch=$2 AND l.deadline_ms>$3 FOR UPDATE OF t",
-             id,number(tx.fence().epoch())?,now());
-            let (bot, conversation, envelope) = row.ok_or(CoreError::StaleFence)?;
-            self.ports.recheck(tx, &op).await?;
-            let policy = self.adjacent.policy(tx, &op, false).await?;
-            let version = policy
-                .local_active
-                .filter(|v| Some(*v) == policy.local_snapshot)
-                .ok_or(CoreError::Forbidden)?;
-            let secret = self.adjacent.secret(tx, &op).await?;
-            Ok(devices::Operation {
-                id: id.into(),
-                device: op.target,
-                task: op.task,
-                bot,
-                conversation,
-                tool: op.action,
-                envelope,
-                digest: op.hash,
-                policy: version,
-                args: Value::Object(op.args),
-                phone_allowed: policy.phone_allowed,
-                running: true,
-                secret,
-            })
+            let epoch = number(tx.fence().epoch())?;
+            self.device_operation(tx, id, Some(epoch)).await
         })
     }
     fn masked<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, result: Value) -> Pending<'a, Value> {
