@@ -140,6 +140,100 @@ async fn imported_mail_requires_definite_pre_dispatch_evidence() {
     isolated(scenario).await
 }
 #[tokio::test]
+async fn review_replacement_waits_for_sync_and_rebinds_dependencies_before_cancellation() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = facts();
+        let mut opening = start("review");
+        opening.args["review"] = "pi".into();
+        let first = tx.team_call(&opening, &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        let owner = tx.team_worker(run, "pi-1").await.unwrap();
+        let worker = s(&owner, "id");
+        let old = tx.team_worker(run, "pi-2").await.unwrap();
+        let mut waiting = start("waiting");
+        waiting.args["after"] = json!(["pi-2"]);
+        waiting.args["in"] = "pi-2".into();
+        let wait = tx.team_call(&waiting, &facts, &cipher).await.unwrap();
+        assert_eq!(wait["data"]["status"], "waiting");
+        sqlx::query("UPDATE app.cli_team_workers SET status='active',session_key='dev:pi:'||name WHERE name IN ('pi-1','pi-2')")
+            .execute(tx.connection()).await.unwrap();
+        sqlx::query("UPDATE app.cli_team_reviews SET phase='reviewing',action='review'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let gate = tx.team_gate(worker).await.unwrap();
+        facts.devices[0]["syncing"] = true.into();
+        tx.team_advance(&cipher, &facts, &gate, 200).await.unwrap();
+        assert_eq!(tx.team_gate(worker).await.unwrap()["reviewer"], old["id"]);
+        facts.devices[0]["syncing"] = false.into();
+        tx.team_advance(&cipher, &facts, &gate, 201).await.unwrap();
+        let fresh = tx.team_gate(worker).await.unwrap();
+        assert_ne!(fresh["reviewer"], old["id"]);
+        let new = tx.team_member(s(&fresh, "reviewer")).await.unwrap();
+        let dependent = tx.team_worker(run, "pi-3").await.unwrap();
+        let task = tx.team_task(s(&dependent, "id")).await.unwrap();
+        assert_eq!(parse(&task, "after_json"), json!([new["name"]]));
+        assert_eq!(parse(&task, "launch_json")["inTarget"], new["name"]);
+        assert_eq!(
+            tx.team_stop(&cipher, run, "pi-2", "用户停止", true, 202)
+                .await
+                .unwrap()["ok"],
+            false
+        );
+        tx.team_stop(&cipher, run, s(&new, "name"), "用户停止", true, 203)
+            .await
+            .unwrap();
+        assert_eq!(tx.team_gate(worker).await.unwrap()["phase"], "cancelled");
+        assert_eq!(tx.team_member(worker).await.unwrap()["status"], "stopped");
+        assert_eq!(
+            tx.team_member(s(&new, "id")).await.unwrap()["status"],
+            "stopped"
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn review_timeout_releases_both_worker_slots() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut opening = start("timeout");
+        opening.args["review"] = "pi".into();
+        let facts = facts();
+        let first = tx.team_call(&opening, &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        let owner = tx.team_worker(run, "pi-1").await.unwrap();
+        let mut gate = tx.team_gate(s(&owner, "id")).await.unwrap();
+        gate["stalled_at"] = 1.into();
+        tx.team_advance(&cipher, &facts, &gate, 600001)
+            .await
+            .unwrap();
+        for member in ["implementer", "reviewer"] {
+            assert_eq!(
+                tx.team_member(s(&gate, member)).await.unwrap()["status"],
+                "failed"
+            );
+        }
+        assert_eq!(
+            tx.team_gate(s(&owner, "id")).await.unwrap()["phase"],
+            "failed"
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn stop_unknown_closes_receipt_releases_worker_and_contains_late_start() {
     async fn scenario(db: Database) {
         let ctx = context(db.wid).await;

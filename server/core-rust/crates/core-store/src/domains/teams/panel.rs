@@ -277,7 +277,9 @@ impl PgWrite {
                 );
             }
             "stop" => {
-                let result = self.team_stop(cipher, run, name, "用户停止", now).await?;
+                let result = self
+                    .team_stop(cipher, run, name, "用户停止", true, now)
+                    .await?;
                 if result["ok"] != true {
                     return Err(conflict(s(&result, "error")));
                 }

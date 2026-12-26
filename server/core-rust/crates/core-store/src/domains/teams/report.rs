@@ -133,7 +133,14 @@ impl PgWrite {
                 ));
             }
         }
-        if let Some(error) = self.team_mail_budget(c, gate.is_null() || !ok).await? {
+        let lead_mail = gate.is_null()
+            || !ok
+            || !gate["pending_phase"].is_null()
+            || reviewer
+                && (a["verdict"] == "pass" && gate["implementer_inputs"] == 0
+                    || a["verdict"] == "fail"
+                        && gate["round"].as_i64() >= gate["max_rounds"].as_i64());
+        if let Some(error) = self.team_mail_budget(c, lead_mail).await? {
             return Ok(error);
         }
         let review = reviewer
@@ -224,24 +231,32 @@ impl PgWrite {
             };
             let decide = phase == "needs_decision";
             notify = matches!(phase, "failed" | "accepted");
-            exec!(
-                self,
-                "UPDATE app.cli_team_reviews SET phase=$2,action=$3,round=round+$4,decision_id=$5,decision_kind=$6,decision_reason=$7,pending_phase=NULL,stalled_at=NULL,updated_at=$8 WHERE wid=app.current_wid() AND implementer=$1",
-                s(&gate, "implementer"),
-                phase,
-                action,
-                i64::from(ok && !reviewer),
-                decide.then_some(assign),
-                decide.then_some(if ok && !pending { "fail" } else { "error" }),
+            if phase == "failed" {
+                self.team_end_review(c.cipher, &gate, true, c.now).await?;
+            } else {
                 if pending {
-                    gate["decision_reason"].as_str().map(str::to_owned)
-                } else if decide {
-                    Some(c.cipher.encrypt(&brief)?)
-                } else {
-                    None
-                },
-                c.now
-            );
+                    self.team_close_decision(&gate, c.now, false).await?;
+                }
+                let decision_id = decide.then(|| if pending { id() } else { assign.to_owned() });
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET phase=$2,action=$3,round=round+$4,decision_id=$5,decision_kind=$6,decision_reason=$7,pending_phase=NULL,decision_version_json=NULL,stalled_at=NULL,updated_at=$8 WHERE wid=app.current_wid() AND implementer=$1",
+                    s(&gate, "implementer"),
+                    phase,
+                    action,
+                    i64::from(ok && !reviewer),
+                    decision_id,
+                    decide.then_some(if ok && !pending { "fail" } else { "error" }),
+                    if pending {
+                        gate["decision_reason"].as_str().map(str::to_owned)
+                    } else if decide {
+                        Some(c.cipher.encrypt(&brief)?)
+                    } else {
+                        None
+                    },
+                    c.now
+                );
+            }
             if decide {
                 let fresh = self.team_gate(worker).await?;
                 decision_mail = Some(self.team_decision_notice(c.cipher, &fresh, c.now).await?);

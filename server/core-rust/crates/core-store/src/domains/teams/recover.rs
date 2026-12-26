@@ -191,12 +191,10 @@ impl PgWrite {
                                 worker,
                                 now
                             );
-                            exec!(
-                                self,
-                                "UPDATE app.cli_team_reviews SET phase='failed',action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
-                                worker,
-                                now
-                            );
+                            let gate = self.team_gate(worker).await?;
+                            if gate["implementer"] == worker {
+                                self.team_end_review(cipher, &gate, true, now).await?;
+                            }
                             self.team_notice(
                                 cipher,
                                 run,
@@ -251,7 +249,7 @@ impl PgWrite {
                     if !self.team_stopped_long_enough(&w, now).await? {
                         continue;
                     }
-                    self.team_stop(cipher, run, s(&w, "name"), "重连后会话已停止", now)
+                    self.team_stop(cipher, run, s(&w, "name"), "重连后会话已停止", false, now)
                         .await?;
                     self.team_notice(
                         cipher,

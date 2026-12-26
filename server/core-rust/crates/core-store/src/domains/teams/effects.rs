@@ -913,14 +913,7 @@ impl PgWrite {
                         .await?
                 }
                 if gate["implementer"] == worker {
-                    exec!(
-                        self,
-                        "UPDATE app.cli_team_reviews SET phase='failed',action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
-                        worker,
-                        now
-                    );
-                    let reserve = self.team_member(s(&gate, "reviewer")).await?;
-                    self.team_retire(cipher, &reserve, now).await?;
+                    self.team_end_review(cipher, &gate, true, now).await?;
                 }
             }
             let reason = if uncertain {
@@ -1032,14 +1025,7 @@ impl PgWrite {
             );
             let gate = self.team_gate(worker).await?;
             if gate["implementer"] == worker {
-                exec!(
-                    self,
-                    "UPDATE app.cli_team_reviews SET phase='failed',action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
-                    worker,
-                    now
-                );
-                let other = self.team_member(s(&gate, "reviewer")).await?;
-                self.team_retire(cipher, &other, now).await?;
+                self.team_end_review(cipher, &gate, true, now).await?;
             } else if gate["reviewer"] == worker {
                 self.team_review_error(cipher, &gate, "审查任务投递失败", now)
                     .await?;

@@ -325,6 +325,7 @@ impl PgWrite {
                         c.run_id(),
                         &field(c.args(), &["worker", "target"], 64),
                         c.args()["reason"].as_str().unwrap_or("主会话停止"),
+                        false,
                         now,
                     )
                     .await?

@@ -6,6 +6,16 @@ impl PgWrite {
         w: &V,
         now: i64,
     ) -> Result<()> {
+        self.team_retire_as(cipher, w, now, false).await
+    }
+
+    async fn team_retire_as(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        w: &V,
+        now: i64,
+        failed: bool,
+    ) -> Result<()> {
         let worker = s(w, "id");
         let run = s(w, "run_id");
         self.team_close_scope(closure::Scope::Worker(run, worker), now)
@@ -14,24 +24,27 @@ impl PgWrite {
             .await?;
         if exec!(
             self,
-            "UPDATE app.cli_team_workers SET status='stopped',updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status NOT IN ('failed','stopped')",
+            "UPDATE app.cli_team_workers SET status=$3,updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status NOT IN ('failed','stopped')",
             worker,
-            now
+            now,
+            if failed { "failed" } else { "stopped" }
         ) == 0
         {
             return Ok(());
         }
         exec!(
             self,
-            "UPDATE app.cli_team_dispatches SET status='stopped',updated_at=$2,settled_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('starting','running','unknown')",
+            "UPDATE app.cli_team_dispatches SET status=CASE WHEN $3 AND status='running' THEN 'failed' ELSE 'stopped' END,updated_at=$2,settled_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('starting','running','unknown')",
             worker,
-            now
+            now,
+            failed
         );
         exec!(
             self,
-            "UPDATE app.cli_team_tasks SET status='cancelled',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('waiting','ready','running','blocked')",
+            "UPDATE app.cli_team_tasks SET status=$3,updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('waiting','ready','running','blocked')",
             worker,
-            now
+            now,
+            if failed { "failed" } else { "cancelled" }
         );
         exec!(
             self,
@@ -51,12 +64,30 @@ impl PgWrite {
         }
         Ok(())
     }
+    pub(super) async fn team_end_review(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        gate: &V,
+        failed: bool,
+        now: i64,
+    ) -> Result<()> {
+        self.team_close_decision(gate, now, false).await?;
+        exec!(self,"UPDATE app.cli_team_reviews SET phase=$2,action=NULL,pending_phase=NULL,stalled_at=NULL,updated_at=$3
+            WHERE wid=app.current_wid() AND implementer=$1 AND phase NOT IN ('accepted','cancelled','failed')",
+            s(gate,"implementer"),if failed {"failed"} else {"cancelled"},now);
+        for member in ["implementer", "reviewer"] {
+            let worker = self.team_member(s(gate, member)).await?;
+            self.team_retire_as(cipher, &worker, now, failed).await?;
+        }
+        Ok(())
+    }
     pub(super) async fn team_stop(
         &mut self,
         cipher: &WorkspaceCipher,
         run: &str,
         name: &str,
         reason: &str,
+        by_user: bool,
         now: i64,
     ) -> Result<V> {
         if run.is_empty() {
@@ -69,25 +100,21 @@ impl PgWrite {
         if w.is_null() {
             return Ok(fail(format!("找不到工人 {name}")));
         }
+        if !w["review_replaced_by"].is_null() {
+            return Ok(fail("审查工人已被替换"));
+        }
         let worker = s(&w, "id");
         let gate = self.team_gate(worker).await?;
         let task = self.team_task(worker).await?;
         let open =
             !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "failed" | "cancelled");
         let released = !open && w["status"] == "active" && task["status"] == "succeeded";
-        self.team_retire(cipher, &w, now).await?;
-        if open {
-            if gate["reviewer"] == worker {
+        if open && (by_user || gate["implementer"] == worker) {
+            self.team_end_review(cipher, &gate, false, now).await?;
+        } else {
+            self.team_retire(cipher, &w, now).await?;
+            if open {
                 self.team_review_error(cipher, &gate, reason, now).await?
-            } else {
-                exec!(
-                    self,
-                    "UPDATE app.cli_team_reviews SET phase='cancelled',action=NULL,pending_phase=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
-                    worker,
-                    now
-                );
-                let reviewer = self.team_member(s(&gate, "reviewer")).await?;
-                self.team_retire(cipher, &reviewer, now).await?
             }
         }
         Ok(success(

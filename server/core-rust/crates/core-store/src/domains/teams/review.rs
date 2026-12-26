@@ -55,8 +55,44 @@ fn idle(session: &V) -> bool {
         && session["state"] == "idle"
         && session["pendingRequest"].is_null()
         && session["queued"] != true
+        && session["archived"] != true
+        && session["busy"] != true
+        && session["synced"] != false
+        && !queue_blocked(session)
+}
+
+fn queue_blocked(session: &V) -> bool {
+    session["queuePaused"] == true
+        || session["queue"]["paused"] == true
+        || session["uncertain"] == true
+        || session["queue"]["entries"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v["status"] == "uncertain"))
+}
+fn reviewer_unusable(worker: &V, session: &V, cwd: &str) -> bool {
+    let path = |v: &str| v.replace('\\', "/").trim_end_matches('/').to_owned();
+    worker["status"] != "active"
+        || session["online"] != true
+        || session["archived"] == true
+        || session["state"] == "stopped"
+        || queue_blocked(session)
+        || path(s(session, "cwd")) != path(cwd)
 }
 impl PgWrite {
+    pub(super) async fn team_close_decision(
+        &mut self,
+        gate: &V,
+        now: i64,
+        decided: bool,
+    ) -> Result<()> {
+        if let Some(token) = gate["decision_id"].as_str() {
+            exec!(self,"UPDATE app.cli_team_mail SET status='read',read_at=coalesce(read_at,$3),
+                payload_json=CASE WHEN $4 THEN jsonb_set(payload_json::jsonb,'{decidedAt}',to_jsonb($3::bigint))::text ELSE payload_json END
+                WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND type='escalation'
+                AND payload_json::jsonb->>'assignmentId'=$2",s(gate,"run_id"),token,now,decided);
+        }
+        Ok(())
+    }
     /// Called by D25 in its transaction before accepting a human message.
     pub async fn team_user_input(&mut self, session: &str) -> Result<()> {
         self.lock_workflow().await?;
@@ -134,7 +170,7 @@ impl PgWrite {
         spec["cwd"] = author["cwd"].clone();
         spec["deviceId"] = author["device_id"].clone();
         spec["role"] = "审查".into();
-        let (new, _) = self
+        let (new, name) = self
             .team_reserve_worker(run, &spec, &format!("审查 · {}", s(author, "title")), now)
             .await?;
         self.team_retire(cipher, &old, now).await?;
@@ -146,10 +182,20 @@ impl PgWrite {
         );
         exec!(
             self,
-            "UPDATE app.cli_team_reviews SET reviewer=$2 WHERE wid=app.current_wid() AND implementer=$1",
+            "UPDATE app.cli_team_reviews SET reviewer=$2,stalled_at=NULL,updated_at=$3 WHERE wid=app.current_wid() AND implementer=$1",
             s(g, "implementer"),
-            new
+            new,
+            now
         );
+        exec!(self,"UPDATE app.cli_team_tasks t SET
+            after_json=CASE WHEN after_json::jsonb ? $2 THEN
+                (SELECT jsonb_agg(CASE WHEN dep=$2 THEN $3 ELSE dep END ORDER BY pos)::text
+                FROM jsonb_array_elements_text(t.after_json::jsonb) WITH ORDINALITY a(dep,pos))
+                ELSE after_json END,
+            launch_json=CASE WHEN launch_json::jsonb->>'inTarget'=$2 THEN
+                jsonb_set(launch_json::jsonb,'{inTarget}',to_jsonb($3::text))::text ELSE launch_json END
+            WHERE wid=app.current_wid() AND run_id=$1 AND status='waiting'
+            AND (after_json::jsonb ? $2 OR launch_json::jsonb->>'inTarget'=$2)",run,s(&old,"name"),name);
         Ok(())
     }
     pub(super) async fn team_decide(&mut self, c: &Command<'_>) -> Result<V> {
@@ -240,25 +286,9 @@ impl PgWrite {
                     c.now
                 );
             }
-            _ => {
-                exec!(
-                    self,
-                    "UPDATE app.cli_team_reviews SET phase='cancelled',action=NULL,pending_phase=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
-                    worker,
-                    c.now
-                );
-                let reviewer = self.team_member(s(&gate, "reviewer")).await?;
-                self.team_retire(c.cipher, &w, c.now).await?;
-                self.team_retire(c.cipher, &reviewer, c.now).await?
-            }
+            _ => self.team_end_review(c.cipher, &gate, false, c.now).await?,
         }
-        exec!(
-            self,
-            "UPDATE app.cli_team_mail SET status='read',read_at=$3 WHERE wid=app.current_wid() AND run_id=$1 AND type='escalation' AND payload_json::jsonb->>'assignmentId'=$2",
-            c.run_id(),
-            s(&gate, "decision_id"),
-            c.now
-        );
+        self.team_close_decision(&gate, c.now, true).await?;
         Ok(json!({"ok":true,"text":format!("已裁决：{choice}。")}))
     }
     pub(super) async fn team_advance(
@@ -282,6 +312,22 @@ impl PgWrite {
             .get(s(&critic, "session_key"))
             .unwrap_or(&V::Null);
         let reviewing = g["phase"] == "reviewing";
+        if reviewing && g["action"] == "review" && critic["status"] != "starting" {
+            // Wait for a complete device snapshot before treating a missing
+            // session as gone. Replacement invalidates the current Git token.
+            let ready = facts.devices.iter().any(|d| {
+                d["id"] == author["device_id"]
+                    && d["online"] == true
+                    && d["syncing"] != true
+                    && d["sessionsSynced"] != false
+            });
+            if !facts.synced || !ready || other["synced"] == false {
+                return Ok(());
+            }
+            if reviewer_unusable(&critic, other, s(&author, "cwd")) {
+                return self.team_replace(cipher, g, &author, critic, now).await;
+            }
+        }
         let target = if reviewing { reviewer } else { owner };
         let active = if reviewing { other } else { session };
         let last = one!(
@@ -319,13 +365,7 @@ impl PgWrite {
                 self.team_review_error(cipher, g, "审查流程停滞超时：投递未确认", now)
                     .await?;
             } else {
-                exec!(
-                    self,
-                    "UPDATE app.cli_team_reviews SET phase='failed',action=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
-                    owner,
-                    now
-                );
-                self.team_retire(cipher, &author, now).await?;
+                self.team_end_review(cipher, g, true, now).await?;
                 self.team_notice(cipher, run, "审查流程停滞超时：空闲且未收到有效汇报", now)
                     .await?;
             }
@@ -397,7 +437,20 @@ impl PgWrite {
         let current = self.team_task(owner).await?;
         let prior = self.team_task(reviewer).await?;
         let original = cipher.decrypt(s(&current, "spec"))?;
-        let previous: V = if let Some(enc) = prior["result"].as_str() {
+        let predecessor = if prior["result"].is_null() {
+            one!(
+                self,
+                "SELECT to_jsonb(t.result) FROM app.cli_team_workers w
+                JOIN app.cli_team_tasks t ON (w.wid,w.id)=(t.wid,t.worker_id)
+                WHERE w.wid=app.current_wid() AND w.run_id=$1 AND w.review_replaced_by=$2
+                AND t.result IS NOT NULL ORDER BY t.legacy_seq DESC LIMIT 1",
+                run,
+                reviewer
+            )
+        } else {
+            V::Null
+        };
+        let previous: V = if let Some(enc) = prior["result"].as_str().or(predecessor.as_str()) {
             cipher.decrypt_json(enc)?
         } else {
             V::Null
@@ -462,6 +515,24 @@ impl PgWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reviewer_queue_or_directory_can_invalidate_the_reservation() {
+        let w = json!({"status":"active"});
+        let session = json!({"online":true,"state":"idle","cwd":"/work/"});
+        assert!(!reviewer_unusable(&w, &session, "/work"));
+        assert!(reviewer_unusable(&w, &session, "/other"));
+        for (k, v) in [
+            ("online", json!(false)),
+            ("state", json!("stopped")),
+            ("archived", json!(true)),
+            ("queue", json!({"entries":[{"status":"uncertain"}]})),
+            ("queuePaused", json!(true)),
+        ] {
+            let mut other = session.clone();
+            other[k] = v;
+            assert!(reviewer_unusable(&w, &other, "/work"));
+        }
+    }
     #[test]
     fn extension_preserves_unfinished_work() {
         let mut g = json!({"decision_kind":"fail"});
