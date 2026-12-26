@@ -71,9 +71,12 @@ pub struct Writer {
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
     workflow: bool,
+    commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     started: Instant,
     items: Vec<savepoint::Item>,
     busy: u32,
+    /// An item was left half undone. Nothing may commit any more.
+    broken: bool,
 }
 pub type PgRead = PgTx<Reader>;
 pub type PgWrite = PgTx<Writer>;
@@ -322,8 +325,10 @@ impl Store for PgStore {
     }
     async fn write(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<PgWrite> {
         self.matches(ctx, fence)?;
-        let started = Instant::now();
         let mut sql = self.begin(ctx, false).await?;
+        // The server's limit started a moment ago. Waiting for a connection
+        // before that is not part of the transaction.
+        let started = Instant::now();
         let result = sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
             .bind(fence.cut_id())
             .bind(number(fence.cut_epoch())?)
@@ -341,9 +346,11 @@ impl Store for PgStore {
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
             workflow: false,
+            commit_checks: Vec::new(),
             started,
             items: Vec::new(),
             busy: 0,
+            broken: false,
         };
         Ok(PgTx {
             sql,
@@ -356,6 +363,11 @@ impl Store for PgStore {
 impl PgWrite {
     pub fn fence(&self) -> &WriteFence {
         &self.mode.fence
+    }
+    /// Revalidate local authority after all database waits, immediately before
+    /// COMMIT. Checks apply to the whole transaction and must never perform I/O.
+    pub fn check_before_commit(&mut self, check: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
+        self.mode.commit_checks.push(check);
     }
     /// Lossy hints only. Durable work must also be discoverable in the DB.
     pub fn notify_on_commit(&mut self, topic: &'static str) {

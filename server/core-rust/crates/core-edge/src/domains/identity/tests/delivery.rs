@@ -229,17 +229,18 @@ async fn deleted_isolated_offline_and_paused_legacy_queues_do_not_block_other_wo
         });
         let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
         let held = *f.g.network.legacy.iter().next().unwrap();
-        let [offline, deleted, paused, healthy] = std::array::from_fn(|_| Uuid::new_v4());
+        let [offline, deleted, paused, healthy, stuck] = std::array::from_fn(|_| Uuid::new_v4());
         f.g.network
             .enrolled
             .write()
             .unwrap()
-            .extend([offline, deleted, paused, healthy]);
+            .extend([offline, deleted, paused, healthy, stuck]);
         let deletion = Uuid::new_v4();
         let mut tx = f.g.write(&call()).await.unwrap();
         for (target, id, state) in [
             (held, deletion, "unknown"),
             (deleted, Uuid::new_v4(), "done"),
+            (stuck, Uuid::new_v4(), "unknown"),
         ] {
             tx.start_identity_effect(&id.to_string(), "delete", &target.to_string())
                 .await
@@ -255,6 +256,7 @@ async fn deleted_isolated_offline_and_paused_legacy_queues_do_not_block_other_wo
             (offline, "after-offline"),
             (paused, "rejected"),
             (paused, "after-rejection"),
+            (stuck, "stuck"),
             (healthy, "b1"),
             (healthy, "b2"),
         ] {
@@ -272,8 +274,21 @@ async fn deleted_isolated_offline_and_paused_legacy_queues_do_not_block_other_wo
             WHERE kind='legacy_logout' AND ref LIKE '%rejected%'",
         )
         .await;
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "UPDATE control.identity_effect SET attempts=10,rejection='invalid',paused=true
+            WHERE kind='legacy_logout' AND ref LIKE '%stuck%'",
+        )
+        .await;
         edge_tick(&f, false).await;
-        assert_eq!(*receiver.received.lock().await, ["b1", "b2"]);
+        // Both uncertain deletions reach the backend, although an older logout
+        // for the same workspace is waiting for them or was paused for good.
+        assert_eq!(
+            *receiver.received.lock().await,
+            ["b1", "b2", "hold", "hold"]
+        );
         let retired: String = sqlx::query_scalar(
             "SELECT resolution FROM control.identity_effect WHERE legacy_target=$1",
         )
@@ -294,7 +309,15 @@ async fn deleted_isolated_offline_and_paused_legacy_queues_do_not_block_other_wo
         edge_tick(&f, true).await;
         assert_eq!(
             *receiver.received.lock().await,
-            ["b1", "b2", "held", "offline", "after-offline"]
+            [
+                "b1",
+                "b2",
+                "hold",
+                "hold",
+                "held",
+                "offline",
+                "after-offline"
+            ]
         );
     };
     isolated(run).await

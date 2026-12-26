@@ -37,7 +37,7 @@ async fn stopped_worker_does_not_claim_and_committed_unsent_revoke_is_refunded_o
                 .is_none()
         );
         assert!(
-            tx.claim_available_change(&[], &[], &stop, attempt)
+            tx.claim_available_change(&[], &[], &[], &stop, attempt)
                 .await
                 .unwrap()
                 .is_none()
