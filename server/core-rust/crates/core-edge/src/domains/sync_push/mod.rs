@@ -12,26 +12,6 @@ pub const INTERNAL_ROUTES: &[Route] = &[
     Route::new("/internal/push/bind", Timeout::Normal, || post(binding)),
     Route::new("/internal/push/check", Timeout::Normal, || post(check)).authenticate_only(),
 ];
-async fn check(
-    State(state): State<AppState>,
-    Required(ctx): Required<WorkspaceContext>,
-    input: LegacyJson<Binding>,
-) -> Result<Response, ApiError> {
-    let b = input.value;
-    if !ctx.capabilities().contains(&format!("push:{}", b.target)) {
-        return Err(CoreError::Forbidden.into());
-    }
-    let current = state
-        .store()?
-        .read(&ctx)
-        .await?
-        .current_push_binding(&b)
-        .await?;
-    Ok(legacy(LegacyResponse {
-        status: 200,
-        body: serde_json::json!({"current":current}),
-    }))
-}
 async fn binding(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
