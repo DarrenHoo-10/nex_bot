@@ -1,16 +1,46 @@
 use super::*;
 
 impl PgWrite {
+    /// One precommitted auto-login attempt owns at most one revoke attempt.
+    /// A lost commit reply can be reconciled without sending another logout.
+    pub async fn begin_registration_revoke(&mut self, login: &str, expires: i64) -> Result<()> {
+        sqlx::query("UPDATE control.identity_effect SET state='failed',updated_at=$2,resolution='auto_login_failed'
+          WHERE wid=app.current_wid() AND id=$1 AND kind='register_login' AND state='sending'")
+            .bind(login).bind(now()).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query(
+            "INSERT INTO control.identity_effect(wid,id,kind,ref,state,updated_at,valid_until)
+          VALUES(app.current_wid(),$1,'register_revoke',$2,'sending',$3,$4) ON CONFLICT DO NOTHING",
+        )
+        .bind(format!("register_revoke:{login}"))
+        .bind(login)
+        .bind(now())
+        .bind(expires)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
     // A new, user-initiated attempt supersedes only its own object. No worker
     // calls this method to replay requests. Never supersede an account deletion.
     pub async fn begin_interactive(&mut self, id: &str, kind: &str, object: &str) -> Result<()> {
+        self.supersede_interactive(id, kind, object).await?;
+        self.start_identity_effect(id, kind, object).await
+    }
+
+    pub async fn supersede_interactive(
+        &mut self,
+        id: &str,
+        kind: &str,
+        object: &str,
+    ) -> Result<()> {
         if kind == "delete" || object.is_empty() {
             return Err(CoreError::Invalid);
         }
         sqlx::query("UPDATE control.identity_effect SET state='closed',updated_at=$4,resolution='superseded:'||$1
           WHERE wid=app.current_wid() AND kind=$2 AND ref=$3 AND state='unknown'")
           .bind(id).bind(kind).bind(object).bind(now()).execute(self.connection()).await.map_err(db_error)?;
-        self.start_identity_effect(id, kind, object).await
+        Ok(())
     }
 
     pub async fn cancel_unsent(&mut self, id: &str, claim: Option<&PendingLogin>) -> Result<()> {

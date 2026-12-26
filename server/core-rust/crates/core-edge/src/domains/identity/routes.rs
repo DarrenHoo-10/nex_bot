@@ -5,27 +5,13 @@ use core_domain::access::Session;
 use provider::{CODE, REGISTER, word};
 const CLEAR: &str = "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
 
-pub(super) fn register_invite(value: Option<&Value>) -> Result<Option<String>> {
-    let Some(value) = value else { return Ok(None) };
-    // The legacy API distinguishes a cleared input from whitespace or null.
-    if value == "" {
-        return Ok(None);
-    }
-    let invalid = || error(400, "请输入有效的邀请码");
-    let raw = value.as_str().ok_or_else(invalid)?;
-    if raw.encode_utf16().count() > 64 || raw.chars().any(char::is_control) {
-        return Err(invalid());
-    }
-    // ECMAScript trim additionally treats the byte order mark as whitespace.
-    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    if !(20..=64).contains(&trimmed.len())
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphabetic() || matches!(b, b'2'..=b'7' | b'-'))
-    {
-        return Err(invalid());
-    }
-    Ok(Some(trimmed.to_ascii_uppercase()))
+fn registration_email(data: &Value) -> Result<String> {
+    data["email"]
+        .as_str()
+        .filter(|s| s.encode_utf16().count() <= 254 && !s.chars().any(char::is_control))
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| email(s))
+        .ok_or(error(400, "请输入有效的邮箱地址"))
 }
 
 fn set_cookie(mut r: Response, value: &str) -> Result<Response> {
@@ -74,7 +60,7 @@ impl Gateway {
                 ("apple", "browser:apple"),
                 ("appleNative", "apple"),
             ] {
-                if caps[k] == true {
+                if caps[k] == true && (k != "phone" || self.phone_enabled) {
                     methods.push(v)
                 }
             }
@@ -85,6 +71,10 @@ impl Gateway {
             if let Some(s) = active {
                 let profile = self.read().await?.identity_profile().await?;
                 out["account"] = json!({"displayName":profile.nickname,"nickname":profile.nickname,"nicknameIsCustom":profile.is_custom,"nicknameVersion":profile.version,"nicknameQuota":profile.quota,"protocol":"native-v1","deviceName":s.name});
+                out["account"]["needsNickname"] = json!(profile.needs_nickname);
+                if let Some(suggestion) = profile.suggested_nickname {
+                    out["account"]["suggestedNickname"] = json!(suggestion);
+                }
                 out["sessionId"] = json!(s.session.id);
                 out["expiresAt"] = json!(s.expires);
             }
@@ -299,67 +289,147 @@ impl Gateway {
         }
         Ok(reply(200, out))
     }
-    async fn register(
+    async fn continue_email(
         &self,
-        path: &str,
         data: &Value,
         ip: Option<IpAddr>,
         call: &Call,
     ) -> Result<Response> {
-        let code = path.ends_with("/code");
-        let mail = data["email"]
-            .as_str()
-            .filter(|s| {
-                s.encode_utf16().count() <= 254 && !s.chars().any(char::is_control) && email(s)
-            })
-            .ok_or(error(400, "请输入有效的邮箱地址"))?
-            .trim()
-            .to_lowercase();
-        let mut payload = json!({"email":mail});
-        if !code {
-            let name = data["displayName"]
-                .as_str()
-                .filter(|s| s.encode_utf16().count() <= 320)
-                .ok_or(error(400, "请输入有效昵称"))?;
-            if name.chars().any(char::is_control) {
+        let mail = registration_email(data)?;
+        let login = || reply(200, json!({"status":"login","email":mail}));
+        match self.configuration().await {
+            Err(CoreError::Identity { status: 409, .. }) => return Ok(login()),
+            Ok(cfg) if !cfg.connected => return Ok(login()),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        match self.request_registration_code(&mail, ip, call).await {
+            Ok(_) => Ok(reply(
+                200,
+                json!({"status":"register","email":mail,"resendAfterSeconds":60}),
+            )),
+            Err(CoreError::Identity {
+                status: 409 | 503 | 404,
+                ..
+            }) => Ok(login()),
+            Err(e) => Err(e),
+        }
+    }
+    async fn request_registration_code(
+        &self,
+        mail: &str,
+        ip: Option<IpAddr>,
+        call: &Call,
+    ) -> Result<Value> {
+        self.external(
+            CODE,
+            &self.bindings.index_key.routing_digest(CODE, mail),
+            call,
+            None,
+            self.provider.action(CODE, &json!({"email":mail}), None, ip),
+        )
+        .await
+    }
+    async fn register(
+        &self,
+        path: &str,
+        data: &Value,
+        config: Provider,
+        client: ClientRequest<'_>,
+        call: &Call,
+    ) -> Result<Response> {
+        let mail = registration_email(data)?;
+        if path.ends_with("/code") {
+            return Ok(reply(
+                202,
+                self.request_registration_code(&mail, client.ip, call)
+                    .await?,
+            ));
+        }
+        let name = match &data["displayName"] {
+            Value::Null => default_name("", &mail),
+            Value::String(s) if s.trim().is_empty() && !s.chars().any(char::is_control) => {
+                default_name("", &mail)
+            }
+            Value::String(s) if s.encode_utf16().count() > 320 => {
+                return Err(error(400, "请输入有效昵称"));
+            }
+            Value::String(s) if s.chars().any(char::is_control) => {
                 return Err(error(400, "昵称不能包含换行或控制字符"));
             }
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(error(400, "请输入昵称"));
+            Value::String(s) => {
+                let name = s.trim();
+                if name.chars().count() > 80 {
+                    return Err(error(400, "昵称不能超过 80 个字符"));
+                }
+                name.to_owned()
             }
-            if name.chars().count() > 80 {
-                return Err(error(400, "昵称不能超过 80 个字符"));
-            }
-            let pin = data["code"]
-                .as_str()
-                .filter(|s| s.encode_utf16().count() <= 32 && !s.chars().any(char::is_control))
-                .map(str::trim)
-                .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
-                .ok_or(error(400, "请输入 6 位验证码"))?;
-            let password = data["password"].as_str().unwrap_or_default();
-            if password.len() > 128 {
-                return Err(error(400, "密码过长，请缩短后重试"));
-            }
-            if password.chars().count() < 8 {
-                return Err(error(400, "密码至少 8 个字符"));
-            }
-            payload = json!({"email":mail,"code":pin,"displayName":name,"password":password});
+            _ => return Err(error(400, "请输入有效昵称")),
+        };
+        let pin = data["code"]
+            .as_str()
+            .filter(|s| s.encode_utf16().count() <= 32 && !s.chars().any(char::is_control))
+            .map(str::trim)
+            .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or(error(400, "请输入 6 位验证码"))?;
+        let password = data["password"].as_str().unwrap_or_default();
+        if password.len() > 128 {
+            return Err(error(400, "密码过长，请缩短后重试"));
         }
-        if let Some(invite) = register_invite(data.get("invite"))? {
-            payload["invite"] = Value::String(invite);
+        if password.chars().count() < 8 {
+            return Err(error(400, "密码至少 8 个字符"));
         }
-        let route = if code { CODE } else { REGISTER };
-        let response = self
+        if data
+            .get("passwordConfirm")
+            .is_some_and(|v| v.as_str() != Some(password))
+        {
+            return Err(error(400, "两次输入的密码不一致"));
+        }
+        let payload = json!({"email":mail,"code":pin,"displayName":name,"password":password});
+        let mut confirmed = false;
+        let result = self
             .external(
-                route,
-                &self.bindings.index_key.routing_digest(route, &mail),
+                REGISTER,
+                &self.bindings.index_key.routing_digest(REGISTER, &mail),
                 call,
                 None,
-                self.provider.action(route, &payload, None, ip),
+                async {
+                    self.provider
+                        .action(REGISTER, &payload, None, client.ip)
+                        .await?;
+                    confirmed = true;
+                    Ok(())
+                },
             )
-            .await?;
-        Ok(reply(if code { 202 } else { 201 }, response))
+            .await;
+        // Even if writing the audit acknowledgement failed, the provider
+        // already registered the account. Never submit the form a second time.
+        if let Err(e) = result
+            && !confirmed
+        {
+            return Err(e);
+        }
+        if data["autoLogin"] != true {
+            return Ok(reply(201, json!({"status":"registered"})));
+        }
+        if let Ok(login) = self
+            .auto_login(data, &mail, password, config.version, client, call)
+            .await
+        {
+            let mut response = json!(login);
+            response["status"] = json!("registered");
+            response["needsNickname"] = json!(true);
+            return self.cookie(
+                reply(201, response),
+                &login.token,
+                login.expires_at,
+                client.origin,
+            );
+        }
+        Ok(reply(
+            201,
+            json!({"status":"registered","autoLoginFailed":true}),
+        ))
     }
 }
 
@@ -436,6 +506,7 @@ pub(super) async fn handle(
         path,
         "/api/auth/start"
             | "/api/auth/respond"
+            | "/api/auth/email/continue"
             | "/api/auth/register"
             | "/api/auth/register/code"
             | "/api/auth/refresh"
@@ -444,6 +515,7 @@ pub(super) async fn handle(
             | "/api/account/link/confirm"
     ) {
         let message = match path {
+            "/api/auth/email/continue" => "请求过于频繁，请稍后再试",
             "/api/auth/register/code" => "验证码发送太频繁，请稍后再试",
             "/api/auth/register" => "注册尝试过多，请稍后重试",
             _ => "登录尝试过多，请稍后重试",
@@ -454,6 +526,7 @@ pub(super) async fn handle(
         path,
         "/api/auth/start"
             | "/api/auth/respond"
+            | "/api/auth/email/continue"
             | "/api/auth/register"
             | "/api/auth/register/code"
             | "/api/auth/poll"
@@ -476,6 +549,15 @@ pub(super) async fn handle(
         {
             g.budgets.poll_id(id.trim()).await?;
         }
+        if path == "/api/auth/email/continue" {
+            return Ok(g.continue_email(&data, ip, &call).await?);
+        }
+        if path == "/api/auth/start"
+            && data["method"] == "sms"
+            && (!g.phone_enabled || !g.provider.attested())
+        {
+            return Err(error(503, "手机号登录暂未开放").into());
+        }
         let config = g.configuration().await?;
         if !config.connected {
             if reg
@@ -489,7 +571,7 @@ pub(super) async fn handle(
             }
         }
         return Ok(if reg {
-            g.register(path, &data, ip, &call).await?
+            g.register(path, &data, config, client, &call).await?
         } else {
             g.login(path, data, config, client, bootstrap.as_deref(), &call)
                 .await?

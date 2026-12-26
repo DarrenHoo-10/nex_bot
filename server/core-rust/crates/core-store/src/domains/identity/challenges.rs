@@ -300,6 +300,15 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
+        // Auto-login has no challenge row. Once the upstream session has
+        // expired, retire its uncertain cleanup without asserting success.
+        sqlx::query("UPDATE control.identity_effect SET state='closed',resolution='session_expired',updated_at=$2
+            WHERE wid=$1 AND kind='register_revoke' AND state='unknown' AND valid_until<=$2")
+            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='auto_login_closed',updated_at=$2
+            FROM control.identity_effect l WHERE f.wid=$1 AND l.wid=f.wid AND l.id=f.ref AND f.state='unknown'
+            AND f.kind='accept' AND l.kind='register_login' AND l.state IN ('failed','closed')")
+            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         // A consumed, expired or cancelled login cannot be continued. Close
         // its attempt without pretending to know the provider outcome.
         sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='login_closed',updated_at=$2

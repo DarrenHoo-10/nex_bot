@@ -65,6 +65,29 @@ pub fn default_name(display: &str, mail: &str) -> String {
         name.trim().into()
     }
 }
+pub fn suggested_nickname(raw: &str) -> Option<String> {
+    if email(raw) {
+        return None;
+    }
+    let cleaned = raw
+        .replace(|c: char| c.is_ascii_control(), " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(32)
+        .collect::<String>();
+    let name = cleaned.trim();
+    if name.is_empty()
+        || email(name)
+        || name.eq_ignore_ascii_case("owner")
+        || name == "NexorAI 用户"
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 pub fn nickname(value: &Value) -> Result<&str> {
     let s = value.as_str().ok_or(error(400, "请输入有效昵称"))?;
     if s.chars().any(|c| c.is_ascii_control()) {
@@ -104,6 +127,8 @@ pub struct LegacyGrant<'a> {
     pub id: &'a str,
     pub target: Uuid,
     pub upstream: &'a Upstream,
+    /// Some means a verified new account, including an empty suggestion for email.
+    pub new_account: Option<&'a str>,
     pub instance: Option<&'a str>,
     pub name: &'a str,
 }

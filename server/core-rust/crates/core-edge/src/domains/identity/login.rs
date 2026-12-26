@@ -29,6 +29,52 @@ enum Source {
     Browser(String),
 }
 
+fn instance_hash(data: &Value) -> Option<String> {
+    data["clientInstanceId"]
+        .as_str()
+        .filter(|s| {
+            s.len() == 36
+                && Uuid::parse_str(s).is_ok_and(|id| {
+                    id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
+                })
+        })
+        .map(|s| hash(&s.to_lowercase()))
+}
+
+enum Authorization<'a> {
+    Challenge(&'a PendingLogin),
+    Registration(&'a str),
+}
+struct Issuance<'a> {
+    auth: Authorization<'a>,
+    version: i64,
+    name: &'a str,
+    instance: Option<&'a str>,
+    new_account: Option<&'a str>,
+}
+impl Authorization<'_> {
+    async fn consume(&self, tx: &mut PgWrite, index: &Key) -> Result<()> {
+        match self {
+            Self::Registration(id) => tx.finish_identity_effect(id, "done").await,
+            Self::Challenge(p) => {
+                if p.kind == "browser" {
+                    tx.close_login(&p.id).await?;
+                }
+                if p.kind == "password" && email(&p.secret.account) {
+                    // A successful explicit sign-in closes the previous
+                    // attempt for this email without asserting its outcome.
+                    let mail = p.secret.account.trim().to_lowercase();
+                    for kind in [provider::REGISTER, "register_login"] {
+                        tx.supersede_interactive(&p.id, kind, &index.routing_digest(kind, &mail))
+                            .await?;
+                    }
+                }
+                tx.consume_login(&p.id).await
+            }
+        }
+    }
+}
+
 fn pin(data: &Value) -> Result<&str> {
     data["code"]
         .as_str()
@@ -141,15 +187,7 @@ impl Gateway {
                 text(&data["name"], 80)?
             }
             .into(),
-            instance_hash: data["clientInstanceId"]
-                .as_str()
-                .filter(|s| {
-                    s.len() == 36
-                        && Uuid::parse_str(s).is_ok_and(|id| {
-                            id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
-                        })
-                })
-                .map(|s| hash(&s.to_lowercase())),
+            instance_hash: instance_hash(&data),
             account: String::new(),
             nonce: token()?,
             version: config.version,
@@ -225,9 +263,6 @@ impl Gateway {
                 info
             }
             "sms" => {
-                if !self.provider.attested() {
-                    return Err(error(503, "手机号登录暂未开放"));
-                }
                 let phone = data["account"].as_str().unwrap_or_default().trim();
                 if !regex::Regex::new(r"^\+?[0-9][0-9 ()-]{5,30}$").is_ok_and(|r| r.is_match(phone))
                 {
@@ -336,27 +371,137 @@ impl Gateway {
         u: Upstream,
         origin: &str,
         bootstrap: Option<&str>,
+        new_account: bool,
         call: &Call,
     ) -> Result<Response> {
-        let result = self.issue(p, u.clone(), origin, bootstrap, call).await;
+        let request = Issuance {
+            auth: Authorization::Challenge(&p),
+            version: p.secret.version,
+            name: &p.secret.name,
+            instance: p.secret.instance_hash.as_deref(),
+            new_account: new_account.then_some(u.display_name.as_str()),
+        };
+        let result = self
+            .issue(request, &u, bootstrap, call)
+            .await
+            .and_then(|login| self.logged_in(login, origin));
         if result.as_ref().is_err_and(|e| !transient(e)) {
             let _ = self.provider.revoke(&u).await;
         }
         result
     }
+
+    pub(super) async fn auto_login(
+        &self,
+        data: &Value,
+        mail: &str,
+        password: &str,
+        version: i64,
+        client: ClientRequest<'_>,
+        call: &Call,
+    ) -> Result<Login> {
+        let payload = json!({"email":mail,"password":password});
+        let reference = self
+            .bindings
+            .index_key
+            .routing_digest("register_login", mail);
+        let (id, (mut upstream, invalid)) = self
+            .send_interactive("register_login", &reference, call, None, async {
+                let mut acquired = None;
+                match self
+                    .provider
+                    .login_captured(PASSWORD, &payload, client.ip, &mut acquired)
+                    .await
+                {
+                    Ok(Verified::Session(u)) => Ok((u, None)),
+                    Ok(Verified::Choice(_)) => Err(CoreError::Invalid),
+                    Err(e) => match acquired {
+                        Some(u) => Ok((u, Some(e))),
+                        None => Err(e),
+                    },
+                }
+            })
+            .await?;
+        upstream.email.get_or_insert_with(|| mail.to_owned());
+        let result = async {
+            if let Some(e) = invalid {
+                return Err(e);
+            }
+            let name = data["name"].as_str().unwrap_or_default().trim();
+            let name = String::from_utf16_lossy(&name.encode_utf16().take(80).collect::<Vec<_>>());
+            let name = name.trim();
+            let instance = instance_hash(data);
+            let request = Issuance {
+                auth: Authorization::Registration(&id),
+                version,
+                name: if name.is_empty() {
+                    "这台设备"
+                } else {
+                    name
+                },
+                instance: instance.as_deref(),
+                new_account: Some(""),
+            };
+            self.issue(request, &upstream, None, call).await
+        }
+        .await;
+        if result.is_err() {
+            self.revoke_registration(&id, &upstream).await;
+        }
+        result
+    }
+
+    async fn revoke_registration(&self, id: &str, u: &Upstream) {
+        // The login intent was committed before acquiring the cookie. Give
+        // cleanup its own deadline even if the original request was cancelled.
+        let call = Call {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(12),
+        };
+        let claim = async {
+            let mut tx = self.write(&call).await?;
+            tx.begin_registration_revoke(id, u.expires_at).await?;
+            tx.commit().await
+        }
+        .await;
+        let state = match self.provider.revoke(u).await {
+            Ok(()) => "done",
+            Err(CoreError::Identity {
+                status: 400..=499, ..
+            }) => "failed",
+            Err(_) => "unknown",
+        };
+        let recorded: Result<()> = async {
+            let mut tx = self.write(&call).await?;
+            if claim.is_err() {
+                tx.begin_registration_revoke(id, u.expires_at).await?;
+            }
+            tx.finish_identity_effect(&format!("register_revoke:{id}"), state)
+                .await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if recorded.is_err() {
+            eprintln!("WARN: unconfirmed registration cleanup receipt {id} ({state})");
+        }
+    }
+
     async fn issue(
         &self,
-        p: PendingLogin,
-        u: Upstream,
-        origin: &str,
+        request: Issuance<'_>,
+        u: &Upstream,
         bootstrap: Option<&str>,
         call: &Call,
-    ) -> Result<Response> {
+    ) -> Result<Login> {
         let cfg = self.configuration().await?;
-        let linking = p.secret.purpose == "link";
+        let (grant_id, linking, expires) = match request.auth {
+            Authorization::Challenge(p) => (p.id.as_str(), p.secret.purpose == "link", p.expires),
+            Authorization::Registration(id) => (id, false, u.expires_at),
+        };
         if cfg.connected == linking
-            || cfg.version != p.secret.version
-            || p.expires <= now()
+            || cfg.version != request.version
+            || expires <= now()
             || u.expires_at <= now()
         {
             return Err(error(409, "登录事务已失效，请重新登录"));
@@ -381,7 +526,7 @@ impl Gateway {
             }
         };
         self.bindings.protection.check(&target.to_string())?;
-        let instance = p.secret.instance_hash.as_deref();
+        let instance = request.instance;
         let login = if target == primary {
             let device = self.bindings.devices.login(instance, call).await?;
             let token = token()?;
@@ -389,10 +534,10 @@ impl Gateway {
             let expires = u.expires_at.min(now() + MONTH);
             let mut tx = self.write(call).await?;
             tx.lock_owner().await?;
-            if p.kind == "browser" {
-                tx.close_login(&p.id).await?;
-            }
-            tx.consume_login(&p.id).await?;
+            request
+                .auth
+                .consume(&mut tx, &self.bindings.index_key)
+                .await?;
             if linking {
                 tx.link_owner(
                     bootstrap.ok_or(CoreError::Forbidden)?,
@@ -404,10 +549,10 @@ impl Gateway {
             }
             tx.issue_session(Issue {
                 primary,
-                upstream: &u,
+                upstream: u,
                 issuer: &cfg.base,
                 config_version: cfg.version + i64::from(linking),
-                name: &p.secret.name,
+                name: request.name,
                 instance,
                 device,
                 vault: &self.vault,
@@ -416,6 +561,9 @@ impl Gateway {
                 digest: &hash(&token),
             })
             .await?;
+            if let Some(suggestion) = request.new_account {
+                tx.nickname_onboarding(Some(suggestion)).await?;
+            }
             self.commit_login(tx, &hash(&token)).await?;
             self.remember(&id, 1).await;
             Login {
@@ -440,16 +588,17 @@ impl Gateway {
                     .await?;
             }
             let grant = LegacyGrant {
-                id: &p.id,
+                id: grant_id,
                 target,
-                upstream: &u,
+                upstream: u,
+                new_account: request.new_account,
                 instance,
-                name: &p.secret.name,
+                name: request.name,
             };
             let (effect, login) = self
                 .send_interactive(
                     "accept",
-                    &p.id,
+                    grant_id,
                     call,
                     None,
                     self.bindings.legacy.accept(grant, call),
@@ -457,8 +606,10 @@ impl Gateway {
                 .await?;
             if login.core_id != self.core_id
                 || login.protocol != "native-v1"
+                || login.version != 1
                 || login.session_id.is_empty()
-                || login.token.is_empty()
+                || !word(&login.token, 1, 200)
+                || login.expires_at <= now()
                 || login.expires_at > u.expires_at
             {
                 return Err(CoreError::Busy);
@@ -470,22 +621,33 @@ impl Gateway {
                     version: 1,
                 },
                 issuer: cfg.base,
-                subject: u.subject,
+                subject: u.subject.clone(),
             };
             let mut tx = self.write(call).await?;
             tx.lock_owner().await?;
             tx.require_available(target).await?;
-            if p.kind == "browser" {
-                tx.close_login(&p.id).await?;
+            let latest = tx.provider().await?;
+            if !latest.connected
+                || latest.version != cfg.version
+                || latest.base != locator.issuer
+                || tx
+                    .session_owner(&locator.issuer, &locator.subject, primary)
+                    .await?
+                    != target
+            {
+                return Err(error(409, "登录事务已失效，请重新登录"));
             }
-            tx.consume_login(&p.id).await?;
+            request
+                .auth
+                .consume(&mut tx, &self.bindings.index_key)
+                .await?;
             tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
                 .await?;
             tx.finish_identity_effect(&effect, "done").await?;
             tx.commit().await?;
             login
         };
-        self.logged_in(login, origin)
+        Ok(login)
     }
     async fn close(&self, id: &str, call: &Call) -> Result<()> {
         let mut tx = self.write(call).await?;
@@ -575,7 +737,7 @@ impl Gateway {
                 s.display_name = user.display;
                 s.email = user.email.or(s.email);
                 s.is_internal = user.is_internal;
-                self.finish(p, s, client.origin, None, call).await
+                self.finish(p, s, client.origin, None, false, call).await
             }
             .await;
             return match result {
@@ -667,7 +829,15 @@ impl Gateway {
                         .filter(|v| email(v))
                         .map(str::to_owned)
                 }
-                self.finish(p, u, client.origin, bootstrap, call).await
+                self.finish(
+                    p,
+                    u,
+                    client.origin,
+                    bootstrap,
+                    route == CHOICE && payload["choice"] == "register",
+                    call,
+                )
+                .await
             }
         }
     }
