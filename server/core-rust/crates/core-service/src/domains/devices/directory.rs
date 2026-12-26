@@ -1,11 +1,11 @@
 use super::*;
-use core_store::postgres::Decision;
+use core_store::domains::devices::DirectoryObservation;
 
 pub(super) const JOB: jobs::Job = jobs::Job {
     name: "devices.directory",
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Cancel,
+    stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Gateway>()?;
@@ -61,14 +61,15 @@ impl Request<'_> {
                 .perform(self.ctx, attempt.key.as_str(), op, self.call),
         )
         .await;
-        let mut tx = self.app.store()?.write(self.ctx, self.fence).await?;
-        let outcome = if matches!(result, Ok(Ok(_))) {
-            Outcome::Sent("directory")
+        let receipt = if matches!(result, Ok(Ok(_))) {
+            OutboxResult::Sent(&attempt, "directory")
         } else {
-            Outcome::Unknown
+            OutboxResult::Unknown(&attempt)
         };
-        tx.finish(&attempt, outcome).await?;
-        tx.commit().await?;
+        self.app
+            .store()?
+            .register_result(self.ctx, self.fence, &receipt)
+            .await?;
         Ok(true)
     }
     pub(super) async fn probe_directory(&self) -> Result<()> {
@@ -113,18 +114,17 @@ impl Request<'_> {
             tx.commit().await?;
             return Ok(());
         };
-        let mut tx = self.write().await?;
-        let decision = if applied {
-            Decision::ConfirmedSent("directory")
-        } else {
-            Decision::ConfirmedNotExecuted {
-                retry: tx.directory_can_retry(&key, attempt).await?,
-            }
-        };
-        tx.reconcile(&key, attempt, "device-directory", key.as_str(), decision)
-            .await?;
-        tx.clear_directory_probe(&key, attempt).await?;
-        tx.commit().await?;
-        Ok(())
+        self.app
+            .store()?
+            .register_result(
+                self.ctx,
+                self.fence,
+                &DirectoryObservation {
+                    key: &key,
+                    attempt,
+                    applied,
+                },
+            )
+            .await
     }
 }

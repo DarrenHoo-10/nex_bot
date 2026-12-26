@@ -69,7 +69,7 @@ pub const JOBS: &[jobs::Job] = &[
         name: "push.send",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Drain(Duration::from_secs(12)),
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| Box::pin(push::dispatch(run)),
     },
 ];

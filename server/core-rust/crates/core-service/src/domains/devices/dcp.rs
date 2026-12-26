@@ -1,4 +1,5 @@
 use super::*;
+use core_store::domains::devices::{DeviceReceipt, DeviceUnknown, UpgradeProgress};
 use core_wire::domains::devices::Outstanding;
 use std::collections::VecDeque;
 const OFFLINE: &str = "设备离线，请确认设备上的 NexBot 已登录并在线";
@@ -362,10 +363,10 @@ impl Socket {
         let hello = Hello::parse(v, link.phone, self.g.ports.cli.is_some())?;
         let mut tx = self.tx().await?;
         tx.device_hello(link, &hello).await?;
-        upgrade::connected(
+        let upgrade_ack = upgrade::connected(
             &mut tx,
             &self.g.owner,
-            &link.device,
+            link,
             &hello.scope["identity"]["nexbot"],
         )
         .await?;
@@ -373,6 +374,12 @@ impl Socket {
             .device_reconcile(link, self.g.ports.runtime.as_ref())
             .await?;
         tx.commit().await?;
+        if let Some(receipt) = upgrade_ack {
+            self.app
+                .store()?
+                .register_result(&self.ctx, &self.fence, &receipt)
+                .await?;
+        }
         let mut frame = json!({"type":"bound","coreId":self.g.owner.core,"deviceId":link.device,"ownerId":self.g.owner.user});
         if !link.phone
             && let Some(id) = &self.g.owner.nex_user
@@ -462,7 +469,7 @@ impl Socket {
             }
             _ => return Ok(()),
         };
-        let (mut v, receipt) = if text.len() > 16 * 1024 {
+        let (v, receipt) = if text.len() > 16 * 1024 {
             tokio::task::spawn_blocking(move || decode_frame(&text))
                 .await
                 .map_err(|_| CoreError::Internal)??
@@ -490,12 +497,17 @@ impl Socket {
                     wire_hash: &wire,
                     failed,
                 };
-                let value = v["result"].take();
-                let mut tx = self.tx().await?;
-                let disposition = tx
-                    .accept_device_result(link, &proof, value, self.g.ports.runtime.as_ref())
+                let receipt = DeviceReceipt {
+                    link,
+                    proof: &proof,
+                    result: &v["result"],
+                    runtime: self.g.ports.runtime.as_ref(),
+                };
+                let disposition = self
+                    .app
+                    .store()?
+                    .register_result(&self.ctx, &self.fence, &receipt)
                     .await?;
-                tx.commit().await?;
                 control.push_back(message(json!({"type":"ack","callId":id,"resultHash":wire})));
                 if disposition == ReceiptStatus::Duplicate {
                     return self.advance(control, round, &v);
@@ -510,16 +522,15 @@ impl Socket {
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 100)
                     .ok_or(CoreError::Invalid)?;
-                let mut tx = self.tx().await?;
-                tx.guard_connection(link).await?;
-                tx.mark_interrupted(
-                    Some(&link.device),
-                    Some(id),
-                    true,
-                    self.g.ports.runtime.as_ref(),
-                )
-                .await?;
-                tx.commit().await?;
+                let record = DeviceUnknown {
+                    link,
+                    id,
+                    runtime: self.g.ports.runtime.as_ref(),
+                };
+                self.app
+                    .store()?
+                    .register_result(&self.ctx, &self.fence, &record)
+                    .await?;
                 let mut live = self.c.live.lock().map_err(|_| CoreError::Internal)?;
                 if let Some(p) = live.pending.remove(id) {
                     let _ = p.send(Err(bad(INTERRUPTED)));
@@ -540,10 +551,16 @@ impl Socket {
                 }
             }
             "nexbot.upgrade.status" => {
-                let mut tx = self.tx().await?;
-                tx.guard_connection(link).await?;
-                upgrade::progress(&mut tx, &self.g.owner, &link.device, &v).await?;
-                tx.commit().await?;
+                let report = UpgradeProgress {
+                    owner: &self.g.owner,
+                    link,
+                    input: &v,
+                    observed_ms: now_ms(),
+                };
+                self.app
+                    .store()?
+                    .register_result(&self.ctx, &self.fence, &report)
+                    .await?;
             }
             "revoke" if self.g.owner.host.as_ref() != Some(&link.device) => {
                 let mut tx = self.tx().await?;

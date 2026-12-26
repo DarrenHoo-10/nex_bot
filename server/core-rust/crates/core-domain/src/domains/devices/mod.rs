@@ -1,5 +1,6 @@
 mod protocol;
 pub mod review;
+pub mod upgrade_state;
 use crate::{access::WorkspaceContext, domains::sync_push::Pending, ports::Call};
 pub use protocol::*;
 use serde_json::Value;

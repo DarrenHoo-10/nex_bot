@@ -1,5 +1,5 @@
 use super::*;
-use core_store::postgres::{Attempt, Decision, Outcome};
+use core_store::postgres::Attempt;
 use tokio::time::Instant;
 
 pub(super) async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
@@ -91,14 +91,6 @@ pub(super) async fn persist(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Err(bad("附件上传校验失败"))
-}
-enum Applied {
-    Uploaded(String, String),
-    Deleted,
-    Referenced,
-    Retry,
-    Failed,
-    Unknown,
 }
 async fn attempt_io(
     app: &AppState,
@@ -236,36 +228,15 @@ pub(super) async fn execute(
     } else {
         Applied::Retry
     });
-    let mut tx = store.write(ctx, fence).await?;
-    tx.lock_workflow().await?;
-    let key = &a.payload_ref;
-    if a.kind == DELETE && !matches!(&result, Applied::Unknown) {
-        tx.release_attachment_delete(&a).await?;
+    let record = ObjectResult(&a, result);
+    if issued {
+        store.register_result(ctx, fence, &record).await
+    } else {
+        let mut tx = store.write(ctx, fence).await?;
+        record.finish_unsent(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
-    let outcome = match result {
-        Applied::Uploaded(id, digest) => {
-            tx.confirm_object(&id, key, &digest).await?;
-            Outcome::Sent("verified")
-        }
-        Applied::Deleted => {
-            tx.deleted_object(key).await?;
-            Outcome::Sent("deleted")
-        }
-        Applied::Failed => Outcome::Failed,
-        Applied::Referenced => {
-            tx.deleted_object(key).await?;
-            Outcome::Failed
-        }
-        Applied::Retry => {
-            tx.retry_object(&a).await?;
-            tx.commit().await?;
-            return Ok(());
-        }
-        Applied::Unknown => Outcome::Unknown,
-    };
-    tx.finish(&a, outcome).await?;
-    tx.commit().await?;
-    Ok(())
 }
 async fn reconcile(run: &jobs::Run, files: &Arc<Files>, oss: &oss::Oss) -> Result<bool> {
     let store = run.state.store()?;
@@ -279,22 +250,40 @@ async fn reconcile(run: &jobs::Run, files: &Arc<Files>, oss: &oss::Oss) -> Resul
     let more = full || batch.len() == 16;
     for a in batch {
         store.validate(&run.context, &run.fence).await?;
-        tokio::select! {
+        let (remote, verified) = tokio::select! {
             biased;
             ()=run.stop.cancelled()=>break,
             ()=run.state.shutdown.cancelled()=>break,
-            result=observe(run,files,oss,&a)=>{
-                match result{
-                    Err(CoreError::StaleFence)=>return Err(CoreError::StaleFence),
-                    Err(_)=>continue, // No evidence. Probe again after the reservation.
-                    Ok(())=>{}
-                }
+            result=observe(run,files,oss,&a)=>match result{
+                Err(CoreError::StaleFence)=>return Err(CoreError::StaleFence),
+                Err(_)=>continue,
+                Ok(proof)=>proof,
             }
+        };
+        // Once the observation is available, drain only its database write.
+        let record = ObjectProbe {
+            attempt: &a,
+            remote: remote.as_deref(),
+            verified: verified.as_deref(),
+            references: files.references.as_ref(),
+        };
+        match store
+            .register_result(&run.context, &run.fence, &record)
+            .await
+        {
+            Err(e @ (CoreError::StaleFence | CoreError::UnknownEffect)) => return Err(e),
+            Err(_) => continue,
+            Ok(()) => {}
         }
     }
     Ok(more)
 }
-async fn observe(run: &jobs::Run, files: &Arc<Files>, oss: &oss::Oss, a: &Attempt) -> Result<()> {
+async fn observe(
+    run: &jobs::Run,
+    files: &Arc<Files>,
+    oss: &oss::Oss,
+    a: &Attempt,
+) -> Result<(Option<String>, Option<String>)> {
     let store = run.state.store()?;
     let key = &a.payload_ref;
     let remote = oss.lookup_digest(key).await?;
@@ -347,49 +336,7 @@ async fn observe(run: &jobs::Run, files: &Arc<Files>, oss: &oss::Oss, a: &Attemp
             verified = Some(id)
         }
     }
-    let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.lock_workflow().await?;
-    if tx.unknown_attempt(&a.key).await? != Some(a.attempt_id) {
-        return Ok(());
-    }
-    if a.kind == DELETE {
-        tx.release_attachment_delete(a).await?;
-    }
-    let decision = match (a.kind.as_str(), remote.as_deref()) {
-        (PUT, Some(digest)) => {
-            let pending = tx.object_pending(key).await?;
-            if let Some(id) = pending {
-                if verified.as_ref() != Some(&id) {
-                    return Err(CoreError::Conflict);
-                }
-                tx.confirm_object(&id, key, digest).await?;
-            }
-            Decision::ConfirmedSent("oss-verified")
-        }
-        (PUT, None) => Decision::ConfirmedNotExecuted {
-            retry: tx.object_pending(key).await?.is_some(),
-        },
-        (DELETE, None) => {
-            tx.deleted_object(key).await?;
-            Decision::ConfirmedSent("oss-absent")
-        }
-        (DELETE, Some(_)) => {
-            let used = tx.object_referenced(key).await?
-                || tx.avatar_references_attachment(key).await?
-                || files.references.cli_object(&mut tx, key).await?;
-            if used {
-                tx.deleted_object(key).await?
-            }
-            Decision::ConfirmedNotExecuted { retry: !used }
-        }
-        _ => return Err(CoreError::Invalid),
-    };
-    let evidence = format!("{}:{}", hash(key), remote.as_deref().unwrap_or("404"));
-    tx.reconcile(&a.key, a.attempt_id, "attachments", &evidence, decision)
-        .await?;
-    tx.finish_probe(a).await?;
-    tx.commit().await?;
-    Ok(())
+    Ok((remote, verified))
 }
 pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
     if run.stop.is_cancelled() || run.state.shutdown.is_cancelled() {

@@ -1,29 +1,6 @@
 use super::*;
+use core_domain::domains::devices::upgrade_state::{active, current, failed};
 const STALE: &str = "修复确认已失效，请刷新后重试";
-fn active(v: &Value) -> bool {
-    matches!(
-        v["phase"].as_str(),
-        Some("checking" | "downloading" | "installing" | "restarting")
-    )
-}
-fn failed(v: &mut Value, reason: &str) {
-    v["phase"] = json!("failed");
-    v["error"] = json!(reason);
-    v["updatedAt"] = json!(now_ms())
-}
-fn current(v: Option<Value>, refresh: bool) -> Option<Value> {
-    let mut v = v?;
-    let elapsed = now_ms().saturating_sub(v["updatedAt"].as_i64().unwrap_or_default());
-    if !active(&v) && (refresh || elapsed > 600000) {
-        return None;
-    }
-    if v["phase"] == "restarting" && elapsed > 300000 {
-        failed(&mut v, "等待设备重启重连超时，请检查设备运行状态")
-    } else if active(&v) && elapsed > 900000 {
-        failed(&mut v, "后台升级超时，请重试")
-    }
-    Some(v)
-}
 fn defaults(platform: &str, arch: &str, host: bool) -> (&'static str, Option<&'static str>) {
     if host {
         return ("core-host", None);
@@ -79,15 +56,16 @@ fn newer_version(candidate: &str, current: &str) -> bool {
     }
     parts(candidate).is_some_and(|next| parts(current).is_none_or(|old| next > old))
 }
-pub(super) async fn connected(
+pub(super) async fn connected<'a>(
     tx: &mut PgWrite,
-    owner: &Owner,
-    device: &str,
+    owner: &'a Owner,
+    link: &'a Link,
     info: &Value,
-) -> Result<()> {
-    let Some(mut v) = old(tx, owner, device).await?.filter(active) else {
-        return Ok(());
+) -> Result<Option<core_store::domains::devices::UpgradeReconnect<'a>>> {
+    let Some(mut v) = old(tx, owner, &link.device).await?.filter(active) else {
+        return Ok(None);
     };
+    let before = v.clone();
     if info["version"].as_str().is_some_and(|version| {
         !version.is_empty()
             && (version == v["targetVersion"]
@@ -95,9 +73,6 @@ pub(super) async fn connected(
                     .as_str()
                     .is_some_and(|old| !old.is_empty() && newer_version(version, old)))
     }) {
-        if let Some(request) = v["requestId"].as_str() {
-            tx.upgrade_ack(device, request).await?
-        }
         v["phase"] = json!("succeeded");
         v["targetVersion"] = info["version"].clone();
         if let Some(fields) = v.as_object_mut() {
@@ -108,59 +83,14 @@ pub(super) async fn connected(
     } else if v["phase"] == "restarting" {
         failed(&mut v, "设备重连后版本未变化，升级可能已取消或回滚")
     } else {
-        return Ok(());
+        return Ok(None);
     }
-    tx.device_upgrade(device, Some(&v)).await
-}
-pub(super) async fn progress(
-    tx: &mut PgWrite,
-    owner: &Owner,
-    device: &str,
-    input: &Value,
-) -> Result<()> {
-    let Some(mut state) = old(tx, owner, device).await? else {
-        return Ok(());
-    };
-    if !active(&state)
-        || (!active(input) && !matches!(input["phase"].as_str(), Some("failed" | "succeeded")))
-        || input
-            .get("requestId")
-            .is_some_and(|id| id != &state["requestId"])
-    {
-        return Ok(());
-    }
-    if input["phase"] == "failed"
-        && input["error"] == "registry_missing_on_used_install"
-        && input["canRepairDefaultProfile"] == true
-        && state["phase"] == "installing"
-        && state["requestId"] == input["requestId"]
-        && state["targetVersion"] == input["targetVersion"]
-    {
-        state["canRepairDefaultProfile"] = json!(true)
-    }
-    if let Some(id) = input["requestId"].as_str() {
-        tx.upgrade_ack(device, id).await?
-    }
-    state["phase"] = input["phase"].clone();
-    state["updatedAt"] = json!(now_ms());
-    if let Some(n) = input["progress"].as_f64() {
-        state["progress"] = json!((n.clamp(0., 1.) * 1000.).round() / 1000.)
-    }
-    if let Some(s) = input["error"].as_str() {
-        state["error"] = json!(limited(s.trim(), 512))
-    }
-    if let Some(s) = input["output"].as_str() {
-        state["output"] = json!(
-            s.chars()
-                .rev()
-                .take(8192)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<String>()
-        )
-    }
-    tx.device_upgrade(device, Some(&state)).await
+    Ok(Some(core_store::domains::devices::UpgradeReconnect {
+        link,
+        owner,
+        before,
+        after: v,
+    }))
 }
 pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool) -> Reply {
     if id.is_empty() {

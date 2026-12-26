@@ -343,14 +343,14 @@ impl Request<'_> {
             ()=self.call.cancel.cancelled()=>Err(CoreError::Busy),
             result=timeout_at(self.call.deadline,self.g.ports.wake.request(self.ctx,key.as_str(),id,self.call))=>result.unwrap_or(Err(CoreError::UnknownEffect)),
         };
-        let mut tx = store.write(self.ctx, self.fence).await?;
-        let outcome = match &sent {
-            Ok(WakeAck::Accepted) => Outcome::Sent("accepted"),
-            Ok(WakeAck::Rejected(_)) => Outcome::Failed,
-            Err(_) => Outcome::Unknown,
+        let receipt = match &sent {
+            Ok(WakeAck::Accepted) => OutboxResult::Sent(&attempt, "accepted"),
+            Ok(WakeAck::Rejected(_)) => OutboxResult::Failed(&attempt),
+            Err(_) => OutboxResult::Unknown(&attempt),
         };
-        tx.finish(&attempt, outcome).await?;
-        tx.commit().await?;
+        store
+            .register_result(self.ctx, self.fence, &receipt)
+            .await?;
         match sent {
             Err(_) => return Ok(reply(id, false, true, FAILED)),
             Ok(WakeAck::Rejected(reason)) => {

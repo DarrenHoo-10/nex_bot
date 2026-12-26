@@ -20,8 +20,9 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
+    domains::dictation::DictationResult,
     events::{Effect, EffectKey},
-    postgres::{Attempt, Outcome},
+    postgres::Attempt,
 };
 use core_wire::domains::dictation::{Event, FRAME_LIMIT, Failure, PATH};
 use std::{sync::Arc, time::Duration};
@@ -141,9 +142,9 @@ async fn open(
             // Neither a stalled peer nor a busy database should delay the other.
             let (_, recorded) = tokio::join!(
                 timeout(Duration::from_secs(1), socket.send(Message::Close(None))),
-                timeout(Duration::from_secs(5), utterance.record(result, cancelled))
+                utterance.record(result, cancelled)
             );
-            if !matches!(recorded, Ok(Ok(()))) {
+            if recorded.is_err() {
                 // Lease recovery will quarantine a sending attempt. Never retry PCM.
                 eprintln!("WARN: dictation receipt deferred to recovery");
             }
@@ -197,25 +198,23 @@ impl Utterance {
     }
     async fn record(self, finalized: bool, cancelled: bool) -> Result<()> {
         if let Some(a) = self.attempt {
-            let mut tx = self.app.store()?.write(&self.ctx, &self.fence).await?;
+            let store = self.app.store()?;
             if !self.dispatched {
+                let mut tx = store.write(&self.ctx, &self.fence).await?;
                 tx.abort_unsent_dictation(&a).await?;
                 tx.commit().await?;
                 return Ok(());
             }
-            tx.finish(
-                &a,
-                if finalized {
-                    Outcome::Sent("final")
-                } else {
-                    Outcome::Unknown
-                },
-            )
-            .await?;
-            if cancelled && !finalized {
-                tx.cancel_dictation(&a).await?;
-            }
-            tx.commit().await?;
+            let result = if finalized {
+                DictationResult::Final(&a)
+            } else if cancelled {
+                DictationResult::Cancelled(&a)
+            } else {
+                DictationResult::Interrupted(&a)
+            };
+            store
+                .register_result(&self.ctx, &self.fence, &result)
+                .await?;
         }
         Ok(())
     }

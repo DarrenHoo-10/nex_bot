@@ -480,6 +480,123 @@ async fn registration_idempotent_dispatch_and_revoke() {
     isolated(run).await
 }
 #[tokio::test]
+async fn push_result_retries_only_the_database_and_never_reapplies_a_receipt() {
+    use core_store::domains::sync_push::{PushBindingResult, PushResult};
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let settings=Registration::parse(&json!({"token":"ab".repeat(32),"platform":"ios","environment":"sandbox","bundleId":"example","cliEnabled":true,"replyBotIds":[]}),"example").unwrap();
+        let client = client();
+        let binding = PushBindingResult::prepare(
+            &mut store.read(&ctx).await.unwrap(),
+            "fixture",
+            &client,
+            &settings,
+            &cipher,
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            store.register_result(&ctx, &fence, &binding).await.unwrap();
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.queue_apple("example", "notice", Audience::Cli, now_ms() - 1)
+            .await
+            .unwrap();
+        let mut attempt = tx.claim_due("push", 1).await.unwrap().pop().unwrap();
+        tx.sending(&attempt).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // Exhaust the registration budget under a real row lock. The
+        // original delivery must remain in flight for reconciliation.
+        let mut held = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM app.outbox WHERE effect_key=$1 FOR UPDATE")
+            .bind(attempt.key.as_str())
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        let record = PushResult(&attempt, ProviderResult::Rejected(429));
+        assert_eq!(
+            store.register_result(&ctx, &fence, &record).await,
+            Err(CoreError::UnknownEffect)
+        );
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&attempt.key)
+                .await
+                .unwrap(),
+            Some(EffectState::Sending)
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM app.inbound_receipt WHERE source='delivery.result'"
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap(),
+            0
+        );
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            held.rollback().await.unwrap();
+        };
+        let (registered, ()) = tokio::join!(store.register_result(&ctx, &fence, &record), release);
+        registered.unwrap();
+        let snapshot = async || {
+            sqlx::query_as::<_,(String,i64,i64,i32)>("SELECT last_error,retry_after,cursor_value,attempts FROM app.apns_devices CROSS JOIN app.sync_head CROSS JOIN app.outbox").fetch_one(&db.admin).await.unwrap()
+        };
+        let once = snapshot().await;
+        assert_eq!(once.0, "HTTP 429");
+        assert_eq!(once.3, 1);
+        store.register_result(&ctx, &fence, &record).await.unwrap();
+        assert_eq!(
+            store
+                .register_result(&ctx, &fence, &PushResult(&attempt, ProviderResult::Gone))
+                .await,
+            Err(CoreError::InputMismatch)
+        );
+        attempt.attempt_id = Uuid::new_v4();
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &fence,
+                    &PushResult(&attempt, ProviderResult::Accepted)
+                )
+                .await,
+            Err(CoreError::StaleFence)
+        );
+        assert_eq!(snapshot().await, once);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.unregister_push("fixture").await.unwrap();
+        tx.commit().await.unwrap();
+        store.register_result(&ctx, &fence, &binding).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.apns_devices")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    isolated(run).await;
+}
+#[tokio::test]
 async fn transfer_invalidates_previous_workspace() {
     isolated(|db| async move {
         let store = db.edge_store().await;

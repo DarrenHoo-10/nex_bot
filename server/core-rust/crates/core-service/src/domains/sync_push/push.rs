@@ -2,6 +2,7 @@ use super::*;
 use crate::http::BoundedBody;
 use axum::http::{HeaderMap, Uri};
 use core_domain::access::WriteFence;
+use core_store::domains::sync_push::{PushBindingResult, PushResult};
 use core_store::postgres::Outcome;
 use core_wire::domains::sync_push::{Binding, Channel, PushRef};
 use tokio::time::{Instant, timeout_at};
@@ -64,12 +65,18 @@ pub(super) async fn register(
             hashes,
         };
         // Transfer first, so even a failed local commit disables the old owner.
+        let store = app.store()?;
+        let record = PushBindingResult::prepare(
+            &mut store.read(&ctx).await?,
+            id,
+            &client,
+            &r,
+            &push.cipher,
+            binding.version,
+        )
+        .await?;
         push.directory.bind(&binding, &call).await?;
-        let mut tx = app.store()?.write(&ctx, &fence).await?;
-        tx.lock_workflow().await?;
-        tx.register_push(id, &client, &r, &push.cipher, binding.version)
-            .await?;
-        tx.commit().await?;
+        store.register_result(&ctx, &fence, &record).await?;
     }
     Ok(ok(json!({"enabled":true})))
 }
@@ -184,26 +191,22 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             deadline: Instant::now() + Duration::from_secs(12),
             cancel: run.stop.child_token(),
         };
-        let outcome = if call.check().is_err() || p.expires_ms <= now_ms() {
-            Ok(Ok(ProviderResult::NotExecuted))
-        } else {
-            timeout_at(call.deadline, push.provider.deliver(delivery, &call)).await
-        };
-        use ProviderResult::*;
-        let (result, status) = match outcome {
-            Ok(Ok(Accepted)) => (Outcome::Sent("accepted"), Some(200)),
-            Ok(Ok(Gone)) => (Outcome::Failed, Some(410)),
-            Ok(Ok(Rejected(code))) => (Outcome::Failed, Some(code)),
-            Ok(Ok(NotExecuted)) => (Outcome::RetryNotExecuted, None),
-            _ => (Outcome::Unknown, None),
-        };
-        let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.lock_workflow().await?;
-        tx.finish(&attempt, result).await?;
-        if let Some(status) = status {
-            tx.push_result(&p, status).await?
+        if call.check().is_err() || p.expires_ms <= now_ms() {
+            // The provider has not been polled. Release the unsent attempt
+            // as an ordinary transaction, outside receipt registration.
+            let mut tx = store.write(&run.context, &run.fence).await?;
+            tx.lock_workflow().await?;
+            tx.finish(&attempt, Outcome::RetryNotExecuted).await?;
+            tx.commit().await?;
+            continue;
         }
-        tx.commit().await?;
+        let result = match timeout_at(call.deadline, push.provider.deliver(delivery, &call)).await {
+            Ok(Ok(result)) => result,
+            _ => ProviderResult::Unknown,
+        };
+        store
+            .register_result(&run.context, &run.fence, &PushResult(&attempt, result))
+            .await?;
     }
     Ok(Some(Instant::now()))
 }

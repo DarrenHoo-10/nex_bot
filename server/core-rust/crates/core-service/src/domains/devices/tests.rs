@@ -539,10 +539,36 @@ async fn lost_ack_restart_and_late_receipt() {
                 .await
                 .is_err()
         );
-        tx.accept_device_result(&fresh, &proof, json!({}), &fixture)
-            .await
-            .unwrap();
         tx.commit().await.unwrap();
+        use core_store::domains::devices::DeviceReceipt;
+        let receipt = DeviceReceipt {
+            link: &fresh,
+            proof: &proof,
+            result: &json!({}),
+            runtime: &fixture,
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                next.register_result(&ctx, &new, &receipt).await.unwrap(),
+                ReceiptStatus::Settled
+            );
+        }
+        let contradictory = ReceiptProof {
+            failed: true,
+            ..proof
+        };
+        assert_eq!(
+            next.register_result(
+                &ctx,
+                &new,
+                &DeviceReceipt {
+                    proof: &contradictory,
+                    ..receipt
+                }
+            )
+            .await,
+            Err(CoreError::Conflict)
+        );
         let mut tx = next.write(&ctx, &new).await.unwrap();
         tx.accept_device_result(&fresh, &proof, json!({}), &fixture)
             .await
@@ -1820,11 +1846,35 @@ async fn upgrade_failed_queue_and_newer_reconnect() {
         );
         rx.try_recv().unwrap();
         assert!(upgrade::manage(&r, id, &json!({}), true).await.is_ok());
-        let mut tx = store.write(&ctx, &f).await.unwrap();
-        upgrade::connected(&mut tx, &owner(), id, &json!({"version":"2.1.0"}))
+        let active = r
+            .devices(Some(id))
             .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .upgrade
             .unwrap();
+        let progress = json!({"requestId":active["requestId"],"phase":"installing"});
+        let report = core_store::domains::devices::UpgradeProgress {
+            link: &c.link,
+            owner: &g.owner,
+            input: &progress,
+            observed_ms: now_ms(),
+        };
+        for _ in 0..2 {
+            store.register_result(&ctx, &f, &report).await.unwrap();
+        }
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let receipt = upgrade::connected(&mut tx, &g.owner, &c.link, &json!({"version":"2.1.0"}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.before["phase"], "installing");
         tx.commit().await.unwrap();
+        for _ in 0..2 {
+            store.register_result(&ctx, &f, &receipt).await.unwrap();
+        }
+        store.register_result(&ctx, &f, &report).await.unwrap();
         assert_eq!(
             r.devices(Some(id))
                 .await
@@ -2156,7 +2206,7 @@ async fn directory_reconciles_before_retry_and_never_revives_a_revoked_token() {
             g: &g,
         };
         r.sync_now(&link.device).await;
-        let (key, _) = store
+        let (key, observed) = store
             .read(&ctx)
             .await
             .unwrap()
@@ -2177,6 +2227,28 @@ async fn directory_reconciles_before_retry_and_never_revives_a_revoked_token() {
             Some(EffectState::Unknown)
         );
         r.probe_directory().await.unwrap();
+        // The first reconciliation cleared attempt_id. A lost commit reply
+        // must still replay that exact decision without requeueing twice.
+        use core_store::domains::devices::DirectoryObservation;
+        let record = DirectoryObservation {
+            key: &key,
+            attempt: observed,
+            applied: false,
+        };
+        store.register_result(&ctx, &f, &record).await.unwrap();
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &f,
+                    &DirectoryObservation {
+                        applied: true,
+                        ..record
+                    }
+                )
+                .await,
+            Err(CoreError::InputMismatch)
+        );
         assert_eq!(
             store
                 .read(&ctx)

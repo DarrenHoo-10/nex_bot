@@ -1,4 +1,5 @@
 mod push;
+mod results;
 use crate::{
     ReadTx,
     postgres::{PgTx, PgWrite, db_error},
@@ -6,6 +7,7 @@ use crate::{
 use core_domain::{Result, domains::sync_push::Head};
 use core_wire::domains::sync_push::{Removed, Retention, Snapshot};
 pub use push::*;
+pub use results::{PushBindingResult, PushResult};
 use sqlx::Row;
 use uuid::Uuid;
 

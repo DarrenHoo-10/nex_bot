@@ -103,3 +103,44 @@ impl PgWrite {
         Ok(())
     }
 }
+
+use crate::postgres::{
+    Decision,
+    registration::{Registration, sealed},
+};
+
+pub struct DirectoryObservation<'a> {
+    pub key: &'a EffectKey,
+    pub attempt: Uuid,
+    pub applied: bool,
+}
+impl sealed::Sealed for DirectoryObservation<'_> {}
+impl Registration for DirectoryObservation<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        let Self {
+            key,
+            attempt,
+            applied,
+        } = *self;
+        if !tx
+            .first_delivery_result(
+                "device.directory.probe",
+                attempt,
+                &json!([key.as_str(), applied]),
+            )
+            .await?
+        {
+            return Ok(());
+        }
+        let retry = tx.directory_can_retry(key, attempt).await?;
+        let decision = if applied {
+            Decision::ConfirmedSent("directory")
+        } else {
+            Decision::ConfirmedNotExecuted { retry }
+        };
+        tx.reconcile(key, attempt, "device-directory", key.as_str(), decision)
+            .await?;
+        tx.clear_directory_probe(key, attempt).await
+    }
+}
