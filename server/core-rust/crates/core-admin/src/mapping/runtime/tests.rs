@@ -37,6 +37,7 @@ const ROOTS: &[Mapping] = &[
             Column::new("id", Kind::Text),
             Column::new("owner_user_id", Kind::Text),
             Column::new("status", Kind::Text),
+            Column::legacy_seq(),
         ],
     ),
 ];
