@@ -25,8 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 const SETTINGS: &str = "/api/cli-agents/auto-approval";
-static SEED: &str =
-    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());";
+const SEED: &str = include_str!("../../../../../fixtures/D09/approval-parents.sql");
 #[derive(Clone, Default)]
 struct Fixture(Arc<AtomicUsize>);
 
@@ -307,9 +306,10 @@ async fn vault_and_approval_routes_check_owner_and_consume_once() {
             200,
         )
         .await;
-        db.seed(state.store().expect("store"),&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
-            INSERT INTO app.agent_approval_rules VALUES(app.current_wid(),'rule','b','action','target','operation',1,1,1)").await;
+        db.seed(
+            state.store().expect("store"), &ctx, &f,
+            "INSERT INTO app.agent_approval_rules VALUES(app.current_wid(),'rule','b','action','target','operation',1,1,1)",
+        ).await;
         for (user, status) in [("member", 403), ("owner", 200), ("owner", 400)] {
             send(
                 &app,
