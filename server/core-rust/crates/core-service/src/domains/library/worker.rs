@@ -100,7 +100,7 @@ async fn process(
     };
     // A ticket is invalidated by every document or ACL change. Publish the
     // catalog before the first external call, even if the provider is down.
-    if t.kind == "document"
+    if t.kind != "note"
         && let Some((book, page)) = source
             .books
             .iter()
@@ -111,6 +111,7 @@ async fn process(
         if !writer.library_current_locked(t).await? {
             return Ok(());
         }
+        writer.library_chunks(page).await?;
         writer
             .library_cache_pages(book, std::slice::from_ref(page))
             .await?;
@@ -142,8 +143,12 @@ async fn process(
         }
         let texts = batch.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
         let Some(mut data) = svc.retrieval.embed(&texts).await? else {
-            vectors.clear();
-            break;
+            // Metadata is already usable. Keep the outstanding embedding
+            // work retryable when a provider is not configured yet.
+            let mut tx = state.store()?.write(ctx, fence).await?;
+            tx.library_retry(t, now(state)?).await?;
+            tx.commit().await?;
+            return Ok(());
         };
         if data.len() != batch.len() || data.iter().any(|v| !v.valid()) {
             return Err(CoreError::Invalid);

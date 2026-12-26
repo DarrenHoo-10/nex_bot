@@ -727,6 +727,13 @@ async fn legacy_document_and_chunk_only_recall_without_lexical_or_matter_rows() 
         let result = Commands.execute(&state, &ctx, None, req).await.unwrap();
         assert_eq!(array(&result.data["hits"]).len(), 1);
         assert_eq!(result.data["hits"][0]["pageSlug"], "index");
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "DELETE FROM app.document_chunks; DELETE FROM app.library_page_catalog",
+        )
+        .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.library_scan_missing(&m).await.unwrap();
         tx.commit().await.unwrap();

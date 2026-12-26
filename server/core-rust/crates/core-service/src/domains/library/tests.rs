@@ -228,6 +228,26 @@ impl<T: Send> Sources<T> for Memory {
     }
 }
 impl MemoryWrite<PgWrite> for Memory {
+    fn document_ids_after<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        after: &'a str,
+        limit: usize,
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async move {
+            let mut ids = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, p)| p.id.as_str() > after)
+                .map(|(_, p)| p.id.clone())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids.truncate(limit);
+            Ok(ids)
+        })
+    }
     fn lock_delete_target<'a>(&'a self, tx: &'a mut PgWrite, _: &'a str, _: bool) -> Reply<'a, ()> {
         // Fixture membership changes use the same workspace workflow lock.
         Box::pin(async move { tx.lock_workflow().await })

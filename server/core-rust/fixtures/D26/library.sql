@@ -28,3 +28,10 @@ INSERT INTO matter_state VALUES('demo',1234,'turn',0,0,0,'',NULL,1234);
 INSERT INTO matter_vectors VALUES('p',0,'demo',2,x'0000803f00000000','sample');
 INSERT INTO matter_aliases VALUES('a','demo');
 INSERT INTO matter_sorting VALUES(1,1,0,0,NULL);
+
+-- The old schema checked only document_id. Orphans and damaged derived
+-- vectors must not prevent the rest of the snapshot from being imported.
+INSERT INTO document_chunk_vectors VALUES('p',1,0,'demo',1,x'0000803f','orphan',1);
+INSERT INTO document_chunk_vectors VALUES('p',0,1,'demo',1,x'00000000','zero',1);
+INSERT INTO document_chunk_vectors VALUES('p',0,2,'demo',1,x'0000c07f','nan',1);
+INSERT INTO document_chunk_vectors VALUES('p',0,3,'demo',2,x'0000803f','short',1);

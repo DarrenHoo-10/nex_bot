@@ -1,5 +1,52 @@
 use crate::import::{Column, Disposition, Error, Kind, Mapping, Result, RowView, Value};
 
+/// Run once on the closed SQLite backup before fingerprinting the import
+/// snapshot. The generic row filter has no access to the parent table, so
+/// remove orphans only in a dedicated, initially empty staging database.
+/// Keep this same staging file for resume. Report this count alongside the
+/// per-mapping filtered count (invalid vector encodings).
+pub fn prepare_library_snapshot(
+    source: &rusqlite::Connection,
+    staging: &mut rusqlite::Connection,
+) -> Result<usize> {
+    if staging
+        .prepare("SELECT 1 FROM main.sqlite_schema")?
+        .exists([])?
+    {
+        return Err(Error::Integrity);
+    }
+    rusqlite::backup::Backup::new(source, staging)?.run_to_completion(
+        128,
+        std::time::Duration::from_millis(10),
+        None,
+    )?;
+    staging.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
+    let tx = staging.transaction()?;
+    // Do not let an unexpected legacy trigger turn an index cleanup into
+    // a mutation of unrelated source data.
+    if tx.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND lower(tbl_name)='document_chunk_vectors'")?.exists([])? {
+        return Err(Error::Integrity);
+    }
+    let removed = tx.execute(
+        "DELETE FROM main.document_chunk_vectors AS v
+        WHERE NOT EXISTS (SELECT 1 FROM main.document_chunks c
+            WHERE c.document_id=v.document_id AND c.chunk_index=v.chunk_index)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+fn usable_chunk_vector(row: RowView<'_>) -> Result<bool> {
+    Ok(
+        matches!(row.get("chunk_index")?, Value::Integer(i) if *i>=0)
+            && matches!(row.get("line_index")?, Value::Integer(i) if *i>=0)
+            && matches!(row.get("model")?, Value::Text(s) if !s.trim().is_empty())
+            && matches!(row.get("line_hash")?,Value::Text(s) if !s.is_empty())
+            && vector(row).is_ok(),
+    )
+}
+
 fn vector(row: RowView<'_>) -> Result<()> {
     let (Value::Integer(dims), Value::Blob(bytes)) = (row.get("dims")?, row.get("vector")?) else {
         return Err(Error::Invalid);
@@ -150,6 +197,7 @@ pub const TABLES: &[Mapping] = &[
         ],
     ),
     Mapping {
+        filter: usable_chunk_vector,
         validate: vector,
         ..Mapping::copy(
             "document_chunk_vectors",
@@ -307,6 +355,27 @@ mod tests {
                     )
                     .unwrap();
             }
+            let prepared = path.with_extension("staged.db");
+            {
+                let source = rusqlite::Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let mut staging = rusqlite::Connection::open(&prepared).unwrap();
+                assert_eq!(prepare_library_snapshot(&source, &mut staging).unwrap(), 1);
+                assert_eq!(
+                    source
+                        .query_row("SELECT count(*) FROM document_chunk_vectors", [], |r| r
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    5
+                );
+                assert_eq!(
+                    prepare_library_snapshot(&source, &mut staging),
+                    Err(Error::Integrity)
+                );
+            }
             db.phase("IMPORTING").await;
             let secrets = Secrets::from_root(&key, None).unwrap();
             let plan = Plan {
@@ -317,12 +386,19 @@ mod tests {
                 seal: false,
             };
             let files = [Snapshot {
-                path: &path,
+                path: &prepared,
                 tables: TABLES,
             }];
             for _ in 0..2 {
                 let report = plan.run(&db.import, &files, |_| true).await.unwrap();
                 assert_eq!(report.checked, 15);
+                assert_eq!(report.filtered, 3);
+                let audit = report
+                    .mappings
+                    .iter()
+                    .find(|a| a.source == "document_chunk_vectors")
+                    .unwrap();
+                assert_eq!((audit.scanned, audit.filtered), (4, 3));
                 assert_eq!(report.verified_tables, 14);
             }
             let query: String = sqlx::query_scalar("SELECT query FROM app.matter_lookups")
@@ -331,6 +407,7 @@ mod tests {
                 .unwrap();
             assert_eq!(query, encrypted);
             std::fs::remove_file(path).unwrap();
+            std::fs::remove_file(prepared).unwrap();
         }
         isolated(run).await
     }

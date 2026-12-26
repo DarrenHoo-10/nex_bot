@@ -122,6 +122,15 @@ impl Change<'_> {
     }
 }
 pub trait MemoryWrite<T>: Sources<T> {
+    /// Scan ALL authorized D27 documents, including those without a catalog
+    /// entry or a first chunk. Return at most limit IDs in byte order after
+    /// the exclusive cursor. Use the source index, never the vector tables.
+    fn document_ids_after<'a>(
+        &'a self,
+        tx: &'a mut T,
+        after: &'a str,
+        limit: usize,
+    ) -> Reply<'a, Vec<String>>;
     /// Serialize D27 membership changes and lock the active documents before
     /// taking the deletion snapshot. For a book, include pending/hidden pages
     /// and hold the parent lock through commit. For a single page, lock by ID.
