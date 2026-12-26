@@ -182,7 +182,19 @@ impl PgWrite {
         if self.object_referenced(key).await? || links.cli_object(self, key).await? {
             return Ok(ObjectDisposition::Shared);
         }
-        Ok(ObjectDisposition::Unmanaged)
+        // A second lifecycle can import the same immutable key after the
+        // first operation's queue has already drained. Preserve its receipt.
+        let history=sqlx::query("INSERT INTO app.attachment_withdrawals(wid,operation_id,subject_id,object_key,settled_at)
+            SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT FROM app.outbox
+             WHERE wid=$1 AND kind='attachment.delete' AND payload_ref=$4 AND state='sent')
+            ON CONFLICT DO NOTHING")
+            .bind(wid).bind(operation).bind(bot).bind(key).bind(now_ms())
+            .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        Ok(if history == 1 {
+            ObjectDisposition::Managed
+        } else {
+            ObjectDisposition::Unmanaged
+        })
     }
 }
 

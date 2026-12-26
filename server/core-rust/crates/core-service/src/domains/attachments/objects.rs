@@ -47,7 +47,7 @@ pub(super) async fn persist(
     app: &AppState,
     ctx: &WorkspaceContext,
     fence: &WriteFence,
-    files: &Files,
+    files: &Arc<Files>,
     oss: &oss::Oss,
     id: &str,
 ) -> Result<()> {
@@ -104,7 +104,7 @@ async fn attempt_io(
     app: &AppState,
     ctx: &WorkspaceContext,
     fence: &WriteFence,
-    files: &Files,
+    files: &Arc<Files>,
     oss: &oss::Oss,
     a: &Attempt,
     issued: &mut bool,
@@ -140,31 +140,42 @@ async fn attempt_io(
     if oss.key(&id)? != *key {
         return Ok(Applied::Failed);
     }
-    let ciphertext = if let Some(digest) = read.sealed_hash(&id).await? {
+    let (ciphertext, digest) = if let Some(digest) = read.sealed_hash(&id).await? {
         let frozen = read.wire_bytes(&id).await?;
         drop(read);
-        if hash(&frozen) != digest {
-            return Err(bad("附件完整性校验失败"));
-        }
-        frozen
+        tokio::task::spawn_blocking(move || {
+            if hash(&frozen) != digest {
+                return Err(bad("附件完整性校验失败"));
+            }
+            Ok((frozen, digest))
+        })
+        .await
+        .map_err(|_| CoreError::Internal)??
     } else {
         let Blob::Local(chunks) = read.attachment_blob(&id).await? else {
             return Ok(Applied::Failed);
         };
         drop(read);
-        if chunks.len() == 1 {
-            chunks.into_iter().next().ok_or(CoreError::Internal)?
-        } else {
-            // A new IV after a lost reply could leave a different object at
-            // this key. Freeze the exact envelope before allowing any PUT.
-            let count = chunks.len();
-            let mut encoded = zeroize::Zeroizing::new(String::new());
-            for c in chunks {
-                encoded.push_str(&files.key.decrypt(&c)?)
-            }
-            let frozen = files.key.encrypt(&encoded)?;
-            drop(encoded);
+        let count = chunks.len();
+        let files = files.clone();
+        let (frozen, digest) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let frozen = if count == 1 {
+                chunks.into_iter().next().ok_or(CoreError::Internal)?
+            } else {
+                let mut encoded = zeroize::Zeroizing::new(String::new());
+                for c in chunks {
+                    encoded.push_str(&files.key.decrypt(&c)?)
+                }
+                files.key.encrypt(&encoded)?
+            };
             let digest = hash(&frozen);
+            Ok((frozen, digest))
+        })
+        .await
+        .map_err(|_| CoreError::Internal)??;
+        if count > 1 {
+            // A new IV after a lost reply would change the object. Freeze
+            // the exact wire envelope before allowing any PUT.
             for i in 0..count {
                 let piece = &frozen[i * frozen.len() / count..(i + 1) * frozen.len() / count];
                 let mut tx = store.write(ctx, fence).await?;
@@ -179,10 +190,9 @@ async fn attempt_io(
                 .await?;
                 tx.commit().await?;
             }
-            frozen
         }
+        (frozen, digest)
     };
-    let digest = hash(&ciphertext);
     store.validate(ctx, fence).await?;
     *issued = true;
     match oss.put(key, ciphertext.into_bytes()).await? {
@@ -199,7 +209,7 @@ pub(super) async fn execute(
     app: &AppState,
     ctx: &WorkspaceContext,
     fence: &WriteFence,
-    files: &Files,
+    files: &Arc<Files>,
     oss: &oss::Oss,
     a: Attempt,
     stop: &tokio_util::sync::CancellationToken,
@@ -257,14 +267,16 @@ pub(super) async fn execute(
     tx.commit().await?;
     Ok(())
 }
-async fn reconcile(run: &jobs::Run, files: &Files, oss: &oss::Oss) -> Result<bool> {
+async fn reconcile(run: &jobs::Run, files: &Arc<Files>, oss: &oss::Oss) -> Result<bool> {
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
     tx.lock_workflow().await?;
-    tx.recover_effects().await?;
+    let full = tx
+        .recover_delivery_page(core_store::domains::sync_push::DeliveryQueue::Attachments)
+        .await?;
     let batch = tx.unknown_objects(now_ms()).await?;
     tx.commit().await?;
-    let more = batch.len() == 16;
+    let more = full || batch.len() == 16;
     for a in batch {
         store.validate(&run.context, &run.fence).await?;
         tokio::select! {
@@ -282,7 +294,7 @@ async fn reconcile(run: &jobs::Run, files: &Files, oss: &oss::Oss) -> Result<boo
     }
     Ok(more)
 }
-async fn observe(run: &jobs::Run, files: &Files, oss: &oss::Oss, a: &Attempt) -> Result<()> {
+async fn observe(run: &jobs::Run, files: &Arc<Files>, oss: &oss::Oss, a: &Attempt) -> Result<()> {
     let store = run.state.store()?;
     let key = &a.payload_ref;
     let remote = oss.lookup_digest(key).await?;
@@ -304,26 +316,33 @@ async fn observe(run: &jobs::Run, files: &Files, oss: &oss::Oss, a: &Attempt) ->
                     return Err(CoreError::Conflict);
                 };
                 drop(read);
-                if parts.len() == 1 {
-                    if hash(&parts[0]) != *digest {
-                        return Err(CoreError::Conflict);
-                    }
+                let value = if parts.len() == 1 {
+                    None
                 } else {
-                    // Compatibility for an older attempt that predates sealed_hash.
-                    // Authenticate the actual object, pin the observed digest,
-                    // and compare all the decrypted source pieces.
-                    let value = oss.get(key).await?.ok_or(CoreError::Conflict)?;
-                    if hash(&value) != *digest {
+                    // Older attempts predate sealed_hash. Fetch without a transaction.
+                    Some(oss.get(key).await?.ok_or(CoreError::Conflict)?)
+                };
+                let expected = digest.clone();
+                let files = files.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    if let Some(value) = value {
+                        if hash(&value) != expected {
+                            return Err(CoreError::Conflict);
+                        }
+                        let mut encoded = zeroize::Zeroizing::new(String::new());
+                        for c in parts {
+                            encoded.push_str(&files.key.decrypt(&c)?)
+                        }
+                        if files.key.decrypt(&value)? != encoded {
+                            return Err(CoreError::Conflict);
+                        }
+                    } else if hash(&parts[0]) != expected {
                         return Err(CoreError::Conflict);
                     }
-                    let mut encoded = zeroize::Zeroizing::new(String::new());
-                    for c in parts {
-                        encoded.push_str(&files.key.decrypt(&c)?)
-                    }
-                    if files.key.decrypt(&value)? != encoded {
-                        return Err(CoreError::Conflict);
-                    }
-                }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| CoreError::Internal)??;
             }
             verified = Some(id)
         }
@@ -383,8 +402,10 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
     tx.lock_workflow().await?;
-    tx.recover_effects().await?;
-    let mut more = tx.queue_deletions(now_ms()).await?;
+    let full = tx
+        .recover_delivery_page(core_store::domains::sync_push::DeliveryQueue::Attachments)
+        .await?;
+    let mut more = tx.queue_deletions(now_ms()).await? || full;
     tx.commit().await?;
     for kind in [DELETE, PUT] {
         for n in 1..=16 {

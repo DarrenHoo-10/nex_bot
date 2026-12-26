@@ -1069,7 +1069,8 @@ async fn lifecycle_cleanup_tracks_private_objects_and_never_duplicates_legacy_de
            INSERT INTO app.attachment_objects VALUES(app.current_wid(),'private','key1',repeat('a',64)),
                (app.current_wid(),'shared','key2',repeat('b',64));
            INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase)
-             VALUES(app.current_wid(),'op','preview','b',1,'attachments');
+             VALUES(app.current_wid(),'op','preview','b',1,'attachments'),
+                   (app.current_wid(),'legacy','previous','b',2,'done');
            INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key,enqueue_at)
              VALUES(app.current_wid(),'op','key1',1);
            UPDATE app.bots SET status='deleted' WHERE id='b';").await;
@@ -1169,6 +1170,12 @@ async fn lifecycle_cleanup_tracks_private_objects_and_never_duplicates_legacy_de
         )
         .await
         .unwrap();
+        assert_eq!(
+            tx.handoff_attachment_object("legacy", "b", "key1", &links)
+                .await
+                .unwrap(),
+            ObjectDisposition::Managed
+        );
         assert_eq!(
             tx.attachment_progress("op", "b").await.unwrap(),
             AttachmentProgress::Complete
