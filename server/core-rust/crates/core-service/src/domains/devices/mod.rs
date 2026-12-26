@@ -131,11 +131,20 @@ pub struct Gateway {
     preview: preview::Hub,
     directory_cursor: Mutex<String>,
 }
+// Keep the call's place until the single WebSocket writer dequeues it.
+// A priority stop may overtake other traffic, never the call it stops.
+struct Outbound {
+    frame: Message,
+    _order: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
 struct Connection {
     link: Link,
     stop: CancellationToken,
     // Control frames share FIFO ordering with calls, never with CLI data.
-    send: mpsc::Sender<Message>,
+    send: mpsc::Sender<Outbound>,
+    call_order: Arc<tokio::sync::Mutex<()>>,
+    cancel: mpsc::Sender<Message>,
+    preview: watch::Sender<Option<Message>>,
     cli_data: mpsc::Sender<Message>,
     cli_done: watch::Sender<Option<Uuid>>,
     ping: tokio::sync::Notify,
@@ -156,7 +165,12 @@ struct Live {
 }
 impl Connection {
     fn frame(&self, v: Value) -> Result<()> {
-        self.send.try_send(message(v)).map_err(|_| CoreError::Busy)
+        self.send
+            .try_send(Outbound {
+                frame: message(v),
+                _order: None,
+            })
+            .map_err(|_| CoreError::Busy)
     }
     fn ready(&self) -> bool {
         !self.stop.is_cancelled() && self.live.lock().is_ok_and(|l| l.synced)

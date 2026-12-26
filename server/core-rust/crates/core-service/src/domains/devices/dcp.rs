@@ -50,10 +50,14 @@ pub(super) async fn connect(
         .max_message_size(36 * 1024 * 1024)
         .on_upgrade(move |mut ws| async move {
             let (send, mut rx) = mpsc::channel(256);
+            let (cancel, mut stops) = mpsc::channel(32);
             let (cli_data, mut data) = mpsc::channel(256);
             let c = Arc::new(Connection {
                 link,
                 send,
+                call_order: Default::default(),
+                cancel,
+                preview: watch::channel(None).0,
                 cli_data,
                 cli_done: watch::channel(None).0,
                 ping: Default::default(),
@@ -71,7 +75,7 @@ pub(super) async fn connect(
                 bootstrap: Arc::new(tokio::sync::Semaphore::new(1)),
             };
             if session.install().await.is_ok() {
-                let _ = session.run(&mut ws, &mut rx, &mut data).await;
+                let _ = session.run(&mut ws, &mut rx, &mut stops, &mut data).await;
             }
             session.cleanup().await;
             let _ = timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await;
@@ -207,7 +211,8 @@ impl Socket {
     async fn run(
         &self,
         ws: &mut WebSocket,
-        rx: &mut mpsc::Receiver<Message>,
+        rx: &mut mpsc::Receiver<Outbound>,
+        stops: &mut mpsc::Receiver<Message>,
         data: &mut mpsc::Receiver<Message>,
     ) -> Result<()> {
         use futures_util::{SinkExt, StreamExt};
@@ -244,6 +249,7 @@ impl Socket {
         };
         let work = async {
             let mut done = self.c.cli_done.subscribe();
+            let mut preview = self.c.preview.subscribe();
             let mut round = None;
             let mut bound = false;
             let mut control = VecDeque::new();
@@ -256,7 +262,9 @@ impl Socket {
                     tokio::select! {
                         biased;
                         ()=self.c.stop.cancelled()=>break,
-                        Some(frame)=rx.recv()=>Some(frame),
+                        Some(frame)=stops.recv(), if bound=>Some(frame),
+                        Some(next)=rx.recv()=>Some(next.frame),
+                        Ok(())=preview.changed()=>preview.borrow_and_update().clone(),
                         Ok(())=done.changed()=>{
                             // Release the watch read guard before advance takes
                             // live or calls back into the CLI provider.
@@ -760,6 +768,11 @@ impl Gateway {
         }
         // A full control queue is conclusive evidence that nothing was
         // submitted. Reserve capacity before taking any durable occupancy.
+        let order = c
+            .call_order
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| CoreError::Busy)?;
         let slot = c.send.try_reserve().map_err(|_| CoreError::Busy)?;
         let key = tx.device_intent("device.call", id, device).await?;
         let attempt = tx.device_claim(&key).await?;
@@ -829,7 +842,10 @@ impl Gateway {
             tx.commit().await?;
             return Err(admission.err().unwrap_or(CoreError::Busy));
         }
-        slot.send(message(json!(cmd)));
+        slot.send(Outbound {
+            frame: message(json!(cmd)),
+            _order: Some(order),
+        });
         {
             tokio::select! {
             result=&mut rx=>return result.map_err(|_|bad(INTERRUPTED))?,
@@ -868,38 +884,58 @@ impl Gateway {
             .cancel_device_task(task, gateway.ports.runtime.as_ref())
             .await?;
         tx.commit().await?;
-        for (device, id, digest, key) in targets {
-            let delivery: Result<()> = async {
-                let c = gateway.connection(&device).ok_or(CoreError::Busy)?;
-                let mut tx = store.write(ctx, fence).await?;
-                tx.lock_workflow().await?;
-                tx.guard_connection(&c.link).await?;
-                let attempt = tx.device_claim(&key).await?;
-                tx.sending(&attempt).await?;
-                tx.commit().await?;
-                if let Some(pending) = c
-                    .live
-                    .lock()
-                    .map_err(|_| CoreError::Internal)?
-                    .pending
-                    .remove(&id)
-                {
-                    let _ = pending.send(Err(bad("用户停止了设备执行，等待设备确认结果")));
-                }
-                if c.stop.is_cancelled()
-                    || c.frame(json!({"type":"cancel","callId":id,"argumentHash":digest}))
-                        .is_err()
-                {
-                    // Never resend a command. Reconnect will reconcile its
-                    // unknown status and include the task cancellation.
+        use futures_util::{StreamExt, stream};
+        // One blocked device must not delay healthy devices on the same task.
+        let gateway = gateway.as_ref();
+        let mut deliveries = stream::iter(targets)
+            .map(|(device, id, digest, key)| async move {
+                let delivery: Result<()> = async {
+                    let c = gateway.connection(&device).ok_or(CoreError::Busy)?;
                     let mut tx = store.write(ctx, fence).await?;
-                    tx.finish(&attempt, Outcome::Failed).await?;
+                    let active = tx.begin_device_cancel(&c.link, &id, &digest).await?;
                     tx.commit().await?;
-                    return Err(CoreError::Busy);
+                    if !active {
+                        return Ok(());
+                    }
+                    let enqueue = async {
+                        // The writer drops the order guard on dequeue. Never wait
+                        // for it or for channel capacity while holding a transaction.
+                        drop(c.call_order.lock().await);
+                        if let Some(pending) = c
+                            .live
+                            .lock()
+                            .map_err(|_| CoreError::Internal)?
+                            .pending
+                            .remove(&id)
+                        {
+                            let _ = pending.send(Err(bad("用户停止了设备执行，等待设备确认结果")));
+                        }
+                        c.cancel
+                            .send(message(
+                                json!({"type":"cancel","callId":id,"argumentHash":digest}),
+                            ))
+                            .await
+                            .map_err(|_| CoreError::Busy)
+                    };
+                    let queued = tokio::select! {
+                        biased;
+                        ()=c.stop.cancelled()=>false,
+                        result=timeout(Duration::from_secs(1),enqueue)=>matches!(result,Ok(Ok(()))),
+                    };
+                    if !queued {
+                        c.stop.cancel();
+                        let mut tx = store.write(ctx, fence).await?;
+                        tx.interrupt_device_cancel(&device, &id).await?;
+                        tx.commit().await?;
+                        return Err(CoreError::Busy);
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await;
+                .await;
+                (key, delivery)
+            })
+            .buffer_unordered(8);
+        while let Some((key, delivery)) = deliveries.next().await {
             match delivery {
                 Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
                 Err(_) => {

@@ -749,11 +749,21 @@ async fn loopback_call_and_read_only_preview() {
         // write. The receiver cannot make space by draining reserved permits.
         let conn = g.connection(&s.device).unwrap();
         let all_slots = conn.cli_data.try_reserve_many(256).unwrap();
+        let controls = conn.send.try_reserve_many(256).unwrap();
+        assert_eq!(conn.send.capacity(), 0);
         assert_eq!(conn.cli_data.capacity(), 0);
         Gateway::cancel_task(&cancel_app, &cancel_ctx, &cancel_fence, "task")
             .await
             .unwrap();
-        assert_eq!(json_frame(&mut node).await["type"], "cancel");
+        let stop_frame = json_frame(&mut node).await;
+        assert_eq!(stop_frame["type"], "cancel");
+        // Explicit stop can be repeated while no matching result has arrived.
+        Gateway::cancel_task(&cancel_app, &cancel_ctx, &cancel_fence, "task")
+            .await
+            .unwrap();
+        assert_eq!(json_frame(&mut node).await, stop_frame);
+        assert_eq!(conn.send.capacity(), 0);
+        drop(controls);
         conn.ping.notify_one();
         assert!(matches!(receive(&mut node).await, Wire::Ping(_)));
         let round = Uuid::new_v4();
@@ -788,6 +798,7 @@ async fn loopback_call_and_read_only_preview() {
                 .unwrap()
                 .is_empty()
         );
+        let controls = conn.send.try_reserve_many(256).unwrap();
         let (mut viewer, _) = tokio_tungstenite::connect_async(format!(
             "ws://{addr}/api/computer/stream?taskId=task"
         ))
@@ -799,6 +810,8 @@ async fn loopback_call_and_read_only_preview() {
         assert!(step.get("pointer").is_none());
         let control = json_frame(&mut node).await;
         assert_eq!(control["allowedCallIds"], json!(["op"]));
+        assert_eq!(conn.send.capacity(), 0);
+        drop(controls);
         let data = json!({"type":"computer.frame","streamId":control["streamId"],"callId":"op","seq":5,"capturedAt":120,"window":{"pid":1,"windowId":2},"width":1,"height":1,"jpeg":"/9j/wAAHCAABAAE="});
         node.send(Wire::text(data.to_string())).await.unwrap();
         assert_eq!(json_frame(&mut viewer).await["status"], "live");
@@ -1578,12 +1591,15 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
     isolated(run).await
 }
 
-fn connection(link: Link) -> (Arc<Connection>, mpsc::Receiver<Message>) {
+fn connection(link: Link) -> (Arc<Connection>, mpsc::Receiver<Outbound>) {
     let (send, rx) = mpsc::channel(1);
     (
         Arc::new(Connection {
             link,
             send,
+            call_order: Default::default(),
+            preview: watch::channel(None).0,
+            cancel: mpsc::channel(1).0,
             cli_data: mpsc::channel(256).0,
             cli_done: watch::channel(None).0,
             ping: Default::default(),
@@ -1787,7 +1803,9 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
         );
         let (_, offline) = pending_call(&store, &ctx, &f, &"c".repeat(64), "offline").await;
         let (_, other) = pending_call(&store, &ctx, &f, &"b".repeat(64), "other").await;
-        let (second, mut rx) = connection(other);
+        let (mut second, _control) = connection(other);
+        let (cancel, mut rx) = mpsc::channel(1);
+        Arc::get_mut(&mut second).unwrap().cancel = cancel;
         gateway
             .links
             .lock()
@@ -1819,6 +1837,116 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
                 .iter()
                 .any(|review| review.call == "offline" && review.device == offline.device)
         );
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect() {
+    async fn run(db: Database) {
+        use core_store::{ReadTx, domains::devices::operation_key};
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let pair = tx
+            .pair_device(&owner(), "test", None, "linux", None, &[])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let app = device_app(&store, &ctx, &pair.device_id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(http::serve(
+            listener,
+            http::router(&[ROUTES], app.clone()),
+            stop.clone(),
+        ));
+        let connect = async || {
+            let mut request = format!("ws://{addr}/dcp/v1/connect")
+                .into_client_request()
+                .unwrap();
+            request.headers_mut().insert(
+                "authorization",
+                format!("Bearer {}", pair.token).parse().unwrap(),
+            );
+            let (mut node, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            node.send(Wire::text(hello().to_string())).await.unwrap();
+            assert_eq!(json_frame(&mut node).await["type"], "bound");
+            node
+        };
+        let mut node = connect().await;
+        let work = {
+            let (app, ctx, f, id) = (app.clone(), ctx.clone(), f.clone(), pair.device_id.clone());
+            tokio::spawn(
+                async move { Gateway::execute(&app, &ctx, &f, "stalled", &id, &call()).await },
+            )
+        };
+        let cmd = json_frame(&mut node).await;
+        assert_eq!(cmd["type"], "call");
+        let g = app.service::<Gateway>().unwrap();
+        let c = g.connection(&pair.device_id).unwrap();
+        // Reserved permits cannot be drained by the real socket writer.
+        let slots = c.cancel.try_reserve_many(c.cancel.max_capacity()).unwrap();
+        let key = operation_key("device.cancel", "stalled", &pair.device_id).unwrap();
+        let check = async {
+            assert!(work.await.unwrap().is_err());
+            // The writer lock is free while the sender waits for capacity.
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            assert_eq!(
+                tx.effect_state(&key).await.unwrap(),
+                Some(EffectState::Sending)
+            );
+            assert!(!c.stop.is_cancelled());
+            tx.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(Gateway::cancel_task(&app, &ctx, &f, "task"), check);
+        result.unwrap();
+        assert!(c.stop.is_cancelled());
+        assert!(matches!(receive(&mut node).await, Wire::Close(_)));
+        drop(slots);
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.effect_state(&key).await.unwrap(),
+            Some(EffectState::Unknown)
+        );
+        assert_eq!(
+            read.device_effect(&pair.device_id, "stalled")
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+        drop(read);
+        // No app.tasks row in this fixture. Reconnect must use the durable
+        // cancellation, even after the task has moved to review.
+        let mut reconnected = connect().await;
+        let cancel = json!({"type":"cancel","callId":"stalled","argumentHash":cmd["argumentHash"]});
+        assert_eq!(json_frame(&mut reconnected).await, cancel);
+        assert_eq!(json_frame(&mut reconnected).await["type"], "reconcile");
+        Gateway::cancel_task(&app, &ctx, &f, "task").await.unwrap();
+        assert_eq!(json_frame(&mut reconnected).await, cancel);
+        let result = json!({"type":"result","callId":"stalled","argumentHash":cmd["argumentHash"],"resultHash":hash("{}"),"result":{}});
+        reconnected
+            .send(Wire::text(result.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(json_frame(&mut reconnected).await["type"], "ack");
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Sent)
+        );
+        drop(reconnected);
+        stop.cancel();
+        server.await.unwrap().unwrap();
     }
     isolated(run).await
 }
@@ -1863,12 +1991,9 @@ async fn interrupted_cancel_delivery_retires_only_the_orphan_intent() {
             tx.effect_state(&fresh).await.unwrap(),
             Some(EffectState::Ready)
         );
-        assert!(
-            tx.cancel_device_task("task", &fixture)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let retry = tx.cancel_device_task("task", &fixture).await.unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].3.as_str(), key.as_str());
         tx.commit().await.unwrap();
         let mut read = store.read(&ctx).await.unwrap();
         assert_eq!(

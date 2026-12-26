@@ -370,14 +370,41 @@ impl PgWrite {
         let rows=sqlx::query_as::<_,(String,String,String,Option<String>)>("SELECT c.id,p.argument_hash,coalesce(t.status,'unknown'),p.operation FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
  LEFT JOIN app.tasks t ON t.wid=c.wid AND t.id=p.task_id WHERE c.wid=$1 AND c.device_id=$2 AND p.device_id=c.device_id AND c.status='unknown' ORDER BY c.created_at,c.id")
  .bind(w).bind(&link.device).fetch_all(self.connection()).await.map_err(db_error)?;
+        // The task may already be in review or retired. A committed stop
+        // still applies to this exact unresolved call. Look up the outbox
+        // primary keys together, even if the original socket is gone.
+        let keys = rows
+            .iter()
+            .map(|(id, ..)| {
+                operation_key("device.cancel", id, &link.device).map(|key| key.as_str().to_owned())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let cancelled = sqlx::query_scalar::<_, String>(
+            "SELECT effect_key FROM app.outbox
+             WHERE wid=$1 AND kind='device.cancel' AND effect_key=ANY($2)",
+        )
+        .bind(w)
+        .bind(&keys)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
         Ok(rows
             .into_iter()
-            .map(|(id, argument_hash, task_status, operation)| Outstanding {
-                id,
-                argument_hash,
-                task_status,
-                operation,
-            })
+            .zip(keys)
+            .map(
+                |((id, argument_hash, task_status, operation), key)| Outstanding {
+                    id,
+                    argument_hash,
+                    task_status: if task_status != "cancelled" && cancelled.contains(&key) {
+                        "cancelling".into()
+                    } else {
+                        task_status
+                    },
+                    operation,
+                },
+            )
             .collect())
     }
     pub async fn accept_device_result(
@@ -589,12 +616,59 @@ impl PgWrite {
                 .await
                 .map_err(db_error)?;
             let key = operation_key("device.cancel", &id, &device)?;
-            if self.effect_state(&key).await?.is_none() {
-                self.device_intent("device.cancel", &id, &device).await?;
-                out.push((device, id, digest, key))
+            match self.effect_state(&key).await? {
+                None => {
+                    self.device_intent("device.cancel", &id, &device).await?;
+                }
+                Some(EffectState::Sent) => continue,
+                // A stop is idempotent. Reuse the intent, never replay the call.
+                Some(_) => {}
             }
+            out.push((device, id, digest, key));
         }
         Ok(out)
+    }
+    /// Recheck after the intent commit. A receipt or owner removal may
+    /// have closed this call before the caller found its live connection.
+    pub async fn begin_device_cancel(
+        &mut self,
+        link: &Link,
+        id: &str,
+        digest: &str,
+    ) -> Result<bool> {
+        self.lock_workflow().await?;
+        self.guard_connection(link).await?;
+        let w = self.context().wid();
+        let active=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.device_calls c
+            JOIN app.device_dispatch p USING(wid,id)
+            WHERE c.wid=$1 AND c.id=$2 AND c.device_id=$3 AND p.device_id=c.device_id AND p.argument_hash=$4
+             AND c.received_at IS NULL AND c.status IN ('unknown','running','delivered'))")
+             .bind(w).bind(id).bind(&link.device).bind(digest).fetch_one(self.connection()).await.map_err(db_error)?;
+        let key = operation_key("device.cancel", id, &link.device)?;
+        if !active {
+            self.drop_unsent_cancel(&key).await?;
+            return Ok(false);
+        }
+        match self.effect_state(&key).await? {
+            Some(EffectState::Ready) => {
+                let attempt = self.device_claim(&key).await?;
+                self.sending(&attempt).await?;
+            }
+            // The original attempt remains the only one settled by a receipt.
+            // Offline stops can also have a retired, never-claimed queue row.
+            Some(
+                EffectState::Sending
+                | EffectState::Unknown
+                | EffectState::Cancelled
+                | EffectState::Failed,
+            ) => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+    pub async fn interrupt_device_cancel(&mut self, device: &str, id: &str) -> Result<()> {
+        self.lock_workflow().await?;
+        self.device_outcome("device.cancel", device, id, None).await
     }
     pub async fn sweep_devices(
         &mut self,
