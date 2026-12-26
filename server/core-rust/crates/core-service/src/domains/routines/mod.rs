@@ -70,6 +70,23 @@ async fn change(
     tx.commit().await?;
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
+/// The supervisor listens for notifications while a due job runs. Hold
+/// its earliest retry outside the transaction so a burst of notifications
+/// cannot bypass backoff. Cancellation drops only this wait, never a write.
+pub(crate) async fn next_batch(
+    batch: core_store::domains::routines::WorkflowBatch,
+    normal: Duration,
+) -> Option<tokio::time::Instant> {
+    use core_store::domains::routines::WorkflowBatch;
+    let now = tokio::time::Instant::now();
+    Some(match batch {
+        WorkflowBatch::Complete => now + normal,
+        WorkflowBatch::Deferred(delay) => {
+            tokio::time::sleep_until(now + delay.min(Duration::from_secs(2))).await;
+            now + delay
+        }
+    })
+}
 pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: DUE,
     owner: jobs::Owner::Workspace,
@@ -80,10 +97,8 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             let svc = run.state.service::<Services>()?;
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
             let delay = tx.tick_routines(&*svc.runtime).await?;
-            tx.commit_workflow_batch(&run.stop).await?;
-            Ok(Some(
-                tokio::time::Instant::now() + Duration::from_millis(delay),
-            ))
+            let batch = tx.commit_workflow_batch(DUE).await?;
+            Ok(next_batch(batch, Duration::from_millis(delay)).await)
         })
     },
 }];

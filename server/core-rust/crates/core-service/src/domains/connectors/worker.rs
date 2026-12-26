@@ -11,15 +11,12 @@ pub const JOBS: &[jobs::Job] = &[
             Box::pin(async move {
                 let port = run.state.service::<Connectors>()?;
                 let key = run.state.service::<VaultKey>()?;
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                let more = tx.connector_tick(&port.services(&key)).await?;
-                let delay = if more {
-                    1
-                } else {
-                    tx.next_connector_tick().await?
-                };
-                tx.commit_workflow_batch(&run.stop).await?;
-                Ok(Some(Instant::now() + Duration::from_millis(delay)))
+                let (batch, delay) = run
+                    .state
+                    .store()?
+                    .connector_tick(&run.context, &run.fence, &port.services(&key), &run.stop)
+                    .await?;
+                Ok(crate::domains::routines::next_batch(batch, Duration::from_millis(delay)).await)
             })
         },
     },

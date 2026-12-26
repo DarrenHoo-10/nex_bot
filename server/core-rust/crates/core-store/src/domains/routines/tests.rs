@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::routines::WorkflowBatch;
 use crate::{
     Store, WriteTx,
     postgres::fixture::{Database, call, isolated},
@@ -407,15 +408,16 @@ async fn busy_dispatch_rolls_back_only_that_item_and_backs_off_after_commit() {
         db.seed(&store, &ctx, &f, SEED).await;
         db.seed(&store,&ctx,&f,"INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
             SELECT app.current_wid(),id,id,CASE WHEN id='b' THEN 'busy' ELSE 'ok' END,'x','interval',60000,'UTC',1,10,1,1,'monitor' FROM app.bots WHERE id IN ('b','c');").await;
-        for _ in 0..3 {
+        for ms in [250, 500, 1000] {
             let mut tx = store.write(&ctx, &f).await.expect("write");
             tx.routines_lock().await.expect("lock");
             tx.routine_tick_at(&Adapter, 11).await.expect("tick");
-            assert!(matches!(
-                tx.commit_workflow_batch(&tokio_util::sync::CancellationToken::new())
-                    .await,
-                Err(CoreError::Busy)
-            ));
+            assert_eq!(
+                tx.commit_workflow_batch(DUE).await,
+                Ok(WorkflowBatch::Deferred(std::time::Duration::from_millis(
+                    ms
+                )))
+            );
         }
         let mut tx = store.read(&ctx).await.expect("snapshot");
         let states:Vec<(String,i64)>=sqlx::query_as("SELECT o.status,r.enabled FROM app.routine_occurrences o JOIN app.agent_routines r ON (r.wid,r.id)=(o.wid,o.routine_id) ORDER BY r.id")
@@ -434,7 +436,6 @@ async fn busy_dispatch_rolls_back_only_that_item_and_backs_off_after_commit() {
 async fn twelve_locked_plans_yield_to_foreground_and_resume_past_the_locks() {
     async fn scenario(db: Database) {
         use std::time::{Duration, Instant};
-        use tokio_util::sync::CancellationToken;
         let ctx = context(db.wid).await;
         let store = db.store().await;
         let f = ctx.claim(&store, &call()).await.expect("claim");
@@ -448,16 +449,15 @@ async fn twelve_locked_plans_yield_to_foreground_and_resume_past_the_locks() {
         let locks=sqlx::query("SELECT id FROM app.agent_routines WHERE wid=$1 AND next_due_at BETWEEN 2 AND 13 FOR UPDATE")
             .bind(db.wid).fetch_all(&mut *holder).await.expect("lock plans");
         assert_eq!(locks.len(), 12);
-        let stop = CancellationToken::new();
         let mut batch = store.write(&ctx, &f).await.expect("background");
         batch.routines_lock().await.expect("workflow");
         let worker = async {
             batch.routine_tick_at(&Adapter, 15).await.expect("tick");
             assert!(batch.batch_full());
-            assert_eq!(
-                batch.commit_workflow_batch(&stop).await,
-                Err(CoreError::Busy)
-            );
+            assert!(matches!(
+                batch.commit_workflow_batch(DUE).await,
+                Ok(WorkflowBatch::Deferred(_))
+            ));
         };
         let foreground = async {
             let mut writer = store.write(&ctx, &f).await.expect("foreground");
@@ -489,7 +489,10 @@ async fn twelve_locked_plans_yield_to_foreground_and_resume_past_the_locks() {
             .fetch_one(tx.connection())
             .await
             .expect("tail");
-            assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+            assert!(matches!(
+                tx.commit_workflow_batch(DUE).await,
+                Ok(WorkflowBatch::Deferred(_))
+            ));
             if reached {
                 break;
             }
@@ -508,7 +511,7 @@ async fn twelve_locked_plans_yield_to_foreground_and_resume_past_the_locks() {
         let mut tx = store.write(&ctx, &f).await.expect("wrap");
         tx.routines_lock().await.expect("lock");
         tx.routine_tick_at(&Adapter, 15).await.expect("retry");
-        tx.commit_workflow_batch(&stop).await.expect("commit retry");
+        tx.commit_workflow_batch(DUE).await.expect("commit retry");
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.routine_occurrences WHERE wid=$1 AND attempt=1 AND status='running'")
             .bind(db.wid).fetch_one(&db.admin).await.expect("settled");
         assert_eq!(count, 14);

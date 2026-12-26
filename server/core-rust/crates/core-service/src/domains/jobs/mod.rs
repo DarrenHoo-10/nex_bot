@@ -125,11 +125,9 @@ pub const JOBS: &[jobs::Job] = &[
                 let key = run.state.service::<VaultKey>()?;
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 let more = tx.recover_jobs(&*svc.runtime, &key).await?;
-                tx.commit_workflow_batch(&run.stop).await?;
-                Ok(Some(
-                    tokio::time::Instant::now()
-                        + Duration::from_millis(if more { 1 } else { 60000 }),
-                ))
+                let batch = tx.commit_workflow_batch(RECOVER).await?;
+                let delay = Duration::from_millis(if more { 1 } else { 60000 });
+                Ok(crate::domains::routines::next_batch(batch, delay).await)
             })
         },
     },
@@ -143,11 +141,9 @@ pub const JOBS: &[jobs::Job] = &[
                 let svc = run.state.service::<Services>()?;
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 let more = tx.sweep_jobs(&*svc.runtime).await?;
-                tx.commit_workflow_batch(&run.stop).await?;
-                Ok(Some(
-                    tokio::time::Instant::now()
-                        + Duration::from_millis(if more { 1 } else { 3600000 }),
-                ))
+                let batch = tx.commit_workflow_batch("jobs.archive").await?;
+                let delay = Duration::from_millis(if more { 1 } else { 3600000 });
+                Ok(crate::domains::routines::next_batch(batch, delay).await)
             })
         },
     },
