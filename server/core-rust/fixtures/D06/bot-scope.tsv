@@ -1,0 +1,60 @@
+agent_approval_rules	清理	D09	清理规则、偏好，终止相关审批。
+agent_approval_settings	清理	D09	清理规则、偏好，终止相关审批。
+agent_input_receipts	保留	D07	保留幂等凭据，屏蔽已删目标的内容。
+agent_jobs	清理	D12	清除私有任务、拆分和归档数据。
+agent_journal	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+agent_model_settings	清理	D06/15	按 Bot 清除选择，保留共用连接及密钥。
+agent_roles	清理	D06	删除专属行，重置记忆时转交新 Bot。头像仅在最后引用消失后清。
+agent_routines	清理	D11	停用并软删除，停止未执行的 occurrence。
+agent_task_links	清理	D08	停止运行时，清理检查点、召回及会话关联。
+agent_topic_edits	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+agent_topic_inputs	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+agent_topics	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+archive_upload	清理	D14	撤回私有文件和标注，共享引用由 D14 复核，附件对象删除仅用 D14。
+assistant_conversations	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+assistant_usage	保留	D15	保留去重与计量，不带原文。
+attachment_revision	保留	D14	纯修订号，不代表可读权限。
+bot_appearance	清理	D06	删除专属行，重置记忆时转交新 Bot。头像仅在最后引用消失后清。
+bot_lifecycle_operations	保留	D06	操作重放、进度和历史修订，不能用作新授权。
+bot_lifecycle_revisions	保留	D06	操作重放、进度和历史修订，不能用作新授权。
+bot_policies	清理	D06	删除专属行，重置记忆时转交新 Bot。头像仅在最后引用消失后清。
+bot_previews	清理	D06	消费或限时过期，旧 boot 票据立即失效。
+bot_projects	清理	D06	删除专属行，重置记忆时转交新 Bot。头像仅在最后引用消失后清。
+bot_public_profiles	清理	D06	删除专属行，重置记忆时转交新 Bot。头像仅在最后引用消失后清。
+bot_skills	清理	D06	删除专属行，重置记忆时转交新 Bot。头像仅在最后引用消失后清。
+chat_attachments	清理	D14	撤回私有文件和标注，共享引用由 D14 复核，附件对象删除仅用 D14。
+chat_inbox	不适用	D07	只读视图，随基础表清除。
+chat_visible	不适用	D07	只读视图，随基础表清除。
+context_checkpoints	清理	D08	停止运行时，清理检查点、召回及会话关联。
+conversation_handovers	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+conversation_inputs	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+conversation_note_counters	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+conversation_note_item_history	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+conversation_note_items	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+conversations	清理	D07	清除指针，停用会话，保留必需的外键锚点。
+device_calls	保留	D04	结清或核对副作用，保留审计，禁止重放。
+device_grants	清理	D04	撤销 Bot 授权，不删除设备。
+external_bot_delegations	清理	D22	撤销令牌、停止唤醒，清除游标、配对与委托占位。
+external_bot_group_cursors	清理	D22	撤销令牌、停止唤醒，清除游标、配对与委托占位。
+external_bots	清理	D22	撤销令牌、停止唤醒，清除游标、配对与委托占位。
+external_holds	清理	D22	撤销令牌、停止唤醒，清除游标、配对与委托占位。
+external_wakes	保留	D22	停止重试，仅保留结果和防重证据。
+file_annotations	清理	D14	撤回私有文件和标注，共享引用由 D14 复核，附件对象删除仅用 D14。
+group_conversations	清理	D13	转交主持、停派、解绑，保留共用群及其他成员数据。
+group_deliveries	保留	D13	停止投递、清空内容，仅保留防重放证据。
+group_dispatch_waits	清理	D13	转交主持、停派、解绑，保留共用群及其他成员数据。
+group_members	清理	D13	转交主持、停派、解绑，保留共用群及其他成员数据。
+inbox	清理	D07	清除指针，停用会话，保留必需的外键锚点。
+input_receipt	保留	D07	保留幂等凭据，屏蔽已删目标的内容。
+job_archive_batches	清理	D12	清除私有任务、拆分和归档数据。
+job_splits	清理	D12	清除私有任务、拆分和归档数据。
+message	清理	D07	停止排队，清除独占内容与索引，不删除其他参与者的消息。
+message_deletion_jobs	清理	D07	结清删除任务，不得因取消遗留待删内容。
+personal_connector_monitors	清理	D17	停监控并解除该助手关联。
+runtime_input_deliveries	清理	D08	停止运行时，清理检查点、召回及会话关联。
+runtime_sessions	清理	D08	停止运行时，清理检查点、召回及会话关联。
+task_runs	保留	D08	终止或核对后保留必需审计和去重标识，清除敏感正文。
+tasks	保留	D08	终止或核对后保留必需审计和去重标识，清除敏感正文。
+todo_lifecycle_revisions	保留	D10	纯生命周期修订。
+todos	清理	D10	解绑该 Bot，保留用户待办。
+tool_calls	保留	D08	终止或核对后保留必需审计和去重标识，清除敏感正文。

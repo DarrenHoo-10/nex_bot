@@ -4,6 +4,7 @@ use crate::http::{
 };
 use axum::{
     extract::State,
+    http::Method,
     response::{IntoResponse, Response},
     routing::{MethodFilter, get, on, post},
 };
@@ -13,7 +14,11 @@ use core_domain::{
     domains::bots::*,
     legacy_crypto::WorkspaceCipher,
 };
-use core_store::{Store, WriteTx, domains::bots::SWEEP, postgres::PgWrite};
+use core_store::{
+    Store, WriteTx,
+    domains::bots::{Cleaners, SWEEP},
+    postgres::{PgRead, PgWrite},
+};
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -23,16 +28,15 @@ use uuid::Uuid;
 pub struct Bots {
     pub cipher: Arc<WorkspaceCipher>,
     pub links: Arc<dyn Links<PgWrite>>,
+    pub reads: Arc<dyn ReadLinks<PgRead>>,
     pub objects: Arc<dyn Objects>,
+    pub cleaners: Cleaners,
 }
 
 const MUTATION: MethodFilter = MethodFilter::POST
     .or(MethodFilter::PUT)
     .or(MethodFilter::PATCH)
-    .or(MethodFilter::DELETE)
-    .or(MethodFilter::OPTIONS)
-    .or(MethodFilter::TRACE)
-    .or(MethodFilter::CONNECT);
+    .or(MethodFilter::DELETE);
 pub const ROUTES: &[Route] = &[
     Route::new("/api/agents/skills", Timeout::Normal, || get(skill_list)),
     Route::new("/api/bots/avatars/{id}", Timeout::Normal, || {
@@ -44,38 +48,52 @@ pub const ROUTES: &[Route] = &[
         || get(operation),
     ),
     Route::new("/api/bots", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| command(s, c, f, i, Action::Create))
+        on(MUTATION, |s, c, f, method, i| {
+            command(s, c, f, method, i, Action::Create)
+        })
     }),
     Route::new("/api/bots/update", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| command(s, c, f, i, Action::Profile))
+        on(MUTATION, |s, c, f, method, i| {
+            command(s, c, f, method, i, Action::Profile)
+        })
     }),
     Route::new("/api/bots/appearance", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| {
-            command(s, c, f, i, Action::Appearance)
+        on(MUTATION, |s, c, f, method, i| {
+            command(s, c, f, method, i, Action::Appearance)
         })
     }),
     Route::new("/api/bots/approval-mode", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| command(s, c, f, i, Action::Approval))
+        on(MUTATION, |s, c, f, method, i| {
+            command(s, c, f, method, i, Action::Approval)
+        })
     }),
     Route::new("/api/bots/model", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| command(s, c, f, i, Action::Model))
+        on(MUTATION, |s, c, f, method, i| {
+            command(s, c, f, method, i, Action::Model)
+        })
     }),
     Route::new("/api/bots/policy", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| command(s, c, f, i, Action::Policy))
+        on(MUTATION, |s, c, f, method, i| {
+            command(s, c, f, method, i, Action::Policy)
+        })
     }),
     Route::new("/api/bots/archive", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| command(s, c, f, i, Action::Archive))
+        on(MUTATION, |s, c, f, method, i| {
+            command(s, c, f, method, i, Action::Archive)
+        })
     }),
     Route::new("/api/bots/avatars", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| command(s, c, f, i, Action::Upload))
+        on(MUTATION, |s, c, f, method, i| {
+            command(s, c, f, method, i, Action::Upload)
+        })
     })
     .body_limit(15_000_000)
     .errors(http::errors::image_upload),
     Route::new("/api/bots/lifecycle/preview", Timeout::Normal, || {
-        post(|s, c, f, i| command(s, c, f, i, Action::Preview))
+        post(|s, c, f, method, i| command(s, c, f, method, i, Action::Preview))
     }),
     Route::new("/api/bots/lifecycle/execute", Timeout::Normal, || {
-        post(|s, c, f, i| command(s, c, f, i, Action::Execute))
+        post(|s, c, f, method, i| command(s, c, f, method, i, Action::Execute))
     }),
     Route::new("/api/bots/lifecycle/recheck", Timeout::Normal, || {
         post(recheck)
@@ -91,22 +109,37 @@ fn ok(body: Value) -> Response {
     legacy(LegacyResponse { status: 200, body })
 }
 
+async fn authorized_read(
+    state: &AppState,
+    ctx: &WorkspaceContext,
+    method: &Method,
+    action: Action,
+    id: Option<&str>,
+) -> Result<PgRead> {
+    user(ctx)?;
+    let mut tx = state.store()?.read(ctx).await?;
+    let service = state.service::<Bots>()?;
+    let access = service.reads.authorize_read(&mut tx, action, id).await?;
+    access.check(action, method.as_str(), id)?;
+    Ok(tx)
+}
+
 async fn skill_list(
+    State(state): State<AppState>,
+    method: Method,
     Required(ctx): Required<WorkspaceContext>,
 ) -> std::result::Result<Response, ApiError> {
-    user(&ctx)?;
+    authorized_read(&state, &ctx, &method, Action::Skills, None).await?;
     Ok(ok(skills::builtins()))
 }
 async fn avatar_get(
+    method: Method,
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     LegacyPath(id): LegacyPath<String>,
 ) -> std::result::Result<Response, ApiError> {
-    user(&ctx)?;
     let service = state.service::<Bots>()?;
-    let (mime, bytes) = state
-        .store()?
-        .read(&ctx)
+    let (mime, bytes) = authorized_read(&state, &ctx, &method, Action::Avatar, Some(&id))
         .await?
         .avatar_bytes(&service.cipher, &id)
         .await?;
@@ -122,18 +155,17 @@ async fn avatar_get(
         .into_response())
 }
 async fn operation(
+    method: Method,
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     LegacyPath(id): LegacyPath<String>,
 ) -> std::result::Result<Response, ApiError> {
-    if user(&ctx)? != "local-owner" {
-        return Err(error(403, "无权管理助手").into());
-    }
-    let op = state
-        .store()?
-        .read(&ctx)
+    let op = authorized_read(&state, &ctx, &method, Action::Status, Some(&id))
         .await?
-        .bot_operation(text(&json!(id), 100)?)
+        .bot_operation(
+            text(&json!(id), 100)?,
+            state.service::<Bots>()?.reads.as_ref(),
+        )
         .await?;
     Ok(ok(json!(op)))
 }
@@ -153,14 +185,10 @@ async fn recheck(
         .transpose()?;
     let bots = state.service::<Bots>()?;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
-    if !bots
-        .links
+    bots.links
         .authorize(&mut tx, Action::Status, None)
         .await?
-        .owner
-    {
-        return Err(CoreError::Forbidden.into());
-    }
+        .check(Action::Status, "POST", None)?;
     let scheduled = tx.recheck_bot_objects(id).await?;
     tx.commit().await?;
     Ok(ok(json!({"scheduled":scheduled})))
@@ -170,6 +198,7 @@ async fn command(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     Required(fence): Required<WriteFence>,
+    method: Method,
     input: LegacyJson<Value>,
     action: Action,
 ) -> std::result::Result<Response, ApiError> {
@@ -192,9 +221,7 @@ async fn command(
         tx.lock_workflow().await?;
     }
     let access = hooks.authorize(&mut tx, action, target).await?;
-    if action.owner_only() && !access.owner {
-        return Err(error(403, "无权管理助手").into());
-    }
+    access.check(action, method.as_str(), target)?;
     let reply = match action {
         Action::Create => ok(json!({"id":tx.create_bot(hooks,data,false).await?})),
         Action::Profile
@@ -208,7 +235,7 @@ async fn command(
         Action::Preview => {
             let id = text(&data["botId"], 100)?;
             let kind = data["action"].as_str().unwrap_or_default();
-            ok(json!(tx.preview_bot(hooks, &access, kind, id, None).await?))
+            ok(json!(tx.preview_bot(hooks, &access, kind, id).await?))
         }
         Action::Execute => {
             let request = text(&data["requestId"], 100)?;
@@ -221,25 +248,17 @@ async fn command(
         }
         Action::Archive => {
             let id = text(&data["id"], 100)?;
-            // Older clients send only id/version. Even that route snapshots
-            // and rechecks the revision in separate fenced transactions.
-            let ticket = if let Some(preview) = data.get("previewId") {
-                text(preview, 100)?.to_owned()
-            } else {
-                let preview = tx
-                    .preview_bot(hooks, &access, "archive", id, Some(data))
+            if let Some(ticket) = data.get("previewId") {
+                let request = match data.get("requestId") {
+                    Some(v) => text(v, 100)?.to_owned(),
+                    None => Uuid::new_v4().to_string(),
+                };
+                tx.execute_bot(hooks, &request, text(ticket, 100)?, Some(id))
                     .await?;
-                tx.commit().await?;
-                tx = store.write(&ctx, &fence).await?;
-                tx.lock_workflow().await?;
-                hooks.authorize(&mut tx, action, Some(id)).await?;
-                preview.preview_id
-            };
-            let request = match data.get("requestId") {
-                Some(v) => text(v, 100)?.to_owned(),
-                None => Uuid::new_v4().to_string(),
-            };
-            tx.execute_bot(hooks, &request, &ticket, Some(id)).await?;
+            } else {
+                tx.archive_bot(hooks, id, data, &Uuid::new_v4().to_string())
+                    .await?;
+            }
             ok(json!({"ok":true}))
         }
         _ => return Err(CoreError::Invalid.into()),
@@ -262,6 +281,13 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
     let mut tx = write().await?;
     if matches!(run.phase, jobs::Phase::Recover) {
         tx.bootstrap_bots(bots.links.as_ref()).await?;
+        while tx.discard_old_bot_previews().await? {
+            tx.commit().await?;
+            if run.stop.is_cancelled() {
+                return Ok(None);
+            }
+            tx = write().await?;
+        }
     }
     let mut more = tx.recover_bot_objects().await?;
     tx.commit().await?;
@@ -277,7 +303,7 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             break;
         };
         more |= step == 15;
-        if let Err(error) = tx.clean_bot(bots.links.as_ref(), &work).await {
+        if let Err(error) = tx.clean_bot(&bots.cleaners, &work).await {
             if error == CoreError::StaleFence {
                 return Err(error);
             }
@@ -318,8 +344,14 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
         }
         more = true;
     }
-    let mut tx = write().await?;
-    if let Some(attempt) = tx.claim_bot_object().await? {
+    for _ in 0..16 {
+        if run.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let mut tx = write().await?;
+        let Some(attempt) = tx.claim_bot_object().await? else {
+            break;
+        };
         let token = attempt.payload_ref.clone();
         // No committed claim or reservation if the last reference check fails.
         let claim = match tx.start_bot_object(bots.links.as_ref(), attempt).await {
@@ -331,7 +363,8 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
                 retry.defer_bot_check(&token).await?;
                 retry.commit().await?;
                 eprintln!("WARN: bots.lifecycle deferred object reference check");
-                return Ok(Some(Instant::now() + Duration::from_millis(5)));
+                more = true;
+                continue;
             }
         };
         tx.commit().await?;

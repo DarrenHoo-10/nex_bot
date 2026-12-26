@@ -102,7 +102,7 @@ async fn setup(db: &Database) -> (PgStore, WorkspaceContext, WriteFence) {
     let fence = ctx.claim(&store, &call()).await.unwrap();
     db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
      INSERT INTO app.users VALUES(app.current_wid(),'fixture','active'),(app.current_wid(),'another','active');
-     INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','fixture','active'),(app.current_wid(),'foreign','another','active')").await;
+     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','fixture','active'),(app.current_wid(),'foreign','personal','another','active')").await;
     (store, ctx, fence)
 }
 fn submission<'a>(key: &'a str, content: &'a str, topic: Option<&str>) -> Submission<'a> {

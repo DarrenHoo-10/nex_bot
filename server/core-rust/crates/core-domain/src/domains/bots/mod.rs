@@ -25,9 +25,6 @@ pub enum Action {
     Status,
 }
 impl Action {
-    pub fn owner_only(self) -> bool {
-        matches!(self, Self::Preview | Self::Execute | Self::Status)
-    }
     pub fn local_only(self) -> bool {
         matches!(self, Self::Policy | Self::Model | Self::Approval)
     }
@@ -86,6 +83,29 @@ pub fn editor_version(data: &Value) -> Option<i64> {
 pub struct Access {
     pub owner: bool,
     pub platform: Option<String>,
+    /// None for a regular session. Delegations must carry the verified D21
+    /// binding, including Some("") for a finance session with no active bot.
+    pub finance_bot: Option<String>,
+}
+impl Access {
+    pub fn check(&self, action: Action, method: &str, target: Option<&str>) -> Result<()> {
+        // D21 allowed() admits just these two exact method/path pairs in D06.
+        if let Some(bot) = &self.finance_bot {
+            if bot.is_empty() {
+                return Err(error(403, "此账号尚未连接金融助手"));
+            }
+            if (action == Action::Skills && method == "GET" && self.owner)
+                || (action == Action::Model && method == "POST" && target == Some(bot.as_str()))
+            {
+                return Ok(());
+            }
+            return Err(error(403, "此委托只可访问本人的金融助手"));
+        }
+        if !self.owner {
+            return Err(error(403, "无权管理助手"));
+        }
+        Ok(())
+    }
 }
 /// Counts contributed by other domains, read inside the locked transaction.
 /// revision also covers tables installed after D06, e.g. attachment revisions.
@@ -134,7 +154,7 @@ impl Impact {
         out
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     References,
     Versions,
@@ -159,6 +179,19 @@ impl Phase {
             "sessions" => Ok(Self::Sessions),
             "finish" => Ok(Self::Finish),
             _ => Err(CoreError::Internal),
+        }
+    }
+    pub fn owners(self) -> &'static [CleanupOwner] {
+        use CleanupOwner::*;
+        match self {
+            Self::References | Self::Versions => &[D27],
+            Self::Attachments => &[D14],
+            Self::Messages => &[D07],
+            Self::Tasks => &[D09, D10, D11, D16, D08],
+            Self::Memories => &[D26, D27],
+            Self::Archives => &[D12, D13],
+            Self::Sessions => &[D23, D24, D25],
+            Self::Finish => &[D03, D04, D17, D19, D20, D21, D22],
         }
     }
     pub fn limit(self) -> usize {
@@ -195,7 +228,50 @@ pub struct Cleanup<'a> {
 /// including destructive pages that remove the first N items each time.
 pub struct Page {
     pub next: Option<String>,
-    pub objects: Vec<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CleanupOwner {
+    D03,
+    D04,
+    D07,
+    D08,
+    D09,
+    D10,
+    D11,
+    D12,
+    D13,
+    D14,
+    D16,
+    D17,
+    D19,
+    D20,
+    D21,
+    D22,
+    D23,
+    D24,
+    D25,
+    D26,
+    D27,
+}
+pub trait Cleaner<W>: Send + Sync {
+    fn clean<'a>(&'a self, tx: &'a mut W, page: Cleanup<'a>) -> Pending<'a, Page>;
+    /// Check indirect references, external intents and reverse indexes.
+    fn verify<'a>(&'a self, tx: &'a mut W, operation: &'a str, bot: &'a str) -> Pending<'a, bool>;
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentState {
+    Complete,
+    Pending,
+    NeedsRetry,
+}
+pub trait AttachmentStatus<T>: Send + Sync {
+    /// D14 supplies this query for both read and write transactions.
+    fn attachment_status<'a>(
+        &'a self,
+        tx: &'a mut T,
+        operation: &'a str,
+        bot: &'a str,
+    ) -> Pending<'a, AttachmentState>;
 }
 pub enum Update<'a> {
     Bootstrap,
@@ -219,7 +295,18 @@ pub enum Update<'a> {
 }
 /// Required adapters. All writes and intents must use tx. Never await external
 /// I/O in these callbacks. An incomplete cleanup must return an error.
-pub trait Links<W>: Send + Sync {
+pub trait ReadLinks<R>: AttachmentStatus<R> {
+    fn authorize_read<'a>(
+        &'a self,
+        tx: &'a mut R,
+        action: Action,
+        id: Option<&'a str>,
+    ) -> Pending<'a, Access>;
+}
+pub trait Links<W>: AttachmentStatus<W> {
+    /// This local hook must sync the shared protection journal before
+    /// returning. It cannot commit the PgWrite or call a network peer.
+    fn protect(&self, cut: Cut, event: Retirement) -> Pending<'_, ()>;
     fn authorize<'a>(
         &'a self,
         tx: &'a mut W,
@@ -229,7 +316,6 @@ pub trait Links<W>: Send + Sync {
     fn update<'a>(&'a self, tx: &'a mut W, bot: &'a str, change: Update<'a>) -> Pending<'a, ()>;
     fn approval_version<'a>(&'a self, tx: &'a mut W, bot: &'a str) -> Pending<'a, i64>;
     fn inspect<'a>(&'a self, tx: &'a mut W, bot: &'a str) -> Pending<'a, Impact>;
-    fn clean<'a>(&'a self, tx: &'a mut W, page: Cleanup<'a>) -> Pending<'a, Page>;
     /// Check all D14/D02 references while D06 holds the object lock. D06 owns
     /// the only durable reservation. Writers must call guard_bot_object_reference
     /// in the transaction that publishes a reference.
@@ -278,6 +364,24 @@ pub fn policy(data: &Value) -> Result<Value> {
         .filter(|s| seen.insert(s.as_str()))
         .collect();
     Ok(json!({"tools":tools}))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retirement {
+    pub operation: String,
+    pub bot: String,
+    pub action: String,
+    pub version: i64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub wid: uuid::Uuid,
+    pub cut_id: uuid::Uuid,
+    pub epoch: u64,
+}
+pub struct ReturnLedger {
+    pub cut: Cut,
+    pub records: Vec<Retirement>,
 }
 
 #[cfg(test)]

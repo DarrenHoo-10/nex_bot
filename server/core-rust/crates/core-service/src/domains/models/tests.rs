@@ -408,12 +408,16 @@ async fn recovery_pages_old_usage_and_never_replays_an_uncertain_send() {
               FROM unnest(ARRAY['claimed','sending']) s;").await;
         sqlx::query("ANALYZE app.assistant_usage").execute(&db.admin).await.unwrap();
         let plan: Vec<String> = sqlx::query_scalar("EXPLAIN SELECT id FROM app.assistant_usage WHERE wid=$1
-            AND status='running' AND owner_boot IS DISTINCT FROM $2 ORDER BY id LIMIT 64 FOR UPDATE")
+            AND status='running' AND owner_boot IS DISTINCT FROM $2 ORDER BY id LIMIT 64 FOR UPDATE SKIP LOCKED")
             .bind(db.wid).bind(fence.owner_boot()).fetch_all(&db.admin).await.unwrap();
         assert!(plan.iter().any(|line| line.contains("assistant_usage_running")), "{plan:?}");
+        let mut held=db.admin.begin().await.unwrap();
+        sqlx::query("SELECT id FROM app.assistant_usage WHERE wid=$1 AND id='1' FOR UPDATE")
+            .bind(db.wid).execute(&mut *held).await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert_eq!(tx.recover_model_usage().await.unwrap(),64);
         tx.commit().await.unwrap();
+        held.rollback().await.unwrap();
         let run = jobs::Run {
             state: state.clone(), context: ctx, fence, phase: jobs::Phase::Recover, stop: Default::default(),
         };

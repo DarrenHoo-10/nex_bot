@@ -1,7 +1,7 @@
 //! D06. Cross-domain writers take the workflow lock before locking the
 //! bot row. A lifecycle ticket is checked under that same row lock.
 mod lifecycle;
-pub use lifecycle::Work;
+pub use lifecycle::{Cleaners, Work};
 mod objects;
 mod profile;
 mod skill;
@@ -77,7 +77,7 @@ impl PgWrite {
         external: &[String],
     ) -> Result<()> {
         self.lock_workflow().await?;
-        sqlx::query("UPDATE app.bots SET model_connection_id=$2 WHERE wid=app.current_wid() AND
+        sqlx::query("UPDATE app.bots SET model_connection_id=$2 WHERE wid=app.current_wid() AND workspace_id='personal' AND owner_user_id='local-owner' AND
            (model_connection_id=$1 OR ($1 IS NULL AND model_connection_id IS NULL AND status='active' AND NOT(id=ANY($3))))")
             .bind(old).bind(new).bind(external).execute(self.connection()).await.map_err(db_error)?;
         Ok(())

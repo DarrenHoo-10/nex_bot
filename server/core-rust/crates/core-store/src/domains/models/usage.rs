@@ -40,7 +40,7 @@ impl PgWrite {
             "WITH stale AS (
             SELECT id FROM app.assistant_usage WHERE wid=app.current_wid()
               AND status='running' AND (owner_boot IS DISTINCT FROM $2 OR created_at<=$1::bigint-86400000)
-              ORDER BY id LIMIT $3 FOR UPDATE
+              ORDER BY id LIMIT $3 FOR UPDATE SKIP LOCKED
         ) UPDATE app.assistant_usage u SET status='unknown',finished_at=$1
           FROM stale WHERE u.wid=app.current_wid() AND u.id=stale.id",
         )

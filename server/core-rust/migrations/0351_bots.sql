@@ -2,7 +2,7 @@
 -- Deferred for integration: (wid,workspace_id,owner_user_id) -> memberships,
 -- (wid,model_connection_id,workspace_id,owner_user_id) -> model_connections.
 ALTER TABLE app.bots
-    ADD COLUMN workspace_id text NOT NULL DEFAULT '',
+    ADD COLUMN workspace_id text NOT NULL CHECK(workspace_id='personal'),
     ADD COLUMN name text NOT NULL DEFAULT '',
     ADD COLUMN instructions text NOT NULL DEFAULT '',
     ADD COLUMN model_connection_id text,
@@ -15,10 +15,7 @@ ALTER TABLE app.bots
     ADD UNIQUE(wid,legacy_seq), ADD UNIQUE(wid,legacy_id),
     ADD UNIQUE(wid,id,workspace_id,owner_user_id);
 SELECT control.attach_legacy_seq('app.bots','legacy_seq');
--- As in 0300, inserting a bare 0002 identity anchor is not a visible profile change.
-CREATE TRIGGER bots_insert AFTER INSERT ON app.bots FOR EACH ROW
-    WHEN (NEW.workspace_id <> '') EXECUTE FUNCTION app.state_event();
-CREATE TRIGGER bots_state AFTER UPDATE OR DELETE ON app.bots FOR EACH ROW EXECUTE FUNCTION app.state_event();
+CREATE TRIGGER bots_state AFTER INSERT OR UPDATE OR DELETE ON app.bots FOR EACH ROW EXECUTE FUNCTION app.state_event();
 CREATE TRIGGER bots_deleted AFTER UPDATE OF status ON app.bots FOR EACH ROW
     WHEN (OLD.status <> 'deleted' AND NEW.status='deleted') EXECUTE FUNCTION app.privacy_event();
 
@@ -75,12 +72,23 @@ CREATE TABLE app.bot_lifecycle_operations (
   replacement_id text,
   page_cursor text NOT NULL DEFAULT '',
   retry_at bigint NOT NULL DEFAULT 0,
+  cleanup_step smallint NOT NULL DEFAULT 0 CHECK(cleanup_step>=0),
   PRIMARY KEY (wid,id),
   UNIQUE (wid,preview_id), UNIQUE (wid,replacement_id),
   FOREIGN KEY(wid,replacement_id) REFERENCES app.bots(wid,id) DEFERRABLE INITIALLY DEFERRED,
   FOREIGN KEY(wid,bot_id) REFERENCES app.bots(wid,id) DEFERRABLE INITIALLY DEFERRED
 );
 SELECT control.protect('app.bot_lifecycle_operations'), control.guard('app.bot_lifecycle_operations');
+
+-- The journal is written before COMMIT. This row proves the commit.
+CREATE TABLE app.bot_return_evidence(
+    wid uuid REFERENCES control.workspace, operation_id text, cut_id uuid NOT NULL,
+    cut_epoch bigint NOT NULL CHECK(cut_epoch>=0), action text NOT NULL CHECK(action IN ('archive','delete','reset_memory')),
+    version bigint NOT NULL CHECK(version>0), PRIMARY KEY(wid,operation_id),
+    FOREIGN KEY(wid,operation_id) REFERENCES app.bot_lifecycle_operations(wid,id)
+);
+SELECT control.protect('app.bot_return_evidence'),control.guard('app.bot_return_evidence');
+CREATE TRIGGER preserve_bot_return BEFORE UPDATE OR DELETE ON app.bot_return_evidence FOR EACH ROW EXECUTE FUNCTION app.immutable();
 
 CREATE TABLE app.bot_lifecycle_objects (
   wid uuid NOT NULL REFERENCES control.workspace,
@@ -157,9 +165,11 @@ CREATE TABLE app.bot_skills (
 );
 SELECT control.protect('app.bot_skills'), control.guard('app.bot_skills');
 
+CREATE INDEX bot_return_cut ON app.bot_return_evidence(wid,cut_id,cut_epoch);
+CREATE INDEX bot_object_waiters ON app.bot_lifecycle_objects(wid,object_key,operation_id);
 CREATE INDEX bot_objects_due ON app.bot_lifecycle_objects(wid,enqueue_at,operation_id,object_key) WHERE enqueue_at IS NOT NULL;
 CREATE INDEX bot_projects_bot ON app.bot_projects(wid,bot_id);
-CREATE INDEX bot_custom_avatars_created ON app.bot_custom_avatars(wid,created_at DESC);
+CREATE INDEX bot_custom_avatars_created ON app.bot_custom_avatars(wid,created_at DESC,id);
 CREATE INDEX bot_lifecycle_pending ON app.bot_lifecycle_operations(wid,retry_at,created_at,id) WHERE phase<>'done';
 
 -- A ticket is bound to the current writer boot, as in the Node in-memory map.
@@ -191,7 +201,7 @@ CREATE TABLE app.bot_object_cleanup(
     operation_id text, effect_key text NOT NULL, PRIMARY KEY(wid,token),
     checks integer NOT NULL DEFAULT 0 CHECK(checks BETWEEN 0 AND 5),
     check_at timestamptz DEFAULT '-infinity',
-    UNIQUE(wid,effect_key), FOREIGN KEY(wid,operation_id) REFERENCES app.bot_lifecycle_operations(wid,id)
+    UNIQUE(wid,object_key), UNIQUE(wid,effect_key), FOREIGN KEY(wid,operation_id) REFERENCES app.bot_lifecycle_operations(wid,id)
 );
 SELECT control.protect('app.bot_object_cleanup'),control.guard('app.bot_object_cleanup');
 CREATE INDEX bot_cleanup_check ON app.bot_object_cleanup(wid,check_at,token) WHERE check_at IS NOT NULL;
@@ -232,24 +242,29 @@ BEGIN
     IF b.status='active' THEN
       INSERT INTO app.bot_lifecycle_revisions AS r(wid,bot_id,revision) VALUES(w,b.id,b.delta)
         ON CONFLICT(wid,bot_id) DO UPDATE SET revision=r.revision+excluded.revision;
-    ELSIF b.status='deleted' AND (TG_OP='INSERT' OR assigned=b.id) THEN
+    ELSIF b.status IN ('deleted','archived') AND (TG_OP='INSERT' OR assigned=b.id) THEN
       RAISE EXCEPTION 'retired bot' USING ERRCODE='23514';
     END IF;
   END LOOP;
   RETURN NULL;
 END $$;
 
--- Re-run as migration owner once D11/D14/D26/D27 have added their tables.
+-- The final migration attaches to tables installed by later domains.
 -- D07 calls its agent_messages table app.message. D14 owns the separate
 -- delete_bot_file_annotations trigger. Do not replace other domains' hooks.
 CREATE FUNCTION control.attach_bot_scope() RETURNS void LANGUAGE plpgsql AS $$
 DECLARE t text; rel regclass;
 BEGIN
   FOREACH t IN ARRAY ARRAY['message','conversations','memory_documents','assistant_memories',
-      'agent_routines','todos','tasks','chat_attachments','memory_bank_bindings','assistant_topics'] LOOP
+      'agent_routines','todos','tasks','chat_attachments','memory_bank_bindings','assistant_topics',
+      'workspace_memories','kb_books','agent_jobs','job_splits','agent_topic_inputs',
+      'agent_approval_rules','agent_approval_settings','archive_upload','agent_topics',
+      'personal_connector_monitors','device_grants','external_bot_delegations','group_dispatch_waits'] LOOP
     rel:=to_regclass('app.'||t);
-    IF rel IS NOT NULL AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=rel AND attname='bot_id' AND NOT attisdropped)
-       AND NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid=rel AND tgname='bot_scope_changed') THEN
+    IF rel IS NULL OR NOT EXISTS(SELECT FROM pg_attribute WHERE attrelid=rel AND attname='bot_id' AND NOT attisdropped) THEN
+        CONTINUE;
+    END IF;
+    IF NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid=rel AND tgname='bot_scope_changed') THEN
         EXECUTE format('CREATE TRIGGER bot_scope_insert AFTER INSERT ON %s REFERENCING NEW TABLE AS scope_rows
               FOR EACH STATEMENT EXECUTE FUNCTION app.bump_bot_scope()',rel);
         EXECUTE format('CREATE TRIGGER bot_scope_delete AFTER DELETE ON %s REFERENCING OLD TABLE AS scope_rows
@@ -257,7 +272,11 @@ BEGIN
         EXECUTE format('CREATE TRIGGER bot_scope_changed AFTER UPDATE ON %s
               FOR EACH ROW EXECUTE FUNCTION app.bump_bot_scope()',rel);
     END IF;
+    IF (SELECT count(*) FROM pg_trigger WHERE tgrelid=rel AND tgenabled IN ('O','A')
+        AND tgfoid='app.bump_bot_scope()'::regprocedure
+        AND tgname IN ('bot_scope_insert','bot_scope_delete','bot_scope_changed')) <> 3 THEN
+        RAISE EXCEPTION 'incomplete bot scope on %',rel;
+    END IF;
   END LOOP;
 END $$;
 REVOKE ALL ON FUNCTION control.attach_bot_scope() FROM PUBLIC;
-SELECT control.attach_bot_scope();

@@ -25,7 +25,7 @@ impl GrantVerifier for Auth {
             .session_id
             .clone()
             .ok_or(CoreError::Unauthorized)?;
-        if !matches!(user.as_str(), "owner" | "member") {
+        if !matches!(user.as_str(), "owner" | "member" | "finance" | "unbound") {
             return Err(CoreError::Unauthorized);
         }
         Ok(v.grant(
@@ -33,7 +33,7 @@ impl GrantVerifier for Auth {
                 wid: self.0,
                 target: Target::Workspace,
             },
-            Principal::User(if user == "owner" {
+            Principal::User(if user != "member" {
                 "local-owner".into()
             } else {
                 user.clone()
@@ -139,21 +139,100 @@ struct Partners {
     deletes: AtomicUsize,
     probes: AtomicUsize,
     confirmed: std::sync::atomic::AtomicBool,
+    journal: std::sync::Mutex<Vec<(Cut, Retirement)>>,
+    fail_append: std::sync::atomic::AtomicBool,
     stages: AtomicUsize,
+    attachments: AtomicUsize,
+    pending: AtomicUsize,
+}
+impl Partners {
+    fn access(&self, ctx: &WorkspaceContext) -> Access {
+        let finance_bot = match ctx.session().map(|s| s.id.as_str()) {
+            Some("finance") => Some("finance-bot".to_owned()),
+            Some("unbound") => Some(String::new()),
+            _ => None,
+        };
+        Access {
+            owner: matches!(ctx.principal(),Principal::User(n) if n=="local-owner"),
+            platform: None,
+            finance_bot,
+        }
+    }
+}
+impl ReadLinks<PgRead> for Partners {
+    fn authorize_read<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        _: Action,
+        _: Option<&'a str>,
+    ) -> Pending<'a, Access> {
+        Box::pin(async move { Ok(self.access(tx.context())) })
+    }
+}
+impl<T> AttachmentStatus<T> for Partners {
+    fn attachment_status<'a>(
+        &'a self,
+        _: &'a mut T,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pending<'a, AttachmentState> {
+        Box::pin(async move {
+            Ok(match self.attachments.load(Ordering::Relaxed) {
+                0 => AttachmentState::Complete,
+                1 => AttachmentState::Pending,
+                _ => AttachmentState::NeedsRetry,
+            })
+        })
+    }
+}
+
+fn cleaners(links: &Arc<Partners>) -> Cleaners {
+    let mut domains = std::collections::BTreeSet::new();
+    let mut phase = Phase::References;
+    loop {
+        domains.extend(phase.owners().iter().copied());
+        if phase == Phase::Finish {
+            break;
+        }
+        phase = Phase::parse(phase.next()).unwrap();
+    }
+    Cleaners::new(
+        domains
+            .into_iter()
+            .map(|d| (d, links.clone() as Arc<dyn Cleaner<PgWrite>>)),
+    )
+    .unwrap()
+}
+
+impl Cleaner<PgWrite> for Partners {
+    fn clean<'a>(&'a self, _: &'a mut PgWrite, p: Cleanup<'a>) -> Pending<'a, Page> {
+        Box::pin(async move {
+            self.stages.fetch_add(1, Ordering::Relaxed);
+            let next = (p.phase == Phase::References && p.cursor.is_empty()).then(|| "64".into());
+            Ok(Page { next })
+        })
+    }
+    fn verify<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
 }
 impl Links<PgWrite> for Partners {
+    fn protect(&self, cut: Cut, event: Retirement) -> Pending<'_, ()> {
+        Box::pin(async move {
+            if self.fail_append.load(Ordering::Relaxed) {
+                return Err(CoreError::Busy);
+            }
+            self.journal.lock().unwrap().push((cut, event));
+            Ok(())
+        })
+    }
     fn authorize<'a>(
         &'a self,
         tx: &'a mut PgWrite,
         _: Action,
         _: Option<&'a str>,
     ) -> Pending<'a, Access> {
-        Box::pin(async move {
-            Ok(Access {
-                owner: matches!(tx.context().principal(),Principal::User(n) if n=="local-owner"),
-                platform: None,
-            })
-        })
+        Box::pin(async move { Ok(self.access(tx.context())) })
     }
     fn update<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: Update<'a>) -> Pending<'a, ()> {
         Box::pin(async { Ok(()) })
@@ -162,18 +241,11 @@ impl Links<PgWrite> for Partners {
         Box::pin(async { Ok(1) })
     }
     fn inspect<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Impact> {
-        Box::pin(async { Ok(Impact::default()) })
-    }
-    fn clean<'a>(&'a self, _: &'a mut PgWrite, p: Cleanup<'a>) -> Pending<'a, Page> {
         Box::pin(async move {
-            self.stages.fetch_add(1, Ordering::Relaxed);
-            let next = (p.phase == Phase::References && p.cursor.is_empty()).then(|| "64".into());
-            let objects = if p.phase == Phase::Attachments {
-                vec!["held".into(), "object".into()]
-            } else {
-                vec![]
-            };
-            Ok(Page { next, objects })
+            Ok(Impact {
+                pending: self.pending.load(Ordering::Relaxed) as i64,
+                ..Default::default()
+            })
         })
     }
     fn reserve_object<'a>(
@@ -221,6 +293,8 @@ async fn state(db: &Database) -> (AppState, WorkspaceContext, WriteFence, Arc<Pa
     let state = state.with_service(Bots {
         cipher: Arc::new(WorkspaceCipher::from_root(&[7; 32], None).unwrap()),
         links: links.clone(),
+        reads: links.clone(),
+        cleaners: cleaners(&links),
         objects: links.clone(),
     });
     (state, ctx, fence, links)
@@ -477,6 +551,15 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
         assert_eq!(result["status"], "cleaning");
         assert_eq!(execute(&app, &ticket, "op").await, (s, result.clone()));
         assert_eq!(execute(&app, &old, "op").await.0, 409);
+        // Legacy waiters are owned by D06. A D14 page never supplies keys.
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key)
+           VALUES(app.current_wid(),'op','held'),(app.current_wid(),'op','object')",
+        )
+        .await;
         let fresh = result["replacementId"].as_str().unwrap();
         assert!(
             store
@@ -489,7 +572,7 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
         );
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         let work = tx.next_cleanup().await.unwrap().unwrap();
-        tx.clean_bot(partners.as_ref(), &work).await.unwrap();
+        tx.clean_bot(&cleaners(&partners), &work).await.unwrap();
         tx.commit().await.unwrap();
         db.phase("RUST_ACTIVE").await;
         let next = db.fresh_store().await;
@@ -518,6 +601,8 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
         .with_service(Bots {
             cipher: Arc::new(WorkspaceCipher::from_root(&[7; 32], None).unwrap()),
             links: partners.clone(),
+            reads: partners.clone(),
+            cleaners: cleaners(&partners),
             objects: partners.clone(),
         });
         let run = |phase| jobs::Run {
@@ -529,12 +614,12 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
         };
         sweep(run(jobs::Phase::Recover)).await.unwrap();
         sweep(run(jobs::Phase::Tick)).await.unwrap();
-        assert_eq!(partners.stages.load(Ordering::Relaxed), 10);
+        assert_eq!(partners.stages.load(Ordering::Relaxed), 24);
         let status = next
             .read(&ctx)
             .await
             .unwrap()
-            .bot_operation("op")
+            .bot_operation("op", partners.as_ref())
             .await
             .unwrap();
         assert_eq!(status.status, "needs_retry");
@@ -545,7 +630,7 @@ async fn durable_cleanup_replays_requests_resumes_pages_and_protects_shared_obje
             .read(&ctx)
             .await
             .unwrap()
-            .bot_operation("op")
+            .bot_operation("op", partners.as_ref())
             .await
             .unwrap();
         assert_eq!(status.status, "completed");
@@ -630,10 +715,10 @@ async fn selected_model_and_user_portrait_survive_an_unrelated_delete() {
     assert_eq!(post_json(&app,"owner","/api/bots/appearance",update).await.0,200);
     let ticket=preview(&app,&second,"delete").await;
     assert_eq!(execute(&app,&ticket,"delete").await.0,202);
-    for _ in 0..10{
+    for _ in 0..24{
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let page=tx.next_cleanup().await.unwrap().unwrap();
-        tx.clean_bot(partners.as_ref(),&page).await.unwrap();
+        tx.clean_bot(&cleaners(&partners),&page).await.unwrap();
         tx.commit().await.unwrap();
     }
     let profiles=store.read(&ctx).await.unwrap().bot_profiles(&[]).await.unwrap();
@@ -887,5 +972,444 @@ async fn scope_writers_share_the_bot_but_retirement_fences_children() {
             .bind(db.wid).bind(&bot).execute(&mut *late).await.unwrap_err();
         assert_eq!(rejected.as_database_error().unwrap().code().as_deref(),Some("23514"));
         late.rollback().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn confirmed_non_execution_backs_off_after_five_and_keeps_the_same_effect() {
+    use core_store::{domains::bots::ObjectClaim, events::EffectKey, postgres::Attempt};
+    isolated(|db|async move{
+        let (state,ctx,fence,_)=state(&db).await;
+        let store=state.store().unwrap();
+        for (n,status) in [(5,"sending"),(6,"unknown"),(40,"sending")] {
+            let token=format!("retry-{n}");
+            let a=Attempt {key:EffectKey::new("bots.object.delete",&token,"objects",0).unwrap(),
+                attempt_id:Uuid::new_v4(),kind:"bots.object.delete".into(),payload_ref:token.clone()};
+            let key=a.key.as_str();
+            let id=a.attempt_id;
+            db.seed(store,&ctx,&fence,&format!("
+                INSERT INTO app.bot_object_cleanup(wid,token,object_key,effect_key) VALUES(app.current_wid(),'{token}','{token}','{key}');
+                INSERT INTO app.bot_object_reservations(wid,object_key,token) VALUES(app.current_wid(),'{token}','{token}');
+                INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,attempt_id,claim_epoch,claim_until,attempts)
+                VALUES(app.current_wid(),'{key}','bots.object.delete','{token}','{status}',now(),'{id}',1,
+                    CASE WHEN '{status}'='sending' THEN now()+interval '45 seconds' END,{n})")).await;
+            let claim=ObjectClaim{key:token,attempt:a};
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.finish_bot_object(&claim,Deleted::NotExecuted).await.unwrap();
+            tx.guard_bot_object_reference(&claim.key).await.unwrap();
+            tx.commit().await.unwrap();
+            let retry:bool=sqlx::query_scalar("SELECT state='ready' AND attempt_id IS NULL AND check_at>clock_timestamp() AND check_at<=clock_timestamp()+interval '1 hour'
+                FROM app.outbox JOIN app.bot_object_cleanup USING(wid,effect_key) WHERE effect_key=$1")
+                .bind(claim.attempt.key.as_str()).fetch_one(&db.admin).await.unwrap();
+            assert!(retry);
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn duplicate_objects_share_one_effect_and_bad_objects_do_not_block_the_same_batch() {
+    isolated(|db|async move{
+        let (state,ctx,fence,partners)=state(&db).await;
+        let store=state.store().unwrap();
+        let bot=create(&crate::http::router(&[ROUTES],state.clone()),"prior").await;
+        db.seed(store,&ctx,&fence,&format!("
+          INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at)
+            SELECT app.current_wid(),n::text,n::text,'{bot}',n FROM generate_series(1,3) n;
+          INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key)
+            VALUES(app.current_wid(),'1','offline'),(app.current_wid(),'2','shared'),(app.current_wid(),'3','shared');")).await;
+        partners.deletes.store(1,Ordering::Relaxed);
+        sweep(jobs::Run{state:state.clone(),context:ctx.clone(),fence,phase:jobs::Phase::Tick,stop:Default::default()}).await.unwrap();
+        assert_eq!(partners.deletes.load(Ordering::Relaxed),2);
+        let effects:i64=sqlx::query_scalar("SELECT count(*) FROM app.outbox WHERE kind='bots.object.delete'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(effects,2);
+        let mut read=store.read(&ctx).await.unwrap();
+        for id in ["2","3"] {assert_eq!(read.bot_operation(id,partners.as_ref()).await.unwrap().status,"completed");}
+        assert_eq!(read.bot_operation("1",partners.as_ref()).await.unwrap().status,"needs_retry");
+    }).await;
+}
+
+#[tokio::test]
+async fn every_bot_route_rechecks_members_and_the_finance_allowlist() {
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let avatar = upload(&app).await;
+        db.seed(
+            state.store().unwrap(),
+            &ctx,
+            &fence,
+            "INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status)
+            VALUES(app.current_wid(),'finance-bot','personal','local-owner','active')",
+        )
+        .await;
+        for route in [
+            "/api/bots",
+            "/api/bots/update",
+            "/api/bots/approval-mode",
+            "/api/bots/appearance",
+            "/api/bots/policy",
+            "/api/bots/model",
+            "/api/bots/archive",
+            "/api/bots/avatars",
+            "/api/bots/lifecycle/preview",
+            "/api/bots/lifecycle/execute",
+            "/api/bots/lifecycle/recheck",
+        ] {
+            for who in ["member", "unbound", "finance"] {
+                let response =
+                    post_json(&app, who, route, json!({"id":"other","name":"bad"})).await;
+                assert_eq!(response.0, 403, "{who} {route}");
+            }
+        }
+        for route in [
+            "/api/agents/skills",
+            "/api/bots/lifecycle/operations/any",
+            &format!("/api/bots/avatars/{avatar}"),
+        ] {
+            for who in ["member", "finance", "unbound"] {
+                for verb in ["GET", "HEAD"] {
+                    let res = app
+                        .clone()
+                        .oneshot(
+                            Http::builder()
+                                .method(verb)
+                                .uri(route)
+                                .header("authorization", who)
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let allowed =
+                        verb == "GET" && route == "/api/agents/skills" && who == "finance";
+                    assert_eq!(
+                        res.status(),
+                        if allowed { 200 } else { 403 },
+                        "{verb} {route} {who}"
+                    );
+                }
+            }
+        }
+        let model = json!({"id":"finance-bot","model":"m","version":0});
+        let reply = post_json(&app, "finance", "/api/bots/model", model.clone()).await;
+        assert_eq!(reply, (400, json!({"error":"请先配置模型连接"})));
+        let put = app
+            .clone()
+            .oneshot(
+                Http::put("/api/bots/model")
+                    .header("authorization", "finance")
+                    .body(Body::from(model.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), 403);
+    })
+    .await;
+}
+
+#[test]
+fn startup_requires_every_cleanup_domain_exactly_once() {
+    let partner = Arc::new(Partners::default()) as Arc<dyn Cleaner<PgWrite>>;
+    assert!(matches!(Cleaners::new([]), Err(CoreError::MissingService)));
+    assert!(matches!(
+        Cleaners::new([
+            (CleanupOwner::D14, partner.clone()),
+            (CleanupOwner::D14, partner)
+        ]),
+        Err(CoreError::Conflict)
+    ));
+}
+
+#[tokio::test]
+async fn late_domain_writes_invalidate_tickets_and_only_d14_deletes_attachment_objects() {
+    isolated(|db|async move{
+        let (state,ctx,fence,partners)=state(&db).await;
+        let app=crate::http::router(&[ROUTES],state.clone());
+        let store=state.store().unwrap();
+        let bot=create(&app,"scope").await;
+        let ticket=preview(&app,&bot,"delete").await;
+        db.seed(store,&ctx,&fence,&format!("INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
+            VALUES(app.current_wid(),'a','a.txt','text/plain',1,'{bot}','s',1);
+            INSERT INTO app.attachment_objects(wid,attachment_id,object_key,ciphertext_hash)
+            VALUES(app.current_wid(),'a','oss/a','test')")).await;
+        assert_eq!(execute(&app,&ticket,"after-file").await.0,409);
+        let ticket=preview(&app,&bot,"delete").await;
+        db.seed(store,&ctx,&fence,&format!("INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+            VALUES(app.current_wid(),'r','{bot}','daily','prompt','interval',60000,'UTC',1,100,1,1,'reminder')")).await;
+        assert_eq!(execute(&app,&ticket,"after-routine").await.0,409);
+        db.seed(store,&ctx,&fence,&format!("INSERT INTO app.agent_approval_rules(wid,id,bot_id,action,target_id,operation,policy_version,resource_version,created_at)
+            VALUES(app.current_wid(),'ar','{bot}','device.exec','d','run',1,1,1);
+            INSERT INTO app.vault_wakeups(wid,request_id,target_kind,target_id,content,session_id,source_key,next_at,created_at)
+            VALUES(app.current_wid(),'w','bot','{bot}','hi','s','sk',1,1)")).await;
+        let ticket=preview(&app,&bot,"delete").await;
+        assert_eq!(execute(&app,&ticket,"retire").await.0,202);
+        db.seed(store,&ctx,&fence,&format!("UPDATE app.bot_lifecycle_operations SET phase='finish',cleanup_step={} WHERE id='retire'",Phase::Finish.owners().len()-1)).await;
+        for cleanup in ["DELETE FROM app.chat_attachments","DELETE FROM app.agent_routines","DELETE FROM app.agent_approval_rules","DELETE FROM app.vault_wakeups"] {
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            let page=tx.next_cleanup().await.unwrap().unwrap();
+            assert_eq!(tx.clean_bot(&cleaners(&partners),&page).await,Err(CoreError::Conflict));
+            drop(tx);
+            db.seed(store,&ctx,&fence,cleanup).await;
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let page=tx.next_cleanup().await.unwrap().unwrap();
+        tx.clean_bot(&cleaners(&partners),&page).await.unwrap();
+        tx.commit().await.unwrap();
+        let queues:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.pending_attachment_deletions WHERE object_key='oss/a'),
+            (SELECT count(*) FROM app.bot_object_cleanup)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(queues,(1,0));
+        for (n,expected) in [(1,"cleaning"),(2,"needs_retry"),(0,"completed")] {
+            partners.attachments.store(n,Ordering::Relaxed);
+            let response=get_url(&app,"/api/bots/lifecycle/operations/retire").await;
+            let data:Value=serde_json::from_slice(&to_bytes(response.into_body(),4096).await.unwrap()).unwrap();
+            assert_eq!(data["status"],expected);
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn legacy_archive_ignores_queued_topics_but_never_open_tasks_and_leaves_no_ticket() {
+    isolated(|db| async move{
+        let (state,ctx,fence,partners)=state(&db).await;
+        let app=crate::http::router(&[ROUTES],state.clone());
+        let bot=create(&app,"legacy").await;
+        partners.pending.store(1,Ordering::Relaxed);
+        let archive=|id:String|post_json(&app,"owner","/api/bots/archive",json!({"id":id,"version":1}));
+        assert_eq!(archive(bot.clone()).await,(200,json!({"ok":true})));
+        assert_eq!(archive(bot).await,(400,json!({"error":"助手已变化，请刷新"})));
+        let blocked=create(&app,"busy").await;
+        db.seed(state.store().unwrap(),&ctx,&fence,&format!("
+            INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,status)
+             VALUES(app.current_wid(),'c','personal','local-owner','{blocked}','open');
+            INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+             VALUES(app.current_wid(),'t','personal','{blocked}','local-owner','c','running',1,100)")).await;
+        assert_eq!(archive(blocked).await,(400,json!({"error":"请先停止并核对该助手的未结束工作"})));
+        let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.bot_previews),(SELECT count(*) FROM app.bot_lifecycle_operations)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(counts,(0,1));
+    }).await;
+}
+
+#[tokio::test]
+async fn all_bot_relations_have_a_declared_cleanup_policy() {
+    isolated(|db|async move{
+        let mut declared=std::collections::BTreeSet::new();
+        for line in include_str!("../../../../../fixtures/D06/bot-scope.tsv").lines(){
+            let fields:Vec<_>=line.split('\t').collect();
+            assert_eq!(fields.len(),4);
+            assert!(matches!(fields[1],"清理"|"保留"|"不适用"));
+            assert!(!fields[2].is_empty()&&!fields[3].is_empty());
+            assert!(declared.insert(format!("app.{}",fields[0])));
+        }
+        let live:Vec<String>=sqlx::query_scalar("SELECT table_schema||'.'||table_name FROM information_schema.columns WHERE column_name='bot_id'
+            AND table_schema IN ('app','control')").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(declared,live.into_iter().collect());
+    }).await;
+}
+
+#[tokio::test]
+async fn storage_refuses_empty_and_foreign_bot_workspaces() {
+    isolated(|db|async move{
+        let (_,_,fence,_)=state(&db).await;
+        for scope in ["","foreign"]{
+            let mut tx=db.runtime.begin().await.unwrap();
+            sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string()).execute(&mut *tx).await.unwrap();
+            sqlx::query("SELECT control.bind_writer($1,1,$2,1)").bind(db.cut).bind(fence.owner_boot()).execute(&mut *tx).await.unwrap();
+            let err=sqlx::query("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES($1,'bad',$2,'local-owner','active')")
+                .bind(db.wid).bind(scope).execute(&mut *tx).await.unwrap_err();
+            assert_eq!(err.as_database_error().unwrap().code().as_deref(),Some("23514"));
+            tx.rollback().await.unwrap();
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn disk_failure_aborts_retirement_and_only_commits_enter_the_return_ledger() {
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let store = state.store().unwrap();
+        let id = create(&app, "one").await;
+        let ticket = preview(&app, &id, "delete").await;
+        partners.fail_append.store(true, Ordering::Relaxed);
+        assert_eq!(execute(&app, &ticket, "op-delete").await.0, 503);
+        partners.fail_append.store(false, Ordering::Relaxed);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.archive_bot(partners.as_ref(), &id, &json!({"version":1}), "disk-only")
+            .await
+            .unwrap();
+        drop(tx); // Disk succeeded, transaction did not.
+        assert_eq!(partners.journal.lock().unwrap().len(), 1);
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .bot_return_ledger(db.cut)
+                .await
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        for _ in 0..2 {
+            assert_eq!(execute(&app, &ticket, "op-delete").await.0, 202);
+        }
+        let reset = create(&app, "two").await;
+        let ticket = preview(&app, &reset, "reset_memory").await;
+        assert_eq!(execute(&app, &ticket, "op-reset").await.0, 202);
+        let archived = create(&app, "three").await;
+        assert_eq!(
+            post_json(
+                &app,
+                "owner",
+                "/api/bots/archive",
+                json!({"id":archived,"version":1})
+            )
+            .await
+            .0,
+            200
+        );
+        let ledger = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .bot_return_ledger(db.cut)
+            .await
+            .unwrap();
+        assert_eq!(
+            ledger.cut,
+            Cut {
+                wid: db.wid,
+                cut_id: db.cut,
+                epoch: ctx.cut_epoch()
+            }
+        );
+        assert_eq!(ledger.records.len(), 3);
+        let journal = partners.journal.lock().unwrap();
+        assert_eq!(journal.len(), 4);
+        for (id, action) in [
+            (id, "delete"),
+            (reset, "reset_memory"),
+            (archived, "archive"),
+        ] {
+            let entry = ledger.records.iter().find(|v| v.bot == id).unwrap();
+            assert_eq!(entry.action, action);
+            assert_eq!(entry.version, 2);
+            assert!(journal.contains(&(ledger.cut, entry.clone())));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_fields_win_over_missing_bot_and_avatars_swap_without_deadlock() {
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bad = post_json(
+            &app,
+            "owner",
+            "/api/bots/update",
+            json!({"id":"missing","name":"","version":1}),
+        )
+        .await;
+        assert_eq!(
+            bad,
+            (400, json!({"error":"请输入有效内容（长度超出限制或为空）"}))
+        );
+        for (route, msg) in [
+            ("approval-mode", "权限模式无效"),
+            ("policy", "工具清单无效"),
+            ("appearance", "头像配置无效"),
+        ] {
+            let v = post_json(
+                &app,
+                "owner",
+                &format!("/api/bots/{route}"),
+                json!({"id":"missing","version":1}),
+            )
+            .await;
+            assert_eq!(v, (400, json!({"error":msg})));
+        }
+        let a = upload(&app).await;
+        let b = upload(&app).await;
+        let l = create(&app, "left").await;
+        let r = create(&app, "right").await;
+        let put = |id: &str, pic: &str, v: i64| {
+            post_json(
+                &app,
+                "owner",
+                "/api/bots/appearance",
+                json!({"id":id,"appearance":{"kind":"custom","id":pic},"version":v}),
+            )
+        };
+        for (id, pic) in [
+            (&l, &a),
+            (&r, &b),
+            (&create(&app, "third").await, &a),
+            (&create(&app, "fourth").await, &b),
+        ] {
+            assert_eq!(put(id, pic, 0).await.0, 200);
+        }
+        let (left, right) = tokio::join!(put(&l, &b, 1), put(&r, &a, 1));
+        assert_eq!((left.0, right.0), (200, 200));
+        let mut tx = state.store().unwrap().write(&ctx, &fence).await.unwrap();
+        let key = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+        assert_eq!(
+            tx.locked_avatar_bytes(&key, &a).await.unwrap().0,
+            "image/png"
+        );
+        let locked = sqlx::query(
+            "SELECT id FROM app.bot_custom_avatars WHERE wid=$1 AND id=$2 FOR UPDATE NOWAIT",
+        )
+        .bind(db.wid)
+        .bind(a)
+        .execute(&db.admin)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            locked.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn avatar_pruning_skips_bound_portraits_limits_work_and_tolerates_invalid_preferences() {
+    isolated(|db|async move{
+        let (state,ctx,fence,_)=state(&db).await;
+        let app=crate::http::router(&[ROUTES],state.clone());
+        let store=state.store().unwrap();
+        let bot=create(&app,"portrait").await;
+        let id=upload(&app).await;
+        assert_eq!(post_json(&app,"owner","/api/bots/appearance",json!({"id":bot,"appearance":{"kind":"custom","id":id},"version":0})).await.0,200);
+        db.seed(store,&ctx,&fence,"INSERT INTO app.user_preferences(wid,key,value_json,updated_at)
+            VALUES(app.current_wid(),'user.avatar','{bad',1);
+            UPDATE app.bot_custom_avatars SET created_at=1;
+            INSERT INTO app.bot_custom_avatars(wid,id,workspace_id,owner_user_id,mime,size,ciphertext,created_at)
+            SELECT app.current_wid(),n::text,'personal','local-owner','image/png',1,'old',2 FROM generate_series(1,100) n;").await;
+        upload(&app).await;
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.bot_custom_avatars").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(n,70);
+        assert_eq!(get_url(&app,&format!("/api/bots/avatars/{id}")).await.status(),200);
+    }).await;
+}
+
+#[tokio::test]
+async fn daily_ticks_only_remove_expired_previews_and_boot_recovery_clears_old_pages() {
+    isolated(|db|async move{
+        let (state,ctx,fence,_)=state(&db).await;
+        let app=crate::http::router(&[ROUTES],state.clone());
+        let bot=create(&app,"ticket").await;
+        preview(&app,&bot,"delete").await;
+        db.seed(state.store().unwrap(),&ctx,&fence,&format!("INSERT INTO app.bot_previews(wid,id,bot_id,action,revision,owner_boot,expires_at)
+            SELECT app.current_wid(),n::text,'{bot}','delete','test',gen_random_uuid(),CASE WHEN n=0 THEN 0 ELSE 9007199254740991 END FROM generate_series(0,130) n")).await;
+        for (phase,expected) in [(jobs::Phase::Tick,131),(jobs::Phase::Recover,1)]{
+            sweep(jobs::Run{state:state.clone(),context:ctx.clone(),fence:fence.clone(),phase,stop:Default::default()}).await.unwrap();
+            let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.bot_previews").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(n,expected);
+        }
     }).await;
 }
