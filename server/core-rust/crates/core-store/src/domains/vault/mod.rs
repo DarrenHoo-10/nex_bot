@@ -8,6 +8,7 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
+pub mod nex;
 mod requests;
 mod wake;
 

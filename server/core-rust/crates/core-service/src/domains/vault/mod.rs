@@ -176,3 +176,4 @@ pub const JOBS: &[jobs::Job] = &[
         },
     },
 ];
+pub mod nex;
