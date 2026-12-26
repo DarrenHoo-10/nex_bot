@@ -42,7 +42,8 @@ impl PgWrite {
         let token = hash(&canonical(&json!([operation, source, key])));
         let effect = EffectKey::new(KIND, &token, "objects", 0)?;
         if let Some(op) = operation {
-            sqlx::query("INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key) VALUES(app.current_wid(),$1,$2) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO app.bot_lifecycle_objects(wid,operation_id,object_key,enqueue_at)
+                VALUES(app.current_wid(),$1,$2,NULL) ON CONFLICT(wid,operation_id,object_key) DO UPDATE SET enqueue_at=NULL")
                 .bind(op).bind(key).execute(self.connection()).await.map_err(db_error)?;
         }
         let inserted = sqlx::query(
@@ -70,30 +71,78 @@ impl PgWrite {
         }
         Ok(())
     }
-    pub async fn recover_bot_objects(&mut self) -> Result<()> {
+    /// Returns true when a full page warrants an immediate follow-up.
+    pub async fn recover_bot_objects(&mut self) -> Result<bool> {
         let boot = self.fence().owner_boot();
-        sqlx::query("DELETE FROM app.bot_previews WHERE wid=app.current_wid() AND (expires_at<=$1 OR owner_boot<>$2)")
-            .bind(now()).bind(boot).execute(self.connection()).await.map_err(db_error)?;
+        let expired = sqlx::query("DELETE FROM app.bot_previews WHERE wid=app.current_wid() AND id IN
+            (SELECT id FROM app.bot_previews WHERE wid=app.current_wid() AND (expires_at<=$1 OR owner_boot<>$2)
+             ORDER BY expires_at LIMIT 64 FOR UPDATE SKIP LOCKED)")
+            .bind(now()).bind(boot).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         // An interrupted send must be reconciled before any retry.
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Internal)?;
-        sqlx::query("UPDATE app.outbox SET state=CASE WHEN state='claimed' THEN 'ready' ELSE 'unknown' END,
+        let stale = sqlx::query("WITH stale AS (
+            SELECT effect_key FROM app.outbox WHERE wid=app.current_wid() AND kind=$1
+              AND state IN ('claimed','sending') AND (claim_epoch<>$2 OR claim_until<=clock_timestamp())
+              ORDER BY claim_until LIMIT 64 FOR UPDATE SKIP LOCKED
+        ) UPDATE app.outbox x SET state=CASE WHEN state='claimed' THEN 'ready' ELSE 'unknown' END,
           claim_epoch=CASE WHEN state='sending' THEN claim_epoch END,attempt_id=CASE WHEN state='sending' THEN attempt_id END,claim_until=NULL
-          WHERE wid=app.current_wid() AND kind=$1 AND state IN ('claimed','sending') AND (claim_epoch<>$2 OR claim_until<=clock_timestamp())")
-            .bind(KIND).bind(epoch).execute(self.connection()).await.map_err(db_error)?;
-        let done=sqlx::query_scalar::<_,String>("SELECT c.token FROM app.bot_object_cleanup c JOIN app.outbox x ON (c.wid,c.effect_key)=(x.wid,x.effect_key)
-          WHERE c.wid=app.current_wid() AND x.state='sent' LIMIT 32")
-            .fetch_all(self.connection()).await.map_err(db_error)?;
-        for token in done {
-            self.forget_object(&token).await?;
-        }
-        // Objects migrated before the outbox existed have no token yet.
-        let todo=sqlx::query_as::<_,(String,String)>("SELECT o.operation_id,o.object_key FROM app.bot_lifecycle_objects o
-          WHERE o.wid=app.current_wid() AND NOT EXISTS (SELECT FROM app.bot_object_cleanup c WHERE c.wid=o.wid AND c.operation_id=o.operation_id AND c.object_key=o.object_key)
-          LIMIT 32 FOR UPDATE SKIP LOCKED").fetch_all(self.connection()).await.map_err(db_error)?;
+          FROM stale WHERE x.wid=app.current_wid() AND x.effect_key=stale.effect_key")
+            .bind(KIND).bind(epoch).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        // Reconciliation may have confirmed an earlier unknown send.
+        let done = sqlx::query_scalar::<_, i64>("WITH settled AS (
+              SELECT c.token FROM app.bot_object_cleanup c JOIN app.outbox x ON (c.wid,c.effect_key)=(x.wid,x.effect_key)
+              WHERE c.wid=app.current_wid() AND x.state='sent' LIMIT 64 FOR UPDATE OF c SKIP LOCKED
+            ), removed AS (
+              DELETE FROM app.bot_object_cleanup c USING settled s WHERE c.wid=app.current_wid() AND c.token=s.token
+              RETURNING c.wid,c.token,c.operation_id,c.object_key
+            ), released AS (
+              DELETE FROM app.bot_object_reservations v USING removed r WHERE (v.wid,v.token)=(r.wid,r.token)
+            ), forgotten AS (
+              DELETE FROM app.bot_lifecycle_objects o USING removed r
+              WHERE (o.wid,o.operation_id,o.object_key)=(r.wid,r.operation_id,r.object_key)
+            ) SELECT count(*) FROM removed")
+            .fetch_one(self.connection()).await.map_err(db_error)?;
+        // Isolate individual imported keys, including database errors during enqueue.
+        let todo = sqlx::query_as::<_, (String, String)>(
+            "SELECT operation_id,object_key FROM app.bot_lifecycle_objects
+          WHERE wid=app.current_wid() AND enqueue_at<=$1 ORDER BY enqueue_at,operation_id,object_key
+          LIMIT 32 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(now())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let more = expired == 64 || stale == 64 || done == 64 || todo.len() == 32;
         for (op, key) in todo {
-            self.queue_object(Some(&op), &op, &key).await?;
+            sqlx::query("SAVEPOINT queue_bot_object")
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            if let Err(error) = self.queue_object(Some(&op), &op, &key).await {
+                if error == CoreError::StaleFence {
+                    return Err(error);
+                }
+                sqlx::query("ROLLBACK TO SAVEPOINT queue_bot_object")
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                sqlx::query("UPDATE app.bot_lifecycle_objects SET enqueue_at=$3 WHERE wid=app.current_wid() AND operation_id=$1 AND object_key=$2")
+                    .bind(&op).bind(&key).bind(now()+15_000).execute(self.connection()).await.map_err(db_error)?;
+                // No object key, provider payload or SQL error text in logs.
+                let reason = match error {
+                    CoreError::Invalid => "invalid object",
+                    CoreError::Busy => "busy",
+                    CoreError::Conflict => "conflict",
+                    _ => "enqueue failed",
+                };
+                eprintln!("WARN: bots.lifecycle deferred object ({reason})");
+            }
+            sqlx::query("RELEASE SAVEPOINT queue_bot_object")
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
         }
-        Ok(())
+        Ok(more)
     }
     pub async fn claim_bot_object(&mut self) -> Result<Option<Attempt>> {
         Ok(self.claim_due(KIND, 1).await?.pop())

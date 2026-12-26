@@ -91,15 +91,18 @@ pub const TABLES: &[Mapping] = &[
             Column::new("retry_at", Kind::Integer),
         ],
     ),
-    Mapping::copy(
-        "bot_lifecycle_objects",
-        "app.bot_lifecycle_objects",
-        &["operation_id", "object_key"],
-        &[
-            Column::new("operation_id", Kind::Text),
-            Column::new("object_key", Kind::Text),
-        ],
-    ),
+    Mapping {
+        defaults: &["enqueue_at"],
+        ..Mapping::copy(
+            "bot_lifecycle_objects",
+            "app.bot_lifecycle_objects",
+            &["operation_id", "object_key"],
+            &[
+                Column::new("operation_id", Kind::Text),
+                Column::new("object_key", Kind::Text),
+            ],
+        )
+    },
     Mapping::copy(
         "bot_lifecycle_revisions",
         "app.bot_lifecycle_revisions",

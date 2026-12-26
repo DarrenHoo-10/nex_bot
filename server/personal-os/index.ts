@@ -115,6 +115,7 @@ import { botActivityItems } from "./live-activity.ts";
 import { WorkspacePush } from "./push.ts";
 
 export interface AppOptions {
+  legacyOnly?: true;
   apns?: ApnsProvider;
   /** Omit to use the Core configuration. An injected provider is caller-owned; null explicitly disables dictation. */
   dictationProvider?: DictationProvider | null;
@@ -133,7 +134,10 @@ export async function createPersonalApp(options: AppOptions) {
   const baseRestrictPrivateNetwork = options.isAdmin === false && !isFixture;
   const allowedPrivateModelHosts = parseAllowedPrivateHosts(options.allowedPrivateModelHosts ?? process.env.NEX_ALLOWED_PRIVATE_MODEL_HOSTS);
   const modelNetOptions = allowedPrivateModelHosts.length ? { allowHttp: false, allowPrivateHosts: allowedPrivateModelHosts } : { allowHttp: false };
-  const store = new CoreStore(options.dir, options.key, options.token, options.modelCatalog);
+  if (options.legacyOnly && (options.listen !== false || options.isAdmin !== false || !options.publicCoreId || options.identity === false)) {
+    throw new Error("仅旧区模式禁止主工作区或独立监听");
+  }
+  const store = new CoreStore(options.dir, options.key, options.legacyOnly ? null : options.token, options.modelCatalog);
   store.db.exec("CREATE TABLE IF NOT EXISTS account_flags(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL) STRICT;");
   const savedIsInternalRow = store.get("SELECT value FROM account_flags WHERE key='is_internal'");
   let persistedIsInternal: boolean | undefined = savedIsInternalRow ? savedIsInternalRow.value === "1" : undefined;
@@ -1206,10 +1210,11 @@ export async function createPersonalApp(options: AppOptions) {
       const parsedForwarded = trustedHeader === "x-forwarded-for" ? canonicalIp(raw.split(",").pop() ?? "") : canonicalIp(raw);
       forwarded = isLoopbackIp(parsedForwarded) ? undefined : parsedForwarded;
     }
-    const clientIp = forwardedContext ? (fromTrustedProxy ? forwarded : undefined) : (socketAddress || undefined);
+    const clientIp = options.legacyOnly ? canonicalIp(headerString("x-nex-client-ip"))
+      : forwardedContext ? (fromTrustedProxy ? forwarded : undefined) : (socketAddress || undefined);
     const remoteAddress = clientIp ?? "";
     const clientContext = { ...(clientIp ? { ip: clientIp } : {}), bucket: rateLimitIpKey(clientIp) };
-    const loopback = isLocalSocket && !forwardedContext;
+    const loopback = !options.legacyOnly && isLocalSocket && !forwardedContext;
     const privateRemote = loopback || (!forwardedContext && !options.trustProxy && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(socketAddress));
     const bootstrap = loopback ? clients.authenticate(cookieValue("nex-bootstrap")) : undefined;
     if (url.pathname.startsWith("/api/auth/") && mutating && (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site")) { json(response, 403, { error: "Invalid login request" }); return; }

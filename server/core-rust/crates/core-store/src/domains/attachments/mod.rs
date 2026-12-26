@@ -1,1 +1,330 @@
-//! D14 · attachments (group 4).
+mod objects;
+use crate::{
+    ReadTx,
+    postgres::{PgTx, PgWrite, db_error},
+};
+use core_domain::{
+    Result,
+    domains::{
+        attachments::*,
+        sync_push::{crypto::Cipher, error, now_ms},
+    },
+};
+use core_wire::domains::attachments::{Annotation, ArchiveResult, File};
+pub use objects::*;
+use sqlx::{Row, postgres::PgRow};
+
+fn record(r: PgRow) -> Result<Record> {
+    Ok(Record {
+        file: File {
+            id: r.try_get("id").map_err(db_error)?,
+            bot_id: r.try_get("bot_id").map_err(db_error)?,
+            name: r.try_get("name").map_err(db_error)?,
+            mime: r.try_get("mime").map_err(db_error)?,
+            size: r.try_get("size").map_err(db_error)?,
+        },
+        session: r.try_get("session_id").map_err(db_error)?,
+        message: r.try_get("message_id").map_err(db_error)?,
+    })
+}
+pub enum Blob {
+    Local(Vec<String>),
+    Remote { key: String, digest: String },
+}
+impl<M: Send> PgTx<M> {
+    pub async fn check_selected_bot(&mut self, id: &str) -> Result<()> {
+        let w = self.context().wid();
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND status='deleted')",
+        )
+        .bind(w)
+        .bind(id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?
+        {
+            return Err(error(404, "助手不存在"));
+        }
+        Ok(())
+    }
+    pub async fn attachment_bot(&mut self, id: &str, active: bool) -> Result<bool> {
+        let w = self.context().wid();
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND status<>'deleted' AND (NOT $3 OR status='active'))")
+ .bind(w).bind(id).bind(active).fetch_one(self.connection()).await.map_err(db_error)
+    }
+    pub async fn attachment(&mut self, id: &str) -> Result<Option<Record>> {
+        let w = self.context().wid();
+        sqlx::query(
+            "SELECT * FROM app.chat_attachments WHERE wid=$1 AND id=$2 AND bot_id IS NOT NULL",
+        )
+        .bind(w)
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .map(record)
+        .transpose()
+    }
+    pub async fn attachment_blob(&mut self, id: &str) -> Result<Blob> {
+        let w = self.context().wid();
+        if let Some((key,digest))=sqlx::query_as::<_,(String,String)>("SELECT object_key,ciphertext_hash FROM app.attachment_objects WHERE wid=$1 AND attachment_id=$2")
+ .bind(w).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?{return Ok(Blob::Remote{key,digest})}
+        let pieces=sqlx::query_scalar::<_,String>("SELECT ciphertext FROM (
+ SELECT -1 AS part,ciphertext FROM app.attachment_bytes WHERE wid=$1 AND id=$2 UNION ALL
+ SELECT part,ciphertext FROM app.archive_part p JOIN app.archive_upload a USING(wid,id) WHERE p.wid=$1 AND p.id=$2 AND a.complete
+ ) b ORDER BY part").bind(w).bind(id).fetch_all(self.connection()).await.map_err(db_error)?;
+        if pieces.is_empty() {
+            return Err(bad("附件存储不可用"));
+        }
+        Ok(Blob::Local(pieces))
+    }
+    pub async fn annotations(
+        &mut self,
+        bot: &str,
+        revision: &str,
+        prefix: Option<&str>,
+        key: &Cipher,
+    ) -> Result<Vec<Annotation>> {
+        let w = self.context().wid();
+        sqlx::query_as::<_,(String,i64,i64,String)>("SELECT id,\"start\",\"end\",ciphertext FROM app.file_annotations WHERE wid=$1 AND bot_id=$2 AND revision IN ($3,$4) ORDER BY added,id")
+ .bind(w).bind(bot).bind(revision).bind(prefix.unwrap_or(revision)).fetch_all(self.connection()).await.map_err(db_error)?
+ .into_iter().map(|(id,start,end,c)|Ok(Annotation{id,start,end,body:key.open(&c)?.to_string()})).collect()
+    }
+    pub async fn attachment_revision(&mut self, bot: &str) -> Result<i64> {
+        let wid = self.context().wid();
+        Ok(sqlx::query_scalar(
+            "SELECT revision FROM app.attachment_revision WHERE wid=$1 AND bot_id=$2",
+        )
+        .bind(wid)
+        .bind(bot)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .unwrap_or(0))
+    }
+}
+impl PgWrite {
+    /// D25 takes this same transaction lock before changing the shared byte quota.
+    pub async fn attachment_lock(&mut self) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,400))")
+            .bind(w.to_string())
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn cancel_archive(&mut self, id: &str, bot: &str, session: &str) -> Result<()> {
+        self.attachment_lock().await?;
+        let w = self.context().wid();
+        sqlx::query("DELETE FROM app.archive_upload WHERE wid=$1 AND id=$2 AND bot_id=$3 AND session_id=$4 AND NOT complete").bind(w).bind(id).bind(bot).bind(session).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    async fn quota(&mut self, size: i64, cli: i64) -> Result<()> {
+        let w = self.context().wid();
+        let used:i64=sqlx::query_scalar("SELECT ((SELECT coalesce(sum(size),0) FROM app.chat_attachments WHERE wid=$1)+(SELECT coalesce(sum(size),0) FROM app.archive_upload WHERE wid=$1 AND NOT complete))::bigint")
+ .bind(w).fetch_one(self.connection()).await.map_err(db_error)?;
+        if cli < 0 || size <= 0 || used.saturating_add(cli).saturating_add(size) > 200 * MB as i64 {
+            return Err(bad("附件空间已满"));
+        }
+        Ok(())
+    }
+    pub async fn save_attachment(
+        &mut self,
+        upload: Upload,
+        session: &str,
+        cli: i64,
+        object_key: Option<&str>,
+    ) -> Result<ArchiveResult> {
+        self.attachment_lock().await?;
+        let Upload {
+            file,
+            ciphertext,
+            part,
+        } = upload;
+        let w = self.context().wid();
+        let at = now_ms();
+        if !self.attachment_bot(&file.bot_id, true).await? {
+            return Err(bad("助手不存在"));
+        }
+        if let Some(part) = part {
+            let mismatch = || bad("压缩包上传记录不匹配");
+            let conflict = || bad("压缩包分片顺序或内容不匹配");
+            if let Some(old) = self.attachment(&file.id).await? {
+                if old.file != file || old.session != session {
+                    return Err(mismatch());
+                }
+                return Ok(ArchiveResult::Complete { attachment: file });
+            }
+            let old=sqlx::query("SELECT *,NULL::text AS message_id FROM app.archive_upload WHERE wid=$1 AND id=$2 FOR UPDATE")
+ .bind(w).bind(&file.id).fetch_optional(self.connection()).await.map_err(db_error)?;
+            if let Some(old) = old {
+                let old = record(old)?;
+                if old.file != file || old.session != session {
+                    return Err(mismatch());
+                }
+            } else {
+                if let Some(key) = object_key
+                    && (self
+                        .effect_state(&object_effect(PUT, key)?)
+                        .await?
+                        .is_some()
+                        || self
+                            .effect_state(&object_effect(DELETE, key)?)
+                            .await?
+                            .is_some())
+                {
+                    return Err(mismatch());
+                }
+                if part.index != 0 {
+                    return Err(bad("请从头重试上传压缩包"));
+                }
+                self.quota(file.size, cli).await?;
+                sqlx::query("INSERT INTO app.archive_upload(wid,id,bot_id,session_id,name,size,mime,updated) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+ .bind(w).bind(&file.id).bind(&file.bot_id).bind(session).bind(&file.name).bind(file.size).bind(&file.mime).bind(at).execute(self.connection()).await.map_err(db_error)?;
+            }
+            let digests: Vec<String> = sqlx::query_scalar(
+                "SELECT digest FROM app.archive_part WHERE wid=$1 AND id=$2 ORDER BY part",
+            )
+            .bind(w)
+            .bind(&file.id)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            let mut next = digests.len() as i32;
+            if part.index > next
+                || part.index < next && digests.get(part.index as usize) != Some(&part.digest)
+            {
+                return Err(conflict());
+            }
+            if part.index == next {
+                sqlx::query("INSERT INTO app.archive_part VALUES($1,$2,$3,$4,$5)")
+                    .bind(w)
+                    .bind(&file.id)
+                    .bind(next)
+                    .bind(part.digest)
+                    .bind(ciphertext)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                next += 1;
+            }
+            sqlx::query(
+                "UPDATE app.archive_upload SET updated=$3,complete=$4 WHERE wid=$1 AND id=$2",
+            )
+            .bind(w)
+            .bind(&file.id)
+            .bind(at)
+            .bind(next == part.count)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            if next < part.count {
+                return Ok(ArchiveResult::Next { next_part: next });
+            }
+            self.insert_file(&file, session, at).await?;
+        } else {
+            self.quota(file.size, cli).await?;
+            self.insert_file(&file, session, at).await?;
+            sqlx::query("INSERT INTO app.attachment_bytes VALUES($1,$2,$3)")
+                .bind(w)
+                .bind(&file.id)
+                .bind(ciphertext)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        if let Some(key) = object_key {
+            self.stage_object(&file.id, key, at).await?
+        }
+        Ok(ArchiveResult::Complete { attachment: file })
+    }
+    async fn insert_file(&mut self, f: &File, session: &str, at: i64) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query("INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+ .bind(w).bind(&f.id).bind(&f.bot_id).bind(session).bind(&f.name).bind(&f.mime).bind(f.size).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn attachment_links(
+        &mut self,
+        ids: &[String],
+        bot: &str,
+        session: &str,
+    ) -> Result<String> {
+        if ids.len() > 5 || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
+        {
+            return Err(bad("最多添加 5 个附件"));
+        }
+        let mut out = vec![];
+        for id in ids {
+            let r = self
+                .attachment(id)
+                .await?
+                .filter(|r| r.session == session && r.file.bot_id == bot)
+                .ok_or(bad("附件不可用，请重新上传"))?;
+            out.push(format!(
+                "[{}](/api/attachments/{id})",
+                r.file.name.replace(['[', ']', '\\'], "_")
+            ));
+        }
+        Ok(out.join("\n"))
+    }
+    pub async fn bind_attachments(
+        &mut self,
+        ids: &[String],
+        bot: &str,
+        session: &str,
+        message: &str,
+    ) -> Result<()> {
+        let w = self.context().wid();
+        let count=sqlx::query("UPDATE app.chat_attachments SET message_id=$5 WHERE wid=$1 AND id=ANY($2) AND bot_id=$3 AND session_id=$4 AND (message_id IS NULL OR message_id=$5)")
+ .bind(w).bind(ids).bind(bot).bind(session).bind(message).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if count != ids.len() as u64 {
+            return Err(bad("附件消息未保存"));
+        }
+        Ok(())
+    }
+    pub async fn withdraw_attachment(&mut self, id: &str) -> Result<()> {
+        let w = self.context().wid();
+        sqlx::query("DELETE FROM app.chat_attachments WHERE wid=$1 AND id=$2")
+            .bind(w)
+            .bind(id)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        self.notify_on_commit("attachments.objects");
+        Ok(())
+    }
+    pub async fn change_annotation(
+        &mut self,
+        bot: &str,
+        revision: &str,
+        prefix: Option<&str>,
+        note: Annotation,
+        remove: bool,
+        key: &Cipher,
+    ) -> Result<Vec<Annotation>> {
+        self.attachment_lock().await?;
+        if !self.attachment_bot(bot, false).await? {
+            return Err(error(404, "助手不存在"));
+        }
+        let w = self.context().wid();
+        if remove {
+            sqlx::query("DELETE FROM app.file_annotations WHERE wid=$1 AND bot_id=$2 AND revision IN ($3,$4) AND id=$5")
+ .bind(w).bind(bot).bind(revision).bind(prefix.unwrap_or(revision)).bind(note.id).execute(self.connection()).await.map_err(db_error)?;
+        } else if let Some(old) = self
+            .annotations(bot, revision, prefix, key)
+            .await?
+            .into_iter()
+            .find(|n| n.id == note.id)
+        {
+            if old != note {
+                return Err(error(409, "同一条注释已保存，请重新打开文件"));
+            }
+        } else {
+            sqlx::query("INSERT INTO app.file_annotations(wid,bot_id,revision,id,\"start\",\"end\",ciphertext) VALUES($1,$2,$3,$4,$5,$6,$7)")
+ .bind(w).bind(bot).bind(revision).bind(note.id).bind(note.start).bind(note.end).bind(key.seal(&note.body)?).execute(self.connection()).await.map_err(db_error)?;
+        }
+        self.annotations(bot, revision, prefix, key).await
+    }
+}

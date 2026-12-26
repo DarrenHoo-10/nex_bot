@@ -1,0 +1,199 @@
+use super::*;
+use crate::http::BoundedBody;
+use axum::http::{HeaderMap, Uri};
+use core_domain::access::WriteFence;
+use core_store::postgres::Outcome;
+use core_wire::domains::sync_push::{Binding, Channel, PushRef};
+use tokio::time::{Instant, timeout_at};
+use uuid::Uuid;
+
+pub(super) async fn register(
+    State(app): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    Required(call): Required<Call>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: BoundedBody,
+) -> Result<Response, ApiError> {
+    let id = session(&ctx)?;
+    let sync = app.service::<Sync>()?;
+    let client = sync.access.verify(&ctx, "", "", &call).await?;
+    if !client.owner
+        || client.device_id.is_none()
+        || !headers
+            .get("authorization")
+            .is_some_and(|s| s.as_bytes().starts_with(b"Bearer "))
+    {
+        return Err(error(403, "仅限本人登录的客户端").into());
+    }
+    let Some((push, topic)) = sync
+        .push
+        .as_ref()
+        .and_then(|p| p.topic.as_deref().map(|t| (p, t)))
+    else {
+        return Ok(ok(json!({"enabled":false})));
+    };
+    let data: Value =
+        serde_json::from_slice(&body.read().await?).map_err(|_| CoreError::MalformedBody)?;
+    if !data.is_object() {
+        return Err(CoreError::MalformedBody.into());
+    }
+    let client = sync.access.verify(&ctx, "", "", &call).await.map_err(|e| {
+        if e == CoreError::Unauthorized {
+            error(401, "登录已失效")
+        } else {
+            e
+        }
+    })?;
+    if !client.owner || client.device_id.is_none() {
+        return Err(CoreError::Forbidden.into());
+    }
+    if uri.path().ends_with("/unregister") {
+        let mut tx = app.store()?.write(&ctx, &fence).await?;
+        tx.unregister_push(id).await?;
+        tx.commit().await?;
+    } else {
+        let r = Registration::parse(&data, topic)?;
+        let mut hashes = vec![crypto::hash(&r.token)];
+        hashes.extend(r.activity.as_ref().map(crypto::hash));
+        let binding = Binding {
+            target: ctx.wid(),
+            version: Uuid::new_v4(),
+            hashes,
+        };
+        // Transfer first, so even a failed local commit disables the old owner.
+        push.directory.bind(&binding, &call).await?;
+        let mut tx = app.store()?.write(&ctx, &fence).await?;
+        tx.register_push(id, &client, &r, &push.cipher, binding.version)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(ok(json!({"enabled":true})))
+}
+enum Preflight {
+    Skip,
+    Transferred,
+    Send(Delivery),
+}
+async fn preflight(
+    run: &jobs::Run,
+    push: &Push,
+    p: &PushRef,
+    call: &Call,
+) -> core_domain::Result<Preflight> {
+    if p.expires_ms <= now_ms() {
+        return Ok(Preflight::Skip);
+    }
+    let store = run.state.store()?;
+    let address = if matches!(p.channel, Channel::Apns | Channel::Activity) {
+        let Some(address) = store.read(&run.context).await?.push_address(p).await? else {
+            return Ok(Preflight::Skip);
+        };
+        Some(address)
+    } else {
+        None
+    };
+    let wid = run.context.wid();
+    let binding = Binding {
+        target: wid,
+        version: p.version,
+        hashes: vec![p.digest.clone()],
+    };
+    let payload = push
+        .provider
+        .prepare(wid, p, address.as_ref().map(|a| a.session.as_str()), call)
+        .await?;
+    if !push.directory.current(&binding, call).await? {
+        return Ok(Preflight::Transferred);
+    }
+    let Some(payload) = payload else {
+        return Ok(Preflight::Skip);
+    };
+    let (token, sandbox) = if let Some(a) = address {
+        (Some(push.cipher.open(&a.ciphertext)?), a.sandbox)
+    } else {
+        (None, false)
+    };
+    Ok(Preflight::Send(Delivery {
+        reference: p.clone(),
+        payload,
+        token,
+        sandbox,
+    }))
+}
+pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
+    let sync = run.state.service::<Sync>()?;
+    let Some(push) = &sync.push else {
+        return Ok(Some(Instant::now() + Duration::from_secs(15)));
+    };
+    let store = run.state.store()?;
+    for _ in 0..16 {
+        if run.stop.is_cancelled() {
+            break;
+        }
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.recover_effects().await?;
+        let Some(attempt) = tx.claim_due("push", 1).await?.pop() else {
+            let delay = tx.push_delay().await?;
+            tx.commit().await?;
+            return Ok(Some(Instant::now() + Duration::from_millis(delay)));
+        };
+        let Ok(p) = serde_json::from_str::<PushRef>(&attempt.payload_ref) else {
+            tx.end_preflight(&attempt, false).await?;
+            tx.commit().await?;
+            continue;
+        };
+        tx.commit().await?;
+        let call = Call {
+            deadline: Instant::now() + Duration::from_secs(12),
+            cancel: run.stop.child_token(),
+        };
+        let checked = timeout_at(call.deadline, preflight(&run, push, &p, &call)).await;
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        let delivery = match checked {
+            Ok(Ok(Preflight::Send(d)))
+                if p.expires_ms > now_ms()
+                    && call.check().is_ok()
+                    && (d.token.is_none() || tx.push_address(&p).await?.is_some()) =>
+            {
+                d
+            }
+            result => {
+                if matches!(result, Ok(Ok(Preflight::Transferred))) {
+                    tx.remove_transferred(&p).await?;
+                }
+                let retry = matches!(result, Err(_) | Ok(Err(_))) || call.check().is_err();
+                tx.end_preflight(&attempt, retry).await?;
+                tx.commit().await?;
+                continue;
+            }
+        };
+        tx.sending_for(&attempt, Duration::from_secs(30)).await?;
+        tx.commit().await?;
+        let call = Call {
+            deadline: Instant::now() + Duration::from_secs(12),
+            cancel: run.stop.child_token(),
+        };
+        let outcome = if call.check().is_err() || p.expires_ms <= now_ms() {
+            Ok(Ok(ProviderResult::NotExecuted))
+        } else {
+            timeout_at(call.deadline, push.provider.deliver(delivery, &call)).await
+        };
+        use ProviderResult::*;
+        let (result, status) = match outcome {
+            Ok(Ok(Accepted)) => (Outcome::Sent("accepted"), Some(200)),
+            Ok(Ok(Gone)) => (Outcome::Failed, Some(410)),
+            Ok(Ok(Rejected(code))) => (Outcome::Failed, Some(code)),
+            Ok(Ok(NotExecuted)) => (Outcome::RetryNotExecuted, None),
+            _ => (Outcome::Unknown, None),
+        };
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.finish(&attempt, result).await?;
+        if let Some(status) = status {
+            tx.push_result(&p, status).await?
+        }
+        tx.commit().await?;
+    }
+    Ok(Some(Instant::now()))
+}

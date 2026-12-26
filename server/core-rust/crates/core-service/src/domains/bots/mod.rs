@@ -152,6 +152,13 @@ async fn command(
         _ => data["id"].as_str(),
     };
     let mut tx = store.write(&ctx, &fence).await?;
+    // Authorizers may take row locks too. Always enter the shared queue first.
+    if matches!(
+        action,
+        Action::Create | Action::Model | Action::Approval | Action::Archive | Action::Execute
+    ) {
+        tx.lock_workflow().await?;
+    }
     let access = hooks.authorize(&mut tx, action, target).await?;
     if action.owner_only() && !access.owner {
         return Err(error(403, "无权管理助手").into());
@@ -192,6 +199,7 @@ async fn command(
                     .await?;
                 tx.commit().await?;
                 tx = store.write(&ctx, &fence).await?;
+                tx.lock_workflow().await?;
                 hooks.authorize(&mut tx, action, Some(id)).await?;
                 preview.preview_id
             };
@@ -223,20 +231,31 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
     if matches!(run.phase, jobs::Phase::Recover) {
         tx.bootstrap_bots(bots.links.as_ref()).await?;
     }
-    tx.recover_bot_objects().await?;
+    let mut more = tx.recover_bot_objects().await?;
     tx.commit().await?;
-    // Bound the work per wakeup. Never hold a transaction during object I/O.
-    let mut more = true;
-    for _ in 0..16 {
+    // Check for work without entering the workflow queue on idle wakeups.
+    // next_cleanup rechecks eligibility under the workflow lock.
+    let pending = store.read(&run.context).await?.bot_cleanup_due().await?;
+    for step in 0..if pending { 16 } else { 0 } {
         if run.stop.is_cancelled() {
             return Ok(None);
         }
         let mut tx = write().await?;
         let Some(work) = tx.next_cleanup().await? else {
-            more = false;
             break;
         };
-        if tx.clean_bot(bots.links.as_ref(), &work).await.is_err() {
+        more |= step == 15;
+        if let Err(error) = tx.clean_bot(bots.links.as_ref(), &work).await {
+            if error == CoreError::StaleFence {
+                return Err(error);
+            }
+            let reason = match error {
+                CoreError::Busy => "busy",
+                CoreError::Conflict => "conflict",
+                CoreError::MissingService => "missing service",
+                _ => "cleanup failed",
+            };
+            eprintln!("WARN: bots.lifecycle deferred page ({reason})");
             drop(tx);
             let mut retry = write().await?;
             retry.retry_cleanup(&work).await?;

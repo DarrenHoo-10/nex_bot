@@ -2,7 +2,7 @@
 -- Deferred for integration: (wid,workspace_id,owner_user_id) -> memberships,
 -- (wid,model_connection_id,workspace_id,owner_user_id) -> model_connections.
 ALTER TABLE app.bots
-    ADD COLUMN workspace_id text NOT NULL DEFAULT 'personal',
+    ADD COLUMN workspace_id text NOT NULL DEFAULT '',
     ADD COLUMN name text NOT NULL DEFAULT '',
     ADD COLUMN instructions text NOT NULL DEFAULT '',
     ADD COLUMN model_connection_id text,
@@ -14,7 +14,11 @@ ALTER TABLE app.bots
     ADD COLUMN legacy_seq bigint NOT NULL,
     ADD UNIQUE(wid,legacy_seq), ADD UNIQUE(wid,legacy_id),
     ADD UNIQUE(wid,id,workspace_id,owner_user_id);
-CREATE TRIGGER bots_state AFTER INSERT OR UPDATE OR DELETE ON app.bots FOR EACH ROW EXECUTE FUNCTION app.state_event();
+SELECT control.attach_legacy_seq('app.bots','legacy_seq');
+-- As in 0300, inserting a bare 0002 identity anchor is not a visible profile change.
+CREATE TRIGGER bots_insert AFTER INSERT ON app.bots FOR EACH ROW
+    WHEN (NEW.workspace_id <> '') EXECUTE FUNCTION app.state_event();
+CREATE TRIGGER bots_state AFTER UPDATE OR DELETE ON app.bots FOR EACH ROW EXECUTE FUNCTION app.state_event();
 CREATE TRIGGER bots_deleted AFTER UPDATE OF status ON app.bots FOR EACH ROW
     WHEN (OLD.status <> 'deleted' AND NEW.status='deleted') EXECUTE FUNCTION app.privacy_event();
 
@@ -82,6 +86,8 @@ CREATE TABLE app.bot_lifecycle_objects (
   wid uuid NOT NULL REFERENCES control.workspace,
   operation_id text NOT NULL,
   object_key text NOT NULL,
+  -- Old rows still need an outbox entry. NULL once queued.
+  enqueue_at bigint DEFAULT 0,
   PRIMARY KEY (wid,operation_id,object_key),
   FOREIGN KEY(wid,operation_id) REFERENCES app.bot_lifecycle_operations(wid,id) DEFERRABLE INITIALLY DEFERRED
 );
@@ -151,9 +157,10 @@ CREATE TABLE app.bot_skills (
 );
 SELECT control.protect('app.bot_skills'), control.guard('app.bot_skills');
 
+CREATE INDEX bot_objects_due ON app.bot_lifecycle_objects(wid,enqueue_at,operation_id,object_key) WHERE enqueue_at IS NOT NULL;
 CREATE INDEX bot_projects_bot ON app.bot_projects(wid,bot_id);
 CREATE INDEX bot_custom_avatars_created ON app.bot_custom_avatars(wid,created_at DESC);
-CREATE INDEX bot_lifecycle_pending ON app.bot_lifecycle_operations(wid,retry_at,created_at) WHERE phase<>'done';
+CREATE INDEX bot_lifecycle_pending ON app.bot_lifecycle_operations(wid,retry_at,created_at,id) WHERE phase<>'done';
 
 -- A ticket is bound to the current writer boot, as in the Node in-memory map.
 CREATE TABLE app.bot_previews(
@@ -185,6 +192,9 @@ CREATE TABLE app.bot_object_cleanup(
     UNIQUE(wid,effect_key), FOREIGN KEY(wid,operation_id) REFERENCES app.bot_lifecycle_operations(wid,id)
 );
 SELECT control.protect('app.bot_object_cleanup'),control.guard('app.bot_object_cleanup');
+CREATE INDEX bot_cleanup_operation ON app.bot_object_cleanup(wid,operation_id);
+CREATE INDEX bot_reservation_token ON app.bot_object_reservations(wid,token);
+CREATE INDEX bot_avatar_key ON app.bot_avatar_objects(wid,object_key);
 
 -- Serialize child writes with the preview/execute lock on the bot. A message
 -- queued behind a deletion cannot become part of an already confirmed purge.

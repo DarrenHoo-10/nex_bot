@@ -24,6 +24,7 @@ CREATE TABLE app.model_connections (
   CHECK (status <> 'active' OR credential_ref IS NOT NULL)
 );
 SELECT control.protect('app.model_connections'), control.guard('app.model_connections');
+SELECT control.attach_legacy_seq('app.model_connections','legacy_seq');
 
 CREATE TABLE app.model_options (
   wid uuid NOT NULL REFERENCES control.workspace,
@@ -146,6 +147,7 @@ CREATE TABLE app.assistant_usage (
 );
 SELECT control.protect('app.assistant_usage'), control.guard('app.assistant_usage');
 
+CREATE INDEX assistant_usage_running ON app.assistant_usage(wid,id) WHERE status='running';
 CREATE INDEX assistant_usage_bank ON app.assistant_usage(wid,bot_id,created_at);
 CREATE INDEX assistant_usage_maintain ON app.assistant_usage(wid,conversation_id,purpose,created_at);
 CREATE INDEX model_connection_address ON app.model_connections(wid,provider_id,endpoint) WHERE status <> 'revoked';

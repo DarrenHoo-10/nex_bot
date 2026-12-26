@@ -1,4 +1,6 @@
 use super::*;
+
+pub const RECOVERY_PAGE: i64 = 64;
 pub struct Reservation<'a> {
     pub request: &'a str,
     pub bot: &'a str,
@@ -33,8 +35,21 @@ impl PgWrite {
     }
     pub async fn recover_model_usage(&mut self) -> Result<u64> {
         let boot = self.fence().owner_boot();
-        Ok(sqlx::query("UPDATE app.assistant_usage SET status='unknown',finished_at=$1 WHERE wid=app.current_wid() AND status='running' AND owner_boot IS DISTINCT FROM $2")
-            .bind(now()).bind(boot).execute(self.connection()).await.map_err(db_error)?.rows_affected())
+        Ok(sqlx::query(
+            "WITH stale AS (
+            SELECT id FROM app.assistant_usage WHERE wid=app.current_wid()
+              AND status='running' AND owner_boot IS DISTINCT FROM $2
+              ORDER BY id LIMIT $3 FOR UPDATE
+        ) UPDATE app.assistant_usage u SET status='unknown',finished_at=$1
+          FROM stale WHERE u.wid=app.current_wid() AND u.id=stale.id",
+        )
+        .bind(now())
+        .bind(boot)
+        .bind(RECOVERY_PAGE)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?
+        .rows_affected())
     }
     pub async fn finish_usage(
         &mut self,
@@ -100,12 +115,15 @@ impl<M: Send> PgTx<M> {
 }
 
 impl PgWrite {
-    pub async fn recover_model_effects(&mut self) -> Result<()> {
+    pub async fn recover_model_effects(&mut self) -> Result<u64> {
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Internal)?;
-        sqlx::query("UPDATE app.outbox SET state=CASE WHEN state='sending' THEN 'unknown' ELSE 'cancelled' END,claim_until=NULL
-        WHERE wid=app.current_wid() AND kind LIKE 'models.%' AND state IN ('claimed','sending') AND (claim_epoch<>$1 OR claim_until<=clock_timestamp())")
-        .bind(epoch).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        Ok(sqlx::query("WITH stale AS (
+            SELECT effect_key FROM app.outbox WHERE wid=app.current_wid() AND kind LIKE 'models.%'
+              AND state IN ('claimed','sending') AND (claim_epoch<>$1 OR claim_until<=clock_timestamp())
+              ORDER BY claim_until,effect_key LIMIT $2 FOR UPDATE SKIP LOCKED
+        ) UPDATE app.outbox x SET state=CASE WHEN state='sending' THEN 'unknown' ELSE 'cancelled' END,claim_until=NULL
+          FROM stale WHERE x.wid=app.current_wid() AND x.effect_key=stale.effect_key")
+            .bind(epoch).bind(RECOVERY_PAGE).execute(self.connection()).await.map_err(db_error)?.rows_affected())
     }
 }
 

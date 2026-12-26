@@ -70,7 +70,9 @@ pub fn now() -> i64 {
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 /// All hooks receive the same scoped transaction. D02 must recheck the session,
 /// owner, account flags and any deleted bot before returning network policy.
-pub trait Links<W>: Send + Sync {
+pub trait Links<W, R>: Send + Sync {
+    /// Repeat the same session and scope checks in a read-only snapshot, without row locks.
+    fn authorize_read<'a>(&'a self, tx: &'a mut R, bot: Option<&'a str>) -> Pending<'a, Account>;
     fn authorize<'a>(&'a self, tx: &'a mut W, bot: Option<&'a str>) -> Pending<'a, Account>;
     fn running<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, bool>;
     /// D06: None as old assigns active, unbound, non-external bots.

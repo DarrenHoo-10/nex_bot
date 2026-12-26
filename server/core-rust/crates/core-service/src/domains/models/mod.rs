@@ -20,8 +20,8 @@ use core_domain::{
 };
 use core_store::{
     ReadTx, Store, WriteTx,
-    domains::models::Listing,
-    postgres::{Attempt, Outcome, PgStore, PgWrite},
+    domains::models::{Listing, RECOVERY_PAGE},
+    postgres::{Attempt, Outcome, PgRead, PgStore, PgWrite},
 };
 use core_wire::public::LegacyResponse;
 pub use image::*;
@@ -34,7 +34,7 @@ use tokio::sync::Mutex;
 
 pub struct Models {
     pub cipher: Arc<WorkspaceCipher>,
-    pub links: Arc<dyn Links<PgWrite>>,
+    pub links: Arc<dyn Links<PgWrite, PgRead>>,
     catalog_url: Url,
     disabled: bool,
     usage: Mutex<Option<(uuid::Uuid, Instant, Vec<Value>)>>,
@@ -43,7 +43,7 @@ pub struct Models {
 impl Models {
     pub fn new(
         cipher: Arc<WorkspaceCipher>,
-        links: Arc<dyn Links<PgWrite>>,
+        links: Arc<dyn Links<PgWrite, PgRead>>,
         disabled: bool,
     ) -> Self {
         Self {
@@ -158,26 +158,39 @@ impl Request<'_> {
     async fn write(&self) -> Result<PgWrite> {
         self.store.write(self.ctx, self.fence).await
     }
+    async fn authorized_read(&self, bot: Option<&str>, action: Action) -> Result<PgRead> {
+        if self.ctx.session().is_none() || !matches!(self.ctx.principal(), Principal::User(_)) {
+            return Err(CoreError::Forbidden);
+        }
+        let mut tx = self.store.read(self.ctx).await?;
+        let account = self.models.links.authorize_read(&mut tx, bot).await?;
+        action.check(account.owner)?;
+        Ok(tx)
+    }
     async fn run(&self, action: Action, v: &Value) -> Result<Value> {
         let m = self.models;
-        let mut tx = self.write().await?;
         let bot = v["botId"].as_str();
-        let account = m.authorize(&mut tx, bot, action).await?;
         match action {
-            Action::Retired => Err(error(410, "请刷新页面，从现有模型列表选择生图模型")),
+            Action::Retired => {
+                self.authorized_read(bot, action).await?;
+                Err(error(410, "请刷新页面，从现有模型列表选择生图模型"))
+            }
             Action::Limits | Action::Refresh => {
+                let mut tx = self.authorized_read(bot, action).await?;
                 let scope = limits::Scope::parse(v)?;
-                drop(tx);
                 let outcome = if action == Action::Refresh {
-                    Some(self.refresh(v["force"] == true).await?)
+                    drop(tx);
+                    let status = self.refresh(v["force"] == true).await?;
+                    tx = self.authorized_read(bot, action).await?;
+                    Some(status)
                 } else {
                     None
                 };
-                let mut tx = self.write().await?;
-                m.authorize(&mut tx, bot, action).await?;
                 tx.model_limits(&scope, outcome).await
             }
             Action::List => {
+                let mut tx = self.write().await?;
+                let account = m.authorize(&mut tx, bot, action).await?;
                 let listing =
                     Listing::new(&tx.model_book(None).await?, &m.cipher, v, &account.network)?;
                 let attempt = self
@@ -187,6 +200,9 @@ impl Request<'_> {
                     .active(provider::list(&listing, &account.network))
                     .await?;
                 let mut tx = self.write().await?;
+                if res.is_ok() {
+                    tx.lock_workflow().await?;
+                }
                 tx.finish(
                     &attempt,
                     if res.is_ok() {
@@ -201,11 +217,13 @@ impl Request<'_> {
                 }
                 tx.commit().await?;
                 let items = res?;
-                let mut tx = self.write().await?;
-                m.authorize(&mut tx, bot, action).await?;
+                self.authorized_read(bot, action).await?;
                 Ok(json!(items))
             }
             _ => {
+                let mut tx = self.write().await?;
+                tx.lock_workflow().await?;
+                let account = m.authorize(&mut tx, bot, action).await?;
                 if matches!(action, Action::Config | Action::Save)
                     && matches!(account.network, Network::Public { .. })
                 {
@@ -221,6 +239,7 @@ impl Request<'_> {
                     )
                     .await?;
                     tx = self.write().await?;
+                    tx.lock_workflow().await?;
                     if m.authorize(&mut tx, bot, action).await? != account {
                         return Err(CoreError::Forbidden);
                     }
@@ -327,12 +346,19 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     stop: jobs::Stop::Cancel,
     run: |run| {
         Box::pin(async move {
-            let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-            if matches!(run.phase, jobs::Phase::Recover) {
-                tx.recover_model_usage().await?;
+            let store = run.state.store()?;
+            let full = RECOVERY_PAGE as u64;
+            let mut usage = matches!(run.phase, jobs::Phase::Recover);
+            while !run.stop.is_cancelled() {
+                let mut tx = store.write(&run.context, &run.fence).await?;
+                usage = usage && tx.recover_model_usage().await? == full;
+                let more = tx.recover_model_effects().await? == full;
+                tx.commit().await?;
+                if !usage && !more {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tx.recover_model_effects().await?;
-            tx.commit().await?;
             Ok(None)
         })
     },

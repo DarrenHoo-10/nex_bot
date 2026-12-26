@@ -134,6 +134,8 @@ impl Mirror {
                 }
                 fields.push(Column {
                     nullable: required == 0,
+                    envelope_prefix: (table == "cli_agent_images" && column == "ciphertext")
+                        .then_some("oss-gcm-v1:"),
                     ..Column::new(column, kind)
                 });
                 write!(ddl, ",{} {sql}", quote(column)).expect("DDL");
@@ -172,8 +174,7 @@ impl Mirror {
             if with_rowid {
                 writeln!(
                     self.ddl,
-                    "CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq
-                    ON app.{target} FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();"
+                    "SELECT control.attach_legacy_seq('app.{target}','legacy_seq');"
                 )
                 .expect("trigger");
             }
@@ -379,8 +380,8 @@ async fn real_schema_inventory() {
         );
         assert!(resumed.sealed);
         let sequences: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM control.legacy_sequence WHERE wid=$1")
-                .bind(db.wid)
+            sqlx::query_scalar("SELECT count(*) FROM control.legacy_binding WHERE target IN
+                (SELECT oid FROM pg_class WHERE relnamespace='app'::regnamespace AND left(relname,2)='s_')")
                 .fetch_one(&db.admin)
                 .await
                 .expect("sealed sequences");

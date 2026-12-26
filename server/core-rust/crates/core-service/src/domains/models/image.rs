@@ -102,8 +102,8 @@ impl Models {
         .await?;
         tx.commit().await?;
         let (bytes, mime) = result?;
-        let mut tx = request.write().await?;
-        self.links.authorize(&mut tx, None).await?;
+        let mut tx = store.read(ctx).await?;
+        self.links.authorize_read(&mut tx, None).await?;
         let book = tx.model_book(None).await?;
         let (current, _, _) = select(&book, Some(&json!(id)))?;
         if stamp(current) != before {

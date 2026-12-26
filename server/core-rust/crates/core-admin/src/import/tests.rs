@@ -1,3 +1,4 @@
+mod envelopes;
 mod legacy_seq;
 mod optional_ciphertext;
 mod real_schema;
@@ -770,7 +771,10 @@ async fn jsonb_numbers_preserve_decimal_digits_and_empty_keys_round_trip() {
         let db = source::Source::open(&copy.0, MAP).expect("source");
         assert!(matches!(
             db.page(&MAP[0], &[], 1, None),
-            Err(Error::Invalid)
+            Err(Error::InvalidSource {
+                table: "numbers",
+                column: "payload"
+            })
         ));
     }
     isolated(|db| async move {
@@ -825,6 +829,9 @@ fn empty_cipher_requires_explicit_metadata_on_row_or_unique_related_row() {
     for (value, good) in [
         ("'a','','obj',hex(zeroblob(32))", true),
         ("'a','','  ',hex(zeroblob(32))", false),
+        ("'a','',' obj',hex(zeroblob(32))", false),
+        ("'a','','obj ',hex(zeroblob(32))", false),
+        ("'a','','o'||char(10)||'bj',hex(zeroblob(32))", false),
         ("'a','bad','obj',hex(zeroblob(32))", false),
         ("'a','','obj','bad'", false),
         ("'a','','obj',NULL", false),
@@ -840,10 +847,20 @@ fn empty_cipher_requires_explicit_metadata_on_row_or_unique_related_row() {
             Err(Error::Invalid)
         ));
     }
-    let maps = [
-        LINKED,
-        Mapping::omit("attachment_objects", Disposition::Skip),
-    ];
+    const OBJECTS: Mapping = Mapping {
+        ignored: &["rowid"],
+        ..Mapping::copy(
+            "attachment_objects",
+            "objects",
+            &["rowid"],
+            &[
+                Column::new("attachment_id", Kind::Text),
+                Column::new("object_key", Kind::Text),
+                Column::new("ciphertext_hash", Kind::Text),
+            ],
+        )
+    };
+    let maps = [LINKED, OBJECTS];
     for (values, good) in [
         ("('a','obj',hex(zeroblob(32)))", true),
         ("('b','obj',hex(zeroblob(32)))", false),
@@ -859,6 +876,26 @@ fn empty_cipher_requires_explicit_metadata_on_row_or_unique_related_row() {
             INSERT INTO files VALUES('a',''); INSERT INTO attachment_objects VALUES{values};"));
         let db = source::Source::open(&copy.0, &maps).expect("source");
         assert_eq!(db.page(&LINKED, &[], 1, Some(&key)).is_ok(), good);
+        let skipped = [
+            LINKED,
+            Mapping::omit("attachment_objects", Disposition::Skip),
+        ];
+        assert!(matches!(
+            source::Source::open(&copy.0, &skipped),
+            Err(Error::Mapping)
+        ));
+        const IGNORED: Mapping = Mapping {
+            ignored: &["rowid", "ciphertext_hash"],
+            columns: &[
+                Column::new("attachment_id", Kind::Text),
+                Column::new("object_key", Kind::Text),
+            ],
+            ..OBJECTS
+        };
+        assert!(matches!(
+            source::Source::open(&copy.0, &[LINKED, IGNORED]),
+            Err(Error::Mapping)
+        ));
     }
     let copy = CopyDb::new(
         "CREATE TABLE files(id TEXT PRIMARY KEY,ciphertext TEXT);
@@ -939,4 +976,164 @@ async fn cycle_commits_before_dependent_pages_and_verification_can_pause() {
         assert_eq!((report.inserted,report.checked,report.verified_tables),(0,5,3));
         assert!(report.sealed);
     }).await;
+}
+
+#[tokio::test]
+async fn invalid_json_identifies_only_the_source_table_and_column() {
+    const MAP: &[Mapping] = &[Mapping::copy(
+        "incoming",
+        "checked_json",
+        &["id"],
+        &[
+            Column::new("id", Kind::Integer),
+            Column::new("valid", Kind::Jsonb),
+            Column {
+                target: "packed",
+                ..Column::new("bad", Kind::Jsonb)
+            },
+        ],
+    )];
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        db.phase("IMPORTING").await;
+        let ddl=format!("CREATE TABLE app.checked_json(wid uuid,id bigint,valid jsonb,packed jsonb,PRIMARY KEY(wid,id));
+            SELECT control.protect('app.checked_json'),control.guard('app.checked_json');{PROVISION}");
+        db.admin.execute(ddl.as_str()).await.expect("target");
+        for value in [
+            r#"{"x":["\u0000"]}"#,
+            r#"{"a\u0000b":1}"#,
+            r#"{"x":"\u0000","x":"ok"}"#,
+            r#"{"value":1e-20000}"#,
+            r#"{"huge":1e200000}"#,
+        ] {
+            let copy =
+                CopyDb::new("CREATE TABLE incoming(id INTEGER PRIMARY KEY,valid TEXT,bad TEXT)");
+            Connection::open(&copy.0)
+                .expect("source")
+                .execute("INSERT INTO incoming VALUES(1,'{}',?)", [value])
+                .expect("seed");
+            let err = run(&db, &copy, MAP, &plan(db.wid))
+                .await
+                .expect_err("invalid source");
+            assert_eq!(
+                err,
+                Error::InvalidSource {
+                    table: "incoming",
+                    column: "bad"
+                }
+            );
+            assert_eq!(err.to_string(), "源数据无效（incoming.bad）");
+            db.admin
+                .execute("DELETE FROM control.import_batch")
+                .await
+                .expect("reset isolated batch");
+        }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn running_import_rejects_same_workspace_and_releases_on_retry() {
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        db.phase("IMPORTING").await;
+        let copy = CopyDb::new(PREFS);
+        let plan = plan(db.wid);
+        let files = [copy.snapshot()];
+        // A different process holds the server-side lock. Its connection
+        // must not prevent a different workspace from starting.
+        let mut conn = db.import.acquire().await.expect("dedicated backend");
+        conn.close_on_drop();
+        let key = target::lock_workspace(&mut conn, db.wid)
+            .await
+            .expect("external import");
+        let mut other = db.import.acquire().await.expect("other backend");
+        other.close_on_drop();
+        target::lock_workspace(&mut other, Uuid::new_v4())
+            .await
+            .expect("independent scope");
+        let result = plan.run(&db.import, &files, |_| true).await;
+        assert!(matches!(result, Err(Error::AlreadyRunning)));
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(key)
+            .execute(&mut *conn)
+            .await
+            .expect("release");
+        drop(conn);
+        drop(other);
+
+        // Poll the first import to a database wait. The other future must
+        // finish before the first can commit, even with the same pool.
+        let mut blocker = db.admin.begin().await.expect("blocker");
+        blocker
+            .execute("LOCK TABLE app.user_preferences IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("lock");
+        let first = plan.run(&db.import, &files, |_| true);
+        tokio::pin!(first);
+        tokio::select! {
+            biased;
+            _=&mut first=>panic!("first finished before unlock"),
+            result=plan.run(&db.import,&files,|_|true)=>assert!(matches!(result,Err(Error::AlreadyRunning))),
+        }
+        blocker.rollback().await.expect("unblock first");
+        assert_eq!(first.await.expect("first").inserted, 3);
+        assert_eq!(
+            plan.run(&db.import, &files, |_| true)
+                .await
+                .expect("retry")
+                .inserted,
+            0
+        );
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn cycle_timeout_override_is_local_to_the_component() {
+    const COLUMNS: &[Column] = &[Column::new("id", Kind::Integer)];
+    const MAP: &[Mapping] = &[
+        Mapping {
+            defaults: &["limit_seen"],
+            ..Mapping::copy("cyclic", "cyclic", &["id"], COLUMNS)
+        },
+        Mapping {
+            defaults: &["limit_seen"],
+            ..Mapping::copy("plain", "plain", &["id"], COLUMNS)
+        },
+    ];
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        db.phase("IMPORTING").await;
+        let ddl=format!("CREATE TABLE app.cyclic(wid uuid,id bigint,limit_seen interval DEFAULT current_setting('transaction_timeout')::interval,
+              PRIMARY KEY(wid,id),FOREIGN KEY(wid,id) REFERENCES app.cyclic(wid,id) DEFERRABLE);
+            CREATE TABLE app.plain(wid uuid,id bigint,limit_seen interval DEFAULT current_setting('transaction_timeout')::interval,
+              PRIMARY KEY(wid,id),FOREIGN KEY(wid,id) REFERENCES app.cyclic(wid,id));
+            SELECT control.protect('app.cyclic'),control.guard('app.cyclic');
+            SELECT control.protect('app.plain'),control.guard('app.plain');{PROVISION}");
+        db.admin.execute(ddl.as_str()).await.expect("fixtures");
+        let copy = CopyDb::new(
+            "CREATE TABLE cyclic(id INTEGER PRIMARY KEY); INSERT INTO cyclic VALUES(1);
+            CREATE TABLE plain(id INTEGER PRIMARY KEY); INSERT INTO plain VALUES(1);",
+        );
+        let plan = plan(db.wid);
+        let files = [Snapshot {
+            path: &copy.0,
+            tables: MAP,
+        }];
+        assert!(matches!(
+            plan.run_with_cycle_timeout(&db.import, &files, 0, |_| true)
+                .await,
+            Err(Error::Mapping)
+        ));
+        plan.run_with_cycle_timeout(&db.import, &files, 600, |_| true)
+            .await
+            .expect("cycle override");
+        let correct: bool = sqlx::query_scalar(
+            "SELECT c.limit_seen=interval '600 seconds' AND p.limit_seen=interval '300 seconds'
+            FROM app.cyclic c CROSS JOIN app.plain p",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .expect("limits");
+        assert!(correct);
+    }
+    isolated(scenario).await;
 }

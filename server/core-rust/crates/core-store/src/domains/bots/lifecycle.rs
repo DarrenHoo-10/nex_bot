@@ -97,13 +97,7 @@ impl PgWrite {
         ticket: &str,
         archive_id: Option<&str>,
     ) -> Result<Operation> {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended(app.current_wid()::text||$1,606))",
-        )
-        .bind(request)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
+        self.lock_workflow().await?;
         if let Some((previous,owner))=sqlx::query_as::<_,(String,String)>("SELECT preview_id,bot_id FROM app.bot_lifecycle_operations WHERE wid=app.current_wid() AND id=$1")
         .bind(request).fetch_optional(self.connection()).await.map_err(db_error)?{
         if previous!=ticket||archive_id.is_some_and(|id|owner!=id){return Err(error(409,"操作标识已使用"))}
@@ -118,9 +112,6 @@ impl PgWrite {
         }
         if archive_id.is_some_and(|bot| action != "archive" || bot != id) {
             return Err(changed());
-        }
-        if action == "reset_memory" {
-            self.lock_models().await?;
         }
         let bot = self.lock_bot(&id).await?;
         // A ticket identifies the target. Recheck the actual resource, even
@@ -259,6 +250,7 @@ impl PgWrite {
         Ok(id)
     }
     pub async fn next_cleanup(&mut self) -> Result<Option<Work>> {
+        self.lock_workflow().await?;
         let row=sqlx::query_as::<_,(String,String,String,String)>("SELECT id,bot_id,phase,page_cursor FROM app.bot_lifecycle_operations
       WHERE wid=app.current_wid() AND phase<>'done' AND retry_at<=$1 ORDER BY retry_at,created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED")
         .bind(now()).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -275,6 +267,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn clean_bot(&mut self, links: &Ports, w: &Work) -> Result<()> {
+        self.lock_workflow().await?;
         let phase = Phase::parse(&w.phase)?;
         let retired = sqlx::query_scalar::<_, String>(
             "SELECT status FROM app.bots WHERE wid=app.current_wid() AND id=$1 FOR UPDATE",
@@ -352,11 +345,22 @@ impl PgWrite {
     }
 }
 impl<M: Send> PgTx<M> {
+    pub async fn bot_cleanup_due(&mut self) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.bot_lifecycle_operations
+            WHERE wid=app.current_wid() AND phase<>'done' AND retry_at<=$1)",
+        )
+        .bind(now())
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
     pub async fn bot_operation(&mut self, request: &str) -> Result<Operation> {
         let (replacement_id,phase,retry,pending,failed)=sqlx::query_as::<_,(Option<String>,String,i64,bool,bool)>(
         "SELECT replacement_id,phase,retry_at,
          EXISTS(SELECT FROM app.bot_lifecycle_objects WHERE wid=o.wid AND operation_id=o.id),
-         EXISTS(SELECT FROM app.bot_object_cleanup c JOIN app.outbox x ON x.wid=c.wid AND x.effect_key=c.effect_key
+         EXISTS(SELECT FROM app.bot_lifecycle_objects WHERE wid=o.wid AND operation_id=o.id AND enqueue_at>0)
+         OR EXISTS(SELECT FROM app.bot_object_cleanup c JOIN app.outbox x ON x.wid=c.wid AND x.effect_key=c.effect_key
           WHERE c.wid=o.wid AND c.operation_id=o.id AND (x.state IN ('unknown','failed') OR x.state='ready' AND x.attempts>0))
         FROM app.bot_lifecycle_operations o WHERE wid=app.current_wid() AND id=$1")
         .bind(request).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"操作不存在"))?;

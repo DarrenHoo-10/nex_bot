@@ -1,3 +1,303 @@
-//! D05 · dictation (group 4).
+pub mod doubao;
+pub mod google;
+use crate::http::{self, ApiError, AppState, Required, Route, StreamContext, Timeout, jobs};
+use axum::{
+    extract::{
+        State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::Uri,
+    response::Response,
+    routing::get,
+};
+use core_domain::{
+    CoreError, Result,
+    access::{WorkspaceContext, WriteFence},
+    domains::{
+        dictation::*,
+        sync_push::{Pending, now_ms, session},
+    },
+};
+use core_store::{
+    Store, WriteTx,
+    events::{Effect, EffectKey},
+    postgres::{Attempt, Outcome},
+};
+use core_wire::domains::dictation::{Event, FRAME_LIMIT, Failure, PATH};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep_until, timeout, timeout_at},
+};
 
-pub const ROUTES: &[crate::http::Route] = &[];
+pub const ROUTES: &[Route] = &[Route::new(PATH, Timeout::Stream, || get(open)).write()];
+pub const JOBS: &[jobs::Job] = &[jobs::Job {
+    name: "dictation.warm",
+    owner: jobs::Owner::Workspace,
+    schedule: jobs::Schedule::Every(Duration::from_secs(60)),
+    stop: jobs::Stop::Cancel,
+    run: |run| {
+        Box::pin(async move {
+            let service = run.state.service::<Dictation>()?;
+            if let Some(p) = &service.provider {
+                timeout(HANDSHAKE, p.warmup())
+                    .await
+                    .map_err(|_| CoreError::Timeout)??;
+            }
+            Ok(None)
+        })
+    },
+}];
+
+pub struct Dictation {
+    pub permits: Permits,
+    pub access: Arc<dyn Access>,
+    pub provider: Option<Arc<dyn Provider>>,
+    pub account_workspaces: bool,
+}
+fn env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+pub fn configured_provider() -> Option<Arc<dyn Provider>> {
+    let hotwords = std::env::var("NEXBOT_DICTATION_HOTWORDS")
+        .unwrap_or_else(|_| "NexBot,NexAgent".into())
+        .split([',', '，', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    match env("NEXBOT_DICTATION_PROVIDER")
+        .unwrap_or_else(|| "doubao".into())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "doubao" => Some(Arc::new(doubao::Doubao::from_environment(hotwords)?)),
+        "google" => Some(Arc::new(google::Google::from_environment(hotwords)?)),
+        _ => None,
+    }
+}
+async fn open(
+    State(app): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(fence): Required<WriteFence>,
+    Required(stream): Required<StreamContext>,
+    uri: Uri,
+    upgrade: WebSocketUpgrade,
+) -> std::result::Result<Response, ApiError> {
+    if uri.query().is_some() {
+        return Err(CoreError::NotFound.into());
+    }
+    let service = app.service::<Dictation>()?;
+    let permit = service.permits.acquire(
+        ctx.wid(),
+        session(&ctx)?,
+        ctx.request_id(),
+        if service.account_workspaces { 2 } else { 4 },
+    )?;
+    let mut call = stream.operation();
+    call.deadline = Instant::now() + HANDSHAKE;
+    let login = timeout_at(call.deadline, service.access.session(&ctx, &call))
+        .await
+        .map_err(|_| CoreError::Busy)??;
+    if login.expires_at <= now_ms() || login.revoked.is_cancelled() {
+        return Err(CoreError::Unauthorized.into());
+    }
+    Ok(http::websocket(
+        upgrade.max_message_size(FRAME_LIMIT),
+        stream,
+        move |socket| {
+            Box::pin(async move {
+                if permit.activate().is_err() {
+                    return;
+                }
+                let mut utterance = Utterance {
+                    app,
+                    ctx,
+                    fence,
+                    attempt: None,
+                };
+                let result = utterance.run(socket, &service, &login, &permit).await;
+                drop(permit);
+                let _ = utterance.record(result).await;
+            })
+        },
+    ))
+}
+struct Utterance {
+    app: AppState,
+    ctx: WorkspaceContext,
+    fence: WriteFence,
+    attempt: Option<Attempt>,
+}
+impl Utterance {
+    /// Only the unique live stream owns the PCM. An interrupted attempt has
+    /// no replayable payload and may never be claimed by another connection.
+    async fn begin(&mut self) -> Result<()> {
+        let store = self.app.store()?;
+        let stream = self.ctx.request_id().to_string();
+        let kind = format!("dictation.{stream}");
+        let key = EffectKey::new("dictation", &stream, "stt", 0)?;
+        let mut tx = store.write(&self.ctx, &self.fence).await?;
+        tx.enqueue(Effect {
+            wid: self.ctx.wid(),
+            key: key.clone(),
+            kind: kind.clone(),
+            payload_ref: stream,
+            due_ms: now_ms(),
+        })
+        .await?;
+        tx.commit().await?;
+        let mut tx = store.write(&self.ctx, &self.fence).await?;
+        let attempt = tx
+            .claim_due(&kind, 1)
+            .await?
+            .pop()
+            .filter(|a| a.key == key)
+            .ok_or(CoreError::Conflict)?;
+        tx.commit().await?;
+        let mut tx = store.write(&self.ctx, &self.fence).await?;
+        tx.sending_for(&attempt, Duration::from_secs(350)).await?;
+        tx.commit().await?;
+        self.attempt = Some(attempt);
+        store.validate(&self.ctx, &self.fence).await
+    }
+    async fn record(self, finalized: bool) -> Result<()> {
+        if let Some(a) = self.attempt {
+            let mut tx = self.app.store()?.write(&self.ctx, &self.fence).await?;
+            tx.finish(
+                &a,
+                if finalized {
+                    Outcome::Sent("final")
+                } else {
+                    Outcome::Unknown
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+    async fn run(
+        &mut self,
+        ws: &mut WebSocket,
+        service: &Dictation,
+        login: &Login,
+        permit: &Permit,
+    ) -> bool {
+        let mut stream = Stream::default();
+        let mut upstream: Option<Pending<'_, ()>> = None;
+        let mut queue = None;
+        let capacity = Arc::new(tokio::sync::Semaphore::new(MAX_QUEUE));
+        let mut provider_failed = false;
+        let mut upstream_cutoff = None;
+        let (events, mut replies) = mpsc::channel(16);
+        let expires = Instant::now()
+            + Duration::from_millis(
+                login.expires_at.saturating_sub(now_ms()).clamp(0, 86400000) as u64
+            );
+        let last = loop {
+            if provider_failed && replies.is_empty() {
+                break Some(Event::Error {
+                    code: Failure::Failed,
+                });
+            }
+            let action = tokio::select! {
+            biased;
+            ()=permit.cancelled.cancelled()=>Stream::error(Failure::Unauthorized),
+            ()=login.revoked.cancelled()=>Stream::error(Failure::Unauthorized),
+            ()=sleep_until(expires)=>Stream::error(Failure::Unauthorized),
+            ()=sleep_until(stream.next_timeout())=>stream.timeout(),
+            item=replies.recv()=>item.map_or_else(||Stream::error(Failure::Failed),|v|stream.provider(v)),
+            _=async{if let Some(run)=&mut upstream{run.await.ok()}else{std::future::pending().await}},if upstream.is_some()=>{
+                upstream=None;
+                provider_failed=true;
+                continue
+            },
+            incoming=ws.recv()=>match incoming{
+                Some(Ok(Message::Text(s)))=>stream.command(&s),
+                Some(Ok(Message::Binary(data)))=>stream.audio(&data),
+                Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
+                _=>break None
+            }
+            };
+            match action {
+                Action::Ignore => {}
+                Action::End(output) => break output,
+                Action::Start => {
+                    let Some(p) = &service.provider else {
+                        break Some(Event::Error {
+                            code: Failure::Unavailable,
+                        });
+                    };
+                    if !matches!(
+                        timeout_at(stream.next_timeout(), self.begin()).await,
+                        Ok(Ok(()))
+                    ) {
+                        break Some(Event::Error {
+                            code: Failure::Failed,
+                        });
+                    }
+                    let (send, rx) = mpsc::channel(128);
+                    upstream_cutoff = p.half_close_after().map(|delay| Instant::now() + delay);
+                    queue = Some(send);
+                    upstream = Some(p.recognize(rx, events.clone()));
+                }
+                Action::Audio(pcm, last) => {
+                    // The Google RPC deliberately half-closes five seconds before
+                    // the client limit. Continue draining late client audio.
+                    if upstream_cutoff.is_some_and(|t| Instant::now() >= t) {
+                        continue;
+                    }
+                    if !queue.as_ref().is_some_and(|tx| {
+                        queued(pcm, &capacity).is_ok_and(|chunk| tx.try_send(chunk).is_ok())
+                            && (!last || tx.try_send(Input::Finish).is_ok())
+                    }) {
+                        break Some(Event::Error {
+                            code: Failure::Failed,
+                        });
+                    }
+                }
+                Action::Finish => {
+                    if upstream_cutoff.is_some_and(|t| Instant::now() >= t) {
+                        continue;
+                    }
+                    if !queue
+                        .as_ref()
+                        .is_some_and(|tx| tx.try_send(Input::Finish).is_ok())
+                    {
+                        break Some(Event::Error {
+                            code: Failure::Failed,
+                        });
+                    }
+                }
+                Action::Send(e) => {
+                    if send(ws, &e).await.is_err() {
+                        break None;
+                    }
+                }
+            }
+        };
+        drop(upstream);
+        if let Some(e) = last {
+            let _ = send(ws, &e).await;
+            matches!(e, Event::Transcript { last: true, .. })
+        } else {
+            false
+        }
+    }
+}
+async fn send(ws: &mut WebSocket, event: &Event) -> Result<()> {
+    let text = serde_json::to_string(event).map_err(|_| CoreError::Internal)?;
+    timeout(Duration::from_secs(5), ws.send(Message::Text(text.into())))
+        .await
+        .map_err(|_| CoreError::Timeout)?
+        .map_err(|_| CoreError::Busy)
+}
+async fn emit(tx: &mpsc::Sender<Event>, event: Event) -> Result<()> {
+    tx.send(event).await.map_err(|_| CoreError::Busy)
+}
+#[cfg(test)]
+mod tests;

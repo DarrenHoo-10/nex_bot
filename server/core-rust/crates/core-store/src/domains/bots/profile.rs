@@ -13,7 +13,7 @@ impl PgWrite {
             return Err(fail("请选择有效的头像"));
         }
         let instructions = instructions(&data["instructions"])?;
-        self.lock_models().await?;
+        self.lock_workflow().await?;
         let connection: Option<String> = if external {
             None
         } else {
@@ -59,8 +59,8 @@ impl PgWrite {
         if action.local_only() {
             local(access.platform.is_some())?
         }
-        if action == Action::Model {
-            self.lock_models().await?;
+        if matches!(action, Action::Model | Action::Approval) {
+            self.lock_workflow().await?;
         }
         let bot = self.lock_bot(id).await?;
         let mut response = json!({"ok":true});

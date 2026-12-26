@@ -21,10 +21,24 @@ pub enum Error {
     Unmapped,
     Mapping,
     Invalid,
+    InvalidSource {
+        table: &'static str,
+        column: &'static str,
+    },
+    AlreadyRunning,
     Integrity,
     Database,
     Key,
     Interrupted,
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyRunning => f.write_str("已有导入在运行"),
+            Self::InvalidSource { table, column } => write!(f, "源数据无效（{table}.{column}）"),
+            _ => write!(f, "{self:?}"),
+        }
+    }
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl From<rusqlite::Error> for Error {
@@ -106,6 +120,8 @@ pub struct Column {
     pub target: &'static str,
     pub kind: Kind,
     pub nullable: bool,
+    /// Opt in to a wrapped object key on an OffloadableCiphertext column.
+    pub envelope_prefix: Option<&'static str>,
     pub convert: Option<fn(Value) -> Result<Value>>,
     pub derive: Option<fn(RowView<'_>) -> Result<Value>>,
 }
@@ -116,6 +132,7 @@ impl Column {
             target: name,
             kind,
             nullable: false,
+            envelope_prefix: None,
             convert: None,
             derive: None,
         }
@@ -170,6 +187,16 @@ pub struct Mapping {
     pub validate: fn(RowView<'_>) -> Result<()>,
 }
 impl Mapping {
+    fn invalid_source(&self, c: &Column) -> Error {
+        Error::InvalidSource {
+            table: self.source,
+            column: if c.source.is_empty() {
+                c.target
+            } else {
+                c.source
+            },
+        }
+    }
     pub const fn copy(
         source: &'static str,
         target: &'static str,
@@ -295,32 +322,62 @@ impl Plan<'_> {
         &self,
         pool: &PgPool,
         files: &[Snapshot<'_>],
+        progress: impl FnMut(&Report) -> bool,
+    ) -> Result<Report> {
+        self.run_with_cycle_timeout(pool, files, 300, progress)
+            .await
+    }
+
+    /// Override only the transaction deadline for a single cyclic component.
+    pub async fn run_with_cycle_timeout(
+        &self,
+        pool: &PgPool,
+        files: &[Snapshot<'_>],
+        seconds: u32,
         mut progress: impl FnMut(&Report) -> bool,
     ) -> Result<Report> {
-        if self.version.is_empty() || files.is_empty() || !(1..=10_000).contains(&self.chunk_size) {
+        if self.version.is_empty()
+            || files.is_empty()
+            || !(1..=10_000).contains(&self.chunk_size)
+            || !(1..=2_147_483).contains(&seconds)
+        {
             return Err(Error::Mapping);
         }
-        let mut import = Import::inspect(self, files)?;
-        let version = format!("{}:{}", self.version, self.chunk_size);
+        let _running = target::Running::enter(self.wid)?;
         // Temporary relations outlive page commits. Never lend a session
         // with staging data to another caller, even after cancellation.
         let mut conn = pool.acquire().await?;
         conn.close_on_drop();
-        let dst =
-            target::Destination::begin(&mut conn, self.wid, &import.snapshot, &version).await?;
-        import.report.batch = dst.batch;
-        import.load(&mut conn, &dst, &mut progress).await?;
-        import.verify(&mut conn, &dst, &mut progress).await?;
-        for ((_, hash), file) in import.sources.iter().zip(files) {
-            if source::fingerprint(file.path)? != *hash {
-                return Err(Error::Integrity);
+        let lock_key = target::lock_workspace(&mut conn, self.wid).await?;
+        let result: Result<Report> = async {
+            let mut import = Import::inspect(self, files)?;
+            let version = format!("{}:{}", self.version, self.chunk_size);
+            let dst =
+                target::Destination::begin(&mut conn, self.wid, &import.snapshot, &version).await?;
+            import.report.batch = dst.batch;
+            import.load(&mut conn, &dst, seconds, &mut progress).await?;
+            import.verify(&mut conn, &dst, &mut progress).await?;
+            for ((_, hash), file) in import.sources.iter().zip(files) {
+                if source::fingerprint(file.path)? != *hash {
+                    return Err(Error::Integrity);
+                }
             }
+            if self.seal {
+                dst.finish(&mut conn).await?;
+                import.report.sealed = true;
+            }
+            Ok(import.report)
         }
-        if self.seal {
-            dst.finish(&mut conn).await?;
-            import.report.sealed = true;
-        }
-        Ok(import.report)
+        .await;
+        // Release synchronously for immediate retries. Dropping the dedicated
+        // connection is the fallback when cancelled or disconnected.
+        let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(lock_key)
+            .execute(&mut *conn)
+            .await;
+        let report = result?;
+        unlocked?;
+        Ok(report)
     }
 }
 
@@ -411,6 +468,7 @@ impl<'a> Import<'a> {
         &mut self,
         conn: &mut sqlx::PgConnection,
         dst: &target::Destination,
+        cycle_seconds: u32,
         progress: &mut impl FnMut(&Report) -> bool,
     ) -> Result<()> {
         let groups = dst
@@ -419,6 +477,10 @@ impl<'a> Import<'a> {
         for group in groups {
             let mut tx = dst.transaction(conn).await?;
             if group.cyclic {
+                sqlx::query("SELECT set_config('transaction_timeout',$1,true)")
+                    .bind(format!("{cycle_seconds}s"))
+                    .execute(&mut *tx)
+                    .await?;
                 sqlx::query("SET CONSTRAINTS ALL DEFERRED")
                     .execute(&mut *tx)
                     .await?;
@@ -605,7 +667,7 @@ fn import_preferences(args: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("Import failed ({error:?})");
+            eprintln!("Import failed ({error})");
             ExitCode::FAILURE
         }
     }

@@ -139,14 +139,6 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    /// Shared by D06 and D08 before taking provider-dependent business locks.
-    pub async fn lock_models(&mut self) -> Result<()> {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(app.current_wid()::text,150))")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(())
-    }
     pub async fn save_model_catalog(&mut self, catalog: &Catalog) -> Result<()> {
         sqlx::query("INSERT INTO app.model_catalog(wid,updated_at,etag,providers) VALUES(app.current_wid(),$1,$2,$3)
         ON CONFLICT(wid) DO UPDATE SET updated_at=excluded.updated_at,etag=excluded.etag,providers=excluded.providers")
@@ -164,7 +156,7 @@ impl PgWrite {
     }
     /// Returns the connection to bind in D06 and the legacy response.
     pub async fn save_bot_model(&mut self, bot: &Bot<'_>, v: &Value) -> Result<(String, Value)> {
-        self.lock_models().await?;
+        self.lock_workflow().await?;
         let book = self.model_book(Some(bot.id)).await?;
         let current = book
             .bot_connection(bot)

@@ -1,4 +1,4 @@
-//! D06. Writers lock the model namespace first when necessary, then the
+//! D06. Cross-domain writers take the workflow lock before locking the
 //! bot row. A lifecycle ticket is checked under that same row lock.
 mod lifecycle;
 pub use lifecycle::Work;
@@ -61,6 +61,7 @@ impl PgWrite {
         .await
     }
     pub async fn bootstrap_bots(&mut self, links: &Ports) -> Result<()> {
+        self.lock_workflow().await?;
         let n=sqlx::query("INSERT INTO app.agent_bootstrap(wid,id,completed_at) VALUES(app.current_wid(),1,$1) ON CONFLICT DO NOTHING")
             .bind(now()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if n > 0 {
@@ -75,6 +76,7 @@ impl PgWrite {
         new: Option<&str>,
         external: &[String],
     ) -> Result<()> {
+        self.lock_workflow().await?;
         sqlx::query("UPDATE app.bots SET model_connection_id=$2 WHERE wid=app.current_wid() AND
            (model_connection_id=$1 OR ($1 IS NULL AND model_connection_id IS NULL AND status='active' AND NOT(id=ANY($3))))")
             .bind(old).bind(new).bind(external).execute(self.connection()).await.map_err(db_error)?;

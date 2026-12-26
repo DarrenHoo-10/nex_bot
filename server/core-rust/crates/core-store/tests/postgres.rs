@@ -756,7 +756,7 @@ async fn late_success_and_proven_non_delivery_decisions() {
 }
 
 #[tokio::test]
-async fn legacy_sequence_is_per_workspace_and_cursor_writers_lock_before_allocating() {
+async fn legacy_sequence_is_shared_and_cursor_writers_lock_before_allocating() {
     const INSERT: &str =
         "INSERT INTO app.legacy_feed(wid,id) VALUES(app.current_wid(),$1) RETURNING legacy_seq";
     const LOCK: &str =
@@ -765,10 +765,8 @@ async fn legacy_sequence_is_per_workspace_and_cursor_writers_lock_before_allocat
         db.admin.execute("CREATE TABLE app.legacy_feed(
                 wid uuid,id text,legacy_seq bigint NOT NULL,PRIMARY KEY(wid,id),UNIQUE(wid,legacy_seq));
             SELECT control.protect('app.legacy_feed'),control.guard('app.legacy_feed');
-            CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.legacy_feed
-                FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
-            SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';
-            SELECT control.init_legacy_seq(wid,'app.legacy_feed') FROM control.workspace;")
+            SELECT control.attach_legacy_seq('app.legacy_feed','legacy_seq');
+            SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';")
             .await.expect("two fresh workspaces");
         let other: Uuid = sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
             .bind(db.wid)
@@ -789,14 +787,15 @@ async fn legacy_sequence_is_per_workspace_and_cursor_writers_lock_before_allocat
             INSERT INTO app.legacy_feed(wid,id) VALUES(app.current_wid(),'first')";
         db.seed(&store, &ctx, &f, seed).await;
         db.seed(&db.other, &foreign, &f2, seed).await;
-        let starts: Vec<i64> = sqlx::query_scalar("SELECT legacy_seq FROM app.legacy_feed")
-            .fetch_all(&db.admin)
-            .await
-            .expect("independent counters");
-        assert_eq!(starts, [1, 1]);
+        let starts: Vec<i64> =
+            sqlx::query_scalar("SELECT legacy_seq FROM app.legacy_feed ORDER BY legacy_seq")
+                .fetch_all(&db.admin)
+                .await
+                .expect("shared counter");
+        assert_eq!(starts, [1, 2]);
         assert!(
             db.runtime
-                .execute("SELECT * FROM control.legacy_sequence")
+                .execute("SELECT * FROM control.legacy_binding")
                 .await
                 .is_err()
         );
@@ -810,7 +809,7 @@ async fn legacy_sequence_is_per_workspace_and_cursor_writers_lock_before_allocat
         forged.rollback().await.expect("denied");
 
         // An ordinary sort key need not describe commit order. A consumer
-        // advancing to 3 now would never see 2 on its next incremental page.
+        // advancing to 4 now would never see 3 on its next incremental page.
         let mut early = bound(&db.runtime, &f).await;
         let mut late = bound(&db.runtime, &f).await;
         let a: i64 = sqlx::query_scalar(INSERT)
@@ -823,7 +822,7 @@ async fn legacy_sequence_is_per_workspace_and_cursor_writers_lock_before_allocat
             .fetch_one(&mut *late)
             .await
             .expect("late");
-        assert_eq!((a, b), (2, 3));
+        assert_eq!((a, b), (3, 4));
         late.commit().await.expect("later allocation commits first");
         let visible: Vec<i64> = sqlx::query_scalar(
             "SELECT legacy_seq FROM app.legacy_feed WHERE wid=$1 ORDER BY legacy_seq",
@@ -832,7 +831,7 @@ async fn legacy_sequence_is_per_workspace_and_cursor_writers_lock_before_allocat
         .fetch_all(&db.admin)
         .await
         .expect("visible");
-        assert_eq!(visible, [1, 3]);
+        assert_eq!(visible, [1, 4]);
         early.commit().await.expect("late commit of 2");
 
         let mut one = bound(&db.runtime, &f).await;
@@ -885,7 +884,7 @@ async fn legacy_sequence_is_per_workspace_and_cursor_writers_lock_before_allocat
             result=tokio::time::timeout(Duration::from_secs(1),blocked)=>result.expect("second waiting"),
         }
         one.commit().await.expect("publish first");
-        assert_eq!((first, second.await), (4, 5));
+        assert_eq!((first, second.await), (5, 6));
 
         let mut writer = bound(&db.runtime, &f).await;
         let kept: i64 = sqlx::query_scalar(
@@ -896,13 +895,12 @@ async fn legacy_sequence_is_per_workspace_and_cursor_writers_lock_before_allocat
         .await
         .expect("preserve order on upsert");
         assert_eq!(kept, 1);
-        let replaced: i64 = sqlx::query_scalar(
-            "UPDATE app.legacy_feed SET legacy_seq=NULL WHERE id='first' RETURNING legacy_seq",
-        )
-        .fetch_one(&mut *writer)
-        .await
-        .expect("explicit replacement");
-        assert!(replaced > 5);
+        assert!(
+            writer
+                .execute("UPDATE app.legacy_feed SET legacy_seq=NULL WHERE id='first'")
+                .await
+                .is_err()
+        );
         writer
             .rollback()
             .await
@@ -913,7 +911,7 @@ async fn legacy_sequence_is_per_workspace_and_cursor_writers_lock_before_allocat
             .fetch_one(&mut *next)
             .await
             .expect("allocate after rollback");
-        assert!(number > replaced);
+        assert!(number > 7);
         next.commit().await.expect("publish after gap");
     }
     isolated(scenario).await;

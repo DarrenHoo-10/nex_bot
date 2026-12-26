@@ -85,13 +85,13 @@ impl Listing {
 impl PgWrite {
     pub async fn model_command(
         &mut self,
-        links: &dyn Links<Self>,
+        links: &dyn Links<Self, crate::postgres::PgRead>,
         cipher: &WorkspaceCipher,
         network: &Network,
         action: Action,
         v: &Value,
     ) -> Result<Value> {
-        self.lock_models().await?;
+        self.lock_workflow().await?;
         let book = self.model_book(None).await?;
         let mut change = Change {
             audit: None,
@@ -370,7 +370,7 @@ impl PgWrite {
     }
     async fn protect(
         &mut self,
-        links: &dyn Links<Self>,
+        links: &dyn Links<Self, crate::postgres::PgRead>,
         c: &Connection,
         cipher: &WorkspaceCipher,
         v: Option<&Value>,
@@ -397,7 +397,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn save_model_names(&mut self, listing: &Listing, items: &Directory) -> Result<()> {
-        self.lock_models().await?;
+        self.lock_workflow().await?;
         let p = &listing.provider;
         let e = &listing.endpoint;
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.model_connections WHERE wid=app.current_wid() AND provider_id=$1 AND endpoint=$2 AND status<>'revoked')").bind(p).bind(e).fetch_one(self.connection()).await.map_err(db_error)?{return Ok(())}

@@ -1,1 +1,210 @@
-//! D04 · devices (group 4).
+use crate::import::{Column, Kind::*, Mapping};
+pub const TABLES: &[Mapping] = &[
+    Mapping::copy(
+        "devices",
+        "app.devices",
+        &["id"],
+        &[
+            Column::new("id", Text),
+            Column::new("workspace_id", Text),
+            Column::new("owner_user_id", Text),
+            Column::new("name", Text),
+            Column::new("platform", Text),
+            Column::new("protocol_version", Text),
+            Column::new("status", Text),
+            Column::new("capabilities_json", Text),
+            Column {
+                nullable: true,
+                ..Column::new("last_seen_at", Integer)
+            },
+            Column::new("created_at", Integer),
+            Column {
+                nullable: true,
+                ..Column::new("revoked_at", Integer)
+            },
+            Column::new("version", Integer),
+            Column {
+                nullable: true,
+                ..Column::new("session_id", Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("machine_id", Text)
+            },
+        ],
+    ),
+    Mapping::copy(
+        "device_credentials",
+        "app.device_credentials",
+        &["id"],
+        &[
+            Column::new("id", Text),
+            Column::new("device_id", Text),
+            Column::new("family_id", Text),
+            Column::new("generation", Integer),
+            Column::new("access_hash", Text),
+            Column::new("refresh_hash", Text),
+            Column::new("status", Text),
+            Column::new("issued_at", Integer),
+            Column::new("access_expires_at", Integer),
+            Column::new("refresh_idle_expires_at", Integer),
+            Column::new("family_expires_at", Integer),
+        ],
+    ),
+    Mapping::copy(
+        "device_enrollments",
+        "app.device_enrollments",
+        &["id"],
+        &[
+            Column::new("id", Text),
+            Column::new("poll_secret_hash", Text),
+            Column::new("verification_code_hash", Text),
+            Column::new("registration_json", Text),
+            Column::new("status", Text),
+            Column {
+                nullable: true,
+                ..Column::new("workspace_id", Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("owner_user_id", Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("approved_by_session_id", Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("device_id", Text)
+            },
+            Column::new("created_at", Integer),
+            Column::new("expires_at", Integer),
+            Column::new("version", Integer),
+        ],
+    ),
+    Mapping::copy(
+        "device_local_grants",
+        "app.device_local_grants",
+        &["device_id", "local_grant_id"],
+        &[
+            Column::new("device_id", Text),
+            Column::new("local_grant_id", Text),
+            Column::new("workspace_id", Text),
+            Column::new("owner_user_id", Text),
+            Column::new("policy_version", Integer),
+            Column::new("scope_json", Text),
+            Column::new("status", Text),
+            Column::new("reported_at", Integer),
+        ],
+    ),
+    Mapping::copy(
+        "device_grants",
+        "app.device_grants",
+        &["id"],
+        &[
+            Column::new("id", Text),
+            Column::new("workspace_id", Text),
+            Column::new("owner_user_id", Text),
+            Column::new("bot_id", Text),
+            Column::new("device_id", Text),
+            Column::new("local_grant_id", Text),
+            Column::new("local_policy_version", Integer),
+            Column::new("scope_json", Text),
+            Column::new("status", Text),
+            Column::new("created_at", Integer),
+            Column::new("expires_at", Integer),
+            Column::new("version", Integer),
+        ],
+    ),
+    Mapping::copy(
+        "device_calls",
+        "app.device_calls",
+        &["id"],
+        &[
+            Column::new("id", Text),
+            Column::new("workspace_id", Text),
+            Column::new("owner_user_id", Text),
+            Column::new("bot_id", Text),
+            Column::new("target_kind", Text),
+            Column::new("device_id", Text),
+            Column::new("grant_id", Text),
+            Column::new("local_grant_id", Text),
+            Column::new("grant_version", Integer),
+            Column::new("local_policy_version", Integer),
+            Column::new("status", Text),
+            Column::new("delivery_count", Integer),
+            Column::new("lease_seq", Integer),
+            Column {
+                nullable: true,
+                ..Column::new("lease_issued_at", Integer)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("lease_expires_at", Integer)
+            },
+            Column::new("deadline_at", Integer),
+            Column {
+                nullable: true,
+                ..Column::new("result_hash", Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("result_json", Text)
+            },
+            Column {
+                nullable: true,
+                ..Column::new("received_at", Integer)
+            },
+            Column::new("created_at", Integer),
+            Column::new("version", Integer),
+            Column::new("result_in_tool", Boolean),
+            Column {
+                nullable: true,
+                ..Column::new("wire_hash", Text)
+            },
+        ],
+    ),
+    Mapping::copy(
+        "device_resource_leases",
+        "app.device_resource_leases",
+        &["device_id", "resource"],
+        &[
+            Column::new("device_id", Text),
+            Column::new("resource", Text),
+            Column::new("task_id", Text),
+            Column::new("acquired_at", Integer),
+        ],
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::{Plan, Snapshot};
+    #[tokio::test]
+    async fn legacy_devices() {
+        core_store::postgres::fixture::isolated(|db| async move {
+            let path = std::env::temp_dir().join(format!("core_test_{}.db", uuid::Uuid::new_v4()));
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(include_str!("../../../../../fixtures/D04/legacy.sql"))
+                .unwrap();
+            db.phase("IMPORTING").await;
+            let plan = Plan {
+                wid: db.wid,
+                version: "D04",
+                chunk_size: 1,
+                secrets: None,
+                seal: false,
+            };
+            let snapshots = [Snapshot {
+                path: &path,
+                tables: TABLES,
+            }];
+            let report = plan.run(&db.import, &snapshots, |_| true).await;
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(report.unwrap().inserted, 7);
+        })
+        .await
+    }
+}
