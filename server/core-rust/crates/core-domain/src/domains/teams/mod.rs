@@ -1,1 +1,159 @@
-//! D23 · teams (group 7).
+//! Decisions shared by DCP, HTTP and recovery.
+use regex::Regex;
+use serde_json::{Value, json};
+use std::sync::LazyLock;
+pub const ENGINES: [&str; 4] = ["claude", "codex", "agy", "pi"];
+pub const TOPIC: &str = "cli.team";
+pub fn settings() -> Value {
+    json!({"dispatchMode":"prompt","maxWorkers":5,"allowNexInAsk":true,"networkProxy":"system","enabledEngines":ENGINES,"installedEngines":ENGINES,
+ "defaultPermissions":{"claude":"default","codex":"default","agy":"default","pi":"full"},"script":"","limits":{"mailPerHour":60,"idlePauseHours":24,"circuitBreakerFailures":3}})
+}
+pub fn clean_name(raw: &str) -> String {
+    static INTERNAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)</?nexbot-memory-context\b|<!--\s*nexagent-team:|^\s*\[NexAgent(?: team)?\]",
+        )
+        .expect("literal")
+    });
+    if INTERNAL.is_match(raw) {
+        return String::new();
+    }
+    raw.split(|ch: char| ch.is_whitespace() || ch.is_control())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+pub fn run_name<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let name = names
+        .into_iter()
+        .map(clean_name)
+        .find(|n| !n.is_empty())
+        .unwrap_or_else(|| "协作".into());
+    if name.chars().count() > 32 {
+        format!("{}…", name.chars().take(31).collect::<String>().trim_end())
+    } else {
+        name
+    }
+}
+pub fn limit_error(limit: i64, occupied: i64, review: bool) -> Option<String> {
+    let max = limit.clamp(1, 20);
+    let left = (max - occupied).max(0);
+    if left >= if review { 2 } else { 1 } {
+        return None;
+    }
+    Some(if review {
+        format!("自动审查需要两个工人名额（实现者和审查者各一个），当前剩余 {left} 个")
+    } else {
+        format!("已达到单次协作工人上限（{max} 个）")
+    })
+}
+pub fn acceptance(worker: &str, task: &str, gate: Option<&str>) -> String {
+    if let Some(phase) = gate {
+        return phase.into();
+    }
+    match (worker, task) {
+        ("failed", _) => "failed",
+        (_, "succeeded") => "accepted",
+        ("stopped", _) | (_, "cancelled") => "cancelled",
+        (_, "failed" | "blocked") => "failed",
+        (_, "running") => "implementing",
+        _ => "waiting",
+    }
+    .into()
+}
+pub fn valid_effort(engine: &str, effort: &str) -> bool {
+    matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
+        || effort == "minimal" && matches!(engine, "codex" | "pi")
+        || effort == "ultra" && engine == "codex"
+}
+pub fn valid_model(model: &str) -> bool {
+    model.len() <= 200
+        && model
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._@:/-[]".contains(&b))
+}
+pub fn mutating(command: &str) -> bool {
+    matches!(
+        command,
+        "start"
+            | "send"
+            | "reply"
+            | "approve"
+            | "stop"
+            | "decide"
+            | "done"
+            | "ask"
+            | "report"
+            | "escalate"
+            | "note"
+            | "wake"
+            | "pull-ack"
+    )
+}
+pub fn deny(command: &str, worker: bool, native: bool) -> Option<String> {
+    if matches!(command, "pull" | "pull-ack") && (!native || worker) {
+        return Some("内部命令仅限原生主会话使用".into());
+    }
+    Some(
+        match (worker, command) {
+            (true, "start") => "工人不能派活，复杂的部分可以用你自己的子代理",
+            (true, "status") => "工人请使用 `nex task` 查看当前任务，不能查看其他工人状态",
+            (true, "send") => {
+                "工人不能向其他工人发消息；需要主控处理请使用 `nex ask` 或 `nex escalate`"
+            }
+            (true, "decide") => "仅主会话可以裁决审查",
+            (true, "done") => "工人不能结束协作；完成任务后请运行 `nex report`",
+            (true, "reply" | "approve" | "read" | "stop" | "wake") => {
+                return Some(format!("仅主会话可以使用 `nex {command}`"));
+            }
+            (false, "task") => "当前会话不是协作工人，主会话请使用 `nex status` 或 `nex inbox`",
+            (false, "ask" | "report" | "escalate" | "note") => {
+                return Some(format!("仅协作工人可以使用 `nex {command}`"));
+            }
+            _ => return None,
+        }
+        .into(),
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn names() {
+        assert_eq!(
+            run_name([" <nexbot-memory-context>abc", "  修复\t 前端  "]),
+            "修复 前端"
+        );
+        assert_eq!(
+            run_name(["[NexAgent team] secret", "<!-- nexagent-team:"]),
+            "协作"
+        );
+        assert_eq!(
+            run_name([&*"工".repeat(33)]),
+            format!("{}…", "工".repeat(31))
+        );
+    }
+    #[test]
+    fn seats_and_dependency() {
+        assert!(limit_error(25, 20, false).is_some());
+        assert!(limit_error(5, 4, true).is_some());
+        assert!(limit_error(5, 3, true).is_none());
+        assert_eq!(acceptance("stopped", "succeeded", None), "accepted");
+        assert_eq!(
+            acceptance("active", "succeeded", Some("reviewing")),
+            "reviewing"
+        );
+    }
+    #[test]
+    fn caller_roles() {
+        assert!(deny("start", true, false).is_some());
+        assert!(deny("report", false, false).is_some());
+        assert!(deny("pull", false, false).is_some());
+        assert!(deny("pull", false, true).is_none());
+        assert!(valid_effort("pi", "minimal"));
+    }
+}
