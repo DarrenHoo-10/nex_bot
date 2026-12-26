@@ -1,5 +1,5 @@
-// Regenerate with Node 24. Only pure formatting and selection functions are
-// evaluated. No runtime, databases, shell processes or account credentials.
+// Regenerate with Node 24. Formatting and routing use synthetic data only.
+import { mobileSamples } from './mobile.mjs'
 import {execFileSync} from 'node:child_process'
 import {stripTypeScriptTypes} from 'node:module'
 import {writeFileSync} from 'node:fs'
@@ -78,5 +78,5 @@ const accounts=['private','public','missing','SAME','no','  ','old'].map(name=>{
 const holds=[20000,20001,26000,45000,60000,600000].map(left=>({left,lead:lib.hold(left)??null,bot:lib.botHold(left)??null}))
 if (holds.some(entry=>Number.isNaN(entry.bot)||Number.isNaN(entry.lead)))throw new Error('uninitialized legacy hold timeout')
 const steer=[29999,30000,30001].flatMap(t=>[true,false].map(hasAnchor=>{const input={hasAnchor,previousEnd:40,since:50,endAt:100,deviceEnd:60,mailCreatedAt:70,sentAt:90,latest:{state:'done'},ts:t+100};return {...input,expected:lib.steer(input)}}))
-const data={revision,accounts,holds,steer,relay:{statuses,samples,changes,row,progress},shots:images,pull:pull.map((rows,i)=>({sample:i,expected:lib.formatter.formatPullText('r',rows)})),models,choices:['A-PRO','agent pro','pro tiny','蓝鲸','pro','none'].map(name=>({name,expected:lib.matchHarnessModel({models},name)})),modelList:lib.formatModelList({models}),summaries:summaries.map(input=>({input,expected:lib.buildTeamReportBrief(input)})),script:lib.formatter.teamScriptBlock('  test  ')}
+const data={revision,accounts,holds,steer,mobile:mobileSamples(read,part),relay:{statuses,samples,changes,row,progress},shots:images,pull:pull.map((rows,i)=>({sample:i,expected:lib.formatter.formatPullText('r',rows)})),models,choices:['A-PRO','agent pro','pro tiny','蓝鲸','pro','none'].map(name=>({name,expected:lib.matchHarnessModel({models},name)})),modelList:lib.formatModelList({models}),summaries:summaries.map(input=>({input,expected:lib.buildTeamReportBrief(input)})),script:lib.formatter.teamScriptBlock('  test  ')}
 writeFileSync(new URL('legacy.json',import.meta.url),JSON.stringify(data,null,2)+'\n')

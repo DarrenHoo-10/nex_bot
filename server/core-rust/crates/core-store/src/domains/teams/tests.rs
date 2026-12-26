@@ -392,5 +392,7 @@ async fn queries_bypass_workflow_and_native_pull_waits_for_ack() {
     }
     isolated(scenario).await
 }
+#[path = "mobile_tests.rs"]
+mod mobile_tests;
 #[path = "recovery_tests.rs"]
 mod recovery_tests;

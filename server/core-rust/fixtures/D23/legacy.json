@@ -365,6 +365,112 @@
       "expected": true
     }
   ],
+  "mobile": {
+    "workers": [
+      {
+        "run": "active",
+        "key": "dev:pi:active",
+        "state": "active"
+      },
+      {
+        "run": "paused",
+        "key": "dev:pi:paused",
+        "state": "active"
+      },
+      {
+        "run": "finished",
+        "key": "dev:pi:finished",
+        "state": "stopped"
+      },
+      {
+        "run": "cancelled",
+        "key": "dev:pi:cancelled",
+        "state": "failed"
+      }
+    ],
+    "dispatches": [
+      {
+        "key": "dev:pi:bot-running",
+        "status": "running"
+      },
+      {
+        "key": "dev:pi:bot-reviewing",
+        "status": "reviewing"
+      },
+      {
+        "key": "dev:pi:bot-needs_user",
+        "status": "needs_user"
+      },
+      {
+        "key": "dev:pi:bot-accepted",
+        "status": "accepted"
+      },
+      {
+        "key": "dev:pi:bot-cancelled",
+        "status": "cancelled"
+      }
+    ],
+    "keys": [
+      "dev:pi:active",
+      "dev:pi:paused",
+      "dev:pi:finished",
+      "dev:pi:cancelled",
+      "dev:pi:bot-running",
+      "dev:pi:bot-reviewing",
+      "dev:pi:bot-needs_user",
+      "dev:pi:bot-accepted",
+      "dev:pi:bot-cancelled",
+      "dev:pi:lead-finished",
+      "other:pi:active",
+      "dev:pi:private"
+    ],
+    "turns": [
+      {
+        "since": 49,
+        "expected": [
+          "dev:pi:bot-accepted",
+          "dev:pi:bot-cancelled",
+          "dev:pi:lead-finished",
+          "other:pi:active",
+          "dev:pi:private"
+        ]
+      },
+      {
+        "since": 50,
+        "expected": [
+          "dev:pi:lead-finished",
+          "other:pi:active",
+          "dev:pi:private"
+        ]
+      },
+      {
+        "since": 75,
+        "expected": [
+          "dev:pi:lead-finished",
+          "other:pi:active",
+          "dev:pi:private"
+        ]
+      },
+      {
+        "since": 100,
+        "expected": [
+          "dev:pi:lead-finished",
+          "other:pi:active",
+          "dev:pi:private"
+        ]
+      },
+      {
+        "since": 101,
+        "expected": [
+          "dev:pi:bot-accepted",
+          "dev:pi:bot-cancelled",
+          "dev:pi:lead-finished",
+          "other:pi:active",
+          "dev:pi:private"
+        ]
+      }
+    ]
+  },
   "relay": {
     "statuses": [
       {
