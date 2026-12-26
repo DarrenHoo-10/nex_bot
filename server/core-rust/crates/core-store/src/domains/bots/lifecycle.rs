@@ -610,39 +610,3 @@ impl<M: Send> PgTx<M> {
         })
     }
 }
-
-/// A complete snapshot of sealed events. An empty snapshot is distinct
-/// from an unavailable database. It never supplies the bot or the action.
-pub struct ReturnLedger {
-    cut: Cut,
-    events: BTreeMap<String, String>,
-}
-impl ReturnLedger {
-    pub fn cut(&self) -> Cut {
-        self.cut
-    }
-    pub fn operation(&self, event_id: &str) -> Option<&str> {
-        self.events.get(event_id).map(String::as_str)
-    }
-}
-impl crate::postgres::PgRead {
-    pub async fn bot_return_ledger(&mut self, cut_id: Uuid) -> Result<ReturnLedger> {
-        let cut = Cut {
-            wid: self.context().wid(),
-            cut_id,
-            epoch: self.context().cut_epoch(),
-        };
-        let events = sqlx::query_as::<_, (String, String)>(
-            "SELECT event_id,operation_id FROM app.protection_commit
-             WHERE wid=app.current_wid() AND cut_id=$1 AND sealed",
-        )
-        .bind(cut_id)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        Ok(ReturnLedger {
-            cut,
-            events: events.into_iter().collect(),
-        })
-    }
-}
