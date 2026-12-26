@@ -27,13 +27,14 @@ impl PgWrite {
         }
         let already = one!(
             self,
-            "SELECT to_jsonb(state IN ('held','deciding') AND due_at>$3) FROM app.bot_cli_approvals WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2",
+            "SELECT jsonb_build_object('held',state IN ('held','deciding') AND due_at>$3,'bot',bot_id) FROM app.bot_cli_approvals WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2",
             key,
             rid,
             now
         );
         if !already.is_null() {
-            return Ok(already == true);
+            return Ok(already["held"] == true
+                && !port.groups().bot(self, s(&already, "bot")).await?.external);
         }
         if one!(
             self,
@@ -46,7 +47,7 @@ impl PgWrite {
         }
         let owner=one!(self,"SELECT jsonb_build_object('botId',b.id,'dispatchId',d.id,'conversationId',d.conversation_id,'sessionId',d.session_id,'title',d.title) FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id) WHERE d.wid=app.current_wid() AND d.session_key=$1 AND d.status='running' AND d.group_id IS NULL AND b.status='active' AND b.owner_user_id='local-owner'
  UNION ALL SELECT jsonb_build_object('botId',b.id,'conversationId',t.conversation_id,'sessionId',t.authorized_session_id,'title','NexAgent 会话') FROM (SELECT * FROM app.bot_cli_tool_records WHERE wid=app.current_wid() AND session_key=$1 AND sent_at>$2 ORDER BY sent_at DESC LIMIT 1) x JOIN app.tasks t ON (t.wid,t.id,t.bot_id)=(x.wid,x.task_id,x.bot_id) JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id) WHERE x.dispatch_id IS NULL AND x.action IN ('send','start') AND b.status='active' AND b.owner_user_id='local-owner' LIMIT 1",key,now-1800000);
-        if owner.is_null() {
+        if owner.is_null() || port.groups().bot(self, s(&owner, "botId")).await?.external {
             return Ok(false);
         }
         let routed = port
@@ -70,6 +71,31 @@ impl PgWrite {
         );
         self.team_changed(now).await?;
         Ok(true)
+    }
+    pub(super) async fn team_release_dispatch(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        dispatch: &str,
+        now: i64,
+    ) -> Result<()> {
+        let held = rows!(
+            self,
+            "SELECT jsonb_build_object('key',session_key,'id',request_id)
+            FROM app.bot_cli_approvals WHERE wid=app.current_wid() AND dispatch_id=$1
+            AND state IN ('held','deciding') ORDER BY due_at,request_id FOR UPDATE",
+            dispatch
+        );
+        for req in held {
+            self.team_bot_handoff(
+                cipher,
+                s(&req, "key"),
+                s(&req, "id"),
+                "派活已暂停或取消，待审批请求已转交用户",
+                now,
+            )
+            .await?;
+        }
+        Ok(())
     }
     pub(super) async fn team_bot_handoff(
         &mut self,
@@ -128,6 +154,7 @@ impl PgWrite {
     pub(super) async fn team_bot_approve(
         &mut self,
         cipher: &WorkspaceCipher,
+        port: &dyn BotInputs<PgWrite>,
         scope: &BotScope<'_>,
         call: &V,
         a: &V,
@@ -164,18 +191,33 @@ impl PgWrite {
         let caller = format!("bot:{}:{}", scope.bot, scope.conversation);
         let reason = field(a, &["text"], 1000);
         let result = if verdict == "escalate" {
-            self.team_bot_handoff(
-                cipher,
-                key,
-                rid,
-                if reason.is_empty() {
-                    "判定为高危操作，请用户本人审批"
-                } else {
-                    &reason
-                },
-                now,
-            )
-            .await?;
+            let reason = if reason.is_empty() {
+                "判定为高危操作，请用户本人审批"
+            } else {
+                &reason
+            };
+            self.team_bot_handoff(cipher, key, rid, reason, now).await?;
+            if row["state"] == "held"
+                && let Some(dispatch) = row["dispatch_id"].as_str()
+            {
+                let title = one!(
+                    self,
+                    "SELECT to_jsonb(title) FROM app.bot_cli_dispatches WHERE wid=app.current_wid()
+                    AND id=$1 AND session_key=$2 AND bot_id=$3 AND group_id IS NULL",
+                    dispatch,
+                    key,
+                    scope.bot
+                );
+                if let Some(title) = title.as_str() {
+                    port.notice(
+                        self,
+                        &json!({"botId":scope.bot,"conversationId":scope.conversation,
+                        "key":format!("cli-dispatch-escalated:{dispatch}:{rid}"),
+                        "text":format!("高危操作待审批（{title}）：{reason}")}),
+                    )
+                    .await?;
+                }
+            }
             success(
                 "",
                 compact(

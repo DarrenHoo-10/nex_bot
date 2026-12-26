@@ -115,8 +115,10 @@ async fn drain(
     let Some(job) = next else { return Ok(false) };
     store.validate(ctx, fence).await?;
     let result = bridge::invoke(state, ctx, fence, &job.operation, job.lookup()).await?;
+    // The shared write retry will wrap just this confirmation transaction.
+    // The claimed attempt and its response must survive a retry unchanged.
     let mut tx = store.write(ctx, fence).await?;
-    tx.team_settle(&cipher, job, &result).await?;
+    tx.team_settle(&cipher, &job, &result).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -124,7 +126,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: TOPIC,
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Cancel,
+    stop: jobs::Stop::Drain(Duration::from_secs(12)),
     run: |run| {
         Box::pin(async move {
             let sessions = run.state.service::<Teams>()?;
@@ -151,7 +153,13 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
                     tx.commit().await?;
                 }
             }
+            if run.stop.is_cancelled() {
+                return Ok(None);
+            }
             let lookup = drain(&run.state, &run.context, &run.fence, true, None).await?;
+            if run.stop.is_cancelled() {
+                return Ok(None);
+            }
             let sent = drain(&run.state, &run.context, &run.fence, false, None).await?;
             Ok(Some(
                 tokio::time::Instant::now()

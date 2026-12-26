@@ -11,6 +11,13 @@ impl PgWrite {
     pub async fn team_sweep(&mut self, cipher: &WorkspaceCipher, facts: &Snapshot) -> Result<bool> {
         self.lock_workflow().await?;
         let now = self.team_time().await?;
+        let expired=exec!(self,"WITH old AS (
+            SELECT wid,caller_key,command,request_id FROM app.cli_team_call_receipts
+            WHERE wid=app.current_wid() AND status='done' AND updated_at<$1
+            ORDER BY updated_at LIMIT 100 FOR UPDATE SKIP LOCKED)
+            DELETE FROM app.cli_team_call_receipts c USING old
+            WHERE (c.wid,c.caller_key,c.command,c.request_id)=(old.wid,old.caller_key,old.command,old.request_id)",
+            now - 86_400_000);
         let n = exec!(
             self,
             "WITH due AS (SELECT wid,caller_key,command,request_id FROM app.cli_team_call_receipts WHERE wid=app.current_wid() AND status='in_progress' ORDER BY created_at,caller_key,command,request_id LIMIT 50) UPDATE app.cli_team_call_receipts c SET status='unknown',updated_at=$1 FROM due WHERE (c.wid,c.caller_key,c.command,c.request_id)=(due.wid,due.caller_key,due.command,due.request_id)",
@@ -24,7 +31,7 @@ impl PgWrite {
             .await?;
         let approvals = self.team_approval_tick(cipher, facts, now).await? || bot_approvals;
         if !facts.synced {
-            return Ok(n == 50 || approvals);
+            return Ok(n == 50 || expired == 100 || approvals);
         }
         let online: Vec<_> = facts
             .devices
@@ -63,7 +70,7 @@ impl PgWrite {
                 now + if result.is_err() { 30000 } else { 5000 }
             );
         }
-        Ok(approvals || more_bots || wake_more || due.len() == 4 || n == 50)
+        Ok(approvals || more_bots || wake_more || due.len() == 4 || n == 50 || expired == 100)
     }
     async fn team_resume_run(
         &mut self,
@@ -110,7 +117,7 @@ impl PgWrite {
             changed = true
         }
         if automate {
-            self.team_restore_mail(run).await?;
+            self.team_restore_mail(run, None).await?;
         }
         let mails = rows!(
             self,
@@ -151,20 +158,33 @@ impl PgWrite {
         }
         if automate {
             let limits = parse(r, "limits_json");
-            if now - r["updated_at"].as_i64().unwrap_or(now)
-                > limits["idlePauseHours"]
-                    .as_i64()
-                    .unwrap_or(24)
-                    .clamp(1, 8760)
-                    * 3600000
-            {
-                exec!(
+            let idle_ms = limits["idlePauseHours"]
+                .as_i64()
+                .unwrap_or(24)
+                .clamp(1, 8760)
+                * 3600000;
+            if now - r["updated_at"].as_i64().unwrap_or(now) >= idle_ms {
+                let online: Vec<_> = facts
+                    .devices
+                    .iter()
+                    .filter(|d| d["online"] == true)
+                    .filter_map(|d| d["id"].as_str())
+                    .collect();
+                if exec!(
                     self,
-                    "UPDATE app.cli_team_runs SET status='paused',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                    "UPDATE app.cli_team_runs SET status='paused',updated_at=$2
+                     WHERE wid=app.current_wid() AND id=$1 AND status='active' AND updated_at<=$3
+                     AND NOT EXISTS (SELECT FROM app.cli_team_workers w JOIN app.cli_team_dispatches d
+                        ON (w.wid,w.id)=(d.wid,d.worker_id)
+                        WHERE w.wid=app.current_wid() AND w.run_id=$1 AND d.status IN ('starting','running','unknown')
+                        AND (w.device_id=ANY($4::text[]) OR NOT EXISTS (SELECT FROM app.cli_team_reviews g
+                            WHERE g.wid=w.wid AND g.run_id=w.run_id AND w.id IN (g.implementer,g.reviewer))))",
                     run,
-                    now
-                );
-                return self.team_changed(now).await;
+                    now,now-idle_ms,&online
+                )>0 {
+                    self.team_release_run(cipher,run,None,now).await?;
+                    return self.team_changed(now).await;
+                }
             }
             let tasks = rows!(
                 self,

@@ -382,11 +382,19 @@ impl PgWrite {
         );
         let waiting =
             matches!(s(&last, "type"), "question" | "escalation") && g["action"].is_null();
+        // A later notice must not start the stall timer while the actual
+        // task is still waiting to be delivered.
+        let pending_task = g["action"].is_null()
+            && one!(
+                self,
+                "SELECT to_jsonb(true)
+            FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2
+            AND type='task' AND status='pending' AND read_at IS NULL LIMIT 1",
+                run,
+                format!("worker:{target}")
+            ) == true;
         if !facts.synced
-            || (last["type"] == "task"
-                && last["status"] == "pending"
-                && last["read_at"].is_null()
-                && g["action"].is_null())
+            || pending_task
             || session["state"] == "running"
             || active["state"] == "running"
             || !session["pendingRequest"].is_null()

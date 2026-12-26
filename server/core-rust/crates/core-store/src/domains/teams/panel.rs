@@ -84,6 +84,41 @@ impl PgWrite {
             return Ok(());
         }
         self.team_close_scope(closure::Scope::Run(run), now).await?;
+        // Imported dispatches may predate explicit links. Only use the
+        // legacy fallback if no dispatch already claimed this run.
+        let linked=one!(self,"SELECT jsonb_build_object('id',d.id,'key',d.session_key)
+            FROM app.cli_team_runs r JOIN app.bot_cli_dispatches d ON (r.wid,r.lead_key)=(d.wid,d.session_key)
+            JOIN app.bots b ON (b.wid,b.id)=(d.wid,d.bot_id)
+            WHERE r.wid=app.current_wid() AND r.id=$1 AND b.owner_user_id='local-owner'
+            AND d.status IN ('running','reviewing','needs_user')
+            AND (d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))
+              OR (d.team_runs_json IS NULL AND NOT EXISTS(
+                SELECT FROM app.bot_cli_dispatches other WHERE (other.wid,other.session_key)=(r.wid,r.lead_key)
+                AND other.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id)))))
+            ORDER BY d.updated_at DESC,d.legacy_seq DESC LIMIT 1 FOR UPDATE OF d",run);
+        if let Some(dispatch) = linked["id"].as_str() {
+            self.team_close_scope(closure::Scope::Dispatch(dispatch), now)
+                .await?;
+            self.team_release_dispatch(cipher, dispatch, now).await?;
+            exec!(
+                self,
+                "UPDATE app.bot_cli_dispatches SET status='cancelled',updated_at=$2
+                WHERE wid=app.current_wid() AND id=$1",
+                dispatch,
+                now
+            );
+            self.team_stage(
+                cipher,
+                json!({"op":"stop","id":format!("bot-stop:{dispatch}"),"sessionKey":linked["key"]}),
+                now,
+            )
+            .await?;
+        }
+        for gate in rows!(self,"SELECT to_jsonb(g) FROM app.cli_team_reviews g
+            WHERE wid=app.current_wid() AND run_id=$1 AND phase NOT IN ('accepted','failed','cancelled')
+            ORDER BY implementer",run) {
+            self.team_end_review(cipher,&gate,false,now).await?;
+        }
         for w in rows!(
             self,
             "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('starting','active') ORDER BY legacy_seq",
@@ -91,12 +126,6 @@ impl PgWrite {
         ) {
             self.team_retire(cipher, &w, now).await?
         }
-        exec!(
-            self,
-            "UPDATE app.cli_team_reviews SET phase='cancelled',action=NULL,pending_phase=NULL,updated_at=$2 WHERE wid=app.current_wid() AND run_id=$1 AND phase NOT IN ('accepted','failed','cancelled')",
-            run,
-            now
-        );
         exec!(
             self,
             "UPDATE app.cli_team_mail SET hold_reason='cancelled',status='read',read_at=$2 WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('queued','pending','held')",
@@ -260,7 +289,7 @@ impl PgWrite {
                     return Err(conflict("当前协作未暂停"));
                 }
                 if !pause {
-                    self.team_restore_mail(run).await?;
+                    self.team_restore_mail(run, None).await?;
                     exec!(
                         self,
                         "UPDATE app.cli_team_effects e SET due_ms=0,retry_device=NULL

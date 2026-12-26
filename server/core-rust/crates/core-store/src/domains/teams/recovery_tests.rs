@@ -132,7 +132,7 @@ async fn imported_mail_requires_definite_pre_dispatch_evidence() {
                 .bind(json!({"notExecuted":proof,"errorCode":"device_offline"}).to_string()).bind(reason)
                 .bind(if id=="steer" {"team-steer:x"} else {"team-mail:x"}).execute(tx.connection()).await.unwrap();
         }
-        tx.team_restore_mail(run).await.unwrap();
+        tx.team_restore_mail(run, None).await.unwrap();
         let pending:Vec<String>=sqlx::query_scalar("SELECT id FROM app.cli_team_mail WHERE status='pending' AND delivery_request_id IS NULL ORDER BY id")
             .fetch_all(tx.connection()).await.unwrap();
         assert_eq!(pending, ["busy", "lost"]);
@@ -336,6 +336,119 @@ async fn retry_preserves_shared_directory_and_never_falls_back_to_names() {
         assert_eq!(args["inTarget"], "pi-1");
         assert_eq!(args["cwd"], "/shared");
         assert_eq!(args["accountId"], "paid");
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn repeated_confirmation_is_idempotent_and_sweep_keeps_live_work_and_unknown_receipts() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let facts = facts();
+        let first = tx.team_call(&start("root"), &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        let launch = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        let reply = json!({"ok":true,"sessionKey":"dev:pi:one"});
+        tx.team_settle(&cipher, &launch, &reply).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.team_settle(&cipher, &launch, &reply).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM app.cli_team_mail WHERE type='task'"
+            )
+            .fetch_one(tx.connection())
+            .await
+            .unwrap(),
+            1
+        );
+        sqlx::query("UPDATE app.cli_team_runs SET updated_at=1,next_check=0 WHERE id=$1")
+            .bind(run)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at)
+            VALUES(app.current_wid(),'old','send','a','done',1,1),(app.current_wid(),'old','send','b','unknown',1,1)")
+            .execute(tx.connection()).await.unwrap();
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert_eq!(tx.team_run(&facts.key).await.unwrap()["status"], "active");
+        assert!(tx.team_cache("old", "send", "a").await.unwrap().is_null());
+        assert_eq!(
+            tx.team_cache("old", "send", "b").await.unwrap()["status"],
+            "unknown"
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn pending_review_report_replaces_the_old_decision_or_releases_the_pair_on_failure() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        for outcome in ["succeeded", "failed"] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let mut opening = start("pair");
+            opening.args["review"] = "pi".into();
+            let mut facts = facts();
+            let first = tx.team_call(&opening, &facts, &cipher).await.unwrap();
+            let run = s(&first["data"], "runId");
+            let launch = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+            let assignment = launch.operation["assignmentId"].clone();
+            tx.team_settle(
+                &cipher,
+                launch,
+                &json!({"ok":true,"sessionKey":"dev:pi:one"}),
+            )
+            .await
+            .unwrap();
+            let owner = tx.team_worker(run, "pi-1").await.unwrap();
+            let worker = s(&owner, "id");
+            sqlx::query("UPDATE app.cli_team_reviews SET action=NULL,phase='needs_decision',pending_phase='implementing',
+                decision_id='old',decision_kind='error',decision_version_json='{}',decision_reason=$1")
+                .bind(cipher.encrypt("review pending").unwrap()).execute(tx.connection()).await.unwrap();
+            let gate = tx.team_gate(worker).await.unwrap();
+            let old = tx.team_decision_notice(&cipher, &gate, 1).await.unwrap();
+            facts.key = "dev:pi:one".into();
+            let mut report = start("report");
+            report.command = "report".into();
+            report.r#ref = Some("pi:one".into());
+            report.args = json!({"outcome":outcome,"assignmentId":assignment,"body":"done"});
+            let reply = tx.team_call(&report, &facts, &cipher).await.unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(
+                sqlx::query_scalar::<_, String>("SELECT status FROM app.cli_team_mail WHERE id=$1")
+                    .bind(old)
+                    .fetch_one(tx.connection())
+                    .await
+                    .unwrap(),
+                "read"
+            );
+            let next = tx.team_gate(worker).await.unwrap();
+            if outcome == "failed" {
+                assert_eq!(next["phase"], "failed");
+                assert_eq!(
+                    tx.team_member(s(&gate, "reviewer")).await.unwrap()["status"],
+                    "failed"
+                );
+            } else {
+                assert_eq!(next["phase"], "needs_decision");
+                assert_ne!(next["decision_id"], "old");
+                assert_ne!(next["decision_id"], assignment);
+                assert!(next["decision_version_json"].is_null());
+                assert!(next["pending_phase"].is_null());
+            }
+            // Roll back to the same fixture before the other outcome.
+            drop(tx);
+        }
     }
     isolated(scenario).await
 }

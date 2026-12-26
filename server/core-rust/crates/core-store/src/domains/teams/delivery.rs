@@ -122,9 +122,14 @@ impl PgWrite {
 
     // Legacy hold_reason normally carries the actual error code. A bare
     // 'denied' is not proof of non-execution, nor is a user-written message.
-    pub(super) async fn team_restore_mail(&mut self, run: &str) -> Result<()> {
+    pub(super) async fn team_restore_mail(
+        &mut self,
+        run: &str,
+        recipient: Option<&str>,
+    ) -> Result<()> {
         exec!(self,"WITH held AS (
             SELECT m.wid,m.id FROM app.cli_team_mail m WHERE m.wid=app.current_wid() AND m.run_id=$1
+            AND ($2::text IS NULL OR m.recipient=$2)
             AND m.status='held' AND m.read_at IS NULL AND m.delivered_at IS NULL AND m.outbox_id IS NULL
             AND m.hold_reason IN ('device_offline','syncing','busy','denied')
             AND (m.hold_reason<>'denied' OR (m.payload_json::jsonb->'notExecuted'='true'::jsonb
@@ -134,7 +139,7 @@ impl PgWrite {
             AND NOT EXISTS (SELECT FROM app.cli_team_effects e WHERE e.wid=m.wid AND e.mail_id=m.id)
             ORDER BY m.seq LIMIT 20)
             UPDATE app.cli_team_mail m SET status='pending',hold_reason=NULL,delivery_request_id=NULL
-            FROM held WHERE (m.wid,m.id)=(held.wid,held.id)",run);
+            FROM held WHERE (m.wid,m.id)=(held.wid,held.id)",run,recipient);
         Ok(())
     }
 }

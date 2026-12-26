@@ -18,6 +18,21 @@ fn decision_error(msg: &'static str) -> CoreError {
         code: None,
     }
 }
+const OPEN: &str = "SELECT to_jsonb(d)||jsonb_build_object('bot_name',b.name)
+    FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id)
+    WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status<>'deleted'
+    AND d.status IN ('running','reviewing','needs_user')
+    AND (d.group_id IS NULL OR EXISTS(SELECT FROM app.group_messages m WHERE
+        (m.wid,m.id,m.group_id)=(d.wid,d.group_message_id,d.group_id) AND m.deleted_at IS NULL))
+    ORDER BY d.updated_at DESC,d.legacy_seq DESC LIMIT $1";
+pub(super) const HISTORY: &str = "SELECT to_jsonb(d)||jsonb_build_object('bot_name',b.name)
+    FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id)
+    WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status<>'deleted'
+    AND d.status IN ('accepted','cancelled') AND d.updated_at>=$3
+    AND CASE WHEN $2::text IS NOT NULL THEN d.group_id=$2 ELSE ($1::text IS NULL OR d.bot_id=$1) END
+    AND (d.group_id IS NULL OR EXISTS(SELECT FROM app.group_messages m WHERE
+        (m.wid,m.id,m.group_id)=(d.wid,d.group_message_id,d.group_id) AND m.deleted_at IS NULL))
+    ORDER BY d.updated_at DESC,d.legacy_seq DESC LIMIT $4";
 impl PgRead {
     pub(super) async fn team_dispatch_views(
         &mut self,
@@ -25,24 +40,21 @@ impl PgRead {
         now: i64,
         board: bool,
     ) -> Result<Vec<V>> {
-        let list = rows!(
-            self,
-            "SELECT to_jsonb(d)||jsonb_build_object('bot_name',b.name) FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id) WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status<>'deleted' AND (d.group_id IS NULL OR EXISTS(SELECT FROM app.group_messages m WHERE (m.wid,m.id,m.group_id)=(d.wid,d.group_message_id,d.group_id) AND m.deleted_at IS NULL)) AND (d.status IN ('running','reviewing','needs_user') OR (d.updated_at>=$3 AND CASE WHEN $2::text IS NOT NULL THEN d.group_id=$2 ELSE ($1::text IS NULL OR d.bot_id=$1) END)) ORDER BY (d.status IN ('running','reviewing','needs_user')) DESC,d.updated_at DESC,d.legacy_seq DESC LIMIT $4",
-            params["botId"].as_str(),
-            params["groupId"].as_str(),
-            if board { now - 86400000 } else { 0 },
-            board.then_some(50_i64)
-        );
+        let mut list = rows!(self, OPEN, board.then_some(50_i64));
+        let limit = if board { 50 - list.len() as i64 } else { 20 };
+        if limit > 0 {
+            list.extend(rows!(
+                self,
+                HISTORY,
+                params["botId"].as_str(),
+                params["groupId"].as_str(),
+                if board { now - 86400000 } else { 0 },
+                limit
+            ));
+        }
         let mut result = vec![];
-        let mut ended = 0;
         for d in list {
             let closed = matches!(s(&d, "status"), "accepted" | "cancelled");
-            if !board && closed {
-                ended += 1;
-                if ended > 20 {
-                    break; // active rows always come first
-                }
-            }
             let pending = d["status"] == "needs_user" && !d["answer_ref"].is_null();
             let mut v = json!({"id":d["id"],"botId":d["bot_id"],"sessionKey":d["session_key"],"title":d["title"],"status":if pending{"running"}else{s(&d,"status")},"reworkCount":d["rework_count"],"createdAt":d["created_at"],"updatedAt":d["updated_at"]});
             if d["status"] == "needs_user" && !pending && !d["question"].is_null() {
@@ -256,6 +268,10 @@ impl PgWrite {
             if d.is_null() {
                 return Err(decision_error("这段对话已经结束，请直接在对话里回复"));
             }
+            let port = port.ok_or(CoreError::MissingService)?;
+            if port.groups().bot(self, s(&d, "bot_id")).await?.external {
+                return Err(CoreError::Forbidden);
+            }
             let q = field(a, &["questionId"], 128);
             let answer = field(a, &["answer"], 1000);
             if answer.is_empty() || q.is_empty() {
@@ -275,10 +291,7 @@ impl PgWrite {
             let request = compact(
                 json!({"id":dispatch,"clientId":id(),"botId":d["bot_id"],"conversationId":d["conversation_id"],"groupId":d["group_id"],"quoteId":d["group_message_id"],"title":d["title"],"answer":answer}),
             );
-            let reference = port
-                .ok_or(CoreError::MissingService)?
-                .answer(self, &request)
-                .await?;
+            let reference = port.answer(self, &request).await?;
             exec!(
                 self,
                 "UPDATE app.bot_cli_dispatches SET answered_id=$2,answer_text=$3,answer_at=$4,answer_ref=$5,question_id=$6,updated_at=$4 WHERE wid=app.current_wid() AND id=$1",
@@ -308,6 +321,7 @@ impl PgWrite {
         if changed {
             self.team_close_scope(closure::Scope::Dispatch(dispatch), now)
                 .await?;
+            self.team_release_dispatch(cipher, dispatch, now).await?;
             exec!(
                 self,
                 "UPDATE app.bot_cli_dispatches SET status=$2,question=CASE WHEN $2='accepted' THEN NULL ELSE question END,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
@@ -387,6 +401,9 @@ impl PgWrite {
         {
             return Err(CoreError::Forbidden);
         }
+        if port.groups().bot(self, bot).await?.external {
+            return Err(CoreError::Forbidden);
+        }
         let caller = format!("bot:{bot}:{conversation}");
         let cached = self.team_cache(&caller, "bot-tool", request).await?;
         if !cached.is_null() {
@@ -402,7 +419,9 @@ impl PgWrite {
             return Ok(fail(reason));
         }
         if action == "cli.approve" {
-            return self.team_bot_approve(cipher, scope, &call, a, now).await;
+            return self
+                .team_bot_approve(cipher, port, scope, &call, a, now)
+                .await;
         }
         let active = one!(
             self,
@@ -444,6 +463,7 @@ impl PgWrite {
             if verdict == "cancelled" || (!title.is_empty() && active["status"] == "needs_user") {
                 self.team_close_scope(closure::Scope::Dispatch(prior), now)
                     .await?;
+                self.team_release_dispatch(cipher, prior, now).await?;
             } else if active["status"] == "running"
                 && (active["send_uncertain"] == true
                     || one!(
@@ -559,7 +579,7 @@ impl PgWrite {
                 "needs_user" => {
                     exec!(
                         self,
-                        "UPDATE app.bot_cli_dispatches SET question=$2,question_id=$3,options_json=$4,answer_ref=NULL WHERE wid=app.current_wid() AND id=$1",
+                        "UPDATE app.bot_cli_dispatches SET question=$2,question_id=$3,options_json=$4,answer_ref=NULL,answered_id=NULL WHERE wid=app.current_wid() AND id=$1",
                         &dispatch,
                         field(a, &["text"], 1000),
                         id(),

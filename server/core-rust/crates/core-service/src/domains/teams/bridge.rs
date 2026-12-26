@@ -160,6 +160,10 @@ fn response(op: &Value, outcome: Result<Value>) -> Value {
     let mut v = match outcome {
         Ok(v) if v.is_object() => v,
         Err(CoreError::Cli {
+            code: CliErrorCode::Busy,
+            message,
+        }) if message.starts_with("handoff_start_unknown:") => return unknown(),
+        Err(CoreError::Cli {
             code: code @ (CliErrorCode::DeviceOffline | CliErrorCode::Busy),
             ..
         }) if op["op"] == "send" && op["mode"] != "steer" => {
@@ -174,6 +178,17 @@ fn response(op: &Value, outcome: Result<Value>) -> Value {
         }
         _ => return unknown(),
     };
+    if op["op"] == "send"
+        && op["mode"] != "steer"
+        && v["ok"] == false
+        && matches!(v["code"].as_str(), Some("busy" | "syncing"))
+        && v["status"].is_null()
+        && v["outboxId"].is_null()
+        && v["uncertain"] != true
+        && v["notExecuted"] != false
+    {
+        v["notExecuted"] = true.into();
+    }
     if v["notExecuted"] == true
         && matches!(
             v["code"].as_str(),
@@ -376,6 +391,20 @@ mod tests {
         assert_eq!(response(&mail, Err(CoreError::Timeout))["uncertain"], true);
         assert_eq!(
             response(&mail, Ok(json!({"ok":false,"code":"device_offline"})))["uncertain"],
+            true
+        );
+        assert_eq!(
+            response(&mail, Ok(json!({"ok":false,"code":"busy"})))["retryable"],
+            true
+        );
+        assert_eq!(
+            response(
+                &mail,
+                Err(CoreError::Cli {
+                    code: CliErrorCode::Busy,
+                    message: "handoff_start_unknown:7".into()
+                })
+            )["uncertain"],
             true
         );
     }

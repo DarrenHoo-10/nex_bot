@@ -3,8 +3,12 @@ use core_domain::domains::{
     groups::{Admission, Bot, Delivery, Runtime},
     todos::Pending,
 };
-struct Ports;
-impl BotInputs<PgWrite> for Ports {
+struct TestPorts {
+    external: bool,
+}
+const LOCAL: TestPorts = TestPorts { external: false };
+const EXTERNAL: TestPorts = TestPorts { external: true };
+impl BotInputs<PgWrite> for TestPorts {
     fn groups(&self) -> &(dyn Runtime<PgWrite> + 'static) {
         self
     }
@@ -14,9 +18,13 @@ impl BotInputs<PgWrite> for Ports {
             Ok("approval".into())
         })
     }
-    fn notice<'a>(&'a self, _: &'a mut PgWrite, req: &'a V) -> InputRef<'a> {
+    fn notice<'a>(&'a self, tx: &'a mut PgWrite, req: &'a V) -> InputRef<'a> {
         Box::pin(async move {
             assert_eq!(req["botId"], "b");
+            if req["key"] == "cli-dispatch-escalated:d:req" {
+                assert_eq!(req["text"], "高危操作待审批（Work）：请确认");
+                tx.notify_on_commit("escalation-test");
+            }
             Ok("notice".into())
         })
     }
@@ -45,12 +53,12 @@ impl BotInputs<PgWrite> for Ports {
         })
     }
 }
-impl Runtime<PgWrite> for Ports {
+impl Runtime<PgWrite> for TestPorts {
     fn bot<'a>(&'a self, _: &'a mut PgWrite, b: &'a str) -> Pending<'a, Bot> {
         Box::pin(async move {
             Ok(Bot {
                 name: b.to_owned(),
-                external: false,
+                external: self.external,
                 ready: true,
             })
         })
@@ -86,7 +94,7 @@ impl Runtime<PgWrite> for Ports {
         Box::pin(async move { tx.team_group_dispatch(group, op, &info).await })
     }
     fn erase<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: bool) -> Pending<'a, Vec<String>> {
-        unreachable!()
+        Box::pin(async { Ok(vec![]) })
     }
     fn cleanup<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
         unreachable!()
@@ -138,13 +146,13 @@ async fn group_reviews_revalidate_round_and_stay_in_group() {
             .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(
-            !tx.team_bot_result(&Ports, "dev:pi:l", 1, 9, &json!({}), None)
+            !tx.team_bot_result(&LOCAL, "dev:pi:l", 1, 9, &json!({}), None)
                 .await
                 .unwrap()
         );
         assert!(
             tx.team_bot_result(
-                &Ports,
+                &LOCAL,
                 "dev:pi:l",
                 1,
                 10,
@@ -228,10 +236,14 @@ async fn tool_call_binds_arguments_and_pictures_are_revocable() {
             git_base: None,
         };
         let args = json!({"key":scope.session,"title":"UI","text":"implement"});
+        assert_eq!(
+            tx.team_bot_tool(&cipher, &EXTERNAL, &scope, &args).await,
+            Err(CoreError::Forbidden)
+        );
         assert!(
             tx.team_bot_tool(
                 &cipher,
-                &Ports,
+                &LOCAL,
                 &scope,
                 &json!({"key":scope.session,"text":"forged"})
             )
@@ -239,12 +251,12 @@ async fn tool_call_binds_arguments_and_pictures_are_revocable() {
             .is_err()
         );
         let response = tx
-            .team_bot_tool(&cipher, &Ports, &scope, &args)
+            .team_bot_tool(&cipher, &LOCAL, &scope, &args)
             .await
             .unwrap();
         assert_eq!(
             response,
-            tx.team_bot_tool(&cipher, &Ports, &scope, &args)
+            tx.team_bot_tool(&cipher, &LOCAL, &scope, &args)
                 .await
                 .unwrap()
         );
@@ -283,7 +295,7 @@ async fn tool_call_binds_arguments_and_pictures_are_revocable() {
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(
             tx.team_bot_result(
-                &Ports,
+                &LOCAL,
                 scope.session,
                 3,
                 at,
@@ -335,14 +347,19 @@ async fn bot_approval_is_private_once_and_times_out() {
         let key = "dev:pi:x";
         let mut req = json!({"key":key,"id":"req","kind":"permission","tool":"ls","expiresAt":now+60000,"sensitive":true});
         assert!(
-            !tx.team_bot_request_created(&Ports, &facts, key, &req)
+            !tx.team_bot_request_created(&LOCAL, &facts, key, &req)
                 .await
                 .unwrap()
         );
         req["sensitive"] = false.into();
+        assert!(
+            !tx.team_bot_request_created(&EXTERNAL, &facts, key, &req)
+                .await
+                .unwrap()
+        );
         for _ in 0..2 {
             assert!(
-                tx.team_bot_request_created(&Ports, &facts, key, &req)
+                tx.team_bot_request_created(&LOCAL, &facts, key, &req)
                     .await
                     .unwrap()
             );
@@ -353,7 +370,7 @@ async fn bot_approval_is_private_once_and_times_out() {
             .unwrap();
         assert!(!tx.team_approval_held(key, "req").await.unwrap());
         assert!(
-            !tx.team_bot_request_created(&Ports, &facts, key, &req)
+            !tx.team_bot_request_created(&LOCAL, &facts, key, &req)
                 .await
                 .unwrap()
         );
@@ -361,6 +378,204 @@ async fn bot_approval_is_private_once_and_times_out() {
     }
     isolated(scenario).await
 }
+#[tokio::test]
+async fn bot_review_replaces_stale_answers_and_escalations_notify_the_private_chat() {
+    async fn scenario(db: Database) {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let scope = BotScope {
+            bot: "b",
+            session: "dev:pi:lead",
+            conversation: "chat",
+            request: "call",
+            turn: 2,
+            base_turn: Some(2),
+            base_ended_at: None,
+            git_base: None,
+        };
+        let mut notices = store.subscribe();
+        for verdict in ["needs_user", "cancelled", "escalate"] {
+            let approval = verdict == "escalate";
+            let args = json!({"key":scope.session,"dispatchId":"d","requestId":"req","verdict":verdict,"text":"请确认"});
+            let seed = SEED
+                .replace(
+                    "cli.send",
+                    if approval {
+                        "cli.approve"
+                    } else {
+                        "cli.review"
+                    },
+                )
+                .replace(
+                    r#"{"key":"dev:pi:lead","title":"UI","text":"implement"}"#,
+                    &args.to_string(),
+                );
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            sqlx::Executor::execute(tx.connection(), seed.as_str())
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,conversation_id,session_key,title,status,sent_at,created_at,updated_at,answered_id)
+                VALUES(app.current_wid(),'d','b','chat','dev:pi:lead','Work',$1,1,1,1,'last')")
+                .bind(if approval {"running"} else {"reviewing"}).execute(tx.connection()).await.unwrap();
+            sqlx::query("INSERT INTO app.bot_cli_approvals VALUES(app.current_wid(),'dev:pi:lead','req','b','chat','d','ls',false,9999999999999,1,'held')")
+                .execute(tx.connection()).await.unwrap();
+            let response = tx
+                .team_bot_tool(&cipher, &LOCAL, &scope, &args)
+                .await
+                .unwrap();
+            assert_eq!(response["ok"], true, "{response}");
+            if verdict == "needs_user" {
+                assert!(sqlx::query_scalar::<_,bool>("SELECT answered_id IS NULL AND question_id IS NOT NULL FROM app.bot_cli_dispatches WHERE id='d'")
+                    .fetch_one(tx.connection()).await.unwrap());
+            } else {
+                assert!(!tx.team_approval_held(scope.session, "req").await.unwrap());
+            }
+            if approval {
+                tx.commit().await.unwrap();
+                assert!(
+                    std::iter::from_fn(|| notices.try_recv().ok())
+                        .any(|n| n.topic == "escalation-test")
+                );
+            }
+        }
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn ten_thousand_ended_dispatches_are_limited_in_postgres() {
+    async fn scenario(db: Database) {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        for batch in 0..20_i32 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at)
+                SELECT app.current_wid(),i::text,'b','dev:pi:'||i,'title','accepted',1,1,i
+                FROM generate_series($1::integer,$2::integer) i")
+                .bind(batch*500).bind(batch*500+499).execute(tx.connection()).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        sqlx::query("ANALYZE app.bot_cli_dispatches")
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        let history = read
+            .team_dispatch_views(&json!({}), 10000, false)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 20);
+        assert_eq!(history[0]["id"], "9999");
+        assert_eq!(history[19]["id"], "9980");
+        let explain = format!("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {}", bots::HISTORY);
+        let plan: V = sqlx::query_scalar(&explain)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(0_i64)
+            .bind(20_i64)
+            .fetch_one(read.connection())
+            .await
+            .unwrap();
+        let root = &plan[0]["Plan"];
+        assert_eq!(root["Node Type"], "Limit");
+        assert_eq!(root["Actual Rows"], 20);
+        assert!(root.to_string().contains("team_dispatch_history"), "{root}");
+        eprintln!("D23 10000 ended dispatches: {root}");
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn group_withdraw_and_team_tool_share_one_lock_order() {
+    async fn scenario(db: Database) {
+        use tokio::time::{Duration, timeout};
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, &format!("{SEED}{GROUP}"))
+            .await;
+        let mut first = store.write(&ctx, &fence).await.unwrap();
+        let mut second = store.write(&ctx, &fence).await.unwrap();
+        first.lock_workflow().await.unwrap();
+        sqlx::query("UPDATE app.group_messages SET deleted_at=2 WHERE id='m'")
+            .execute(first.connection())
+            .await
+            .unwrap();
+        let ids = ["m".to_owned()];
+        let withdraw = second.group_messages_deleted(&LOCAL, "g", &ids);
+        tokio::pin!(withdraw);
+        // Keep B's lock request alive while A crosses from D23 to D13.
+        assert!(
+            timeout(Duration::from_millis(40), &mut withdraw)
+                .await
+                .is_err()
+        );
+        let permission = first
+            .check_group_tool(&LOCAL, "t", "cli.send", &json!({"key":"dev:pi:lead"}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            permission,
+            crate::domains::groups::ToolPermission::Allowed
+        ));
+        first.commit().await.unwrap();
+        timeout(Duration::from_secs(2), withdraw)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn external_bot_decision_is_denied_and_cancel_only_ends_the_linked_dispatch() {
+    async fn scenario(db: Database) {
+        let ctx = test_context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,&format!("{SEED}
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,conversation_id,session_key,title,status,sent_at,created_at,updated_at)
+            VALUES(app.current_wid(),'linked','b','chat','dev:pi:x','Work','running',1,1,1),
+                  (app.current_wid(),'other','b','chat','dev:pi:y','Other','running',1,1,1);
+            INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+            VALUES(app.current_wid(),'r','dev:pi:x','dev','work','/src','{{}}','active',1,1);
+            INSERT INTO app.bot_cli_approvals VALUES(app.current_wid(),'dev:pi:x','req','b','chat','linked','ls',false,9999999999999,1,'held');")).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(
+            tx.team_bot_command(
+                &cipher,
+                Some(&EXTERNAL),
+                "decide",
+                &json!({"id":"linked","questionId":"q","answer":"a"})
+            )
+            .await,
+            Err(CoreError::Forbidden)
+        );
+        tx.team_cancel(&cipher, "r", 4).await.unwrap();
+        assert!(!tx.team_approval_held("dev:pi:x", "req").await.unwrap());
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id,status FROM app.bot_cli_dispatches ORDER BY id")
+                .fetch_all(tx.connection())
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("linked".into(), "cancelled".into()),
+                ("other".into(), "running".into())
+            ]
+        );
+    }
+    isolated(scenario).await
+}
+
 #[tokio::test]
 async fn queued_bot_send_survives_offline_and_owner_cancellation_frees_only_its_slot() {
     async fn scenario(db: Database) {
@@ -383,7 +598,7 @@ async fn queued_bot_send_survives_offline_and_owner_cancellation_frees_only_its_
         };
         let args = json!({"key":scope.session,"title":"UI","text":"implement"});
         let reply = tx
-            .team_bot_tool(&cipher, &Ports, &scope, &args)
+            .team_bot_tool(&cipher, &LOCAL, &scope, &args)
             .await
             .unwrap();
         let id = s(&reply["data"], "dispatchId");
@@ -416,7 +631,7 @@ async fn queued_bot_send_survives_offline_and_owner_cancellation_frees_only_its_
         tx.commit().await.unwrap();
         let mut tx = store.write(&owner, &fence).await.unwrap();
         let cancel = tx
-            .team_bot_command(&cipher, Some(&Ports), "cancel", &json!({"id":id}))
+            .team_bot_command(&cipher, Some(&LOCAL), "cancel", &json!({"id":id}))
             .await
             .unwrap();
         assert_eq!(cancel["cancelled"], true);

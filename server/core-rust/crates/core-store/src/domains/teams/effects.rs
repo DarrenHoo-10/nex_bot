@@ -479,30 +479,45 @@ impl PgWrite {
     pub async fn team_settle(
         &mut self,
         cipher: &WorkspaceCipher,
-        job: Work,
+        job: impl std::borrow::Borrow<Work>,
         reply: &V,
     ) -> Result<()> {
         self.lock_workflow().await?;
         let now = self.team_time().await?;
+        let job = job.borrow();
+        // A commit acknowledgement may have been lost. A terminal receipt
+        // for this exact attempt already includes its business mutations.
+        let token = job.attempt.as_ref().map(|a| a.attempt_id).or(job.proof);
+        if one!(
+            self,
+            "SELECT to_jsonb(true) FROM app.outbox
+            WHERE wid=app.current_wid() AND effect_key=$1 AND attempt_id=$2
+            AND state IN ('sent','failed')",
+            job.key.as_str(),
+            token
+        ) == true
+        {
+            return Ok(());
+        }
         let lookup = job.lookup();
-        let op = job.operation;
+        let op = &job.operation;
         let mut evidence = if reply.is_object() {
             reply.clone()
         } else {
             json!({"ok":false,"uncertain":true})
         };
-        if lookup && !receipt_matches(&op, reply) {
+        if lookup && !receipt_matches(op, reply) {
             evidence = json!({"ok":false,"uncertain":true});
         } else if lookup
             && op["op"] == "send"
             && (reply["uncertain"] == true || reply["status"] == "uncertain")
-            && let Some(status) = self.team_retire_steer(cipher, &op, reply, now).await?
+            && let Some(status) = self.team_retire_steer(cipher, op, reply, now).await?
         {
             if status == "unverified" {
                 // No delivery proof. Preserve unknown in the public outbox and do
                 // not turn the passage of time into permission for another send.
-                if let Some(attempt) = job.attempt {
-                    self.finish(&attempt, Outcome::Unknown).await?
+                if let Some(attempt) = job.attempt.as_ref() {
+                    self.finish(attempt, Outcome::Unknown).await?
                 }
                 exec!(
                     self,
@@ -539,12 +554,12 @@ impl PgWrite {
         }
         let reply = &evidence;
         let ok = reply["ok"] == true;
-        let uncertain = reply["status"] == "queued" && matches!(s(&op, "op"), "send" | "bot-send")
+        let uncertain = reply["status"] == "queued" && matches!(s(op, "op"), "send" | "bot-send")
             || reply["uncertain"] == true
             || matches!(s(reply, "status"), "unknown" | "uncertain")
             || !reply["ok"].is_boolean();
-        let reference = s(&op, "id");
-        if let Some(attempt) = job.attempt {
+        let reference = s(op, "id");
+        if let Some(attempt) = job.attempt.as_ref() {
             if !lookup
                 && !uncertain
                 && !ok
@@ -560,13 +575,13 @@ impl PgWrite {
                     "device_offline" | "busy" | "syncing" | "snapshot_unavailable"
                 )
                 && self
-                    .team_defer_mail(&attempt, &op, reply["waitOnline"] == true, now)
+                    .team_defer_mail(attempt, op, reply["waitOnline"] == true, now)
                     .await?
             {
                 return Ok(());
             }
             self.finish(
-                &attempt,
+                attempt,
                 if uncertain {
                     Outcome::Unknown
                 } else if ok {
@@ -579,22 +594,22 @@ impl PgWrite {
         } else if uncertain {
             // A crash after committing 'sending' can bypass the initial settlement.
             // Surface the first unknown once, while continuing read-only lookups.
-            let first = match s(&op, "op") {
+            let first = match s(op, "op") {
                 "start" | "wake-start" => one!(
                     self,
                     "SELECT to_jsonb(true) FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND id=$1 AND status='starting'",
-                    s(&op, "assignmentId")
+                    s(op, "assignmentId")
                 ),
                 "bot-send" => one!(
                     self,
                     "SELECT to_jsonb(true) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running' AND NOT send_uncertain",
-                    s(&op, "dispatchId"),
+                    s(op, "dispatchId"),
                     op["sentAt"].as_i64()
                 ),
                 "send" if reply["status"] != "queued" => one!(
                     self,
                     "SELECT to_jsonb(true) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id=$1 AND status IN ('pending','queued') AND read_at IS NULL",
-                    s(&op, "mailId")
+                    s(op, "mailId")
                 ),
                 _ => V::Null,
             };
@@ -615,23 +630,23 @@ impl PgWrite {
             )
             .await?;
         }
-        let run = s(&op, "runId");
+        let run = s(op, "runId");
         if op["op"] == "approve" && !uncertain {
             if !ok {
                 self.team_handoff(
                     cipher,
-                    s(&op, "sessionKey"),
-                    s(&op, "requestId"),
+                    s(op, "sessionKey"),
+                    s(op, "requestId"),
                     "审批未确认，已转交用户",
                     now,
                 )
                 .await?
             } else {
-                self.team_request_closed(s(&op, "sessionKey"), s(&op, "requestId"))
+                self.team_request_closed(s(op, "sessionKey"), s(op, "requestId"))
                     .await?
             }
         }
-        let result = match s(&op, "op") {
+        let result = match s(op, "op") {
             "bot-send" => {
                 // A pending or ambiguous D25 delivery still owns its session.
                 // Never release the unique active slot on a timeout.
@@ -639,7 +654,7 @@ impl PgWrite {
                     exec!(
                         self,
                         "UPDATE app.bot_cli_dispatches SET send_uncertain=true,updated_at=$3 WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running' AND NOT send_uncertain",
-                        s(&op, "dispatchId"),
+                        s(op, "dispatchId"),
                         op["sentAt"].as_i64(),
                         now
                     );
@@ -647,7 +662,7 @@ impl PgWrite {
                     exec!(
                         self,
                         "UPDATE app.bot_cli_dispatches SET send_uncertain=false,status=CASE WHEN $3 THEN 'running' ELSE 'cancelled' END,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running'",
-                        s(&op, "dispatchId"),
+                        s(op, "dispatchId"),
                         op["sentAt"].as_i64(),
                         ok,
                         now
@@ -659,7 +674,7 @@ impl PgWrite {
                 if one!(
                     self,
                     "SELECT to_jsonb(true) FROM app.cli_team_dispatches d JOIN app.cli_team_workers w ON (d.wid,d.worker_id)=(w.wid,w.id) WHERE d.wid=app.current_wid() AND d.id=$1 AND w.status='starting' AND d.status IN ('starting','unknown')",
-                    s(&op, "assignmentId")
+                    s(op, "assignmentId")
                 ) != true
                 {
                     fail("唤醒完成时派活已关闭")
@@ -673,7 +688,7 @@ impl PgWrite {
             }
             "wake-start" | "start" => {
                 let mut response = self
-                    .team_settle_start(cipher, &op, reply, uncertain, now)
+                    .team_settle_start(cipher, op, reply, uncertain, now)
                     .await?;
                 if response["ok"] == true && op["first"] == true {
                     self.team_script(s(&op["receipt"], "caller"), "start", &mut response, now)
@@ -685,7 +700,7 @@ impl PgWrite {
                         op["review"]["rounds"].as_i64(),
                     )
                 {
-                    response["text"]=format!("{} 已启用自动审查（{engine}，最多 {rounds} 轮）。中间自动修复和复审，等待验收或裁决通知。\n{}",s(&op,"workerName"),s(&response,"text")).into()
+                    response["text"]=format!("{} 已启用自动审查（{engine}，最多 {rounds} 轮）。中间自动修复和复审，等待验收或裁决通知。\n{}",s(op,"workerName"),s(&response,"text")).into()
                 }
                 response
             }
@@ -696,11 +711,11 @@ impl PgWrite {
                 ),
             ),
             "approve" if ok && !uncertain => {
-                let name = s(&op, "workerName");
+                let name = s(op, "workerName");
                 let msg = if op["decision"] == "escalate" {
                     format!(
                         "已将 {name} 的审批请求（{}）转交给用户处理。请结束本轮等待用户审批。",
-                        s(&op, "tool")
+                        s(op, "tool")
                     )
                 } else {
                     format!(
@@ -710,7 +725,7 @@ impl PgWrite {
                         } else {
                             "拒绝"
                         },
-                        s(&op, "tool")
+                        s(op, "tool")
                     )
                 };
                 success(
@@ -720,18 +735,18 @@ impl PgWrite {
             }
             "wake" if ok && !uncertain => dispatch::wake_reply(&reply["device"], false),
             "send" => {
-                self.team_batch(cipher, &op, reply, uncertain, now).await?;
+                self.team_batch(cipher, op, reply, uncertain, now).await?;
                 if op["mode"] == "steer" && ok && !uncertain {
                     let name = s(&op["payload"], "workerName");
                     let follow = op["follow"] == true;
-                    let worker = s(&op, "workerId");
+                    let worker = s(op, "workerId");
                     if follow {
                         let task = self.team_task(worker).await?;
                         if task["assignment_id"] == op["previous"]
                             && task["assignment_status"] == "reported"
                             && self.team_member(worker).await?["status"] == "active"
                         {
-                            self.team_follow_up(cipher, &task, worker, s(&op, "text"), now)
+                            self.team_follow_up(cipher, &task, worker, s(op, "text"), now)
                                 .await?;
                         }
                     }
