@@ -121,6 +121,17 @@ it.each(["codex","zcode"] as const)("replays a %s database source with an unchan
   } finally { ledger?.close(); await rm(dir,{recursive:true,force:true}); }
 });
 
+it("records a Codex failure even when task_complete has no last_agent_message", () => {
+  const state = emptyLedger();
+  const record = (payload: unknown, n: number) =>
+    consumeRecord(state, "codex", { type: "event_msg", payload, timestamp: `2026-11-20T12:00:0${n}Z` }, n);
+  record({ type: "task_started", turn_id: "t1" }, 0);
+  expect(record({ type: "task_complete", turn_id: "t1", last_agent_message: null,
+    error: { message: "failed to load workspace requirements: invalid data" } }, 1))
+    .toMatchObject([{ turnId: "t1", outcome: "error", reply: "Codex 无法加载工作区要求" }]);
+  expect(state.open).toBeNull();
+});
+
 it("resumes a Codex turn from serialised state and bounds the actual encoded payload", () => {
   let state = emptyLedger();
   const record = (type: string, payload: unknown, offset: number) =>

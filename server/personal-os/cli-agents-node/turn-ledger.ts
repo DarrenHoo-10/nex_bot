@@ -6,7 +6,7 @@ import { DAY_MS, TURN_BYTES, type TurnDigest } from "../../../shared/cli-timelin
 import { requestText } from "../../../shared/cli-turn-text.ts";
 import { redactSecretsInText } from "../../../shared/redact.ts";
 import { harnessFor } from "./harness.ts";
-import { claudeApiFailure, type LedgerToolInputs } from "./items.ts";
+import { claudeApiFailure, isCodexFailureNotice, type LedgerToolInputs } from "./items.ts";
 import type { CodexAppDb } from "./codex-app-db.ts";
 
 type RecordValue = Record<string, unknown>;
@@ -64,7 +64,10 @@ function finish(state: LedgerState, completed: TurnDigest[], ts: number, outcome
 
 function consumeItems(state: LedgerState, items: CliItem[], engine: CliEngine, completed: TurnDigest[], offset?: number) {
   for (const item of items) {
-    if (item.kind === "turn") {
+    if (engine === "codex" && isCodexFailureNotice(item)) {
+      if (state.open) state.open.reply = item.text;
+      finish(state, completed, item.ts, "error");
+    } else if (item.kind === "turn") {
       if (item.phase === "started") {
         finish(state, completed, state.lastTs, "end");
         start(state, item.id.replace(/:started$/, ""), item.ts, offset ?? item.ts);

@@ -967,15 +967,24 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.msgs.filter((message) => message.type === "cli.op" && message.op === "start" && message.args.accountId === "acc_decoy2")).toHaveLength(0);
   });
 
-  it("fails a worker on an API error without nudging or releasing dependencies", async () => {
+  it.each([
+    ["claude", "模型服务的密钥无效或没有权限"],
+    ["codex", "Codex 无法加载工作区要求"],
+  ])("fails a %s worker and notifies the lead without nudging or releasing dependencies", async (agent, error) => {
     const { f, dev, leadRef } = await launchFixture();
-    const start = await dev.teamCall(leadRef, "start", { agent: "claude", title: "实现", body: "修复问题" });
+    const start = await dev.teamCall(leadRef, "start", { agent, title: "实现", body: "修复问题" });
     const ref = dev.started[0].ref as CliSessionRef;
     await until(() => dev.sentTexts.some(t => t.ref === ref));
     await dev.teamCall(leadRef, "start", { agent: "agy", title: "下游", body: "核对", after: start.data.worker });
-    dev.send({ type: "cli.turn", ref, turn: 1, endedAt: Date.now(), reason: "error", error: "模型服务的密钥无效或没有权限" });
+    const failure = { type: "cli.turn", ref, turn: 1, endedAt: Date.now(), reason: "error", error };
+    dev.send(failure);
+    dev.send(failure);
     const { store } = f.app;
     await until(() => store.get("SELECT status FROM cli_team_tasks WHERE title='实现'")?.status === "failed");
+    expect(f.app.cliTeams.runView(start.data.runId)?.workers.find(w => w.name === start.data.worker)?.status).toBe("failed");
+    await until(() => dev.sentTexts.some(t => t.ref === leadRef && t.text.includes(error)), "lead notified of failure");
+    expect(store.all("SELECT id FROM cli_team_mail WHERE recipient='lead' AND type='escalation' AND subject=?",
+      `${start.data.worker} 执行失败`)).toHaveLength(1);
     expect(store.get("SELECT status FROM cli_team_tasks WHERE title='下游'")?.status).toBe("blocked");
     expect(store.get("SELECT status,nudged_turn FROM cli_team_dispatches WHERE status='failed'")).toMatchObject({ nudged_turn: null });
     expect(dev.started).toHaveLength(1);

@@ -227,6 +227,16 @@ describe("CodexAppDb.scan", () => {
 });
 
 describe("CodexAppDb.page", () => {
+  it("retains a failure immediately before its native turn boundary across pages", async () => {
+    makeHistory(1, ID, [{ id: "t", status: "failed", startedAt: NOW - 1000, completedAt: NOW }], []);
+    const db = new CodexAppDb(home, { exclude });
+    const page = await db.page(ID, { limit: 2 });
+    expect(page.items).toMatchObject([
+      { kind: "notice", level: "error", text: "Codex 执行失败" }, { kind: "turn", phase: "ended" },
+    ]);
+    expect((await db.page(ID, { before: page.items[0].id })).items).toMatchObject([{ kind: "turn", phase: "started" }]);
+  });
+
   it("seeks within a long turn without renumbering items that share a rollout ordinal", async () => {
     const rows = Array.from({ length: 512 }, (_, index) => ({
       turn: "long", id: `step-${String(index).padStart(4, "0")}`, ordinal: Math.floor(index / 2),

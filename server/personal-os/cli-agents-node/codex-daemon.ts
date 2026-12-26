@@ -17,7 +17,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { emptyCodexTitle, type CodexRename } from "./codex-title.ts";
 import path from "node:path";
 import { CLI_LIMITS, SKILL_LIMIT, normalizeCliSuggestion, skillCommandName, type SkillOption, cliRef, isCliNativeId, type CliErrorCode, type CliOpArgs, type CliSessionRef, type CliTurnReason, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
-import { clipUnits } from "./items.ts";
+import { clipUnits, codexTurnFailure } from "./items.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
 import { parseCodexAsyncQuestions, type CodexQuestionEntry } from "./codex-questions.ts";
@@ -463,7 +463,7 @@ export interface CodexDaemonOptions {
   /** a connection ended: the set of loaded threads of that home changed */
   onLost?: (home: string) => void;
   /** a thread loaded in the shared daemon finished a turn */
-  onTurnCompleted?: (ref: CliSessionRef, reason: CliTurnReason, endedAt: number) => void;
+  onTurnCompleted?: (ref: CliSessionRef, reason: CliTurnReason, endedAt: number, error?: string) => void;
 }
 
 interface Submission {
@@ -907,8 +907,9 @@ export class CodexDaemons {
       }
       if (isCliNativeId(threadId)) {
         const status = str(turn?.status);
-        const reason: CliTurnReason = status === "interrupted" ? "interrupted" : status === "failed" ? "error" : "end";
-        this.options.onTurnCompleted?.(cliRef("codex", threadId), reason, this.now());
+        const error = status === "interrupted" ? undefined : codexTurnFailure(turn?.error);
+        const reason: CliTurnReason = status === "interrupted" ? "interrupted" : status === "failed" || error ? "error" : "end";
+        this.options.onTurnCompleted?.(cliRef("codex", threadId), reason, this.now(), error);
       }
     } else if (method === "serverRequest/resolved") {
       const rpcId = params.requestId;

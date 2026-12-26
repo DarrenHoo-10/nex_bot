@@ -819,6 +819,26 @@ export function codexRecordToItems(record: unknown, ctx: ItemContext): MappedRec
   }
 }
 
+/** A failed Codex turn can have no final message. Never forward raw provider
+ * errors, local paths or credentials to the transcript or the lead's inbox. */
+export function codexTurnFailure(error: unknown): string | undefined {
+  if (!isRec(error) && !nonEmpty(error)?.trim()) return;
+  const message = (isRec(error) ? systemErrorText({ error }) : String(error)).slice(0, 4096);
+  if (/failed to load workspace requirements/i.test(message)) return "Codex 无法加载工作区要求";
+  return modelFailureReason("API error: " + message) ?? "Codex 执行失败";
+}
+
+// Keep the native turn ID first so the history reader can seek to this item.
+const CODEX_FAILURE_SUFFIX = ":codex-turn-error";
+
+export function codexFailureNotice(id: string, ts: number, reason: string): CliItem {
+  return notice(id.slice(0, ID_MAX - CODEX_FAILURE_SUFFIX.length) + CODEX_FAILURE_SUFFIX, ts, "error", reason);
+}
+
+export function isCodexFailureNotice(item: CliItem): item is Extract<CliItem, { kind: "notice" }> & { level: "error" } {
+  return item.kind === "notice" && item.level === "error" && item.id.endsWith(CODEX_FAILURE_SUFFIX);
+}
+
 function codexEvent(payload: Rec, ctx: ItemContext, ts: number): MappedRecord {
   const none: MappedRecord = { items: [] };
   const kind = asStr(payload.type);
@@ -831,7 +851,9 @@ function codexEvent(payload: Rec, ctx: ItemContext, ts: number): MappedRecord {
       const phase = kind === "task_started" || kind === "turn_started" ? "started"
         : kind === "task_complete" || kind === "turn_complete" ? "ended" : "aborted";
       const turnId = nonEmpty(payload.turn_id);
-      return { items: [{ kind: "turn", id: clipId(turnId ? `${turnId}:${phase}` : fallbackId(ctx)), ts, phase }] };
+      const turn: CliItem = { kind: "turn", id: clipId(turnId ? `${turnId}:${phase}` : fallbackId(ctx)), ts, phase };
+      const failure = phase === "ended" && codexTurnFailure(payload.error);
+      return { items: failure ? [codexFailureNotice(turnId ?? fallbackId(ctx), ts, failure), turn] : [turn] };
     }
     case "item_completed":
       return ctx.codexV2 && isRec(payload.item) ? codexThreadItem(payload.item, ctx, ts) : none;

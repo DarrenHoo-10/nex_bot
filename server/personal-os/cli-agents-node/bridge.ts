@@ -140,7 +140,7 @@ import {
   type TeamGuardPaths,
 } from "./team-cli.ts";
 import { claudeNetworkSettings, systemProxyEnvironment } from "./system-proxy.ts";
-import { clipUnits, type LocalSession } from "./items.ts";
+import { clipUnits, isCodexFailureNotice, type LocalSession } from "./items.ts";
 import { latestClaudeFailure } from "./claude.ts";
 import { TurnLedger } from "./turn-ledger.ts";
 import { SessionDiscovery, type SessionDiscoveryOptions, type SessionsDiff } from "./discovery.ts";
@@ -927,7 +927,7 @@ export class CliAgentBridge {
       linked: () => this.isReadyToEmitRequests(),
       ...(options.now ? { now: options.now } : {}),
       onLost: () => this.discovery.reapply({ flush: true }),
-      onTurnCompleted: (ref, reason, endedAt) => { this.turns.report(ref, reason, "codex", { endedAt }); },
+      onTurnCompleted: (ref, reason, endedAt, error) => { this.turns.report(ref, reason, "codex", { endedAt, error }); },
       log: (level, message) => this.log(level, `codex daemon: ${message}`),
       ...options.codexDaemon,
     });
@@ -3973,11 +3973,28 @@ export class CliAgentBridge {
       if (!parsed || !harnessFor(parsed.engine)?.features.transcriptTurnTails || this.codexTails.has(ref)) continue;
       const file = this.discovery.transcriptFor(ref);
       if (!file) continue;
+      const observingSince = Date.now();
+      // A format switch can reset the reader in the same batch as the error.
+      // Only recover a fresh failure at the tail, never replay old history.
+      const checkTail = ({ items }: ReaderPage): void => {
+        const end = items.at(-1), failure = items.at(-2);
+        if (this.codexTails.get(ref) === reader && end?.kind === "turn" && end.phase === "ended" &&
+            end.ts >= observingSince && failure && isCodexFailureNotice(failure) && failure.ts === end.ts) {
+          this.turns.report(ref as CliSessionRef, "error", "codex", { endedAt: end.ts, error: failure.text });
+        }
+      };
       const reader = new TranscriptReader({
         path: file,
         engine: parsed.engine,
+        onReset: checkTail,
         onItems: (items) => {
           for (const item of items) {
+            // The notice precedes its native end marker. TurnTracker deduplicates
+            // by endedAt, even if the reader splits them across batches.
+            if (isCodexFailureNotice(item)) {
+              this.turns.report(ref as CliSessionRef, "error", "codex", { endedAt: item.ts, error: item.text });
+              continue;
+            }
             if (item.kind !== "turn" || item.phase === "started") continue;
             this.turns.report(ref as CliSessionRef, item.phase === "aborted" ? "interrupted" : "end", "codex", { endedAt: item.ts });
           }
@@ -3987,7 +4004,7 @@ export class CliAgentBridge {
       this.codexTails.set(ref, reader);
       this.track(
         reader.start().then(
-          () => undefined,
+          checkTail,
           (error) => {
             this.log("warn", `following ${ref} for turn ends failed: ${String(error)}`);
             if (this.codexTails.get(ref) === reader) this.codexTails.delete(ref);

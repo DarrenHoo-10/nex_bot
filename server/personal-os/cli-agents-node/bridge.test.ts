@@ -2213,21 +2213,27 @@ describe("Claude hooks and turn ends", () => {
     expect(turns(t)).toHaveLength(0);
   });
 
-  it("reports Codex turn ends and aborts from the rollout of a session in a nex_bot terminal", async () => {
+  it("reports Codex completion, interruption and terminal failure once each from a managed rollout", async () => {
     const file = codexRollout(XID(1), "codex turns");
     const t = hooked();
     await t.start();
     await t.call("continue", { ref: `codex:${XID(1)}` });
     await new Promise((resolve) => setTimeout(resolve, 250));
-    const line = (type: string, at: number) => JSON.stringify({ timestamp: new Date(at).toISOString(), type: "event_msg", payload: { type, turn_id: `t-${at}` } }) + "\n";
+    const line = (type: string, at: number, error?: unknown) => JSON.stringify({ timestamp: new Date(at).toISOString(), type: "event_msg", payload: { type, turn_id: `t-${at}`, error } }) + "\n";
     const now = Date.now();
     appendFileSync(file, line("task_started", now) + line("task_complete", now + 1000));
     await until(() => turns(t).length === 1);
     appendFileSync(file, line("task_started", now + 2000) + line("turn_aborted", now + 3000));
     await until(() => turns(t).length === 2);
+    const error = { message: "failed to load workspace requirements: invalid data", codex_error_info: "other" };
+    appendFileSync(file, line("task_started", now + 4000) + line("stream_error", now + 4100, error)
+      + line("task_complete", now + 5000, error) + line("task_started", now + 6000) + line("task_complete", now + 7000));
+    await until(() => turns(t).length >= 4);
     expect(turns(t)).toMatchObject([
       { ref: `codex:${XID(1)}`, turn: 1, reason: "end", endedAt: now + 1000 },
       { ref: `codex:${XID(1)}`, turn: 2, reason: "interrupted", endedAt: now + 3000 },
+      { ref: `codex:${XID(1)}`, turn: 3, reason: "error", endedAt: now + 5000, error: "Codex 无法加载工作区要求" },
+      { ref: `codex:${XID(1)}`, turn: 4, reason: "end", endedAt: now + 7000 },
     ]);
   });
 });

@@ -3,6 +3,7 @@ import { ITEM_TEXT_MAX, SUMMARY_MAX, TOOL_OUTPUT_MAX, parseCliItem, utf8ByteLeng
 import { REMOTE_STOP_TEXT, buildUserItem, claudeRecordToItems, codexRecordToItems, summarizeInput, type ItemContext } from "./items.ts";
 import { replacementGuidance, revisedUserText } from "./regeneration.ts";
 import { INBOX_STOP, inboxEnvelope, inboxMessageText } from "./inbox.ts";
+import { projectConversation } from "../cli-conversation.ts";
 
 const TS = "2026-11-15T10:00:00.000Z";
 const MS = Date.parse(TS);
@@ -526,6 +527,22 @@ describe("codex: response_item fallback", () => {
 });
 
 describe("codex: turns, compaction, rows, unknown", () => {
+  it.each(["task_complete", "turn_complete"])("shows a failed %s without exposing raw diagnostics", type => {
+    const error = { message: "failed to load workspace requirements: invalid data", codex_error_info: "other", detail: "private" };
+    const end = codex(line("event_msg", { type, turn_id: "t1", last_agent_message: null, error }), ctx({ codexV2: true })).items;
+    expect(end).toEqual([
+      { kind: "notice", id: "t1:codex-turn-error", ts: MS, level: "error", text: "Codex 无法加载工作区要求" },
+      { kind: "turn", id: "t1:ended", ts: MS, phase: "ended" },
+    ]);
+    const [turn] = projectConversation([{ kind: "turn", id: "t1:started", ts: MS - 1, phase: "started" }, ...end], true);
+    expect(turn.items[0]).toMatchObject({ kind: "notice", turnInfo: { state: "failed", nativeComplete: true } });
+    expect(codex(line("event_msg", { type, error: "HTTP 401 Bearer private" })).items[0])
+      .toMatchObject({ kind: "notice", text: "模型服务的密钥无效或没有权限" });
+    expect(codex(line("event_msg", { type, error: null })).items).toHaveLength(1);
+    expect(codex(line("event_msg", { type: "turn_aborted", error })).items).toMatchObject([{ kind: "turn", phase: "aborted" }]);
+    expect(codex(line("event_msg", { type: "stream_error", error })).items).toEqual([]);
+  });
+
   it("maps task_started, turn_started, task_complete, turn_complete and turn_aborted to turn items", () => {
     expect(codex(line("event_msg", { type: "task_started", turn_id: "t1" })).items).toEqual([{ kind: "turn", id: "t1:started", ts: MS, phase: "started" }]);
     expect(codex(line("event_msg", { type: "turn_started", turn_id: "t1b" })).items).toEqual([{ kind: "turn", id: "t1b:started", ts: MS, phase: "started" }]);
