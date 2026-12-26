@@ -22,8 +22,13 @@ impl<M: Send> ReadTx for PgTx<M> {
         &self.context
     }
     async fn cursor(&mut self) -> Result<Cursor> {
+        let sql = if self.edge {
+            "SELECT coalesce((SELECT cursor_value FROM control.edge_head WHERE wid=$1),0)"
+        } else {
+            "SELECT cursor_value FROM app.sync_head WHERE wid=$1"
+        };
         cursor(
-            sqlx::query_scalar("SELECT cursor_value FROM app.sync_head WHERE wid=$1")
+            sqlx::query_scalar(sql)
                 .bind(self.context.wid())
                 .fetch_one(&mut *self.sql)
                 .await

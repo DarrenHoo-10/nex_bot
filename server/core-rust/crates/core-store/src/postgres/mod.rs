@@ -1,5 +1,9 @@
 //! Only repositories inside this crate can see the SQLx transaction.
 mod events;
+mod outbox;
+pub use outbox::{Attempt, Outcome};
+#[cfg(feature = "test-support")]
+pub mod fixture;
 
 use crate::Store;
 use crate::events::{Cursor, EffectKey, InputKey, RequestHash};
@@ -11,6 +15,7 @@ use core_domain::{
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::{
     collections::{BTreeSet, HashMap},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::sync::broadcast;
@@ -38,13 +43,16 @@ pub struct Notice {
 pub struct PgStore {
     pool: PgPool,
     permit: Permit,
+    edge: bool,
     boot: Uuid,
+    generation: Arc<OnceLock<i64>>,
     notices: broadcast::Sender<Notice>,
 }
 
 pub struct PgTx<Mode> {
     pub(crate) sql: Transaction<'static, Postgres>,
     context: WorkspaceContext,
+    edge: bool,
     mode: Mode,
 }
 pub struct Reader;
@@ -96,10 +104,17 @@ impl PgStore {
         if !permitted {
             return Err(CoreError::Forbidden);
         }
+        let edge = sqlx::query_scalar("SELECT control.allowed($1,ARRAY['edge'])")
+            .bind(permit.wid)
+            .fetch_one(&pool)
+            .await
+            .map_err(db_error)?;
         Ok(Self {
             pool,
+            edge,
             permit,
             boot: Uuid::new_v4(),
+            generation: Arc::default(),
             notices: broadcast::channel(256).0,
         })
     }
@@ -178,15 +193,40 @@ impl LeaseAuthority for PgStore {
     async fn claim(&self, ctx: &WorkspaceContext, call: &Call) -> Result<Lease> {
         call.check()?;
         let mut tx = self.begin(ctx, false).await?;
-        let epoch: i64 = sqlx::query_scalar("SELECT control.claim($1,$2,$3)")
+        let known = self.generation.get().copied();
+        let epoch = if let Some(epoch) = known {
+            epoch
+        } else {
+            sqlx::query_scalar("SELECT control.claim($1,$2,$3)")
+                .bind(self.permit.cut_id)
+                .bind(number(ctx.cut_epoch())?)
+                .bind(self.boot)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_error)?
+        };
+        sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
             .bind(self.permit.cut_id)
             .bind(number(ctx.cut_epoch())?)
             .bind(self.boot)
-            .fetch_one(&mut *tx)
+            .bind(epoch)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+        if known.is_none() && !self.edge {
+            outbox::recover(&mut tx, ctx.wid(), epoch).await?;
+            sqlx::query("UPDATE app.sync_head SET boot_id=$2 WHERE wid=$1 AND boot_id<>$2")
+                .bind(ctx.wid())
+                .bind(self.boot)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        }
         call.check()?;
         tx.commit().await.map_err(db_error)?;
+        if *self.generation.get_or_init(|| epoch) != epoch {
+            return Err(CoreError::StaleFence);
+        }
         if self.permit.revoked.is_cancelled() {
             return Err(CoreError::StaleFence);
         }
@@ -214,6 +254,7 @@ impl Store for PgStore {
         Ok(PgTx {
             sql,
             context: ctx.clone(),
+            edge: self.edge,
             mode: Reader,
         })
     }
@@ -239,6 +280,7 @@ impl Store for PgStore {
         Ok(PgTx {
             sql,
             context: ctx.clone(),
+            edge: self.edge,
             mode,
         })
     }

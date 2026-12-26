@@ -23,3 +23,6 @@ async fn list(
         body: serde_json::json!({"items":items}),
     }))
 }
+
+#[cfg(test)]
+mod tests;

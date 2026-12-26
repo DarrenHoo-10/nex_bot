@@ -1,0 +1,217 @@
+//! Synthetic fixtures only. The supplied database is used for CREATE/DROP,
+//! never for migrations. All test objects have fresh, unguessable names.
+use super::*;
+use sqlx::{Executor, postgres::PgConnectOptions};
+use std::{path::Path, str::FromStr};
+use tokio::time::Instant;
+
+pub struct Database {
+    pub admin: PgPool,
+    pub wid: Uuid,
+    pub cut: Uuid,
+    pub runtime: PgPool,
+    pub edge: PgPool,
+    pub other: PgStore,
+    pub import: PgPool,
+    pub permit: Permit,
+}
+
+pub fn call() -> Call {
+    Call {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: CancellationToken::new(),
+    }
+}
+impl Database {
+    pub async fn store(&self) -> PgStore {
+        PgStore::from_pool(self.runtime.clone(), self.permit.clone())
+            .await
+            .expect("store")
+    }
+    pub async fn edge_store(&self) -> PgStore {
+        PgStore::from_pool(self.edge.clone(), self.permit.clone())
+            .await
+            .expect("edge")
+    }
+    pub async fn phase(&self, value: &str) {
+        sqlx::query(
+            "UPDATE control.authority SET phase=$1,owner_boot=NULL,lease_until=NULL WHERE wid=$2",
+        )
+        .bind(value)
+        .bind(self.wid)
+        .execute(&self.admin)
+        .await
+        .expect("phase");
+    }
+    pub async fn seed(
+        &self,
+        store: &PgStore,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        sql: &str,
+    ) {
+        let mut tx = store.write(ctx, fence).await.expect("seed write");
+        tx.sql.execute(sql).await.expect("seed SQL");
+        tx.sql.commit().await.expect("seed commit");
+    }
+}
+
+fn options(url: &str) -> PgConnectOptions {
+    let options = PgConnectOptions::from_str(url)
+        .unwrap_or_else(|_| panic!("invalid test database configuration"));
+    assert!(
+        options
+            .get_database()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("test"))
+            && matches!(options.get_host(), "127.0.0.1" | "localhost" | "::1"),
+        "refusing non-local or non-test database"
+    );
+    options
+}
+
+async fn as_role(
+    admin: &PgPool,
+    options: PgConnectOptions,
+    wid: Uuid,
+    name: &str,
+    purpose: &str,
+) -> PgPool {
+    admin
+        .execute(format!("CREATE ROLE {name} NOLOGIN NOSUPERUSER NOBYPASSRLS").as_str())
+        .await
+        .expect("create role");
+    sqlx::query("SELECT control.provision($1,$2::text::name,$3)")
+        .bind(wid)
+        .bind(name)
+        .bind(purpose)
+        .execute(admin)
+        .await
+        .expect("provision");
+    let sql = format!("SET SESSION AUTHORIZATION {name}");
+    PgPoolOptions::new()
+        .max_connections(5)
+        .after_connect(move |conn, _| {
+            let sql = sql.clone();
+            Box::pin(async move {
+                conn.execute(sql.as_str()).await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .expect("test login")
+}
+
+pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
+    case: impl FnOnce(Database) -> F + Send + 'static,
+) {
+    let Ok(url) = std::env::var("CORE_RUST_TEST_DATABASE_URL") else {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIP PostgreSQL: CORE_RUST_TEST_DATABASE_URL unset"
+        );
+        return;
+    };
+    let base = options(&url);
+    let root = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(base.clone())
+        .await
+        .unwrap_or_else(|_| panic!("test connection"));
+    let empty:bool=sqlx::query_scalar("SELECT current_database()=$1 AND NOT EXISTS(SELECT FROM pg_class c
+        JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema')")
+        .bind(base.get_database()).fetch_one(&root).await.expect("check test database");
+    assert!(empty, "dedicated empty test database required");
+    let name = format!("core_test_{}", Uuid::new_v4().simple());
+    let runtime = format!("{name}_runtime");
+    let import = format!("{name}_import");
+    root.execute(format!("CREATE DATABASE {name} TEMPLATE template0").as_str())
+        .await
+        .expect("create test database");
+    let opts = base.database(&name);
+    let second = format!("{name}_second");
+    let edge = format!("{name}_edge");
+    let roles = [
+        runtime.clone(),
+        import.clone(),
+        second.clone(),
+        edge.clone(),
+    ];
+    let scenario = async move {
+        let admin = PgPoolOptions::new()
+            .max_connections(3)
+            .connect_with(opts.clone())
+            .await
+            .expect("fixture connection");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        sqlx::migrate::Migrator::new(path)
+            .await
+            .expect("migration directory")
+            .run(&admin)
+            .await
+            .expect("migrations");
+        let wid = Uuid::new_v4();
+        let cut = Uuid::new_v4();
+        let other_wid = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id)
+            VALUES ($1,'one','personal','public'),($2,'two','personal','public')",
+        )
+        .bind(wid)
+        .bind(other_wid)
+        .execute(&admin)
+        .await
+        .expect("workspaces");
+        sqlx::query("INSERT INTO control.authority(wid,cut_id,phase,cut_epoch) SELECT wid,$1,'RUST_ACTIVE',1 FROM control.workspace")
+            .bind(cut).execute(&admin).await.expect("authority");
+        let runtime = as_role(&admin, opts.clone(), wid, &runtime, "runtime").await;
+        let second = as_role(&admin, opts.clone(), other_wid, &second, "runtime").await;
+        let edge = as_role(&admin, opts.clone(), wid, &edge, "edge").await;
+        let import = as_role(&admin, opts, wid, &import, "import").await;
+        let permit = Permit {
+            wid,
+            cut_id: cut,
+            cut_epoch: 1,
+            revoked: CancellationToken::new(),
+        };
+        let other = PgStore::from_pool(
+            second,
+            Permit {
+                wid: other_wid,
+                ..permit.clone()
+            },
+        )
+        .await
+        .expect("second");
+        case(Database {
+            admin,
+            wid,
+            cut,
+            runtime,
+            import,
+            permit,
+            edge,
+            other,
+        })
+        .await
+    };
+    let result = tokio::spawn(scenario).await;
+    root.execute(format!("DROP DATABASE {name} WITH (FORCE)").as_str())
+        .await
+        .expect("drop only fixture");
+    for role in roles {
+        root.execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+            .await
+            .expect("drop fixture role");
+    }
+    if let Err(err) = result {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+#[test]
+#[should_panic(expected = "refusing")]
+fn rejects_non_test_name_before_connecting() {
+    options("postgres://localhost/core");
+}

@@ -1,0 +1,222 @@
+use crate::{
+    http::{self, AppState, Config, RequestAuth, Route, jobs},
+    router,
+};
+use axum::{
+    Extension,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, request::Parts},
+    routing::post,
+};
+use core_domain::{
+    CoreError, Result,
+    access::{Grant, GrantVerifier, Principal, WorkspaceContext, WriteFence},
+    ports::{Authorize, Call},
+};
+use core_store::{
+    Store, WriteTx,
+    postgres::fixture::{call, isolated},
+};
+use core_wire::{
+    internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+    public::RouteId,
+};
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct Auth(Uuid);
+
+impl GrantVerifier for Auth {
+    async fn verify(&self, env: &RouteEnvelope, _: &Call) -> Result<Grant> {
+        let id = match env.session_id.as_str() {
+            "owner" => "local-owner",
+            "member" => "member",
+            _ => return Err(CoreError::Unauthorized),
+        };
+        Ok(Grant {
+            destination: RouteTarget {
+                wid: self.0,
+                target: Target::Workspace,
+            },
+            principal: Principal::User(id.into()),
+            capabilities: Default::default(),
+            cut_epoch: 1,
+            session_id: env.session_id.clone(),
+            session_version: 1,
+        })
+    }
+}
+impl RequestAuth for Auth {
+    fn authorize<'a>(
+        &'a self,
+        route: RouteId,
+        parts: &'a Parts,
+        _: &'a [u8],
+        call: &'a Call,
+    ) -> BoxFuture<'a, Result<WorkspaceContext>> {
+        Box::pin(async move {
+            let session_id = parts
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .ok_or(CoreError::Unauthorized)?;
+            self.check(
+                &RouteEnvelope {
+                    version: ROUTE_VERSION,
+                    wid: self.0,
+                    target: Target::Workspace,
+                    route: format!("{} {}", parts.method, route.0),
+                    session_id: session_id.into(),
+                    session_version: 1,
+                    cut_epoch: 1,
+                    request_id: "fixture".into(),
+                    deadline: i64::MAX,
+                    nonce: "fixture".into(),
+                },
+                call,
+            )
+            .await
+        })
+    }
+}
+
+const SEED:&str="
+INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active');
+INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'c','b','local-owner','open');
+INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,result_summary,created_at,deadline_at,ended_at)
+VALUES(app.current_wid(),'t','b','local-owner','c','failed','private fixture',1,100,2);
+INSERT INTO app.memory_forgotten_tasks VALUES(app.current_wid(),'t');
+INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,priority,status,task_id,created_at,updated_at,deleted_at)
+VALUES(app.current_wid(),'a','personal','local-owner','待办','普通','todo','t',5,6,NULL),
+      (app.current_wid(),'b','personal','local-owner','删除','普通','todo',NULL,6,6,7);
+INSERT INTO app.todo_events VALUES(app.current_wid(),1,'a','first',1),(app.current_wid(),2,'a','last',2);
+INSERT INTO app.chat_attachments VALUES(app.current_wid(),'p','image','image/png',42);
+INSERT INTO app.todo_attachments VALUES(app.current_wid(),'a','p',0,1);";
+
+#[tokio::test]
+async fn authorized_list_projects_legacy_fields() {
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let auth = Arc::new(Auth(db.wid));
+        let state = AppState::new(
+            CancellationToken::new(),
+            Config {
+                core_id: "public".into(),
+                now: || SystemTime::UNIX_EPOCH + Duration::from_secs(17 * 3600),
+            },
+            store.clone(),
+            auth.clone(),
+        );
+        let app = router(state.clone());
+        let request = |id: &str| {
+            Request::get("/api/todos")
+                .header("authorization", id)
+                .body(Body::empty())
+                .expect("fixture")
+        };
+        let ctx = auth
+            .authorize(
+                RouteId("/api/todos"),
+                &request("owner").into_parts().0,
+                &[],
+                &call(),
+            )
+            .await
+            .expect("verified");
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+        for (user, status) in [("", 401), ("member", 403), ("owner", 200)] {
+            let reply = app.clone().oneshot(request(user)).await.expect("reply");
+            assert_eq!(reply.status().as_u16(), status);
+            let bytes = to_bytes(reply.into_body(), 8192).await.expect("bounded");
+            let body: Value = serde_json::from_slice(&bytes).expect("JSON");
+            if status == 403 {
+                assert_eq!(body, json!({"error":"此账号没有管理待办的权限"}));
+            }
+            if status == 200 {
+                assert_eq!(
+                    body,
+                    json!({"items":[{"id":"a","title":"待办","description":"","owner":"me","date":"1970-01-02",
+                    "priority":"普通","status":"todo","version":1,"steps":[],"taskId":"t","taskStatus":"failed","result":"",
+                    "createdAt":5,"updatedAt":6,"log":["last","first"],"attachments":[{"id":"p","name":"image",
+                    "mime":"image/png","size":42,"url":"/api/attachments/p","previewUrl":"/api/attachments/p?preview=1&compact=1"}]}]})
+                );
+            }
+        }
+        let writes = http::router(
+            &[&[Route::new("/write", || {
+                post(|Extension(fence): Extension<WriteFence>| async move {
+                    assert_eq!(fence.epoch(), 1);
+                    StatusCode::NO_CONTENT
+                })
+            })]],
+            state.clone(),
+        );
+        let post = || {
+            Request::post("/write")
+                .header("authorization", "owner")
+                .body(Body::empty())
+                .expect("fixture")
+        };
+        assert_eq!(
+            writes
+                .clone()
+                .oneshot(post())
+                .await
+                .expect("write")
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let mut notices = store.subscribe();
+        let mut workers = jobs::start(&state, &ctx, JOBS).expect("registry");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut phases = Vec::new();
+            while phases.len() < 2 {
+                let notice = notices.recv().await.expect("committed wake");
+                if notice.topic != "state" {
+                    phases.push(notice.topic);
+                }
+            }
+            assert_eq!(phases, ["recover", "tick"]);
+        })
+        .await
+        .expect("running");
+        db.permit.revoked.cancel();
+        assert!(matches!(
+            workers.join_next().await,
+            Some(Ok(Err(CoreError::StaleFence)))
+        ));
+        assert_eq!(
+            writes.oneshot(post()).await.expect("stopped").status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    isolated(scenario).await;
+}
+
+const JOBS: &[jobs::Job] = &[jobs::Job {
+    name: "test",
+    owner: jobs::Owner::Workspace,
+    schedule: jobs::Schedule::Every(Duration::from_secs(60)),
+    stop: jobs::Stop::Cancel,
+    run: |run| {
+        Box::pin(async move {
+            let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+            tx.notify_on_commit(match run.phase {
+                jobs::Phase::Recover => "recover",
+                jobs::Phase::Tick => "tick",
+            });
+            tx.commit().await?;
+            Ok(None)
+        })
+    },
+}];
