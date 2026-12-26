@@ -65,25 +65,14 @@ CREATE UNIQUE INDEX archive_last ON app.conversation_episodes(wid,conversation_i
 CREATE INDEX memory_due ON app.assistant_memory_settings(wid,next_attempt,bot_id) WHERE enabled=1;
 CREATE INDEX memory_import_order ON app.assistant_memory_imports(wid,bot_id,legacy_seq);
 
-CREATE TABLE app.memory_lifecycle_revisions (
- wid uuid REFERENCES control.workspace,bot_id text,revision bigint NOT NULL,PRIMARY KEY(wid,bot_id)
-);
-SELECT control.protect('app.memory_lifecycle_revisions'),control.guard('app.memory_lifecycle_revisions');
-CREATE TRIGGER memory_rev_state AFTER INSERT OR UPDATE OR DELETE ON app.memory_lifecycle_revisions
- FOR EACH ROW EXECUTE FUNCTION app.state_event();
-CREATE FUNCTION app.memory_lifecycle() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE w uuid:=coalesce(NEW.wid,OLD.wid);
-BEGIN
- IF app.importing(w) THEN RETURN NULL; END IF;
- INSERT INTO app.memory_lifecycle_revisions(wid,bot_id,revision)
- SELECT wid,id,1 FROM app.bots WHERE wid=w AND id IN (NEW.bot_id,OLD.bot_id) AND status='active' ORDER BY id
- ON CONFLICT(wid,bot_id) DO UPDATE SET revision=memory_lifecycle_revisions.revision+1;
- RETURN NULL;
-END $$;
-REVOKE EXECUTE ON FUNCTION app.memory_lifecycle FROM PUBLIC;
-CREATE TRIGGER memory_preview AFTER INSERT OR UPDATE OR DELETE ON app.memory_documents FOR EACH ROW EXECUTE FUNCTION app.memory_lifecycle();
-CREATE TRIGGER memory_preview AFTER INSERT OR UPDATE OR DELETE ON app.assistant_memories FOR EACH ROW EXECUTE FUNCTION app.memory_lifecycle();
-CREATE TRIGGER memory_preview AFTER INSERT OR UPDATE OR DELETE ON app.assistant_topics FOR EACH ROW EXECUTE FUNCTION app.memory_lifecycle();
+-- D06's preview reads bot_lifecycle_revisions. Use its shared row lock
+-- and revision trigger. The name also makes attach_bot_scope idempotent.
+CREATE TRIGGER bot_scope_changed AFTER INSERT OR UPDATE OR DELETE ON app.memory_documents
+ FOR EACH ROW EXECUTE FUNCTION app.bump_bot_scope();
+CREATE TRIGGER bot_scope_changed AFTER INSERT OR UPDATE OR DELETE ON app.assistant_memories
+ FOR EACH ROW EXECUTE FUNCTION app.bump_bot_scope();
+CREATE TRIGGER bot_scope_changed AFTER INSERT OR UPDATE OR DELETE ON app.assistant_topics
+ FOR EACH ROW EXECUTE FUNCTION app.bump_bot_scope();
 
 -- v127. The matter source may be installed by D26 before D27 is loaded.
 CREATE FUNCTION app.memory_privacy_required(w uuid,k text) RETURNS boolean LANGUAGE plpgsql STABLE AS $$

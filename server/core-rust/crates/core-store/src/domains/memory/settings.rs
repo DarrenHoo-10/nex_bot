@@ -1,5 +1,46 @@
 use super::*;
-use core_domain::legacy_crypto::WorkspaceCipher;
+use core_domain::{domains::models::Book, legacy_crypto::WorkspaceCipher};
+
+/// A toggle from an older client may echo the model but omit its provider.
+/// Never silently rebind that selection to the server's new default.
+fn selection(
+    book: &Book,
+    owner: &str,
+    old: &Value,
+    data: &Value,
+    backup: bool,
+) -> Result<(String, Option<String>)> {
+    let (name, key, label) = if backup {
+        ("fallbackModel", "fallbackConnectionId", "备用模型")
+    } else {
+        ("model", "modelConnectionId", "记忆模型")
+    };
+    let model = data
+        .get(name)
+        .unwrap_or(&old[name])
+        .as_str()
+        .map(str::trim)
+        .filter(|m| m.encode_utf16().count() <= 200)
+        .ok_or_else(|| error(format!("{label} ID 无效")))?;
+    if model.is_empty() {
+        return Ok((String::new(), None));
+    }
+    if data.get(key).is_none() && old[name] == model {
+        return Ok((model.to_owned(), old[key].as_str().map(str::to_owned)));
+    }
+    let connection = match data.get(key) {
+        None => book.default_connection(),
+        Some(value) => value.as_str().and_then(|id| book.find(id)),
+    }
+    .filter(|c| {
+        c.owner_user_id == owner
+            && c.available()
+            && c.credential_ref.as_deref().is_some_and(|s| !s.is_empty())
+            && c.visible(model)
+    })
+    .ok_or_else(|| error(format!("{label}或供应商不可用，请重新选择")))?;
+    Ok((model.to_owned(), Some(connection.id.clone())))
+}
 impl<M: Send> PgTx<M> {
     pub async fn memory_config(
         &mut self,
@@ -237,15 +278,13 @@ impl PgWrite {
             return Err(error("记忆已改为统一开关，请更新客户端后设置"));
         }
         let old = self.memory_settings(owner).await?;
-        exec!(
-            self,
-            "DELETE FROM app.memory_work WHERE bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",
-            owner
-        );
         if v["version"] != old["version"] {
             return Err(error("记忆设置已变化，请刷新"));
         }
         let enabled = i64::from(v["enabled"].as_bool().ok_or(error("记忆开关无效"))?);
+        let book = self.model_book(None).await?;
+        let primary = selection(&book, owner, &old, v, false)?;
+        let backup = selection(&book, owner, &old, v, true)?;
         let get = |k| {
             v.get(k)
                 .unwrap_or(&old[k])
@@ -255,9 +294,14 @@ impl PgWrite {
         if let Some(bot) = get("organizerBotId") {
             self.memory_bot(owner, bot).await?;
         }
+        exec!(
+            self,
+            "DELETE FROM app.memory_work WHERE bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",
+            owner
+        );
         exec!(self,"INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version)
      VALUES(app.current_wid(),1,$1,$2,$3,$4,$5,$6,1) ON CONFLICT(wid,id) DO UPDATE SET enabled=excluded.enabled,model=excluded.model,model_connection_id=excluded.model_connection_id,fallback_model=excluded.fallback_model,fallback_connection_id=excluded.fallback_connection_id,organizer_bot_id=excluded.organizer_bot_id,version=workspace_memory_settings.version+1",
-     enabled,get("model").unwrap_or(""),get("modelConnectionId"),get("fallbackModel").unwrap_or(""),get("fallbackConnectionId"),get("organizerBotId"));
+     enabled,primary.0,primary.1,backup.0,backup.1,get("organizerBotId"));
         exec!(self,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,cursor_seq,episode_cursor,updated_at)
      SELECT b.wid,b.id,$1,coalesce((SELECT max(seq) FROM app.message WHERE bot_id=b.id),0),coalesce((SELECT max(created_at) FROM app.conversation_episodes WHERE bot_id=b.id),0),$2 FROM app.bots b WHERE b.owner_user_id=$3
      ON CONFLICT(wid,bot_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at,version=assistant_memory_settings.version+1,last_error=NULL,next_attempt=0,
@@ -358,4 +402,36 @@ impl PgWrite {
         self.notify_on_commit("memory.due");
         Ok(json!({"queued":true}))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn provider_binding_survives_toggles_and_rejects_unavailable_models() {
+    let connection=serde_json::from_value(json!({
+       "id":"current","owner_user_id":"local-owner","workspace_id":"personal","display_name":"Fixture",
+       "provider_id":"synthetic","endpoint":"https://test.invalid","default_model":"a","is_default":true,
+       "version":1,"models":["a"],"models_version":1,"image_models":[],"image_version":0,"names":{},"options":{},
+       "status":"active","enabled":true,"credential_ref":"fixture"
+    })).unwrap();
+    let book = Book(vec![connection]);
+    let old = json!({"model":"a","modelConnectionId":"pinned","fallbackModel":""});
+    let resolve = |v: &Value, backup| selection(&book, "local-owner", &old, v, backup);
+    assert_eq!(
+        resolve(&json!({"model":"a","enabled":false}), false)
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("pinned")
+    );
+    assert_eq!(
+        resolve(&json!({"fallbackModel":"a"}), true)
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("current")
+    );
+    assert_eq!(resolve(&json!({"model":""}), false).unwrap().1, None);
+    assert!(resolve(&json!({"model":"a","modelConnectionId":"missing"}), false).is_err());
+    assert!(resolve(&json!({"fallbackModel":"hidden"}), true).is_err());
+    assert!(selection(&book, "other", &old, &json!({"fallbackModel":"a"}), true).is_err());
 }

@@ -1,31 +1,8 @@
 use super::*;
+use core_domain::domains::models::network::{forbidden, private_name};
 use reqwest::{Client, Url, redirect::Policy};
-use std::net::{IpAddr, Ipv4Addr};
 use zeroize::Zeroizing;
 
-fn private_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_documentation()
-        || a == 0
-        || a >= 224
-        || (a == 100 && (64..128).contains(&b))
-        || (a == 198 && matches!(b, 18 | 19))
-        || (a == 192 && ((b == 0 && c == 0) || b == 88))
-}
-fn public(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(v) => !private_v4(v),
-        IpAddr::V6(v) => {
-            let [a, b, ..] = v.segments();
-            (0x2000..0x4000).contains(&a)
-                && a != 0x2002
-                && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
-        }
-    }
-}
 struct Endpoint {
     base: Url,
     model: String,
@@ -38,6 +15,9 @@ impl Endpoint {
     fn parse(v: &Value, secret: Option<String>, private: bool, kind: &str) -> Result<Self> {
         let base = Url::parse(required(v, "baseUrl", 2048)?).map_err(|_| error("服务地址无效"))?;
         let local = matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        if !private && base.host_str().is_none_or(private_name) {
+            return Err(error("不允许访问本机或私有网络地址"));
+        }
         if !base.username().is_empty()
             || base.password().is_some()
             || base.query().is_some()
@@ -87,7 +67,7 @@ impl Endpoint {
                 .await
                 .map_err(|_| CoreError::Invalid)?
                 .collect();
-            if addresses.is_empty() || addresses.iter().any(|a| !public(a.ip())) {
+            if addresses.is_empty() || addresses.iter().any(|a| forbidden(a.ip())) {
                 return Err(error("不允许访问本机或私有网络地址"));
             }
             client = client.resolve_to_addrs(host, &addresses);

@@ -4,7 +4,7 @@ use crate::{
     events::{Effect, EffectKey},
     postgres::Attempt,
 };
-use core_domain::{CoreError, domains::sync_push::crypto::hash};
+use core_domain::{CoreError, legacy_digest::hash};
 pub const PUT: &str = "attachment.put";
 pub const DELETE: &str = "attachment.delete";
 pub fn object_effect(kind: &str, key: &str) -> Result<EffectKey> {
@@ -210,22 +210,56 @@ impl PgWrite {
             .map_err(db_error)?;
         Ok(())
     }
-    /// An imported pending upload may predate the outbox. Drop stale rows
-    /// only after transferring unreferenced objects to the deletion queue.
-    pub async fn recover_object_intents(&mut self, at: i64) -> Result<()> {
-        let w = self.context().wid();
-        sqlx::query("WITH stale AS (
- DELETE FROM app.pending_attachment_uploads AS p WHERE p.wid=$1 AND
- (NOT EXISTS(SELECT FROM app.chat_attachments a WHERE a.wid=p.wid AND a.id=p.attachment_id)
- OR EXISTS(SELECT FROM app.attachment_objects o WHERE o.wid=p.wid AND o.attachment_id=p.attachment_id))
- RETURNING object_key)
- INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at)
- SELECT $1,object_key,$2 FROM stale s WHERE NOT EXISTS
- (SELECT FROM app.attachment_objects o WHERE o.wid=$1 AND o.object_key=s.object_key)
- ON CONFLICT DO NOTHING").bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
+    pub async fn begin_attachment_item(&mut self) -> Result<()> {
+        sqlx::query("SAVEPOINT attachment_item")
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(())
     }
-    pub async fn queue_deletions(&mut self, at: i64) -> Result<()> {
+    pub async fn end_attachment_item(&mut self, result: Result<()>) -> Result<()> {
+        if let Err(err) = result {
+            if matches!(
+                err,
+                CoreError::StaleFence | CoreError::Busy | CoreError::Timeout
+            ) {
+                return Err(err);
+            }
+            sqlx::query("ROLLBACK TO SAVEPOINT attachment_item")
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            let reason = match err {
+                CoreError::Conflict => "conflict",
+                CoreError::Legacy { .. } | CoreError::Invalid => "invalid attachment",
+                CoreError::Forbidden => "permission",
+                _ => "storage",
+            };
+            eprintln!("attachment sweep deferred one record ({reason})");
+        }
+        sqlx::query("RELEASE SAVEPOINT attachment_item")
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+    /// An imported pending upload may predate the outbox. Drop stale rows
+    /// only after transferring unreferenced objects to the deletion queue.
+    pub async fn recover_object_intents(&mut self, at: i64) -> Result<bool> {
+        let w = self.context().wid();
+        let count:i64=sqlx::query_scalar("WITH batch AS (
+ SELECT p.attachment_id,p.object_key FROM app.pending_attachment_uploads AS p WHERE p.wid=$1 AND
+ (NOT EXISTS(SELECT FROM app.chat_attachments a WHERE a.wid=p.wid AND a.id=p.attachment_id)
+ OR EXISTS(SELECT FROM app.attachment_objects o WHERE o.wid=p.wid AND o.attachment_id=p.attachment_id))
+ ORDER BY p.attachment_id,p.object_key LIMIT 64 FOR UPDATE SKIP LOCKED),
+ stale AS (DELETE FROM app.pending_attachment_uploads p USING batch b WHERE p.wid=$1 AND p.attachment_id=b.attachment_id AND p.object_key=b.object_key RETURNING p.object_key),
+ queued AS (INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at)
+ SELECT $1,object_key,$2 FROM stale s WHERE NOT EXISTS
+ (SELECT FROM app.attachment_objects o WHERE o.wid=$1 AND o.object_key=s.object_key)
+ ON CONFLICT DO NOTHING) SELECT count(*) FROM stale").bind(w).bind(at).fetch_one(self.connection()).await.map_err(db_error)?;
+        Ok(count == 64)
+    }
+    pub async fn queue_deletions(&mut self, at: i64) -> Result<bool> {
         let w = self.context().wid();
         let keys: Vec<String> = sqlx::query_scalar(
             "SELECT object_key FROM app.pending_attachment_deletions d
@@ -240,14 +274,22 @@ impl PgWrite {
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
+        let full = keys.len() == 64;
         for key in keys {
-            self.enqueue_object(DELETE, &key, at).await?
+            self.begin_attachment_item().await?;
+            let result = self.enqueue_object(DELETE, &key, at).await;
+            let failed = result.is_err();
+            self.end_attachment_item(result).await?;
+            if failed {
+                sqlx::query("UPDATE app.pending_attachment_deletions SET next_retry_at=$3 WHERE wid=$1 AND object_key=$2")
+                    .bind(w).bind(key).bind(at+60000).execute(self.connection()).await.map_err(db_error)?;
+            }
         }
-        Ok(())
+        Ok(full)
     }
     pub async fn sweep_attachments(&mut self, at: i64, migrate: bool) -> Result<Vec<Record>> {
         let w = self.context().wid();
-        sqlx::query("DELETE FROM app.archive_upload WHERE wid=$1 AND NOT complete AND updated<$2")
+        sqlx::query("DELETE FROM app.archive_upload WHERE wid=$1 AND id IN (SELECT id FROM app.archive_upload WHERE wid=$1 AND NOT complete AND updated<$2 ORDER BY updated,id LIMIT 64 FOR UPDATE SKIP LOCKED)")
             .bind(w)
             .bind(at - 3600000)
             .execute(self.connection())
@@ -255,10 +297,10 @@ impl PgWrite {
             .map_err(db_error)?;
         let rows=sqlx::query("SELECT a.* FROM app.chat_attachments a JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id AND b.status<>'deleted'
  LEFT JOIN app.attachment_objects o ON o.wid=a.wid AND o.attachment_id=a.id
- WHERE a.wid=$1 AND ((a.message_id IS NULL AND a.created_at<$2) OR ($3 AND o.attachment_id IS NULL AND
+ WHERE a.wid=$1 AND a.bot_id IS NOT NULL AND a.sweep_at<=$4 AND ((a.message_id IS NULL AND a.created_at<$2) OR ($3 AND o.attachment_id IS NULL AND
  (a.message_id IS NOT NULL OR EXISTS(SELECT FROM app.pending_attachment_uploads u WHERE u.wid=a.wid AND u.attachment_id=a.id))))
- ORDER BY a.sweep_at,a.created_at LIMIT 20 FOR UPDATE OF a SKIP LOCKED")
- .bind(w).bind(at-86400000).bind(migrate).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(record).collect::<Result<Vec<_>>>()?;
+ ORDER BY a.sweep_at,a.created_at,a.legacy_seq LIMIT 20 FOR UPDATE OF a SKIP LOCKED")
+ .bind(w).bind(at-86400000).bind(migrate).bind(at-60000).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(record).collect::<Result<Vec<_>>>()?;
         let ids: Vec<_> = rows.iter().map(|row| row.file.id.as_str()).collect();
         if !ids.is_empty() {
             sqlx::query("UPDATE app.chat_attachments SET sweep_at=$3 WHERE wid=$1 AND id=ANY($2)")

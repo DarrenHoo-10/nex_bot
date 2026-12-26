@@ -261,3 +261,24 @@ async fn mirror_cleanup_and_stale_embedding() {
     assert!(tx.memory_rows(&reader,Pool::Document,&Filter{unified:true,query:Some("后缀"),..Default::default()},50).await.unwrap().is_empty());
  }).await;
 }
+
+#[tokio::test]
+async fn bot_preview_revision_tracks_memory_writes_once_per_bot() {
+    isolated(|db| async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        let revisions=||async{
+            let mut tx=store.read(&ctx).await.unwrap();
+            sqlx::query_as::<_,(i64,i64)>("SELECT coalesce(max(revision) FILTER(WHERE bot_id='a'),0),coalesce(max(revision) FILTER(WHERE bot_id='b'),0) FROM app.bot_lifecycle_revisions").fetch_one(tx.connection()).await.unwrap()
+        };
+        let (a,b)=revisions().await;
+        db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET scope='bot',bot_id='a' WHERE id='doc'").await;
+        assert_eq!(revisions().await,(a+1,b));
+        db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET bot_id='b' WHERE id='doc'").await;
+        assert_eq!(revisions().await,(a+2,b+1));
+        db.seed(&store,&ctx,&fence,"UPDATE app.assistant_topics SET summary='new' WHERE topic_id='t'; UPDATE app.assistant_memories SET title='new' WHERE id='f'").await;
+        assert_eq!(revisions().await,(a+4,b+1));
+    }).await;
+}
