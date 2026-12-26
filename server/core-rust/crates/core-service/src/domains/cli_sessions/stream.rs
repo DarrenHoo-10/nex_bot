@@ -11,7 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[derive(Default)]
 pub(super) struct Streams {
     sockets: HashMap<String, Arc<Semaphore>>,
-    watchers: HashMap<String, usize>,
+    pub(super) watchers: HashMap<String, usize>,
 }
 struct Viewer {
     id: Uuid,

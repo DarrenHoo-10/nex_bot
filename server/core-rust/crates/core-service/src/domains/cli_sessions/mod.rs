@@ -5,7 +5,9 @@ mod media;
 pub use files::{Files, Resources};
 mod link;
 mod stream;
+mod tasks;
 mod terminal;
+mod timeline;
 use super::devices::Gateway;
 use crate::http::jobs;
 use axum::extract::ws::Message;
@@ -32,6 +34,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
+pub use tasks::Assistance;
 use tokio::{
     sync::{broadcast, mpsc, watch},
     time::Instant,
@@ -46,6 +49,8 @@ pub trait Extensions: Send + Sync {
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
+    assistance: OnceLock<Arc<dyn Assistance>>,
+    drafts: Mutex<HashMap<String, i64>>,
     files: OnceLock<Files>,
     store: PgStore,
     terms: Mutex<terminal::Terminals>,
@@ -108,6 +113,8 @@ impl Hub {
             return Err(CoreError::Forbidden);
         }
         Ok(Self(Arc::new(Inner {
+            assistance: OnceLock::new(),
+            drafts: Mutex::default(),
             files: OnceLock::new(),
             store,
             terms: Mutex::default(),
@@ -430,7 +437,29 @@ impl Sessions for Hub {
     }
 }
 
+macro_rules! worker {
+    ($kind:literal,$seconds:literal) => {
+        jobs::Job {
+            name: concat!("cli.", $kind),
+            owner: jobs::Owner::Workspace,
+            schedule: jobs::Schedule::Every(Duration::from_secs($seconds)),
+            stop: jobs::Stop::Cancel,
+            run: |run| {
+                Box::pin(async move {
+                    run.state.service::<Hub>()?.tick($kind, &run).await?;
+                    Ok(None)
+                })
+            },
+        }
+    };
+}
 pub const JOBS: &[jobs::Job] = &[
+    worker!("summary", 30),
+    worker!("translation", 15),
+    worker!("next_step", 1),
+    worker!("attention", 1),
+    worker!("supervision", 1),
+    worker!("fork", 15),
     jobs::Job {
         name: "cli.image_sweep",
         owner: jobs::Owner::Workspace,

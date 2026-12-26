@@ -1,0 +1,257 @@
+use super::*;
+use core_domain::legacy_digest::hash;
+
+pub struct Task {
+    pub kind: String,
+    pub source: String,
+    pub key: String,
+    pub input: Value,
+    pub reconcile: bool,
+}
+pub enum State {
+    Ready,
+    Pending,
+    Done(Value),
+    Failed,
+}
+
+impl<M> PgTx<M> {
+    pub async fn cli_task_state(
+        &mut self,
+        kind: &str,
+        source: &str,
+        c: &WorkspaceCipher,
+    ) -> Result<State> {
+        let row:Option<(String,Option<String>)>=sqlx::query_as("SELECT state,result FROM app.cli_tasks WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2")
+ .bind(kind).bind(source).fetch_optional(self.connection()).await.map_err(db_error)?;
+        match row {
+            Some((state, result)) => match state.as_str() {
+                "done" => Ok(State::Done(
+                    c.decrypt_json(&result.ok_or(CoreError::Internal)?)?,
+                )),
+                "failed" => Ok(State::Failed),
+                _ => Ok(State::Pending),
+            },
+            None => Ok(State::Ready),
+        }
+    }
+    pub async fn cli_summary_keys(&mut self) -> Result<Vec<String>> {
+        sqlx::query_scalar("SELECT s.key FROM app.cli_agent_sessions s LEFT JOIN app.cli_agent_summaries m ON s.wid=m.wid AND m.session_key=s.key
+ WHERE s.wid=app.current_wid() AND s.summary_attempt_at<=$1-600000 AND coalesce(m.retry_at,0)<=$1
+ AND EXISTS(SELECT FROM app.cli_agent_turns t WHERE t.wid=s.wid AND t.session_key=s.key AND (t.ended_at,t.turn_id)>(coalesce(m.covered_until,0),coalesce(m.covered_turn_id,'')))
+ AND NOT EXISTS(SELECT FROM app.cli_tasks q WHERE q.wid=s.wid AND q.kind='summary' AND q.session_key=s.key AND q.state IN ('pending','running','unknown'))
+ ORDER BY s.summary_attempt_at,s.key LIMIT 32")
+ .bind(now_ms()).fetch_all(self.connection()).await.map_err(db_error)
+    }
+    pub async fn cli_eligible(&mut self, key: &str, ended: i64) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_sessions s JOIN app.cli_session_attention a ON a.wid=s.wid AND a.session_key=s.key
+ WHERE s.wid=app.current_wid() AND s.key=$1 AND s.state='idle' AND a.turn_device_ended_at=$2
+ AND coalesce(s.live_in,'') NOT IN ('terminal','desktop')
+ AND NOT EXISTS(SELECT FROM app.cli_agent_requests WHERE wid=s.wid AND session_key=s.key AND status='pending')
+ AND NOT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE wid=s.wid AND session_key=s.key AND paused=1)
+ AND NOT EXISTS(SELECT FROM app.cli_agent_workbench WHERE wid=s.wid AND session_key=s.key AND (archived=1 OR deleted_at IS NOT NULL OR pending_handoff_json IS NOT NULL)))")
+ .bind(key).bind(ended).fetch_one(self.connection()).await.map_err(db_error)
+    }
+    pub async fn cli_attention(&mut self) -> Result<Value> {
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('key',session_key,'phase',phase,'phaseSince',phase_since,'seenAt',seen_at,'turnEndedAt',turn_ended_at,'turnReason',turn_reason,'turnByBot',turn_by_bot=1)) FROM app.cli_session_attention WHERE wid=app.current_wid() AND phase IS NOT NULL ORDER BY phase_since DESC,session_key LIMIT 5000")
+ .fetch_all(self.connection()).await.map_err(db_error)?;
+        let needs = rows.iter().filter(|v| v["phase"] == "needs_you").count();
+        let unread = rows
+            .iter()
+            .filter(|v| v["turnEndedAt"].as_i64().unwrap_or(0) > v["seenAt"].as_i64().unwrap_or(0))
+            .count();
+        Ok(json!({"type":"attention","sessions":rows,"needsYou":needs,"unread":unread}))
+    }
+}
+impl PgWrite {
+    pub async fn cli_schedule(
+        &mut self,
+        kind: &str,
+        key: &str,
+        source: &str,
+        input: &Value,
+        due: i64,
+        c: &WorkspaceCipher,
+    ) -> Result<()> {
+        sqlx::query("INSERT INTO app.cli_tasks(wid,kind,session_key,source_key,input,state,due_at,updated_at)
+ VALUES(app.current_wid(),$1,$2,$3,$4,'pending',$5,$6) ON CONFLICT DO NOTHING")
+ .bind(kind).bind(key).bind(source).bind(c.encrypt_json(input)?).bind(due).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+    pub async fn cli_plan_summary(
+        &mut self,
+        key: &str,
+        settings: &Value,
+        c: &WorkspaceCipher,
+    ) -> Result<()> {
+        let row:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('title',s.title,'branch',s.git_branch,'until',coalesce(m.covered_until,0),'turn',coalesce(m.covered_turn_id,''),'previous',m.summary_json)
+ FROM app.cli_agent_sessions s LEFT JOIN app.cli_agent_summaries m ON m.wid=s.wid AND m.session_key=s.key
+ WHERE s.wid=app.current_wid() AND s.key=$1 FOR UPDATE OF s").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some(mut input) = row else { return Ok(()) };
+        let rows:Vec<(i64,String,String)>=sqlx::query_as("SELECT ended_at,turn_id,digest_json FROM app.cli_agent_turns
+ WHERE wid=app.current_wid() AND session_key=$1 AND ended_at IS NOT NULL AND (ended_at,turn_id)>($2,$3)
+ ORDER BY ended_at,turn_id LIMIT 5").bind(key).bind(counter(&input["until"])?).bind(field(&input,"turn")?).fetch_all(self.connection()).await.map_err(db_error)?;
+        let Some((end, id, _)) = rows.last() else {
+            return Ok(());
+        };
+        if let Some(prev) = input["previous"].as_str() {
+            input["previous"] = c.decrypt_json(prev)?
+        }
+        input["settings"] = settings.clone();
+        input["until"] = json!(end);
+        input["turn"] = json!(id);
+        input["turns"] = json!(
+            rows.iter()
+                .map(|(_, _, body)| c.decrypt_json::<Value>(body))
+                .collect::<Result<Vec<_>>>()?
+        );
+        let now = now_ms();
+        sqlx::query("UPDATE app.cli_agent_sessions SET summary_attempt_at=$2 WHERE wid=app.current_wid() AND key=$1").bind(key).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        let src = hash(&json!([key, end, id, settings["version"]]).to_string());
+        self.cli_schedule("summary", key, &src, &input, now, c)
+            .await
+    }
+    pub async fn cli_plan_turn(&mut self, key: &str, v: &Value, c: &WorkspaceCipher) -> Result<()> {
+        let end = counter(&v["endedAt"])?;
+        let turn = counter(&v["turn"])?;
+        let src = hash(&json!([key, turn, end]).to_string());
+        let now = now_ms();
+        self.cli_schedule("attention", key, &src, v, now, c).await?;
+        if self.cli_settings("next-step/settings").await?["enabled"] == true && v["reason"] == "end"
+        {
+            self.cli_schedule("next_step", key, &src, v, now + 1500, c)
+                .await?;
+        }
+        if v["reason"] == "end" {
+            sqlx::query("UPDATE app.cli_agent_supervision_actions SET status='recovered',finished_at=$2 WHERE wid=app.current_wid() AND session_key=$1 AND status='sent'").bind(key).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        }
+        if v["reason"] == "error" && !self.cli_paused().await? {
+            let attempt:i64=sqlx::query_scalar("SELECT CASE WHEN status='sent' THEN attempt+1 ELSE 1 END FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND session_key=$1 AND reason IS DISTINCT FROM 'max_attempts' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(1);
+            let delay = supervision::backoff(v["error"].as_str().unwrap_or(""), attempt);
+            let due = now + delay.unwrap_or_default();
+            let reason = if delay.is_some() {
+                None
+            } else if attempt > 3 {
+                Some("max_attempts")
+            } else {
+                Some("not_transient")
+            };
+            let id = Uuid::new_v4().to_string();
+            let count=sqlx::query("INSERT INTO app.cli_agent_supervision_actions(wid,id,session_key,turn,ended_at,kind,attempt,due_at,status,created_at,reason,finished_at) VALUES(app.current_wid(),$1,$2,$3,$4,'retry',$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING")
+              .bind(&id).bind(key).bind(turn).bind(end).bind(attempt).bind(due).bind(if delay.is_some(){"pending"}else{"skipped"}).bind(now).bind(reason).bind(reason.map(|_|now)).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+            if count == 1 && delay.is_some() {
+                let mut event = v.clone();
+                event["id"] = json!(id);
+                self.cli_schedule("supervision", key, &id, &event, due, c)
+                    .await?
+            }
+        }
+        Ok(())
+    }
+    pub async fn cli_restore_actions(&mut self, c: &WorkspaceCipher) -> Result<bool> {
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',a.id,'key',a.session_key,'endedAt',a.ended_at,'turn',a.turn,'due',a.due_at,'kind',a.kind) FROM app.cli_agent_supervision_actions a
+ JOIN app.cli_agent_sessions s ON s.wid=a.wid AND s.key=a.session_key WHERE a.wid=app.current_wid() AND a.status='pending'
+ AND NOT EXISTS(SELECT FROM app.cli_tasks t WHERE t.wid=a.wid AND t.kind='supervision' AND t.source_key=a.id)
+ ORDER BY a.due_at,a.legacy_seq LIMIT 64").fetch_all(self.connection()).await.map_err(db_error)?;
+        for v in &rows {
+            self.cli_schedule(
+                "supervision",
+                field(v, "key")?,
+                field(v, "id")?,
+                v,
+                counter(&v["due"])?,
+                c,
+            )
+            .await?
+        }
+        Ok(rows.len() == 64)
+    }
+    pub async fn cli_take_task(
+        &mut self,
+        kind: &str,
+        source: Option<&str>,
+        c: &WorkspaceCipher,
+    ) -> Result<Option<Task>> {
+        let row:Option<(String,String,String,String)>=sqlx::query_as("WITH pick AS (SELECT * FROM app.cli_tasks WHERE wid=app.current_wid() AND kind=$1 AND ($2::text IS NULL OR source_key=$2)
+ AND ((state IN ('pending','unknown') AND due_at<=$3) OR (state='running' AND updated_at<$3-120000))
+ ORDER BY due_at,source_key LIMIT 1 FOR UPDATE SKIP LOCKED)
+ UPDATE app.cli_tasks t SET state='running',attempts=t.attempts+1,updated_at=$3 FROM pick p WHERE t.wid=p.wid AND t.source_key=p.source_key AND t.kind=p.kind
+ RETURNING t.session_key,t.source_key,t.input,p.state")
+ .bind(kind).bind(source).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((key, source, payload, previous)) = row else {
+            return Ok(None);
+        };
+        let input = match c.decrypt_json(&payload) {
+            Ok(v) => v,
+            Err(_) => {
+                sqlx::query("UPDATE app.cli_tasks SET state='failed' WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2").bind(kind).bind(&source).execute(self.connection()).await.map_err(db_error)?;
+                return Ok(None);
+            }
+        };
+        Ok(Some(Task {
+            kind: kind.into(),
+            source,
+            key,
+            input,
+            reconcile: previous != "pending",
+        }))
+    }
+    pub async fn cli_finish(
+        &mut self,
+        t: &Task,
+        result: &Result<Value>,
+        c: &WorkspaceCipher,
+    ) -> Result<()> {
+        let now = now_ms();
+        let state = match result {
+            Ok(_) => "done",
+            Err(CoreError::UnknownEffect | CoreError::Timeout | CoreError::Busy) => "unknown",
+            Err(_) => "failed",
+        };
+        let body = result
+            .as_ref()
+            .ok()
+            .map(|v| c.encrypt_json(v))
+            .transpose()?;
+        let n=sqlx::query("UPDATE app.cli_tasks SET state=$3,result=$4,updated_at=$5,due_at=$5+30000 WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2 AND state='running'")
+ .bind(&t.kind).bind(&t.source).bind(state).bind(body).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        if n.rows_affected() == 0 {
+            return Err(CoreError::Conflict);
+        }
+        let input = &t.input;
+        let key = &t.key;
+        if t.kind == "supervision" && state != "unknown" {
+            let status = match result {
+                Ok(v) if v["sent"] == true => "sent",
+                Ok(_) => "skipped",
+                _ => "failed",
+            };
+            sqlx::query("UPDATE app.cli_agent_supervision_actions SET status=$2,finished_at=$3 WHERE wid=app.current_wid() AND id=$1 AND status='pending'").bind(&t.source).bind(status).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        }
+        let Ok(v) = result else { return Ok(()) };
+        match t.kind.as_str() {
+            "summary" => {
+                sqlx::query("INSERT INTO app.cli_agent_summaries AS old(wid,session_key,summary_json,covered_until,covered_turn_id,model,generated_at)
+ SELECT app.current_wid(),$1,$2,$3,$4,model,$5 FROM app.cli_summary_settings WHERE wid=app.current_wid() AND version=$6
+ ON CONFLICT(wid,session_key) DO UPDATE SET summary_json=$2,covered_until=$3,covered_turn_id=$4,model=excluded.model,generated_at=$5,retry_at=0,parse_failures=0,transient_failures=0,failed_batch=NULL
+ WHERE (old.covered_until,old.covered_turn_id)<(excluded.covered_until,excluded.covered_turn_id)")
+ .bind(key).bind(c.encrypt_json(v)?).bind(counter(&input["until"])?).bind(field(input,"turn")?).bind(now).bind(counter(&input["settings"]["version"])?).execute(self.connection()).await.map_err(db_error)?;
+            }
+            "translation" => {
+                let item = field(input, "itemId")?;
+                if self.cli_source(key, item, c).await?["text"] != input["source"] {
+                    return Err(CoreError::Conflict);
+                }
+                let data = v["translation"]
+                    .as_str()
+                    .map(|s| c.encrypt(s))
+                    .transpose()?;
+                sqlx::query("INSERT INTO app.cli_agent_translations(wid,session_key,item_id,cache_key,ciphertext,updated_at) SELECT app.current_wid(),$1,$2,$3,$4,$5 FROM app.cli_translation_settings WHERE wid=app.current_wid() AND version=$6
+ ON CONFLICT(wid,session_key,item_id,cache_key) DO UPDATE SET ciphertext=$4,updated_at=$5")
+ .bind(key).bind(item).bind(&t.source).bind(data).bind(now).bind(counter(&input["settings"]["version"])?).execute(self.connection()).await.map_err(db_error)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

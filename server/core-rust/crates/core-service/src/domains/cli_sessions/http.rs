@@ -54,6 +54,36 @@ pub const ROUTES: &[Route] = &[
     read!("/queue"),
     read!("/send-receipt"),
     read!("/requests"),
+    read!("/session-summary"),
+    read!("/timeline"),
+    write!("translate"),
+    write!("draft"),
+    write!("fork"),
+    write!("fork-message"),
+    write!("notes/update"),
+    write!("notes/delete"),
+    Route::new("/api/cli-agents/notes", Timeout::Normal, || {
+        get(query).post(change)
+    }),
+    Route::new(
+        "/api/cli-agents/translation-settings",
+        Timeout::Normal,
+        || get(query).post(change),
+    ),
+    Route::new("/api/cli-agents/summary-settings", Timeout::Normal, || {
+        get(query).put(change)
+    }),
+    Route::new("/api/cli-agents/supervision", Timeout::Normal, || {
+        get(query).put(change)
+    }),
+    Route::new("/api/cli-agents/pause", Timeout::Normal, || {
+        get(query).put(change)
+    }),
+    Route::new(
+        "/api/cli-agents/next-step/settings",
+        Timeout::Normal,
+        || get(query).put(change),
+    ),
     read!("/search"),
     write!("start"),
     write!("continue"),
@@ -183,6 +213,23 @@ impl Hub {
                     json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":tx.cli_requests(None,c).await?,"queues":queues,"paused":tx.cli_paused().await?}),
                 )
             }
+            "session-summary" => {
+                let k = string(&q, "key")?;
+                if read().await?.cli_list(Some(k)).await?.is_empty() {
+                    return Err(CoreError::NotFound);
+                }
+                if self.settings(ctx, "summary-settings", call).await?["available"] != true {
+                    return Ok(json!({}));
+                }
+                read().await?.cli_summary(k, c).await
+            }
+            "notes" => read().await?.cli_notes(string(&q, "key")?, c).await,
+            "timeline" => self.timeline(ctx, &q, call).await,
+            "supervision"
+            | "translation-settings"
+            | "summary-settings"
+            | "pause"
+            | "next-step/settings" => self.settings(ctx, path, call).await,
             "file" => self.file_view(ctx, call, &q).await,
             "queue" => Ok(json!({"queue":read().await?.cli_queue(string(&q,"key")?,c).await?})),
             "requests" => Ok(json!({"requests":read().await?.cli_requests(key,c).await?})),
@@ -299,6 +346,19 @@ impl Hub {
         let key = b["key"].as_str().unwrap_or("").to_owned();
         let c = &self.0.cipher;
         match path {
+            "supervision"
+            | "translation-settings"
+            | "summary-settings"
+            | "pause"
+            | "next-step/settings" => self.save_settings(ctx, path, &b, call).await,
+            "translate" | "fork" | "fork-message" => self.assist_http(ctx, path, &b, call).await,
+            "notes" | "notes/delete" | "notes/update" => {
+                let mut tx = self.write(ctx, call).await?;
+                let result = tx.cli_note(path, &b, c).await?;
+                tx.commit().await?;
+                Ok(result)
+            }
+            "draft" => self.draft(&key, b["active"].as_bool().ok_or(CoreError::Invalid)?),
             "file/site" => self.issue_site(ctx, call, &b).await,
             "uploads/prepare" | "uploads/complete" => {
                 self.direct(ctx, &b, path.ends_with("prepare"), call).await

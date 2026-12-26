@@ -311,10 +311,14 @@ impl Hub {
     async fn ingest(&self, d: &str, socket: Uuid, key: &str, v: Value) -> Result<()> {
         let job = &self.0.job;
         let mut tx = self.write(job, &self.call()).await?;
+        tx.lock_workflow().await?;
         tx.cli_connected(d, socket).await?;
         let g = self.gateway()?;
         tx.cli_event(key, &v, &self.0.cipher, &g.owner.workspace, &g.owner.user)
             .await?;
+        if v["type"] == "cli.turn" {
+            tx.cli_plan_turn(key, &v, &self.0.cipher).await?;
+        }
         tx.commit().await?;
         if v["type"] == "cli.request" {
             let requests = self
