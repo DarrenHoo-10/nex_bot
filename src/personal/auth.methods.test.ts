@@ -5,7 +5,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 type Bridge = { mode?: string; platform?: string; openExternal?: (url: string) => Promise<void>; focusWindow?: () => Promise<void>; forgetLogin?: () => Promise<void> };
 const fixture = vi.hoisted(() => ({ api: vi.fn(), desktop: undefined as undefined | Bridge }));
-vi.mock("./api", () => ({ api: fixture.api, get desktop() { return fixture.desktop; } }));
+vi.mock("./api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./api")>(),
+  api: fixture.api,
+  get desktop() { return fixture.desktop; },
+}));
 vi.mock("./local-content-cache", () => ({ clearLocalCache: vi.fn(), purgeLocalCache: vi.fn(async () => {}) }));
 import { AccountDeletion, LoginGate } from "./auth";
 import { AccountMethods } from "./AccountMethods";

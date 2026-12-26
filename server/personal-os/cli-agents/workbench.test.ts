@@ -129,7 +129,7 @@ async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device,
   return key;
 }
 
-it("recovers tracked or handoff claims only and never replays a steer as a normal send", async () => {
+it("recovers tracked and handoff claims and never replays a steer as a normal send", async () => {
   const { app } = await fixture();
   const { store, cliHub } = app;
   app.cliWorkbench.close();
@@ -152,9 +152,8 @@ it("recovers tracked or handoff claims only and never replays a steer as a norma
   cleanups.push(() => restarted.close());
   const status = (id: string) => store.get("SELECT status FROM cli_agent_outbox WHERE id=?", id)?.status;
   expect(status("untracked")).toBe("claimed");
-  expect(status("steer")).toBe("claimed");
   expect(status("handoff")).toBe("pending");
-  for (const id of ["tracked", "revision", "compact", "handoff-steer"]) {
+  for (const id of ["steer", "tracked", "revision", "compact", "handoff-steer"]) {
     expect(status(id)).toBe("uncertain");
     expect(store.get("SELECT pause_reason FROM cli_agent_queue_state WHERE workbench_id=?", id)?.pause_reason).toBe("uncertain");
   }
@@ -423,7 +422,7 @@ describe("queue delivery", () => {
       const device = await connectDevice(f, `slow-${engine}`);
       const key = await sessionOn(f, device, `slow-${engine}`, "idle", engine);
       const card = "x".repeat(240), text = `看下\n\n${card}`, pasteRanges = [{ start: 4, length: card.length }];
-      expect((await f.call("cli-agents/send", { key, text, clientMessageId: ids.client(), requestId: ids.request(), pasteRanges })).status).toBe(200);
+      expect((await f.call("cli-agents/send", { key, text, delivery: "send", clientMessageId: ids.client(), requestId: ids.request(), pasteRanges })).status).toBe(200);
       const item = { kind: "user", id: "temporary", text, ts: Date.now() - 4_500 };
       const push = (items: unknown[], removeIds?: string[]) => hub.fromDevice(device.id, { type: "cli.items", ref: `${engine}:slow-${engine}`, items, ...(removeIds ? { removeIds } : {}) });
       push([item]);

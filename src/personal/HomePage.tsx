@@ -48,7 +48,7 @@ const modes = [
     features: [
       { icon: FolderSearch, title: "新建或接手会话", text: "选好电脑和项目，开始新任务，或继续上次没做完的工作。" },
       { icon: Network, title: "让多个 Agent 协作", text: "在对话里提出协作，让一个 Agent 汇总订单，另一个同时核对退款。" },
-      { icon: PanelsTopLeft, title: "在主会话里跟进", text: "打开协作面板看各自的进度，完成后直接预览销售周报。" },
+      { icon: PanelsTopLeft, title: "在主会话里跟进", text: "按协作名称查找历史记录，查看每位工人的进度和汇报。" },
     ],
   },
 ];
@@ -243,8 +243,8 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
         <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={44}/><NexBotWordmark className="home-wordmark"/></a>
         <div className="home-nav-actions">
           {signedIn ? <a className="home-button" {...webLink}>进入工作台</a> : <>
-            <a {...webLink}>登录</a>
-            <a className="home-button" href="#register">注册</a>
+            <a {...webLink} title="使用邮箱、手机号、Google 或 Apple 登录">登录</a>
+            <a className="home-button" href="#register" title="使用邮箱、手机号、Google 或 Apple 注册">注册</a>
           </>}
         </div>
       </div>

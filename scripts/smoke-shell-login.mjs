@@ -40,6 +40,8 @@ function stopFixtureRuntimes() {
     { env: { ...process.env, NEX_SMOKE_TEMP: runtime(root), NEX_SMOKE_LOCAL: runtime(localAppData) }, windowsHide: true, timeout: 20_000 });
 }
 const provider = await startFakeIdentity(), catalogModel = await startFakeModel(), instances = [], cases = [], failures = [], key = randomBytes(32);
+// Email registration uses the same NexBot-scoped routes as the deployed provider.
+provider.state.nexbotSessions = true;
 const endpoint = catalogModel.origin + "/v1";
 const accountWorkspaces = process.argv.includes("--account-workspaces");
 const bundle = await import(pathToFileURL(path.resolve(`dist-personal/server/core/${accountWorkspaces ? "workspaces" : "index"}.js`)).href);
