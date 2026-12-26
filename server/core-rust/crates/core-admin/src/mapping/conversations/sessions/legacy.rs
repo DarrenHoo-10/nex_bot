@@ -176,7 +176,9 @@ impl<'a> Sources<'a> {
            FROM app.message m JOIN app.conversations c ON c.id=$1 AND c.bot_id=m.bot_id
            LEFT JOIN app.conversation_inputs i ON i.conversation_id=c.id AND m.source_key='agent-input:'||i.bot_id||':'||i.client_message_id
            WHERE m.conversation_id=c.id OR (m.conversation_id IS NULL AND
-             (i.id IS NOT NULL OR EXISTS(SELECT FROM app.tasks t WHERE t.id=m.task_id AND t.conversation_id=c.id)))")
+             (i.id IS NOT NULL OR EXISTS(SELECT FROM app.tasks t WHERE t.id=m.task_id AND t.conversation_id=c.id)
+              OR (m.task_id IS NULL AND EXISTS(SELECT FROM app.assistant_conversations a
+                    WHERE a.bot_id=m.bot_id AND a.conversation_id=c.id))))")
             .bind(conv).fetch_all(&mut *conn).await?;
         for (id, task, deleted, masked, input, body) in rows {
             if let Some(body) = body {
