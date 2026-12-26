@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { CoreStore, canonical, hash, id, now, text, type Row } from "./store.ts";
+import { withdrawShots } from "./cli-agents/dispatch-shots.ts";
 import { Episodes } from "./episodes.ts";
 import { CoreMemory } from "./core-memory.ts";
 import { invalidateTaskRecalls } from "./recall-schema.ts";
@@ -327,6 +328,8 @@ export class MemoryPrivacy {
         const row = this.store.get("SELECT conversation_id,source_key FROM agent_messages WHERE id=?", message);
         const opened = /^job-kept:(.+)$/.exec(String(row?.source_key ?? ""))?.[1];
         if (opened) this.store.run("UPDATE agent_jobs SET brief_json=json_remove(brief_json,'$.kept','$.keptReport') WHERE kept_bot_id=?", opened);
+        const dispatched = /^cli-dispatch-start:(.+)$/.exec(String(row?.source_key ?? ""))?.[1];
+        if (dispatched) withdrawShots(this.store, "id=?", dispatched);
         if (row?.conversation_id) deleteHandoverForConversation(this.store, String(row.conversation_id));
         this.store.run("UPDATE agent_messages SET content=? WHERE id=?", redacted, message);
       }
@@ -342,6 +345,8 @@ export class MemoryPrivacy {
         this.store.run("UPDATE transcript SET content=? WHERE task_id=?", redacted, task);
         if (!assistantLifecycle) this.store.run("UPDATE agent_messages SET content=? WHERE task_id=?", redacted, task);
         this.store.run("UPDATE agent_journal SET objective=?,result=? WHERE task_id=?", redacted, redacted, task);
+        // The pictures of work this task handed out go too; the trigger drops the files.
+        withdrawShots(this.store, "EXISTS(SELECT 1 FROM json_each(shots_tasks_json) WHERE value=?)", task);
         this.store.run("UPDATE tool_calls SET arguments_json='{}',canonical_envelope='{}',result_json=? WHERE task_id=?", JSON.stringify({ forgotten: true }), task);
         this.store.run("UPDATE routine_tool_receipts SET result_json=? WHERE call_id IN (SELECT id FROM tool_calls WHERE task_id=?)", JSON.stringify({ forgotten: true }), task);
         if (!assistantLifecycle) for (const origin of this.store.all("SELECT routine_id FROM routine_origins WHERE task_id=?", task)) {

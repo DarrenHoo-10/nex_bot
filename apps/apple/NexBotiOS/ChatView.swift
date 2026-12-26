@@ -948,7 +948,7 @@ struct ChatView: View {
                            onConnectAsk: { nav.openSettings(for: $0) },
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
                            onReplyCollaboration: { item in
-                               quote = QuoteDraft(author: bot?.name ?? "助手", text: item.question ?? item.title)
+                               quote = QuoteDraft(author: bot?.name ?? "助手", text: item.quoteText)
                                nav.composerFocusBotID = botID
                            },
                            onOpenStep: { step in Task { await openStep(step) } },

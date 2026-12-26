@@ -50,6 +50,18 @@ export interface BotCollaborationStep {
   endedAt: number | null;
 }
 
+/** A picture kept at `/api/cli-agents/images/<id>`. */
+export interface BotCollaborationShot { id: string; width: number; height: number }
+export interface BotCollaborationShots {
+  /** The place it shows, such as 首页. Unique within the collaboration. */
+  name: string;
+  /** Absent for something new. */
+  before?: BotCollaborationShot;
+  after?: BotCollaborationShot;
+  /** From an earlier round: the work went on and brought no new picture of this place yet. */
+  outdated?: boolean;
+}
+
 export interface BotCollaboration {
   /** The dispatch ID; the chat's `cli-dispatch-start:<id>` message is where the card belongs. */
   id: string;
@@ -74,6 +86,8 @@ export interface BotCollaboration {
   /** What is already planned after the running step, as one plain line: "AGY 补压测". */
   next?: string;
   changes: { files: number; additions: number; deletions: number } | null;
+  /** What the change looks like, up to three places. Absent when nothing visible changed or no picture could be taken. */
+  shots?: BotCollaborationShots[];
   createdAt: number;
   endedAt: number | null;
   /** Started from a group: the lead's message there is where the card belongs, and the private chat shows none. */

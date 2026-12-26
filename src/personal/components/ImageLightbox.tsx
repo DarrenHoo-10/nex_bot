@@ -20,6 +20,8 @@ export interface LightboxImageItem {
   localFile?: File;
   name?: string;
   alt: string;
+  /** Shown beside the counter when there is more than one image. */
+  caption?: string;
   deleteLabel?: string;
   onDelete?: () => void | Promise<void>;
   onDownload?: () => void | Promise<void>;
@@ -107,6 +109,8 @@ export function ImageLightbox({
 
   const safeIndex = clampIndex(index, gallery.length);
   const current = gallery[safeIndex] ?? initialGallery[0];
+  // What a picture is called can change while it stays open, such as 现在 once a rework starts.
+  const named = (current?.key ? initialGallery.find((item) => item.key === current.key) : undefined) ?? current;
   const hasMultiple = !isVideo && gallery.length > 1;
   const hasPrev = hasMultiple && safeIndex > 0;
   const hasNext = hasMultiple && safeIndex < gallery.length - 1;
@@ -118,10 +122,10 @@ export function ImageLightbox({
     !isVideo && !current?.src ? current?.localFile : undefined,
   );
   const resolvedSrc = current?.src || cachedSrc || "";
-  const currentAlt = current?.alt || (isVideo ? "视频" : "图片");
+  const currentAlt = named?.alt || (isVideo ? "视频" : "图片");
   const currentDelete = current?.onDelete;
   const currentDownloadUrl = current?.url;
-  const currentName = current?.name || currentAlt;
+  const currentName = named?.name || currentAlt;
   const currentDownload = current?.onDownload ?? (
     currentDownloadUrl ? () => downloadMediaUrl(currentDownloadUrl, currentName) : undefined
   );
@@ -488,7 +492,7 @@ export function ImageLightbox({
           >
             <ChevronLeft size={18}/>
           </button>
-          <span className="image-lightbox-counter" aria-live="polite">{safeIndex + 1} / {gallery.length}</span>
+          <span className="image-lightbox-counter" aria-live="polite">{named?.caption ? <b>{named.caption}</b> : null}{safeIndex + 1} / {gallery.length}</span>
           <button
             ref={nextButton}
             type="button"

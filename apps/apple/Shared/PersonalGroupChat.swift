@@ -552,7 +552,7 @@ struct NativeGroupPanel: View {
 
     private func card(_ item: BotCollaboration, message: NativeGroupMessage) -> some View {
         BotCollaborationCard(item: item, workspace: workspace, reply: { item in
-            quote(message.quoting(item.question ?? item.title))
+            quote(message.quoting(item.quoteText))
         }, open: openSession)
         .modifier(ReportsVisibility { workspace.collaborations.setVisible(item.id, $0) })
     }

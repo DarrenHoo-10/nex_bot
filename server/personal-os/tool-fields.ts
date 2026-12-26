@@ -4,6 +4,7 @@ import { Type } from "typebox";
 // action-specific requirements and operating instructions are still discovered on demand.
 export const toolFields = Type.Object({ action: Type.String(),
   options: Type.Optional(Type.Array(Type.Object({ label: Type.String(), detail: Type.Optional(Type.String()) }))),
+  screens: Type.Optional(Type.Boolean()),
   team: Type.Optional(Type.Union([Type.Boolean(), Type.Array(Type.Object({
     role: Type.String(), engine: Type.String(), model: Type.Optional(Type.String()), effort: Type.Optional(Type.String()),
   }))])),

@@ -245,6 +245,12 @@ struct BotCollaborationCard: View {
                 Text(message).font(Theme.font(13 * scale)).foregroundStyle(Theme.muted)
             }
             if expanded && item.open { StopCollaboration(item: item, workspace: workspace) }
+            if !item.shots.isEmpty, expanded || !item.open {
+                CollaborationShots(shots: item.shots, workspace: workspace).padding(.top, 6)
+                if !item.open {
+                    CollaborationChoice(title: "再改改") { reply(item) }.padding(.top, 8).padding(.bottom, 5)
+                }
+            }
         }
         .padding(.horizontal, AgentSessionLayout.isPhone ? 13 : 16)
         .padding(.top, 3).padding(.bottom, expanded ? (item.open ? 3 : 13) : 8)

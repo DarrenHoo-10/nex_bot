@@ -133,6 +133,7 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
           throw new Error(`doneWhen 最多 ${DISPATCH_DONE_WHEN_MAX} 条，每条是不超过 ${DISPATCH_DONE_WHEN_ITEM_MAX} 字的非空文字`);
         }
       }
+      if (args.screens !== undefined && (typeof args.screens !== "boolean" || args.title === undefined)) throw new Error("screens 为 true 或 false，须和 title 一起传");
       if (args.attachmentIds !== undefined) normalizeCliAttachmentIds(args.attachmentIds);
     }
   }

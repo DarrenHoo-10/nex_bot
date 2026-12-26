@@ -63,6 +63,22 @@ final class BotCollaborationsTests: XCTestCase {
         return try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
     }
 
+    func testBeforeAndAfterPictures() throws {
+        let item = try decode(#"""
+        "question":"选哪种？","endedAt":2000,"shots":[
+          {"name":"首页","before":{"id":"a","width":780,"height":1688},"after":{"id":"b","width":780,"height":1688},"outdated":true},
+          {"name":"周报","after":{"id":"c","width":2400,"height":400}},
+          {"name":"空的"},{"before":{"id":"d","width":1,"height":1}}]
+        """#, status: "accepted")
+        XCTAssertEqual(item.shots.map(\.name), ["首页", "周报"])
+        XCTAssertEqual(item.shots[0].sides.map(\.label), ["之前", "上一版"])
+        XCTAssertEqual(item.shots[1].sides.map(\.label), ["现在"])
+        XCTAssertEqual(item.shots[1].ratio, 2.4)
+        XCTAssertEqual(item.shots[0].before?.path, "/api/cli-agents/images/a")
+        XCTAssertEqual(item.quoteText, "限流")
+        XCTAssertEqual(try decode(#""endedAt":null"#).shots, [])
+    }
+
     func testRelayWindowAndUnknownStep() throws {
         let steps = (0..<12).map { i in
             #"{"id":"\#(i)","member":"lead","engine":"new","kind":"other","state":"later","label":"准备","parallel":true,"startedAt":1000,"endedAt":null}"#

@@ -3310,7 +3310,7 @@ export function AgentDesktop() {
     stop: async (id) => { await stopCollaboration(id); reloadCollaborations(); },
     reply: (item) => {
       bumpDraftRevision(destination.current);
-      setQuote({ author: str(botsRef.current.find((entry) => entry.id === item.botId)?.name), text: item.question ?? item.title, isSelection: false });
+      setQuote({ author: str(botsRef.current.find((entry) => entry.id === item.botId)?.name), text: (item.endedAt === null && item.question) || item.title, isSelection: false });
       composerRef.current?.focus();
     },
     openSession: (key) => openCliSession(key as CliSessionKey),

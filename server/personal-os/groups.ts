@@ -1,6 +1,7 @@
 import { checkGroupCli, discussionOnly, executionOrigin, externalMembers, groupDispatchRule } from "./group-dispatch.ts";
 import { REVIEW_QUESTION_MAX } from "./cli-agents/tool-args.ts";
 import { dispatchText, publicProse } from "./cli-agents/progress-line.ts";
+import { withdrawShots } from "./cli-agents/dispatch-shots.ts";
 import { dispatchWakeText } from "./cli-agents/bot-links.ts";
 import { publicModelFailure } from "./model-errors.ts";
 import { rememberNativeChannelContext } from "./channel-tasks.ts";
@@ -574,6 +575,7 @@ export class GroupChats {
   messagesDeleted(group: string, rows: Row[]) {
     for (const row of rows) {
       this.cancelWhere("message_id=?", [row.id]);
+      withdrawShots(this.store, "group_id=? AND group_message_id=?", group, String(row.id));
       if (row.sender_id === null) this.endWork(group, String(row.root_id));
       else for (const work of this.openWork(group, String(row.root_id)))
         if (work.group_message_id === row.id) this.stopDispatch(work);
@@ -593,6 +595,7 @@ export class GroupChats {
     this.store.run(`UPDATE bot_cli_dispatches SET title=?,question=NULL,result_text=NULL,result_error=NULL,
       question_id=NULL,options_json=NULL,answered_id=NULL,answer_text=NULL,answer_at=NULL,answer_ref=NULL,
       git_base=NULL,done_when_json='[]',checks_json='[]' WHERE group_id=?`, redacted, group);
+    withdrawShots(this.store, "group_id=?", group);
     this.store.run(`DELETE FROM task_recall WHERE task_id IN (${tasks})`, group);
     this.store.run(
       `INSERT OR IGNORE INTO group_projection_cleanup SELECT id FROM runtime_sessions WHERE conversation_id IN (${conversations})`,

@@ -336,7 +336,7 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   const workAt = new Map(work.map((item) => [item.group!.messageId, item]));
   reply.current = (item) => {
     const from = messages.find((m) => m.id === item.group?.messageId);
-    if (from) setQuote({ ...from, content: item.question ?? item.title });
+    if (from) setQuote({ ...from, content: (item.endedAt === null && item.question) || item.title });
     composer.current?.focus();
   };
   const decideWork = async (allow: boolean) => {
