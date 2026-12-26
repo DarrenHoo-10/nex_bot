@@ -178,6 +178,11 @@ impl Incoming<'_> {
         if let Some(message) = req.scope_error(&live) {
             return Ok(req.fail(message));
         }
+        if req.command.read_only() {
+            return self
+                .dispatch_command(svc, &router, handler.as_ref(), &live, req)
+                .await;
+        }
         match router.join(self.ctx.wid(), &req, &live)? {
             Role::Mismatch => Ok(req.fail("请求编号已用于不同内容")),
             Role::Stale => Ok(req.fail("会话或设备连接已中断，已取消操作")),

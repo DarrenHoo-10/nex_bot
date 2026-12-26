@@ -429,3 +429,40 @@ async fn account_diagnostics_keep_safe_copy_and_strip_credentials() {
     })
     .await
 }
+
+#[tokio::test]
+async fn duplicate_cards_across_restart_commit_only_the_first_decision() {
+    isolated(|db| async move {
+        let f = setup(&db).await;
+        let fake = &f.fake;
+        let c = call();
+        let ctx = fake.context(RouteId("/dcp/v1/connect"), "GET", true, &c).await.unwrap();
+        let router = || f.run.state.clone().with_service(dcp::Router::new(fake.clone(),
+            HashMap::from([(Family::Memory, fake.clone() as Arc<dyn Commands>)])));
+        let old = router();
+        let fresh = router();
+        let input = |state| dcp::Incoming { state, ctx: &ctx, fence: None, call: &c, device:"a", socket: fake.socket };
+        for name in ["deny-first", "allow-first"] {
+            let frame = json!({"type":"cli.memory.call","command":"forget","ref":"pi:s","callId":name,"requestId":name,"args":{"id":name,"expectedVersion":3}});
+            let stale = dcp::receive(input(&old), &frame);
+            let current = async {
+                fake.waiting.notified().await;
+                let reply = dcp::receive(input(&fresh), &frame).await.unwrap();
+                fake.release.notify_one();
+                reply
+            };
+            let (late, early) = tokio::join!(stale, current);
+            assert_eq!(early["ok"], name == "allow-first");
+            if name == "allow-first" {
+                assert!(matches!(late, Err(CoreError::Conflict)));
+            } else {
+                assert_eq!(late.unwrap()["ok"], false);
+            }
+            assert_eq!(dcp::receive(input(&fresh), &frame).await.unwrap(), early);
+            let (key, _) = calls::Request::parse("a",&frame).unwrap().receipt();
+            db.seed(&fake.store,&ctx,&f.run.fence,&format!("DO $$ BEGIN IF (SELECT count(*) FROM app.cli_command_denials WHERE event_key='{key}') + (SELECT count(*) FROM app.inbound_receipt WHERE event_key='{key}') <> 1 THEN RAISE EXCEPTION 'ambiguous decision'; END IF; END $$")).await;
+        }
+        assert_eq!(fake.exec.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.cards.load(Ordering::SeqCst), 4);
+    }).await
+}

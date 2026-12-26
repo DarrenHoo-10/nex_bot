@@ -291,7 +291,7 @@ impl LiveSessions for Fake {
         Box::pin(async move {
             assert_eq!(ctx.wid(), self.wid);
             assert_eq!(live.socket, self.socket);
-            self.cards.fetch_add(1, Ordering::SeqCst);
+            let index = self.cards.fetch_add(1, Ordering::SeqCst);
             assert!(
                 call.deadline <= tokio::time::Instant::now() + std::time::Duration::from_secs(540)
             );
@@ -301,6 +301,14 @@ impl LiveSessions for Fake {
             }
             assert_eq!(card.tool, "nexbot:memory:confirm");
             match card.preview.id.as_str() {
+                "deny-first" | "allow-first" => {
+                    let slow = index.is_multiple_of(2);
+                    if slow {
+                        self.waiting.notify_one();
+                        self.release.notified().await;
+                    }
+                    return Ok(slow == (card.preview.id == "deny-first"));
+                }
                 "wait" => {
                     self.waiting.notify_one();
                     self.release.notified().await;
