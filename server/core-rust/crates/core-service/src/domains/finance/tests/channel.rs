@@ -5,6 +5,8 @@ use std::sync::Mutex as SyncMutex;
 
 enum Step {
     Unsent,
+    UnsentOffline,
+    UnsentTaken,
     Delay,
     OriginalFirst,
     Timeout,
@@ -110,6 +112,14 @@ impl Managed for StockDouble {
             }
             match state.steps.pop_front().expect("unexpected transfer") {
                 Step::Unsent => Err(not_sent(CoreError::Timeout)),
+                Step::UnsentOffline => {
+                    state.offline = true;
+                    Err(not_sent(CoreError::Timeout))
+                }
+                Step::UnsentTaken => {
+                    state.transition(expected, "stock")?;
+                    Err(not_sent(CoreError::Timeout))
+                }
                 Step::Delay => {
                     state.delayed = Some((expected, owner.into()));
                     Err(CoreError::Timeout)
@@ -328,7 +338,7 @@ async fn offline_and_old_receiver_refusal_leave_core_stopped_until_fenced() {
 }
 
 #[tokio::test]
-async fn unsent_after_quiesce_retries_resume_while_stock_is_out_of_reach() {
+async fn unsent_after_quiesce_waits_for_stock_before_it_retries_resume() {
     isolated(|db| async move {
         let case = Case::new(&db, "core", [Step::Unsent]).await;
         case.stock.state().fail_resume = true;
@@ -338,6 +348,10 @@ async fn unsent_after_quiesce_retries_resume_while_stock_is_out_of_reach() {
         assert!(!p.due);
         case.stock.state().offline = true;
         case.stock.state().fail_resume = false;
+        assert_eq!(case.tick(&db).await, Err(CoreError::Timeout));
+        assert!(!case.pending().await.unwrap().due);
+        assert_eq!(case.stock.state().resumes, 1);
+        case.stock.state().offline = false;
         case.tick(&db).await.unwrap();
         assert!(case.pending().await.is_none());
         let state = case.stock.state();
@@ -606,7 +620,9 @@ async fn unsent_never_resumes_a_channel_that_was_taken_meanwhile() {
             assert_eq!(case.send("paused").await, Err(CoreError::Busy));
             case.stock.state().fail_resume = false;
             case.stock.state().transition(1, owner).unwrap();
-            let _ = case.tick(&db).await;
+            let reads = case.stock.state().reads;
+            assert_eq!(case.tick(&db).await, Err(error(409, recovery::REVIEW)));
+            assert_eq!(case.stock.state().reads, reads + 1);
             let p = case.pending().await.expect("left for the owner");
             assert_eq!(p.review_version, Some(2));
             assert_eq!(case.stock.state().resumes, 1);
@@ -621,4 +637,30 @@ async fn unsent_never_resumes_a_channel_that_was_taken_meanwhile() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn unsent_move_asks_stock_before_the_first_resume() {
+    isolated(|db| async move {
+        let case = Case::new(&db, "core", [Step::UnsentOffline]).await;
+        assert_eq!(case.send("paused").await, Err(CoreError::Timeout));
+        let p = case.pending().await.unwrap();
+        assert_eq!(p.resume, Some(ChannelOutcome::Unsent));
+        assert_eq!(case.stock.state().resumes, 0);
+        case.stock.state().offline = false;
+        case.tick(&db).await.unwrap();
+        assert!(case.pending().await.is_none());
+        assert_eq!(case.stock.state().resumes, 1);
+        assert!(!case.stock.state().stopped);
+    })
+    .await;
+    isolated(|db| async move {
+        let case = Case::new(&db, "core", [Step::UnsentTaken]).await;
+        let taken = Err(error(409, recovery::REVIEW));
+        assert_eq!(case.send("paused").await, taken);
+        assert_eq!(case.pending().await.unwrap().review_version, Some(2));
+        assert_eq!(case.stock.state().resumes, 0);
+        assert!(case.stock.state().stopped);
+    })
+    .await;
 }

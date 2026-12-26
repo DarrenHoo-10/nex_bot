@@ -75,22 +75,12 @@ impl Channel<'_> {
         let app = self.app;
         let expected = version(p, app)?;
         if let Some(reason) = p.resume {
+            // Once Core stopped receiving, somebody else may take the channel.
+            // Nothing stops a receiver that was started by mistake, so wait
+            // until Stock confirms the owner, even for a move never sent.
             let actual = match current {
                 Some(v) => v.clone(),
-                None => match self.ownership().await {
-                    Ok(v) => v,
-                    // A proven unsent action can be undone locally while Stock
-                    // is out of reach. If it answers, it decides: somebody else
-                    // may have taken the channel since, and only one side may
-                    // receive.
-                    Err(e)
-                        if reason == ChannelOutcome::Unsent
-                            && (e == CoreError::Timeout || is_unsent(&e)) =>
-                    {
-                        return Ok(Resolution::Confirmed(reason, Value::Null));
-                    }
-                    Err(e) => return Err(e),
-                },
+                None => self.ownership().await?,
             };
             if !owned_by(&actual, app, "core") {
                 return mismatch(&actual, app, expected);
