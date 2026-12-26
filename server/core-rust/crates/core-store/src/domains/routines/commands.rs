@@ -313,3 +313,27 @@ impl PgWrite {
         Ok(result)
     }
 }
+
+impl PgWrite {
+    /// D27 calls within the same locked transaction as the forget plan.
+    pub async fn redact_routine_receipts(&mut self, task_ids: &[String]) -> Result<()> {
+        trusted(self.context())?;
+        if task_ids.is_empty() {
+            return Ok(());
+        }
+        self.lock_workflow().await?;
+        sqlx::query(r#"UPDATE app.routine_tool_receipts SET result_json='{"forgotten":true}'
+          WHERE wid=$1 AND result_json<>'{"forgotten":true}' AND call_id IN (
+            SELECT id FROM app.tool_calls WHERE wid=$1 AND task_id=ANY($2)
+            UNION ALL
+            SELECT c.id FROM app.routine_origins o JOIN app.tool_calls c
+                ON c.wid=o.wid AND c.tool_name='routine.save' AND c.target_id=o.routine_id
+                WHERE o.wid=$1 AND o.task_id=ANY($2)
+            UNION ALL
+            SELECT c.id FROM app.routine_origins o JOIN app.tool_calls c
+                ON c.wid=o.wid AND c.tool_name='routine.save' AND c.id=regexp_replace(o.routine_id,'^tool:','')
+                WHERE o.wid=$1 AND o.task_id=ANY($2)
+          )"#).bind(self.context().wid()).bind(task_ids).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+}

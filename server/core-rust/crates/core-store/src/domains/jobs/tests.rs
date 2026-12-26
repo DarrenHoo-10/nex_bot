@@ -369,3 +369,6 @@ async fn recovery_waits_for_workflow_owner_and_can_enter_other_domains() {
 
 #[path = "review_tests.rs"]
 mod review_tests;
+
+#[path = "forget_tests.rs"]
+mod forget_tests;
