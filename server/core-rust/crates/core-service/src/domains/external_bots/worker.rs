@@ -60,6 +60,9 @@ pub const JOBS: &[jobs::Job] = &[
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| {
             Box::pin(async move {
+                if run.stop.is_cancelled() {
+                    return Ok(None);
+                }
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 tx.recover_effects().await?;
                 if run.stop.is_cancelled() {
@@ -78,6 +81,9 @@ pub const JOBS: &[jobs::Job] = &[
                     .await;
                 for result in results {
                     result?
+                }
+                if run.stop.is_cancelled() {
+                    return Ok(None);
                 }
                 Ok(Some(
                     Instant::now() + Duration::from_millis(if full { 1 } else { 5000 }),
@@ -186,6 +192,24 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     Ok(())
 }
 
+/// Check the binding for each HTTP hop, including after any wait for a
+/// database connection. Cancellation before the first hop releases the
+/// attempt. After a redirect the last completed response is still usable.
+async fn fetch_ready(
+    run: &jobs::Run,
+    job: &core_store::domains::external_bots::Dispatch,
+) -> Result<bool> {
+    if run.stop.is_cancelled() {
+        return Ok(false);
+    }
+    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+    if !tx.external_fetch_live(job).await? {
+        return Err(CoreError::Forbidden);
+    }
+    tx.commit().await?;
+    Ok(!run.stop.is_cancelled())
+}
+
 async fn fetch(
     run: &jobs::Run,
     a: &Attempt,
@@ -239,67 +263,82 @@ async fn fetch(
         return release_unsent(run, a, true).await;
     }
     let mut started = false;
-    let mut first = Some(initial);
     let outcome = timeout(Duration::from_secs(30), async {
         let secret = v["versions"].as_object().is_some_and(|m| !m.is_empty());
         let max = v["maxChars"].as_u64().unwrap_or(30000) as usize;
         let mut hops = 0;
-        loop {
-            let addresses = if let Some(addresses) = first.take() {
-                addresses
-            } else {
-                let host = url.host_str().ok_or(CoreError::Invalid)?;
-                tokio::select! {
-                    biased;
-                    _ = run.stop.cancelled() => return Err(CoreError::Busy),
-                    ips=port.transport.resolve(host) => net::checked_dns(ips?)?,
-                }
-            };
-            let mut tx = store.write(&run.context, &run.fence).await?;
-            if !tx.external_fetch_live(job).await? {
-                return Err(CoreError::Forbidden);
-            }
-            tx.commit().await?;
-            let method = v["method"].as_str().ok_or(CoreError::Invalid)?;
-            if run.stop.is_cancelled() {
-                return Err(CoreError::Busy);
-            }
-            started=true;
-            let res = port.transport.fetch(net::Fetch {
-                url: &url,
-                method,
-                addresses,
-                headers: &v["headers"],
-                body: v["body"].as_str(),
-            }).await?;
-            if !run.stop.is_cancelled() && matches!(res.status,301|302|303|307|308)
-                && let Some(loc)=res.location {
-                url=net::redirect(&url,&loc,secret,hops,&mut v,res.status)?;
-                hops+=1;
-                continue;
-            }
-            let body=if method=="HEAD" {
-                String::new()
-            } else if res.content_type.to_lowercase().contains("html") {
-                net::readable(&res.text)
-            } else {
-                res.text
-            };
-            let mut safe=json!({"status":res.status,"ok":(200..300).contains(&res.status),"url":url.as_str(),"contentType":res.content_type,"text":body});
-            // Redact before clipping to avoid leaking a partial secret at a length boundary.
-            let redacted=masks.redact(&safe.to_string());
-            safe=serde_json::from_str(&redacted).map_err(|_|CoreError::Internal)?;
-            let text=safe["text"].as_str().ok_or(CoreError::Internal)?;
-            let n=text.encode_utf16().count();
-            let clipped=prefix(text,max);
-            safe["text"]=json!(clipped);
-            safe["totalChars"]=json!(n);
-            safe["truncated"]=json!(res.truncated||n>max);
-            let count=redacted.matches("[已隐藏]").count();
-            if count>0 { safe["masked"]=json!(count) }
-            return Ok(safe);
+        let mut addresses = initial;
+        if !fetch_ready(run, job).await? {
+            return Err(CoreError::Busy);
         }
-    }).await.ok().and_then(Result::ok);
+        let (res, head) = loop {
+            let method = v["method"].as_str().ok_or(CoreError::Invalid)?;
+            let head = method == "HEAD";
+            started = true;
+            let res = port
+                .transport
+                .fetch(net::Fetch {
+                    url: &url,
+                    method,
+                    addresses,
+                    headers: &v["headers"],
+                    body: v["body"].as_str(),
+                })
+                .await?;
+            let Some(loc) = res.location.as_deref() else {
+                break (res, head);
+            };
+            if run.stop.is_cancelled() || !matches!(res.status, 301 | 302 | 303 | 307 | 308) {
+                break (res, head);
+            }
+            // Keep the responding URL and method until the next hop is
+            // ready. A cancelled lookup is not an unknown HTTP result.
+            let next = net::redirect(&url, loc, secret, hops, &mut v, res.status)?;
+            let host = next.host_str().ok_or(CoreError::Invalid)?;
+            let ips = tokio::select! {
+                biased;
+                _ = run.stop.cancelled() => break (res, head),
+                ips = port.transport.resolve(host) => ips,
+            };
+            if run.stop.is_cancelled() {
+                break (res, head);
+            }
+            addresses = net::checked_dns(ips?)?;
+            if !fetch_ready(run, job).await? {
+                break (res, head);
+            }
+            url = next;
+            hops += 1;
+        };
+        let body = if head {
+            String::new()
+        } else if res.content_type.to_lowercase().contains("html") {
+            net::readable(&res.text)
+        } else {
+            res.text
+        };
+        let mut safe = json!({
+            "status": res.status, "ok": (200..300).contains(&res.status),
+            "url": url.as_str(), "contentType": res.content_type, "text": body
+        });
+        // Redact before clipping to avoid leaking a partial secret at a length boundary.
+        let redacted = masks.redact(&safe.to_string());
+        safe = serde_json::from_str(&redacted).map_err(|_| CoreError::Internal)?;
+        let text = safe["text"].as_str().ok_or(CoreError::Internal)?;
+        let n = text.encode_utf16().count();
+        let clipped = prefix(text, max);
+        safe["text"] = json!(clipped);
+        safe["totalChars"] = json!(n);
+        safe["truncated"] = json!(res.truncated || n > max);
+        let count = redacted.matches("[已隐藏]").count();
+        if count > 0 {
+            safe["masked"] = json!(count)
+        }
+        Ok(safe)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok);
     if !started && run.stop.is_cancelled() {
         return release_unsent(run, a, true).await;
     }

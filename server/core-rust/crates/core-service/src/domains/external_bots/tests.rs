@@ -330,11 +330,18 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
         stop: CancellationToken,
         calls: Arc<AtomicUsize>,
         cancel_in_dns: bool,
+        redirect: bool,
     }
     impl net::Transport for Stopping {
         fn resolve<'a>(&'a self, _: &'a str) -> Pending<'a, Vec<std::net::IpAddr>> {
             Box::pin(async move {
                 assert!(!self.stop.is_cancelled());
+                if self.redirect && self.calls.load(Ordering::SeqCst) > 0 {
+                    // The first HTTP response has arrived. A shutdown during
+                    // the next DNS lookup must preserve that response.
+                    self.stop.cancel();
+                    return std::future::pending().await;
+                }
                 if self.cancel_in_dns {
                     self.stop.cancel();
                 }
@@ -354,11 +361,13 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
             Box::pin(async move {
                 assert!(!self.stop.is_cancelled());
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                self.stop.cancel();
+                if !self.redirect {
+                    self.stop.cancel();
+                }
                 tokio::task::yield_now().await;
                 Ok(net::Received {
-                    status: 200,
-                    location: None,
+                    status: if self.redirect { 302 } else { 200 },
+                    location: self.redirect.then(|| "/next".into()),
                     content_type: "text/plain".into(),
                     text: "done".into(),
                     truncated: false,
@@ -366,7 +375,7 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
             })
         }
     }
-    for fetch in [false, true] {
+    for (fetch, redirect) in [(false, false), (true, false), (true, true)] {
         isolated(move |db| async move {
             let store = db.store().await;
             let actor = Principal::ExternalBot("b".into());
@@ -388,7 +397,7 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                 let stop = CancellationToken::new();
                 let state=AppState::new(CancellationToken::new(),Config{core_id:"fixture".into(),now:SystemTime::now},store.clone(),Arc::new(Owner(db.wid,actor.clone())))
                     .with_service(VaultKey::from_root(&[9;32],None).unwrap())
-                    .with_service(External{port:Box::new(Fake{connected:true}),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
+                    .with_service(External{port:Box::new(Fake{connected:true}),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1,redirect}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
                 if stage==0 {
                     let ext=state.service::<External>().unwrap();
                     let owner=context(db.wid,Principal::User("local-owner".into())).await;
@@ -409,6 +418,14 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                 ).bind(WAKE).fetch_one(&db.admin).await.unwrap();
                 assert_eq!(calls.load(Ordering::SeqCst),usize::from(stage==2));
                 assert_eq!(row,if stage==2{("sent".into(),1,true)}else{("ready".into(),0,false)});
+                if fetch && stage==2 {
+                    let result:Value=sqlx::query_scalar("SELECT result FROM app.external_wakes WHERE kind='fetch'")
+                        .fetch_one(&db.admin).await.unwrap();
+                    let body:Value=serde_json::from_str(&key.decrypt(result["response"].as_str().unwrap()).unwrap()).unwrap();
+                    assert_eq!(body["status"],if redirect {302}else{200});
+                    assert_eq!(body["url"],"https://fixture.example/text");
+                    assert_eq!(body["text"],"done");
+                }
             }
         }).await;
     }
