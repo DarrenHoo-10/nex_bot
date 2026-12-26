@@ -304,13 +304,42 @@ pub async fn load(
 
 - 只读冻结的 SQLite Backup API 副本。规范化父目录后拒绝末段链接、非常规文件和带 `-wal` 或 `-journal` 的快照。先检查完整性、源外键和列清单。SQLite 内部表由内核处理，sqlite_sequence 参与序号水位核验。其他表缺任何一张都会失败。
 - Copy 是默认处置。FTS 虚表及每张影子表逐个用 `Mapping::omit(name, Disposition::Rebuild)` 登记，实际重建由对应域完成。Skip 明确排除。Archive 必须提供真实归档目标和列映射。Split 为同一源表声明多项映射，Merge 为多个来源声明同一目标，均用 `Mapping { disposition: …, ..Mapping::copy(…) }` 设置。合并必须通过源键或派生列避免目标主键碰撞。
-- keys 按 SQLite 主键顺序，确实无主键时使用 `&["rowid"]` 并映射或显式忽略 rowid。逐列声明 source、target、nullable 和 convert，`ignored` 列出省略的源列，`defaults` 声明由 PG 默认值补齐的目标列。filter 和 `Column::derived` 用原始源列名取值，validate 按转换后的目标列名取值。空键、重复键、无效 UTF-8、文本 NUL、非有限数均阻断。
-- Integer 默认限制 JS 安全范围，InternalI64 仅供内部计数，Int4 校验 32 位范围。Boolean 只收 0/1，Jsonb 接收 JSON 文本，Uuid 接收 UUID 字符串，Timestamptz 接收 Unix 毫秒或 RFC3339，TextArray 接收 JSON 字符串数组。Ciphertext 禁止转换，空表或全 NULL 仍须配置 Secrets。根钥、派生密钥及解密缓冲区使用 zeroize 清理。
+- keys 按 SQLite 主键顺序，确实无主键时使用 `&["rowid"]` 并映射或显式忽略 rowid。逐列声明 source、target、nullable 和 convert，`ignored` 列出省略的源列，`defaults` 声明由 PG 默认值补齐的目标列。filter 和 `Column::derived` 用原始源列名取值，validate 按转换后的目标列名取值。NULL 键、重复键、无效 UTF-8、文本 NUL、非有限数均阻断。空字符串和空字节串是有效分页键，业务限制交给 `validate` 和目标约束。
+- Integer 默认限制 JS 安全范围，InternalI64 仅供内部计数，Int4 校验 32 位范围。Boolean 只收 0/1，Jsonb 保留源 JSON 的十进制数字，用 PG 的 `jsonb::text` 统一规范化预期值和反读值，Uuid 接收 UUID 字符串，Timestamptz 接收 Unix 毫秒或 RFC3339，TextArray 接收 JSON 字符串数组。两种密文声明均禁止 convert 和 derive，空表或全 NULL 仍须配置 Secrets。非空密文在过滤前逐条验证可解性。根钥、派生密钥及解密缓冲区使用 zeroize 清理。
 - 目标默认 app，也可指定 control 公共业务表。只向当前 IMPORTING 区开放公共导入，写入还要匹配未封存批次。框架注入 wid，按 PG 实际主键反读，支持仅含 wid 的头表。首次块不忽略冲突，按类型、长度和 NULL 计算摘要校验。报告的 mappings 逐项列出快照编号、来源、去向、处置、忽略列、默认列、扫描行数和过滤行数，不含数据内容。
-- 普通表按依赖顺序导入，每页与检查点原子提交。遇到第一个带可延迟外键的目标后，将该表和余下表放进同一事务，允许跨块和跨表前向引用。全部装入后按目标合计行数、核对孤儿、最大序号和水位，最终检查延迟约束并提交。导入事务上限 300 秒。已提交的普通块支持断点重跑，延迟组失败则整组重做。
-- 批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换或校验规则时升级版本。相同计划重跑复查已提交块，核验完成才用 `seal=true` 封存。脏批由运维清理重建。
+- 按 PG 目标外键跨快照排序，父表在前。多张表互相引用或单表自引用时，每个强连通分量单独开事务。组内先满足不可延迟的依赖，剩下的环必须能延迟。组末立即执行 `SET CONSTRAINTS ALL IMMEDIATE` 并提交。其他表逐页与检查点原子提交，即使外键可延迟也一样。每笔事务上限 300 秒。每次运行独占一条连接，每个有数据的目标最多创建一张临时表，分块清空复用，运行结束或取消时关闭连接。
+- 装载提交后，在独立事务中逐页按主键反读，对比检查点的源摘要和预期目标摘要。再逐表核对总数、孤儿、最大序号与水位。`inserted` 为本次新增行数，`checked` 为已反读核对行数，`verified_tables` 为已完成汇总核对的目标数。
+- `progress` 在普通页、循环组提交后以及每个核对页、目标汇总完成后调用。返回 false 后可用相同计划续做，已提交块只复核，未提交的循环组整组重做。重跑会重新核对所有页，全部通过才允许 `seal=true` 封存。批号绑定 wid、快照摘要、版本和块大小。改变表顺序、过滤、转换、校验规则或摘要格式时升级版本。脏批由运维清理重建。
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
+
+### 已转存的密文
+
+`Kind::Ciphertext` 拒绝空串。只有显式声明对象键和密文 SHA-256 列，才能用空串表示已转存。列名均为 SQLite 源列。内核要求对象键非空白、摘要为 64 位十六进制，跨表时必须恰好匹配一行。对象路径归属和实际远端内容由领域核对。
+
+```rust
+use core_admin::import::{Column, Kind, ObjectLookup};
+
+const CLI_IMAGE: Column = Column::new("ciphertext", Kind::OffloadableCiphertext {
+    object_key: "object_key",
+    ciphertext_hash: "ciphertext_hash",
+    lookup: None,
+});
+const CHAT_FILE: Column = Column::new("ciphertext", Kind::OffloadableCiphertext {
+    object_key: "object_key",
+    ciphertext_hash: "ciphertext_hash",
+    lookup: Some(ObjectLookup {
+        table: "attachment_objects", local_key: "id", foreign_key: "attachment_id",
+    }),
+});
+```
+
+### 真实结构兼容性检查
+
+在下文的隔离测试库环境中，准备 Node 24 和仓库依赖，运行 `cargo test -p core-admin real_schema_inventory -- --ignored --nocapture`。夹具调用当前 `createWorkspaceService` 和 `ProjectionStore` 在临时目录建库，输出表种类、列类型、主键序号、外键和循环组。按实际结构生成测试用 PG 表和映射，检查合成数据装载中断、续做、核对中断、重跑及封存。各域的正式映射和 OSS 对象另行验收。
+
+- 可将 `CORE_RUST_COVERAGE_FILE` 指向本地覆盖清单，与 27 域逻辑表名逐项比对。
+- 默认生成 4096 行投影。设置 `CORE_RUST_PROBE_ROWS=122880` 和 `CORE_RUST_PROBE_UNINTERRUPTED=1` 可直接计时约 1 GB 的连续装载与核对。输出的 test_pid 可用于采集导入进程峰值工作集。
 
 ## 静态检查
 
