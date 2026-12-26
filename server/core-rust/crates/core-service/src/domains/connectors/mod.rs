@@ -16,7 +16,6 @@ use core_domain::{
             provider::{self, Transport},
             *,
         },
-        external_bots::net,
         todos::Pending,
         vault::VaultKey,
     },
@@ -138,7 +137,6 @@ async fn write(
         .strip_prefix("/api/connectors/")
         .ok_or(CoreError::Invalid)?;
     if action == "save"
-        && !svc.config.allow_private
         && state
             .store()?
             .read(&ctx)
@@ -146,13 +144,13 @@ async fn write(
             .connector_needs_dns(data)
             .await?
     {
-        let url = connector_url(&data["url"], false)?;
-        let host = public_host(&url)?;
-        net::checked_dns(
-            timeout(Duration::from_secs(10), port.transport.resolve(&host))
-                .await
-                .map_err(|_| CoreError::Timeout)??,
-        )?;
+        let url = connector_url(&data["url"], svc.config.allow_private)?;
+        timeout(
+            Duration::from_secs(10),
+            connector_addresses(&*port.transport, &url, svc.config.allow_private),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout)??;
     }
     let mut refreshed = false;
     loop {

@@ -376,9 +376,11 @@ impl PgWrite {
         let mut page = self.workflow_page("connectors.monitors").await?;
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m JOIN app.personal_connectors c ON (c.wid,c.id)=(m.wid,m.connector_id)
  WHERE m.wid=$1 AND c.enabled=1 AND c.provider='github' AND c.credential IS NOT NULL AND m.enabled=1 AND (m.last_run_at IS NULL OR m.last_run_at+m.interval_seconds*1000<=$2)
+ AND c.error IS DISTINCT FROM $5 AND (c.scan_retry_at IS NULL OR c.scan_retry_at<=$2)
+ AND NOT EXISTS(SELECT FROM app.connector_work w WHERE w.wid=c.wid AND w.operation='refresh' AND w.target=c.id AND w.version=c.version AND w.result IS NULL)
  AND NOT EXISTS(SELECT FROM app.connector_work w WHERE w.wid=m.wid AND w.operation='scan' AND w.target=m.id AND w.result IS NULL)
  AND ($3::bigint IS NULL OR (coalesce(m.last_run_at,-1),m.legacy_seq)>($3,$4))
- ORDER BY m.last_run_at NULLS FIRST,m.legacy_seq LIMIT 20").bind(wid).bind(now).bind(page.after[0].as_i64()).bind(page.after[1].as_i64()).fetch_all(self.connection()).await.map_err(db_error)?;
+ ORDER BY m.last_run_at NULLS FIRST,m.legacy_seq LIMIT 20").bind(wid).bind(now).bind(page.after[0].as_i64()).bind(page.after[1].as_i64()).bind(GH_REFRESH_UNKNOWN).fetch_all(self.connection()).await.map_err(db_error)?;
         let full = rows.len() == 20;
         for m in rows {
             if self.batch_full() {
@@ -418,7 +420,18 @@ impl PgWrite {
         now: i64,
     ) -> Result<String> {
         let c = self.connector(get(m, "connector_id")?).await?;
-        let data = json!({"monitor":monitor::view(m),"state":decode(m,"state_json"),"connector":c["id"],"version":c["version"]});
+        let credentials = secret(svc, &c, now)?;
+        let same = c["scan_stamp"] == stamp(&c);
+        let refreshed = same && c["scan_refreshed"] == true;
+        if refreshable("github", &credentials)
+            && ((same && !refreshed)
+                || credentials["expiresAt"]
+                    .as_i64()
+                    .is_none_or(|at| at <= now + 60000))
+        {
+            return self.refresh_connector(svc, &c, now).await;
+        }
+        let data = json!({"monitor":monitor::view(m),"state":decode(m,"state_json"),"connector":c["id"],"version":c["version"],"refreshed":refreshed});
         self.queue_connector(
             svc,
             work::Intent {
@@ -471,6 +484,16 @@ impl PgWrite {
                     .map_err(|_| CoreError::Internal)?;
                 self.apply_scan(svc, &data["monitor"], scan, get(&r, "stamp")?, now)
                     .await?;
+                sqlx::query(
+                    "UPDATE app.personal_connectors SET scan_stamp=NULL,scan_refreshed=false
+                    WHERE wid=$1 AND id=$2 AND scan_stamp=$3 AND scan_refreshed",
+                )
+                .bind(wid)
+                .bind(get(&data, "connector")?)
+                .bind(get(&r, "stamp")?)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
                 Ok(json!({"ok":true}))
             }
             .await;

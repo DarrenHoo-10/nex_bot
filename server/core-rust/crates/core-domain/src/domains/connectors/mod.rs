@@ -204,15 +204,7 @@ pub fn connector_url(raw: &Value, private: bool) -> Result<String> {
         if !(url.scheme() == "https" || local && url.scheme() == "http") {
             return Err(bad());
         }
-        if matches!(host, "0.0.0.0" | "::")
-            || host.starts_with("169.254.")
-            || host.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| {
-                ip.is_unicast_link_local()
-                    || ip
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_unspecified() || v4.is_link_local())
-            })
-        {
+        if host.parse().is_ok_and(private_forbidden) {
             return Err(invalid("不能连接未指定地址或链路本地地址"));
         }
     }
@@ -285,6 +277,41 @@ pub fn callback_query(query: &str) -> Vec<(String, String)> {
         .into_owned()
         .collect()
 }
+fn private_forbidden(ip: std::net::IpAddr) -> bool {
+    // D15's address rules already handle mapped IPv4. In local mode
+    // apply the local IPv4 policy even for an address carried by NAT64.
+    let ip = match ip {
+        std::net::IpAddr::V6(v) if v.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] => {
+            std::net::IpAddr::V4((u128::from(v) as u32).into())
+        }
+        ip => ip,
+    };
+    crate::domains::models::network::image_forbidden(ip)
+}
+
+/// Resolve once, check every answer and pass those same addresses to the transport.
+pub async fn connector_addresses(
+    transport: &dyn provider::Transport,
+    url: &str,
+    private: bool,
+) -> Result<Vec<std::net::IpAddr>> {
+    let host = public_host(url)?;
+    let addresses = match host.trim_matches(['[', ']']).parse() {
+        Ok(ip) => vec![ip],
+        Err(_) => transport.resolve(&host).await?,
+    };
+    if !private {
+        return crate::domains::external_bots::net::checked_dns(addresses);
+    }
+    if addresses.is_empty() {
+        return Err(invalid("无法解析目标域名"));
+    }
+    if addresses.iter().copied().any(private_forbidden) {
+        return Err(invalid("不能连接未指定地址或链路本地地址"));
+    }
+    Ok(addresses)
+}
+
 pub fn public_host(url: &str) -> Result<String> {
     Url::parse(url)
         .ok()

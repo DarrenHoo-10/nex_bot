@@ -146,7 +146,7 @@ async fn account(t: &dyn Transport, p: &str, token: &str) -> Result<String> {
 }
 fn oauth_token(gmail: bool, r: Value, old: &Value, now: i64) -> Result<Value> {
     let access = secret(&r["access_token"])?;
-    let scope = if r.get("scope").is_none() && gmail {
+    let scope = if r.get("scope").is_none() {
         clipped(&old["scope"], 4000)
     } else {
         clipped(&r["scope"], 4000)
@@ -172,6 +172,10 @@ fn oauth_token(gmail: bool, r: Value, old: &Value, now: i64) -> Result<Value> {
     } else {
         let refresh = r
             .get("refresh_token")
+            .or_else(|| {
+                old.get("refreshToken")
+                    .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            })
             .map(secret)
             .transpose()?
             .unwrap_or("");
@@ -259,7 +263,12 @@ async fn perform(t: &dyn Transport, c: &Config, task: &Task) -> Result<Completio
                     json!({"pending":true,"slow":resp.body["error"]=="slow_down"}),
                 ));
             }
-            if matches!(resp.status, 200 | 400 | 401) && resp.body["error"] == "invalid_grant" {
+            if matches!(resp.status, 200 | 400 | 401)
+                && (resp.body["error"] == "invalid_grant"
+                    || (!gmail
+                        && task.operation == "refresh"
+                        && resp.body["error"] == "bad_refresh_token"))
+            {
                 return Ok(Completion::Denied);
             }
             if resp.body["error"] == "access_denied" {
@@ -319,15 +328,7 @@ async fn perform(t: &dyn Transport, c: &Config, task: &Task) -> Result<Completio
         "mail" if gmail => super::mail::read(t, task, c).await?,
         "test" if p == "mcp" => {
             let url = connector_url(&v["url"], c.allow_private)?;
-            let pinned = if c.allow_private {
-                vec![]
-            } else {
-                let parsed = Url::parse(&url).map_err(|_| CoreError::Invalid)?;
-                crate::domains::external_bots::net::checked_dns(
-                    t.resolve(parsed.host_str().ok_or(CoreError::Invalid)?)
-                        .await?,
-                )?
-            };
+            let pinned = connector_addresses(t, &url, c.allow_private).await?;
             let token = old.as_str().unwrap_or("");
             let mut items = t
                 .mcp(
@@ -676,13 +677,29 @@ mod tests {
                 }
                 Ok(Reply {
                     status: self.0,
-                    body: json!({"id":"id1","snippet":"id access-\"key\\string","payload":{"mimeType":"text/plain"}}),
+                    body: if self.0 == 400 {
+                        json!({"error":"bad_refresh_token"})
+                    } else {
+                        json!({"id":"id1","snippet":"id access-\"key\\string","payload":{"mimeType":"text/plain"}})
+                    },
                     modified: String::new(),
                 })
             })
         }
-        fn resolve<'a>(&'a self, _: &'a str) -> Pending<'a, Vec<std::net::IpAddr>> {
-            Box::pin(async { Ok(vec!["1.1.1.1".parse().expect("ip")]) })
+        fn resolve<'a>(&'a self, host: &'a str) -> Pending<'a, Vec<std::net::IpAddr>> {
+            Box::pin(async move {
+                Ok(vec![
+                    "1.1.1.1".parse().expect("ip"),
+                    match host {
+                        "link.invalid" => "64:ff9b::a9fe:1234",
+                        "local.invalid" => "::ffff:0.0.1.2",
+                        "localhost" => "127.0.0.1",
+                        _ => "8.8.8.8",
+                    }
+                    .parse()
+                    .expect("ip"),
+                ])
+            })
         }
         fn mcp<'a>(
             &'a self,
@@ -716,6 +733,35 @@ mod tests {
             github: None,
             allow_private: false,
         }
+    }
+    #[tokio::test]
+    async fn github_rejection_is_definitive_and_omitted_refresh_keeps_the_last_value() {
+        let prior = json!({"accessToken":"access-1","refreshToken":"rotate-1","scope":"repo"});
+        let fresh = oauth_token(
+            false,
+            json!({"access_token":"access-2","expires_in":28800}),
+            &prior,
+            1,
+        )
+        .expect("refresh");
+        assert_eq!(fresh["refreshToken"], "rotate-1");
+        assert_eq!(fresh["expiresAt"], 28800001);
+        let mut config = config();
+        config.github = Some(Client {
+            id: "test".into(),
+            secret: "fixture".into(),
+            redirect: None,
+        });
+        let task = Task {
+            operation: "refresh".into(),
+            provider: "github".into(),
+            now: 1,
+            args: json!({"credential":prior}),
+        };
+        assert!(matches!(
+            execute(&Mock(400), &config, &task).await,
+            Completion::Denied
+        ));
     }
     fn mail() -> Task {
         Task {
@@ -767,6 +813,39 @@ mod tests {
             assert_eq!(
                 schema["properties"]["type"]["enum"],
                 json!(["[redacted]", true, 42])
+            );
+        }
+    }
+    #[tokio::test]
+    async fn private_addresses_and_dns_keep_local_hosts_but_reject_unsafe_ranges() {
+        for host in [
+            "0.1.2.3",
+            "169.254.1.1",
+            "[::]",
+            "[febf::2]",
+            "[::ffff:0.1.2.3]",
+            "[64:ff9b::1:2]",
+            "[64:ff9b::a9fe:102]",
+        ] {
+            assert!(
+                connector_url(&json!(format!("https://{host}/")), true).is_err(),
+                "{host}"
+            );
+        }
+        for host in ["link.invalid", "local.invalid"] {
+            assert!(
+                connector_addresses(&Mock(200), &format!("https://{host}/"), true)
+                    .await
+                    .is_err()
+            );
+        }
+        for host in ["localhost", "127.0.0.1", "192.168.1.1", "10.0.0.1", "[::1]"] {
+            let url = connector_url(&json!(format!("http://{host}/")), true).expect("local URL");
+            assert!(
+                !connector_addresses(&Mock(200), &url, true)
+                    .await
+                    .expect("local DNS")
+                    .is_empty()
             );
         }
     }
