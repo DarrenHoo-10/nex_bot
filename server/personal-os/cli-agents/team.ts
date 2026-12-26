@@ -64,6 +64,7 @@ import {
   type CliTeamWorkerStatus,
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
+import { projectConversation } from "../cli-conversation.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { cwdKey } from "./bot-links.ts";
 import { classifyError } from "./supervisor.ts";
@@ -123,6 +124,8 @@ export interface TeamSchedulerTuning {
 const DEFAULT_MAX_PENDING_PER_RECIPIENT = 10;
 
 const STRUCTURED_MAX_BYTES = 8 * 1024;
+// Allow the transcript and late op reply to catch up after a witnessed turn end.
+const STEER_RECEIPT_GRACE_MS = 30_000;
 const PULL_MAX_BYTES = 8 * 1024;
 const STATUS_POLL_WINDOW_MS = 15_000;
 const STATUS_POLL_WARN_COUNT = 3;
@@ -4034,6 +4037,11 @@ export class CliAgentTeamScheduler {
     const subject = deliverDirectIdle
       ? (needsFollowUp ? `跟进要求 · ${taskTitle}` : `补充说明 · ${taskTitle}`)
       : `直接引导 · ${taskTitle}`;
+    // Compare rollout timestamps to the device's clock, even after a Core restart.
+    if (!deliverDirectIdle && session.engine === "codex") {
+      payload.steerActivityAt = session.lastActivityAt;
+      payload.previousEnd = this.hub.lastTurn(targetKey)?.endedAt;
+    }
     let batchRequestId = `team-steer:${mailId}`;
     let attempt = 1;
     while (this.store.get("SELECT 1 FROM cli_agent_send_requests WHERE request_id=?", batchRequestId)) {
@@ -4154,6 +4162,8 @@ export class CliAgentTeamScheduler {
           ...(isNative ? { native: true } : {}),
         });
         this.notifyRun(runId);
+        // The idle delta / turn end may have arrived while submit held the recipient lock.
+        this.scheduleDeliveryScan();
         return {
           ok: false,
           status: "unknown",
@@ -4865,7 +4875,9 @@ export class CliAgentTeamScheduler {
     if (unreadRows.length) {
       this.store.transaction(() => {
         for (const mail of unreadRows) {
-          this.store.run("UPDATE cli_team_mail SET status='read', read_at=? WHERE id=?", ts, String(mail.id));
+          this.store.run(`UPDATE cli_team_mail SET status='read', read_at=?,
+            delivered_at=CASE WHEN delivery_request_id LIKE 'team-steer:%' THEN COALESCE(delivered_at, ?) ELSE delivered_at END
+            WHERE id=?`, ts, ts, String(mail.id));
           if (mail.type !== "task") {
             followups.push(`[${String(mail.type)}] ${String(mail.subject)}\n${this.decryptText(mail.body)}`);
           }
@@ -5007,6 +5019,14 @@ export class CliAgentTeamScheduler {
       if ((!reviewer || outcome === "failed") && args.verdict !== undefined) {
         return { ok: false, error: "仅完成审查后可给出 --verdict" };
       }
+      // A successful report closes this assignment. Give the worker a chance to
+      // pull queued supplements before cleanup, without waiting for a steer ACK.
+      if (outcome === "succeeded" && run.status === "active" && !this.hub.automationPaused() &&
+          this.store.get(`SELECT 1 FROM cli_team_mail WHERE run_id=? AND recipient=? AND sender='lead'
+            AND type='message' AND status='pending' AND read_at IS NULL
+            AND (delivery_request_id IS NULL OR delivery_request_id NOT LIKE 'team-steer:%') LIMIT 1`, runId, `worker:${workerId}`)) {
+        return { ok: false, error: "主会话还有排队的补充消息，请先用 nex inbox 读取并处理，再提交汇报。", data: { retryable: true } };
+      }
     }
     this.enforceMailRateLimit(run);
 
@@ -5069,9 +5089,11 @@ export class CliAgentTeamScheduler {
         this.store.run("UPDATE cli_team_dispatches SET review_result=? WHERE id=?", this.store.encrypt(JSON.stringify({
           ...storedResult, phase: gate.phase, round: gate.round, version: gate.version_json,
         })), task.assignment_id);
-        // A pull may beat the push. Never deliver old task/nudge mail into a later assignment.
-        this.store.run(`UPDATE cli_team_mail SET status='read', read_at=? WHERE run_id=? AND recipient=?
-          AND status IN ('pending','queued','held')`, ts, runId, `worker:${workerId}`);
+        // Never deliver old task/nudge mail into a later assignment. A report
+        // isn't a receipt for an in-flight steer, which cannot be requeued.
+        this.store.run(`UPDATE cli_team_mail SET read_at=?, status=CASE
+          WHEN delivery_request_id LIKE 'team-steer:%' AND (status='queued' OR hold_reason='uncertain') THEN status
+          ELSE 'read' END WHERE run_id=? AND recipient=? AND status IN ('pending','queued','held')`, ts, runId, `worker:${workerId}`);
         if (outcome === "failed" && workerId === gate.reviewer) {
           mailId = this.reviewerErrorTx(gate, rawBlocker || summary, String(task.assignment_id));
           return;
@@ -5572,11 +5594,19 @@ export class CliAgentTeamScheduler {
       void this.advanceReview(gate).catch(() => this.scheduleDeliveryScan(this.deliveryRetryMs));
     }
     const rows = this.store.all(
-      `SELECT DISTINCT m.run_id, m.recipient FROM cli_team_mail m
+      `SELECT m.run_id, m.recipient FROM cli_team_mail m
        JOIN cli_team_runs r ON r.id = m.run_id
        WHERE r.status='active' AND (
          m.status IN ('pending','queued')
          OR (m.status='held' AND m.hold_reason='uncertain' AND m.outbox_id IS NOT NULL)
+       )
+       UNION
+       SELECT w.run_id, 'worker:' || w.id FROM cli_team_workers w
+       JOIN cli_team_runs r ON r.id=w.run_id AND r.status='active'
+       JOIN cli_agent_workbench b ON b.session_key=w.session_key AND b.deleted_at IS NULL
+       WHERE w.status='active' AND w.engine='codex' AND EXISTS (
+         SELECT 1 FROM cli_agent_outbox o WHERE o.workbench_id=b.id AND o.session_key=w.session_key
+           AND o.status='uncertain' AND o.delivery='steer' AND o.request_id LIKE 'team-steer:%'
        )`,
     );
     for (const row of rows) {
@@ -5603,6 +5633,11 @@ export class CliAgentTeamScheduler {
     this.delivering.add(targetKey);
     try {
       // First reconcile any mail already handed to `cli_agent_outbox` (`status='queued'` or `held/uncertain`).
+      this.workbench.reconcileUncertainForSession(targetKey);
+      if (parseCliKey(targetKey)?.engine === "codex") {
+        await this.reconcileCodexSteers(targetKey);
+        if (this.closed) return;
+      }
       const stillQueued = this.reconcileQueuedMailsForSession(targetKey);
       if (stillQueued) {
         this.scheduleRetryFor(targetKey);
@@ -5975,9 +6010,103 @@ export class CliAgentTeamScheduler {
     this.notifyRun(runId);
   }
 
+  /** Older reports marked even unreceived steers read. Follow the actual
+   * outbox/op binding, including those rows, but never an idle --steer (send),
+   * human input with a lookalike request ID, or another session. */
+  private uncertainCodexSteers(key: string): Row[] {
+    return this.store.all(
+      `SELECT m.id, m.run_id, m.payload_json, m.delivered_at, w.name, o.id AS entry_id,
+              o.version, o.body, p.created_at AS sent_at
+       FROM cli_agent_workbench b JOIN cli_agent_outbox o ON o.workbench_id=b.id AND o.session_key=b.session_key
+       JOIN cli_team_mail m ON m.delivery_request_id=o.request_id AND (m.outbox_id IS NULL OR m.outbox_id=o.id)
+       JOIN cli_team_runs r ON r.id=m.run_id AND r.status='active'
+       JOIN cli_team_workers w ON w.run_id=r.id AND w.session_key=b.session_key AND m.recipient='worker:' || w.id
+       JOIN cli_agent_ops p ON p.id=o.op_id AND p.session_key=b.session_key AND p.op='steer'
+       WHERE b.session_key=? AND b.deleted_at IS NULL AND w.status='active'
+         AND o.delivery='steer' AND o.status='uncertain' AND o.request_id LIKE 'team-steer:%'
+         AND p.created_by='team:' || r.id || ':worker'
+         AND (p.status='unknown' OR (p.status='failed' AND p.error_code='unknown'))
+         AND m.status IN ('queued','held','read') AND (m.hold_reason IS NULL OR m.hold_reason='uncertain')`, key,
+    );
+  }
+
+  private async reconcileCodexSteers(key: string): Promise<void> {
+    const idle = () => {
+      if (this.closed || !this.hub.isSessionSyncedOnCurrentLink(key) || this.hub.busy(key)) return false;
+      const session = this.hub.session(key);
+      return session?.online && !session.archived && session.state === "idle" && !this.hub.requests(key, { includeHidden: true }).length;
+    };
+    if (!idle()) return;
+    const steers = this.uncertainCodexSteers(key);
+    if (!steers.length) return;
+    const deviceId = parseCliKey(key)!.deviceId;
+    const link = this.hub.linkGen(deviceId);
+    const turn = this.hub.lastTurn(key);
+    // The cache can lack the whole turn for an unwatched worker. Conversation
+    // pages keep all user inputs of each turn together, even in long tool runs.
+    const page = steers.every(m => m.delivered_at !== null) ? null
+      : await this.hub.items(`team:${steers[0].run_id}:lead`, key, undefined, { view: "conversation", requireLive: true }).catch(() => null);
+    if (!idle() || link !== this.hub.linkGen(deviceId) || turn !== this.hub.lastTurn(key)) return;
+    const items = !page ? [] : page.view === "conversation" ? page.items
+      : projectConversation(page.items, false).flatMap(t => t.items);
+    const latest = items.findLast(i => i.turnInfo)?.turnInfo;
+    const ended = this.store.get("SELECT turn_ended_at, turn_device_ended_at FROM cli_session_attention WHERE session_key=?", key);
+    const ts = this.clock();
+    // A late op receipt, cancellation, inbox pull or reassignment can race the read.
+    for (const mail of this.uncertainCodexSteers(key)) {
+      if (!steers.some(m => m.entry_id === mail.entry_id && m.version === mail.version)) continue;
+      const payload = this.parseJson<{ steerActivityAt?: number; previousEnd?: number }>(mail.payload_json);
+      const since = payload?.steerActivityAt ?? Number(mail.sent_at);
+      const expected = payload?.steerActivityAt === undefined
+        ? this.decryptJson<{ text?: string }>(mail.body)?.text?.replace(/\r\n/g, "\n").trim() : undefined;
+      const delivered = mail.delivered_at !== null || items.some(i => i.kind === "user" && !i.queued &&
+        (payload?.steerActivityAt !== undefined
+          ? i.text.trimStart().startsWith(`<!-- nexagent-team:{"steerId":"${mail.id}",`)
+          : i.ts >= since && expected?.startsWith("<!-- nexagent-team:") && i.text.replace(/\r\n/g, "\n").trim() === expected));
+      // An idle list delta can precede the native end marker. Neither a failed
+      // read nor a truncated/stale page is negative evidence.
+      const complete = page && latest?.nativeComplete && latest.state !== "running" &&
+        (latest.endedAt ?? 0) >= since && (latest.endedAt ?? 0) > (payload?.previousEnd ?? 0) &&
+        (!page.more || (items[0]?.turnInfo?.startedAt ?? Infinity) <= since);
+      // The steer cannot carry over to another turn. If a fresh cli.turn was
+      // persisted but the transcript stays unreadable, retire it without
+      // asserting failure. Elapsed wall time alone never releases a steer.
+      const endAt = Number(ended?.turn_ended_at ?? 0);
+      const deviceEnd = Number(ended?.turn_device_ended_at ?? 0);
+      const expired = latest?.state !== "running" && endAt >= Number(mail.sent_at) && ts - endAt >= STEER_RECEIPT_GRACE_MS &&
+        deviceEnd > (payload?.previousEnd ?? 0) && deviceEnd >= (payload?.steerActivityAt ?? 0);
+      if (!delivered && !complete && !expired) {
+        this.scheduleRetryFor(key);
+        continue;
+      }
+      const runId = String(mail.run_id);
+      const outcome = delivered ? "confirmed" : complete ? "undelivered" : "unverified";
+      const entry = { entryId: String(mail.entry_id), expectedVersion: Number(mail.version) };
+      const changed = this.workbench.settleTeamSteer(key, entry, outcome, () => {
+        if (delivered) {
+          this.store.run(`UPDATE cli_team_mail SET status=CASE WHEN read_at IS NULL THEN 'delivered' ELSE 'read' END,
+            delivered_at=COALESCE(delivered_at,?), hold_reason=NULL, outbox_id=? WHERE id=?`, ts, mail.entry_id, mail.id);
+        } else {
+          this.store.run(`UPDATE cli_team_mail SET status='read', read_at=COALESCE(read_at,?), hold_reason=?,
+            outbox_id=? WHERE id=?`, ts, `steer_${outcome}`, mail.entry_id, mail.id);
+          const issue = complete ? "直接引导未送达" : "无法确认直接引导是否送达";
+          this.enqueueMail({
+            runId, sender: "nex", recipient: "lead", type: "notice", replyTo: String(mail.id),
+            subject: `${mail.name} 本轮已结束，${issue}`,
+            body: `${mail.name} 本轮已结束，${issue}，未自动重发。`,
+            payload: { workerName: mail.name, mailId: mail.id },
+          });
+        }
+      });
+      if (changed) {
+        this.notifyRun(runId);
+        this.scheduleDeliveryScan();
+      }
+    }
+  }
+
   /** Reconciles queued (or held-uncertain) team mails that already have an outbox entry. Returns true if an entry is still awaiting resolution. */
   private reconcileQueuedMailsForSession(targetKey: string): boolean {
-    this.workbench.reconcileUncertainForSession(targetKey);
     const queued = this.store.all(
       `SELECT m.* FROM cli_team_mail m
        JOIN cli_team_runs r ON r.id = m.run_id
@@ -6310,6 +6439,8 @@ export class CliAgentTeamScheduler {
         ? `${workerName ?? senderLabel}${payload.role ? ` · ${String(payload.role)}` : ""}`
         : `主会话 → ${assignee ?? ENGINE_DISPLAY[session.engine]}${payload.role ? ` · ${String(payload.role)}` : ""}`;
       const cardMeta: Record<string, unknown> = {
+        // Identical text from a previous turn (or an answer) isn't a receipt.
+        ...(payload.steerActivityAt !== undefined && { steerId: first.id }),
         kind: cardKind,
         heading,
         subtitle: String(first.subject),
@@ -6369,6 +6500,9 @@ export class CliAgentTeamScheduler {
       const compactText = buildTeamEnvelope(compactMeta, pointerLine);
       if (utf8ByteLength(compactText) <= maxBytes) {
         return { text: compactText, coalesceAll: true };
+      }
+      if (cardMeta.steerId) {
+        return { text: buildTeamEnvelope({ steerId: first.id, kind: cardKind }, pointerLine), coalesceAll: true };
       }
     }
 
@@ -6533,7 +6667,9 @@ export class CliAgentTeamScheduler {
         },
       };
     }
-    if (status === "queued" || status === "pending" || (status === "held" && (holdReason === "uncertain" || holdReason === "unknown"))) {
+    if (status === "queued" || status === "pending" || holdReason === "steer_unverified" ||
+        (status === "read" && holdReason === "uncertain") ||
+        (status === "held" && (holdReason === "uncertain" || holdReason === "unknown"))) {
       return {
         status: "unknown",
         result: {
@@ -6545,6 +6681,10 @@ export class CliAgentTeamScheduler {
           requestId,
         },
       };
+    }
+    if (holdReason === "steer_undelivered") {
+      return { status: "done", result: { ok: false, error: `${workerName || "工人"} 本轮已结束，直接引导未送达，未自动重发。`,
+        data: { ...link, mailId, worker: workerName, mode: "steer", delivered: false }, requestId } };
     }
     const reason = holdReason === "withdrawn"
       ? "引导请求已被取消"

@@ -1314,6 +1314,164 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.started).toHaveLength(2);
   });
 
+  async function codexSteerFixture() {
+    const { f, dev, leadRef } = await launchFixture();
+    const { cliTeams, cliHub, store } = f.app;
+    const { worker } = (await dev.teamCall(leadRef, "start", {
+      agent: "codex", title: "实现", body: "原任务", review: "agy",
+    })).data;
+    const ref = dev.started[0].ref as CliSessionRef;
+    const key = `${dev.id}:${ref}`;
+    await until(() => dev.sentTexts.some(t => t.ref === ref));
+    const { assignmentId } = (await dev.teamCall(ref, "task")).data;
+    const at = Date.now() - 60_000; // the device clock is behind Core's
+    const announce = (state: "running" | "idle") => dev.sessions([{
+      engine: "codex", nativeId: ref.split(":")[1], configDir: "C:/cfg", cwd: dev.started[0].cwd,
+      title: "实现", state, liveIn: "nexbot", sendVia: "terminal", terminal: "hc://worker", lastActivityAt: at,
+    }]);
+    announce("running");
+    await until(() => cliHub.session(key)?.state === "running");
+    const original = dev.onOp;
+    const reads: string[] = [];
+    const steers: string[] = [];
+    let read: () => ReturnType<typeof dev.onOp> = () => ({ ok: false, error: { code: "unknown" } });
+    dev.onOp = message => {
+      if (message.op === "steer" && message.args.ref === ref) {
+        steers.push(message.args.text);
+        return { ok: false, error: { code: "unknown" } };
+      }
+      if (message.op === "read" && message.args.ref === ref && message.args.view === "conversation") {
+        reads.push(message.opId);
+        return read();
+      }
+      return original(message);
+    };
+    const args = { worker, mode: "steer", body: "补充同一条要求" };
+    const steer = (requestId = "req-codex-steer-1") => dev.teamCall(leadRef, "send", args, requestId);
+    const result = await steer();
+    expect(result).toMatchObject({ ok: false, status: "unknown", uncertain: true });
+    const mailId = result.data.mailId;
+    const outbox = () => store.get("SELECT * FROM cli_agent_outbox WHERE request_id=?", `team-steer:${mailId}`)!;
+    const mail = () => store.get("SELECT * FROM cli_team_mail WHERE id=?", mailId)!;
+    const notices = () => store.all("SELECT * FROM cli_team_mail WHERE recipient='lead' AND type='notice' AND reply_to=?", mailId);
+    const report = () => dev.teamCall(ref, "report", { ...completed, assignmentId }, "req-codex-report-1");
+    const page = (nativeComplete: boolean, text?: string) => ({ ok: true, result: {
+      view: "conversation", more: true, items: [
+        { kind: "user", id: "prompt", turnId: "t", ts: at - 100, text: "原任务", turnInfo: {
+          state: "ended", startedAt: at - 100, endedAt: at + 100, nativeComplete, hasDetails: true, revision: "r1",
+        } },
+        ...(text ? [{ kind: "user", id: "input", turnId: "t", ts: at + 10, text }] : []),
+        { kind: "assistant", id: "echo", turnId: "t", ts: at + 50, text: steers[0] },
+      ],
+    } });
+    const end = () => {
+      dev.send({ type: "cli.turn", ref, turn: 1, endedAt: at + 100, reason: "end" });
+      announce("idle");
+    };
+    return { dev, leadRef, key, ref, worker, cliTeams, store, outbox, mail, notices, report, steer, reads, steers, end, page,
+      workbench: f.app.cliWorkbench,
+      onRead: (handler: typeof read) => { read = handler; } };
+  }
+
+  it.each(["missing", "previous cleanup", "confirmed", "late receipt"] as const)(
+    "reconciles an uncertain Codex team steer before starting the reviewer (%s)", async scenario => {
+      const s = await codexSteerFixture();
+      expect((await s.report()).ok).toBe(true);
+      expect(s.dev.started).toHaveLength(1);
+      expect(s.outbox().status).toBe("uncertain");
+      expect(s.reads).toHaveLength(0);
+      if (scenario === "previous cleanup") {
+        s.store.run("UPDATE cli_team_mail SET status='read',read_at=? WHERE id=?", Date.now(), s.mail().id);
+        s.cliTeams.recover();
+      }
+      s.onRead(() => s.page(false));
+      s.end();
+      await until(() => s.reads.length > 0);
+      expect(s.outbox().status).toBe("uncertain");
+      expect(s.notices()).toHaveLength(0);
+      if (scenario === "late receipt") {
+        s.dev.send({ type: "cli.reply", opId: s.outbox().op_id, ok: true, result: { accepted: true, delivery: "confirmed" } });
+      } else {
+        s.onRead(() => s.page(true, scenario === "confirmed" ? s.steers[0] : undefined));
+      }
+      await until(() => s.dev.started[1] && s.dev.sentTexts.some(t => t.ref === s.dev.started[1].ref), "AGY review started");
+      expect(s.dev.started[1].engine).toBe("agy");
+      const delivered = scenario === "confirmed" || scenario === "late receipt";
+      expect(s.outbox().status).toBe(delivered ? "confirmed" : "withdrawn");
+      expect(s.mail().hold_reason).toBe(delivered ? null : "steer_undelivered");
+      expect(s.mail().delivered_at !== null).toBe(delivered);
+      s.cliTeams.recover();
+      expect(await s.steer()).toMatchObject({ ok: delivered, data: { delivered } });
+      expect(s.notices()).toHaveLength(delivered ? 0 : 1);
+      expect(s.steers).toHaveLength(1);
+      expect(s.dev.sentTexts.filter(t => t.ref === s.ref)).toHaveLength(1);
+    },
+  );
+
+  it("keeps a missing transcript uncertain after a witnessed end but lets review proceed after the grace period", async () => {
+    const s = await codexSteerFixture();
+    expect((await s.report()).ok).toBe(true);
+    s.end();
+    await until(() => s.reads.length > 0);
+    expect(s.outbox().status).toBe("uncertain");
+    (s.cliTeams as unknown as { clock: () => number }).clock = () => Date.now() + 31_000;
+    s.cliTeams.scheduleDeliveryScan();
+    await until(() => s.dev.started.length === 2);
+    expect(s.mail()).toMatchObject({ hold_reason: "steer_unverified", delivered_at: null });
+    expect(s.notices()).toHaveLength(1);
+    expect(await s.steer()).toMatchObject({ status: "unknown", uncertain: true });
+    expect(s.steers).toHaveLength(1);
+  });
+
+  it("matches identical steers independently and never clears a human's uncertain entry or pause", async () => {
+    const s = await codexSteerFixture();
+    const second = await s.steer("req-codex-steer-2");
+    expect(second.status).toBe("unknown");
+    const human = await s.workbench.submit("owner", s.key, {
+      delivery: "steer", text: "另一个要求", clientMessageId: "human", requestId: "team-steer:lookalike",
+    });
+    expect(human.status).toBe("uncertain");
+    s.store.run("UPDATE cli_agent_queue_state SET paused=1, pause_reason='uncertain' WHERE workbench_id=?", s.outbox().workbench_id);
+    s.onRead(() => s.page(true, s.steers[1]));
+    expect((await s.report()).ok).toBe(true);
+    s.end();
+    await until(() => s.outbox().status === "withdrawn");
+    expect(s.notices()).toHaveLength(1);
+    expect(await s.steer("req-codex-steer-2")).toMatchObject({ ok: true, data: { delivered: true } });
+    expect(s.workbench.queueForSessionKey(s.key)).toMatchObject({
+      paused: true, pauseReason: "uncertain", entries: [{ id: human.messageId, status: "uncertain" }],
+    });
+    expect(s.dev.started).toHaveLength(1);
+  });
+
+  it("delivers the next queued supplement after the steer expires without resending the steer", async () => {
+    const s = await codexSteerFixture();
+    const queued = await s.dev.teamCall(s.leadRef, "send", { worker: s.worker, mode: "queue", body: "请核对结果" });
+    expect(queued.ok).toBe(true);
+    s.onRead(() => s.page(true));
+    s.end();
+    await until(() => s.store.get("SELECT status FROM cli_team_mail WHERE id=?", queued.data.mailId)?.status === "delivered");
+    expect(s.outbox().status).toBe("withdrawn");
+    expect(s.dev.sentTexts.filter(t => t.ref === s.ref && t.text.includes("请核对结果"))).toHaveLength(1);
+    expect(s.steers).toHaveLength(1);
+  });
+
+  it("does not lose queued supplements on report, and a worker pull counts as delivery", async () => {
+    const s = await codexSteerFixture();
+    for (const body of ["可以验证", "请补结果"]) {
+      expect((await s.dev.teamCall(s.leadRef, "send", { worker: s.worker, mode: "queue", body })).ok).toBe(true);
+    }
+    expect(await s.report()).toMatchObject({ ok: false, data: { retryable: true } });
+    const inbox = await s.dev.teamCall(s.ref, "inbox");
+    expect(inbox.data.messages.map((m: { body: string }) => m.body)).toEqual(["补充同一条要求", "可以验证", "请补结果"]);
+    expect((await s.report()).ok).toBe(true);
+    s.end();
+    await until(() => s.dev.started.length === 2);
+    expect(s.outbox().status).toBe("confirmed");
+    expect(s.notices()).toHaveLength(0);
+    expect(s.steers).toHaveLength(1);
+  });
+
   it("resets the stall clock offline and escalates an online stopped reviewer without blocking dependents", async () => {
     const { f, dev, leadRef } = await launchFixture();
     const { cliTeams, store } = f.app;

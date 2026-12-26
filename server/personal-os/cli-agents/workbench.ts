@@ -3358,6 +3358,30 @@ export class CliAgentWorkbench {
     return changed;
   }
 
+  /** Only the scheduler's turn-bound steer can expire. Keep the device op as
+   * an anti-replay record and commit the mail outcome with the queue change. */
+  settleTeamSteer(key: string, input: WorkbenchEntryInput, outcome: "confirmed" | "undelivered" | "unverified", settleMail: () => void): boolean {
+    const row = this.entryRow(input.entryId);
+    if (row.session_key !== key || row.delivery !== "steer" || !this.isStrictTeamSteer(row)) return false;
+    const workbenchId = String(row.workbench_id);
+    const error = outcome === "confirmed" ? null : outcome === "undelivered" ? "turn_changed" : "unknown";
+    const changed = this.store.transaction(() => {
+      const result = this.store.run(
+        `UPDATE cli_agent_outbox SET status=?,error_code=?,version=version+1,updated_at=?
+         WHERE id=? AND status='uncertain' AND version=?`,
+        error ? "withdrawn" : "confirmed", error, now(), input.entryId, input.expectedVersion,
+      );
+      if (!Number(result.changes)) return false;
+      settleMail();
+      if (this.queueState(workbenchId).pauseReason === "uncertain") this.clearResolvedPause(workbenchId);
+      return true;
+    });
+    if (!changed) return false;
+    this.pushQueue(workbenchId);
+    if (!this.queueState(workbenchId).paused) this.pump(workbenchId);
+    return true;
+  }
+
   /** Clears a queue pause caused by a resolved team-mail entry when no uncertain/failed entries remain. */
   clearTeamPause(key: string, reason: "uncertain" | "failed"): boolean {
     const row = this.store.get("SELECT id FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", key);
