@@ -368,6 +368,26 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
             panic!("ticket")
         };
         tx.commit().await.expect("fetch saved");
+        let stop = CancellationToken::new();
+        stop.cancel();
+        (JOBS[2].run)(jobs::Run {
+            state: state.clone(),
+            context: context(db.wid, Principal::Job(WAKE.into())).await,
+            fence: f.clone(),
+            stop,
+            phase: jobs::Phase::Tick,
+        })
+        .await
+        .expect("stopping");
+        let ready: bool = sqlx::query_scalar(
+            "SELECT state='ready' AND attempts=0 FROM app.outbox WHERE wid=$1 AND payload_ref=$2",
+        )
+        .bind(db.wid)
+        .bind(&fetch_ticket)
+        .fetch_one(&db.admin)
+        .await
+        .expect("not claimed");
+        assert!(ready);
         let run = jobs::Run {
             state: state.clone(),
             context: context(db.wid, Principal::Job(WAKE.into())).await,

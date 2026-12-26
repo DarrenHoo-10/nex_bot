@@ -526,6 +526,27 @@ async fn stop_during_request(db: Database, mode: StopDuringRequest) {
 
     assert_eq!(JOBS[1].name, WORK);
     assert!(matches!(JOBS[1].stop,jobs::Stop::Drain(t) if t==DRAIN_TIMEOUT));
+    let stop = CancellationToken::new();
+    stop.cancel();
+    (JOBS[1].run)(jobs::Run {
+        state: state.clone(),
+        context: worker.clone(),
+        fence: f.clone(),
+        stop,
+        phase: jobs::Phase::Tick,
+    })
+    .await
+    .expect("already stopping");
+    let ready: bool = sqlx::query_scalar(
+        "SELECT state='ready' AND attempts=0 FROM app.outbox WHERE wid=$1 AND payload_ref=$2",
+    )
+    .bind(db.wid)
+    .bind(&ticket)
+    .fetch_one(&db.admin)
+    .await
+    .expect("unchanged");
+    assert!(ready);
+    assert_eq!(exchange.calls.load(Ordering::SeqCst), 0);
     let mut workers = jobs::start(&state, &worker, &JOBS[1..]).expect("supervise");
     timeout(Duration::from_secs(5), exchange.sent.notified())
         .await

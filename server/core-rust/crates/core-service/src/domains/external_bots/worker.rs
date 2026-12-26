@@ -35,6 +35,9 @@ pub const JOBS: &[jobs::Job] = &[
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 // relay_group_wake enters D13 after claiming outbox rows.
                 tx.lock_workflow().await?;
+                if run.stop.is_cancelled() {
+                    return Ok(None);
+                }
                 let due = tx.claim_due("groups.external", 8).await?;
                 let full = due.len() == 8;
                 if !due.is_empty() {
@@ -59,6 +62,9 @@ pub const JOBS: &[jobs::Job] = &[
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 tx.lock_workflow().await?;
                 tx.recover_effects().await?;
+                if run.stop.is_cancelled() {
+                    return Ok(None);
+                }
                 let due = tx.claim_due(WAKE, 4).await?;
                 let full = due.len() == 4;
                 tx.commit().await?;
@@ -78,6 +84,9 @@ pub const JOBS: &[jobs::Job] = &[
     },
 ];
 async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
+    if run.stop.is_cancelled() {
+        return Ok(());
+    }
     let store = run.state.store()?;
     let port = run.state.service::<External>()?;
     let key = run.state.service::<VaultKey>()?;
@@ -86,6 +95,9 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     let dispatch = tx.external_dispatch(&svc, &a).await?;
     tx.commit().await?;
     let Some(job) = dispatch else { return Ok(()) };
+    if run.stop.is_cancelled() {
+        return Ok(());
+    }
     if job.kind == "fetch" {
         return fetch(run, &a, &job, &port, &svc).await;
     }
@@ -108,6 +120,9 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     }
     .await;
     let mut tx = store.write(&run.context, &run.fence).await?;
+    if run.stop.is_cancelled() {
+        return Ok(());
+    }
     if !tx.sending_external(&svc, &a, &job).await? {
         return tx.commit().await.map(|_| ());
     }
@@ -117,6 +132,9 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     };
     tx.commit().await?;
     store.validate(&run.context, &run.fence).await?;
+    if run.stop.is_cancelled() {
+        return return_unsent(run, &a).await;
+    }
     let post = net::Transmission::default();
     let status = timeout(
         Duration::from_secs(10),
@@ -141,6 +159,15 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
         .await
 }
 
+// The sending transition committed, but no transport has been called.
+// Only a proven unsent attempt is eligible for a later dispatch.
+async fn return_unsent(run: &jobs::Run, a: &Attempt) -> Result<()> {
+    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+    tx.defer_unsent_external(a).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn fetch(
     run: &jobs::Run,
     a: &Attempt,
@@ -160,6 +187,13 @@ async fn fetch(
         let max = v["maxChars"].as_u64().unwrap_or(30000) as usize;
         let mut hops = 0;
         loop {
+            if run.stop.is_cancelled() {
+                return if started {
+                    Err(CoreError::UnknownEffect)
+                } else {
+                    Ok(None)
+                };
+            }
             let addresses =
                 tokio::time::timeout_at(deadline, net::destinations(&*port.transport, &url))
                     .await
@@ -175,6 +209,9 @@ async fn fetch(
                 tx.lock_workflow().await?;
                 if !tx.external_fetch_live(job).await? {
                     return Err(CoreError::Forbidden);
+                }
+                if run.stop.is_cancelled() {
+                    return Ok(None);
                 }
                 if !tx.sending_external(svc, a, job).await? {
                     tx.commit().await?;
@@ -195,6 +232,13 @@ async fn fetch(
             }
             if Instant::now() >= deadline {
                 return Err(error(400, "请求超时"));
+            }
+            if run.stop.is_cancelled() {
+                if hops > 0 {
+                    return Err(CoreError::UnknownEffect);
+                }
+                return_unsent(run, a).await?;
+                return Ok(None);
             }
             let transmission = net::Transmission::default();
             let request = net::Fetch {

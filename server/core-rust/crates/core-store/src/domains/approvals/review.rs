@@ -415,6 +415,23 @@ impl PgWrite {
         self.notify_on_commit("approvals.decided");
         Ok(())
     }
+    /// Shutdown arrived during the sending commit. The model has not been called.
+    pub async fn cancel_unsent_review(&mut self, attempt: &Attempt) -> Result<()> {
+        if attempt.kind != REVIEW {
+            return Err(CoreError::Forbidden);
+        }
+        self.lock_workflow().await?;
+        self.finish(attempt, Outcome::Failed).await?;
+        sqlx::query(
+            "DELETE FROM app.auto_approval_usage WHERE wid=$1 AND id=$2 AND status='running'",
+        )
+        .bind(self.context().wid())
+        .bind(&attempt.payload_ref)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.release_review(&attempt.payload_ref).await
+    }
     /// Release a failed preparation only while we still own this unsent claim.
     pub async fn abandon_review_claim(&mut self, attempt: &Attempt, retry: bool) -> Result<()> {
         if attempt.kind != REVIEW {
