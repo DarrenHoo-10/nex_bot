@@ -86,6 +86,16 @@ impl Runtime<PgWrite> for Adapter {
     fn start<'a>(&'a self, tx: &'a mut PgWrite, w: Work<'a>) -> Pending<'a, Admission> {
         Box::pin(async move {
             let wid = tx.context().wid();
+            if w.name == "busy" {
+                sqlx::query(
+                    "INSERT INTO app.routine_tool_receipts VALUES($1,'rolled-back','x','{}',1)",
+                )
+                .bind(wid)
+                .execute(tx.connection())
+                .await
+                .map_err(db_error)?;
+                return Err(CoreError::Busy);
+            }
             if w.name == "fail" {
                 return Ok(Admission::Failed);
             }
@@ -343,4 +353,78 @@ async fn retry_failures_report_and_broken_dispatch_is_isolated() {
         tx.commit().await.expect("done");
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn daily_reschedule_only_counts_executed_slots() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        for (status, attempt, expected) in [
+            ("pending", 0_i64, 1),
+            ("skipped", 0, 1),
+            ("succeeded", 1, 0),
+            ("cancelled", 1, 0),
+        ] {
+            let mut tx = store.write(&ctx, &f).await.expect("write");
+            tx.lock_workflow().await.expect("workflow");
+            let mut data = json!({"id":"plan","botId":"b","name":"check","prompt":"x","scheduleKind":"daily","localTime":"09:00","timeZone":"Asia/Shanghai"});
+            tx.configure_routine(&Adapter, &data, "UTC")
+                .await
+                .expect("plan");
+            // Seed the earlier slot relative to the new wall minute so the test
+            // does not depend on the current time of day.
+            let due = next_daily(
+                "09:10",
+                "Asia/Shanghai",
+                tx.routines_lock().await.expect("clock"),
+            )
+            .expect("daily");
+            sqlx::query("INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
+                VALUES($1,'previous','plan',1,$2,$3,1,'check','x','report','schedule',$4,5)")
+                .bind(db.wid).bind(due-600000).bind(status).bind(attempt).execute(tx.connection()).await.expect("previous");
+            data["localTime"] = json!("09:10");
+            data["version"] = json!(1);
+            tx.configure_routine(&Adapter, &data, "UTC")
+                .await
+                .expect("reschedule");
+            tx.routine_tick_at(&Adapter, due + 1).await.expect("tick");
+            let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.routine_occurrences WHERE wid=$1 AND status='running' AND scheduled_at=$2")
+                .bind(db.wid).bind(due).fetch_one(tx.connection()).await.expect("count");
+            assert_eq!(count, expected, "{status}");
+        }
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn busy_dispatch_rolls_back_only_that_item_and_backs_off_after_commit() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+            SELECT app.current_wid(),id,id,CASE WHEN id='b' THEN 'busy' ELSE 'ok' END,'x','interval',60000,'UTC',1,10,1,1,'monitor' FROM app.bots WHERE id IN ('b','c');").await;
+        for _ in 0..3 {
+            let mut tx = store.write(&ctx, &f).await.expect("write");
+            tx.routines_lock().await.expect("lock");
+            tx.routine_tick_at(&Adapter, 11).await.expect("tick");
+            assert!(matches!(
+                tx.commit_workflow_batch().await,
+                Err(CoreError::Busy)
+            ));
+        }
+        let mut tx = store.read(&ctx).await.expect("snapshot");
+        let states:Vec<(String,i64)>=sqlx::query_as("SELECT o.status,r.enabled FROM app.routine_occurrences o JOIN app.agent_routines r ON (r.wid,r.id)=(o.wid,o.routine_id) ORDER BY r.id")
+            .fetch_all(tx.connection()).await.expect("states");
+        assert_eq!(states, vec![("pending".into(), 1), ("running".into(), 1)]);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.routine_tool_receipts")
+            .fetch_one(tx.connection())
+            .await
+            .expect("rollback");
+        assert_eq!(count, 0);
+    }
+    isolated(scenario).await
 }

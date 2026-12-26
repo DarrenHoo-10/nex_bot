@@ -261,6 +261,7 @@ impl PgWrite {
             .bind(wid).bind(recover).bind(running_after).fetch_all(self.connection()).await.map_err(db_error)?;
         more |= tasks.len() == 24;
         let next_running = tasks.get(23).map(|t| t.2);
+        let mut retry_recovery = false;
         for (task, ended, _) in tasks {
             self.begin_workflow_item().await?;
             let outcome = async {
@@ -272,7 +273,10 @@ impl PgWrite {
                 Ok(())
             }
             .await;
-            if self.finish_workflow_item(outcome).await?.is_none() {
+            let item = self.finish_workflow_item(outcome).await?;
+            retry_recovery |=
+                !ended && matches!(item, crate::domains::routines::WorkflowItem::Deferred);
+            if item.failed() {
                 sqlx::query("UPDATE app.group_deliveries SET detail='任务结算待重试' WHERE wid=$1 AND task_id=$2 AND detail IS DISTINCT FROM '任务结算待重试'").bind(wid).bind(task).execute(self.connection()).await.map_err(db_error)?;
             }
         }
@@ -309,21 +313,25 @@ impl PgWrite {
         for d in queue {
             self.begin_workflow_item().await?;
             let outcome = self.start_group_delivery(svc, &d, now).await;
-            if self.finish_workflow_item(outcome).await?.is_none() {
+            if self.finish_workflow_item(outcome).await?.failed() {
                 sqlx::query("UPDATE app.group_deliveries SET status='failed',detail='投递失败' WHERE wid=$1 AND id=$2 AND status='queued'")
                  .bind(wid).bind(get(&d,"id")?).execute(self.connection()).await.map_err(db_error)?;
             }
         }
-        if next_cleanup.is_some() || next_running.is_some() || next_queued.is_some() {
+        if retry_recovery
+            || next_cleanup.is_some()
+            || next_running.is_some()
+            || next_queued.is_some()
+        {
             sqlx::query(
                 "INSERT INTO app.group_drain VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid) DO UPDATE SET
                 cleanup_after=$2,running_after=$3,queued_after=$4,recovering=$5",
             )
             .bind(wid)
             .bind(next_cleanup)
-            .bind(next_running)
+            .bind(if retry_recovery { None } else { next_running })
             .bind(next_queued)
-            .bind(recover && next_running.is_some())
+            .bind(retry_recovery || recover && next_running.is_some())
             .execute(self.connection())
             .await
             .map_err(db_error)?;

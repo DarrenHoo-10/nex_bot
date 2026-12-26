@@ -122,6 +122,9 @@ impl Runtime<PgWrite> for Adapter {
     fn start<'a>(&'a self, tx: &'a mut PgWrite, work: Delivery<'a>) -> Pending<'a, Admission> {
         Box::pin(async move {
             assert!(!work.content.is_empty());
+            if work.message["content"] == "busy item" {
+                return Err(CoreError::Busy);
+            }
             if work.message["content"] == "bad item" {
                 sqlx::query("SELECT 1/0")
                     .execute(tx.connection())

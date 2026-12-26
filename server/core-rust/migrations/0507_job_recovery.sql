@@ -17,8 +17,6 @@ CREATE TABLE app.job_pending (
 CREATE INDEX job_pending_due ON app.job_pending(wid,due_at,task_id);
 SELECT control.protect('app.job_pending'),control.guard('app.job_pending');
 SELECT control.protect('app.job_scan'),control.guard('app.job_scan');
-CREATE TRIGGER job_pending_state AFTER INSERT OR UPDATE OR DELETE ON app.job_pending FOR EACH ROW EXECUTE FUNCTION app.state_event();
-CREATE TRIGGER job_scan_state AFTER INSERT OR UPDATE OR DELETE ON app.job_scan FOR EACH ROW EXECUTE FUNCTION app.state_event();
 
 -- A crash between terminal state and reporting leaves a durable work item.
 -- During import, parent/child load order is unspecified. The bounded bootstrap
@@ -37,4 +35,3 @@ CREATE TABLE app.job_issues(
     PRIMARY KEY(wid,kind,object_id)
 );
 SELECT control.protect('app.job_issues'),control.guard('app.job_issues');
-CREATE TRIGGER job_issue_state AFTER INSERT OR UPDATE OR DELETE ON app.job_issues FOR EACH ROW EXECUTE FUNCTION app.state_event();

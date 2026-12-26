@@ -17,7 +17,7 @@ pub const JOBS: &[jobs::Job] = &[
                 } else {
                     tx.next_connector_tick().await?
                 };
-                tx.commit().await?;
+                tx.commit_workflow_batch().await?;
                 Ok(Some(Instant::now() + Duration::from_millis(delay)))
             })
         },

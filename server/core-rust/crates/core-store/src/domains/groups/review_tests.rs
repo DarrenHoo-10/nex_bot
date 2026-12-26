@@ -331,3 +331,41 @@ async fn external_summary_matches_preview_and_respects_previous_round_upper_boun
     }
     isolated(scenario).await;
 }
+#[tokio::test]
+async fn busy_delivery_stays_queued_while_sibling_commits() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).expect("key");
+        let svc = Services {
+            key: &key,
+            port: &p,
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("lock");
+        sqlx::query("INSERT INTO app.group_projection_cleanup(wid,runtime_id) SELECT $1,'cleanup:'||n FROM generate_series(1,25)n").bind(db.wid).execute(tx.connection()).await.expect("cleanup");
+        for (bot, content) in [("b", "busy item"), ("c", "ok")] {
+            tx.group_command(
+                &svc,
+                "send",
+                &json!({"groupId":"one","clientId":bot,"content":content,"mentions":[bot]}),
+            )
+            .await
+            .expect("message");
+        }
+        assert!(tx.drain_groups(&svc, false).await.expect("full cleanup"));
+        let statuses: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM app.group_deliveries WHERE wid=$1 ORDER BY legacy_seq",
+        )
+        .bind(db.wid)
+        .fetch_all(tx.connection())
+        .await
+        .expect("rows");
+        assert_eq!(statuses, ["queued", "running"]);
+        assert!(matches!(
+            tx.commit_workflow_batch().await,
+            Err(CoreError::Busy)
+        ));
+    }
+    isolated(scenario).await;
+}

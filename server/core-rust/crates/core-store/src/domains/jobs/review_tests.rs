@@ -340,3 +340,63 @@ async fn failed_merge_and_resource_wake_are_isolated() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn forgotten_old_report_does_not_hide_or_complete_the_current_round() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[9; 32], None).expect("key");
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        let split=tx.split_jobs(&p,"b","origin","s",&json!({"title":"split","parts":[{"title":"live-part","note":"one"},{"title":"second","note":"two"}]})).await.expect("split");
+        let first = &split["parts"][0];
+        let old = get(first, "taskId").expect("task");
+        let other = get(&split["parts"][1], "taskId").expect("other");
+        tx.record_job_report(
+            get(first, "id").expect("id"),
+            old,
+            &json!({"state":"ready","summary":"private-canary"}),
+            false,
+            5,
+        )
+        .await
+        .expect("old report");
+        sqlx::query(
+            "UPDATE app.tasks SET status='succeeded',ended_at=10 WHERE wid=$1 AND id<>'origin'",
+        )
+        .bind(db.wid)
+        .execute(tx.connection())
+        .await
+        .expect("ended");
+        sqlx::query("INSERT INTO app.memory_forgotten_tasks VALUES($1,$2)")
+            .bind(db.wid)
+            .bind(old)
+            .execute(tx.connection())
+            .await
+            .expect("forget");
+        sqlx::query("INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+            SELECT $1,'t:next','b','local-owner',conversation_id,'running',11,100 FROM app.tasks WHERE wid=$1 AND id=$2")
+            .bind(db.wid).bind(old).execute(tx.connection()).await.expect("new round");
+        tx.settle_job(&p, &key, other).await.expect("sibling");
+        let page = tx
+            .job_page(&p, "b", &json!({"scope":"all"}), None)
+            .await
+            .expect("page")
+            .to_string();
+        assert!(page.contains("live-part") && !page.contains("private-canary"));
+        sqlx::query("UPDATE app.tasks SET status='succeeded',ended_at=12,result_summary='real-second-result' WHERE wid=$1 AND id='t:next'")
+            .bind(db.wid).execute(tx.connection()).await.expect("ended");
+        tx.merge_jobs(&p, 13).await.expect("wait");
+        assert_eq!(p.merges.load(Ordering::Relaxed), 0);
+        tx.settle_job(&p, &key, "t:next").await.expect("settle");
+        tx.merge_jobs(&p, 14).await.expect("merge");
+        assert_eq!(p.merges.load(Ordering::Relaxed), 1);
+        let prompt = p.prompt.lock().expect("merge").clone();
+        assert!(
+            prompt.contains("real-second-result")
+                && !prompt.contains("已遗忘")
+                && !prompt.contains("private-canary")
+        );
+    }
+    isolated(scenario).await
+}

@@ -254,8 +254,7 @@ impl PgWrite {
                     .bind(wid).bind(&id).execute(self.connection()).await.map_err(db_error)?;
                 self.queue_connector(svc,Intent::oauth("device_poll","github",&id,&device),now).await
             }.await;
-            let busy = matches!(result, Err(CoreError::Busy));
-            if self.finish_workflow_item(result).await?.is_none() && !busy {
+            if self.finish_workflow_item(result).await?.failed() {
                 self.oauth_error(&id, STALE).await?;
             }
         }

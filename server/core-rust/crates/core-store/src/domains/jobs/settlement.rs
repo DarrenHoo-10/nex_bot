@@ -187,7 +187,7 @@ impl PgWrite {
             let id = get(&row, "id")?;
             self.begin_workflow_item().await?;
             let result = self.merge_one(port, now, &row, id).await;
-            if self.finish_workflow_item(result).await?.is_none() {
+            if self.finish_workflow_item(result).await?.failed() {
                 self.record_job_issue("merge", id, now).await?;
             }
         }
@@ -314,7 +314,7 @@ impl PgWrite {
                 }
                 Ok(())
             }.await;
-            if self.finish_workflow_item(result).await?.is_none() {
+            if self.finish_workflow_item(result).await?.failed() {
                 self.record_job_issue("wake", &id, now).await?;
             }
         }

@@ -32,7 +32,7 @@ impl PgWrite {
     ) -> Result<bool> {
         let previous:Vec<i64>=sqlx::query_scalar("SELECT scheduled_at FROM app.routine_occurrences
             WHERE wid=$1 AND routine_id=$2 AND trigger_source='schedule' AND scheduled_at BETWEEN $3 AND $4
-            AND ($5::text IS NULL OR (id<>$5 AND (attempt>0 OR status IN ('succeeded','running','failed','retrying'))))")
+            AND (attempt>0 OR status IN ('succeeded','running','failed','retrying')) AND ($5::text IS NULL OR id<>$5)")
             .bind(self.context().wid()).bind(plan).bind(due-2*DAY).bind(due+2*DAY).bind(admitting)
             .fetch_all(self.connection()).await.map_err(db_error)?;
         for at in previous {
@@ -189,7 +189,7 @@ impl PgWrite {
         for plan in plans {
             self.begin_workflow_item().await?;
             let result = self.advance(&plan, now).await;
-            if self.finish_workflow_item(result).await?.is_none() {
+            if self.finish_workflow_item(result).await?.failed() {
                 sqlx::query("UPDATE app.agent_routines SET enabled=0 WHERE wid=$1 AND id=$2")
                     .bind(wid)
                     .bind(s(&plan, "id")?)
@@ -283,8 +283,8 @@ impl PgWrite {
                 Ok(true)
             }.await;
             match self.finish_workflow_item(result).await? {
-                Some(true) => {}
-                Some(false) => {
+                WorkflowItem::Done(true) | WorkflowItem::Deferred => {}
+                WorkflowItem::Done(false) => {
                     sqlx::query(
                         "UPDATE app.routine_occurrences SET retry_at=$3 WHERE wid=$1 AND id=$2",
                     )
@@ -295,7 +295,7 @@ impl PgWrite {
                     .await
                     .map_err(db_error)?;
                 }
-                None => {
+                WorkflowItem::Failed => {
                     self.begin_workflow_item().await?;
                     let result=async{
                         sqlx::query("UPDATE app.routine_occurrences SET status='failed',reason='无法派发任务',retry_at=NULL,finished_at=$3 WHERE wid=$1 AND id=$2")

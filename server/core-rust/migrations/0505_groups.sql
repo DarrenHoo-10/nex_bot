@@ -166,7 +166,9 @@ CREATE TABLE app.group_drain (
 DO $$
 DECLARE t regclass;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['app.group_drain','app.group_defaults','app.native_groups','app.group_members','app.group_roots','app.group_messages','app.group_deliveries','app.group_handoffs','app.group_files','app.group_task_origins','app.group_receipts','app.group_projection_cleanup','app.group_conversations','app.group_dispatch_waits','app.group_cli_sessions']::regclass[] LOOP
+  PERFORM control.protect('app.group_drain');
+  PERFORM control.guard('app.group_drain');
+  FOREACH t IN ARRAY ARRAY['app.group_defaults','app.native_groups','app.group_members','app.group_roots','app.group_messages','app.group_deliveries','app.group_handoffs','app.group_files','app.group_task_origins','app.group_receipts','app.group_projection_cleanup','app.group_conversations','app.group_dispatch_waits','app.group_cli_sessions']::regclass[] LOOP
     PERFORM control.protect(t);
     PERFORM control.guard(t);
     EXECUTE format('CREATE TRIGGER groups_state AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION app.state_event()',t);

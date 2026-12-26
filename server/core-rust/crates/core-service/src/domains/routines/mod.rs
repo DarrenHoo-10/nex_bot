@@ -80,7 +80,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             let svc = run.state.service::<Services>()?;
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
             let delay = tx.tick_routines(&*svc.runtime).await?;
-            tx.commit().await?;
+            tx.commit_workflow_batch().await?;
             Ok(Some(
                 tokio::time::Instant::now() + Duration::from_millis(delay),
             ))

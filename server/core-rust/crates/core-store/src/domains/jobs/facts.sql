@@ -3,13 +3,14 @@ WITH facts AS (
    r.id report_id,r.task_id reported_task,r.state,r.summary,r.question,r.waiting_for,r.automatic,r.message_id,r.created_at reported,r.detail,
    d.status todo_status,d.version todo_version,d.task_id todo_task,
    a.archived_at,a.restored_at,a.batch_id,a.source archive_source,coalesce(a.version,0) version,
-   EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=j.wid AND f.task_id IN (t.id,r.task_id)) hidden,
+   EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=j.wid AND f.task_id=t.id) hidden,
    s.merged_at split_merged,s.stopped_at split_stopped,
    greatest(j.created_at,j.progress_at,t.created_at,t.ended_at,r.created_at,j.stopped_at) activity
  FROM app.agent_jobs j JOIN app.bots b ON b.wid=j.wid AND b.id=j.bot_id
  LEFT JOIN LATERAL (SELECT * FROM app.tasks k WHERE k.wid=j.wid AND k.conversation_id=j.conversation_id
     ORDER BY k.created_at DESC,k.legacy_seq DESC LIMIT 1) t ON true
  LEFT JOIN LATERAL (SELECT * FROM app.agent_job_reports u WHERE u.wid=j.wid AND u.job_id=j.id
+    AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=u.wid AND f.task_id=u.task_id)
     ORDER BY u.created_at DESC,u.legacy_seq DESC LIMIT 1) r ON true
  LEFT JOIN app.todos d ON d.wid=j.wid AND d.id=j.todo_id AND d.deleted_at IS NULL
  LEFT JOIN app.job_splits s ON s.wid=j.wid AND s.id=j.split_id

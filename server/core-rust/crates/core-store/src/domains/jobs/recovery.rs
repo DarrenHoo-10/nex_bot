@@ -81,7 +81,7 @@ impl PgWrite {
                 sqlx::query("DELETE FROM app.job_pending WHERE wid=$1 AND task_id=$2").bind(wid).bind(&task).execute(self.connection()).await.map_err(db_error)?;
                 Ok(())
             }.await;
-            if self.finish_workflow_item(outcome).await?.is_none() {
+            if self.finish_workflow_item(outcome).await?.failed() {
                 sqlx::query("UPDATE app.job_pending SET reason='作业结算失败',due_at=$3 WHERE wid=$1 AND task_id=$2").bind(wid).bind(&task).bind(now+60000).execute(self.connection()).await.map_err(db_error)?;
             }
         }

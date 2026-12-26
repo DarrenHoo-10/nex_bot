@@ -146,7 +146,7 @@ impl PgWrite {
                         None,
                     )
                     .await;
-                if self.finish_workflow_item(outcome).await?.is_none() {
+                if self.finish_workflow_item(outcome).await?.failed() {
                     self.record_job_issue("archive", &bot, now).await?;
                 }
             }

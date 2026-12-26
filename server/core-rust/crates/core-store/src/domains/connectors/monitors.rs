@@ -367,8 +367,7 @@ impl PgWrite {
             let mid = get(&m, "id")?;
             self.begin_workflow_item().await?;
             let result = self.schedule_monitor_scan(svc, &m, now).await;
-            let busy = matches!(result, Err(CoreError::Busy));
-            if self.finish_workflow_item(result).await?.is_none() && !busy {
+            if self.finish_workflow_item(result).await?.failed() {
                 sqlx::query("UPDATE app.personal_connector_monitors SET last_error='轮询失败',last_run_at=$3 WHERE wid=$1 AND id=$2")
                     .bind(wid).bind(mid).bind(now).execute(self.connection()).await.map_err(db_error)?;
             }

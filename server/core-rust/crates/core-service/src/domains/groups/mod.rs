@@ -112,7 +112,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             let more = tx
                 .drain_groups(&svc, matches!(run.phase, jobs::Phase::Recover))
                 .await?;
-            tx.commit().await?;
+            tx.commit_workflow_batch().await?;
             Ok(Some(
                 tokio::time::Instant::now()
                     + if more {
