@@ -356,7 +356,7 @@ async fn execute(
                 .await?
                 .device_memory_list(&filters, string(&v, "status").trim(), limit(&v, 30, 200))
                 .await?;
-            return Ok(wire::list(rows, total, filters.project));
+            return Ok(wire::list(&config.zone, rows, total, filters.project));
         }
         "recall" => {
             let q = string(&v, "query").trim();
@@ -371,7 +371,13 @@ async fn execute(
                 return agent::find(store, ctx, &config, &scope, &v).await;
             }
             let result = lookup(store, ctx, None, &config, "items/recall", &v).await?;
-            return Ok(wire::recall(result, q, filters.project, filters.all));
+            return Ok(wire::recall(
+                &config.zone,
+                result,
+                q,
+                filters.project,
+                filters.all,
+            ));
         }
         "status" => {
             let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;

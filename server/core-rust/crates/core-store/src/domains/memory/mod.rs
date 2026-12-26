@@ -117,7 +117,6 @@ mod editor;
 mod read;
 mod review;
 mod stats;
-pub use stats::LocalDay;
 mod topics;
 
 mod privacy;

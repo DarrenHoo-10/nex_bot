@@ -46,7 +46,7 @@ pub(super) async fn open(
                 json!({"item":item,"projectKey":item["projectKey"]}),
             ));
         }
-        let date = wire::timestamp(item["at"].as_i64().unwrap_or_default(), false);
+        let date = wire::timestamp(&config.zone, item["at"].as_i64().unwrap_or_default(), false);
         let text = clip(string(&item, "content"), 6000);
         item["content"] = json!(text);
         item["date"] = json!(date);
@@ -98,7 +98,7 @@ pub(super) async fn open(
             .collect()
     };
     let at = row.extra["concludedAt"].as_i64().unwrap_or(row.updated);
-    let date = wire::timestamp(at, false);
+    let date = wire::timestamp(&config.zone, at, false);
     if row.pool == Pool::Memory {
         let bot = string(&row.extra, "botName");
         let mut lines = vec![
@@ -142,7 +142,7 @@ pub(super) async fn open(
     lines.extend(turns.iter().map(|t| {
         format!(
             "{} {}",
-            wire::timestamp(t["at"].as_i64().unwrap_or_default(), false),
+            wire::timestamp(&config.zone, t["at"].as_i64().unwrap_or_default(), false),
             string(t, "ref")
         )
     }));
@@ -328,7 +328,7 @@ pub(super) async fn find(
         let address=address(&r);
         let text=clip(conclusion(&r),200);
         let at=r.extra["concludedAt"].as_i64().unwrap_or(r.updated);
-        let date=wire::timestamp(at,false);
+        let date=wire::timestamp(&config.zone, at,false);
         let (source,scope,label,kind)=match r.pool{
             Pool::Note=>("memory",string(&r.extra,"scope"),"笔记".to_owned(),string(&r.extra,"kind")),
             Pool::Memory=>("assistant","bot",format!("{}的记忆",string(&r.extra,"botName")),string(&r.extra,"kind")),

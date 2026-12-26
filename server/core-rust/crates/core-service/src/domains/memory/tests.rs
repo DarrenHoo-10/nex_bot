@@ -133,7 +133,7 @@ fn config(journal: PathBuf) -> Config {
     Config {
         cipher: WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap(),
         journal_state: Default::default(),
-        local_day: Arc::new(|_| Err(CoreError::MissingService)),
+        zone: Arc::new(core_domain::zone::Zone::parse("Asia/Shanghai").unwrap()),
         allow_local: true,
         journal,
         ports: Arc::new(Finance),
@@ -419,14 +419,28 @@ impl cli::LiveSessions for AllowCard {
 }
 
 #[test]
+fn wire_uses_workspace_day_and_summer_time() {
+    let zone = core_domain::zone::Zone::parse("America/New_York").unwrap();
+    assert_eq!(wire::timestamp(&zone, 60_000, false), "1969-12-31");
+    assert_eq!(wire::timestamp(&zone, 0, true), "");
+    let at = zone.at("2026-03-08".parse().unwrap(), "01:59").unwrap();
+    assert_eq!(wire::timestamp(&zone, at, true), "2026-03-08 01:59");
+    assert_eq!(
+        wire::timestamp(&zone, at + 60_000, true),
+        "2026-03-08 03:00"
+    );
+}
+
+#[test]
 fn cli_response_samples_match_legacy_memory_kb() {
-    let empty = wire::list(vec![], 0, None);
+    let zone = core_domain::zone::Zone::parse("Asia/Shanghai").unwrap();
+    let empty = wire::list(&zone, vec![], 0, None);
     assert_eq!(
         empty,
         json!({"ok":true,"text":"暂无匹配的记忆。","data":{"items":[],"total":0,"truncated":false,"projectKey":null}})
     );
     let example = json!({"id":"abc","version":1,"kind":"fact","projectKey":"repo","title":"周报","content":"进展   清单","updatedAt":60000});
-    let one = wire::list(vec![example.clone()], 2, Some("repo"));
+    let one = wire::list(&zone, vec![example.clone()], 2, Some("repo"));
     assert_eq!(
         one["text"],
         "abc  v1  [fact]  repo  周报 (1970-01-01 08:01)\n... 共 2 条，已截断显示前 1 条"
@@ -461,7 +475,7 @@ fn cli_response_samples_match_legacy_memory_kb() {
         "活跃记忆: 1 条（历史取代 0 条）\n向量覆盖: 未启用 Embedding（活跃 1 条）\nEmbedding: 未启用 · Rerank: 未启用"
     );
     assert_eq!(
-        wire::recall(json!({"hits":[]}), "问题", Some("repo"), false)["text"],
+        wire::recall(&zone, json!({"hits":[]}), "问题", Some("repo"), false)["text"],
         "未召回与「问题」相关的记忆（项目 repo）。"
     );
 }

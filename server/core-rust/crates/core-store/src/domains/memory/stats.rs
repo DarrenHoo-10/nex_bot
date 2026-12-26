@@ -1,15 +1,33 @@
 use super::*;
 
-/// Supplied by the workspace composition root using the common zone module.
-/// For a millisecond timestamp return the local ISO date and its first
-/// instant. Never subtract 24 hours across a DST transition.
-pub type LocalDay = dyn Fn(i64) -> Result<(String, i64)> + Send + Sync;
+use core_domain::zone::Zone;
 
-fn boundaries(mut at: i64, days: i64, day: &LocalDay) -> Result<(Vec<String>, Vec<i64>)> {
+// The offset at midnight can be missing or ambiguous. Check the
+// conversion and find the first instant with this local date if needed.
+fn local_day(zone: &Zone, at: i64) -> Result<(String, i64)> {
+    let date = zone.local_date(at)?;
+    let start = zone.at(date, "00:00")?;
+    if start <= at && zone.local_date(start)? == date && zone.local_date(start - 1)? != date {
+        return Ok((date.to_string(), start));
+    }
+    let mut lo = at - 48 * 3_600_000;
+    let mut hi = at;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if zone.local_date(mid)? == date {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Ok((date.to_string(), hi))
+}
+
+fn boundaries(mut at: i64, days: i64, zone: &Zone) -> Result<(Vec<String>, Vec<i64>)> {
     let mut starts = Vec::new();
     let mut labels = Vec::new();
     for _ in 0..days.clamp(1, 365) {
-        let (label, start) = day(at)?;
+        let (label, start) = local_day(zone, at)?;
         if start > at || labels.last().is_some_and(|last| last <= &label) {
             return Err(CoreError::Invalid);
         }
@@ -27,12 +45,12 @@ impl PgRead {
         owner: &str,
         bot: Option<&str>,
         days: i64,
-        day: &LocalDay,
+        zone: &Zone,
     ) -> Result<Value> {
         self.check_owner(owner)?;
         if let Some(bot) = bot {
             self.memory_bot(owner, bot).await?;
-            let (labels, starts) = boundaries(now(), days, day)?;
+            let (labels, starts) = boundaries(now(), days, zone)?;
             let mut totals: Value = val!(
                 self,
                 r#"WITH usage AS (
@@ -77,19 +95,34 @@ impl PgRead {
 }
 
 #[test]
+fn usage_starts_at_first_real_instant_of_day() {
+    for (name, day, first) in [
+        ("America/Sao_Paulo", "2018-11-04", 1),
+        ("America/Havana", "2020-11-01", 0),
+        ("Pacific/Apia", "2011-12-31", 0),
+    ] {
+        let zone = Zone::parse(name).unwrap();
+        let noon = zone.at(day.parse().unwrap(), "12:00").unwrap();
+        let (labels, times) = boundaries(noon, 2, &zone).unwrap();
+        assert_eq!(labels[1], day);
+        assert_eq!(zone.wall(times[1]).unwrap().hour(), first);
+        assert_eq!(
+            zone.local_date(times[1] - 1).unwrap().to_string(),
+            labels[0]
+        );
+        if name == "Pacific/Apia" {
+            assert_eq!(labels[0], "2011-12-29");
+        }
+    }
+}
+
+#[test]
 fn usage_includes_short_and_long_local_days() {
-    const HOUR: i64 = 3600000;
-    for hours in [23, 25] {
-        let times = [0, 24 * HOUR, (24 + hours) * HOUR];
-        let (labels, starts) = boundaries(times[2] + 1, 3, &move |at| {
-            let i = times
-                .iter()
-                .rposition(|t| *t <= at)
-                .ok_or(CoreError::Invalid)?;
-            Ok((format!("2026-03-0{}", i + 1), times[i]))
-        })
-        .unwrap();
-        assert_eq!(labels, ["2026-03-01", "2026-03-02", "2026-03-03"]);
-        assert_eq!(starts, times);
+    let zone = Zone::parse("America/New_York").unwrap();
+    for (day, hours) in [("2026-03-09", 23), ("2026-11-02", 25)] {
+        let at = zone.at(day.parse().unwrap(), "12:00").unwrap();
+        let (labels, starts) = boundaries(at, 3, &zone).unwrap();
+        assert_eq!(labels[2], day);
+        assert_eq!(starts[2] - starts[1], hours * 3_600_000);
     }
 }

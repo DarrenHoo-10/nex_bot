@@ -238,16 +238,20 @@ async fn settings_and_task_scope() {
    assert_eq!(tx.memory_monitor("fixture","a").await.unwrap()["pending"],0);
  }).await;
 }
+// Each insert also runs the posting and library triggers. Keep seed
+// transactions below the production two-second bound on shared hosts.
+const SEED_BATCH: usize = 100;
+
 #[tokio::test]
 async fn thirty_thousand_notes() {
     isolated(|db|async move{
    let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
    db.seed(&store,&ctx,&fence,BASE).await;
    let start_seed=std::time::Instant::now();
-   for start in (1..=30000).step_by(250){
-   if (start-1)%1000==0 {store.renew(&ctx,&fence).await.unwrap();}
+   for start in (1..=30000).step_by(SEED_BATCH){
+   if (start-1)%500==0 {store.renew(&ctx,&fence).await.unwrap();}
    db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
-    SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','记录',CASE WHEN i=27 THEN '晴天' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({start},{}) i",start+249)).await;
+    SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','记录',CASE WHEN i=27 THEN '晴天' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({start},{}) i",start+SEED_BATCH-1)).await;
    }
    eprintln!("D27 seed 30k: {:?}",start_seed.elapsed());
    sqlx::query("ANALYZE app.memory_posting,app.workspace_memories").execute(&db.admin).await.unwrap();
@@ -650,7 +654,7 @@ async fn resident_editor_routes_and_usage_respect_revocation() {
         let mut root=tx.memory_rows(&reader,Pool::Memory,&Filter{ids:&["parent".into()],exact:true,..Default::default()},1).await.unwrap().remove(0);
         tx.expand_memory_container(&reader,&mut root).await.unwrap();
         assert!(root.content.contains("(memory:t)"));
-        let day=|ms:i64|Ok((ms.div_euclid(86400000).to_string(),ms.div_euclid(86400000)*86400000));
+        let day=core_domain::zone::Zone::parse("Asia/Shanghai").unwrap();
         let totals=tx.memory_statistics("fixture",None,7,&day).await.unwrap();
         assert_eq!(totals["totalTokens"],21);assert_eq!(totals["incomplete"],true);
         let view=tx.memory_statistics("fixture",Some("b"),7,&day).await.unwrap();
@@ -986,14 +990,14 @@ async fn ten_thousand_dense_ids_revalidate_before_hydration() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        for n in (1..=10000).step_by(250){
-            if (n-1)%1000==0{store.renew(&ctx,&fence).await.unwrap();}
+        for n in (1..=10000).step_by(SEED_BATCH){
+            if (n-1)%500==0{store.renew(&ctx,&fence).await.unwrap();}
             db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
                 SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','索引',CASE WHEN i=27 THEN '命中' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({n},{}) i;
                 INSERT INTO app.memory_vectors(wid,kind,ref_id,model,dims,vector,content_hash,updated_at)
                 SELECT wid,'workspace_memory',id,'test',2,CASE WHEN id='27' THEN decode('0000803f00000000','hex') ELSE decode('000000000000803f','hex') END,
                   encode(sha256(convert_to(title||E'\\n'||content,'UTF8')),'hex'),updated_at
-                 FROM app.workspace_memories WHERE updated_at BETWEEN {n} AND {}",n+249,n+249)).await;
+                 FROM app.workspace_memories WHERE updated_at BETWEEN {n} AND {}",n+SEED_BATCH-1,n+SEED_BATCH-1)).await;
         }
         sqlx::query("ANALYZE app.memory_vectors,app.memory_posting,app.workspace_memories").execute(&db.admin).await.unwrap();
         store.renew(&ctx,&fence).await.unwrap();
