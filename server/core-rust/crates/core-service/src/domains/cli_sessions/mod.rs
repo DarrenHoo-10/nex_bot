@@ -7,6 +7,7 @@ mod launch;
 mod link;
 mod pi_time;
 mod queries;
+mod recovery;
 mod stream;
 mod tasks;
 mod terminal;
@@ -54,6 +55,16 @@ pub trait Extensions: Send + Sync {
         device: &'a str,
         call: &'a Call,
     ) -> Pending<'a, ()>;
+    /// Stage team recovery in the same transaction as the dedup checkpoint.
+    /// Implementations may enqueue work, but must not call the device here.
+    fn turn<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _key: &'a str,
+        _event: &'a Value,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     /// Cross-domain DCP calls. Implementations authorize the live device, ref,
     /// command and request id before invoking D23, D16, D10, D27 or D26.
     fn handle<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, Value>;
@@ -331,7 +342,7 @@ impl Hub {
         self.dispatch(
             Dispatch {
                 device: device.into(),
-                id,
+                id: id.clone(),
                 op: op.into(),
                 args,
                 timeout,
@@ -359,7 +370,20 @@ impl Hub {
                 .await
             {
                 Ok(Some(v)) => return Ok(v),
-                Err(CoreError::UnknownEffect) => {}
+                Err(CoreError::UnknownEffect) => {
+                    if self
+                        .0
+                        .store
+                        .read(ctx)
+                        .await?
+                        .cli_op_status(&id)
+                        .await?
+                        .as_deref()
+                        != Some("sent")
+                    {
+                        return Err(CoreError::UnknownEffect);
+                    }
+                }
                 Ok(None) => return Err(CoreError::NotFound),
                 Err(e) => return Err(e),
             }
@@ -417,6 +441,10 @@ impl Hub {
         };
         if let Some(fields) = body.as_object_mut() {
             fields.remove("recoverTerminal");
+            if human {
+                fields.remove("actor");
+                fields.remove("noQueueFallback");
+            }
         }
         if let Some(id) = recovery {
             body["recoverTerminal"] = id
@@ -424,6 +452,14 @@ impl Hub {
         let mut tx = self.write(ctx, call).await?;
         if !human && tx.cli_paused().await? {
             return Err(err(CliErrorCode::Paused));
+        }
+        if !human
+            && body["delivery"] == "steer"
+            && body["actor"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("team:"))
+        {
+            return self.team_steer(tx, key, body).await;
         }
         let v = tx.cli_submit(key, &body, &self.0.cipher).await?;
         if let Some(text) = body["text"]
@@ -540,6 +576,9 @@ impl Sessions for Hub {
                 Action::Op { device, op, args } => {
                     self.op(ctx, source, &device, &op, args, call).await
                 }
+                Action::TeamReceipt { key, actor } => {
+                    self.team_receipt(ctx, &key, source, &actor, call).await
+                }
                 Action::Receipt => self
                     .0
                     .store
@@ -622,16 +661,26 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let h = run.state.service::<Hub>()?;
+                let restart = matches!(run.phase, jobs::Phase::Recover);
+                if restart {
+                    let mut cursor = String::new();
+                    loop {
+                        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        let next = tx.cli_boot_page(&cursor, &h.0.cipher).await?;
+                        tx.commit().await?;
+                        let Some(after) = next else { break };
+                        cursor = after;
+                    }
+                }
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    let more = tx
-                        .cli_recover(matches!(run.phase, jobs::Phase::Recover))
-                        .await?;
+                    let more = tx.cli_recover(restart, &h.0.cipher).await?;
                     tx.commit().await?;
                     if !more {
                         break;
                     }
                 }
+                h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 let devices = h
                     .links()?
                     .iter()

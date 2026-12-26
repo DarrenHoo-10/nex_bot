@@ -146,7 +146,7 @@ impl PgWrite {
         let Some((op, status, meta, key)) = row else {
             return Ok(false);
         };
-        if matches!(status.as_str(), "failed" | "succeeded") {
+        if status=="succeeded" || status=="failed" && !sqlx::query_scalar::<_,bool>("SELECT coalesce(error_code='unknown',false) FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1").bind(id).fetch_one(self.connection()).await.map_err(db_error)? {
             return Ok(true);
         }
         let args = serde_json::from_str(&meta).unwrap_or(Value::Null);
@@ -155,11 +155,18 @@ impl PgWrite {
         let result = &v["result"];
         let valid = if ok {
             valid(&op, result)
+                && !(op == "answer"
+                    && key
+                        .as_deref()
+                        .and_then(session_key)
+                        .is_some_and(|(_, r)| r.starts_with("codex:"))
+                    && !matches!(result["outcome"].as_str(), Some("ok" | "queued")))
         } else {
             v["error"]["code"].is_string()
         };
-        let uncertain =
-            !valid || ok && unconfirmed(&op, key.as_deref().unwrap_or(""), result, &args);
+        let uncertain = !valid
+            || !ok && v["error"]["code"] == "unknown"
+            || ok && unconfirmed(&op, key.as_deref().unwrap_or(""), result, &args);
         let state = if uncertain {
             "unknown"
         } else if ok {
@@ -170,9 +177,17 @@ impl PgWrite {
         let code = if !valid {
             Some("invalid_result")
         } else if uncertain {
-            Some("unconfirmed")
+            Some(if status == "unknown" {
+                "interrupted_local_record"
+            } else {
+                "unknown"
+            })
         } else {
-            v["error"]["code"].as_str()
+            if ok {
+                None
+            } else {
+                v["error"]["code"].as_str()
+            }
         };
         let mut target = key;
         if matches!(op.as_str(), "start" | "continue") && ok && valid {
@@ -192,30 +207,9 @@ impl PgWrite {
         if !uncertain {
             sqlx::query("UPDATE app.cli_op_receipts SET reply=$2 WHERE wid=app.current_wid() AND op_id=$1 AND reply IS NULL").bind(id).bind(cipher.encrypt_json(&reply)?).execute(self.connection()).await.map_err(db_error)?;
         }
-        let wb:Option<String>=sqlx::query_scalar("UPDATE app.cli_agent_outbox SET status=$2,error_code=$3,updated_at=$4,version=version+1 WHERE wid=app.current_wid() AND op_id=$1 AND status IN ('claimed','uncertain') RETURNING workbench_id")
- .bind(id).bind(if uncertain{"uncertain"}else if ok&&op=="compact"{"confirmed"}else if ok{"sent"}else{"failed"}).bind(code).bind(now).fetch_optional(self.connection()).await.map_err(db_error)?;
-        if let Some(wb) = wb {
-            if status == "unknown" && ok && !uncertain {
-                self.cli_clear_pause(&wb, op != "compact").await?;
-                return Ok(valid);
-            }
-            sqlx::query("UPDATE app.cli_agent_queue_state SET paused=$2,pause_reason=$3,updated_at=$4 WHERE wid=app.current_wid() AND workbench_id=$1 AND (pause_reason IS NULL OR pause_reason='uncertain')")
- .bind(wb).bind(i64::from(uncertain||!ok)).bind(if uncertain{Some("uncertain")}else if !ok{Some("failed")}else{None}).bind(now).execute(self.connection()).await.map_err(db_error)?;
-        }
+        self.cli_settle_entry(id, state, code, result, status != "sent", cipher)
+            .await?;
         Ok(valid)
-    }
-    pub async fn cli_recover(&mut self, restart: bool) -> Result<bool> {
-        let now = now_ms();
-        let n=sqlx::query("WITH expired AS (SELECT o.id FROM app.cli_agent_ops o LEFT JOIN app.cli_op_receipts r ON r.wid=o.wid AND r.op_id=o.id
- WHERE o.wid=app.current_wid() AND o.status='sent' AND ($1 OR coalesce(r.deadline,o.created_at+300000)<=$2)
- ORDER BY o.created_at,o.id LIMIT 100 FOR UPDATE OF o SKIP LOCKED)
- UPDATE app.cli_agent_ops SET status='unknown',finished_at=$2 WHERE wid=app.current_wid() AND id IN(SELECT id FROM expired)")
- .bind(restart).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        let m=sqlx::query("WITH lost AS (SELECT q.id FROM app.cli_agent_outbox q LEFT JOIN app.cli_agent_ops o ON o.wid=q.wid AND o.id=q.op_id WHERE q.wid=app.current_wid() AND q.status='claimed' AND (o.status='unknown' OR (o.id IS NULL AND ($1 OR q.updated_at<$2::bigint-300000))) ORDER BY q.created_at,q.id LIMIT 100 FOR UPDATE OF q SKIP LOCKED),
- changed AS (UPDATE app.cli_agent_outbox SET status='uncertain',version=version+1,updated_at=$2 WHERE wid=app.current_wid() AND id IN(SELECT id FROM lost) RETURNING workbench_id)
- UPDATE app.cli_agent_queue_state SET paused=1,pause_reason='uncertain',updated_at=$2 WHERE wid=app.current_wid() AND (pause_reason IS NULL OR pause_reason IN ('failed','uncertain')) AND workbench_id IN(SELECT workbench_id FROM changed)")
- .bind(restart).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        Ok(n == 100 || m == 100)
     }
 }
 #[cfg(test)]
@@ -250,5 +244,17 @@ mod tests {
             &json!({"delivery":"unconfirmed","nativeQueued":true}),
             &Value::Null
         ));
+    }
+}
+
+#[test]
+fn legacy_terminal_receipt_routes() {
+    let cases: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/D25/recovery.json")).unwrap();
+    for row in cases["routes"].as_array().unwrap() {
+        assert_eq!(
+            unconfirmed("send", "d:codex:x", &row["result"], &row["args"]),
+            row["unknown"]
+        );
     }
 }

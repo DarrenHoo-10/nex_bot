@@ -49,7 +49,10 @@ impl Cli for Hub {
         if let Ok(mut l) = self.links()
             && let Some(link) = l.get_mut(d).filter(|l| l.round == Some(round))
         {
-            link.ready = true
+            // A private sentinel orders sync completion behind all earlier DCP frames.
+            if link.tx.try_send(Value::Null).is_err() {
+                l.remove(d);
+            }
         }
     }
     fn message(
@@ -65,7 +68,7 @@ impl Cli for Hub {
         if let Some(bytes) = binary {
             return self.binary(d, socket, bytes);
         }
-        let v = text.ok_or(CoreError::Invalid)?;
+        let v = text.filter(Value::is_object).ok_or(CoreError::Invalid)?;
         if v["type"]
             .as_str()
             .is_some_and(|s| s.starts_with("cli.term."))
@@ -117,6 +120,8 @@ impl Hub {
                 self.watch_key(&key, page["epoch"].as_i64())?
             }
         }
+        let mut deferred = Vec::<(String, Option<Value>, Value)>::new();
+        let mut synced = round.id.is_none();
         let mut lanes = HashMap::<String, mpsc::Sender<Value>>::new();
         let slots = Arc::new(Semaphore::new(4));
         let stop = self.0.store.revoked();
@@ -124,6 +129,29 @@ impl Hub {
             let mut v = tokio::select! {_=stop.cancelled()=>break,f=rx.recv()=>match f{Some(v)=>v,None=>break}};
             if !self.current(d, socket) {
                 break;
+            }
+            if v.is_null() {
+                for (key, board, event) in deferred.drain(..) {
+                    if !self.current(d, socket) {
+                        return Ok(());
+                    }
+                    let current = self
+                        .0
+                        .store
+                        .read(job)
+                        .await?
+                        .cli_board_ref(&key)
+                        .await?
+                        .map(|b| b["id"].clone());
+                    if board == current {
+                        self.ingest(d, socket, &key, event).await?;
+                    }
+                }
+                if let Some(l) = self.links()?.get_mut(d).filter(|l| l.socket == socket) {
+                    l.ready = true
+                }
+                synced = true;
+                continue;
             }
             pi_time::frame(&mut v);
             let kind = string(&v, "type")?;
@@ -201,7 +229,10 @@ impl Hub {
 
                     let mut tx = self.write(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
+                    let op = string(&v, "opId")?;
+                    let before = tx.cli_op_status(op).await?;
                     let valid = tx.cli_reply(d, &v, &self.0.cipher).await?;
+                    let after = tx.cli_op_status(op).await?;
                     let key = tx.cli_queue_key(string(&v, "opId")?).await?;
                     tx.commit().await?;
                     round.reply(string(&v, "opId")?, valid);
@@ -209,7 +240,12 @@ impl Hub {
                     if let Some(key) = key {
                         let _ = self.publish_queue(&key).await;
                     }
-                    self.emit(json!({"type":"settled","opId":v["opId"]}));
+                    if valid
+                        && before != after
+                        && matches!(after.as_deref(), Some("succeeded" | "failed"))
+                    {
+                        self.emit(json!({"type":"settled","opId":v["opId"]}));
+                    }
                 }
                 "cli.items" | "cli.turns" | "cli.turn" | "cli.request" | "cli.suggestion" => {
                     let key = format!("{d}:{}", string(&v, "ref")?);
@@ -219,6 +255,25 @@ impl Hub {
                         .get(d)
                         .is_some_and(|l| l.sessions.contains_key(&key))
                     {
+                        continue;
+                    }
+                    if kind == "cli.turn" {
+                        if synced {
+                            self.ingest(d, socket, &key, v).await?
+                        } else {
+                            if deferred.len() >= 1024 {
+                                return Err(CoreError::Busy);
+                            }
+                            let board = self
+                                .0
+                                .store
+                                .read(job)
+                                .await?
+                                .cli_board_ref(&key)
+                                .await?
+                                .map(|b| b["id"].clone());
+                            deferred.push((key, board, v));
+                        }
                         continue;
                     }
                     if !lanes.contains_key(&key) {
@@ -353,9 +408,15 @@ impl Hub {
         tx.lock_workflow().await?;
         tx.cli_connected(d, socket).await?;
         let g = self.gateway()?;
+        if v["type"] == "cli.turn"
+            && (!self.current(d, socket) || !tx.cli_accept_end(key, &v).await?)
+        {
+            return Ok(());
+        }
         tx.cli_event(key, &v, &self.0.cipher, &g.owner.workspace, &g.owner.user)
             .await?;
         if v["type"] == "cli.turn" {
+            self.0.ext.turn(&mut tx, key, &v).await?;
             tx.cli_plan_turn(key, &v, &self.0.cipher).await?;
         }
         tx.commit().await?;

@@ -182,6 +182,8 @@ impl PgWrite {
     }
 }
 mod ops;
+mod recovery;
+mod turns;
 pub use ops::*;
 mod queue;
 pub use queue::*;

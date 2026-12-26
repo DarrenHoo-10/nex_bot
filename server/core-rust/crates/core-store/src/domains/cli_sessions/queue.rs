@@ -185,7 +185,7 @@ impl PgWrite {
  ON CONFLICT(wid,workbench_id) DO UPDATE SET next_seq=q.next_seq+1,updated_at=$3 RETURNING next_seq-1")
  .bind(&wb).bind(key).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO app.cli_agent_outbox(wid,id,workbench_id,session_key,seq,client_message_id,request_id,body,revises_message_id,delivery,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$10)")
- .bind(&id).bind(wb).bind(key).bind(seq).bind(client).bind(req).bind(cipher.encrypt_json(b)?).bind(b["revisesMessageId"].as_str()).bind(field(b,"delivery")?).bind(now).execute(self.connection()).await.map_err(db_error)?;
+ .bind(&id).bind(&wb).bind(key).bind(seq).bind(client).bind(req).bind(cipher.encrypt_json(b)?).bind(b["revisesMessageId"].as_str()).bind(field(b,"delivery")?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query(
             "INSERT INTO app.cli_agent_send_requests VALUES(app.current_wid(),$1,$2,$3,$4)",
         )
@@ -196,6 +196,9 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
+        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='uncertain' AND delivery='steer')").bind(&wb).fetch_one(self.connection()).await.map_err(db_error)?{
+            self.cli_pause_issue(&wb,"uncertain").await?;
+        }
         self.cli_send_receipt(key, req, client).await
     }
     pub async fn cli_claim(
@@ -204,6 +207,16 @@ impl PgWrite {
         socket: Uuid,
         via: Option<&str>,
         cipher: &WorkspaceCipher,
+    ) -> Result<Option<Dispatch>> {
+        self.cli_claim_for(key, socket, via, cipher, None).await
+    }
+    pub async fn cli_claim_for(
+        &mut self,
+        key: &str,
+        socket: Uuid,
+        via: Option<&str>,
+        cipher: &WorkspaceCipher,
+        expected: Option<&str>,
     ) -> Result<Option<Dispatch>> {
         let (device, r) = session_key(key).ok_or(CoreError::Invalid)?;
         let wb = self.cli_board_id(key).await?;
@@ -218,6 +231,12 @@ impl PgWrite {
             return Ok(None);
         }
         let b: Value = cipher.decrypt_json(field(&row, "body")?)?;
+        if expected.is_some_and(|id| row["id"] != id)
+            || recovery::strict(&row, &b)
+                && (expected.is_none() || !steer || row["state"] != "running")
+        {
+            return Ok(None);
+        }
         let replace = b["regenerate"] == true;
         if replace && !matches!(row["state"].as_str(), Some("running" | "waiting")) {
             return Err(CoreError::Conflict);
@@ -229,7 +248,7 @@ impl PgWrite {
             return Ok(None);
         }
 
-        let mut args = json!({"ref":r,"text":text(&b)?});
+        let mut args = json!({"ref":r,"text":text(&b)?,"clientMessageId":row["client_message_id"]});
         let mut op = if steer && row["state"] == "running" {
             "steer"
         } else {
@@ -265,7 +284,9 @@ impl PgWrite {
             }
         }
         let entry = field(&row, "id")?;
-        self.cli_baseline(key, entry).await?;
+        if !r.starts_with("codex:") {
+            self.cli_baseline(key, entry).await?;
+        }
         let req = Operation {
             actor: b["actor"].as_str().unwrap_or("user"),
             device,
@@ -290,6 +311,10 @@ impl PgWrite {
         }))
     }
     pub async fn cli_clear_pause(&mut self, wb: &str, retain: bool) -> Result<()> {
+        if retain {
+            sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=1,pause_reason='uncertain_retained',updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND (paused=0 OR pause_reason IN ('failed','uncertain')) AND EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status='pending')")
+            .bind(wb).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        }
         sqlx::query("WITH pending AS (SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='pending') AS more)
  UPDATE app.cli_agent_queue_state q SET
  paused=CASE WHEN more AND ($2 OR pause_reason='uncertain_retained') THEN 1 ELSE 0 END,

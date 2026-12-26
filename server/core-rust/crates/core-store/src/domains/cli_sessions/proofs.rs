@@ -17,6 +17,10 @@ impl PgWrite {
         items: &[Value],
         c: &WorkspaceCipher,
     ) -> Result<bool> {
+        // Codex answer envelopes are indistinguishable from a fresh user input.
+        if session_key(key).is_some_and(|(_, r)| r.starts_with("codex:")) {
+            return Ok(false);
+        }
         let mut users = items
             .iter()
             .filter(|v| v["kind"] == "user" && v["queued"] != true)

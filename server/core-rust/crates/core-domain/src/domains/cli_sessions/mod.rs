@@ -51,6 +51,11 @@ pub enum Action {
         op: String,
         args: Value,
     },
+    /// Internal D23 receipt. The actor comes from the team intent, never HTTP.
+    TeamReceipt {
+        key: String,
+        actor: String,
+    },
     /// Query only, never resubmit.
     Receipt,
 }

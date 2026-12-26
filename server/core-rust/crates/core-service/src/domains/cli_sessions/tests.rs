@@ -52,7 +52,7 @@ async fn isolated_reconnect_duplicate_and_cross_workspace() {
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.cli_link("d", b).await.unwrap();
         assert_eq!(tx.cli_connected("d", a).await, Err(CoreError::Forbidden));
-        tx.cli_recover(true).await.unwrap();
+        tx.cli_recover(true, &cipher).await.unwrap();
         assert!(tx.cli_claim(KEY, b, None, &cipher).await.unwrap().is_none());
         let reply = json!({"opId":op.id,"ok":true,"result":{"started":true,"turn":1,"delivery":"unconfirmed"}});
         assert!(!tx.cli_reply("another", &reply, &cipher).await.unwrap());
@@ -65,7 +65,7 @@ async fn isolated_reconnect_duplicate_and_cross_workspace() {
         late["result"]["delivery"] = json!("confirmed");
         assert!(tx.cli_reply("d", &late, &cipher).await.unwrap());
         let saved = tx.cli_send_receipt(KEY, "r", "c").await.unwrap();
-        assert_eq!(saved["status"], "sent");
+        assert_eq!(saved["status"], "confirmed");
         assert!(tx.cli_reply("d", &late, &cipher).await.unwrap());
         assert_eq!(saved, tx.cli_send_receipt(KEY, "r", "c").await.unwrap());
         assert!(tx.cli_claim(KEY, b, None, &cipher).await.unwrap().is_none());

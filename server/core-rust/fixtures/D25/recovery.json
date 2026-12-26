@@ -1,0 +1,207 @@
+{
+  "routes": [
+    {
+      "args": {
+        "sendVia": null,
+        "liveIn": null
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": true
+    },
+    {
+      "args": {
+        "sendVia": null,
+        "liveIn": "nexbot"
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": true
+    },
+    {
+      "args": {
+        "sendVia": "terminal",
+        "liveIn": null
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": true
+    },
+    {
+      "args": {
+        "sendVia": "terminal",
+        "liveIn": "nexbot"
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": true
+    },
+    {
+      "args": {
+        "sendVia": "host",
+        "liveIn": null
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": false
+    },
+    {
+      "args": {
+        "sendVia": "host",
+        "liveIn": "nexbot"
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": true
+    },
+    {
+      "args": {
+        "sendVia": "inbox",
+        "liveIn": null
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": false
+    },
+    {
+      "args": {
+        "sendVia": "inbox",
+        "liveIn": "nexbot"
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": true
+    },
+    {
+      "args": {
+        "sendVia": "daemon",
+        "liveIn": null
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": false
+    },
+    {
+      "args": {
+        "sendVia": "daemon",
+        "liveIn": "nexbot"
+      },
+      "result": {
+        "started": true,
+        "turn": 3,
+        "delivery": "unconfirmed"
+      },
+      "unknown": true
+    }
+  ],
+  "outcomes": [
+    {
+      "outcome": "confirmed",
+      "pause": "uncertain",
+      "status": "confirmed",
+      "version": 4,
+      "error_code": null,
+      "paused": 0,
+      "pause_reason": null
+    },
+    {
+      "outcome": "confirmed",
+      "pause": "stopped",
+      "status": "confirmed",
+      "version": 4,
+      "error_code": null,
+      "paused": 1,
+      "pause_reason": "stopped"
+    },
+    {
+      "outcome": "confirmed",
+      "pause": "uncertain_retained",
+      "status": "confirmed",
+      "version": 4,
+      "error_code": null,
+      "paused": 1,
+      "pause_reason": "uncertain_retained"
+    },
+    {
+      "outcome": "undelivered",
+      "pause": "uncertain",
+      "status": "withdrawn",
+      "version": 4,
+      "error_code": "turn_changed",
+      "paused": 0,
+      "pause_reason": null
+    },
+    {
+      "outcome": "undelivered",
+      "pause": "stopped",
+      "status": "withdrawn",
+      "version": 4,
+      "error_code": "turn_changed",
+      "paused": 1,
+      "pause_reason": "stopped"
+    },
+    {
+      "outcome": "undelivered",
+      "pause": "uncertain_retained",
+      "status": "withdrawn",
+      "version": 4,
+      "error_code": "turn_changed",
+      "paused": 1,
+      "pause_reason": "uncertain_retained"
+    },
+    {
+      "outcome": "unverified",
+      "pause": "uncertain",
+      "status": "withdrawn",
+      "version": 4,
+      "error_code": "unknown",
+      "paused": 1,
+      "pause_reason": "uncertain_retained"
+    },
+    {
+      "outcome": "unverified",
+      "pause": "stopped",
+      "status": "withdrawn",
+      "version": 4,
+      "error_code": "unknown",
+      "paused": 1,
+      "pause_reason": "stopped"
+    },
+    {
+      "outcome": "unverified",
+      "pause": "uncertain_retained",
+      "status": "withdrawn",
+      "version": 4,
+      "error_code": "unknown",
+      "paused": 1,
+      "pause_reason": "uncertain_retained"
+    }
+  ]
+}

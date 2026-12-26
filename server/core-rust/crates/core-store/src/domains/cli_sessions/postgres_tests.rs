@@ -72,7 +72,7 @@ async fn migrations_and_restart_preserve_claims_and_only_reconcile_inflight_effe
         .execute(tx.connection())
         .await
         .unwrap();
-        tx.cli_recover(true).await.unwrap();
+        tx.cli_recover(true, &cipher).await.unwrap();
         tx.cli_link("d", socket).await.unwrap();
         assert!(tx.cli_connected("d", old_socket).await.is_err());
         let pending = tx.cli_unknown("d", &sync::Round::default()).await.unwrap();
@@ -319,4 +319,116 @@ async fn old_note_revision_and_summary_receipts_cannot_replace_newer_state() {
  assert_eq!(tx.cli_summary(key,&c).await.unwrap(),json!({}));
  tx.commit().await.unwrap();
  }).await;
+}
+
+#[tokio::test]
+async fn codex_steer_matches_legacy_sqlite_on_late_settlement() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_link("d", socket).await.unwrap();
+        let cases: Value =
+            serde_json::from_str(include_str!("../../../../../fixtures/D25/recovery.json"))
+                .unwrap();
+        for (i, case) in cases["outcomes"].as_array().unwrap().iter().enumerate() {
+            let key = format!("d:codex:x{i}");
+            tx.cli_directory("d",&json!({"full":false,"seq":1,"removes":[],"upserts":[{"engine":"codex","nativeId":format!("x{i}"),"cwd":"/demo","configDir":"","state":"running","title":"sample","lastActivityAt":1000}]})).await.unwrap();
+            let req = format!("team-steer:m{i}");
+            let a = "team:r:worker";
+            let entry=tx.cli_submit(&key,&json!({"requestId":req,"actor":a,"clientMessageId":req,"text":"sample","delivery":"steer"}),&c).await.unwrap();
+            let id = entry["messageId"].as_str().unwrap();
+            assert!(
+                tx.cli_claim(&key, socket, None, &c)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let op = tx
+                .cli_claim_for(&key, socket, Some("terminal"), &c, Some(id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(op.op, "steer");
+            let next = format!("next{i}");
+            tx.cli_submit(&key,&json!({"requestId":next,"clientMessageId":next,"text":"follow up","delivery":"queue"}),&c).await.unwrap();
+            sqlx::query("UPDATE app.cli_op_receipts SET deadline=0 WHERE wid=app.current_wid() AND op_id=$1").bind(&op.id).execute(tx.connection()).await.unwrap();
+            assert!(!tx.cli_recover(false, &c).await.unwrap());
+            let reply = json!({"opId":op.id,"ok":true,"result":{"accepted":false}});
+            assert!(tx.cli_reply("d", &reply, &c).await.unwrap());
+            let reply = json!({"opId":op.id,"ok":false,"error":{"code":"unknown"}});
+            assert!(tx.cli_reply("d", &reply, &c).await.unwrap());
+            assert_eq!(tx.cli_op_status(&op.id).await.unwrap().unwrap(), "unknown");
+            let v = tx.cli_team_receipt(&key, &req, a, &c).await.unwrap();
+            assert_eq!(v["version"], 3);
+            assert_eq!(v["uncertain"], true);
+            assert!(v.get("proof").is_none());
+            assert!(
+                tx.cli_team_receipt(&key, &req, "team:b:worker", &c)
+                    .await
+                    .is_err()
+            );
+            assert!(!tx.cli_confirm_items(&key,&[json!({"id":"dupe","kind":"user","text":"sample","ts":now_ms(),"clientMessageId":req})],&c).await.unwrap());
+            sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1,pause_reason=$2 WHERE wid=app.current_wid() AND session_key=$1").bind(&key).bind(case["pause"].as_str().unwrap()).execute(tx.connection()).await.unwrap();
+            let input = json!({"sessionKey":key,"requestId":req,"outboxId":id,"expectedVersion":3,"outcome":case["outcome"]});
+            assert!(tx.cli_settle_steer(&input, &c).await.unwrap());
+            assert!(!tx.cli_settle_steer(&input, &c).await.unwrap());
+            let late =
+                json!({"opId":op.id,"ok":true,"result":{"accepted":true,"delivery":"confirmed"}});
+            assert!(tx.cli_reply("d", &late, &c).await.unwrap());
+            let actual:Value=sqlx::query_scalar("SELECT to_jsonb(o)||to_jsonb(q) FROM app.cli_agent_outbox o JOIN app.cli_agent_queue_state q USING(wid,workbench_id) WHERE o.wid=app.current_wid() AND o.id=$1").bind(id).fetch_one(tx.connection()).await.unwrap();
+            for k in ["paused", "pause_reason", "status", "version", "error_code"] {
+                assert_eq!(actual[k], case[k], "{case} {k}")
+            }
+        }
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await
+}
+#[tokio::test]
+async fn boot_does_not_replay_or_retire_a_spoofed_steer_and_deduplicates_turn_failures() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_link("d", socket).await.unwrap();
+        let key = "d:codex:one";
+        tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"codex","nativeId":"one","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
+        for (id, actor) in [
+            ("team-steer:real", "team:run:worker"),
+            ("team-steer:fake", "user"),
+        ] {
+            tx.cli_submit(key,&json!({"requestId":id,"clientMessageId":id,"actor":actor,"delivery":"steer","text":"text"}),&c).await.unwrap();
+        }
+        assert!(tx.cli_boot_page("", &c).await.unwrap().is_none());
+        assert_eq!(
+            tx.cli_send_receipt(key, "team-steer:real", "team-steer:real")
+                .await
+                .unwrap()["status"],
+            "withdrawn"
+        );
+        assert_eq!(
+            tx.cli_queue(key, &c).await.unwrap()["entries"][0]["clientMessageId"],
+            "team-steer:fake"
+        );
+        let v = json!({"type":"cli.turn","endedAt":1000,"turn":1,"reason":"error","error":"startup failed"});
+        assert!(tx.cli_accept_end(key, &v).await.unwrap());
+        tx.cli_event(key, &v, &c, "ws", "owner").await.unwrap();
+        tx.cli_link("d", Uuid::new_v4()).await.unwrap();
+        assert!(!tx.cli_accept_end(key, &v).await.unwrap());
+        let error:String=sqlx::query_scalar("SELECT turn_error FROM app.cli_session_attention WHERE wid=app.current_wid() AND session_key=$1").bind(key).fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(error, "startup failed");
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await
 }
