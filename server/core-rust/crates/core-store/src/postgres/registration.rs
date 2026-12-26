@@ -75,7 +75,12 @@ impl PgStore {
         fence: &WriteFence,
         record: &R,
     ) -> Result<R::Output> {
-        let mut tx = self.write(ctx, fence).await?;
+        // Nothing of this attempt is written yet. A server that is still coming
+        // back is worth another try within the same budget.
+        let mut tx = self.write(ctx, fence).await.map_err(|error| match error {
+            CoreError::Internal => CoreError::Busy,
+            error => error,
+        })?;
         let result = record.record(&mut tx).await?;
         tx.commit_with(commit_error).await?;
         Ok(result)

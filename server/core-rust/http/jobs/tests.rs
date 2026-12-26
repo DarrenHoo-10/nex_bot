@@ -335,19 +335,27 @@ async fn busy_due_jobs_coalesce_wakes_without_resetting_backoff() {
     for _ in 0..30 {
         notify("outbox");
     }
+    // A burst cannot beat the backoff while it is still short.
     let (_, early) = rx.recv().await.expect("one wake");
-    assert_eq!(early - retry, FIRST_RETRY);
+    assert_eq!(early - retry, FIRST_RETRY * 2);
+    let (_, third) = rx.recv().await.expect("backoff grows");
+    assert_eq!(third - early, FIRST_RETRY * 4);
+    let (_, fourth) = rx.recv().await.expect("backoff grows");
+    assert_eq!(fourth - third, FIRST_RETRY * 8);
+    // Now 4 s: new work ends it early, other topics do not.
     notify("unrelated");
-    assert!(
-        timeout(Duration::from_millis(600), rx.recv())
-            .await
-            .is_err()
-    );
     notify("outbox");
     let (_, woke) = rx.recv().await.expect("wake after cooldown");
-    assert_eq!(woke - early, Duration::from_millis(600));
+    assert_eq!(woke - fourth, WAKE_RETRY);
+    notify("unrelated");
     let (_, due) = rx.recv().await.expect("continued backoff");
-    assert_eq!(due - woke, FIRST_RETRY * 8);
+    assert_eq!(due - woke, FIRST_RETRY * 32);
+    // Lost notices count as new work: the database has to be read again.
+    for _ in 0..30 {
+        notify("unrelated");
+    }
+    let (_, reread) = rx.recv().await.expect("lagged");
+    assert_eq!(reread - due, WAKE_RETRY);
     state.shutdown.cancel();
     assert!(matches!(set.join_next().await, Some(Ok(Ok(())))));
 }
