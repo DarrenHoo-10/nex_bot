@@ -145,6 +145,7 @@ impl PgWrite {
         bot: &str,
         chat: &str,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         trusted(self.context())?;
         if !chat.starts_with("task:") {
             return Err(CoreError::Forbidden);
@@ -169,6 +170,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn relay_group_wake(&mut self, svc: &Services<'_>, a: &Attempt) -> Result<()> {
+        self.lock_workflow().await?;
         trusted(self.context())?;
         if a.kind != "groups.external" {
             return Err(CoreError::Forbidden);
@@ -313,6 +315,10 @@ impl PgWrite {
         job: &Dispatch,
     ) -> Result<bool> {
         trusted(self.context())?;
+        // Fetch resolves vault references in this transaction after marking the attempt.
+        if job.kind == "fetch" {
+            self.lock_workflow().await?;
+        }
         self.sending_for(
             a,
             Duration::from_secs(if job.kind == "fetch" { 40 } else { 15 }),

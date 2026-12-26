@@ -29,6 +29,8 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                // relay_group_wake enters D13 after claiming outbox rows.
+                tx.lock_workflow().await?;
                 let due = tx.claim_due("groups.external", 8).await?;
                 let full = due.len() == 8;
                 if !due.is_empty() {

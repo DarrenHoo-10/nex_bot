@@ -219,6 +219,7 @@ async fn click_race_revocation_expiry_and_interrupted_device() {
         let fresh = db.fresh_store().await;
         let f = ctx.claim(&fresh, &call()).await.expect("takeover");
         let mut tx = fresh.write(&ctx, &f).await.expect("write");
+        tx.lock_workflow().await.expect("recover and expire");
         assert_eq!(
             tx.interrupted_device("call", &a.key)
                 .await

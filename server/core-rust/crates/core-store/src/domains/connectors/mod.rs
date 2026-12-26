@@ -68,13 +68,7 @@ fn secret(svc: &Services<'_>, row: &Value, now: i64) -> Result<Value> {
 }
 impl PgWrite {
     async fn connector_lock(&mut self) -> Result<i64> {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('connectors:'||$1::uuid::text,0))",
-        )
-        .bind(self.context().wid())
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
+        self.lock_workflow().await?;
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
@@ -84,6 +78,8 @@ impl PgWrite {
         sqlx::query_scalar("SELECT to_jsonb(c) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND kind NOT IN ('feishu','wecom') FOR UPDATE")
  .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid("连接器不存在"))
     }
+}
+impl<M: Send> crate::postgres::PgTx<M> {
     pub async fn connectors(&mut self) -> Result<Vec<Value>> {
         owner(self.context())?;
         let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'kind','mcp','provider',provider,'account',account,'name',name,'url',url,'transport',transport,
@@ -93,6 +89,8 @@ impl PgWrite {
  .bind(self.context().wid()).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(rows)
     }
+}
+impl PgWrite {
     pub async fn connector_command(
         &mut self,
         svc: &Services<'_>,

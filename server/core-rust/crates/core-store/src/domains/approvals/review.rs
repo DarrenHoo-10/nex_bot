@@ -84,19 +84,9 @@ fn fingerprint(r: &Review, m: &Model) -> Result<RequestHash> {
     ))
 }
 impl PgWrite {
-    // Protect settings version zero, the 12-item cap and per-workspace history trimming together.
-    async fn auto_lock(&mut self) -> Result<()> {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('approval:'||$1::uuid::text,0))",
-        )
-        .bind(self.context().wid())
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
-        Ok(())
-    }
+    // The workflow lock also serializes settings version zero, review admission and history trimming.
     pub async fn save_approval_config(&mut self, auto: &Auto<'_>, input: &Value) -> Result<Value> {
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         let prior = self.approval_config(auto.key).await?;
         validate_settings(input, &prior)?;
         let selection = &input["selection"];
@@ -191,7 +181,7 @@ impl PgWrite {
 
     /// Called in the original card transaction. Owner means other automatic reviewers must stand down.
     pub async fn queue_review(&mut self, auto: &Auto<'_>, r: &Review) -> Result<Gate> {
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         let config = self.approval_config(auto.key).await?;
         if config["enabled"] != true {
             return Ok(Gate::Pass);
@@ -277,7 +267,7 @@ impl PgWrite {
         Ok(Gate::Review)
     }
     pub async fn recover_reviews(&mut self, restart: bool) -> Result<()> {
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         let now = self.approval_now().await?;
         self.recover_effects().await?;
@@ -344,7 +334,7 @@ impl PgWrite {
         if attempt.kind != REVIEW {
             return Err(CoreError::Invalid);
         }
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         self.sending_for(attempt, Duration::from_secs(15)).await?;
         let id = &attempt.payload_ref;
         if let Some((r, m, config, start, deadline)) = self.live_review(auto, id).await? {
@@ -407,7 +397,7 @@ impl PgWrite {
         if job.attempt != attempt.attempt_id || attempt.kind != REVIEW {
             return Err(CoreError::Conflict);
         }
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         self.finish(attempt, Outcome::Unknown).await?;
         let now = self.approval_now().await?;
         sqlx::query("UPDATE app.auto_approval_usage SET status='unknown',finished_at=$3 WHERE wid=$1 AND id=$2 AND status='running'")
@@ -433,7 +423,7 @@ impl PgWrite {
         if job.attempt != attempt.attempt_id || attempt.kind != REVIEW {
             return Err(CoreError::Conflict);
         }
-        self.auto_lock().await?;
+        self.lock_workflow().await?;
         let now = self.approval_now().await?;
         let id = &attempt.payload_ref;
         self.finish(

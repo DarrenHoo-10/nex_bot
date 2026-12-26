@@ -37,6 +37,7 @@ impl PgWrite {
         svc: &Services<'_>,
         job: &Dispatch,
     ) -> Result<(Value, Masks)> {
+        self.lock_workflow().await?;
         trusted(self.context())?;
         if job.kind != "fetch" || !self.external_fetch_live(job).await? {
             return Err(CoreError::Forbidden);

@@ -127,13 +127,7 @@ impl<M: Send> PgTx<M> {
 impl PgWrite {
     async fn routines_lock(&mut self) -> Result<i64> {
         trusted(self.context())?;
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('routines:'||$1::uuid::text,0))",
-        )
-        .bind(self.context().wid())
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
+        self.lock_workflow().await?;
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await

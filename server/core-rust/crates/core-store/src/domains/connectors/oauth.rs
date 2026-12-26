@@ -95,7 +95,7 @@ impl PgWrite {
         {
             return Err(CoreError::Forbidden);
         }
-        self.connector_lock().await?;
+        self.lock_workflow().await?;
         let hashes:Vec<Option<String>>=sqlx::query_scalar("UPDATE app.connector_oauth SET status='cancelled',verifier=NULL,device=NULL WHERE wid=$1 AND session_id=$2 AND status IN ('pending','exchanging') RETURNING state_hash")
  .bind(self.context().wid()).bind(session).fetch_all(self.connection()).await.map_err(db_error)?;
         for hash in hashes.iter().flatten() {

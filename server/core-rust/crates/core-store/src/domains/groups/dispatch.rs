@@ -4,7 +4,7 @@ impl PgWrite {
     /// a review. The corresponding D23 update is in this very same transaction.
     pub async fn queue_group_dispatch(&mut self, port: &Port, dispatch: &Value) -> Result<bool> {
         trusted(self.context())?;
-        self.group_lock().await?;
+        self.lock_workflow().await?;
         let group = get(dispatch, "group_id")?;
         let bot = get(dispatch, "bot_id")?;
         let message = get(dispatch, "group_message_id")?;
@@ -60,7 +60,7 @@ impl PgWrite {
         messages: &[String],
     ) -> Result<()> {
         trusted(self.context())?;
-        self.group_lock().await?;
+        self.lock_workflow().await?;
         let wid = self.context().wid();
         for id in messages {
             let (root, owner): (String, bool) = sqlx::query_as(
@@ -134,7 +134,7 @@ impl PgWrite {
     }
     pub async fn retire_group_lead(&mut self, port: &Port, bot: &str) -> Result<()> {
         trusted(self.context())?;
-        self.group_lock().await?;
+        self.lock_workflow().await?;
         let groups: Vec<String> = sqlx::query_scalar(
             "SELECT group_id FROM app.group_members WHERE wid=$1 AND bot_id=$2 ORDER BY group_id",
         )

@@ -206,6 +206,7 @@ async fn pairing_signal_group_rejoin_and_revoke() {
         let bot = context(db.wid, Principal::ExternalBot("b".into())).await;
         let f = bot.claim(&store, &call()).await.expect("claim");
         let mut tx = store.write(&bot, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("multiple operations");
         assert!(tx.external_signal(&svc, &token, false).await.is_err());
         assert!(
             tx.external_api(&svc, &signal, &req(Op::Me, Value::Null))
@@ -243,6 +244,7 @@ async fn pairing_signal_group_rejoin_and_revoke() {
  INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
  VALUES(app.current_wid(),'new','g','root','owner','visible','[]','quiet','',2,0);").await;
         let mut tx = store.write(&bot, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("signal and read");
         assert_eq!(
             tx.external_signal(&svc, &signal, true)
                 .await
@@ -279,6 +281,7 @@ async fn pairing_signal_group_rejoin_and_revoke() {
         let rebound = tx.external_pair(&svc, &code).await.expect("rebind");
         tx.commit().await.expect("done");
         let mut tx = store.write(&bot, &f).await.expect("tx");
+        tx.lock_workflow().await.expect("multiple operations");
         assert!(tx.external_signal(&svc, &signal, true).await.is_err());
         assert!(tx.external_api(&svc, &token, &r).await.is_err());
         tx.commit().await.expect("finish");
@@ -352,6 +355,8 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
                 .expect("settled")["ok"],
             true
         );
+        tx.commit().await.expect("finish wake");
+        let mut tx = store.write(&operator, &f).await.expect("hold");
         tx.external_owner(&svc, Op::Wake, &json!({"deviceId":"device"}))
             .await
             .expect("hold");
@@ -387,6 +392,7 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         );
         tx.commit().await.expect("ack");
         let mut tx = store.write(&operator, &f).await.expect("recovery");
+        tx.lock_workflow().await.expect("recover and release");
         tx.recover_effects().await.expect("recover");
         assert!(tx.unknown_attempt(&a.key).await.expect("unknown").is_some());
         assert!(tx.claim_due(WAKE, 2).await.expect("no replay").is_empty());
