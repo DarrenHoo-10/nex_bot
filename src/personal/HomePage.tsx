@@ -243,8 +243,8 @@ export function HomePage({ login, signedIn = false }: HomePageProps) {
         <a className="home-logo" href="#top" aria-label="NexBot 首页"><BrandMark size={44}/><NexBotWordmark className="home-wordmark"/></a>
         <div className="home-nav-actions">
           {signedIn ? <a className="home-button" {...webLink}>进入工作台</a> : <>
-            <a {...webLink}>登录</a>
-            <a className="home-button" href="#register">注册</a>
+            <a {...webLink} title="使用邮箱、手机号、Google 或 Apple 登录">登录</a>
+            <a className="home-button" href="#register" title="使用邮箱、手机号、Google 或 Apple 注册">注册</a>
           </>}
         </div>
       </div>

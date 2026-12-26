@@ -6,6 +6,8 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 
 [打开网页版](https://bot.nexorai.com.cn) · [下载客户端](https://bot.nexorai.com.cn/#platforms) · [注册账号](https://bot.nexorai.com.cn/#register) · [查看版本发布](https://github.com/DarrenHoo-10/nex_bot/releases)
 
+[网页版登录](https://bot.nexorai.com.cn/#login)和注册支持邮箱、中国大陆手机号（+86）、Google 和 Apple。邮箱注册使用邮件验证码，无需邀请码。已有邮箱账号的用户首次使用其他方式时，可选择绑定原账号，保留原来的工作区。
+
 ![NexBot 对话界面](doc/ui/account-menu-light.png)
 
 ## 核心能力
