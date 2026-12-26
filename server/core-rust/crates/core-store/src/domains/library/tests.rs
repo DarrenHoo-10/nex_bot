@@ -87,13 +87,9 @@ async fn rollback_revoke_and_late_completion() {
             )
             .is_err()
         );
-        sqlx::raw_sql("CREATE TABLE app.memory_documents(wid uuid,id text,access_level text,version bigint,status text,summary text,content_hash text, PRIMARY KEY(wid,id));
-         CREATE TABLE app.memory_content(wid uuid,document_id text,content text, PRIMARY KEY(wid,document_id));
-         SELECT control.protect('app.memory_content'),control.guard('app.memory_content');
-         SELECT control.protect('app.memory_documents'),control.guard('app.memory_documents'); SELECT control.attach_library_sources();
-         SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
         db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-         INSERT INTO app.memory_documents VALUES(app.current_wid(),'doc','L1',1,'active','abstract','a');
+         INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,version,book_id,summary,access_level)
+            VALUES(app.current_wid(),'doc','personal','local-owner','workspace','Document','doc',repeat('a',64),'{}','active',1,1,1,NULL,'abstract','L1');
          INSERT INTO app.memory_content VALUES(app.current_wid(),'doc','old');
          INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,ciphertext,failures,next_at) VALUES(app.current_wid(),'ch','f',NULL,0,0);
          INSERT INTO app.library_inputs VALUES(app.current_wid(),'document:doc','ch');
@@ -452,19 +448,10 @@ async fn automatic_version_coalesces_without_privacy_reset() {
         let ctx=context(db.wid).await;
         let store=db.store().await;
         let fence=ctx.claim(&store,&call()).await.unwrap();
-        // D27's source tables and the privacy branch of its content trigger.
-        sqlx::raw_sql("CREATE TABLE app.memory_documents(wid uuid,id text,scope text,status text,version bigint,source_json text,PRIMARY KEY(wid,id));
-            CREATE TABLE app.memory_document_versions(wid uuid,document_id text,version bigint,PRIMARY KEY(wid,document_id,version));
-            CREATE TABLE app.memory_content(wid uuid,document_id text,content text,PRIMARY KEY(wid,document_id));
-            SELECT control.protect('app.memory_documents'),control.guard('app.memory_documents');
-            SELECT control.protect('app.memory_document_versions'),control.guard('app.memory_document_versions');
-            SELECT control.protect('app.memory_content'),control.guard('app.memory_content');
-            CREATE TRIGGER edited AFTER UPDATE OF content ON app.memory_content FOR EACH ROW
-              WHEN (OLD.content IS DISTINCT FROM NEW.content AND NOT app.library_automatic_content(NEW.wid,NEW.document_id)) EXECUTE FUNCTION app.privacy_event();
-            CREATE TRIGGER deleted AFTER DELETE ON app.memory_content FOR EACH ROW EXECUTE FUNCTION app.privacy_event();
-            SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
+        // Exercise the D27 privacy trigger installed by the workspace migrations.
         db.seed(&store,&ctx,&fence,r#"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-            INSERT INTO app.memory_documents VALUES(app.current_wid(),'d','workspace','active',1,'{}');
+            INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,version,book_id,summary,access_level)
+            VALUES(app.current_wid(),'d','personal','local-owner','workspace','Document','d',repeat('a',64),'{}','active',1,1,1,NULL,'','L1');
             INSERT INTO app.memory_content VALUES(app.current_wid(),'d','initial');
             INSERT INTO app.matter_pages(wid,document_id,project_key,aliases_json,open,ongoing,concluded_at,turns_json,absorbed_json,auto_version,edits_json,updated_at)
             VALUES(app.current_wid(),'d','project','[]','',false,1,'[]','[]',1,'{}',1);"#).await;
@@ -473,7 +460,8 @@ async fn automatic_version_coalesces_without_privacy_reset() {
         for (step,sql) in [
             r#"UPDATE app.memory_documents SET version=2,source_json='{"actor":"nexagent-matters"}';
             UPDATE app.memory_content SET content='next';
-            INSERT INTO app.memory_document_versions VALUES(app.current_wid(),'d',2);
+            INSERT INTO app.memory_document_versions(wid,document_id,version,content,title,content_hash)
+                SELECT wid,id,version,'next',title,content_hash FROM app.memory_documents WHERE id='d';
             UPDATE app.matter_pages SET auto_version=2;UPDATE app.matter_pages SET updated_at=2;"#,
             "UPDATE app.memory_content SET content='redacted';UPDATE app.matter_pages SET updated_at=3;",
             r#"UPDATE app.memory_documents SET version=3,source_json='{"actor":"owner"}';
@@ -662,14 +650,9 @@ async fn forgotten_matter_does_not_resurface_after_body_erasure() {
         let ctx=context(db.wid).await;
         let store=db.store().await;
         let fence=ctx.claim(&store,&call()).await.unwrap();
-        sqlx::raw_sql("CREATE TABLE app.memory_documents(wid uuid,id text,status text,book_id text,title text,summary text,access_level text,PRIMARY KEY(wid,id));
-            CREATE TABLE app.memory_content(wid uuid,document_id text,content text,PRIMARY KEY(wid,document_id));
-            SELECT control.protect('app.memory_documents'),control.guard('app.memory_documents');
-            SELECT control.protect('app.memory_content'),control.guard('app.memory_content');
-            SELECT control.attach_library_sources();
-            SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
         db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-            INSERT INTO app.memory_documents VALUES(app.current_wid(),'d','active','book','合成事项','旧摘要','L1');
+            INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,version,book_id,summary,access_level)
+            VALUES(app.current_wid(),'d','personal','local-owner','workspace','合成事项','d',repeat('a',64),'{}','active',1,1,1,'book','旧摘要','L1');
             INSERT INTO app.memory_content VALUES(app.current_wid(),'d','');
             INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,ciphertext,failures,next_at) VALUES(app.current_wid(),'ch','f',NULL,0,0);
             INSERT INTO app.library_inputs VALUES(app.current_wid(),'document:d','ch');").await;

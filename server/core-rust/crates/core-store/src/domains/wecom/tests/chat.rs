@@ -133,13 +133,15 @@ impl Hooks<PgRead, PgWrite> for Chat {
     ) -> Pending<'a, Value> {
         unreachable!("unexpected D07 callback")
     }
+    fn export_group<'a>(&'a self, _: &'a mut PgRead, _: &'a Selection) -> Pending<'a, Value> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
+    }
     fn copy_files<'a>(
         &'a self,
         _: &'a mut PgWrite,
         _: &'a str,
-        _: &'a str,
-        _: &'a str,
-    ) -> Pending<'a, String> {
-        unreachable!("unexpected D07 callback")
+        _: &'a mut [(String, String)],
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Err(core_domain::CoreError::MissingService) })
     }
 }

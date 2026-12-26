@@ -2,7 +2,7 @@
 -- Deferred for integration: (wid,workspace_id,owner_user_id) -> memberships,
 -- (wid,model_connection_id,workspace_id,owner_user_id) -> model_connections.
 ALTER TABLE app.bots
-    ADD COLUMN workspace_id text NOT NULL CHECK(workspace_id='personal'),
+    ADD COLUMN workspace_id text NOT NULL DEFAULT 'personal' CHECK(workspace_id='personal'),
     ADD COLUMN name text NOT NULL DEFAULT '',
     ADD COLUMN instructions text NOT NULL DEFAULT '',
     ADD COLUMN model_connection_id text,

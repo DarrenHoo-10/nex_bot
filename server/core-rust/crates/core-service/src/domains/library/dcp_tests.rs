@@ -193,9 +193,10 @@ impl Executor for Device {
         _: &'a WorkspaceContext,
         _: &'a str,
         _: Uuid,
+        _: Uuid,
         _: &'a Call,
-    ) -> Pending<'a, Option<Value>> {
-        unreachable!()
+    ) -> Pending<'a, sessions::ReceiptStatus> {
+        Box::pin(async { Err(CoreError::MissingService) })
     }
     fn publish(&self, _: Uuid, _: &str, _: Value) {
         unreachable!()
@@ -241,8 +242,13 @@ impl Sessions<PgRead, PgWrite> for Device {
     }
 }
 impl stats::Identity for Device {
-    fn owner<'a>(&'a self, _: &'a mut PgRead) -> Pending<'a, Option<stats::Owner>> {
-        unreachable!()
+    fn owner<'a>(
+        &'a self,
+        _: &'a PgStore,
+        _: &'a WorkspaceContext,
+        _: &'a Call,
+    ) -> Pending<'a, Option<stats::Owner>> {
+        Box::pin(async { Err(CoreError::MissingService) })
     }
 }
 impl environment::Audit for Device {

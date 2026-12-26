@@ -164,6 +164,11 @@ impl Mirror {
                 .map(|k| quote(fields.iter().find(|c| c.source == *k).expect("key").target))
                 .collect::<Vec<_>>()
                 .join(",");
+            // Mirror names are derived only from this fixture. Production tables
+            // still need their own explicit lifecycle policies.
+            if fields.iter().any(|field| field.target == "bot_id") {
+                writeln!(self.ddl, "SELECT control.register_bot_table('app.{target}', '不适用', 'real_schema test mirror');").expect("fixture bot policy");
+            }
             maps.push(Mapping::copy(table, target, keys, fields.leak()));
             writeln!(
                 self.ddl,

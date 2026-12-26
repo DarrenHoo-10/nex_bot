@@ -357,11 +357,24 @@ async fn concurrent_claim_and_history_plan() {
  .bind(db.wid).bind(db.wid).fetch_all(tx.connection()).await.unwrap();
         assert!(plan.join(" ").contains("feishu_due"), "{plan:?}");
         let mut second = store.write(&ctx, &f).await.unwrap();
-        tx.consume_nonce("test", now() + 5000).await.unwrap();
+        let deadline = now() + 5000;
+        tx.consume_nonce("test", deadline).await.unwrap();
         let (result, commit) =
-            tokio::join!(second.consume_nonce("test", now() + 5000), tx.commit());
+            tokio::join!(second.consume_nonce("test", deadline + 5000), tx.commit());
         commit.unwrap();
-        assert_eq!(result, Err(CoreError::Unauthorized));
+        assert!(matches!(
+            result,
+            Err(CoreError::Busy | CoreError::Unauthorized)
+        ));
+        let saved: Vec<i64> = sqlx::query_scalar(
+            "SELECT deadline FROM control.identity_nonce WHERE wid=$1 AND nonce='test'",
+        )
+        .bind(db.wid)
+        .fetch_all(second.connection())
+        .await
+        .unwrap();
+        assert_eq!(saved, [deadline]);
+        second.commit().await.unwrap();
     }
     isolated(scenario).await
 }

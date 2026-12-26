@@ -207,6 +207,23 @@ async fn history_and_report_replay() {
     }).await
 }
 
+impl bots::AttachmentStatus<PgWrite> for Local {
+    fn attachment_status<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        operation: &'a str,
+        bot: &'a str,
+    ) -> Reply<'a, bots::AttachmentState> {
+        use crate::domains::attachments::AttachmentProgress;
+        Box::pin(async move {
+            Ok(match tx.attachment_progress(operation, bot).await? {
+                AttachmentProgress::Complete => bots::AttachmentState::Complete,
+                AttachmentProgress::Pending => bots::AttachmentState::Pending,
+                AttachmentProgress::NeedsRetry => bots::AttachmentState::NeedsRetry,
+            })
+        })
+    }
+}
 impl bots::Links<PgWrite> for Local {
     fn authorize<'a>(
         &'a self,
@@ -231,9 +248,6 @@ impl bots::Links<PgWrite> for Local {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
     fn inspect<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Reply<'a, bots::Impact> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
-    fn clean<'a>(&'a self, _: &'a mut PgWrite, _: bots::Cleanup<'a>) -> Reply<'a, bots::Page> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
     fn reserve_object<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Reply<'a, bool> {
@@ -305,7 +319,8 @@ async fn role_is_created_once_and_models_follow_its_current_owner() {
         assert!(!view.to_string().contains("fixture-ref"));
         drop(read);
         db.seed(&store,&ctx,&fence,
-            "INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'foreign','other','local-owner','active');
+            "INSERT INTO app.users VALUES(app.current_wid(),'other-owner','active');
+             INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'foreign','personal','other-owner','active');
              UPDATE app.agent_roles SET bot_id='foreign' WHERE role='finance_assistant';"
         ).await;
         assert!(
@@ -323,7 +338,7 @@ async fn role_is_created_once_and_models_follow_its_current_owner() {
         drop(tx);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM app.bots WHERE workspace_id='personal'"
+                "SELECT count(*) FROM app.bots WHERE workspace_id='personal' AND owner_user_id='local-owner'"
             )
             .fetch_one(&db.admin)
             .await

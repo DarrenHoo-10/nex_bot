@@ -334,7 +334,8 @@ async fn generation_dedupe_recovery() {
             &store,
             &ctx,
             &fence,
-            "UPDATE app.bots SET workspace_id='other' WHERE id='b'",
+            "INSERT INTO app.users VALUES(app.current_wid(),'other-owner','active');
+             UPDATE app.bots SET owner_user_id='other-owner' WHERE id='b'",
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
