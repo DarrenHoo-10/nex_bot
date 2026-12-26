@@ -204,10 +204,11 @@ impl Link {
         if outbound.same_as(&inbound) || target.wid.is_nil() || epoch == 0 {
             return Err(CoreError::Invalid);
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut http = reqwest::Client::builder()
             .no_proxy()
             .retry(reqwest::retry::never())
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(35))
             .redirect(reqwest::redirect::Policy::none());
         let base = if let Ok(a) = address.parse::<std::net::SocketAddr>()
             && a.ip().is_loopback()

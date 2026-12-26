@@ -152,6 +152,9 @@ async fn unbind_ack_loss_takeover_and_reconcile() {
         .unwrap();
         assert_eq!(history[0]["uuid"], rotated.uuid);
         assert_eq!(history[0]["next"], next);
+        let mut reuse = rotated.clone();
+        reuse.source_key = "new-operation".into();
+        assert!(tx.reserve_feishu(p, &reuse, true).await.is_err());
         let old_part = rotated.clone();
         rotated.uuid = next;
         tx.close_feishu_send(p, &old_part, "lost rotation acknowledgement")
@@ -295,12 +298,26 @@ async fn unbind_ack_loss_takeover_and_reconcile() {
             assert!(tx.next_feishu(old, clock + 4999).await.unwrap().is_none());
         }
         assert!(tx.next_feishu(old, clock + 999999).await.unwrap().is_none());
+        for delta in [1200000, 2400000] {
+            clock += delta;
+            assert_eq!(
+                tx.next_feishu(old, clock).await.unwrap().unwrap().digest,
+                new.digest
+            )
+        }
+        assert!(
+            tx.next_feishu(old, clock + 5000000)
+                .await
+                .unwrap()
+                .is_none()
+        );
         tx.recover_feishu().await.unwrap();
         assert_eq!(
             tx.next_feishu(old, clock).await.unwrap().unwrap().digest,
             new.digest
         );
         tx.purge_feishu(&a.issuer, &a.subject).await.unwrap();
+        assert!(tx.clean_feishu_account().await.unwrap());
         tx.feishu_live(n, &new.scope).await.unwrap();
         tx.commit().await.unwrap();
         let log: (String, String) =
@@ -495,4 +512,166 @@ async fn gateway_crash_new_epoch_fences_old_socket_and_deduplicates() {
         tx.commit().await.unwrap();
     })
     .await
+}
+
+#[tokio::test]
+async fn reclaims_real_version_and_deduplicates_business_rejections() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.edge_store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let a = socket_fixture(&mut tx).await;
+        sqlx::query("UPDATE control.shared_feishu_apps SET bot_open_id='robot'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO control.feishu_group_claims(wid,app_id,tenant_key,chat_id,issuer,subject,actor_open_id,version,enabled)
+            VALUES($1,'app','tenant','group','fixture','principal','alice',4,false)").bind(db.wid).execute(tx.connection()).await.unwrap();
+        let mut mention = event("first", true, "hi");
+        mention.event["message"]["mentions"] = json!([{"id":{"open_id":"robot"}}]);
+        assert!(tx.feishu_receive(&mention, Some(&a), db.wid).await.unwrap());
+        let version: i64 = sqlx::query_scalar(
+            "SELECT binding_version FROM control.feishu_router_inbox WHERE message_id='first'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(version, 5);
+        let claim = tx.feishu_change(&a, "claim", "app", "group").await.unwrap();
+        assert_eq!(claim["version"], 5);
+        let target = RouteTarget {
+            wid: db.wid,
+            target: Target::Workspace,
+        };
+        let mut delivered = false;
+        for _ in 0..2 {
+            let d = tx.next_feishu(target, 1).await.unwrap().unwrap();
+            if d.message_id == "first" {
+                delivered = true;
+                assert_eq!(d.scope.binding_version, 5)
+            }
+        }
+        assert!(delivered);
+        sqlx::query("UPDATE control.feishu_group_claims SET enabled=false,subject='different'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let mut conflict = event("conflict", true, "hi");
+        conflict.event["message"]["mentions"] = mention.event["message"]["mentions"].clone();
+        let mut foreign = event("foreign", false, "hi");
+        foreign.tenant = "another".into();
+        let code = tx.feishu_change(&a, "bind", "app", "").await.unwrap();
+        let mut occupied = event("occupied", false, code["code"].as_str().unwrap());
+        occupied.actor = "another".into();
+        for x in [foreign, conflict, occupied] {
+            assert!(tx.feishu_receive(&x, Some(&a), db.wid).await.unwrap());
+            assert!(!tx.feishu_receive(&x, Some(&a), db.wid).await.unwrap());
+            let status: String = sqlx::query_scalar(
+                "SELECT state FROM control.feishu_router_inbox WHERE message_id=$1",
+            )
+            .bind(&x.id)
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(status, "ignored");
+        }
+        tx.commit().await.unwrap();
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM control.feishu_router_inbox WHERE state='ignored'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(kept, 3);
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn statement_cursor_and_bounded_recovery_purge() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.edge_store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let a = socket_fixture(&mut tx).await;
+        let before: i64 =
+            sqlx::query_scalar("SELECT cursor_value FROM control.edge_head WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO control.feishu_router_inbox(wid,app_id,tenant_key,chat_id,message_id,payload,state,target_issuer,target_subject)
+            SELECT $1,'app','tenant','direct',i::text,'{}','pending','fixture','principal' FROM generate_series(1,500) i").bind(db.wid).execute(tx.connection()).await.unwrap();
+        let after: i64 =
+            sqlx::query_scalar("SELECT cursor_value FROM control.edge_head WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+        assert_eq!(after, before + 1);
+        tx.commit().await.unwrap();
+        for n in [128, 256, 384, 500] {
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            assert_eq!(tx.recover_feishu().await.unwrap(), n < 500);
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM control.feishu_router_inbox WHERE skip_reason IS NOT NULL",
+            )
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(count, n);
+            tx.commit().await.unwrap();
+        }
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.purge_feishu(&a.issuer, &a.subject).await.unwrap();
+        assert!(tx.feishu_account(db.wid).await.is_err());
+        tx.commit().await.unwrap();
+        for n in [372, 244, 116, 0] {
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            assert!(tx.clean_feishu_account().await.unwrap());
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM control.feishu_router_inbox WHERE target_subject IS NOT NULL",
+            )
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(count, n);
+            tx.commit().await.unwrap();
+        }
+    }
+    isolated(scenario).await
+}
+#[tokio::test]
+async fn card_lane_does_not_wait_for_ordinary_message() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.edge_store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let a = socket_fixture(&mut tx).await;
+        tx.feishu_receive(&event("old", false, "first"), Some(&a), db.wid)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO control.feishu_router_inbox(wid,app_id,tenant_key,chat_id,message_id,payload,state,target_issuer,target_subject,actor_open_id,target_wid,identity_version,binding_version,kind,next_at)
+            VALUES($1,'app','tenant','direct','card','{}','pending','fixture','principal','alice',$1,1,1,'card',10)").bind(db.wid).execute(tx.connection()).await.unwrap();
+        let route = RouteTarget {
+            wid: db.wid,
+            target: Target::Legacy,
+        };
+        assert_eq!(
+            tx.next_feishu(route, 20).await.unwrap().unwrap().kind,
+            "card"
+        );
+        assert_eq!(
+            tx.next_feishu_lane(route, 20, false)
+                .await
+                .unwrap()
+                .unwrap()
+                .message_id,
+            "old"
+        );
+        assert_eq!(tx.feishu_lane_due(db.wid, true).await.unwrap(), Some(5020));
+    }
+    isolated(scenario).await
 }

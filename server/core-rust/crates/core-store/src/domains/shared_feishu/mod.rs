@@ -19,6 +19,7 @@ pub use sends::Reservation;
 mod tests;
 
 pub const ROUTER: &str = "feishu.router";
+pub const CARDS: &str = "feishu.cards";
 pub const LEGACY: &str = "feishu.legacy";
 #[derive(Clone, PartialEq, Eq)]
 pub struct Account {
@@ -36,7 +37,7 @@ pub fn bad(message: &'static str) -> CoreError {
 }
 impl<M: Send> PgTx<M> {
     pub async fn feishu_account(&mut self, target: Uuid) -> Result<Account> {
-        let rows=sqlx::query_as::<_,(String,String,i64)>("SELECT i.issuer,i.subject,i.version FROM control.identity i WHERE wid=$1 AND target_wid=$2 AND revoked_at IS NULL AND NOT EXISTS(SELECT FROM control.deleted_subjects d WHERE d.wid=i.wid AND d.issuer=i.issuer AND d.subject=i.subject) LIMIT 2")
+        let rows=sqlx::query_as::<_,(String,String,i64)>("SELECT i.issuer,i.subject,i.version FROM control.identity i WHERE wid=$1 AND target_wid=$2 AND revoked_at IS NULL AND NOT EXISTS(SELECT FROM control.feishu_cleanup q WHERE q.wid=i.wid AND q.issuer=i.issuer AND q.subject=i.subject) AND NOT EXISTS(SELECT FROM control.deleted_subjects d WHERE d.wid=i.wid AND d.issuer=i.issuer AND d.subject=i.subject) LIMIT 2")
  .bind(self.context().wid()).bind(target).fetch_all(self.connection()).await.map_err(db_error)?;
         if rows.len() != 1 {
             return Err(CoreError::Unauthorized);
@@ -52,8 +53,9 @@ impl<M: Send> PgTx<M> {
     pub async fn feishu_apps(&mut self, a: &Account, managed: bool) -> Result<Value> {
         let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_strip_nulls(jsonb_build_object('appId',f.app_id,'brand',f.brand,'status',f.connection,'canManageChannel',$4::boolean,'bound',b.open_id IS NOT NULL,'tenantKey',b.tenant_key,
  'handoff',CASE WHEN $4 THEN (SELECT jsonb_build_object('authenticatedAt',authenticated_at,'disconnectedAt',disconnected_at,'closedAt',closed_at,
- 'unprocessed',unprocessed_count,'missingBindingVersion',missing_version_count,'pending',pending_count,'sending',sending_count,'unknown',unknown_count)
+ 'unprocessed',unprocessed_count,'skipCounts',skip_counts,'missingBindingVersion',missing_version_count,'pending',pending_count,'sending',sending_count,'unknown',unknown_count)
  FROM control.feishu_handoffs WHERE wid=f.wid AND app_id=f.app_id ORDER BY authenticated_at DESC LIMIT 1) END,
+ 'legacySkipCounts',CASE WHEN $4 THEN (SELECT coalesce(jsonb_object_agg(skip_reason,n),'{}') FROM (SELECT skip_reason,count(*) n FROM control.feishu_router_inbox WHERE wid=f.wid AND app_id=f.app_id AND skip_reason IS NOT NULL GROUP BY skip_reason) reasons) END,
  'legacyUnprocessed',CASE WHEN $4 THEN (SELECT count(*) FROM control.feishu_router_inbox WHERE wid=f.wid AND app_id=f.app_id AND skip_reason IS NOT NULL) END))
  FROM control.shared_feishu_apps f LEFT JOIN control.feishu_account_bindings b ON b.wid=f.wid AND b.app_id=f.app_id AND b.issuer=$2 AND b.subject=$3 AND b.enabled WHERE f.wid=$1 ORDER BY f.app_id,b.tenant_key")
  .bind(self.context().wid()).bind(&a.issuer).bind(&a.subject).bind(managed).fetch_all(self.connection()).await.map_err(db_error)?;
@@ -62,7 +64,7 @@ impl<M: Send> PgTx<M> {
     pub async fn feishu_live(&mut self, target: Uuid, s: &Scope) -> Result<()> {
         let ok=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM control.identity i JOIN control.shared_feishu_apps f ON f.wid=i.wid AND f.app_id=$3
  WHERE i.wid=$1 AND i.target_wid=$2 AND i.version=$8 AND i.revoked_at IS NULL AND f.connection<>'disabled'
- AND NOT EXISTS(SELECT FROM control.deleted_subjects d WHERE d.wid=i.wid AND d.issuer=i.issuer AND d.subject=i.subject)
+ AND NOT EXISTS(SELECT FROM control.feishu_cleanup q WHERE q.wid=i.wid AND q.issuer=i.issuer AND q.subject=i.subject) AND NOT EXISTS(SELECT FROM control.deleted_subjects d WHERE d.wid=i.wid AND d.issuer=i.issuer AND d.subject=i.subject)
  AND CASE WHEN $9 THEN EXISTS(SELECT FROM control.feishu_group_claims c WHERE c.wid=i.wid AND c.app_id=$3 AND c.tenant_key=$4 AND c.chat_id=$5 AND c.enabled AND c.version=$7 AND c.issuer=i.issuer AND c.subject=i.subject AND c.actor_open_id=$6)
  ELSE EXISTS(SELECT FROM control.feishu_account_bindings b JOIN control.feishu_private_chats p USING(wid,app_id,tenant_key,open_id,version)
  WHERE b.wid=i.wid AND b.app_id=$3 AND b.tenant_key=$4 AND p.chat_id=$5 AND b.open_id=$6 AND b.version=$7 AND b.enabled AND b.issuer=i.issuer AND b.subject=i.subject) END)")
@@ -83,9 +85,7 @@ impl PgWrite {
         chat: &str,
     ) -> Result<Value> {
         let w = self.context().wid();
-        if action != "unbind" {
-            self.lock_channel(app).await?;
-        }
+        self.lock_channel(app).await?;
         if self.feishu_account(a.wid).await? != *a {
             return Err(CoreError::Unauthorized);
         }
@@ -122,6 +122,7 @@ impl PgWrite {
  VALUES($1,$2,$3,$4,$5,'claim','{}','pending',$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
  .bind(w).bind(app).bind(&tenant).bind(chat).bind(format!("claim:{}:{version}",a.wid)).bind(&a.issuer).bind(&a.subject).bind(a.wid).bind(a.version).bind(version).bind(actor).execute(self.connection()).await.map_err(db_error)?;
                 self.wake_feishu();
+                return Ok(json!({"ok":true,"version":version}));
             }
             _ => return Err(CoreError::Invalid),
         }
@@ -129,27 +130,57 @@ impl PgWrite {
     }
     fn wake_feishu(&mut self) {
         self.notify_on_commit(ROUTER);
-        self.notify_on_commit(LEGACY)
+        self.notify_on_commit(LEGACY);
+        self.notify_on_commit(CARDS)
     }
     pub async fn purge_feishu(&mut self, issuer: &str, subject: &str) -> Result<()> {
         let w = self.context().wid();
+        sqlx::query("INSERT INTO control.feishu_cleanup VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(w)
+            .bind(issuer)
+            .bind(subject)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        self.notify_on_commit(ROUTER);
+        Ok(())
+    }
+    // One batch per transaction. Keep the fence until the dependent rows
+    // are gone, deleting the membership proofs before their owner rows.
+    pub async fn clean_feishu_account(&mut self) -> Result<bool> {
+        let w = self.context().wid();
+        let Some((issuer,subject))=sqlx::query_as::<_,(String,String)>("SELECT issuer,subject FROM control.feishu_cleanup WHERE wid=$1 ORDER BY issuer,subject LIMIT 1 FOR UPDATE SKIP LOCKED")
+            .bind(w).fetch_optional(self.connection()).await.map_err(db_error)? else{return Ok(false)};
+        let issuer = issuer.as_str();
+        let subject = subject.as_str();
         for sql in [
-            "DELETE FROM control.feishu_group_members m WHERE (wid,app_id,tenant_key,open_id) IN (SELECT wid,app_id,tenant_key,open_id FROM control.feishu_account_bindings WHERE wid=$1 AND issuer=$2 AND subject=$3 UNION SELECT wid,app_id,tenant_key,actor_open_id FROM control.feishu_group_claims WHERE wid=$1 AND issuer=$2 AND subject=$3) AND NOT EXISTS (SELECT FROM control.feishu_account_bindings b WHERE b.wid=m.wid AND b.app_id=m.app_id AND b.tenant_key=m.tenant_key AND b.open_id=m.open_id AND b.enabled AND (b.issuer,b.subject)<>($2,$3))",
-            "DELETE FROM control.feishu_private_chats WHERE (wid,app_id,tenant_key,open_id) IN (SELECT wid,app_id,tenant_key,open_id FROM control.feishu_account_bindings WHERE wid=$1 AND issuer=$2 AND subject=$3)",
-            "UPDATE control.feishu_router_inbox SET state=CASE WHEN state='pending' THEN 'ignored' ELSE state END,payload='{}',target_wid=NULL,target_issuer=NULL,target_subject=NULL,card_response=NULL,actor_open_id=NULL,binding_version=NULL WHERE wid=$1 AND target_issuer=$2 AND target_subject=$3",
-            "DELETE FROM control.feishu_account_codes WHERE wid=$1 AND issuer=$2 AND subject=$3",
-            "DELETE FROM control.feishu_group_claims WHERE wid=$1 AND issuer=$2 AND subject=$3",
-            "DELETE FROM control.feishu_account_bindings WHERE wid=$1 AND issuer=$2 AND subject=$3",
+            "DELETE FROM control.feishu_group_members m WHERE ctid IN (SELECT ctid FROM control.feishu_group_members m WHERE (wid,app_id,tenant_key,open_id) IN (SELECT wid,app_id,tenant_key,open_id FROM control.feishu_account_bindings WHERE wid=$1 AND issuer=$2 AND subject=$3 UNION SELECT wid,app_id,tenant_key,actor_open_id FROM control.feishu_group_claims WHERE wid=$1 AND issuer=$2 AND subject=$3) AND NOT EXISTS (SELECT FROM control.feishu_account_bindings b WHERE b.wid=m.wid AND b.app_id=m.app_id AND b.tenant_key=m.tenant_key AND b.open_id=m.open_id AND b.enabled AND (b.issuer,b.subject)<>($2,$3)) LIMIT 128 FOR UPDATE)",
+            "DELETE FROM control.feishu_private_chats WHERE ctid IN (SELECT ctid FROM control.feishu_private_chats WHERE (wid,app_id,tenant_key,open_id) IN (SELECT wid,app_id,tenant_key,open_id FROM control.feishu_account_bindings WHERE wid=$1 AND issuer=$2 AND subject=$3) LIMIT 128 FOR UPDATE)",
+            "UPDATE control.feishu_router_inbox SET state=CASE WHEN state='pending' THEN 'ignored' ELSE state END,payload='{}',target_wid=NULL,target_issuer=NULL,target_subject=NULL,card_response=NULL,actor_open_id=NULL,binding_version=NULL WHERE ctid IN (SELECT ctid FROM control.feishu_router_inbox WHERE wid=$1 AND target_issuer=$2 AND target_subject=$3 LIMIT 128 FOR UPDATE)",
+            "DELETE FROM control.feishu_account_codes WHERE ctid IN (SELECT ctid FROM control.feishu_account_codes WHERE wid=$1 AND issuer=$2 AND subject=$3 LIMIT 128 FOR UPDATE)",
+            "DELETE FROM control.feishu_group_claims WHERE ctid IN (SELECT ctid FROM control.feishu_group_claims WHERE wid=$1 AND issuer=$2 AND subject=$3 LIMIT 128 FOR UPDATE)",
+            "DELETE FROM control.feishu_account_bindings WHERE ctid IN (SELECT ctid FROM control.feishu_account_bindings WHERE wid=$1 AND issuer=$2 AND subject=$3 LIMIT 128 FOR UPDATE)",
         ] {
-            sqlx::query(sql)
+            let n = sqlx::query(sql)
                 .bind(w)
                 .bind(issuer)
                 .bind(subject)
                 .execute(self.connection())
                 .await
-                .map_err(db_error)?;
+                .map_err(db_error)?
+                .rows_affected();
+            if n == 128 {
+                return Ok(true);
+            }
         }
-        Ok(())
+        sqlx::query("DELETE FROM control.feishu_cleanup WHERE wid=$1 AND issuer=$2 AND subject=$3")
+            .bind(w)
+            .bind(issuer)
+            .bind(subject)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(true)
     }
 }
 impl<M: Send> PgTx<M> {
@@ -167,8 +198,11 @@ impl<M: Send> PgTx<M> {
         })
     }
     pub async fn feishu_due(&mut self, target: Uuid) -> Result<Option<i64>> {
-        sqlx::query_scalar("SELECT next_at FROM control.feishu_router_inbox WHERE wid=$1 AND target_wid=$2 AND state='pending' AND dispatch_count<10 ORDER BY next_at LIMIT 1")
- .bind(self.context().wid()).bind(target).fetch_optional(self.connection()).await.map_err(db_error)
+        self.feishu_lane_due(target, false).await
+    }
+    pub async fn feishu_lane_due(&mut self, target: Uuid, card: bool) -> Result<Option<i64>> {
+        sqlx::query_scalar("SELECT next_at FROM control.feishu_router_inbox WHERE wid=$1 AND target_wid=$2 AND state='pending' AND dispatch_count<12 AND (kind='card')=$3 ORDER BY next_at LIMIT 1")
+ .bind(self.context().wid()).bind(target).bind(card).fetch_optional(self.connection()).await.map_err(db_error)
     }
 }
 impl PgWrite {

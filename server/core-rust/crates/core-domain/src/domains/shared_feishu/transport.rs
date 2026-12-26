@@ -32,6 +32,10 @@ async fn read_response(response: reqwest::Response) -> Result<Value> {
     check_response(status, &data)?;
     Ok(data)
 }
+fn offline(status: &Value) -> bool {
+    matches!(status.get("online_instance_cnt"), None | Some(Value::Null))
+        || status["online_instance_cnt"].as_u64() == Some(0)
+}
 impl Credentials {
     pub fn origin(&self) -> Result<&'static str> {
         match self.brand.as_str() {
@@ -62,7 +66,7 @@ impl Credentials {
     pub async fn connect(&self) -> Result<Connection> {
         let api = self.authenticate().await?;
         let status = api.get("/open-apis/event/v1/connection").await?;
-        if status["online_instance_cnt"].as_u64() != Some(0) {
+        if !offline(&status) {
             return Err(CoreError::Busy);
         }
         let resp = read_response(
@@ -280,7 +284,7 @@ impl Api {
         let mut body=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image_type\"\r\n\r\nmessage\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"sticker.png\"\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
         body.extend(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let v: Value = self
+        let resp = self
             .http
             .post(format!("{}/open-apis/im/v1/images", self.origin))
             .header(
@@ -291,22 +295,14 @@ impl Api {
             .body(body)
             .send()
             .await
-            .map_err(dispatch_error)?
-            .json()
-            .await
-            .map_err(|_| CoreError::UnknownEffect)?;
-        if v["code"] != 0 {
-            return Err(CoreError::UnknownEffect);
-        }
-        Ok(Outcome {
-            state: "sent".into(),
-            message_id: Some(
-                field(&v["data"]["image_key"])
-                    .map_err(|_| CoreError::UnknownEffect)?
-                    .to_owned(),
-            ),
-            evidence: Some("image_key".into()),
-        })
+            .map_err(dispatch_error)?;
+        let status = resp.status().as_u16();
+        let v = resp.json::<Value>().await.unwrap_or_default();
+        let id = v["data"]["image_key"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(api_outcome(status, &v, id))
     }
     pub async fn message(&self, id: &str) -> Result<Value> {
         let v = self
@@ -358,8 +354,7 @@ impl Api {
             .await
             .map_err(dispatch_error)?;
         let status = resp.status();
-        let v: Value = resp.json().await.map_err(|_| CoreError::UnknownEffect)?;
-        let code = v["code"].as_i64().ok_or(CoreError::UnknownEffect)?;
+        let v = resp.json::<Value>().await.unwrap_or_default();
         let id = if s.msg_type == "reaction" {
             v["data"]["reaction_id"].as_str().map(str::to_owned)
         } else if s.operation == "patch" {
@@ -370,25 +365,27 @@ impl Api {
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
         };
-        let state = if status.is_success() && code == 0 && id.is_some() {
-            "sent"
-        } else if status.is_server_error() || code == 0 {
-            "unknown"
-        } else if status.as_u16() == 429
-            || matches!(
-                code,
-                230049 | 230020 | 99991400 | 99991661 | 99991663 | 99991668 | 99991671 | 99991677
-            )
-        {
-            "retry"
-        } else {
-            "failed"
-        };
-        Ok(Outcome {
-            state: state.into(),
-            message_id: id.filter(|_| state == "sent"),
-            evidence: Some(format!("api:{code}")),
-        })
+        Ok(api_outcome(status.as_u16(), &v, id))
+    }
+}
+fn api_outcome(status: u16, v: &Value, id: Option<String>) -> Outcome {
+    let code = v["code"].as_i64();
+    let state = match (status, code) {
+        (200..=299, Some(0)) if id.is_some() => "sent",
+        (408 | 500.., _) => "unknown",
+        (429, _) => "retry",
+        (
+            _,
+            Some(230049 | 230020 | 99991400 | 99991661 | 99991663 | 99991668 | 99991671 | 99991677),
+        ) => "retry",
+        (400..=499, _) => "failed",
+        (_, Some(n)) if n != 0 => "failed",
+        _ => "unknown",
+    };
+    Outcome {
+        state: state.into(),
+        message_id: id.filter(|_| state == "sent"),
+        evidence: Some(code.map_or_else(|| format!("http:{status}"), |n| format!("api:{n}"))),
     }
 }
 /// Connection establishment and request construction cannot have sent a
@@ -550,17 +547,36 @@ pub struct Connection {
 }
 impl Connection {
     pub async fn serve<F: Fn(Value) -> Fut, Fut: Future<Output = Result<Option<Value>>>>(
-        mut self,
+        self,
         stop: tokio_util::sync::CancellationToken,
         receive: F,
     ) -> Result<()> {
+        self.serve_until(stop.cancelled(), receive).await
+    }
+    pub async fn serve_until<F: Fn(Value) -> Fut, Fut: Future<Output = Result<Option<Value>>>>(
+        mut self,
+        shutdown: impl Future<Output = ()>,
+        receive: F,
+    ) -> Result<()> {
+        tokio::pin!(shutdown);
         let mut ping = tokio::time::interval(self.interval);
         let mut cache = Cache::default();
         let mut pending = FuturesUnordered::new();
         let mut last = Instant::now();
         loop {
             let write = tokio::select! {
-            _=stop.cancelled()=>{let _=self.socket.close(None).await;return Ok(())}
+            biased;
+            _=&mut shutdown=>{
+                // No more reads. Finish the already accepted callbacks and flush
+                // their receipts before Close, within the job's drain budget.
+                let _=tokio::time::timeout(Duration::from_millis(1800),async{
+                    while let Some(ack)=pending.next().await{
+                        if self.socket.send(ack).await.is_err(){break}
+                    }
+                }).await;
+                let _=tokio::time::timeout(Duration::from_millis(400),self.socket.close(None)).await;
+                return Ok(())
+            }
             _=ping.tick()=>{
             if last.elapsed()>self.interval*2{return Err(CoreError::Timeout)}
             Frame{service:self.service,headers:vec![Header{key:"type".into(),value:"ping".into()}],..Frame::default()}.wire()
@@ -568,11 +584,22 @@ impl Connection {
             Some(ack)=pending.next()=>ack,
             item=self.socket.next(),if pending.len()<32=>{
             let Some(Ok(message))=item else{return Err(CoreError::Busy)};
+            if message.is_close(){
+                let _=tokio::time::timeout(Duration::from_millis(250),self.socket.flush()).await;
+                return Ok(())
+            }
             let Message::Binary(bytes)=message else{continue};
             last=Instant::now();
-            let mut f=Frame::decode(bytes).map_err(|_|CoreError::Invalid)?;
+            let Ok(mut f)=Frame::decode(bytes) else{eprintln!("Feishu dropped malformed WebSocket frame");continue};
             if f.method!=1||f.attr("type")!=Some("event"){continue}
-            let Some(v)=cache.merge(&f)? else{continue};
+            let v=match cache.merge(&f){
+                Ok(Some(v))=>v,Ok(None)=>continue,
+                Err(_)=>{
+                    if let Some(key)=f.attr("message_id"){cache.0.remove(key);}
+                    eprintln!("Feishu dropped malformed event fragment");
+                    continue
+                }
+            };
             let action=receive(v);
             pending.push(async move{
             let start=Instant::now();
@@ -588,7 +615,7 @@ impl Connection {
             continue
             }
             };
-            tokio::time::timeout(Duration::from_secs(5), self.socket.send(write))
+            tokio::time::timeout(Duration::from_millis(800), self.socket.send(write))
                 .await
                 .map_err(|_| CoreError::Timeout)?
                 .map_err(|_| CoreError::Busy)?;
@@ -697,6 +724,23 @@ mod tests {
         assert_eq!(send_outcome(Err(CoreError::UnknownEffect)).state, "unknown");
         assert_eq!(send_outcome(Err(CoreError::Invalid)).state, "failed");
         assert_eq!(before_send(&CoreError::Timeout).state, "retry");
+    }
+    #[test]
+    fn connection_status_and_upload_rejections() {
+        assert!(offline(&json!({})));
+        assert!(offline(&json!({"online_instance_cnt":0})));
+        for n in [json!(1), json!("bad")] {
+            assert!(!offline(&json!({"online_instance_cnt":n})))
+        }
+        for (status, v, expected) in [
+            (429, json!({}), "retry"),
+            (400, json!({"code":123}), "failed"),
+            (200, json!({"code":99991400}), "retry"),
+            (200, json!({"code":0}), "unknown"),
+            (503, json!({"code":123}), "unknown"),
+        ] {
+            assert_eq!(api_outcome(status, &v, None).state, expected);
+        }
     }
     #[test]
     fn ordered_fragments_and_duplicates() {
@@ -904,6 +948,110 @@ mod socket_tests {
     use tokio::{net::TcpListener, sync::Notify, time::timeout};
     use tokio_util::sync::CancellationToken;
 
+    fn event(seq: u64) -> Frame {
+        Frame {
+            seq,
+            method: 1,
+            service: 1,
+            headers: vec![Header {
+                key: "type".into(),
+                value: "event".into(),
+            }],
+            payload: b"{}".to_vec(),
+            ..Frame::default()
+        }
+    }
+    #[tokio::test]
+    async fn revoked_socket_drains_ack_before_close_and_ignores_bad_fragment() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let revoke = CancellationToken::new();
+        let peer = async {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let mut bad = event(1);
+            bad.headers.push(Header {
+                key: "seq".into(),
+                value: "7".into(),
+            });
+            ws.send(bad.wire()).await.unwrap();
+            ws.send(event(2).wire()).await.unwrap();
+            let mut ack = false;
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Binary(v) => {
+                        let f = Frame::decode(v).unwrap();
+                        if f.method == 1 {
+                            assert_eq!(f.seq, 2);
+                            assert_eq!(
+                                serde_json::from_slice::<Value>(&f.payload).unwrap()["code"],
+                                200
+                            );
+                            ack = true;
+                        }
+                    }
+                    Message::Close(_) => {
+                        assert!(ack);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let client = async {
+            let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            Connection {
+                socket,
+                service: 1,
+                interval: Duration::from_secs(60),
+            }
+            .serve_until(revoke.cancelled(), |_| async {
+                revoke.cancel();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(None)
+            })
+            .await
+            .unwrap()
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(client, peer);
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn peer_close_exits_before_next_heartbeat() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let peer = async {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            ws.close(None).await.unwrap();
+            let _ = ws.next().await;
+        };
+        let client = async {
+            let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            Connection {
+                socket,
+                service: 1,
+                interval: Duration::from_secs(60),
+            }
+            .serve(CancellationToken::new(), |_| async { Ok(None) })
+            .await
+            .unwrap()
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::join!(client, peer);
+        })
+        .await
+        .unwrap();
+    }
     /// Two events on one socket. Event 1 is waiting for a simulated commit.
     /// Event 2 must be processed and acknowledged without releasing event 1.
     #[tokio::test]

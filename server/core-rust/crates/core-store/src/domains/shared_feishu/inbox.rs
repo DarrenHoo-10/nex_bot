@@ -16,7 +16,7 @@ impl<M: Send> PgTx<M> {
     }
     pub async fn binding_candidate(&mut self, x: &Incoming, primary: Uuid) -> Result<Option<Uuid>> {
         sqlx::query_scalar("SELECT i.target_wid FROM control.identity i JOIN control.shared_feishu_apps f USING(wid)
- WHERE i.wid=$1 AND f.app_id=$2 AND i.revoked_at IS NULL AND
+ WHERE i.wid=$1 AND f.app_id=$2 AND i.revoked_at IS NULL AND NOT EXISTS(SELECT FROM control.feishu_cleanup q WHERE q.wid=i.wid AND q.issuer=i.issuer AND q.subject=i.subject) AND
  ((i.target_wid=$3 AND f.owner_open_id=$4 AND $5::text IS NULL)
  OR EXISTS(SELECT FROM control.feishu_account_codes c WHERE c.wid=i.wid AND c.app_id=$2 AND c.code_hash=$5 AND c.issuer=i.issuer AND c.subject=i.subject AND c.consumed_at IS NULL AND c.expires_at>$6)
  OR ($5 IS NULL AND EXISTS(SELECT FROM control.feishu_account_bindings b WHERE b.wid=i.wid AND b.app_id=$2 AND b.open_id=$4 AND b.tenant_key=$7 AND b.enabled AND b.issuer=i.issuer AND b.subject=i.subject)))
@@ -45,14 +45,49 @@ impl PgWrite {
         let (bot, owner) = self.lock_channel(&x.app).await?;
         let tenant:Option<String>=sqlx::query_scalar("SELECT tenant_key FROM control.feishu_account_bindings WHERE wid=$1 AND app_id=$2 LIMIT 1")
  .bind(w).bind(&x.app).fetch_optional(self.connection()).await.map_err(db_error)?;
-        if tenant.as_ref().is_some_and(|t| t != &x.tenant) {
-            return Err(bad("tenant_mismatch"));
-        }
         let new=sqlx::query("INSERT INTO control.feishu_router_inbox(wid,app_id,tenant_key,chat_id,message_id,payload,state,actor_open_id,kind) VALUES($1,$2,$3,$4,$5,'{}','ignored',$6,$7) ON CONFLICT DO NOTHING")
  .bind(w).bind(&x.app).bind(&x.tenant).bind(&x.chat).bind(&x.id).bind(&x.actor).bind(x.kind).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if new == 0 {
             return Ok(false);
         }
+        // Preserve the dedup key on business rejection. Roll back any partial
+        // membership, binding or code consumption, not the durable ignored row.
+        if tenant.as_ref().is_some_and(|t| t != &x.tenant) {
+            return Ok(true);
+        }
+        sqlx::query("SAVEPOINT feishu_business")
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        let result = self
+            .pin_feishu(x, authorized, primary, observed, (bot, owner))
+            .await;
+        let handled = matches!(result, Err(CoreError::Unauthorized | CoreError::Forbidden))
+            || matches!(&result,Err(CoreError::Legacy{message,..}) if matches!(message.as_ref(),"group_already_claimed"|"actor_already_bound"|"binding_required"|"verified_group_membership_required"));
+        if handled {
+            sqlx::query("ROLLBACK TO SAVEPOINT feishu_business")
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        } else {
+            result?;
+        }
+        sqlx::query("RELEASE SAVEPOINT feishu_business")
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(true)
+    }
+    async fn pin_feishu(
+        &mut self,
+        x: &Incoming,
+        authorized: Option<&Account>,
+        primary: Uuid,
+        observed: Option<&Value>,
+        channel: (Option<String>, Option<String>),
+    ) -> Result<bool> {
+        let w = self.context().wid();
+        let (bot, owner) = channel;
         if let Some(prior) = observed
             && self.feishu_observation(x).await? != *prior
         {
@@ -65,6 +100,9 @@ impl PgWrite {
             return Err(CoreError::Unauthorized);
         }
         let is_code = x.code_hash.is_some();
+        if is_code && authorized.is_none() {
+            return Ok(true);
+        }
         if let Some(a) = authorized
             && (is_code
                 || (x.kind == "message" && owner.as_ref() == Some(&x.actor) && a.wid == primary))
@@ -75,6 +113,9 @@ impl PgWrite {
             } else {
                 true
             };
+            if !ok {
+                return Ok(true);
+            }
             if ok {
                 // Keep old disabled actors as tombstones so cycling through two actors
                 // cannot restore an old binding version.
@@ -105,8 +146,9 @@ impl PgWrite {
                     .as_array()
                     .is_some_and(|ms| ms.iter().any(|m| m["id"]["open_id"] == bot))
             {
-                self.feishu_change(a, "claim", &x.app, &x.chat).await?;
-                pin = Some((b.0.clone(), b.1.clone(), 1, b.3.clone()));
+                let claimed = self.feishu_change(a, "claim", &x.app, &x.chat).await?;
+                let version = claimed["version"].as_i64().ok_or(CoreError::Internal)?;
+                pin = Some((b.0.clone(), b.1.clone(), version, b.3.clone()));
             } else {
                 pin = claim
             }
@@ -136,10 +178,21 @@ impl PgWrite {
     }
     /// Lock one row per transaction. Expiry redelivers the same receipt key.
     pub async fn next_feishu(&mut self, route: RouteTarget, at: i64) -> Result<Option<Delivery>> {
+        if let Some(d) = self.next_feishu_lane(route, at, true).await? {
+            return Ok(Some(d));
+        }
+        self.next_feishu_lane(route, at, false).await
+    }
+    pub async fn next_feishu_lane(
+        &mut self,
+        route: RouteTarget,
+        at: i64,
+        card: bool,
+    ) -> Result<Option<Delivery>> {
         let w = self.context().wid();
-        let row=sqlx::query("WITH due AS (SELECT wid,app_id,tenant_key,chat_id,message_id FROM control.feishu_router_inbox WHERE wid=$1 AND target_wid=$2 AND state='pending' AND dispatch_count<10 AND next_at<=$3 ORDER BY next_at,app_id,tenant_key,chat_id,message_id LIMIT 1 FOR UPDATE SKIP LOCKED)
- UPDATE control.feishu_router_inbox i SET dispatch_count=dispatch_count+1,next_at=$3+least(300000,5000 << least(6,dispatch_count)) FROM due d WHERE (i.wid,i.app_id,i.tenant_key,i.chat_id,i.message_id)=(d.wid,d.app_id,d.tenant_key,d.chat_id,d.message_id) RETURNING i.*")
- .bind(w).bind(route.wid).bind(at).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let row=sqlx::query("WITH due AS (SELECT wid,app_id,tenant_key,chat_id,message_id FROM control.feishu_router_inbox WHERE wid=$1 AND target_wid=$2 AND state='pending' AND dispatch_count<12 AND (kind='card')=$4 AND next_at<=$3 ORDER BY next_at,app_id,tenant_key,chat_id,message_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+ UPDATE control.feishu_router_inbox i SET dispatch_count=dispatch_count+1,next_at=$3+CASE WHEN dispatch_count>=9 THEN 1200000 << least(1,dispatch_count-9) ELSE least(300000,5000 << least(6,dispatch_count)) END FROM due d WHERE (i.wid,i.app_id,i.tenant_key,i.chat_id,i.message_id)=(d.wid,d.app_id,d.tenant_key,d.chat_id,d.message_id) RETURNING i.*")
+ .bind(w).bind(route.wid).bind(at).bind(card).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(r) = row else { return Ok(None) };
         let get = |k: &str| r.try_get::<String, _>(k).map_err(db_error);
         let event: Value =

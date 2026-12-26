@@ -101,7 +101,10 @@ pub const INTERNAL_ROUTES: &[Route] = &[Route::new(COMMAND, Timeout::Normal, || 
 fn credential(h: &HeaderMap) -> Result<&str> {
     if let Some(v) = h.get("authorization") {
         let v = v.to_str().map_err(|_| CoreError::Unauthorized)?.trim();
-        return Ok(v.strip_prefix("Bearer ").unwrap_or(v));
+        return Ok(v
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map_or(v, |(_, token)| token.trim()));
     }
     h.get_all("cookie")
         .iter()
@@ -331,6 +334,12 @@ mod tests {
         collections::{HashMap, HashSet},
         sync::Mutex,
     };
+    #[test]
+    fn credential_scheme_is_case_insensitive() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "bEaReR  fixture".parse().unwrap());
+        assert_eq!(credential(&headers).unwrap(), "fixture");
+    }
     #[tokio::test]
     async fn node_commit_then_lost_ack() {
         let route = RouteTarget {

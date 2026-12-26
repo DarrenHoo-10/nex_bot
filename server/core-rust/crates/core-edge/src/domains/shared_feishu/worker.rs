@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::{StreamExt, stream};
 use jobs::{Job, Owner, Phase, Run, Schedule, Stop};
 pub const JOBS: &[Job] = &[
     Job {
@@ -6,14 +7,21 @@ pub const JOBS: &[Job] = &[
         owner: Owner::Edge,
         schedule: Schedule::Due,
         stop: Stop::Cancel,
-        run: |r| Box::pin(dispatch(r, Target::Workspace)),
+        run: |r| Box::pin(dispatch(r, Some(Target::Workspace))),
     },
     Job {
         name: LEGACY,
         owner: Owner::Edge,
         schedule: Schedule::Due,
         stop: Stop::Cancel,
-        run: |r| Box::pin(dispatch(r, Target::Legacy)),
+        run: |r| Box::pin(dispatch(r, Some(Target::Legacy))),
+    },
+    Job {
+        name: CARDS,
+        owner: Owner::Edge,
+        schedule: Schedule::Due,
+        stop: Stop::Cancel,
+        run: |r| Box::pin(dispatch(r, None)),
     },
     Job {
         name: "feishu.connection",
@@ -24,58 +32,105 @@ pub const JOBS: &[Job] = &[
     },
 ];
 
-async fn dispatch(r: Run, kind: Target) -> Result<Option<Instant>> {
+async fn recover(r: &Run) -> Result<()> {
+    let store = r.state.store()?;
+    loop {
+        if r.stop.is_cancelled() {
+            return Ok(());
+        }
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        let more = tx.recover_feishu().await?;
+        tx.commit().await?;
+        if !more {
+            return Ok(());
+        }
+    }
+}
+
+async fn earliest<I, F>(jobs: I, now: i64) -> i64
+where
+    I: IntoIterator<Item = F>,
+    F: Future<Output = Result<Option<i64>>>,
+{
+    let mut due = now + 30000;
+    let mut pending = stream::iter(jobs).buffer_unordered(13);
+    while let Some(result) = pending.next().await {
+        match result {
+            Ok(Some(at)) => due = due.min(at),
+            Ok(None) => {}
+            Err(_) => due = due.min(now + 5000),
+        }
+    }
+    due
+}
+async fn dispatch(r: Run, kind: Option<Target>) -> Result<Option<Instant>> {
     let cfg = r.state.service::<Shared>()?;
     let store = r.state.store()?;
-    let mut due = now() + 30_000;
-    if kind == Target::Workspace {
-        let mut tx = store.write(&r.context, &r.fence).await?;
-        if matches!(r.phase, Phase::Recover) {
-            tx.recover_feishu().await?
-        } else {
-            tx.expire_feishu_sends().await?
+    if matches!(r.phase, Phase::Recover) {
+        if kind == Some(Target::Workspace) {
+            recover(&r).await?
         }
+        return Ok(Some(Instant::now()));
+    }
+    let mut more = false;
+    if kind == Some(Target::Workspace) {
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        more = tx.expire_feishu_sends().await?;
+        tx.commit().await?;
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        more |= tx.clean_feishu_account().await?;
         tx.commit().await?;
     }
-    for link in cfg.links.iter().filter(|l| l.target.target == kind) {
-        cfg.link(link.target.wid)?;
-        // One transaction per item. No held connection while waiting on N or W.
-        for _ in 0..8 {
-            let mut tx = store.write(&r.context, &r.fence).await?;
-            let d = tx.next_feishu(link.target, now()).await?;
-            tx.commit().await?;
-            let Some(d) = d else { break };
-            let send = async {
-                cfg.guard(&d.scope.app_id)?;
-                if !d.scope.group && !cfg.authority.authorized(link.target).await? {
-                    return Err(CoreError::Unauthorized);
-                }
-                store
-                    .read(&r.context)
-                    .await?
-                    .feishu_live(link.target.wid, &d.scope)
-                    .await?;
-                link.post::<_, Receipt>(RECEIVE, &d).await
-            };
-            let Ok(Ok(receipt)) = timeout(Duration::from_secs(4), send).await else {
-                break;
-            };
-            let mut tx = store.write(&r.context, &r.fence).await?;
-            tx.finish_feishu(&d, Some(&receipt)).await?;
-            tx.commit().await?;
-        }
-        if let Some(at) = store
-            .read(&r.context)
-            .await?
-            .feishu_due(link.target.wid)
-            .await?
-        {
-            due = due.min(at)
-        }
-    }
+    // Cards have their own wake-up and deadline. One offline legacy account
+    // cannot delay the other eleven or block an unrelated card behind a POST.
+    let jobs = cfg
+        .links
+        .iter()
+        .filter(|l| kind.is_none_or(|k| l.target.target == k))
+        .map(|link| dispatch_link(&r, &cfg, link, kind.is_none()))
+        .collect::<Vec<_>>();
+    let due = earliest(jobs, now()).await;
     Ok(Some(
-        Instant::now() + Duration::from_millis((due - now()).max(0) as u64),
+        Instant::now() + Duration::from_millis(if more { 0 } else { (due - now()).max(0) as u64 }),
     ))
+}
+async fn dispatch_link(r: &Run, cfg: &Shared, link: &Link, card: bool) -> Result<Option<i64>> {
+    let store = r.state.store()?;
+    cfg.link(link.target.wid)?;
+    let budget = Duration::from_millis(if card { 1250 } else { 4000 });
+    let until = Instant::now() + budget;
+    for _ in 0..8 {
+        if Instant::now() >= until {
+            break;
+        }
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        let d = tx.next_feishu_lane(link.target, now(), card).await?;
+        tx.commit().await?;
+        let Some(d) = d else { break };
+        let send = async {
+            cfg.guard(&d.scope.app_id)?;
+            if !d.scope.group && !cfg.authority.authorized(link.target).await? {
+                return Err(CoreError::Unauthorized);
+            }
+            store
+                .read(&r.context)
+                .await?
+                .feishu_live(link.target.wid, &d.scope)
+                .await?;
+            link.post::<_, Receipt>(RECEIVE, &d).await
+        };
+        let Ok(Ok(receipt)) = tokio::time::timeout_at(until, send).await else {
+            break;
+        };
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        tx.finish_feishu(&d, Some(&receipt)).await?;
+        tx.commit().await?;
+    }
+    store
+        .read(&r.context)
+        .await?
+        .feishu_lane_due(link.target.wid, card)
+        .await
 }
 async fn receive(
     r: &Run,
@@ -104,15 +159,13 @@ async fn receive(
     if let Some(wid) = candidate {
         let target = cfg.link(wid)?.target;
         if (event.code_hash.is_some()
-            || (event.group && observed[1].is_null())
+            || (event.group && (observed[1].is_null() || observed[1][2] == false))
             || (wid == cfg.primary && observed[0].is_null()))
             && timeout(Duration::from_secs(2), cfg.authority.authorized(target))
                 .await
                 .map_err(|_| CoreError::Timeout)??
         {
             proof = Some(store.read(&r.context).await?.feishu_account(wid).await?)
-        } else if event.code_hash.is_some() {
-            return Err(CoreError::Unauthorized);
         }
     }
     cfg.guard(app)?;
@@ -174,12 +227,11 @@ async fn connection(r: Run) -> Result<Option<Instant>> {
     };
     let store = r.state.store()?;
     let guard = cfg.guard(app)?;
-    let mut tx = store.write(&r.context, &r.fence).await?;
     if matches!(r.phase, Phase::Recover) {
-        tx.recover_feishu().await?;
-        tx.commit().await?;
+        recover(&r).await?;
         return Ok(Some(Instant::now()));
     }
+    let mut tx = store.write(&r.context, &r.fence).await?;
     let wid = r.context.wid();
     let abandoned: Vec<_> = ORPHANS
         .lock()
@@ -205,9 +257,12 @@ async fn connection(r: Run) -> Result<Option<Instant>> {
     let mut reservation = SocketGuard(Some((wid, app.to_owned(), generation)));
     tx.commit().await?;
     let serve = async {
-        let socket = timeout(Duration::from_secs(30), creds.connect())
-            .await
-            .map_err(|_| CoreError::Timeout)??;
+        let socket = tokio::select! {
+            biased;
+            _=guard.revoked.cancelled()=>return Err(CoreError::StaleFence),
+            _=r.stop.cancelled()=>return Ok(()),
+            result=timeout(Duration::from_secs(30),creds.connect())=>result.map_err(|_|CoreError::Timeout)??,
+        };
         let mut tx = store.write(&r.context, &r.fence).await?;
         tx.activate_feishu_socket(app, generation).await?;
         tx.handoff_feishu(
@@ -221,20 +276,46 @@ async fn connection(r: Run) -> Result<Option<Instant>> {
         .await?;
         tx.commit().await?;
         socket
-            .serve(r.stop.clone(), |v| receive(&r, &cfg, app, generation, v))
+            .serve_until(
+                async {
+                    tokio::select! {_=guard.revoked.cancelled()=>(),_=r.stop.cancelled()=>()}
+                },
+                |v| receive(&r, &cfg, app, generation, v),
+            )
             .await
     };
-    let result = tokio::select! {
-        biased;
-        _=guard.revoked.cancelled()=>Err(CoreError::StaleFence),
-        _=r.stop.cancelled()=>Ok(()),
-        result=serve=>result
-    };
+    let result = serve.await;
     // Drop the socket before advertising that another owner may dial.
     let mut tx = store.write(&r.context, &r.fence).await?;
     tx.feishu_disconnect(app, generation).await?;
     tx.commit().await?;
     reservation.0 = None;
     result?;
-    Ok(Some(Instant::now() + Duration::from_secs(5)))
+    Ok(Some(Instant::now() + Duration::from_secs(2)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn twelve_legacy_targets_progress_independently() {
+        let barrier = tokio::sync::Barrier::new(12);
+        let jobs = (0..12).map(|i| {
+            let barrier = &barrier;
+            async move {
+                barrier.wait().await;
+                if i == 0 {
+                    Err(CoreError::Busy)
+                } else {
+                    Ok(Some(10 + i))
+                }
+            }
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(1), earliest(jobs, 0))
+                .await
+                .unwrap(),
+            11
+        );
+    }
 }

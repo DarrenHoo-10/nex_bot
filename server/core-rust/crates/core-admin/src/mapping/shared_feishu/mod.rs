@@ -109,11 +109,28 @@ pub const TABLES: &[Mapping] = &[
                 optional("target_subject", Kind::Text),
                 optional("binding_version", Kind::Integer),
                 optional("actor_open_id", Kind::Text),
+                Column{nullable:true,..Column::derived("skip_reason",Kind::Text,legacy_reason)},
             ],
         )
     },
 ];
 
+// Keep a per-row category, rather than counting mapper invocations. The
+// importer runs both projection and verification and can resume by chunk.
+fn legacy_reason(r:crate::import::RowView<'_>)->crate::import::Result<crate::import::Value>{
+    use crate::import::Value;
+    if !matches!(r.get("state")?,Value::Text(s) if s=="pending"){return Ok(Value::Null)}
+    let reason=if !matches!(r.get("binding_version")?,Value::Integer(n) if *n>0){
+        let binding=if let Value::Text(payload)=r.get("payload")?{
+            serde_json::from_str::<serde_json::Value>(payload).ok()
+                .and_then(|event|serde_json::from_str::<serde_json::Value>(event["message"]["content"].as_str()?).ok())
+                .is_some_and(|data|data["text"].as_str().is_some_and(|s|s.trim().starts_with("NEX-")))
+        }else{false};
+        if binding{"unversioned_binding_request"}else{"missing_binding_version"}
+    }else if matches!(r.get("target_issuer")?,Value::Null) || matches!(r.get("target_subject")?,Value::Null){"unproven_target"}
+    else{return Ok(Value::Null)};
+    Ok(Value::Text(reason.into()))
+}
 // A frozen import uses exactly one configuration for both projections.
 // The importer must explicitly opt out if no channel is shared.
 static APP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -152,6 +169,10 @@ mod tests {
                 for app in ["a", "private"] {
                     conn.execute("INSERT INTO personal_feishu_apps(connector_id,app_id,brand,app_secret,bot_id,created_at) VALUES(?1,?1,'feishu',?2,'b',1)",[app,&secret]).unwrap();
                 }
+                for (id,body) in [("bind","NEX-fixture"),("legacy","hello")]{
+                    let payload=serde_json::json!({"message":{"content":serde_json::json!({"text":body}).to_string()}}).to_string();
+                    conn.execute("INSERT INTO feishu_router_inbox VALUES('a','t',?1,'g',?2,'pending',NULL,NULL,NULL,NULL)",[id,&payload]).unwrap();
+                }
                 conn.execute_batch(
                     "INSERT INTO feishu_account_bindings VALUES('a','t','o','i','s',1,4);
  INSERT INTO feishu_account_codes VALUES('hash','a','i','s',10,NULL);
@@ -182,6 +203,8 @@ mod tests {
                 .await;
             std::fs::remove_file(path).unwrap();
             result.expect("import");
+            let reasons:Vec<String>=sqlx::query_scalar("SELECT skip_reason FROM control.feishu_router_inbox WHERE skip_reason IS NOT NULL ORDER BY skip_reason").fetch_all(&db.admin).await.unwrap();
+            assert_eq!(reasons,["missing_binding_version","unversioned_binding_request"]);
             assert_eq!(
                 sqlx::query_scalar::<_, String>("SELECT app_id FROM control.shared_feishu_apps")
                     .fetch_all(&db.admin)

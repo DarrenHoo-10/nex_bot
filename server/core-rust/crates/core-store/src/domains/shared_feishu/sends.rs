@@ -104,6 +104,11 @@ impl PgWrite {
         self.lock_channel(&s.scope.app_id).await?;
         self.feishu_live(target, &s.scope).await?;
         let digest = send_digest(s);
+        let retired=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM control.feishu_sends WHERE wid=$1 AND app_id=$2 AND replacements<>'[]'::jsonb AND replacements @> $3)")
+          .bind(w).bind(&s.scope.app_id).bind(json!([{"uuid":s.uuid}])).fetch_one(self.connection()).await.map_err(db_error)?;
+        if retired {
+            return Err(CoreError::InputMismatch);
+        }
         let prev=sqlx::query_as::<_,(String,String,Option<String>,Option<String>,i64)>("SELECT digest,state,message_id,evidence,first_at FROM control.feishu_sends WHERE wid=$1 AND target_wid=$2 AND source_key=$3 AND app_id=$4 AND chat_id=$5 AND part=$6 FOR UPDATE")
  .bind(w).bind(target).bind(&s.source_key).bind(&s.scope.app_id).bind(&s.scope.chat_id).bind(s.part).fetch_optional(self.connection()).await.map_err(db_error)?;
         let at = now();
@@ -234,48 +239,51 @@ impl PgWrite {
         }
         Ok(receipt(id.is_none().then_some(replacement.uuid)))
     }
-    pub async fn expire_feishu_sends(&mut self) -> Result<()> {
-        sqlx::query("UPDATE control.feishu_sends SET state='unknown' WHERE wid=$1 AND state='sending' AND (epoch<>$2 OR started_at<$3 OR started_at>$3+60000)")
- .bind(self.context().wid()).bind(self.fence().epoch() as i64).bind(now()-60_000).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+    pub async fn expire_feishu_sends(&mut self) -> Result<bool> {
+        let count=sqlx::query("UPDATE control.feishu_sends SET state='unknown' WHERE ctid IN (
+        SELECT ctid FROM control.feishu_sends WHERE wid=$1 AND state='sending' AND (epoch<>$2 OR started_at<$3 OR started_at>$3+60000)
+        LIMIT 128 FOR UPDATE SKIP LOCKED)")
+            .bind(self.context().wid()).bind(self.fence().epoch() as i64).bind(now()-60000).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        Ok(count == 128)
     }
-    pub async fn recover_feishu(&mut self) -> Result<()> {
-        self.expire_feishu_sends().await?;
-        // Resume only internal, receipt-keyed handoffs on restart.
-        sqlx::query("UPDATE control.feishu_router_inbox SET dispatch_count=0,next_at=0 WHERE wid=$1 AND state='pending' AND dispatch_count>=10").bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
-        // The frozen request did not prove which binding owned it. Retain
-        // only the deduplication key and reason, including malformed payloads.
-        sqlx::query("UPDATE control.feishu_router_inbox SET state='ignored',payload='{}',skip_reason='missing_binding_version' WHERE wid=$1 AND state='pending' AND target_wid IS NULL AND binding_version IS NULL")
-           .bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
-        // Prevent malformed payloads from aborting recovery of the other rows.
-        sqlx::query("UPDATE control.feishu_router_inbox SET state='ignored',payload='{}',skip_reason='invalid_payload' WHERE wid=$1 AND state='pending' AND NOT pg_input_is_valid(payload,'jsonb')").bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
-        // Frozen rows have no target wid. Only restore pins matching the exact
-        // issuer and subject. Never infer missing private versions or owners.
-        for group in [false, true] {
-            let join = if group {
-                "control.feishu_group_claims b"
-            } else {
-                "control.feishu_account_bindings b"
-            };
-            let pred = if group {
-                "b.chat_id=r.chat_id AND (CASE WHEN pg_input_is_valid(r.payload,'jsonb') THEN r.payload::jsonb END)->'message'->>'chat_type'='group' AND b.version=r.binding_version"
-            } else {
-                "b.open_id=r.actor_open_id AND b.version=r.binding_version AND (CASE WHEN pg_input_is_valid(r.payload,'jsonb') THEN r.payload::jsonb END)->'message'->>'chat_type'='p2p'"
-            };
-            let actor = if group {
-                "b.actor_open_id"
-            } else {
-                "b.open_id"
-            };
-            sqlx::query(&format!("UPDATE control.feishu_router_inbox r SET target_wid=i.target_wid,identity_version=i.version,binding_version=b.version,actor_open_id={actor},parent_id=(CASE WHEN pg_input_is_valid(r.payload,'jsonb') THEN r.payload::jsonb END)->'message'->>'parent_id'
- FROM control.identity i JOIN {join} USING(wid,issuer,subject)
- WHERE r.wid=$1 AND i.wid=r.wid AND r.target_wid IS NULL AND r.state='pending' AND i.issuer=r.target_issuer AND i.subject=r.target_subject AND i.revoked_at IS NULL AND b.enabled AND b.app_id=r.app_id AND b.tenant_key=r.tenant_key AND {pred}"))
- .bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
+    /// Commit after each batch. Frozen entries have no target_wid and must
+    /// never derive their owner from the current chat alone.
+    pub async fn recover_feishu(&mut self) -> Result<bool> {
+        let w = self.context().wid();
+        let expiry = self.expire_feishu_sends().await?;
+        let parked=sqlx::query("UPDATE control.feishu_router_inbox SET dispatch_count=0,next_at=0 WHERE ctid IN(
+            SELECT ctid FROM control.feishu_router_inbox WHERE wid=$1 AND state='pending' AND dispatch_count>=10 LIMIT 128 FOR UPDATE SKIP LOCKED)")
+            .bind(w).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let count=sqlx::query_scalar::<_,i64>("WITH batch AS MATERIALIZED (
+            SELECT ctid AS tid,r.*,CASE WHEN pg_input_is_valid(payload,'jsonb') THEN payload::jsonb->'message' END AS msg
+            FROM control.feishu_router_inbox r WHERE wid=$1 AND state='pending' AND target_wid IS NULL
+            LIMIT 128 FOR UPDATE SKIP LOCKED),
+        resolved AS (
+            SELECT r.tid,i.target_wid,i.version,coalesce(g.actor_open_id,p.open_id) actor,r.msg,
+              CASE WHEN r.skip_reason IS NOT NULL THEN r.skip_reason
+              WHEN coalesce(r.binding_version,0)<=0 THEN
+                CASE WHEN (CASE WHEN pg_input_is_valid(r.msg->>'content','jsonb') THEN ltrim((r.msg->>'content')::jsonb->>'text') END) LIKE 'NEX-%'
+                   THEN 'unversioned_binding_request' ELSE 'missing_binding_version' END
+              WHEN r.msg IS NULL OR (r.msg->>'chat_type') IS NULL THEN 'invalid_payload'
+              WHEN i.target_wid IS NULL OR (g.actor_open_id IS NULL AND p.open_id IS NULL) THEN 'unproven_target' END reason
+            FROM batch r LEFT JOIN control.identity i ON i.wid=r.wid AND i.issuer=r.target_issuer AND i.subject=r.target_subject AND i.revoked_at IS NULL
+            LEFT JOIN control.feishu_group_claims g ON r.msg->>'chat_type'='group' AND g.wid=r.wid AND g.app_id=r.app_id AND g.tenant_key=r.tenant_key AND g.chat_id=r.chat_id AND g.enabled
+              AND g.issuer=i.issuer AND g.subject=i.subject AND g.version=r.binding_version
+            LEFT JOIN control.feishu_account_bindings p ON r.msg->>'chat_type'='p2p' AND p.wid=r.wid AND p.app_id=r.app_id AND p.tenant_key=r.tenant_key AND p.open_id=r.actor_open_id AND p.enabled
+              AND p.issuer=i.issuer AND p.subject=i.subject AND p.version=r.binding_version),
+        fixed AS (
+            UPDATE control.feishu_router_inbox r SET state=CASE WHEN d.reason IS NULL THEN 'pending' ELSE 'ignored' END,
+                payload=CASE WHEN d.reason IS NULL THEN r.payload ELSE '{}' END,skip_reason=d.reason,
+                target_wid=CASE WHEN d.reason IS NULL THEN d.target_wid END,identity_version=CASE WHEN d.reason IS NULL THEN d.version END,
+                actor_open_id=CASE WHEN d.reason IS NULL THEN d.actor END,parent_id=CASE WHEN d.reason IS NULL THEN d.msg->>'parent_id' END
+            FROM resolved d WHERE r.ctid=d.tid AND r.wid=$1
+            RETURNING r.wid,r.app_id,r.tenant_key,r.chat_id,r.actor_open_id,r.binding_version,r.state,d.msg->>'chat_type' AS kind),
+        pins AS (INSERT INTO control.feishu_private_chats SELECT DISTINCT wid,app_id,tenant_key,chat_id,actor_open_id,binding_version FROM fixed WHERE state='pending' AND kind='p2p' ON CONFLICT DO NOTHING)
+        SELECT count(*) FROM fixed").bind(w).fetch_one(self.connection()).await.map_err(db_error)?;
+        if count > 0 || parked > 0 {
+            self.wake_feishu()
         }
-        sqlx::query("INSERT INTO control.feishu_private_chats SELECT DISTINCT wid,app_id,tenant_key,chat_id,actor_open_id,binding_version FROM control.feishu_router_inbox WHERE wid=$1 AND state='pending' AND target_wid IS NOT NULL AND (CASE WHEN pg_input_is_valid(payload,'jsonb') THEN payload::jsonb END)->'message'->>'chat_type'='p2p' ON CONFLICT DO NOTHING")
- .bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("UPDATE control.feishu_router_inbox SET state='ignored',payload='{}',skip_reason='unproven_target' WHERE wid=$1 AND state='pending' AND target_wid IS NULL").bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        Ok(expiry || parked == 128 || count == 128)
     }
     pub async fn handoff_feishu(
         &mut self,
@@ -290,14 +298,15 @@ impl PgWrite {
             return Err(CoreError::Invalid);
         }
         self.lock_channel(app).await?;
-        sqlx::query("INSERT INTO control.feishu_handoffs(wid,app_id,generation,last_key,disconnected_at,authenticated_at,catchup,pending_count,sending_count,unknown_count,unprocessed_count,missing_version_count)
+        sqlx::query("INSERT INTO control.feishu_handoffs(wid,app_id,generation,last_key,disconnected_at,authenticated_at,catchup,pending_count,sending_count,unknown_count,unprocessed_count,missing_version_count,skip_counts)
  SELECT $1,$2,$3,coalesce((SELECT latest_key FROM control.feishu_handoffs WHERE wid=$1 AND app_id=$2 AND latest_key IS NOT NULL ORDER BY authenticated_at DESC LIMIT 1),$4),
  coalesce((SELECT closed_at FROM control.feishu_handoffs WHERE wid=$1 AND app_id=$2 ORDER BY authenticated_at DESC LIMIT 1),$5),$6,$7,
  (SELECT count(*) FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND state='pending'),
  (SELECT count(*) FROM control.feishu_sends WHERE wid=$1 AND app_id=$2 AND state='sending'),
  (SELECT count(*) FROM control.feishu_sends WHERE wid=$1 AND app_id=$2 AND state='unknown'),
  (SELECT count(*) FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND skip_reason IS NOT NULL),
- (SELECT count(*) FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND skip_reason='missing_binding_version')
+ (SELECT count(*) FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND skip_reason IN ('missing_binding_version','unversioned_binding_request')),
+ (SELECT coalesce(jsonb_object_agg(skip_reason,n),'{}') FROM (SELECT skip_reason,count(*) n FROM control.feishu_router_inbox WHERE wid=$1 AND app_id=$2 AND skip_reason IS NOT NULL GROUP BY skip_reason) reasons)
  ON CONFLICT DO NOTHING")
  .bind(self.context().wid()).bind(app).bind(generation).bind(last).bind(disconnected).bind(authenticated).bind(catchup).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
