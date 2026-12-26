@@ -68,14 +68,31 @@ async fn rollback_revoke_and_late_completion() {
         assert!(db.other.write(&ctx, &fence).await.is_err());
         assert!(owner(&ctx, true).is_err());
         assert!(owner(&crate::test_support::workspace(db.wid, 1).0, false).is_err());
-        sqlx::raw_sql("CREATE TABLE app.memory_documents(wid uuid,id text,access_level text,version bigint,status text,summary text,content_hash text, PRIMARY KEY(wid,id));
-         CREATE TABLE app.memory_content(wid uuid,document_id text,content text, PRIMARY KEY(wid,document_id));
-         SELECT control.protect('app.memory_content'),control.guard('app.memory_content');
-         SELECT control.protect('app.memory_documents'),control.guard('app.memory_documents'); SELECT control.attach_library_sources();
-         SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
+        // Standalone D26 fixtures lack the D27 migrations. With 0830 present
+        // exercise the real schema, grants and invalidation triggers.
+        sqlx::raw_sql(
+            "DO $$
+             BEGIN
+               IF to_regclass('app.memory_documents') IS NULL THEN
+                 CREATE TABLE app.memory_documents(wid uuid,id text,workspace_id text,owner_user_id text,scope text,
+                   title text,storage_key text,content_hash text,source_json text,status text,created_at bigint,
+                   updated_at bigint,version bigint,access_level text,summary text,PRIMARY KEY(wid,id));
+                 CREATE TABLE app.memory_content(wid uuid,document_id text,content text,PRIMARY KEY(wid,document_id));
+                 PERFORM control.protect('app.memory_content'),control.guard('app.memory_content');
+                 PERFORM control.protect('app.memory_documents'),control.guard('app.memory_documents');
+                 PERFORM control.attach_library_sources();
+                 PERFORM control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';
+               END IF;
+             END $$;",
+        )
+        .execute(&db.admin)
+        .await
+        .unwrap();
         db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-         INSERT INTO app.memory_documents VALUES(app.current_wid(),'doc','L1',1,'active','abstract','a');
-         INSERT INTO app.memory_content VALUES(app.current_wid(),'doc','old');
+         INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,
+             source_json,status,created_at,updated_at,version,access_level,summary)
+           VALUES(app.current_wid(),'doc','personal','local-owner','workspace','title','doc',repeat('a',64),'{}','active',1,1,1,'L1','abstract');
+         INSERT INTO app.memory_content(wid,document_id,content) VALUES(app.current_wid(),'doc','old');
          INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,ciphertext,failures,next_at) VALUES(app.current_wid(),'ch','f',NULL,0,0);
          INSERT INTO app.library_inputs VALUES(app.current_wid(),'document:doc','ch');
          INSERT INTO app.document_chunks VALUES(app.current_wid(),'doc',0,'',1,1,'old','a',0);
