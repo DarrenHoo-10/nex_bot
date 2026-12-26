@@ -61,7 +61,7 @@ async fn context(wid: Uuid) -> WorkspaceContext {
 }
 const SEED:&str="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-INSERT INTO app.bots VALUES(app.current_wid(),'b','local-owner','active'),(app.current_wid(),'c','local-owner','active'),(app.current_wid(),'d','local-owner','active');
+INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','local-owner','active'),(app.current_wid(),'c','personal','local-owner','active'),(app.current_wid(),'d','personal','local-owner','active');
 INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'b','local-owner');";
 
 struct Adapter;

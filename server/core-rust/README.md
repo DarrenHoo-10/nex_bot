@@ -292,6 +292,12 @@ pub async fn confirm_sent(
 
 ## 导入与核对
 
+### 迁移和导入账号
+
+用迁移所有者的 `CORE_RUST_MIGRATION_DATABASE_URL` 运行 `core-admin migrate <迁移目录>`。该命令通过 `Migration::Apply` 应用迁移并核对 D06 助手表登记和触发器，即使没有新迁移也会复查。迁移凭据仅交给该命令。
+
+导入进程使用独立的导入账号。`Plan::run` 在装载前调用 `Migration::VerifyImport`，遇到未登记的表或缺失的触发器就停止，不创建批次或安装触发器。由迁移所有者补齐登记并重新执行迁移，再按原计划重试。离线 `preflight` 不连接 PostgreSQL。
+
 ### 切换前只读检查
 
 主库 `schema_migrations` 最高版本必须等于 **143**，各行版本必须是 1 至 143 的整数。142、143 调整了协作上限，143 也加了邮件索引。先让旧端完成迁移，工具只核对，不代为升级。主库缺记录、旧版本及未来版本均报 `unsupported_schema_version`。局部映射测试副本和 runtime.db 可无版本表，导入遇到该表时即使标为 Skip 也要核对。

@@ -11,6 +11,9 @@ pub(crate) async fn seed_import_parents(
     path: &Path,
     tables: &[Mapping],
 ) {
+    core_store::postgres::migrate(&db.import, core_store::postgres::Migration::VerifyImport)
+        .await
+        .expect("verify schema before importing fixture parents");
     let files = [Snapshot { path, tables }];
     let has = |name: &str| tables.iter().any(|m| m.source == name);
     if has("users") {
@@ -57,10 +60,10 @@ pub(crate) async fn seed_import_parents(
             .await
             .expect("owner");
     }
-    sqlx::query("INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),$1,$2,'active')")
+    sqlx::query("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),$1,'personal',$2,'active')")
         .bind(bot).bind(owner).execute(&mut *tx).await.expect("bot");
     if has("native_groups") {
-        tx.execute("INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'c','local-owner','active')").await.expect("second member");
+        tx.execute("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'c','personal','local-owner','active')").await.expect("second member");
     }
     if has("native_groups") || has("chat_attachments") {
         tx.commit().await.expect("bot parents");
@@ -210,7 +213,7 @@ async fn assistant_cleanup_can_remove_but_not_rewrite_archives() {
         db.seed(&store,&ctx,&fence,"
             INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
             INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'u','active');
-            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','u','active');
+            INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','u','active');
             INSERT INTO app.job_archive_batches(wid,id,bot_id,request_key,argument_hash,source,action,result_json,created_at)
                 SELECT app.current_wid(),k,'b',k,'hash','job','archive','{}',1 FROM (VALUES ('direct'),('cascade')) AS t(k);
             DO $test$ BEGIN

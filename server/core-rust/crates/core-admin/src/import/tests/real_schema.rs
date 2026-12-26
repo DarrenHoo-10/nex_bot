@@ -165,6 +165,10 @@ impl Mirror {
                 .map(|k| quote(fields.iter().find(|c| c.source == *k).expect("key").target))
                 .collect::<Vec<_>>()
                 .join(",");
+            // These are test-only mirrors of SQLite schema, never operational
+            // bot state. Declare each generated relation in the same DDL as
+            // its creation, without exempting production tables from checks.
+            let has_bot_id = fields.iter().any(|c| c.target == "bot_id");
             maps.push(Mapping::copy(table, target, keys, fields.leak()));
             writeln!(
                 self.ddl,
@@ -172,6 +176,13 @@ impl Mirror {
                 SELECT control.protect('app.{target}'),control.guard('app.{target}');"
             )
             .expect("DDL");
+            if has_bot_id {
+                writeln!(
+                    self.ddl,
+                    "SELECT control.register_bot_table('app.{target}','不适用','D06 旧库镜像测试表，仅用于核对导入数据');"
+                )
+                .expect("mirror inventory");
+            }
             if with_rowid {
                 writeln!(
                     self.ddl,

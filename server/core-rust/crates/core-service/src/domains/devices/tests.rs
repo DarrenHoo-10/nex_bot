@@ -280,7 +280,7 @@ impl Updates for Fixture {
 const SEED: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())";
 // Fixture::prepare stands in for the runtime that owns the task and tool call.
 const CALL_PARENTS: &str = "INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'u','active');
- INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','w','u','active');
+ INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','u','active');
  INSERT INTO app.conversations(wid,id,workspace_id,bot_id,owner_user_id,status)
     VALUES(app.current_wid(),'c','w','b','u','open');
  INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)

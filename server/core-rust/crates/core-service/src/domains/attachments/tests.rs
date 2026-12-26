@@ -135,7 +135,7 @@ impl References<PgRead, PgWrite> for Proof {
 }
 const SEED: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
  INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
- INSERT INTO app.bots VALUES(app.current_wid(),'b','fixture','active')";
+ INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','fixture','active')";
 const MESSAGES: &str = "INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
     VALUES(app.current_wid(),'b','fixture',3);
  INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)

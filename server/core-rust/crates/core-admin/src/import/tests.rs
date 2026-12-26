@@ -1262,6 +1262,50 @@ async fn assert_no_batch(pool: &PgPool) {
 }
 
 #[test]
+fn migration_and_preflight_are_distinct_admin_commands() {
+    for expected in [
+        "migrate",
+        "preflight",
+        "verify-secrets",
+        "import-preferences",
+    ] {
+        assert_eq!(
+            crate::commands().filter(|cmd| cmd.name == expected).count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn import_only_verifies_bot_scope_and_never_installs_missing_triggers() {
+    use core_store::postgres::{Migration, migrate};
+
+    isolated(|db| async move {
+        db.phase("IMPORTING").await;
+        let plan = plan(db.wid);
+        let copy = CopyDb::new(PREFS);
+        let files = [copy.snapshot()];
+        // Simulate an added domain table after the last versioned migration.
+        db.admin.execute("CREATE TABLE app.fixture_scope(wid uuid, bot_id text)").await.unwrap();
+        assert!(matches!(plan.run(&db.import, &files, |_| true).await, Err(Error::Integrity)));
+        assert_no_batch(&db.admin).await;
+        db.admin.execute(
+            "SELECT control.register_bot_table('app.fixture_scope','清理','D06 测试新增表的触发器完整性')"
+        ).await.unwrap();
+        assert!(matches!(plan.run(&db.import, &files, |_| true).await, Err(Error::Integrity)));
+        assert_no_batch(&db.admin).await;
+        let hooks = "SELECT count(*) FROM pg_trigger WHERE tgrelid='app.fixture_scope'::regclass
+                     AND tgfoid='app.bump_bot_scope()'::regprocedure";
+        assert_eq!(sqlx::query_scalar::<_, i64>(hooks).fetch_one(&db.admin).await.unwrap(), 0);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        migrate(&db.admin, Migration::Apply(&path)).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>(hooks).fetch_one(&db.admin).await.unwrap(), 3);
+        let report = plan.run(&db.import, &files, |_| true).await.unwrap();
+        assert_eq!((report.inserted, report.checked), (3, 3));
+    }).await;
+}
+
+#[test]
 fn a_pool_timeout_is_busy_but_a_closed_pool_is_not() {
     assert_eq!(Error::from(sqlx::Error::PoolTimedOut), Error::Busy);
     assert_eq!(Error::from(sqlx::Error::PoolClosed), Error::Database);

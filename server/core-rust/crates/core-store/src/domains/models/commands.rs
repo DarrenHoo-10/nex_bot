@@ -92,7 +92,7 @@ impl PgWrite {
         v: &Value,
     ) -> Result<Value> {
         self.lock_workflow().await?;
-        let book = self.model_book(None).await?;
+        let book = self.selection_book(None).await?;
         let mut change = Change {
             audit: None,
             summary: None,
@@ -396,16 +396,52 @@ impl PgWrite {
       .bind(&s.provider).bind(&s.endpoint).bind(&s.model).bind(m.context_window).bind(m.max_output_tokens).bind(m.context_budget).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
-    pub async fn save_model_names(&mut self, listing: &Listing, items: &Directory) -> Result<()> {
+    pub async fn save_model_names(
+        &mut self,
+        listing: &Listing,
+        items: &DirectoryNames<'_>,
+    ) -> Result<()> {
         self.lock_workflow().await?;
         let p = &listing.provider;
         let e = &listing.endpoint;
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.model_connections WHERE wid=app.current_wid() AND provider_id=$1 AND endpoint=$2 AND status<>'revoked')").bind(p).bind(e).fetch_one(self.connection()).await.map_err(db_error)?{return Ok(())}
-        sqlx::query("DELETE FROM app.model_display_names WHERE wid=app.current_wid() AND provider=$1 AND endpoint=$2 AND (NOT $3 OR model=ANY($4))")
-    .bind(p).bind(e).bind(items.has_more).bind(&items.models).execute(self.connection()).await.map_err(db_error)?;
-        let (ids, names): (Vec<_>, Vec<_>) = items.names.iter().take(10000).unzip();
-        sqlx::query("INSERT INTO app.model_display_names SELECT app.current_wid(),$1,$2,m,n FROM unnest($3::text[],$4::text[]) AS names(m,n) ON CONFLICT(wid,provider,endpoint,model) DO UPDATE SET display_name=excluded.display_name")
-        .bind(p).bind(e).bind(ids).bind(names).execute(self.connection()).await.map_err(db_error)?;
+        // A truncated listing changes only the models actually returned.
+        // Hash join the old keys rather than subtracting each key in turn.
+        sqlx::query("WITH old AS (
+            SELECT coalesce((SELECT names FROM app.model_directory_names WHERE wid=app.current_wid() AND provider=$1 AND endpoint=$2),
+                (SELECT jsonb_object_agg(model,display_name) FROM app.model_display_names WHERE wid=app.current_wid() AND provider=$1 AND endpoint=$2),
+                '{}'::jsonb) AS names
+        ), retained AS (
+            SELECT jsonb_object_agg(k,v) AS names FROM old, jsonb_each(old.names) AS entries(k,v)
+            WHERE NOT EXISTS (SELECT FROM unnest($4::text[]) removed(id) WHERE removed.id=entries.k)
+        ) INSERT INTO app.model_directory_names(wid,provider,endpoint,names)
+            VALUES(app.current_wid(),$1,$2,CASE WHEN $3 THEN coalesce((SELECT names FROM retained),'{}'::jsonb) || $5::jsonb ELSE $5::jsonb END)
+            ON CONFLICT(wid,provider,endpoint) DO UPDATE SET names=excluded.names
+            WHERE model_directory_names.names IS DISTINCT FROM excluded.names")
+            .bind(p).bind(e).bind(items.has_more).bind(items.models).bind(&items.names)
+            .execute(self.connection()).await.map_err(db_error)?;
         Ok(())
+    }
+}
+
+/// Encode only the legacy maximum before acquiring any write lock. A last
+/// provider page can cross the cap even when pagination stops at 10k.
+pub struct DirectoryNames<'a> {
+    has_more: bool,
+    models: &'a [String],
+    names: String,
+}
+impl<'a> DirectoryNames<'a> {
+    pub fn prepare(items: &'a Directory) -> Result<Self> {
+        let names = items
+            .names
+            .iter()
+            .take(10_000)
+            .collect::<std::collections::BTreeMap<_, _>>();
+        Ok(Self {
+            has_more: items.has_more,
+            models: if items.has_more { &items.models } else { &[] },
+            names: serde_json::to_string(&names).map_err(|_| CoreError::Internal)?,
+        })
     }
 }
