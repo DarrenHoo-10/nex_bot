@@ -206,16 +206,23 @@ pub fn result(dev: &str, name: &str, expected: Option<&str>, v: &Value) -> Resul
                 ("worktreeName", 60),
                 ("branch", 300),
                 ("head", 64),
-                ("fingerprint", 64),
                 ("error", 1000),
             ] {
                 if let Some(s) = v.get(k) {
                     r[k] = json!(text(s, n)?);
                 }
             }
+            if let Some(s) = v.get("fingerprint") {
+                r["fingerprint"] = json!(string(s, 64, 64)?)
+            }
             for key in ["fileCount", "untracked", "added", "removed"] {
                 if let Some(n) = v.get(key) {
-                    check(n.as_u64().is_some_and(|x| x <= 4_194_304))?;
+                    let max = if matches!(key, "added" | "removed") {
+                        1_000_000
+                    } else {
+                        4_194_304
+                    };
+                    check(n.as_u64().is_some_and(|x| x <= max))?;
                     r[key] = n.clone()
                 }
             }
@@ -230,7 +237,10 @@ pub fn result(dev: &str, name: &str, expected: Option<&str>, v: &Value) -> Resul
             }
             if let Some(c) = v.get("committed") {
                 for k in ["files", "added", "removed"] {
-                    check(c[k].is_u64())?;
+                    check(
+                        c[k].as_u64()
+                            .is_some_and(|n| n <= if k == "files" { 4_194_304 } else { 1_000_000 }),
+                    )?;
                 }
                 r["committed"] = fields(c, &["files", "added", "removed"])
             }
