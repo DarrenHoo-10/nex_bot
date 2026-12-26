@@ -85,7 +85,9 @@ impl<M> PgTx<M> {
         &mut self.sql
     }
 }
-pub struct Reader;
+pub struct Reader {
+    cut_id: Uuid,
+}
 pub struct Writer {
     fence: WriteFence,
     revoked: CancellationToken,
@@ -103,6 +105,13 @@ pub struct Writer {
 }
 pub type PgRead = PgTx<Reader>;
 pub type PgWrite = PgTx<Writer>;
+
+impl PgRead {
+    /// The same trusted cut that control.check_read verified for this transaction.
+    pub(crate) fn cut_id(&self) -> Uuid {
+        self.mode.cut_id
+    }
+}
 
 pub(crate) fn db_error(error: sqlx::Error) -> CoreError {
     if matches!(error, sqlx::Error::PoolTimedOut) {
@@ -343,7 +352,9 @@ impl Store for PgStore {
             sql,
             context: ctx.clone(),
             edge: self.edge,
-            mode: Reader,
+            mode: Reader {
+                cut_id: self.permit.cut_id,
+            },
         })
     }
     async fn write(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<PgWrite> {
