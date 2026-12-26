@@ -45,11 +45,26 @@ impl Ids {
             ids.calls
                 .extend(record.event.calls().map(|c| c.call_id.clone()));
             match &record.event {
+                Event::Input {
+                    input_seq,
+                    request_hash,
+                    ..
+                } => {
+                    ids.inputs
+                        .insert(record.event_id.clone(), (*input_seq, request_hash.clone()));
+                }
                 Event::Redaction { event_ids, .. } => ids.events.extend(event_ids.iter().cloned()),
                 Event::ToolResult(result) => {
                     ids.calls.insert(result.call_id.clone());
                 }
                 _ => (),
+            }
+        }
+        for record in &snapshot.events {
+            if let Event::Redaction { event_ids, .. } = &record.event {
+                for id in event_ids {
+                    ids.inputs.remove(id);
+                }
             }
         }
         ids
@@ -100,19 +115,14 @@ pub struct Protocol {
     pub limit: usize,
 }
 impl Protocol {
+    /// Suppress an exact replay that was already applied before the retained
+    /// prefix. Sending it to a cold engine would project the same input twice.
+    pub fn replayed(&self, input: &Input) -> bool {
+        self.ids.events.contains(&input.event_id) && self.ids.inputs.contains_key(&input.event_id)
+    }
+
     pub fn new(spec: &RunSpec, mut ids: Ids) -> Result<Self, FailureCode> {
         let cp = &spec.history.checkpoint;
-        for event in &spec.history.events {
-            if let Event::Input {
-                input_seq,
-                request_hash,
-                ..
-            } = &event.event
-            {
-                ids.inputs
-                    .insert(event.event_id.clone(), (*input_seq, request_hash.clone()));
-            }
-        }
         for input in &spec.start.inputs {
             ids.add(input)?;
         }
@@ -203,7 +213,11 @@ impl Protocol {
                 return Err(InvalidFrame);
             }
             match &record.event {
-                Event::Summary { content, .. } | Event::Excerpt { content, .. }
+                Event::Summary { content, .. }
+                    if content.iter().all(|c| {
+                        matches!(c, Content::Text { .. } | Content::SummaryRef { .. })
+                    }) => {}
+                Event::Excerpt { content, .. }
                     if content.iter().all(|c| matches!(c, Content::Text { .. })) => {}
                 Event::Handover { keep_from, .. }
                     if self.ids.events.contains(keep_from) || d.events.contains(keep_from) => {}
@@ -355,6 +369,10 @@ impl Protocol {
                 && *max_tokens > 0
                 && *max_tokens <= self.max_tokens
                 && self.invocation.is_none()
+                && !self
+                    .pending
+                    .values()
+                    .any(|(_, r)| matches!(r, Reply::Permit(_)))
                 && self.effects.is_empty()
                 && self.proposals.is_empty()
                 && self.delivered.is_empty()

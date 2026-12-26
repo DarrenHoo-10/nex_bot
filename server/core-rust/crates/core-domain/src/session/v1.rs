@@ -30,6 +30,7 @@ pub enum Event {
         content: Vec<Content>,
     },
     Notice {
+        role: NoticeRole,
         content: Vec<Content>,
     },
     Excerpt {
@@ -51,6 +52,11 @@ pub enum Event {
         branch_id: String,
     },
     Handover {
+        merged_summary_ids: Vec<String>,
+        source_first_id: String,
+        source_first_ms: i64,
+        source_last_id: String,
+        source_last_ms: i64,
         from: u64,
         summary: String,
         checkpoint: String,
@@ -108,6 +114,14 @@ impl SessionEvent {
 
 #[derive(Clone, Copy, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
+pub enum NoticeRole {
+    User,
+    Assistant,
+    System,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
 pub enum RedactionReason {
     Forgotten,
     Replaced,
@@ -138,7 +152,37 @@ pub struct Anchor {
     pub branch_id: String,
 }
 
+impl SessionEvent {
+    // Mirrors isKeptEntry in the adapter. A standalone withdrawal changes
+    // visibility, but has no model message and cannot be a compaction boundary.
+    fn visible(&self) -> bool {
+        match &self.event {
+            Event::SessionStart { .. } | Event::Branch { .. } | Event::Excerpt { .. } => false,
+            Event::Redaction {
+                event_ids, reason, ..
+            } => *reason != RedactionReason::Deleted && event_ids.contains(&self.event_id),
+            _ => true,
+        }
+    }
+}
+
 impl Event {
+    pub fn dependencies(&self) -> impl Iterator<Item = &str> {
+        let (linked, blocks) = match self {
+            Self::Handover {
+                merged_summary_ids, ..
+            } => (merged_summary_ids.as_slice(), &[][..]),
+            Self::Summary { content, .. } => (&[][..], content.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        linked
+            .iter()
+            .map(String::as_str)
+            .chain(blocks.iter().filter_map(|part| match part {
+                Content::SummaryRef { event_id } => Some(event_id.as_str()),
+                _ => None,
+            }))
+    }
     pub fn calls(&self) -> impl Iterator<Item = &ToolCall> {
         let (single, parts) = match self {
             Self::ToolRequest(c) => (Some(c), &[][..]),
@@ -195,6 +239,13 @@ impl Snapshot {
 
     /// Resolve revocations across branches before cutting any covered prefix.
     pub fn project(&mut self) -> Result<(), SessionError> {
+        self.project_for(&mut None)
+    }
+
+    pub fn project_for(
+        &mut self,
+        prepared: &mut Option<core_wire::runner::v1::PreparedHandover>,
+    ) -> Result<(), SessionError> {
         use std::collections::{HashMap, HashSet};
         if self.anchor.is_some() {
             self.validate_anchor()?;
@@ -202,6 +253,8 @@ impl Snapshot {
         let cp = &self.checkpoint;
         let mut records = HashMap::with_capacity(self.events.len());
         let mut masked = HashMap::new();
+        let mut epochs = HashSet::new();
+        let mut withdrawn_at = HashMap::new();
         for event in self.events.drain(..) {
             event.check(event.seq)?;
             if event.conversation_id != cp.conversation_id
@@ -219,8 +272,13 @@ impl Snapshot {
                 if *privacy_epoch > cp.privacy_epoch {
                     return Err(SessionError::InvalidCoverage);
                 }
+                epochs.insert(*privacy_epoch);
                 for id in event_ids {
-                    masked.insert(id.clone(), *reason);
+                    let last = withdrawn_at.entry(id.clone()).or_insert(0u64);
+                    if *last <= event.seq {
+                        *last = event.seq;
+                        masked.insert(id.clone(), *reason);
+                    }
                 }
             }
             if records.insert(event.event_id.clone(), event).is_some() {
@@ -290,11 +348,23 @@ impl Snapshot {
         self.checkpoint.pending_call_ids.retain(|id| {
             calls.contains_key(id) && !hidden.contains(id) && !results.contains_key(id)
         });
-        let mut invalid = std::collections::BTreeSet::new();
+        // A range names episode boundaries. Earlier summaries read by the
+        // writer are separate edges, including when an episode starts later.
+        let mut valid = HashSet::new();
+        let mut invalid = std::collections::BTreeMap::new();
         for record in &mut self.events {
+            let is_summary = matches!(record.event, Event::Summary { .. } | Event::Handover { .. });
+            let anchored = self
+                .anchor
+                .as_ref()
+                .is_some_and(|a| a.summary_id == record.event_id);
+            let missing = !anchored && record.event.dependencies().any(|id| !valid.contains(id));
             let stale = match &mut record.event {
                 Event::Summary { from, through, .. } | Event::Handover { from, through, .. } => {
-                    invalid.range(*from..=*through).next().is_some()
+                    missing
+                        || invalid
+                            .range(*from..=*through)
+                            .any(|(_, at)| *at >= record.seq)
                 }
                 Event::Excerpt { target_id, .. } => masked.contains_key(target_id),
                 Event::ToolRequest(call) => hidden.contains(&call.call_id),
@@ -302,14 +372,20 @@ impl Snapshot {
                     let before = content.len();
                     content.retain(|part| !matches!(part,Content::ToolRequest(call) if hidden.contains(&call.call_id)));
                     if content.len() != before {
-                        invalid.insert(record.seq);
+                        invalid.insert(record.seq, u64::MAX);
                     }
                     content.is_empty() && before != 0
                 }
                 _ => false,
             };
             if stale || masked.contains_key(&record.event_id) {
-                invalid.insert(record.seq);
+                invalid.insert(
+                    record.seq,
+                    withdrawn_at
+                        .get(&record.event_id)
+                        .copied()
+                        .unwrap_or(u64::MAX),
+                );
                 let reason = *masked
                     .entry(record.event_id.clone())
                     .or_insert(RedactionReason::Deleted);
@@ -319,6 +395,37 @@ impl Snapshot {
                     privacy_epoch: self.checkpoint.privacy_epoch,
                 };
                 record.source_ref = None;
+            } else if is_summary {
+                valid.insert(record.event_id.clone());
+            }
+        }
+        if let Some(p) = prepared {
+            let cp = &self.checkpoint;
+            let find = |id: &str| {
+                self.events.iter().find(|r| {
+                    r.event_id == id && r.visible() && !matches!(r.event, Event::Redaction { .. })
+                })
+            };
+            let proof = p.history_through <= cp.through
+                && p.privacy_epoch <= cp.privacy_epoch
+                && epochs.iter().filter(|&&e| e > p.privacy_epoch).count() as u64
+                    == cp.privacy_epoch - p.privacy_epoch
+                && p.merged_summary_ids.iter().all(|id| {
+                    valid.contains(id) && find(id).is_some_and(|e| e.seq <= p.history_through)
+                })
+                && find(&p.first_entry)
+                    .zip(find(&p.last_entry))
+                    .is_some_and(|(first, last)| {
+                        first.seq <= last.seq
+                            && last.seq <= p.history_through
+                            && first.created_ms == p.started_at
+                            && last.created_ms == p.ended_at
+                            && !invalid
+                                .range(first.seq..=last.seq)
+                                .any(|(_, at)| *at > p.history_through)
+                    });
+            if !proof {
+                *prepared = None;
             }
         }
         self.cut_prefix(&calls)?;
@@ -352,16 +459,7 @@ impl Snapshot {
                 .ok_or(SessionError::InvalidCoverage)?,
             _ => return Err(SessionError::InvalidCoverage),
         };
-        while cut < at
-            && matches!(
-                self.events[cut].event,
-                Event::Branch { .. }
-                    | Event::Redaction {
-                        reason: RedactionReason::Deleted,
-                        ..
-                    }
-            )
-        {
+        while cut < at && !self.events[cut].visible() {
             cut += 1;
         }
         // Keep both halves when a tail starts inside a tool exchange.

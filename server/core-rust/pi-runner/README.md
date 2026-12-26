@@ -4,12 +4,26 @@
 
 ## 传输与提交边界
 
-- stdin/stdout 每帧为四字节大端长度和 UTF-8 JSON，限 1 MiB。帧头 `v=1, run, generation, seq, requestId?, type, payload`。两侧 seq 各自从 1 递增。父发 Hello，子回 Ready，父发裁剪过的历史 Checkpoint 后只发一次 StartRun。双方必须支持约定帧长、内容类型、工具、窗口、流和压缩能力。Ping/Pong 回显 nonce，等待审批期间也响应。
+- stdin/stdout 每帧为四字节大端长度和 UTF-8 JSON，限 1 MiB。帧头 `v=1, run, generation, seq, requestId?, type, payload`。两侧 seq 各自从 1 递增。父发 Hello，子回 Ready，父发裁剪过的历史 Checkpoint 后只发一次 StartRun。子端完成初始化后回 Initialized，父端收到才开始心跳。初始化期间仅可读取媒体、查询旧工具回执或终止报错。双方必须支持约定帧长、内容类型、工具、窗口、流和压缩能力。Ping/Pong 回显 nonce，等待审批期间也响应。
 - 规范历史在父端按分支头回溯，先应用跨分支的撤回，再从最近有效 handover 的 keep_from 或 summary 的覆盖终点裁剪。保留工具配对和待处理输入。首条保留事件保留原 parent_id。anchor 绑定 parent_id、parent_seq、first_id、summary_id、summary_seq、through、branch_id 和 privacy_epoch。没有有效摘要才回溯到 session_start。已裁剪视图不能代替规范历史持久化。撤回改变隐私代次后，丢掉旧锚点，从规范源重新投影。
 - 对 UTF-8 JSON 的每次传输限 32 MiB。分片长为 min(524288, floor(协商帧长 / 2)) 字节，末片可短。data 用带填充的标准 Base64。totalBytes 和小写十六进制 SHA-256 digest 针对该页切片前的整串字节。启动历史由 Core 流式编码，每四片一页，前后页可跨 UTF-8 字符。page、part 从 0 开始，part 在每页重新编号。页号、摘要、水位和 lastPage 全部通过才可接收 StartRun。超长未整理历史仍能启动后台压缩。启动 checkpointId 等于 run，baseId 为空。子端增量为单页，baseId 指向上个已确认 checkpointId，所有片共享 requestId。发送期间到确认前仅 Pong 可穿插。
 - `RunEvent::Checkpoint` 是验完顺序、摘要、代次和父链后的整份增量。W 负责在当前工作区和运行代次下复核输入、工具、敏感字段与授权，提交后用最后一帧 seq、原 requestId 和新水位 committedThrough 回 Ack。Finish 另需事务和 Ack。即便 Ack 写出失败，已提交的 Finish 仍有效。未消费的引导留在父端队列。用本轮已落盘的 consumed_input_ids 和末条助手消息可以恢复 Finish。
 - 新工具只在提案检查点确认后发 ToolIntent。恢复中的未决调用只发 ToolLookup，按持久 callId 查原收据。RunSpec.pending_calls 由父端传入 approval、executing 或 settled，必须与未决集合匹配。ToolPending 更新其状态。未证实的外部结果返回 UnknownEffect，禁止自动重发。D09 可封存主人私聊设备中断为不可重放的 interrupted，并给出说明让模型继续回答。仅模型在途的取消正常返回 Cancelled。状态变化由父端先持久化。媒体只传引用，MediaRead 按 attachmentRef、offset、limit 请求，父端在同一区内验权，回 MediaChunk 的 offset、Base64 data 和 eof。单图片 32 MiB，并发上限 4，支持空尾片。过期时回 Failure(media_unavailable)，执行器代入占位文字。
-- 父端保留身份、模型连接版本、输入收据、密钥、数据库和工具执行权。子进程只继承 Windows 所需 SystemRoot，HOME、PI_CODING_AGENT_DIR 和临时目录均重新设置。stderr 按读取批次限频，只输出 run 哈希前缀，每秒最多一条。强杀后最多等待 5 秒，未证实组空会隔离名额并保留临时目录。启动器仍须提供低权账号、独立文件权限、出网策略和系统资源限额。部署者按实测内存设置槽数。
+- 父端保留身份、模型连接版本、输入收据、密钥、数据库和工具执行权。子进程只继承 Windows 所需 SystemRoot，HOME、PI_CODING_AGENT_DIR 和临时目录均重新设置。stderr 按读取批次限频，只输出 run 哈希前缀，每秒最多一条。强杀后前台最多等待 5 秒，未证实组空即移交后台回收并保留临时目录和名额。启动器仍须提供低权账号、独立文件权限、出网策略和系统资源限额。部署者按实测内存设置槽数。
+
+## 时限与退出
+
+将 `Timeouts::default()` 和 `Reaper::new()` 注入监督器。握手默认 180 秒，涵盖进程启动后的协商、全部历史传输和 SDK 初始化。首次加载较慢的模块及多页历史时，允许比一次运行期停顿更长的等待时间。运行期每 5 秒发一次 Ping，连续 90 秒收不到合法帧才判失联，给 Node 同步 JSON 解析、垃圾回收和调度停顿预留 18 个周期。运行期单次写入默认 120 秒，父端消费队列等待默认 180 秒，避免把磁盘或 Core 背压当成心跳失败。上述预算均受任务绝对截止时间及取消信号约束。相应错误为 handshake_timeout、heartbeat_timeout、write_timeout、consumer_timeout。异常退出只记录运行标识摘要、阶段、退出码或信号。
+
+Windows 用 Job Object。Linux 用 waitid(WNOWAIT)，macOS 用 kqueue 的 EVFILT_PROC/NOTE_EXIT 监听首进程退出。Unix 只在首进程仍占用 PID 时对组发一次终止信号，后续只探测组是否仍存在。任务被丢弃时立即移交后台线程。超时的组默认每秒复查一次，确认退出后才清目录、退还槽位。`supervisor.reaper.quarantined()` 供上层告警。停机应先停止接单，取消并等待所有在途运行，再调用 `supervisor.reaper.shutdown().await`。停机最后一轮仍未证实退出的组保留目录，名额隔离到该服务销毁。
+
+## 规范历史与导入约定
+
+- D06、D08 和导入器以 `kind` 决定角色。`source_ref` 只是来源标识，值为 `message:...` 的 input 仍按输入 ID、序号和请求哈希幂等还原，assistant 仍为助手。旧 history 需要按引用展示时显式写 `notice`，payload 中的 `role` 选 user、assistant 或 system，`content` 为内容块，`source_ref` 保留原 ref。该类型不参与输入消费。
+- 裁剪和恢复均跳过 session_start、branch、excerpt、删除墓碑及不指向自身的独立 redaction。遗忘、替换的自身墓碑仍还原占位文字。节选仅替换模型视图，原条目中的文字和结构化结果仍供分页使用，已替代的图片不取回。仅在助手文本直接紧邻独立工具请求且该助手尚无调用时才合并，引用合并前的请求 ID 会解析到保留条目。
+- `handover` 的 `from`、`through` 表示本次话题范围。以 `source_first_id`、`source_first_ms`、`source_last_id`、`source_last_ms` 保留原始两端，时间为 Unix 毫秒。无 episode 时保留原始起点，已关闭 episode 时从其覆盖终点后的新内容开始。原始前缀即使裁掉，退避和预备交接复用的边界也不得改成摘要事件自身。
+- 每个 handover 的 `merged_summary_ids` 列出生成时实际读入的直接前序交接和摘要 ID，没有则传空数组。范围 summary 的 content 每个直接前序放一个 `{"type":"summary_ref","eventId":"h1"}` 块。该块只表达依赖，不发送给模型。生成者和导入器都必须完整记录依赖。不能核实依赖的旧摘要应从可验证的规范原文重新生成。父端按事件先后检查范围和依赖，撤回、遗忘和替换沿引用递归失效，最后再选择有效锚点。严禁扩大话题覆盖范围代替引用。
+- D08 在保存 Compact.prepare 时持久化 `historyThrough`、`privacyEpoch`、`mergedSummaryIds`，连同两端 ID、原始时间、正文和创建时间一起填入 StartRun.preparedHandover。用完整规范历史调用 `Snapshot::project_for`，在裁剪之前核对水位、隐私代次、相关撤回和前序有效性。无关撤回不影响复用，缺少证据时丢弃。恢复重发的已应用输入在父端核对身份后去重。一个运行同一时刻只能有一个待答复或在途的模型许可。
 
 ## 旧 IPC 字段对照
 
@@ -25,7 +39,7 @@
 | connectionId、apiKey | connectionId、连接版本和长效凭据留在 W。每次 ModelPermit 下发 credential 和 expiresAt，只在许可请求的 HTTP 头中使用。 |
 | calibration、calibrationTrusted、blocked、openingGap(inputId,gapMs,topic) | blocked 改为 blockedRanges 数组，每项含 firstEntry 和 lastEntry。其余同名，保留校准、退避、开场间隔和新话题决策。 |
 | preparedHandover(firstEntry,lastEntry,startedAt,endedAt,body,createdAt)、handoverIdleTimeoutMs、handoverTotalTimeoutMs、handoverExtendedTimeoutMs | StartRun 同名，对应预备交接和前后台超时。 |
-| entries、history[{ref,role,content}] | 导入方转为 session/v1 事件，ref 放 source_ref，role 转事件种类，内容转结构块。完整检查点携带模型、branch_id、branch_head、summary_id、privacy_epoch、through 和待决 ID。按 parent_id 回溯选中分支，对撤回目标和受影响摘要做替换。 |
+| entries、history[{ref,role,content}] | 导入方转为 session/v1 事件，旧 history 的 ref 放 source_ref，原角色放 notice.role，内容转结构块。完整检查点携带模型、branch_id、branch_head、summary_id、privacy_epoch、through 和待决 ID。按 parent_id 回溯选中分支，对撤回目标和受影响摘要做替换。 |
 | inputs[]、steer.input 的 id、text、hash、seq | StartRun.inputs[] 或 AddInput 的 eventId、content 中的 text、requestHash、seq，加 delivery 为 prompt / steer / supplement。eventId 是规范输入标识，seq 是输入序号，和会话 seq、管道 seq 各自独立。 |
 | extensionPaths、brokerOnly、restrictPrivateNetwork、allowedPrivateModelHosts | 两项网络设置同名。受信端按 brokerOnly 和 extensionPaths 选择 tools(name,description,inputSchema,promptSnippet,promptGuidelines) 和 policyRef，执行器不接收第三方代码路径。 |
 | reply.requestId、result、error | requestId 在帧头。结果按请求类型返回 ModelPermit、ToolResult、HandoverInfo、Activated、MediaChunk 或 Ack。拒绝 RPC 返回有 requestId 的 Failure.code，不透传错误原文。 |
@@ -69,10 +83,10 @@
 
 | engine.ts | server/personal-os/worker.ts | 行为 |
 |---|---|---|
-| 1–173 | 1–190 | 状态、取消、输入投影与上下文辅助函数。原 IPC 由 protocol.ts、bridge.ts 代替 |
-| 174–594 | 191–610 | 上下文预算、图片和工具节选、交接触发与退避 |
-| 595–687 | 611–788 | 会话、模型和工具注册。历史、未决工具恢复移至 bridge.ts |
-| 688–784 | 789–887 | 模型许可、认证头、提示更新与出网检查 |
-| 785–1025 | 888–1119 | 流式交接、超时、用量与后台整理 |
-| 1026–文件末尾 | 1120–1239 | 前台上下文、增量、溢出重试与收尾 |
+| 1–182 | 1–190 | 状态、取消、输入投影与上下文辅助函数。原 IPC 由 protocol.ts、bridge.ts 代替 |
+| 183–603 | 191–610 | 上下文预算、图片和工具节选、交接触发与退避 |
+| 604–697 | 611–788 | 会话、模型和工具注册。历史、未决工具恢复移至 bridge.ts |
+| 698–794 | 789–887 | 模型许可、认证头、提示更新与出网检查 |
+| 795–1035 | 888–1119 | 流式交接、超时、用量与后台整理 |
+| 1036–文件末尾 | 1120–1239 | 前台上下文、增量、溢出重试与收尾 |
 | index.ts、protocol.ts | 1240–1255 | 启动、回复、引导、取消与断连 |

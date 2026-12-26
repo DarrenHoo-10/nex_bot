@@ -4,6 +4,7 @@ import { Pipe, type Entry, type RecordBody, type Result, type Snapshot, type Sta
 
 const pipe = new Pipe();
 async function run(start: Start, history: Snapshot) {
+  pipe.send("Initialized", undefined);
   const cp = history.checkpoint;
   const events: Entry[] = [];
   function append(event_id: string, body: RecordBody) {

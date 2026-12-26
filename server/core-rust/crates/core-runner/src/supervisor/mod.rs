@@ -3,6 +3,7 @@ mod checkpoint;
 mod protocol;
 mod tree;
 use core_domain::session::v1::Snapshot;
+pub use tree::Reaper;
 
 use crate::transport::{TransportError, read_frame, read_limited, write_limited};
 use core_domain::{CoreError, ports::*};
@@ -23,14 +24,41 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
+#[derive(Clone, Copy)]
+pub struct Timeouts {
+    pub handshake: Duration,
+    pub heartbeat: Duration,
+    pub inactivity: Duration,
+    pub write: Duration,
+    pub consumer: Duration,
+}
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            handshake: Duration::from_secs(180),
+            heartbeat: Duration::from_secs(5),
+            inactivity: Duration::from_secs(90),
+            write: Duration::from_secs(120),
+            consumer: Duration::from_secs(180),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    Handshake,
+    Initializing,
+    Running,
+}
+
 pub struct Supervisor {
     pub executable: PathBuf,
     /// Trusted launcher arguments only. Per-run data belongs on the pipe.
     pub arguments: Vec<OsString>,
     pub chat_slots: Arc<Semaphore>,
     pub maintenance_slots: Arc<Semaphore>,
-    pub handshake: Duration,
-    pub heartbeat: Duration,
+    pub timeouts: Timeouts,
+    pub reaper: Reaper,
     pub grace: Duration,
 }
 
@@ -46,12 +74,16 @@ fn time_left(deadline: i64) -> core_domain::Result<Duration> {
 impl Runner for Supervisor {
     async fn start(&self, mut spec: RunSpec, call: &Call) -> core_domain::Result<RunHandle> {
         call.check()?;
+        if self.reaper.stopping() {
+            return Err(CoreError::Busy);
+        }
         let deadline = Instant::now() + time_left(spec.start.deadline)?;
         let start = &spec.start;
         if spec.run_id.is_empty()
             || spec.run_id.len() > 256
             || !self.executable.is_absolute()
-            || self.heartbeat.is_zero()
+            || self.timeouts.heartbeat.is_zero()
+            || self.timeouts.inactivity <= self.timeouts.heartbeat
             || start.conversation_id.is_empty()
             || start.context_window == 0
             || start.max_output_tokens == 0
@@ -79,18 +111,11 @@ impl Runner for Supervisor {
             slot = slots.clone().acquire_owned() => slot.map_err(|_| CoreError::Busy)?,
         };
         let ids = protocol::Ids::history(&spec.history);
-        // A later valid handover may cut the tombstone out of the selected
-        // tail. Never forward a prepared body from an unverified privacy epoch.
-        if spec
-            .history
-            .events
-            .iter()
-            .any(|r| matches!(r.event, core_domain::session::v1::Event::Redaction { .. }))
-        {
-            spec.start.prepared_handover = None;
-        }
-        spec.history.project().map_err(|_| CoreError::Invalid)?;
+        spec.history
+            .project_for(&mut spec.start.prepared_handover)
+            .map_err(|_| CoreError::Invalid)?;
         let protocol = Protocol::new(&spec, ids).map_err(|_| CoreError::Invalid)?;
+        spec.start.inputs.retain(|input| !protocol.replayed(input));
         let history = spec.history;
         let home = tempfile::tempdir().map_err(|_| CoreError::Internal)?;
         let mut launch = CommandWrap::with_new(&self.executable, |cmd| {
@@ -115,9 +140,13 @@ impl Runner for Supervisor {
         #[cfg(windows)]
         launch.wrap(process_wrap::tokio::JobObject);
         call.check()?;
-        let mut tree =
-            tree::Tree::new(launch.spawn().map_err(|_| CoreError::Internal)?, home, slot)?;
-        let child = &mut tree.child;
+        let mut tree = tree::Tree::new(
+            launch.spawn().map_err(|_| CoreError::Internal)?,
+            home,
+            slot,
+            self.reaper.clone(),
+        )?;
+        let child = tree.child()?;
         let input = child.stdin().take().ok_or(CoreError::Internal)?;
         let output = child.stdout().take().ok_or(CoreError::Internal)?;
         let mut stderr = child.stderr().take().ok_or(CoreError::Internal)?;
@@ -144,14 +173,15 @@ impl Runner for Supervisor {
             input,
             output: Some(output),
             protocol,
-            heartbeat: self.heartbeat,
+            timeouts: self.timeouts,
+            stage: Stage::Handshake,
             commands,
             events,
             cancellation: None,
             interrupted_write: false,
         };
         let grace = self.grace;
-        let handshake = self.handshake;
+        let closed = pipe.events.clone();
         tokio::spawn(async move {
             // Discard every byte. At most one content-free diagnostic per second.
             let run = core_domain::access::RequestHash::of(pipe.run.as_bytes());
@@ -174,7 +204,9 @@ impl Runner for Supervisor {
                 biased;
                 () = cancel.cancelled() => FailureCode::Cancelled,
                 () = sleep_until(deadline) => {reason = CancelReason::Deadline; FailureCode::Cancelled}
-                code = pipe.drive(history, spec.start, handshake) => code,
+                () = closed.closed() => FailureCode::Cancelled,
+                code = pipe.drive(history, spec.start) => code,
+                () = tree.exited() => FailureCode::Disconnected,
             };
             let result = pipe.protocol.outcome(failed);
             if !pipe.protocol.completed && !pipe.interrupted_write {
@@ -189,8 +221,23 @@ impl Runner for Supervisor {
                 )
                 .await;
             }
+            let stage = pipe.stage;
             drop(pipe);
-            tree.reap(grace).await;
+            drop(closed);
+            let status = tree.reap(grace).await;
+            if let Some(status) = status
+                && !status.success()
+            {
+                #[cfg(unix)]
+                let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+                #[cfg(windows)]
+                let signal: Option<i32> = None;
+                eprintln!(
+                    "runner exit run_hash={:02x?} stage={stage:?} exit_code={:?} signal={signal:?}",
+                    &run.bytes()[..6],
+                    status.code()
+                );
+            }
             drain.abort();
             let _ = drain.await;
             let _ = finish.send(result);
@@ -208,7 +255,8 @@ struct Pipe {
     input: ChildStdin,
     output: Option<ChildStdout>,
     protocol: Protocol,
-    heartbeat: Duration,
+    timeouts: Timeouts,
+    stage: Stage,
     commands: mpsc::Receiver<RunCommand>,
     cancellation: Option<CancelReason>,
     events: mpsc::Sender<RunEvent>,
@@ -237,13 +285,15 @@ impl Pipe {
             message,
         };
         self.interrupted_write = true;
-        timeout(
-            self.heartbeat,
-            write_limited(&mut self.input, &frame, self.protocol.limit),
-        )
-        .await
-        .map_err(|_| FailureCode::HeartbeatTimeout)?
-        .map_err(failure)?;
+        let write = write_limited(&mut self.input, &frame, self.protocol.limit);
+        if self.stage == Stage::Running {
+            timeout(self.timeouts.write, write)
+                .await
+                .map_err(|_| FailureCode::WriteTimeout)?
+                .map_err(failure)?;
+        } else {
+            write.await.map_err(failure)?;
+        }
         self.interrupted_write = false;
         Ok(())
     }
@@ -312,21 +362,42 @@ impl Pipe {
         if !last {
             return Err(FailureCode::InvalidFrame);
         }
-        self.send(None, Message::StartRun(Box::new(start))).await
+        self.stage = Stage::Initializing;
+        self.send(None, Message::StartRun(Box::new(start))).await?;
+        // Attachment reads and receipt lookups may be required to initialize
+        // the session. Only these RPCs are valid before Initialized.
+        let Some(mut output) = self.output.take() else {
+            return Err(FailureCode::Disconnected);
+        };
+        loop {
+            let read = read_limited(&mut output, self.protocol.limit);
+            tokio::pin!(read);
+            let frame = loop {
+                tokio::select! {
+                    result=&mut read=>break result.map_err(failure)?,
+                    cmd=self.commands.recv()=>self.command(cmd).await?,
+                }
+            };
+            self.check(&frame)?;
+            match frame.message {
+                Message::Initialized if frame.request_id.is_none() => break,
+                Message::ToolLookup { .. }
+                | Message::MediaRead { .. }
+                | Message::Failure { .. } => self.forward(frame).await?,
+                _ => return Err(FailureCode::InvalidFrame),
+            }
+        }
+        self.output = Some(output);
+        self.stage = Stage::Running;
+        Ok(())
     }
 
-    async fn drive(
-        &mut self,
-        history: Snapshot,
-        start: StartRun,
-        handshake: Duration,
-    ) -> FailureCode {
-        match timeout(handshake, self.begin(history, start)).await {
-            Err(_) => return FailureCode::HeartbeatTimeout,
+    async fn drive(&mut self, history: Snapshot, start: StartRun) -> FailureCode {
+        match timeout(self.timeouts.handshake, self.begin(history, start)).await {
+            Err(_) => return FailureCode::HandshakeTimeout,
             Ok(Err(code)) => return code,
             Ok(Ok(())) => (),
         }
-        // Keep a partial length prefix alive across pings and outbound commands.
         let Some(mut output) = self.output.take() else {
             return FailureCode::Disconnected;
         };
@@ -336,50 +407,66 @@ impl Pipe {
             .unwrap_or(FailureCode::Disconnected)
     }
 
+    async fn command(&mut self, cmd: Option<RunCommand>) -> Result<(), FailureCode> {
+        let cmd = cmd.ok_or(FailureCode::Cancelled)?;
+        if let Message::Cancel { reason } = cmd.message {
+            self.cancellation = Some(reason);
+            return Err(FailureCode::Cancelled);
+        }
+        self.protocol.command(&cmd)?;
+        if let Message::AddInput(input) = &cmd.message
+            && self.protocol.replayed(input)
+        {
+            return Ok(());
+        }
+        self.send(cmd.request_id, cmd.message).await
+    }
+
+    async fn forward(&mut self, frame: Frame) -> Result<(), FailureCode> {
+        if let Some(event) = self.protocol.receive(frame)? {
+            timeout(self.timeouts.consumer, self.events.send(event))
+                .await
+                .map_err(|_| FailureCode::ConsumerTimeout)?
+                .map_err(|_| FailureCode::Cancelled)?;
+        }
+        Ok(())
+    }
+
     async fn exchange(&mut self, output: &mut ChildStdout) -> Result<(), FailureCode> {
-        let mut ping = tokio::time::interval_at(Instant::now() + self.heartbeat, self.heartbeat);
+        let mut ping = tokio::time::interval_at(
+            Instant::now() + self.timeouts.heartbeat,
+            self.timeouts.heartbeat,
+        );
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut waiting = None;
+        let mut sent = 0;
+        let mut replied = 0;
+        let mut last = Instant::now();
         loop {
-            let frame = read_limited(output, self.protocol.limit);
-            tokio::pin!(frame);
+            // Do not drop a partially read prefix on timer or command delivery.
+            let read = read_limited(output, self.protocol.limit);
+            tokio::pin!(read);
             loop {
                 tokio::select! {
-                    _ = ping.tick() => {
-                        if waiting.is_some() {
-                            return Err(FailureCode::HeartbeatTimeout);
-                        }
-                        let nonce = self.sent + 1;
-                        waiting = Some(nonce);
-                        self.send(None, Message::Ping { nonce }).await?;
-                    }
-                    cmd = self.commands.recv() => {
-                        let cmd = cmd.ok_or(FailureCode::Cancelled)?;
-                        if let Message::Cancel { reason } = cmd.message {
-                            self.cancellation = Some(reason);
-                            return Err(FailureCode::Cancelled);
-                        }
-                        self.protocol.command(&cmd)?;
-                        self.send(cmd.request_id, cmd.message).await?;
-                        if self.protocol.completed {
-                            return Ok(());
-                        }
-                    }
-                    frame = &mut frame => {
-                        let frame = frame.map_err(failure)?;
+                    biased;
+                    result=&mut read=>{
+                        let frame=result.map_err(failure)?;
                         self.check(&frame)?;
-                        ping.reset();
-                        if let Message::Pong { nonce } = frame.message {
-                            if waiting.take() != Some(nonce) {
-                                return Err(FailureCode::InvalidFrame);
-                            }
-                        } else if let Some(event) = self.protocol.receive(frame)? {
-                            timeout(self.heartbeat, self.events.send(event)).await
-                                .map_err(|_| FailureCode::LimitExceeded)?
-                                .map_err(|_| FailureCode::Cancelled)?;
-                            ping.reset();
-                        }
+                        if let Message::Pong{nonce}=frame.message {
+                            if nonce<=replied || nonce>sent{return Err(FailureCode::InvalidFrame)}
+                            replied=nonce;
+                        }else{self.forward(frame).await?;}
+                        // Time spent waiting for Core's consumer isn't peer silence.
+                        last=Instant::now();
                         break;
+                    }
+                    ()=sleep_until(last+self.timeouts.inactivity)=>return Err(FailureCode::HeartbeatTimeout),
+                    cmd=self.commands.recv()=>{
+                        self.command(cmd).await?;
+                        if self.protocol.completed{return Ok(());}
+                    }
+                    _=ping.tick()=>{
+                        sent+=1;
+                        self.send(None,Message::Ping{nonce:sent}).await?;
                     }
                 }
             }

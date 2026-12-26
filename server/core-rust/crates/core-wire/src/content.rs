@@ -19,10 +19,16 @@ pub enum Delivery {
     rename_all_fields = "camelCase"
 )]
 pub enum Content {
-    Text { text: String },
+    Text {
+        text: String,
+    },
     Media(Media),
     ToolRequest(ToolCall),
     ToolResult(ToolResult),
+    /// Lineage only, never rendered. Valid exclusively inside a range summary.
+    SummaryRef {
+        event_id: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

@@ -22,4 +22,4 @@ tokio-util.workspace = true
 core-domain = { path = "../core-domain", features = ["test-support"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.32.0", features = ["signal", "process"] }
+nix = { version = "=0.32.0", features = ["signal", "process", "event"] }

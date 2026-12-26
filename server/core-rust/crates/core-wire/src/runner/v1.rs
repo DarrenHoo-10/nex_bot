@@ -23,6 +23,7 @@ pub struct Frame {
 pub enum Message {
     Hello(Capabilities),
     Ready(Capabilities),
+    Initialized,
     StartRun(Box<StartRun>),
     AddInput(Input),
     ToolResult(ToolResult),
@@ -143,7 +144,10 @@ pub enum FailureCode {
     UnknownEffect,
     Internal,
     Disconnected,
+    HandshakeTimeout,
     HeartbeatTimeout,
+    WriteTimeout,
+    ConsumerTimeout,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -315,6 +319,9 @@ pub struct Usage {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedHandover {
+    pub history_through: u64,
+    pub privacy_epoch: u64,
+    pub merged_summary_ids: Vec<String>,
     pub first_entry: String,
     pub last_entry: String,
     pub started_at: i64,
@@ -358,6 +365,9 @@ pub enum CompactMode {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Compact {
+    pub history_through: u64,
+    pub privacy_epoch: u64,
+    pub merged_summary_ids: Vec<String>,
     pub compact_mode: CompactMode,
     pub failure: Option<FailureCode>,
     pub first_entry: String,
@@ -428,6 +438,9 @@ impl FailureCode {
                 | Self::ConnectionReset
                 | Self::ProviderError
                 | Self::Disconnected
+                | Self::HandshakeTimeout
+                | Self::WriteTimeout
+                | Self::ConsumerTimeout
                 | Self::HeartbeatTimeout
                 | Self::ModelUnavailable
         )

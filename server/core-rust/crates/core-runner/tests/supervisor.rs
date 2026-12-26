@@ -36,8 +36,8 @@ fn runner(mode: &str) -> Supervisor {
         arguments,
         chat_slots: Arc::new(Semaphore::new(1)),
         maintenance_slots: Arc::new(Semaphore::new(1)),
-        handshake: Duration::from_secs(8),
-        heartbeat: Duration::from_millis(500),
+        timeouts: Default::default(),
+        reaper: core_runner::supervisor::Reaper::new().unwrap(),
         grace: Duration::from_millis(250),
     }
 }
@@ -185,7 +185,9 @@ async fn detects_gap_and_unexpected_eof() {
 
 #[tokio::test]
 async fn missing_pong_reaps_descendants() {
-    let supervisor = runner("hang");
+    let mut supervisor = runner("hang");
+    supervisor.timeouts.heartbeat = Duration::from_millis(150);
+    supervisor.timeouts.inactivity = Duration::from_millis(1600);
     let mut handle = supervisor.start(spec(), &call()).await.unwrap();
     let RunEvent::Message(frame) = handle.events.recv().await.unwrap() else {
         panic!()
@@ -281,8 +283,6 @@ fn pi() -> Option<Supervisor> {
     }
     Some(Supervisor {
         arguments: vec![root.join("index.ts").into_os_string()],
-        handshake: Duration::from_secs(150),
-        heartbeat: Duration::from_secs(5),
         ..runner("substitute")
     })
 }
@@ -349,7 +349,7 @@ async fn loopback() -> tokio::net::TcpListener {
     panic!("No usable loopback port")
 }
 
-async fn model(spec: &mut RunSpec, propose: bool) -> tokio::task::JoinHandle<()> {
+async fn model(spec: &mut RunSpec, propose: bool) -> tokio::task::JoinHandle<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = loopback().await;
     spec.start.endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -391,6 +391,7 @@ async fn model(spec: &mut RunSpec, propose: bool) -> tokio::task::JoinHandle<()>
             body.len()
         );
         stream.write_all(wire.as_bytes()).await.unwrap();
+        String::from_utf8(bytes).unwrap()
     })
 }
 
@@ -500,7 +501,7 @@ fn revoked_tool_pairs_and_deleted_handover_boundary_keep_visible_tail() {
         append(
             &mut history,
             "note",
-            json!({"kind":"handover","payload":{"from":0,"through":0,"keep_from":"keep","summary":"clean","checkpoint":"c"}}),
+            json!({"kind":"handover","payload":{"from":0,"through":0,"source_first_id":"root","source_last_id":"root","source_first_ms":0,"source_last_ms":0,"merged_summary_ids":[],"keep_from":"keep","summary":"clean","checkpoint":"c"}}),
         );
         append(
             &mut history,
@@ -508,7 +509,10 @@ fn revoked_tool_pairs_and_deleted_handover_boundary_keep_visible_tail() {
             json!({"kind":"redaction","payload":{"event_ids":[target,"keep"],"privacy_epoch":1,"reason":"deleted"}}),
         );
         let mut full = history.clone();
-        full.events[5].event = Event::Notice { content: vec![] };
+        full.events[5].event = Event::Notice {
+            role: core_domain::session::v1::NoticeRole::System,
+            content: vec![],
+        };
         full.project().unwrap();
         assert!(!serde_json::to_string(&full).unwrap().contains("removed"));
         history.project().unwrap();
@@ -544,12 +548,12 @@ fn large_history_uses_only_the_verified_tail() {
     append(
         &mut history,
         "tail",
-        json!({"kind":"notice","payload":{"content":[{"type":"text","text":"keep"}]}}),
+        json!({"kind":"notice","payload":{"role":"system","content":[{"type":"text","text":"keep"}]}}),
     );
     append(
         &mut history,
         "summary",
-        json!({"kind":"handover","payload":{"from":1,"through":count,"keep_from":"tail","summary":"retained context","checkpoint":"c"}}),
+        json!({"kind":"handover","payload":{"from":1,"through":count,"source_first_id":"old0","source_last_id":"old47","source_first_ms":0,"source_last_ms":0,"merged_summary_ids":[],"keep_from":"tail","summary":"retained context","checkpoint":"c"}}),
     );
     let start = Instant::now();
     history.project().unwrap();
@@ -576,9 +580,7 @@ fn large_history_uses_only_the_verified_tail() {
 
 #[tokio::test]
 async fn uncompressed_history_larger_than_transfer_limit_can_start_maintenance() {
-    let mut supervisor = runner("hold");
-    supervisor.handshake = Duration::from_secs(60);
-    supervisor.heartbeat = Duration::from_secs(5);
+    let supervisor = runner("hold");
     let mut maintenance = spec();
     maintenance.start.mode = core_wire::runner::v1::Mode::Maintain;
     maintenance.start.maintain_reason = Some(core_wire::runner::v1::MaintainReason::Budget);
@@ -954,6 +956,10 @@ fn group_cannot_outlive_early_leader_exit_or_runtime_drop() {
             Pid::from_raw(text.parse().unwrap())
         });
         drop(runtime);
+        let until = std::time::Instant::now() + Duration::from_secs(8);
+        while supervisor.reaper.quarantined() > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(kill(pid, None), Err(Errno::ESRCH));
         assert_eq!(supervisor.chat_slots.available_permits(), 1);
     }
@@ -1068,4 +1074,306 @@ async fn late_input_cannot_reuse_a_tombstone_id() {
         handle.outcome.await.unwrap(),
         RunOutcome::Recoverable(FailureCode::InvalidFrame)
     );
+}
+
+#[tokio::test]
+async fn silence_window_tolerates_late_init_missed_pings_and_slow_consumer() {
+    for mode in ["late-init", "stalled", "backpressure"] {
+        let mut supervisor = runner(mode);
+        // Exercise multiple missed beats without reducing the production
+        // inactivity, handshake, write or consumer budget.
+        supervisor.timeouts.heartbeat = Duration::from_millis(80);
+        let mut handle = supervisor.start(spec(), &call()).await.unwrap();
+        let expected = match mode {
+            "backpressure" => 24,
+            "stalled" => 2,
+            _ => 1,
+        };
+        for index in 0..expected {
+            let Some(RunEvent::Message(frame)) = handle.events.recv().await else {
+                panic!("premature disconnect {mode}")
+            };
+            assert!(matches!(frame.message, Message::TextDelta { .. }));
+            if mode == "backpressure" && index == 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        drop(handle.events);
+        assert_eq!(handle.outcome.await.unwrap(), RunOutcome::Cancelled);
+    }
+}
+
+#[tokio::test]
+async fn no_initialized_times_out_in_handshake_and_parallel_permits_are_rejected() {
+    let mut supervisor = runner("no-init");
+    supervisor.timeouts.handshake = Duration::from_secs(2);
+    let handle = supervisor.start(spec(), &call()).await.unwrap();
+    assert_eq!(
+        handle.outcome.await.unwrap(),
+        RunOutcome::Recoverable(FailureCode::HandshakeTimeout)
+    );
+    let mut handle = runner("double-permit")
+        .start(spec(), &call())
+        .await
+        .unwrap();
+    assert!(matches!(
+        handle.events.recv().await,
+        Some(RunEvent::Message(_))
+    ));
+    assert!(handle.events.recv().await.is_none());
+    assert_eq!(
+        handle.outcome.await.unwrap(),
+        RunOutcome::Recoverable(FailureCode::InvalidFrame)
+    );
+}
+
+fn projected_history() -> RunSpec {
+    let mut run = spec();
+    let history = &mut run.history;
+    history.checkpoint.pending_input_ids.clear();
+    append(
+        history,
+        "old-delete",
+        json!({"kind":"redaction","payload":{"event_ids":["elsewhere"],"reason":"replaced","privacy_epoch":1}}),
+    );
+    append(
+        history,
+        "i",
+        json!({"kind":"input","payload":{"content":[{"type":"text","text":"hello"}],"input_seq":1,"request_hash":"hash","delivery":"prompt"}}),
+    );
+    append(
+        history,
+        "keep",
+        json!({"kind":"assistant","payload":{"content":[{"type":"text","text":"kept"}]}}),
+    );
+    append(
+        history,
+        "h",
+        json!({"kind":"handover","payload":{
+            "from":2,"through":3,"source_first_id":"i","source_last_id":"keep","source_first_ms":0,"source_last_ms":0,
+            "merged_summary_ids":[],"keep_from":"keep","summary":"earlier","checkpoint":"cp"
+        }}),
+    );
+    append(
+        history,
+        "continued",
+        json!({"kind":"assistant","payload":{"content":[{"type":"text","text":"tail"}]}}),
+    );
+    run.start.committed_through = history.checkpoint.through;
+    run.start.prepared_handover = Some(
+        serde_json::from_value(json!({
+            "firstEntry":"i","lastEntry":"continued","startedAt":0,"endedAt":0,"createdAt":100,
+            "body":"prepared","historyThrough":5,"privacyEpoch":1,"mergedSummaryIds":["h"]
+        }))
+        .unwrap(),
+    );
+    run
+}
+
+#[tokio::test]
+async fn prepared_scope_survives_unrelated_withdrawals_and_replay_of_cut_input() {
+    for (id, prepared) in [("unrelated", true), ("i", false), ("h", false)] {
+        let mut run = projected_history();
+        let replay = run.start.inputs[0].clone();
+        append(
+            &mut run.history,
+            "withdraw",
+            json!({"kind":"redaction","payload":{"event_ids":[id],"reason":"forgotten","privacy_epoch":2}}),
+        );
+        run.history.checkpoint.privacy_epoch = 2;
+        run.start.committed_through = 6;
+        if id == "i" {
+            run.start.inputs.clear();
+        }
+        let mut handle = runner("inspect").start(run, &call()).await.unwrap();
+        let RunEvent::Message(frame) = handle.events.recv().await.unwrap() else {
+            panic!()
+        };
+        let Message::TextDelta { text, .. } = frame.message else {
+            panic!()
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["prepared"], prepared);
+        assert_eq!(value["inputs"], 0);
+        if prepared {
+            assert_eq!(value["first"], "keep");
+            handle
+                .commands
+                .send(RunCommand {
+                    request_id: None,
+                    message: Message::AddInput(replay),
+                })
+                .await
+                .unwrap();
+            assert!(
+                timeout(Duration::from_millis(120), handle.events.recv())
+                    .await
+                    .is_err()
+            );
+        }
+        handle.cancel.cancel();
+        assert_eq!(handle.outcome.await.unwrap(), RunOutcome::Cancelled);
+    }
+    let mut run = projected_history();
+    run.start.inputs[0].request_hash = "conflict".into();
+    assert!(runner("inspect").start(run, &call()).await.is_err());
+}
+
+#[test]
+fn independent_redaction_never_becomes_the_first_retained_entry() {
+    for kind in ["summary", "handover"] {
+        let mut history = spec().history;
+        append(
+            &mut history,
+            "first",
+            json!({"kind":"assistant","payload":{"content":[]}}),
+        );
+        append(
+            &mut history,
+            "hide",
+            json!({"kind":"redaction","payload":{"event_ids":["unrelated"],"privacy_epoch":1,"reason":"forgotten"}}),
+        );
+        append(
+            &mut history,
+            "tail",
+            json!({"kind":"assistant","payload":{"content":[{"type":"text","text":"visible"}]}}),
+        );
+        append(
+            &mut history,
+            "s",
+            json!({"kind":kind,"payload":{"from":1,"through":1,"content":[{"type":"text","text":"body"}],
+          "source_first_id":"first","source_last_id":"first","source_first_ms":0,"source_last_ms":0,
+          "merged_summary_ids":[],"keep_from":"hide","summary":"body","checkpoint":"cp"}}),
+        );
+        history.project().unwrap();
+        assert_eq!(history.events[0].event_id, "tail");
+        if let Event::Handover { keep_from, .. } = &history.events[1].event {
+            assert_eq!(keep_from, "tail");
+        }
+    }
+}
+
+fn chained_history(target: &str, episodes: bool) -> RunSpec {
+    let mut run = spec();
+    let snapshot = &mut run.history;
+    let mut merged = Vec::<String>::new();
+    for index in 1..=3 {
+        let source = format!("source-{index}");
+        let tail = format!("tail-{index}");
+        let note = format!("h-{index}");
+        let private = if index == 1 { "origin-only" } else { "public" };
+        append(
+            snapshot,
+            &source,
+            json!({"kind":"assistant","payload":{"content":[{"type":"text","text":private}]}}),
+        );
+        append(
+            snapshot,
+            &tail,
+            json!({"kind":"assistant","payload":{"content":[{"type":"text","text":tail}]}}),
+        );
+        let through = snapshot.checkpoint.through;
+        let summary = if index == 1 {
+            "origin-only"
+        } else {
+            "origin-only middle-only"
+        };
+        append(
+            snapshot,
+            &note,
+            json!({"kind":"handover","payload":{
+                "from":through-1,"through":through,"source_first_id":source,"source_first_ms":0,"source_last_id":tail,"source_last_ms":0,
+                "merged_summary_ids":merged,"episode":episodes.then_some("episode"),"keep_from":tail,"checkpoint":"cp","summary":summary
+            }}),
+        );
+        merged = vec![note];
+    }
+    append(
+        snapshot,
+        "latest",
+        json!({"kind":"assistant","payload":{"content":[{"type":"text","text":"newer"}]}}),
+    );
+    append(
+        snapshot,
+        "s-4",
+        json!({"kind":"summary","payload":{"from":10,"through":10,"content":[
+        {"type":"summary_ref","eventId":"h-3"},{"type":"text","text":"origin-only middle-only"}]}}),
+    );
+    append(
+        snapshot,
+        "redact",
+        json!({"kind":"redaction","payload":{"event_ids":[target],"privacy_epoch":1,"reason":"forgotten"}}),
+    );
+    run.start.committed_through = snapshot.checkpoint.through;
+    run
+}
+
+#[tokio::test]
+async fn three_handovers_and_a_summary_cannot_reintroduce_forgotten_text_into_model_payload() {
+    let Some(supervisor) = pi() else { return };
+    for (target, episodes) in [("source-1", true), ("source-1", false), ("h-2", true)] {
+        let mut run = chained_history(target, episodes);
+        let mut projected = run.history.clone();
+        projected.project().unwrap();
+        assert_eq!(
+            projected.checkpoint.summary_id.as_deref(),
+            if target == "h-2" { Some("h-1") } else { None }
+        );
+        let service = model(&mut run, false).await;
+        let mut handle = supervisor.start(run, &call()).await.unwrap();
+        let mut through = 0;
+        while let Some(event) = handle.events.recv().await {
+            let (request_id, message) = match event {
+                RunEvent::Checkpoint {
+                    seq,
+                    request_id,
+                    snapshot,
+                    ..
+                } => {
+                    through = snapshot.checkpoint.through;
+                    (
+                        Some(request_id),
+                        Message::Ack {
+                            seq,
+                            committed_through: through,
+                        },
+                    )
+                }
+                RunEvent::Message(frame) => match frame.message {
+                    Message::ModelPermitRequest { .. } => (
+                        frame.request_id,
+                        Message::ModelPermit {
+                            invoke_id: "test".into(),
+                            credential: "fixture-key".into(),
+                            expires_at: 4102444800000,
+                            system_prompt: "safe".into(),
+                            volatile_prompt: "".into(),
+                        },
+                    ),
+                    Message::Finish { .. } => (
+                        frame.request_id,
+                        Message::Ack {
+                            seq: frame.seq,
+                            committed_through: through,
+                        },
+                    ),
+                    Message::Usage(_) | Message::TextDelta { .. } => continue,
+                    _ => panic!("unexpected message"),
+                },
+            };
+            handle
+                .commands
+                .send(RunCommand {
+                    request_id,
+                    message,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(handle.outcome.await.unwrap(), RunOutcome::Completed);
+        let payload = service.await.unwrap();
+        assert!(!payload.contains("middle-only"));
+        assert_eq!(payload.contains("origin-only"), target == "h-2");
+        assert!(payload.contains("newer"));
+    }
 }

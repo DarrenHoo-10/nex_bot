@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { brokerParameters, brokerDescription } from "../../../personal-os/broker-tool.ts";
 import { computerUseDescription, computerUseParameters, computerUsePromptSnippet, computerUsePromptGuidelines } from "../../../personal-os/pi-extensions/computer-use.ts";
 import test from "node:test";
+import { Bridge } from "../bridge.ts";
+import { Pipe } from "../protocol.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
@@ -34,7 +36,7 @@ function fixture(): Snapshot {
     { ...base, event_id: "masked", seq: 3, parent_id: "fork", kind: "redaction",
       payload: { event_ids: ["masked"], privacy_epoch: 1, reason: "forgotten" } },
     { ...base, event_id: "note", seq: 4, parent_id: "masked", kind: "handover",
-      payload: { from: 1, through: 1, summary: "prior summary", checkpoint: "x", keep_from: "masked", episode: "episode" } },
+      payload: { from: 1, through: 1, source_first_id:"old",source_last_id:"old",source_first_ms:1000,source_last_ms:1000,merged_summary_ids:[],summary: "prior summary", checkpoint: "x", keep_from: "masked", episode: "episode" } },
   ];
   return { schema_version: 1, events, applied_input_ids: [], consumed_input_ids: [], progress_length: 0,
     checkpoint: { schema_version: 1, through: 4, branch_head: "note", branch_id: "alt", summary_id: "note", model: "mock", privacy_epoch: 1,
@@ -138,6 +140,7 @@ async function attempt(history: Snapshot, endpoint: string, inputs: Input[], opt
     frames.push(frame);
     const ack = () => send("Ack", { seq: frame.seq, committedThrough: history.checkpoint.through }, requestId);
     switch (type) {
+      case "Initialized": break;
       case "Ready": {
         const bytes = Buffer.from(JSON.stringify(history));
         const parts = Math.ceil(bytes.length / 524288);
@@ -402,7 +405,7 @@ test("foreground topic activates an existing summary or discards an invalid one"
     const history = fixture();
     const frames = await attempt(history, fake.endpoint, [input("fresh", 2)], { override: {
       openingGap: { inputId: "fresh", gapMs: 1, topic: true },
-      preparedHandover: { firstEntry: "masked", lastEntry: valid ? "masked" : "gone", startedAt: 1, endedAt: 2, body: "summary", createdAt: 3 },
+      preparedHandover: { historyThrough:4,privacyEpoch:1,mergedSummaryIds:["note"],firstEntry: "masked", lastEntry: valid ? "masked" : "gone", startedAt: 1, endedAt: 2, body: "summary", createdAt: 3 },
     } });
     if (valid) assert(frames.some(f => f.type === "Compact" && f.payload.compactMode === "activate_prepared"));
     else assert(frames.some(f => f.type === "HandoverDiscard"));
@@ -451,7 +454,7 @@ test("deleted keep point, legacy notice and adjacent text and tool proposal surv
   masked.payload.reason = "deleted";
   const base = history.events[0];
   history.events.push({ ...base, event_id: "notice", parent_id: "note", seq: 5, kind: "notice",
-    source_ref: "message:original", payload: { content: [{ type: "text", text: "system notice" }] } },
+    source_ref: "message:original", payload: { role:"system",content: [{ type: "text", text: "system notice" }] } },
     { ...base, event_id: "answer", parent_id: "notice", seq: 6, kind: "assistant",
       payload: { content: [{ type: "text", text: "going to look" }] } },
     { ...base, event_id: "req", parent_id: "answer", seq: 7, kind: "tool_request",
@@ -470,4 +473,128 @@ test("deleted keep point, legacy notice and adjacent text and tool proposal surv
   assert.equal(assistant.length, 1);
   assert.equal(assistant[0].content, "going to look");
   assert.equal(assistant[0].tool_calls.length, 1);
+});
+
+test("source_ref never converts an active input or an assistant into quoted history", async t => {
+  const fake = await mockModel(["done"]);
+  t.after(fake.close);
+  const history = fixture();
+  const base = history.events[0];
+  history.events.push(
+    { ...base, seq: 5, event_id: "normal-answer", parent_id: "note", source_ref: "message:m2",
+      kind: "assistant", payload: { content: [{ type: "text", text: "normal assistant" }] } },
+    { ...base, seq: 6, event_id: "replay", parent_id: "normal-answer", source_ref: "message:m1",
+      kind: "input", payload: { input_seq: 9, request_hash: "hash-9", delivery: "prompt", content: [{ type: "text", text: "replay" }] } });
+  history.checkpoint.through = 6;
+  history.checkpoint.branch_head = "replay";
+  await attempt(history, fake.endpoint, [input("replay", 9)]);
+  const messages = JSON.parse(fake.requests[0].body).messages as { role: string; content: unknown }[];
+  assert(messages.some(m => m.role === "assistant" && m.content === "normal assistant"));
+  assert.equal(messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes("replay")).length, 1);
+  assert.deepEqual(history.consumed_input_ids, ["replay"]);
+  assert.equal(history.events.filter(e => e.event_id === "replay").length, 1);
+});
+
+test("standalone withdrawal following a range summary cannot swallow retained turns", async t => {
+  const fake = await mockModel(["ok"]);
+  t.after(fake.close);
+  const history = fixture();
+  const base = history.events[0];
+  history.events.splice(2, 3,
+    { ...base, seq: 2, parent_id: "old", event_id: "withdraw", kind: "redaction",
+      payload: { reason: "forgotten", event_ids: ["elsewhere"], privacy_epoch: 1 } },
+    { ...base, seq: 3, parent_id: "withdraw", event_id: "kept", kind: "assistant",
+      payload: { content: [{ type: "text", text: "visible answer" }] } },
+    { ...base, seq: 4, parent_id: "kept", event_id: "note", kind: "summary",
+      payload: { from: 1, through: 1, content: [{ type: "text", text: "range summary" }] } });
+  await attempt(history, fake.endpoint, [input("fresh", 2)]);
+  assert(fake.requests[0].body.includes("visible answer"));
+  assert(fake.requests[0].body.includes("range summary"));
+  assert(!fake.requests[0].body.includes("covered history"));
+});
+
+function trimmed(): Snapshot {
+  const history = fixture();
+  history.events.splice(0, 3);
+  const note = history.events[1];
+  assert(note.kind === "handover");
+  delete note.payload.episode;
+  history.anchor = { parent_id: "fork", parent_seq: 2, first_id: "masked", summary_id: "note", summary_seq: 4,
+    through: 4, privacy_epoch: 1, branch_id: "alt" };
+  return history;
+}
+
+test("cropped source bounds preserve backoff, preparation and activation across an anchor", async t => {
+  const fake = await mockModel(["## Note\nKeep", "answer"]);
+  t.after(fake.close);
+  const blocked = await attempt(trimmed(), fake.endpoint, [], { maintain: true, override: {
+    blockedRanges: [{ firstEntry: "old", lastEntry: "masked" }],
+  } });
+  assert(!blocked.some(f => f.type === "ModelPermitRequest"));
+  const prepared = await attempt(trimmed(), fake.endpoint, [], { maintain: true });
+  const p = prepared.find(f => f.type === "Compact")?.payload;
+  assert.equal(p?.firstEntry, "old");
+  assert.equal(p?.startedAt, 1000);
+  assert.equal(p?.historyThrough, 4);
+  assert.equal(p?.privacyEpoch, 1);
+  assert.deepEqual(p?.mergedSummaryIds, ["note"]);
+  const next = trimmed();
+  const frames = await attempt(next, fake.endpoint, [input("fresh", 2)], { override: {
+    preparedHandover: { firstEntry: "old", lastEntry: "masked", historyThrough: 4, privacyEpoch: 1,
+      mergedSummaryIds: ["note"], startedAt: 1000, endedAt: 1000, createdAt: 5000, body: "saved" },
+    openingGap: { topic: true, inputId: "fresh", gapMs: 1 },
+  } });
+  assert(frames.some(f => f.type === "Compact" && f.payload.compactMode === "activate_prepared"));
+  const handover = next.events.findLast(e => e.kind === "handover");
+  assert(handover?.kind === "handover" && handover.event_id !== "note");
+  assert.equal(handover.payload.source_first_id, "old");
+  assert.equal(handover.payload.source_first_ms, 1000);
+  assert.deepEqual(handover.payload.merged_summary_ids, ["note"]);
+});
+
+test("paging an image excerpt preserves the original structured tool text without reading media", async t => {
+  const fake = await mockModel(["ok"]);
+  t.after(fake.close);
+  const history = fixture();
+  const base = history.events[0];
+  const large = "original-detail ".repeat(16000);
+  history.events.push(
+    { ...base, seq: 5, event_id: "request", parent_id: "note", kind: "tool_request",
+      payload: { name: "broker", arguments: {}, callId: "tool", providerId: "source" } },
+    { ...base, seq: 6, event_id: "result", parent_id: "request", kind: "tool_result",
+      payload: { callId: "tool", outcome: "succeeded", result: { field: "preserved-field", detail: large },
+        media: [{ attachmentRef: "must-not-fetch", mime: "image/png" }] } },
+    { ...base, seq: 7, event_id: "excerpt", parent_id: "result", kind: "excerpt",
+      payload: { target_id: "result", content: [{ type: "text", text: large + "[图片]" }] } });
+  history.checkpoint.through = 7;
+  history.checkpoint.branch_head = "excerpt";
+  const frames = await attempt(history, fake.endpoint, [input("read-more", 4)], { override: { contextWindow: 32768 } });
+  assert(!frames.some(f => f.type === "MediaRead"));
+  assert(history.events.some(e => e.kind === "excerpt" && e.event_id !== "excerpt" &&
+    JSON.stringify(e.payload.content).includes("preserved-field")));
+});
+
+
+test("only an adjacent standalone request merges and later references use its surviving ID", async () => {
+  const history = fixture();
+  const base = history.events[0];
+  history.events.push(
+    { ...base, seq: 5, event_id: "a", parent_id: "note", kind: "assistant", payload: { content: [{ type: "text", text: "first" }] } },
+    { ...base, seq: 6, event_id: "deleted", parent_id: "a", kind: "redaction", payload: { event_ids: ["deleted"], reason: "deleted", privacy_epoch: 1 } },
+    { ...base, seq: 7, event_id: "b", parent_id: "deleted", kind: "assistant", payload: { content: [{ type: "text", text: "second" }] } },
+    { ...base, seq: 8, event_id: "call", parent_id: "b", kind: "tool_request", payload: { name: "lookup", callId: "k", providerId: "p", arguments: {} } },
+    { ...base, seq: 9, event_id: "result", parent_id: "call", kind: "tool_result", payload: { callId: "k", result: {}, media: [], outcome: "succeeded" } },
+    { ...base, seq: 10, event_id: "alias", parent_id: "result", kind: "excerpt", payload: { target_id: "call", content: [{ type: "text", text: "later" }] } });
+  history.checkpoint.through = 10;
+  history.checkpoint.branch_head = "alias";
+  const start: Start = { mode: "answer", conversationId: "c", taskId: "task", taskInputIds: [], inputs: [], tools: [],
+    policyRef: "fixture", deadline: Date.now() + 60000, committedThrough: 10, provider: "openai", apiProtocol: "openai_completions",
+    authScheme: "bearer", endpoint: "http://127.0.0.1:1", model: "mock", contextWindow: 10000, maxOutputTokens: 512,
+    systemPrompt: "", volatilePrompt: "", blockedRanges: [] };
+  const bridge = new Bridge(new Pipe(), start, history);
+  await bridge.load(start);
+  const entries = bridge.config.entries;
+  assert.deepEqual(entries.filter(e => e.type === "message" && e.message.role === "assistant").map(e => e.id), ["a", "b"]);
+  const alias = entries.find(e => e.id === "alias");
+  assert(alias?.type === "context_edit" && alias.targetId === "b");
 });

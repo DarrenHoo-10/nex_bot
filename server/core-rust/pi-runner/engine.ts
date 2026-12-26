@@ -23,7 +23,7 @@ import {
   effectiveTokens,
   entryPage,
   entryText,
-  episodeStart,
+  episodeStart as legacyEpisodeStart,
   foldBlocked,
   foldable,
   handoverKeepCut,
@@ -154,10 +154,19 @@ function tailBudgetFor(limits: ReturnType<typeof reductionLimits>, prompt: numbe
 function withExtensionPrompt(basePrompt: string): string {
   return extensionPrompt ? `${basePrompt}\n\n${extensionPrompt}` : basePrompt;
 }
+function episodeStart(all: FileEntry[], leading: FileEntry, lastId: string) {
+  if (leading.type === "compaction") {
+    const info = leading.details as { sourceFirst?: string; episode?: string } | undefined;
+    if (info?.sourceFirst && !info.episode && !all.some(e => e.id === info.sourceFirst)
+      && bridge.boundary(info.sourceFirst)) return info.sourceFirst;
+  }
+  return legacyEpisodeStart(all, leading, lastId);
+}
+
 function entryTimestamp(all: readonly FileEntry[], entryId: string): number {
   const found = all.find((entry) => entry.type !== "session" && entry.id === entryId);
   const parsed = found && found.type !== "session" ? Date.parse(found.timestamp) : NaN;
-  return Number.isFinite(parsed) ? parsed : Date.now();
+  return bridge.boundary(entryId)?.ms ?? (Number.isFinite(parsed) ? parsed : Date.now());
 }
 function liveTurnStart(entries: readonly FileEntry[], liveInputs: ReadonlySet<string>): number {
   const starts = entries.flatMap((entry, index) => isTurnStart(entry) ? [index] : []);
@@ -296,7 +305,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     const firstBranchIdx = branch.findIndex((entry) => entry.id === prepared.firstEntry);
     const lastBranchIdx = branch.findIndex((entry) => entry.id === prepared.lastEntry);
     const lastContextIdx = currentEntries.findIndex((entry) => entry.id === prepared.lastEntry);
-    if (firstBranchIdx < 0 || lastBranchIdx < 0 || firstBranchIdx > lastBranchIdx || lastContextIdx < 0 || lastContextIdx >= current) {
+    if ((firstBranchIdx < 0 && !bridge.boundary(prepared.firstEntry)) || lastBranchIdx < 0 || firstBranchIdx > lastBranchIdx || lastContextIdx < 0 || lastContextIdx >= current) {
       await discardPrepared();
       return undefined;
     }
@@ -684,6 +693,7 @@ export async function run(value: Bridge) {
     extensionPrompt = sections.join("\n\n");
   };
   refreshExtensionState();
+  bridge.initialized();
 
   const extendedBudget = config.reasoning === "max" ? 32768 : config.reasoning === "xhigh" ? 24576 : undefined;
   const originalFetch = globalThis.fetch, endpoint = new URL(config.endpoint);

@@ -20,7 +20,7 @@ export type Start = {
   contextBudget?: number; calibration?: number; calibrationTrusted?: boolean;
   blockedRanges: { firstEntry: string; lastEntry: string }[];
   openingGap?: { inputId: string; gapMs: number; topic: boolean };
-  preparedHandover?: { firstEntry: string; lastEntry: string; startedAt: number; endedAt: number; body: string; createdAt: number };
+  preparedHandover?: { historyThrough: number; privacyEpoch: number; mergedSummaryIds: string[]; firstEntry: string; lastEntry: string; startedAt: number; endedAt: number; body: string; createdAt: number };
   handoverIdleTimeoutMs?: number; handoverTotalTimeoutMs?: number; handoverExtendedTimeoutMs?: number;
   restrictPrivateNetwork?: boolean; allowedPrivateModelHosts?: string[];
 };
@@ -30,11 +30,12 @@ export type RecordBody =
   | { kind: "assistant"; payload: { content: Block[] } }
   | { kind: "tool_request"; payload: Call }
   | { kind: "tool_result"; payload: Result }
-  | { kind: "notice"; payload: { content: Part[] } }
+  | { kind: "notice"; payload: { role: "system" | "user" | "assistant"; content: Part[] } }
   | { kind: "excerpt"; payload: { target_id: string; content: Part[] } }
   | { kind: "branch"; payload: { from_event_id: string; branch_id: string } }
-  | { kind: "summary"; payload: { from: number; through: number; content: Part[] } }
-  | { kind: "handover"; payload: { from: number; through: number; keep_from: string; summary: string; checkpoint: string; episode?: string } }
+  | { kind: "summary"; payload: { from: number; through: number; content: (Part | { type: "summary_ref"; eventId: string })[] } }
+  | { kind: "handover"; payload: { merged_summary_ids: string[]; source_first_id: string; source_first_ms: number;
+      source_last_id: string; source_last_ms: number; from: number; through: number; keep_from: string; summary: string; checkpoint: string; episode?: string } }
   | { kind: "redaction"; payload: { reason: "forgotten" | "deleted" | "replaced"; event_ids: string[]; privacy_epoch: number } };
 export type Entry = RecordBody & {
   event_id: string; seq: number; parent_id: string | null; conversation_id: string;

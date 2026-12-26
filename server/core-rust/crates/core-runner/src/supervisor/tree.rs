@@ -1,15 +1,194 @@
 use process_wrap::tokio::ChildWrapper;
-use std::time::Duration;
+use std::{
+    io,
+    process::ExitStatus,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 use tempfile::TempDir;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::{
+    sync::{OwnedSemaphorePermit, oneshot},
+    time::{sleep, timeout},
+};
 
 const FINAL_WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(20);
 
-pub(super) struct Tree {
-    pub child: Box<dyn ChildWrapper>,
-    resources: Option<(TempDir, OwnedSemaphorePermit)>,
+struct Process {
+    child: Box<dyn ChildWrapper>,
+    home: TempDir,
+    _slot: OwnedSemaphorePermit,
     #[cfg(unix)]
     group: nix::unistd::Pid,
+    signalled: bool,
+    leader: Option<ExitStatus>,
+}
+
+impl Process {
+    fn terminate(&mut self) {
+        if self.signalled || self.leader.is_some() {
+            return;
+        }
+        // The only signal is sent BEFORE reaping the leader. Once its PID can
+        // be reused all later probes must be read-only, including after Drop.
+        self.signalled = true;
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{Signal, killpg};
+            let _ = killpg(self.group, Signal::SIGKILL);
+        }
+        #[cfg(windows)]
+        let _ = self.child.start_kill();
+    }
+
+    fn empty(&mut self) -> bool {
+        if self.leader.is_none() {
+            self.leader = self.child.try_wait().ok().flatten();
+        }
+        if self.leader.is_none() {
+            return false;
+        }
+        // waitpid only sees direct children. macOS launchd or Linux init can
+        // own grandchildren after leader exit. Windows try_wait checks the job.
+        #[cfg(unix)]
+        {
+            nix::sys::signal::killpg(self.group, None) == Err(nix::errno::Errno::ESRCH)
+        }
+        #[cfg(windows)]
+        {
+            true
+        }
+    }
+}
+
+enum Work {
+    Check(Process),
+    Shutdown(oneshot::Sender<()>),
+}
+
+#[derive(Default)]
+struct Health {
+    count: AtomicUsize,
+    stopping: AtomicBool,
+    // A shutdown with surviving processes must not advertise reusable slots.
+    retired: Mutex<Vec<OwnedSemaphorePermit>>,
+}
+impl Health {
+    fn retire(&self, p: Process) {
+        let _ = p.home.keep();
+        self.retired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(p._slot);
+    }
+}
+
+/// Shared for all runs of a scheduler. One low-frequency worker also handles
+/// cleanup when Tokio tears down the task before its async reap can finish.
+#[derive(Clone)]
+pub struct Reaper {
+    tx: mpsc::Sender<Work>,
+    health: Arc<Health>,
+}
+impl Reaper {
+    pub fn new() -> io::Result<Self> {
+        Self::with_period(Duration::from_secs(1))
+    }
+
+    fn with_period(period: Duration) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let health = Arc::new(Health::default());
+        let stats = health.clone();
+        std::thread::Builder::new()
+            .name("runner-reaper".into())
+            .spawn(move || {
+                let mut pending = Vec::new();
+                loop {
+                    match rx.recv_timeout(period) {
+                        Ok(Work::Check(p)) => pending.push(p),
+                        Ok(Work::Shutdown(done)) => {
+                            for mut p in pending.drain(..) {
+                                if p.empty() {
+                                    drop(p);
+                                    stats.count.fetch_sub(1, Ordering::Release);
+                                } else {
+                                    stats.retire(p);
+                                }
+                            }
+                            let _ = done.send(());
+                            return;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) if pending.is_empty() => return,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(period),
+                        Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    }
+                    let mut i = 0;
+                    while i < pending.len() {
+                        if pending[i].empty() {
+                            drop(pending.swap_remove(i));
+                            stats.count.fetch_sub(1, Ordering::Release);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { tx, health })
+    }
+
+    fn submit(&self, p: Process) {
+        self.health.count.fetch_add(1, Ordering::Release);
+        if let Err(mpsc::SendError(Work::Check(p))) = self.tx.send(Work::Check(p)) {
+            self.health.retire(p);
+        }
+    }
+
+    pub fn quarantined(&self) -> usize {
+        self.health.count.load(Ordering::Acquire)
+    }
+    pub fn stopping(&self) -> bool {
+        self.health.stopping.load(Ordering::Acquire)
+    }
+
+    /// Call after cancelling and joining the live runs. An unconfirmed tree's
+    /// directory is kept for operational inspection at service shutdown.
+    pub async fn shutdown(&self) {
+        if self.health.stopping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Work::Shutdown(tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn watch(group: nix::unistd::Pid) -> nix::Result<nix::sys::event::Kqueue> {
+    use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+    let queue = Kqueue::new()?;
+    let event = KEvent::new(
+        group.as_raw() as usize,
+        EventFilter::EVFILT_PROC,
+        EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
+        FilterFlag::NOTE_EXIT,
+        0,
+        0,
+    );
+    queue.kevent(&[event], &mut [], None)?;
+    Ok(queue)
+}
+
+pub(super) struct Tree {
+    process: Option<Process>,
+    reaper: Reaper,
+    exited: bool,
+    #[cfg(target_os = "macos")]
+    watch: Option<nix::sys::event::Kqueue>,
 }
 
 impl Tree {
@@ -17,6 +196,7 @@ impl Tree {
         child: Box<dyn ChildWrapper>,
         home: TempDir,
         slot: OwnedSemaphorePermit,
+        reaper: Reaper,
     ) -> core_domain::Result<Self> {
         #[cfg(unix)]
         let group = nix::unistd::Pid::from_raw(
@@ -26,80 +206,206 @@ impl Tree {
                 .filter(|n| *n > 1)
                 .ok_or(core_domain::CoreError::Internal)?,
         );
+        #[cfg(target_os = "macos")]
+        let watch = watch(group).ok();
         Ok(Self {
-            child,
-            resources: Some((home, slot)),
-            #[cfg(unix)]
-            group,
+            process: Some(Process {
+                child,
+                home,
+                _slot: slot,
+                signalled: false,
+                leader: None,
+                #[cfg(unix)]
+                group,
+            }),
+            reaper,
+            exited: false,
+            #[cfg(target_os = "macos")]
+            watch,
         })
     }
 
-    fn quarantine(&mut self) {
-        // No evidence of exit: fence this slot and preserve the directory.
-        if let Some((home, slot)) = self.resources.take() {
-            slot.forget();
-            let _ = home.keep();
-            eprintln!("runner tree cleanup timed out, slot quarantined");
-        }
+    pub fn child(&mut self) -> core_domain::Result<&mut Box<dyn ChildWrapper>> {
+        self.process
+            .as_mut()
+            .map(|p| &mut p.child)
+            .ok_or(core_domain::CoreError::Internal)
     }
 
-    #[cfg(windows)]
-    pub async fn reap(mut self, grace: Duration) {
-        use tokio::time::timeout;
-        if !matches!(timeout(grace, self.child.wait()).await, Ok(Ok(_))) {
-            let _ = self.child.start_kill();
-            if !matches!(timeout(FINAL_WAIT, self.child.wait()).await, Ok(Ok(_))) {
-                self.quarantine();
-            }
+    // Poll without reaping: Linux has waitid(WNOWAIT), Darwin provides
+    // EVFILT_PROC/NOTE_EXIT. Register kqueue at spawn, before the first RPC.
+    fn peek(&mut self) -> bool {
+        if self.exited {
+            return true;
         }
-    }
-
-    #[cfg(unix)]
-    pub async fn reap(self, grace: Duration) {
-        // Retain the unreaped leader as a reservation of the PGID. Linux can
-        // peek with WNOWAIT; nix has no waitid on macOS so give it full grace.
+        let Some(p) = self.process.as_mut() else {
+            return true;
+        };
         #[cfg(target_os = "linux")]
         {
             use nix::sys::wait::{Id, WaitPidFlag as F, WaitStatus, waitid};
-            let end = tokio::time::Instant::now() + grace;
-            while tokio::time::Instant::now() < end {
-                if !matches!(
-                    waitid(Id::Pid(self.group), F::WEXITED | F::WNOHANG | F::WNOWAIT),
-                    Ok(WaitStatus::StillAlive)
-                ) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            self.exited = matches!(waitid(Id::Pid(p.group),F::WEXITED|F::WNOHANG|F::WNOWAIT),Ok(s) if s!=WaitStatus::StillAlive);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent};
+            let mut events = [KEvent::new(
+                p.group.as_raw() as usize,
+                EventFilter::EVFILT_PROC,
+                EvFlags::empty(),
+                FilterFlag::empty(),
+                0,
+                0,
+            )];
+            if let Some(queue) = &self.watch {
+                self.exited = matches!(
+                    queue.kevent(
+                        &[],
+                        &mut events,
+                        Some(nix::libc::timespec {
+                            tv_sec: 0,
+                            tv_nsec: 0
+                        })
+                    ),
+                    Ok(1)
+                );
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        tokio::time::sleep(grace).await;
-        // Same cleanup path even if the async task is dropped mid-grace.
-        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
+        #[cfg(windows)]
+        {
+            self.exited = p.empty() || p.child.id().is_none();
+        }
+        self.exited
+    }
+
+    pub async fn exited(&mut self) {
+        while !self.peek() {
+            sleep(POLL).await;
+        }
+    }
+
+    pub async fn reap(self, grace: Duration) -> Option<ExitStatus> {
+        self.reap_with_limit(grace, FINAL_WAIT).await
+    }
+
+    async fn reap_with_limit(mut self, grace: Duration, limit: Duration) -> Option<ExitStatus> {
+        let _ = timeout(grace, self.exited()).await;
+        let p = self.process.as_mut()?;
+        p.terminate();
+        if timeout(limit, async {
+            while !p.empty() {
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .is_err()
+        {
+            eprintln!("runner cleanup deferred");
+            return p.leader;
+        }
+        let status = p.leader;
+        drop(self.process.take());
+        status
     }
 }
 
-#[cfg(unix)]
 impl Drop for Tree {
     fn drop(&mut self) {
-        use nix::{
-            errno::Errno,
-            sys::signal::{Signal, killpg},
-        };
-        // Our only signal precedes the only reap. A later PID reuse can at
-        // worst quarantine a slot, never signal someone else's new group.
-        let _ = killpg(self.group, Signal::SIGKILL);
-        let end = std::time::Instant::now() + FINAL_WAIT;
-        while std::time::Instant::now() < end {
-            // Linux init (or a subreaper) and macOS launchd own orphaned
-            // grandchildren. waitpid alone cannot establish that they exited.
-            if matches!(self.child.try_wait(), Ok(Some(_)))
-                && killpg(self.group, None) == Err(Errno::ESRCH)
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        if let Some(mut p) = self.process.take() {
+            p.terminate();
+            self.reaper.submit(p);
         }
-        self.quarantine();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use process_wrap::tokio::{CommandWrap, KillOnDrop};
+    use std::path::PathBuf;
+    use tokio::sync::Semaphore;
+
+    async fn slow_tree(reaper: Reaper) -> (Tree, Arc<Semaphore>, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().to_owned();
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path| path.join(if cfg!(windows) { "node.exe" } else { "node" }))
+            .find(|p| p.is_file())
+            .unwrap();
+        let mut cmd = CommandWrap::with_new(node, |cmd| {
+            cmd.env_clear().args(["-e", "setTimeout(()=>{}, 500)"]);
+            #[cfg(windows)]
+            cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+            #[cfg(unix)]
+            cmd.process_group(0);
+        });
+        cmd.wrap(KillOnDrop);
+        #[cfg(windows)]
+        cmd.wrap(process_wrap::tokio::JobObject);
+        let mut tree = Tree::new(cmd.spawn().unwrap(), home, permit, reaper).unwrap();
+        // Simulate the interval after the termination signal but before the
+        // kernel publishes final status. Do not kill this short-lived fixture.
+        tree.process.as_mut().unwrap().signalled = true;
+        (tree, slots, path)
+    }
+
+    #[tokio::test]
+    async fn normal_exit_does_not_consume_the_full_grace_period() {
+        let reaper = Reaper::new().unwrap();
+        let (mut tree, slots, path) = slow_tree(reaper.clone()).await;
+        tree.process.as_mut().unwrap().signalled = false;
+        let status = timeout(Duration::from_secs(15), tree.reap(Duration::from_secs(60)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(slots.available_permits(), 1);
+        assert!(!path.exists());
+        reaper.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quarantine_rechecks_before_returning_slot_and_removing_home() {
+        let reaper = Reaper::with_period(Duration::from_millis(40)).unwrap();
+        let (tree, slots, path) = slow_tree(reaper.clone()).await;
+        let result = tree
+            .reap_with_limit(Duration::ZERO, Duration::from_millis(1))
+            .await;
+        assert!(result.is_none());
+        assert_eq!(reaper.quarantined(), 1);
+        assert_eq!(slots.available_permits(), 0);
+        assert!(path.is_dir());
+        timeout(Duration::from_secs(20), async {
+            while reaper.quarantined() != 0 {
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(slots.available_permits(), 1);
+        assert!(!path.exists());
+        reaper.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_supervision_does_not_wait_on_the_runtime_thread() {
+        let reaper = Reaper::with_period(Duration::from_millis(40)).unwrap();
+        let (tree, slots, path) = slow_tree(reaper.clone()).await;
+        drop(tree);
+        assert_eq!(reaper.quarantined(), 1);
+        assert_eq!(slots.available_permits(), 0);
+        timeout(Duration::from_secs(20), async {
+            while path.exists() || reaper.quarantined() > 0 {
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(2), reaper.shutdown())
+            .await
+            .unwrap();
+        assert!(reaper.stopping());
     }
 }

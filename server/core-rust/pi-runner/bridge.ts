@@ -16,7 +16,23 @@ function check(value: unknown): asserts value {
 const marker = (text: string): Text => ({ type: "text", text });
 const api = (provider: string) => provider === "anthropic_messages" ? "anthropic-messages" : "openai-completions";
 
+// Keep in sync with SessionEvent::visible. Control records have no SDK entry.
+function isKeptEntry(entry: Entry) {
+  if (entry.kind === "redaction") return entry.payload.reason !== "deleted" && entry.payload.event_ids.includes(entry.event_id);
+  return !["session_start", "branch", "excerpt"].includes(entry.kind);
+}
+
 export class Bridge {
+  private boundaries = new Map<string, { seq: number; ms: number }>();
+  private merged: string[] = [];
+
+  boundary(id: string) {
+    const entry = this.events.get(this.id(id));
+    return entry ? { seq: entry.seq, ms: entry.created_ms } : this.boundaries.get(id);
+  }
+
+  initialized() { this.pipe.send("Initialized", undefined); }
+
   config: Config;
   private pipe: Pipe;
   private state: Snapshot;
@@ -42,6 +58,11 @@ export class Bridge {
     this.stateAnchor = snapshot.anchor;
     this.state = { ...snapshot, anchor: null, events: [] };
     for (const entry of snapshot.events) {
+      if (entry.kind === "handover") {
+        const p = entry.payload;
+        this.boundaries.set(p.source_first_id, { seq: p.from, ms: p.source_first_ms });
+        this.boundaries.set(p.source_last_id, { seq: p.through, ms: p.source_last_ms });
+      }
       check(!this.events.has(entry.event_id) && entry.schema_version === 1 && entry.conversation_id === start.conversationId);
       this.events.set(entry.event_id, entry);
       if (entry.kind === "redaction") for (const id of entry.payload.event_ids) this.revoked.add(id);
@@ -98,8 +119,8 @@ export class Bridge {
     return { id: item.eventId, hash: item.requestHash, seq: item.seq, content: await this.content(item.content) };
   }
 
-  private async resultContent(result: Result) {
-    const images = await Promise.all(result.media.map(media => this.image(media)));
+  private async resultContent(result: Result, includeMedia = true) {
+    const images = includeMedia ? await Promise.all(result.media.map(media => this.image(media))) : [];
     const body = result.outcome === "succeeded" ? result.result : { outcome: result.outcome, result: result.result };
     return [marker(JSON.stringify(body)), ...images];
   }
@@ -115,9 +136,8 @@ export class Bridge {
       return { ...base, type: "custom_message", customType: "nex.history", display: false,
         content: entry.payload.reason === "forgotten" ? "[已遗忘]" : "[已替换]" };
     }
-    if (entry.kind === "notice" || (entry.source_ref?.startsWith("message:") && (entry.kind === "input" ||
-        (entry.kind === "assistant" && entry.payload.content.every(part => part.type === "text"))))) {
-      const role = entry.kind === "notice" ? "system" : entry.kind === "input" ? "user" : "assistant";
+    if (entry.kind === "notice") {
+      const role = entry.payload.role;
       return { ...base, type: "custom_message", customType: "nex.history", display: false,
         content: JSON.stringify({ historical: true, ref: entry.source_ref ?? id, role,
           content: entry.payload.content.map(part => part.type === "text" ? part.text : "[图片]").join("") }) };
@@ -125,7 +145,7 @@ export class Bridge {
     if (entry.kind === "input") {
       const { content, input_seq: seq, request_hash: hash, delivery } = entry.payload;
       this.inputs.set(id, { eventId: id, seq, requestHash: hash, content, delivery });
-      return { ...base, type: "custom_message", customType: "nex.input", content: this.edits.has(id) ? [] : await this.content(content),
+      return { ...base, type: "custom_message", customType: "nex.input", content: await this.content(this.edits.has(id) ? content.filter(p => p.type === "text") : content),
         display: false, details: { inputId: id, seq, hash } };
     }
     if (entry.kind === "assistant" || entry.kind === "tool_request") {
@@ -147,23 +167,22 @@ export class Bridge {
       check(source && !this.results.has(result.callId));
       this.results.set(result.callId, result);
       return { ...base, type: "message", message: { role: "toolResult", timestamp, toolCallId: source.call.providerId,
-        toolName: source.call.name, content: this.edits.has(id) ? [] : await this.resultContent(result), isError: result.outcome !== "succeeded" } };
+        toolName: source.call.name, content: await this.resultContent(result, !this.edits.has(id)), isError: result.outcome !== "succeeded" } };
     }
     if (entry.kind === "handover") {
-      const { from, through, keep_from, summary, checkpoint, episode } = entry.payload;
+      const { source_first_id, source_last_id, keep_from, summary, checkpoint, episode } = entry.payload;
       return { ...base, type: "compaction", summary, firstKeptEntryId: keep_from, tokensBefore: 0,
-        details: { checkpoint, episode, sourceFirst: path.find(e => e.seq === from)?.event_id, sourceLast: path.find(e => e.seq === through)?.event_id } };
+        details: { checkpoint, episode, sourceFirst: source_first_id, sourceLast: source_last_id } };
     }
     if (entry.kind === "excerpt") {
       if (this.edits.get(entry.payload.target_id) !== id) return;
-      return { ...base, type: "context_edit", targetId: entry.payload.target_id, replacement: { content: await this.content(entry.payload.content) } };
+      return { ...base, type: "context_edit", targetId: this.id(entry.payload.target_id), replacement: { content: await this.content(entry.payload.content) } };
     }
     check(entry.kind === "summary");
     const { through, content } = entry.payload;
     const firstKeptEntryId = path.find(e => (this.stateAnchor?.summary_id === id || e.seq > through) &&
-      e.seq < entry.seq && e.kind !== "branch" && e.kind !== "session_start" &&
-      !(e.kind === "redaction" && e.payload.reason === "deleted"))?.event_id ?? id;
-    return { ...base, type: "compaction", summary: content.map(part => part.type === "text" ? part.text : "[图片]").join(""),
+      e.seq < entry.seq && isKeptEntry(e))?.event_id ?? id;
+    return { ...base, type: "compaction", summary: content.map(part => part.type === "text" ? part.text : part.type === "media" ? "[图片]" : "").join(""),
       firstKeptEntryId, tokensBefore: 0 };
   }
 
@@ -195,17 +214,17 @@ export class Bridge {
       check(begin >= 0 && begin <= at);
     } else if (!anchor && summary?.kind === "summary") begin = path.findIndex(e => e.seq > summary.payload.through);
     const visible = path.filter((entry, index) => index >= begin || entry.kind === "session_start");
-    const skipped = (entry: Entry) => entry.kind === "branch" || (entry.kind === "redaction" &&
-      (entry.payload.reason === "deleted" || !entry.payload.event_ids.includes(entry.event_id)));
-    if (summary?.kind === "handover") summary.payload.keep_from = visible.find(e => e.kind !== "session_start" && !skipped(e))?.event_id ?? summary.event_id;
+    if (summary?.kind === "handover") summary.payload.keep_from = visible.find(isKeptEntry)?.event_id ?? summary.event_id;
     for (const entry of visible) if (entry.kind === "excerpt") this.edits.set(entry.payload.target_id, entry.event_id);
     let parent: string | null = null;
-    for (const entry of visible) {
+    for (const [index, entry] of visible.entries()) {
       const restored = await this.restore(entry, parent, visible);
       if (!restored) continue;
       const previous = this.config.entries.at(-1);
-      if (previous?.type === "message" && previous.message.role === "assistant" &&
+      if (entry.kind === "tool_request" && visible[index - 1]?.kind === "assistant" &&
+          previous?.type === "message" && previous.message.role === "assistant" && !previous.message.content.some(p => p.type === "toolCall") &&
           restored.type === "message" && restored.message.role === "assistant") {
+        this.ids.set(entry.event_id, previous.id);
         previous.message.content.push(...restored.message.content);
         if (restored.message.stopReason === "toolUse") previous.message.stopReason = "toolUse";
         continue;
@@ -222,6 +241,7 @@ export class Bridge {
     const live = new Set([...(start.taskInputIds ?? []), ...start.inputs.map(item => item.eventId)]);
     const last = path.at(-1);
     if (live.size && [...live].every(id => this.state.consumed_input_ids.includes(id)) && last?.kind === "assistant") {
+      this.initialized();
       await this.finish(last.payload.content.filter(p => p.type === "text"));
       return false;
     }
@@ -302,12 +322,12 @@ export class Bridge {
         this.append(item.id, { kind: "tool_result", payload: result });
       } else if (item.type === "compaction") {
         const details = item.details as { sourceFirst: string; sourceLast: string; checkpoint: string; episode?: string };
-        const first = this.events.get(this.id(details.sourceFirst)), last = this.events.get(this.id(details.sourceLast));
-        check(first && last);
-        // A leading summary is projected before the retained tail even when
-        // its durable sequence follows that tail.
-        const from = first.kind === "summary" || first.kind === "handover" ? first.payload.from : first.seq;
-        this.append(item.id, { kind: "handover", payload: { from, through: last.seq, summary: item.summary,
+        const first = this.boundary(details.sourceFirst), last = this.boundary(details.sourceLast);
+        check(first && last && first.seq <= last.seq);
+        this.append(item.id, { kind: "handover", payload: {
+          from: first.seq, through: last.seq, summary: item.summary, merged_summary_ids: [...this.merged],
+          source_first_id: this.id(details.sourceFirst), source_first_ms: first.ms,
+          source_last_id: this.id(details.sourceLast), source_last_ms: last.ms,
           checkpoint: details.checkpoint, episode: details.episode, keep_from: this.id(item.firstKeptEntryId) } });
         cp.summary_id = item.id;
       } else if (item.type === "context_edit" && item.replacement) {
@@ -384,14 +404,26 @@ export class Bridge {
         maxTokens: this.config.maxOutputTokens }, "ModelPermit");
       case "done": return this.finish(event.text ? [marker(event.text)] : []);
       case "snapshot": return event.invokeId ? this.pipe.request("Usage", this.usage(event), "Ack") : { saved: true };
-      case "handover_context": return this.pipe.request("HandoverContext", { coveredIds: event.coveredIds?.map(id => this.id(id)) }, "HandoverInfo");
+      case "handover_context": {
+        const coveredIds = event.coveredIds?.map(id => this.id(id)) ?? [];
+        this.merged = coveredIds.filter(id => {
+          const kind = this.events.get(id)?.kind;
+          return kind === "handover" || kind === "summary";
+        });
+        return this.pipe.request("HandoverContext", { coveredIds }, "HandoverInfo");
+      }
       case "handover_discard": return this.pipe.request("HandoverDiscard", undefined, "Ack");
       case "compact": {
         const { compactMode, firstEntry, lastEntry, startedAt, endedAt, gatheredAt, isEpisodeBoundary, contextTokens,
           originalTokens, text, invokeId, notesSnapshot, durationMs } = event;
         check(firstEntry && lastEntry);
+        const prepared = compactMode === "activate_prepared" ? this.config.preparedHandover : undefined;
+        if (prepared) this.merged = prepared.mergedSummaryIds;
         return this.pipe.request("Compact", { compactMode, firstEntry: this.id(firstEntry), lastEntry: this.id(lastEntry),
-          startedAt, endedAt, gatheredAt, isEpisodeBoundary, contextTokens, originalTokens,
+          startedAt: this.boundary(firstEntry)?.ms ?? startedAt, endedAt: this.boundary(lastEntry)?.ms ?? endedAt,
+          historyThrough: prepared?.historyThrough ?? this.state.checkpoint.through,
+          privacyEpoch: prepared?.privacyEpoch ?? this.state.checkpoint.privacy_epoch,
+          mergedSummaryIds: this.merged, gatheredAt, isEpisodeBoundary, contextTokens, originalTokens,
           ...(compactMode === "record_failure" ? { failure: text } : { text }), invokeId, notesSnapshot, durationMs },
           compactMode === "activate" || compactMode === "activate_prepared" ? "Activated" : "Ack");
       }
