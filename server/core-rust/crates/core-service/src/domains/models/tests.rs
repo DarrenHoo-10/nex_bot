@@ -173,6 +173,9 @@ impl Links<PgWrite, PgRead> for Adapters {
     ) -> Pending<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+    fn image_task<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, String> {
+        Box::pin(async { Ok("image-task".into()) })
+    }
     fn save_image<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -317,6 +320,7 @@ async fn models_routes_and_recovery() {
     assert!(matches!((x.0,y.0),(200,400)|(400,200)));
     assert_eq!(send("/api/models/images",list).await.1["models"],json!(["a"]));
     let models=state.service::<Models>().unwrap();
+    db.seed(store,&ctx,&fence,IMAGE_TASK).await;
     // Invalid header material fails before committing even an initial claim.
     for value in ["invalid\nheader","SYNTHETIC_KEY_16"] {
         let encoded=key.encrypt(value).unwrap();
@@ -331,14 +335,15 @@ async fn models_routes_and_recovery() {
     let img=models.generate(store,&ctx,&fence,"img1",&json!({"prompt":"p"})).await.unwrap();
     assert_eq!(img.mime,"image/png");
     links.fail_image.store(true,Ordering::Relaxed);
-    assert!(matches!(models.generate(store,&ctx,&fence,"uncommitted",&json!({"prompt":"test"})).await,Err(CoreError::Busy)));
+    assert!(matches!(models.generate(store,&ctx,&fence,"uncommitted",&json!({"prompt":"test"})).await,
+        Err(CoreError::Legacy{status:503,message,..}) if message=="图片可能已生成并计费，没有保存成功"));
     links.fail_image.store(false,Ordering::Relaxed);
     let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.inbound_receipt WHERE source='image-fixture'")
         .fetch_one(&db.admin).await.unwrap();
     assert_eq!(count,1);
     let state_of_receipts:Vec<(String,Option<String>)>=sqlx::query_as("SELECT state,receipt_ref FROM app.outbox WHERE kind LIKE 'models.image:%' ORDER BY kind")
         .fetch_all(&db.admin).await.unwrap();
-    assert_eq!(state_of_receipts,[("sent".into(),Some("stored".into())),("sending".into(),None)]);
+    assert_eq!(state_of_receipts,[("sent".into(),Some("stored".into())),("unknown".into(),None)]);
     assert!(models.generate(store,&ctx,&fence,"img1",&json!({"prompt":"p"})).await.is_err());
     let other=json!({"provider":"anthropic","name":"Second","endpoint":endpoint,"defaultModel":"other","apiKey":"SYNTHETIC_KEY_16"});
     let second=send("/api/connections/save",other.clone()).await;
@@ -762,4 +767,118 @@ async fn uncertain_usage_and_image_have_owner_only_audited_exits_without_redeliv
         tx.commit().await.unwrap();
     })
     .await;
+}
+
+const IMAGE_TASK:&str="INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status)
+    VALUES(app.current_wid(),'image-bot','personal','local-owner','active');
+    INSERT INTO app.conversations(wid,id,bot_id,workspace_id,owner_user_id,status)
+    VALUES(app.current_wid(),'image-room','image-bot','personal','local-owner','open');
+    INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+    VALUES(app.current_wid(),'image-task','personal','image-bot','local-owner','image-room','running',1,100);";
+
+#[tokio::test]
+async fn late_invalid_counts_once_and_a_too_early_retry_is_busy() {
+    isolated(|db| async move {
+        let (state, ctx, fence) = fixture(&db).await;
+        let store = state.store().unwrap();
+        let models = Models::new(
+            Arc::new(WorkspaceCipher::from_root(&[42; 32], None).unwrap()),
+            Arc::new(Adapters::default()),
+            true,
+        );
+        let req = Request {
+            store,
+            ctx: &ctx,
+            fence: &fence,
+            models: &models,
+        };
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for id in ["open", "closed"] {
+            tx.reserve_usage(Reservation {
+                request: id,
+                bot: "bot",
+                task: None,
+                conversation: None,
+                purpose: "chat",
+                model: "a",
+                tokens: 100,
+            })
+            .await
+            .unwrap();
+            let receipt = |status| Receipt {
+                status,
+                input: Some(7),
+                output: Some(3),
+                read: None,
+                write: None,
+            };
+            tx.finish_usage(id, receipt("unknown"), None).await.unwrap();
+            if id == "closed" {
+                tx.close_unknown_model("usage", id).await.unwrap();
+            }
+            assert!(tx.finish_usage(id, receipt("invalid"), None).await.unwrap());
+            assert!(!tx.finish_usage(id, receipt("invalid"), None).await.unwrap());
+        }
+        assert_eq!(tx.memory_usage("bot", 0).await.unwrap(), 20);
+        let a = req.begin(tx, "models.image", "busy", 200).await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.finish(&a, Outcome::RetryNotExecuted).await.unwrap();
+        tx.commit().await.unwrap();
+        let retry = req
+            .begin(
+                store.write(&ctx, &fence).await.unwrap(),
+                "models.image",
+                "busy",
+                200,
+            )
+            .await;
+        assert!(matches!(retry, Err(CoreError::Busy)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paid_images_survive_provider_rename_but_cannot_reappear_after_forget() {
+    isolated(|db|async move{
+        let (state,ctx,fence)=fixture(&db).await;
+        let links=Arc::new(Adapters::default());
+        let models=Models::new(Arc::new(WorkspaceCipher::from_root(&[42;32],None).unwrap()),links,true);
+        let state=state.with_service(models);
+        let app=crate::http::router(&[ROUTES],state.clone());
+        let store=state.store().unwrap();
+        db.seed(store,&ctx,&fence,IMAGE_TASK).await;
+        let (start,mut started)=tokio::sync::mpsc::channel(2);
+        let ready=Arc::new(tokio::sync::Notify::new());
+        let wait=ready.clone();
+        let provider=axum::Router::new().route("/images/generations",post(move ||{
+            let ready=wait.clone();
+            let start=start.clone();
+            async move {
+                start.send(()).await.unwrap();
+                ready.notified().await;
+                axum::Json(json!({"data":[{"b64_json":"iVBORw0KGgo="}]}))
+            }
+        }));
+        let (endpoint,server)=serve_fake(provider).await;
+        let config=json!({"provider":"openai","endpoint":endpoint,"model":"a","apiKey":"SYNTHETIC_KEY_16"});
+        assert_eq!(post_json(&app,"owner","/api/config",config).await.0,200);
+        assert_eq!(post_json(&app,"owner","/api/models/images",json!({"connectionId":"default","models":["a"],"version":0})).await.0,200);
+        let models=state.service::<Models>().unwrap();
+        for (op,sql) in [("rename","UPDATE app.model_connections SET display_name='changed' WHERE id='default'"),
+            ("forget","INSERT INTO app.memory_forgotten_tasks(wid,task_id) VALUES(app.current_wid(),'image-task')")]{
+            let args=json!({"prompt":"test"});
+            let generating=models.generate(store,&ctx,&fence,op,&args);
+            let change=async {
+                tokio::time::timeout(Duration::from_secs(5),started.recv()).await.unwrap().unwrap();
+                db.seed(store,&ctx,&fence,sql).await;
+                ready.notify_one();
+            };
+            let (result,_)=tokio::join!(generating,change);
+            assert_eq!(result.is_ok(),op=="rename");
+        }
+        let outcomes:Vec<(String,String)>=sqlx::query_as("SELECT payload_ref,state FROM app.outbox WHERE kind LIKE 'models.image:%' ORDER BY payload_ref")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(outcomes,[("forget".into(),"unknown".into()),("rename".into(),"sent".into())]);
+        server.abort();
+    }).await;
 }

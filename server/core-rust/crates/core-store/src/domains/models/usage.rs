@@ -78,7 +78,7 @@ impl PgWrite {
         let applied=sqlx::query("UPDATE app.assistant_usage SET status=$2,input_tokens=$3,output_tokens=$4,cache_read=$5,cache_write=$6,finished_at=$7
             WHERE wid=app.current_wid() AND id=$1 AND
             ((status='running' AND owner_boot=$8) OR
-             (status IN ('unknown','closed_unknown') AND $2 IN ('succeeded','failed')))")
+             (status IN ('unknown','closed_unknown') AND $2 IN ('succeeded','failed','invalid')))")
             .bind(id).bind(r.status).bind(r.input).bind(r.output).bind(r.read).bind(r.write).bind(now()).bind(boot).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1;
         if applied
             && r.status == "succeeded"
@@ -246,5 +246,47 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         Ok(())
+    }
+}
+
+/// Bound to a trusted tool operation, never to IDs in an image prompt.
+#[derive(PartialEq, Eq)]
+pub struct ImageTarget {
+    pub bot: String,
+    task: String,
+    conversation: String,
+    memory_epoch: i64,
+}
+impl PgWrite {
+    pub async fn image_target(&mut self, task: String) -> Result<ImageTarget> {
+        self.lock_workflow().await?;
+        let (bot,conversation,memory_epoch)=sqlx::query_as::<_,(String,String,i64)>(
+            "SELECT b.id,c.id,b.memory_epoch FROM app.tasks t
+            JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
+            JOIN app.conversations c ON (c.wid,c.bot_id,c.id)=(t.wid,t.bot_id,t.conversation_id)
+            WHERE t.wid=app.current_wid() AND t.id=$1 AND b.status='active' AND c.status<>'deleted'
+              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))
+            FOR SHARE OF t,b,c")
+            .bind(&task).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Forbidden)?;
+        Ok(ImageTarget {
+            task,
+            bot,
+            conversation,
+            memory_epoch,
+        })
+    }
+    /// Serialize uncertain commits with recovery. Never overwrite a completed receipt.
+    pub async fn image_attempt_state(&mut self, a: &crate::postgres::Attempt) -> Result<String> {
+        sqlx::query_scalar(
+            "SELECT state FROM app.outbox WHERE wid=app.current_wid() AND effect_key=$1
+            AND attempt_id=$2 AND kind=$3 FOR UPDATE",
+        )
+        .bind(a.key.as_str())
+        .bind(a.attempt_id)
+        .bind(&a.kind)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Conflict)
     }
 }

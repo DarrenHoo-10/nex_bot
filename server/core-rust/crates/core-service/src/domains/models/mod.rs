@@ -365,7 +365,7 @@ impl Request<'_> {
             .await?
             .pop()
             .filter(|a| a.key == key)
-            .ok_or(CoreError::Conflict)?;
+            .ok_or(CoreError::Busy)?;
         // No durable gap in which a never-sent claim can strand a request.
         tx.sending_for(&attempt, Duration::from_secs(seconds))
             .await?;

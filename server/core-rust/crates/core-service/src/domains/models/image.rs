@@ -96,7 +96,10 @@ impl Models {
             .map_err(|_| fail("无法连接生图服务"))?;
         drop(secret);
         let mut tx = request.write().await?;
-        if self.links.authorize(&mut tx, None).await? != account {
+        tx.lock_workflow().await?;
+        let task = self.links.image_task(&mut tx, operation).await?;
+        let target = tx.image_target(task).await?;
+        if self.links.authorize(&mut tx, Some(&target.bot)).await? != account {
             return Err(CoreError::Conflict);
         }
         let current = tx.model_book(None).await?;
@@ -111,37 +114,74 @@ impl Models {
             ))
             .await?
             .unwrap_or_else(|_| Err((fail("生图请求超时"), Outcome::Unknown)));
-        let mut tx = request.write().await?;
         let (bytes, mime) = match result {
             Ok(image) => image,
             Err((error, outcome)) => {
+                let mut tx = request.write().await?;
                 tx.finish(&attempt, outcome).await?;
                 tx.commit().await?;
                 return Err(error);
             }
         };
-        // A confirmed provider response is not a completed business result
-        // until the caller's image record and the outbox receipt commit together.
-        tx.lock_workflow().await?;
-        self.links.authorize(&mut tx, None).await?;
-        let book = tx.model_book(None).await?;
-        let (current, _, _) = select(&book, Some(&json!(id)))?;
-        if stamp(current) != before {
-            return Err(fail("模型连接或生图选择已变化，请重新生成"));
-        }
-        let receipt = self
-            .links
-            .save_image(&mut tx, operation, &id, mime, &bytes)
-            .await?;
-        tx.finish(&attempt, Outcome::Sent(&receipt)).await?;
-        tx.commit().await?;
-        Ok(GeneratedImage {
+        let image = GeneratedImage {
             bytes,
             mime,
             model_id: id,
             model,
             stamp: before,
-        })
+        };
+        // Never repeat fetch. A display-name change cannot invalidate a paid
+        // result. Recheck the operation, session, bot and conversation instead.
+        if let Err(err) = request.save_generated(&attempt, &target, &image).await {
+            if err == CoreError::StaleFence {
+                return Err(err);
+            }
+            match request.mark_unsaved(&attempt).await {
+                Ok(true) => return Ok(image),
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+                _ => return Err(error(503, "图片可能已生成并计费，没有保存成功")),
+            }
+        }
+        Ok(image)
+    }
+}
+impl Request<'_> {
+    async fn save_generated(
+        &self,
+        attempt: &Attempt,
+        target: &core_store::domains::models::ImageTarget,
+        image: &GeneratedImage,
+    ) -> Result<()> {
+        let mut tx = self.write().await?;
+        tx.lock_workflow().await?;
+        match tx.image_attempt_state(attempt).await?.as_str() {
+            "sent" => return Ok(()),
+            "sending" => {}
+            _ => return Err(CoreError::Conflict),
+        }
+        let links = &self.models.links;
+        let op = &attempt.payload_ref;
+        links.authorize(&mut tx, Some(&target.bot)).await?;
+        let task = links.image_task(&mut tx, op).await?;
+        if tx.image_target(task).await? != *target {
+            return Err(CoreError::Forbidden);
+        }
+        let receipt = links
+            .save_image(&mut tx, op, &image.model_id, image.mime, &image.bytes)
+            .await?;
+        tx.finish(attempt, Outcome::Sent(&receipt)).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn mark_unsaved(&self, attempt: &Attempt) -> Result<bool> {
+        let mut tx = self.write().await?;
+        match tx.image_attempt_state(attempt).await?.as_str() {
+            "sent" => return Ok(true),
+            "sending" => tx.finish(attempt, Outcome::Unknown).await?,
+            _ => return Ok(false),
+        }
+        tx.commit().await?;
+        Ok(false)
     }
 }
 fn generation_url(endpoint: &str, network: &Network) -> Result<Url> {
