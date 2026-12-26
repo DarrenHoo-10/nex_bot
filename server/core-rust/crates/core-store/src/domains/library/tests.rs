@@ -408,6 +408,11 @@ async fn ten_thousand_page_catalog_reads_only_requested_bodies() {
             let pages=rows.into_iter().map(|(n,body)|doc(n,body).page).collect::<Vec<_>>();
             tx.library_cache_pages(&b,&pages).await.unwrap();
             tx.commit().await.unwrap();
+            // The fixture has no runtime renewal job. Keep its original
+            // lease alive during setup, outside the timed catalog reads.
+            if (from - 1) / 500 % 5 == 4 {
+                store.renew(&ctx, &fence).await.unwrap();
+            }
         }
         sqlx::raw_sql("ANALYZE app.library_page_catalog;ANALYZE app.catalog_fixture").execute(&db.admin).await.unwrap();
         let mut tx=store.read(&ctx).await.unwrap();
