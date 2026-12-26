@@ -47,6 +47,9 @@ impl From<sqlx::Error> for Error {
 pub enum Kind {
     Text,
     Ciphertext,
+    /// An empty string means absent. The filter sees the original value.
+    /// Retained rows require a nullable column and project the sentinel to NULL.
+    OptionalCiphertext,
     /// Empty text requires a nonblank object key and a SHA-256 digest.
     /// By default both are source columns on this row.
     OffloadableCiphertext {
@@ -75,7 +78,10 @@ pub struct ObjectLookup {
 
 impl Kind {
     fn encrypted(self) -> bool {
-        matches!(self, Self::Ciphertext | Self::OffloadableCiphertext { .. })
+        matches!(
+            self,
+            Self::Ciphertext | Self::OptionalCiphertext | Self::OffloadableCiphertext { .. }
+        )
     }
 }
 
@@ -114,6 +120,15 @@ impl Column {
             derive: None,
         }
     }
+
+    /// Preserve physical order independently of the SQLite pagination key.
+    pub const fn legacy_seq() -> Self {
+        Self {
+            target: "legacy_seq",
+            ..Self::new("rowid", Kind::InternalI64)
+        }
+    }
+
     pub const fn derived(
         name: &'static str,
         kind: Kind,
@@ -148,6 +163,8 @@ pub struct Mapping {
     pub defaults: &'static [&'static str],
     /// Ordered SQLite primary key, or ["rowid"] for a keyless table.
     pub keys: &'static [&'static str],
+    /// Source column for the high-water mark. A legacy_seq target implies
+    /// its source column when this is omitted.
     pub sequence: Option<&'static str>,
     pub filter: fn(RowView<'_>) -> Result<bool>,
     pub validate: fn(RowView<'_>) -> Result<()>,
@@ -180,6 +197,19 @@ impl Mapping {
     }
     fn omitted(&self) -> bool {
         matches!(self.disposition, Disposition::Skip | Disposition::Rebuild)
+    }
+    fn sequence_source(&self) -> Option<&'static str> {
+        self.sequence.or_else(|| {
+            self.columns
+                .iter()
+                .find(|c| c.target == "legacy_seq")
+                .map(|c| c.source)
+        })
+    }
+    fn sequence_target(&self) -> Result<Option<&'static str>> {
+        self.sequence_source()
+            .map(|name| self.index(name).map(|i| self.columns[i].target))
+            .transpose()
     }
     fn table(&self) -> Result<String> {
         let (schema, name) = self.target.split_once('.').unwrap_or(("app", self.target));
@@ -232,6 +262,8 @@ pub struct Report {
     pub inserted: u64,
     pub sealed: bool,
     pub filtered: u64,
+    /// Sum of mapping counts, accumulated only during verification.
+    pub absent_ciphertext_rows: u64,
     pub ignored_columns: u64,
     pub mappings: Vec<Audit>,
 }
@@ -246,6 +278,8 @@ pub struct Audit {
     pub defaults: &'static [&'static str],
     pub scanned: u64,
     pub filtered: u64,
+    /// Source rows with at least one empty OptionalCiphertext, including filtered rows.
+    pub absent_ciphertext_rows: u64,
 }
 struct Input<'a> {
     snapshot: usize,
@@ -330,7 +364,8 @@ impl<'a> Import<'a> {
                         let previous = inputs[first].mapping;
                         if m.disposition != Disposition::Merge
                             || previous.disposition != Disposition::Merge
-                            || previous.sequence != m.sequence
+                            || previous.sequence_source() != m.sequence_source()
+                            || previous.sequence_target()? != m.sequence_target()?
                         {
                             return Err(Error::Mapping);
                         }
@@ -356,6 +391,7 @@ impl<'a> Import<'a> {
                     defaults: m.defaults,
                     scanned: if m.omitted() { count } else { 0 },
                     filtered: 0,
+                    absent_ciphertext_rows: 0,
                 });
             }
             combined.update(&hash);
@@ -460,6 +496,10 @@ impl<'a> Import<'a> {
                         verified += page.rows.len() as i64;
                         self.report.checked += page.rows.len() as u64;
                     }
+                    // A fully filtered page has no target rows or checkpoint.
+                    self.report.mappings[index].absent_ciphertext_rows +=
+                        page.absent_ciphertext_rows;
+                    self.report.absent_ciphertext_rows += page.absent_ciphertext_rows;
                     if !progress(&self.report) {
                         return Err(Error::Interrupted);
                     }

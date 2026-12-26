@@ -84,6 +84,7 @@ pub(super) struct Page {
     pub last: Vec<Value>,
     pub hash: Vec<u8>,
     pub scanned: u64,
+    pub absent_ciphertext_rows: u64,
 }
 
 impl Mapping {
@@ -202,25 +203,38 @@ impl Source {
                 .map(|(name, _)| name.as_str())
                 .collect();
             let mut expected: BTreeSet<_> = schema.iter().map(|(name, _)| name.as_str()).collect();
-            if keys.is_empty() {
-                if expected.iter().any(|k| k.eq_ignore_ascii_case("rowid")) {
+            let inputs = m.inputs();
+            // A quoted unknown SQLite identifier can become a string literal.
+            // Check physical availability before building the SELECT or MAX.
+            if keys.is_empty() || inputs.iter().any(|s| s.eq_ignore_ascii_case("rowid")) {
+                let without_rowid: bool = db.query_row(
+                    "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?",
+                    [m.source],
+                    |r| r.get(0),
+                )?;
+                if without_rowid || expected.iter().any(|k| k.eq_ignore_ascii_case("rowid")) {
                     return Err(Error::Mapping);
                 }
-                keys.push("rowid");
                 expected.insert("rowid");
+                if keys.is_empty() {
+                    keys.push("rowid");
+                }
             }
-            let inputs = m.inputs();
             for name in &inputs {
                 ident(name)?;
             }
             if expected.len() != inputs.len()
                 || expected != inputs.into_iter().collect()
                 || keys != m.keys
-                || m.sequence.is_some_and(|name| {
+                || m.columns
+                    .iter()
+                    .any(|c| c.target == "legacy_seq" && Some(c.source) != m.sequence_source())
+                || m.sequence_source().is_some_and(|name| {
                     !m.columns.iter().any(|c| {
                         c.source == name
                             && matches!(c.kind, Kind::Integer | Kind::InternalI64)
                             && c.convert.is_none()
+                            && c.derive.is_none()
                     })
                 })
             {
@@ -278,6 +292,7 @@ impl Source {
         let mut last = Vec::new();
         let mut hash = Context::new(&SHA256);
         let mut scanned = 0;
+        let mut absent_ciphertext_rows = 0;
         while let Some(row) = query.next()? {
             let raw = (0..names.len())
                 .map(|i| {
@@ -313,15 +328,20 @@ impl Source {
                 })
                 .collect::<Result<_>>()?;
             // Filters must not hide a bad key or a damaged nonempty ciphertext.
+            let mut absent = false;
             for c in m.columns.iter().filter(|c| c.kind.encrypted()) {
                 let secrets = secrets.ok_or(Error::Key)?;
                 match view.get(c.source)? {
                     Value::Null if c.nullable => (),
+                    Value::Text(s) if s.is_empty() && c.kind == Kind::OptionalCiphertext => {
+                        absent = true;
+                    }
                     Value::Text(s) if s.is_empty() => self.check_object(view, c.kind)?,
                     Value::Text(s) if secrets.verify(s) => (),
                     _ => return Err(Error::Invalid),
                 }
             }
+            absent_ciphertext_rows += u64::from(absent);
             if !(m.filter)(view)? {
                 continue;
             }
@@ -353,6 +373,7 @@ impl Source {
             last,
             hash: hash.finish().as_ref().to_vec(),
             scanned,
+            absent_ciphertext_rows,
         })
     }
     fn check_object(&self, row: RowView<'_>, kind: Kind) -> Result<()> {
@@ -401,7 +422,7 @@ impl Source {
 
     pub fn stats(&self, m: &Mapping) -> Result<(i64, i64, i64)> {
         let max = m
-            .sequence
+            .sequence_source()
             .map(|name| format!("coalesce(max({}),0)", quote(name)))
             .unwrap_or("0".into());
         let (rows, high): (i64, i64) = self.0.query_row(
@@ -410,7 +431,7 @@ impl Source {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut seq = high;
-        if m.sequence.is_some()
+        if m.sequence_source().is_some()
             && self
                 .0
                 .prepare("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'")?
@@ -482,6 +503,13 @@ fn normalize(value: Value, c: &Column) -> Result<Value> {
         | (Value::Text(_), Kind::Text)
         | (Value::Blob(_), Kind::Bytes) => {}
         (Value::Integer(n), Kind::Int4) if i32::try_from(*n).is_ok() => {}
+        (Value::Text(s), Kind::OptionalCiphertext) if s.is_empty() => {
+            return if c.nullable {
+                Ok(Value::Null)
+            } else {
+                Err(Error::Invalid)
+            };
+        }
         (Value::Text(_), kind) if kind.encrypted() => {}
         (Value::Text(s), Kind::Jsonb) => {
             let json = serde_json::from_str::<serde_json::Value>(s).map_err(|_| Error::Invalid)?;

@@ -138,14 +138,30 @@ impl Mirror {
                 });
                 write!(ddl, ",{} {sql}", quote(column)).expect("DDL");
             }
+            let with_rowid: bool = db
+                .query_row(
+                    "SELECT wr=0 FROM pragma_table_list WHERE schema='main' AND name=?",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("table kind");
             if pk.is_empty() {
                 assert_eq!(table, "group_handoffs");
                 pk.insert(1, "rowid");
-                fields.push(Column::new("rowid", Kind::InternalI64));
-                ddl.push_str(",rowid bigint");
+            }
+            if with_rowid {
+                fields.push(Column::legacy_seq());
+                ddl.push_str(",legacy_seq bigint NOT NULL");
+                if !pk.values().any(|key| *key == "rowid") {
+                    ddl.push_str(",UNIQUE(wid,legacy_seq)");
+                }
             }
             let keys = pk.into_values().collect::<Vec<_>>().leak();
-            let primary = keys.iter().map(|k| quote(k)).collect::<Vec<_>>().join(",");
+            let primary = keys
+                .iter()
+                .map(|k| quote(fields.iter().find(|c| c.source == *k).expect("key").target))
+                .collect::<Vec<_>>()
+                .join(",");
             maps.push(Mapping::copy(table, target, keys, fields.leak()));
             writeln!(
                 self.ddl,
@@ -153,6 +169,14 @@ impl Mirror {
                 SELECT control.protect('app.{target}'),control.guard('app.{target}');"
             )
             .expect("DDL");
+            if with_rowid {
+                writeln!(
+                    self.ddl,
+                    "CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq
+                    ON app.{target} FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();"
+                )
+                .expect("trigger");
+            }
 
             // Preserve each composite key in SQLite's ordinal order. Some
             // references point to a unique key other than the primary key.
@@ -354,6 +378,14 @@ async fn real_schema_inventory() {
             (full.batch, full.checked, 0)
         );
         assert!(resumed.sealed);
+        let sequences: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM control.legacy_sequence WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("sealed sequences");
+        // The only WITHOUT ROWID business table is retired_call_keys.
+        assert_eq!(sequences, 269);
     }
     isolated(scenario).await;
 }

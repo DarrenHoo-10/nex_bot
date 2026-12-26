@@ -16,7 +16,7 @@ Cargo 2024 工作区。公共入口 G 为 `core-edge`，工作区服务 W 为 `c
 
 | 组 | 目录与进程 |
 |---|---|
-| 1 | `core-store/src/postgres/`、`core-admin/src/import/`、`migrations/`。迁移 0001–0006 和接入说明见下文 |
+| 1 | `core-store/src/postgres/`、`core-admin/src/import/`、`migrations/`。迁移 0001–0006、0010 和接入说明见下文 |
 | 2 | D01 `public_assets` G、D02 `identity` G/W |
 | 3 | D06 `bots` W、D07 `conversations` W、D08 `runtime` W、D15 `models` W，另管 `core-runner/src/supervisor/` |
 | 4 | D03 `sync_push` G/W、D04 `devices` W、D05 `dictation` G/W、D14 `attachments` W |
@@ -227,6 +227,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
 | 0004 | 领取、续约、写权守卫、不可变回执、事件函数、最小权限配置 |
 | 0005 | 入口身份、撤销、路由和共享回执，导入批次、检查点、序号水位与封存 |
 | 0006 | 规范会话事件、分支、检查点与待决工具 |
+| 0010 | 旧库写入顺序，按工作区和目标表维护 legacy_seq，封存时从已核对水位初始化 |
 
 运维预建互不继承、无所有权或额外授权的登录名，登记 workspace 与 authority。迁移所有者调用 `SELECT control.provision($1,$2,$3)`，三个参数依次为 wid、登录名、用途。每个登录名只能绑定一个 wid 和用途。runtime 读写业务表，shadow 只读，import 只在 IMPORTING 阶段装载，edge 仅访问公共控制面。G 使用独立公共资源 wid，路由中的 target_wid 不授予业务访问权。新表执行 `control.protect` 和 `control.guard`，再重跑 provision。切换记录、进程存活通道与角色创建由运维控制器维护。不得把高权连接传给应用。激活 W 前必须装入 app.sync_head，恢复源游标、隐私代次和修订号。
 
@@ -313,7 +314,7 @@ pub async fn load(
 - 只读冻结的 SQLite Backup API 副本。规范化父目录后拒绝末段链接、非常规文件和带 `-wal` 或 `-journal` 的快照。先检查完整性、源外键和列清单。SQLite 内部表由内核处理，sqlite_sequence 参与序号水位核验。其他表缺任何一张都会失败。
 - Copy 是默认处置。FTS 虚表及每张影子表逐个用 `Mapping::omit(name, Disposition::Rebuild)` 登记，实际重建由对应域完成。Skip 明确排除。Archive 必须提供真实归档目标和列映射。Split 为同一源表声明多项映射，Merge 为多个来源声明同一目标，均用 `Mapping { disposition: …, ..Mapping::copy(…) }` 设置。合并必须通过源键或派生列避免目标主键碰撞。
 - keys 按 SQLite 主键顺序，确实无主键时使用 `&["rowid"]` 并映射或显式忽略 rowid。逐列声明 source、target、nullable 和 convert，`ignored` 列出省略的源列，`defaults` 声明由 PG 默认值补齐的目标列。filter 和 `Column::derived` 用原始源列名取值，validate 按转换后的目标列名取值。NULL 键、重复键、无效 UTF-8、文本 NUL、非有限数均阻断。空字符串和空字节串是有效分页键，业务限制交给 `validate` 和目标约束。
-- Integer 默认限制 JS 安全范围，InternalI64 仅供内部计数，Int4 校验 32 位范围。Boolean 只收 0/1，Jsonb 保留源 JSON 的十进制数字，用 PG 的 `jsonb::text` 统一规范化预期值和反读值，Uuid 接收 UUID 字符串，Timestamptz 接收 Unix 毫秒或 RFC3339，TextArray 接收 JSON 字符串数组。两种密文声明均禁止 convert 和 derive，空表或全 NULL 仍须配置 Secrets。非空密文在过滤前逐条验证可解性。根钥、派生密钥及解密缓冲区使用 zeroize 清理。
+- Integer 默认限制 JS 安全范围，InternalI64 仅供内部计数，Int4 校验 32 位范围。Boolean 只收 0/1，Jsonb 保留源 JSON 的十进制数字，用 PG 的 `jsonb::text` 统一规范化预期值和反读值，Uuid 接收 UUID 字符串，Timestamptz 接收 Unix 毫秒或 RFC3339，TextArray 接收 JSON 字符串数组。密文列均禁止 convert 和 derive，空表或全 NULL 仍须配置 Secrets。非空密文在过滤前逐条验证可解性。根钥、派生密钥及解密缓冲区使用 zeroize 清理。
 - 目标默认 app，也可指定 control 公共业务表。只向当前 IMPORTING 区开放公共导入，写入还要匹配未封存批次。框架注入 wid，按 PG 实际主键反读，支持仅含 wid 的头表。首次块不忽略冲突，按类型、长度和 NULL 计算摘要校验。报告的 mappings 逐项列出快照编号、来源、去向、处置、忽略列、默认列、扫描行数和过滤行数，不含数据内容。
 - 按 PG 目标外键跨快照排序，父表在前。多张表互相引用或单表自引用时，每个强连通分量单独开事务。组内先满足不可延迟的依赖，剩下的环必须能延迟。组末立即执行 `SET CONSTRAINTS ALL IMMEDIATE` 并提交。其他表逐页与检查点原子提交，即使外键可延迟也一样。每笔事务上限 300 秒。每次运行独占一条连接，每个有数据的目标最多创建一张临时表，分块清空复用，运行结束或取消时关闭连接。
 - 装载提交后，在独立事务中逐页按主键反读，对比检查点的源摘要和预期目标摘要。再逐表核对总数、孤儿、最大序号与水位。`inserted` 为本次新增行数，`checked` 为已反读核对行数，`verified_tables` 为已完成汇总核对的目标数。
@@ -321,13 +322,57 @@ pub async fn load(
 - 命令 `core-admin import-preferences <副本>` 只支持仅含 user_preferences 的样例副本，读取 CORE_RUST_IMPORT_DATABASE_URL、CORE_RUST_IMPORT_WID。完整源库缺任何映射会失败。
 - `core-admin verify-secrets <私有目录> [旧工作区目录键]` 从标准输入逐行读取 Base64 密文，优先使用 NEX_CORE_VAULT_KEY，否则只读 vault-key.bin。省略目录键时使用原始根钥，传入旧区目录键时采用 workspaces.ts 的 HMAC 派生。仅输出成功与失败数，任何失败或空输入退出非零。禁止把密钥和密文写在命令行。
 
-### 已转存的密文
+### 保留 SQLite 写入顺序
 
-`Kind::Ciphertext` 拒绝空串。只有显式声明对象键和密文 SHA-256 列，才能用空串表示已转存。列名均为 SQLite 源列。内核要求对象键非空白、摘要为 64 位十六进制，跨表时必须恰好匹配一行。对象路径归属和实际远端内容由领域核对。
+冻结写入后用 SQLite Backup API 直接生成一致副本，关闭副本再导入。同时保留 `sqlite_sequence` 和使用旧行号的分页、删除及迁移进度。普通表的隐式行号可能因 `VACUUM` 改变，取快照前后不要做 `VACUUM`、`VACUUM INTO`、导出重建、补列或重新插入。已重排的副本无法从主键或时间戳推回原行号。
+
+有主键的表继续按原主键翻页，另加 `Column::legacy_seq()`，等价于把源 `rowid` 以 InternalI64 映射到目标 `legacy_seq`。无主键才用 `&["rowid"]` 翻页。声明隐式行号时，WITHOUT ROWID 表或含同名列的表（忽略大小写）会在预检时返回 `Error::Mapping`。原始行号可以为零或负数。对外暴露的游标仍由领域检查 JS 安全范围。
+
+```rust
+use core_admin::import::{Column, Kind, Mapping};
+
+const NOTES: Mapping = Mapping::copy("notes", "app.notes", &["id"], &[
+    Column::new("id", Kind::Text),
+    Column::new("body", Kind::Text),
+    Column::legacy_seq(),
+]);
+```
+
+`legacy_seq` 自动把对应源列登记为 `Mapping.sequence` 的水位来源。也可显式指定 `sequence: Some("rowid")`。对于已经命名的 INTEGER PRIMARY KEY AUTOINCREMENT，直接用该列名和对应整数映射。每个目标只有一个水位来源。按目标反读核对每页及实装最大值，再取过滤前源最大值、sqlite_sequence 和 0 三者的最大值加一，溢出拒绝。修改映射时升级计划版本。
+
+以下 DDL 由域迁移所有者执行，导入前安装触发器并按上文重跑 provision。与示例一样使用非分区 app 表，legacy_seq 列不设默认值。
+
+```sql
+CREATE TABLE app.notes (
+  wid uuid NOT NULL, id text NOT NULL, body text NOT NULL,
+  legacy_seq bigint NOT NULL, PRIMARY KEY(wid,id), UNIQUE(wid,legacy_seq)
+);
+SELECT control.protect('app.notes'), control.guard('app.notes');
+CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.notes
+  FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+```
+
+- 导入直接写原号。只有封存时才为挂载触发器且有水位记录的目标创建独立 PostgreSQL 序列。中断、复核不会回拨序列。全新空工作区或新增空表由迁移所有者执行一次 `SELECT control.init_legacy_seq($1,'app.notes')`。没有初始化时业务插入失败。运行角色没有直接操作序列的权限。
+- 业务写入在已绑定写权的事务中省略 legacy_seq，使用 `INSERT INTO app.notes(wid,id,body) VALUES(app.current_wid(),$1,$2) RETURNING legacy_seq`。普通 UPDATE 和 ON CONFLICT DO UPDATE 保留原号。要模拟 INSERT OR REPLACE 的新写序，可在冲突更新分支设置 `legacy_seq=NULL` 重新取号，另行处理旧端删除副作用。回滚、冲突都可能留空号。
+- **排序**。附件显示、标注、同时间最近一条、固定快照分页可直接用 legacy_seq 破同值。取号次序不保证提交次序，先取 2 的事务可能晚于取 3 的事务提交。
+- **增量游标**。若读者记下 3 并继续查 `legacy_seq > 3`，会漏掉迟到的 2。所有写者必须在同一写事务中先锁定覆盖该游标范围的同一条稳定所属行，再插入并持锁至提交。例如每个用户独立消费时先执行 `SELECT id FROM app.users WHERE wid=app.current_wid() AND id=$1 FOR UPDATE` 并确认命中。跨用户的工作区游标需要同一工作区级锁，不能各锁不同会话。同步事件继续使用原有同步头与提交发布机制。
+
+### 按旧表的空串含义选择密文类型
+
+| 声明 | 源列为 `''` 时的处理 |
+|---|---|
+| `Kind::Ciphertext` | 普通密文。即使设置 nullable 或过滤掉该行也会拒绝空串。 |
+| `Kind::OptionalCiphertext` | 空串表示没有值，如 `auto_approval_settings.script` 使用默认脚本。filter 仍看到原始空串，可以丢弃该行。保留行时须声明 `nullable: true` 并写入可空目标列，validate 看到 NULL。 |
+| `Kind::OffloadableCiphertext` | 空串表示对象已转存，原样保留。必须指定 SQLite 的对象键和密文 SHA-256 列。对象键非空白，摘要为 64 位十六进制，跨表时必须恰好匹配一行。对象路径归属和实际远端内容由领域核对。 |
+
+只有长度为零的文本是空串。SQL NULL 仍按 nullable 处理，空白文本必须通过密文校验。核对阶段按映射统计 `absent_ciphertext_rows`，一行中任意数量的 OptionalCiphertext 空串计一次，含被过滤的行。报告总数是各映射的行数之和。SQL NULL、已转存对象和加密后的空明文均不计入。重跑重新统计，切换前请按来源和目标对照各项计数。
 
 ```rust
 use core_admin::import::{Column, Kind, ObjectLookup};
 
+// 脚本分表的 filter 排除原始空串。若保留原行，使用可空列。
+const SCRIPT: Column = Column::new("script", Kind::OptionalCiphertext);
+const NULLABLE_SCRIPT: Column = Column { nullable: true, ..SCRIPT };
 const CLI_IMAGE: Column = Column::new("ciphertext", Kind::OffloadableCiphertext {
     object_key: "object_key",
     ciphertext_hash: "ciphertext_hash",
