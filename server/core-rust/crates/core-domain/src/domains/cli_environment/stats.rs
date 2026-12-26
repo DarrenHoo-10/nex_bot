@@ -1,14 +1,22 @@
 //! Stats are owner-scoped TokenDance aggregates. Preserve the distinction
 //! between the fixed Beijing reporting day and the user's hourly offset.
 use super::*;
-use time::{Duration, OffsetDateTime};
+use crate::zone::Zone;
+use std::sync::LazyLock;
 use url::form_urlencoded::Serializer;
 
 pub fn date(ms: i64, days: i64) -> String {
-    let t = OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000))
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    (t + Duration::hours(8) - Duration::days(days - 1))
-        .date()
+    static REPORTING: LazyLock<Zone> =
+        LazyLock::new(|| Zone::parse("Asia/Shanghai").expect("bundled reporting zone"));
+    let today = REPORTING
+        .local_date(ms)
+        .unwrap_or(jiff::civil::date(1970, 1, 1));
+    let lookback = days
+        .checked_sub(1)
+        .and_then(|n| jiff::Span::new().try_days(n).ok());
+    lookback
+        .and_then(|span| today.checked_sub(span).ok())
+        .unwrap_or(today)
         .to_string()
 }
 fn param<'a>(v: &'a Value, key: &str, n: usize) -> Option<&'a str> {

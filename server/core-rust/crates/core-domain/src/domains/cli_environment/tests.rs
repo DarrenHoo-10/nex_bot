@@ -240,6 +240,9 @@ fn shanghai_midnight_rolls_calendar_and_owner_query() {
     let t = 1_735_660_800_000i64;
     assert_eq!(stats::date(t - 1, 1), "2024-12-31");
     assert_eq!(stats::date(t, 1), "2025-01-01");
+    // Shanghai used daylight saving in July 1990.
+    assert_eq!(stats::date(646845000000, 1), "1990-07-02");
+    assert_eq!(stats::date(646845000000, 2), "1990-07-01");
     let args = json!({"range":"today","agent":"pi","deviceId":"b","tzOffsetMinutes":"-420","model":"p/x","limit":"101"});
     let devices = [json!({"id":"b","tokendanceInstallationId":"inst"})];
     let q = stats::Query::new(&args, &devices, t);
