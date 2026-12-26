@@ -109,6 +109,7 @@ impl PgWrite {
     async fn dispatch_work(&mut self, ports: &Ports, job: Work) -> Result<()> {
         // One outstanding receipt per bot. Only a definitive unavailability
         // before inbox acceptance may fall back to the configured model.
+        validate_outbound(&job.input)?;
         exec!(self, "SAVEPOINT memory_inbox");
         match ports.submit(self, &job).await {
             Err(CoreError::NotFound) if job.organizer.is_some() => {
@@ -140,6 +141,7 @@ impl PgWrite {
         Ok(())
     }
     async fn submit_model(&mut self, ports: &Ports, job: Work) -> Result<()> {
+        validate_outbound(&job.input)?;
         match ports.submit(self, &job).await {
             Err(CoreError::UnknownEffect | CoreError::Timeout) => {
                 exec!(

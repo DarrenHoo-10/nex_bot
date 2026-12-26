@@ -202,9 +202,17 @@ pub fn permission_memory(value: &str) -> bool {
     });
     PATTERNS.iter().any(|re| re.find(value.trim()).is_some())
 }
+pub fn validate_outbound(value: &Value) -> Result<()> {
+    match value {
+        Value::String(s) => validate_content("", s),
+        Value::Object(o) => o.values().try_for_each(validate_outbound),
+        Value::Array(a) => a.iter().try_for_each(validate_outbound),
+        _ => Ok(()),
+    }
+}
 pub fn validate_content(title: &str, content: &str) -> Result<()> {
     static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)-----BEGIN .*PRIVATE KEY-----|(?-u:\bsk-[\w-]{16,})|(?:密码|密钥|password|api[_ -]?key)\s*[:=：]\s*\S{6,}").expect("credentials")
+        Regex::new(r"(?i)-----BEGIN .*PRIVATE KEY-----|(?-u:\bsk-[\w-]{16,})|(?i:bearer)\s+[A-Za-z0-9._~-]{12,}|(?:ghp_|github_pat_)[A-Za-z0-9_]{16,}|(?:密码|密钥|password|api[_ -]?key|access[_ -]?token|secret[_ -]?key|token|authorization)\s*[:=：]\s*\S{6,}").expect("credentials")
     });
     if SECRET.is_match(title) || SECRET.is_match(content) {
         return Err(error(

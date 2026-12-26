@@ -49,6 +49,8 @@ impl Endpoint {
         })
     }
     async fn post(&self, route: &str, v: Value) -> Result<Value> {
+        // Last gate for both protocols (including D26 adapters and probes).
+        validate_outbound(&v)?;
         let mut client = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
@@ -63,10 +65,14 @@ impl Endpoint {
                 .base
                 .port_or_known_default()
                 .ok_or(CoreError::Invalid)?;
-            let addresses: Vec<_> = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|_| CoreError::Invalid)?
-                .collect();
+            let addresses: Vec<_> = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)?
+            .map_err(|_| CoreError::Busy)?
+            .collect();
             if addresses.is_empty() || addresses.iter().any(|a| forbidden(a.ip())) {
                 return Err(error("不允许访问本机或私有网络地址"));
             }
@@ -436,4 +442,31 @@ impl core_domain::domains::library::Retrieval for Providers {
     fn rerank<'a>(&'a self, query: &'a str, texts: &'a [String]) -> Reply<'a, Option<Vec<f64>>> {
         Retrieval::rerank(self, query, texts)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn outbound_gate_blocks_secrets_before_connecting() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let v = json!({"baseUrl":format!("http://{}",listener.local_addr().unwrap()),"model":"fixture","format":"cohere"});
+    let e = Endpoint::parse(&v, None, true, "embedding").unwrap();
+    let secret = "api_key=synthetic-for-test";
+    let texts = vec!["clean".to_owned(), secret.to_owned()];
+    assert!(e.embed(&texts).await.is_err());
+    for tei in [false, true] {
+        let mut e = Endpoint::parse(&v, None, true, "rerank").unwrap();
+        e.tei = tei;
+        assert!(e.rerank(secret, &["clean".into()]).await.is_err());
+        assert!(e.rerank("clean", &texts).await.is_err());
+        assert!(
+            e.post("probe", json!({"deeper":[{"unknown":secret}]}))
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), listener.accept())
+            .await
+            .is_err()
+    );
 }

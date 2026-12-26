@@ -369,7 +369,8 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                     }
                 }
                 Change::Delete { .. } => {
-                    tx.memory_document_delete(&owner, key, page.version).await?;
+                    tx.delete_authorized_document(&owner, key, page.version)
+                        .await?;
                     "kb.page.delete"
                 }
                 Change::Share { level, .. } => {
@@ -402,7 +403,8 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                 }
             };
             if action != "kb.page.delete" {
-                tx.invalidate_document(&owner, key, false).await?;
+                tx.invalidate_authorized_document(&owner, key, false)
+                    .await?;
             }
             tx.memory_audit(action, actor, key, page.version, at).await
         })

@@ -71,7 +71,12 @@ pub async fn forget(
     config.ready.store(true, Ordering::Release);
     let mut tx = store.write(ctx, fence).await?;
     let response = tx
-        .apply_forget(OWNER, &id, Some(&*config.chat), config.erasers.as_deref())
+        .apply_forget(
+            OWNER,
+            &id,
+            Some(config.chat.as_deref().ok_or(CoreError::MissingService)?),
+            config.erasers.as_deref(),
+        )
         .await?;
     tx.commit().await?;
     Ok(response)
@@ -96,7 +101,12 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
         for key in pending {
             let mut tx = store.write(ctx, fence).await?;
             match tx
-                .apply_forget(OWNER, &key, Some(&*config.chat), config.erasers.as_deref())
+                .apply_forget(
+                    OWNER,
+                    &key,
+                    Some(config.chat.as_deref().ok_or(CoreError::MissingService)?),
+                    config.erasers.as_deref(),
+                )
                 .await
             {
                 Ok(_) => {
@@ -134,33 +144,46 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     let mut tx = store.write(ctx, fence).await?;
     let moved = tx.memory_batch(OWNER, &*config.ports, &allowed).await?;
     tx.commit().await?;
-    let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
-    if providers.model().is_some() {
-        let lookup = Search {
-            store,
-            ctx,
-            reader: Reader::owner(OWNER),
-            providers: &providers,
-        };
-        for pool in [Pool::Note, Pool::Document] {
-            lookup.embed(fence, pool, 8).await?;
-        }
-        for bot in allowed.iter().take(2) {
+    let embeddings = async {
+        let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
+        if providers.model().is_some() {
             let lookup = Search {
                 store,
                 ctx,
-                reader: Reader {
-                    owner: OWNER,
-                    bot,
-                    public: false,
-                    search_allowed: true,
-                },
+                reader: Reader::owner(OWNER),
                 providers: &providers,
             };
-            for pool in [Pool::Memory, Pool::Episode] {
-                lookup.embed(fence, pool, 8).await?;
+            for pool in [Pool::Note, Pool::Document] {
+                if lookup.embed(fence, pool, 8).await.is_err() {
+                    eprintln!("memory.due: embedding pool unavailable");
+                }
+            }
+            for bot in allowed.iter().take(2) {
+                let lookup = Search {
+                    store,
+                    ctx,
+                    reader: Reader {
+                        owner: OWNER,
+                        bot,
+                        public: false,
+                        search_allowed: true,
+                    },
+                    providers: &providers,
+                };
+                for pool in [Pool::Memory, Pool::Episode] {
+                    if lookup.embed(fence, pool, 8).await.is_err() {
+                        eprintln!("memory.due: embedding pool unavailable");
+                    }
+                }
             }
         }
+        Ok::<_, CoreError>(())
+    };
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(15), embeddings).await,
+        Ok(Ok(()))
+    ) {
+        eprintln!("memory.due: embedding cycle deferred");
     }
     Ok(Some(
         Instant::now()

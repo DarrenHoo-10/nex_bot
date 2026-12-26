@@ -18,6 +18,7 @@ impl<M: Send> PgTx<M> {
     SELECT id FROM chain ORDER BY id COLLATE \"C\"",owner,seeds,docs))
     }
     pub async fn memory_preview(&mut self, owner: &str, data: &Value) -> Result<ForgetPlan> {
+        self.check_manager(owner)?;
         let bot = required(data, "botId", 100)?;
         self.memory_bot(owner, bot).await?;
         let doc = data["documentId"].as_str().map(|s| {
@@ -185,6 +186,18 @@ impl PgWrite {
         key: &str,
         deleted: bool,
     ) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_manager(owner)?;
+        self.invalidate_authorized_document(owner, key, deleted)
+            .await
+    }
+    pub(super) async fn invalidate_authorized_document(
+        &mut self,
+        owner: &str,
+        key: &str,
+        deleted: bool,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
         let ids = [key.to_owned()];
         self.drop_refs(&ids, &[]).await?;
         exec!(
@@ -216,7 +229,7 @@ impl PgWrite {
         explicit_nexbot_request: bool,
     ) -> Result<Value> {
         self.lock_workflow().await?;
-        self.check_owner(owner)?;
+        self.check_manager(owner)?;
         if !explicit_nexbot_request
             || matches!(
                 self.context().principal(),
@@ -339,6 +352,7 @@ impl PgWrite {
     ) -> Result<usize> {
         let journal: Journal = cipher.decrypt_json(encrypted)?;
         self.lock_workflow().await?;
+        self.check_internal()?;
         for entry in &journal {
             self.queue_forget(entry).await?;
         }
@@ -346,6 +360,7 @@ impl PgWrite {
     }
     pub async fn queue_forget(&mut self, entry: &JournalEntry) -> Result<()> {
         self.lock_workflow().await?;
+        self.check_internal()?;
         let plan = json!(&entry.plan).to_string();
         let old: Option<String> = opt!(
             self,
@@ -373,6 +388,7 @@ impl PgWrite {
     }
     pub async fn pending_forget(&mut self) -> Result<Vec<String>> {
         self.lock_workflow().await?;
+        self.check_internal()?;
         Ok(vals!(
             self,
             "SELECT f.id FROM app.memory_forget_rules f LEFT JOIN app.memory_forget_retry r ON f.wid=r.wid AND f.id=r.rule_id
@@ -381,6 +397,7 @@ impl PgWrite {
     }
     pub async fn defer_forget(&mut self, key: &str) -> Result<()> {
         self.lock_workflow().await?;
+        self.check_internal()?;
         exec!(self,"INSERT INTO app.memory_forget_retry(wid,rule_id,due) SELECT wid,id,$2::bigint+30000 FROM app.memory_forget_rules WHERE id=$1 AND status<>'completed'
           ON CONFLICT(wid,rule_id) DO UPDATE SET attempts=least(memory_forget_retry.attempts+1,8),
             due=$2::bigint+(30000::bigint<<least(memory_forget_retry.attempts,7))",key,now());
@@ -394,7 +411,7 @@ impl PgWrite {
         erasers: Option<&Erasers>,
     ) -> Result<Value> {
         self.lock_workflow().await?;
-        self.check_owner(owner)?;
+        self.check_manager(owner)?;
         let (raw, status): (String, String) = sqlx::query_as(
             "SELECT plan_json,status FROM app.memory_forget_rules WHERE id=$1 FOR UPDATE",
         )

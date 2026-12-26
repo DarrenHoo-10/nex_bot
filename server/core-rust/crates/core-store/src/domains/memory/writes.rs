@@ -54,6 +54,7 @@ impl PgWrite {
         call: Option<&str>,
     ) -> Result<Value> {
         self.lock_workflow().await?;
+        self.check_manager(owner)?;
         let bot = required(data, "botId", 100)?;
         self.memory_bot(owner, bot).await?;
         if let Some(call) = call {
@@ -150,7 +151,16 @@ impl PgWrite {
         version: i64,
     ) -> Result<Value> {
         self.lock_workflow().await?;
-        self.check_owner(owner)?;
+        self.check_manager(owner)?;
+        self.delete_authorized_document(owner, key, version).await
+    }
+    pub(super) async fn delete_authorized_document(
+        &mut self,
+        owner: &str,
+        key: &str,
+        version: i64,
+    ) -> Result<Value> {
+        self.lock_workflow().await?;
         if exec!(
             self,
             "UPDATE app.memory_documents SET status='deleted',version=version+1,updated_at=$3 WHERE id=$1 AND version=$2 AND status='active' AND owner_user_id=$4",
@@ -162,7 +172,8 @@ impl PgWrite {
         {
             return Err(error("记忆版本已变化"));
         }
-        self.invalidate_document(owner, key, true).await?;
+        self.invalidate_authorized_document(owner, key, true)
+            .await?;
         Ok(json!({"ok":true}))
     }
     pub async fn memory_note(
@@ -184,7 +195,40 @@ impl PgWrite {
         erasers: Option<&Erasers>,
     ) -> Result<Value> {
         self.lock_workflow().await?;
-        self.check_owner(owner)?;
+        self.check_manager(owner)?;
+        self.write_scoped_note(owner, action, data, cli, erasers)
+            .await
+    }
+    pub async fn device_note_write(
+        &mut self,
+        action: &str,
+        data: &Value,
+        approved: Option<(&str, i64)>,
+        erasers: Option<&Erasers>,
+    ) -> Result<Value> {
+        self.lock_workflow().await?;
+        if !matches!(self.context().principal(), Principal::Device(_)) {
+            return Err(CoreError::Forbidden);
+        }
+        match action {
+            "create" | "update" => {}
+            "delete" | "forget"
+                if approved.is_some_and(|(key, version)| {
+                    !key.is_empty() && data["id"] == key && data["expectedVersion"] == version
+                }) => {}
+            _ => return Err(CoreError::Forbidden),
+        }
+        self.write_scoped_note("local-owner", action, data, true, erasers)
+            .await
+    }
+    async fn write_scoped_note(
+        &mut self,
+        owner: &str,
+        action: &str,
+        data: &Value,
+        cli: bool,
+        erasers: Option<&Erasers>,
+    ) -> Result<Value> {
         let create = action == "create";
         let mut key = if create {
             id()

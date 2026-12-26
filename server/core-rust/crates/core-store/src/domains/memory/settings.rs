@@ -226,7 +226,7 @@ impl PgWrite {
         secret: Option<&str>,
     ) -> Result<()> {
         self.lock_workflow().await?;
-        self.check_owner(owner)?;
+        self.check_manager(owner)?;
         let kind = string(v, "kind");
         if !matches!(kind, "embedding" | "rerank") {
             return Err(error("检索设置类型无效"));
@@ -271,7 +271,7 @@ impl PgWrite {
     }
     pub async fn save_memory_settings(&mut self, owner: &str, v: &Value) -> Result<()> {
         self.lock_workflow().await?;
-        self.check_owner(owner)?;
+        self.check_manager(owner)?;
         if v.get("closeWorkId").is_some() || v.get("retryForgetId").is_some() {
             if !matches!(self.context().principal(), Principal::User(_)) {
                 return Err(CoreError::Forbidden);
@@ -350,6 +350,7 @@ impl PgWrite {
     }
     pub async fn save_memory_core(&mut self, owner: &str, v: &Value) -> Result<Value> {
         self.lock_workflow().await?;
+        self.check_manager(owner)?;
         let bot = required(v, "botId", 100)?;
         let old = self.memory_core(owner, bot).await?;
         let (scope, k) = if v["scope"] == "workspace" {
@@ -380,6 +381,7 @@ impl PgWrite {
     }
     pub async fn memory_import(&mut self, owner: &str, data: &Value) -> Result<Value> {
         self.lock_workflow().await?;
+        self.check_manager(owner)?;
         let bot = required(data, "botId", 100)?;
         if !self.memory_enabled(owner, bot).await? {
             return Err(error("请先开启长期记忆"));

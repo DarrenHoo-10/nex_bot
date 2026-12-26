@@ -379,7 +379,8 @@ impl Search<'_> {
         let utf: Vec<u16> = q.encode_utf16().collect();
         let clipped = String::from_utf16_lossy(&utf[utf.len().saturating_sub(2000)..]);
         let mut vector = None;
-        if self.providers.model().is_some() {
+        let safe = validate_content("", q).is_ok();
+        if safe && self.providers.model().is_some() {
             match timeout_at(
                 start + Duration::from_secs(2),
                 self.providers.embed(std::slice::from_ref(&clipped)),
@@ -424,14 +425,20 @@ impl Search<'_> {
         .await
         .map_err(|_| CoreError::Internal)?;
         let mut scores = None;
-        if self.providers.ranked() && !out.hits.is_empty() && Instant::now() < deadline {
+        if safe && self.providers.ranked() && !out.hits.is_empty() && Instant::now() < deadline {
             self.refresh(&mut out.hits, filter).await?;
             let docs: Vec<_> = out
                 .hits
                 .iter()
-                .map(|h| limit_tokens(&h.row.text(), 512))
+                .map(|h| {
+                    if validate_content(&h.row.title, &h.row.text()).is_ok() {
+                        limit_tokens(&h.row.text(), 512)
+                    } else {
+                        String::new()
+                    }
+                })
                 .collect();
-            if !docs.is_empty() {
+            if docs.iter().any(|s| !s.is_empty()) {
                 match timeout_at(deadline, self.providers.rerank(&clipped, &docs)).await {
                     Ok(Ok(Some(v))) => {
                         scores = Some(v);
@@ -478,7 +485,11 @@ impl Search<'_> {
                 },
             )
             .await?;
-        rows.retain(|r| !r.fresh() && !r.embedding().trim().is_empty());
+        rows.retain(|r| {
+            !r.fresh()
+                && !r.embedding().trim().is_empty()
+                && validate_content(&r.title, &r.text()).is_ok()
+        });
         let pending = rows.len();
         rows.truncate(limit.min(512));
         let mut embedded = 0;
@@ -513,6 +524,7 @@ impl Search<'_> {
                     old.id == row.id
                         && old.version == row.version
                         && old.embedding() == row.embedding()
+                        && validate_content(&row.title, &row.text()).is_ok()
                 })
             }) {
                 continue;

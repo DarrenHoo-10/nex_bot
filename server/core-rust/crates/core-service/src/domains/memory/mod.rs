@@ -28,6 +28,8 @@ mod agent;
 mod background;
 mod client;
 mod search;
+#[cfg(test)]
+mod tests;
 pub use background::JOBS;
 pub use client::Providers;
 pub use search::{Results, Search};
@@ -39,7 +41,7 @@ pub struct Config {
     pub journal: PathBuf,
     pub ports: Arc<Ports>,
     pub erasers: Option<Arc<core_store::domains::memory::Erasers>>,
-    pub chat: Arc<core_store::domains::conversations::Services>,
+    pub chat: Option<Arc<core_store::domains::conversations::Services>>,
 }
 pub const ROUTES: &[Route] = &[
     Route::new("/api/memory", Timeout::Normal, || post(write)),
@@ -93,30 +95,76 @@ fn limit(v: &Value, default: i64, max: i64) -> i64 {
         .unwrap_or(default)
         .clamp(1, max)
 }
-async fn config(state: &AppState, ctx: &WorkspaceContext, path: &str) -> Result<Arc<Config>> {
-    let Some(session) = ctx.session() else {
-        return Err(CoreError::Unauthorized);
-    };
-    if !matches!(ctx.principal(),Principal::User(user) if user==OWNER) {
-        return Err(CoreError::Forbidden);
+/// Both HTTP dispatchers require this extractor before parsing any query
+/// or body. No path-specific exceptions for delegated finance sessions.
+struct MemoryAccess(WorkspaceContext, Arc<Config>);
+impl axum::extract::FromRequestParts<AppState> for MemoryAccess {
+    type Rejection = ApiError;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> std::result::Result<Self, ApiError> {
+        let ctx = parts
+            .extensions
+            .get::<WorkspaceContext>()
+            .cloned()
+            .ok_or(CoreError::Unauthorized)?;
+        let session = ctx.session().ok_or(CoreError::Unauthorized)?;
+        if !matches!(ctx.principal(),Principal::User(user) if user==OWNER) {
+            return Err(CoreError::Forbidden.into());
+        }
+        let config = state.service::<Config>()?;
+        authorize_memory(
+            config
+                .ports
+                .finance(&mut state.store()?.read(&ctx).await?, &session.id)
+                .await?,
+        )?;
+        if !config.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(CoreError::Busy.into());
+        }
+        Ok(Self(ctx, config))
     }
-    let config = state.service::<Config>()?;
-    if !config.ready.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(CoreError::Busy);
-    }
-    if (path.starts_with("items") || matches!(path, "document" | "auto-context"))
-        && config
-            .ports
-            .finance(&mut state.store()?.read(ctx).await?, &session.id)
-            .await?
-    {
+}
+fn authorize_memory(finance: bool) -> Result<()> {
+    if finance {
         return Err(CoreError::Legacy {
             status: 403,
             message: "此账号没有管理记忆的权限".into(),
             code: None,
         });
     }
-    Ok(config)
+    Ok(())
+}
+
+fn auto_context(headers: &[Value]) -> String {
+    let mut lines = vec![agent::REFERENCE.to_owned()];
+    for (prefix, label) in [("note:", "## 用户定的长期规则"), ("memory:", "## 进行中")] {
+        let mut heading = false;
+        for v in headers {
+            let key = string(v, "ref");
+            let title = string(v, "title")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !key.starts_with(prefix)
+                || key.contains(char::is_whitespace)
+                || title.is_empty()
+                || validate_content(key, &title).is_err()
+                || permission_memory(&title)
+            {
+                continue;
+            }
+            if !heading {
+                lines.push(label.to_owned());
+                heading = true;
+            }
+            lines.push(format!("- {title} [{key}]"));
+        }
+    }
+    lines.push("## 怎么查".to_owned());
+    lines.push("遇到以前可能讨论过、排查过或定过的事，先运行 nex memory recall \"<用自己的话描述>\"，再用 nex memory show <标识> 看正文。".to_owned());
+    lines.join("\n")
 }
 fn action(uri: &Uri) -> &str {
     uri.path()
@@ -126,12 +174,11 @@ fn action(uri: &Uri) -> &str {
 }
 async fn read(
     State(state): State<AppState>,
-    Required(ctx): Required<WorkspaceContext>,
+    MemoryAccess(ctx, config): MemoryAccess,
     uri: Uri,
     LegacyQuery(q): LegacyQuery<Value>,
 ) -> std::result::Result<Response, ApiError> {
     let op = action(&uri);
-    let config = config(&state, &ctx, op).await?;
     let store = state.store()?;
     let mut tx = store.read(&ctx).await?;
     let body = match op {
@@ -198,13 +245,12 @@ async fn summary(
 }
 async fn write(
     State(state): State<AppState>,
-    Required(ctx): Required<WorkspaceContext>,
+    MemoryAccess(ctx, config): MemoryAccess,
     Required(fence): Required<WriteFence>,
     uri: Uri,
     body: LegacyJson<Value>,
 ) -> std::result::Result<Response, ApiError> {
     let op = action(&uri);
-    let config = config(&state, &ctx, op).await?;
     let store = state.store()?;
     let mut data = body.value;
     if matches!(op, "auto-context" | "items/create")
@@ -250,11 +296,7 @@ async fn write(
                     .await?
                     .auto_titles(OWNER, filter(v).project)
                     .await?;
-                headers
-                    .iter()
-                    .map(|h| format!("- {} [{}]", string(h, "title"), string(h, "ref")))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                auto_context(&headers)
             };
             json!({"text":text})
         }
@@ -385,6 +427,7 @@ async fn lookup(
     if facts.is_empty() {
         return Ok(json!({"status":"no_evidence","answers":[]}));
     }
+    validate_outbound(&json!([q, facts]))?;
     let answer = config
         .ports
         .reflect(search.reader.bot, q, facts.clone())
@@ -522,7 +565,7 @@ pub async fn device_memory(
             }
             let mut tx = store.write(ctx, fence).await?;
             let response = tx
-                .memory_note_checked(OWNER, command, &v, true, config.erasers.as_deref())
+                .device_note_write(command, &v, call.approved, config.erasers.as_deref())
                 .await?;
             tx.commit().await?;
             response

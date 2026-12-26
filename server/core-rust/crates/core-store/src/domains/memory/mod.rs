@@ -88,6 +88,17 @@ impl<M: Send> PgTx<M> {
             _ => Err(CoreError::Forbidden),
         }
     }
+    fn check_manager(&self, owner: &str) -> Result<()> {
+        self.check_owner(owner)?;
+        self.check_internal()
+    }
+    fn check_internal(&self) -> Result<()> {
+        match self.context().principal() {
+            Principal::User(_) if self.context().session().is_some() => Ok(()),
+            Principal::Job(_) => Ok(()),
+            _ => Err(CoreError::Forbidden),
+        }
+    }
     pub async fn memory_bot(&mut self, owner: &str, bot: &str) -> Result<()> {
         self.check_owner(owner)?;
         let exists: bool = val!(
