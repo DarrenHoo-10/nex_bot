@@ -194,6 +194,7 @@ impl PgWrite {
         b: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<(Value, bool)> {
+        self.lock_workflow().await?;
         let value = text(b)?;
         if let Some(ranges) = b.get("pasteRanges") {
             paste_layout(value, ranges)?;
@@ -317,6 +318,7 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         expected: Option<&str>,
     ) -> Result<Option<Dispatch>> {
+        self.lock_workflow().await?;
         let (device, r) = session_key(key).ok_or(CoreError::Invalid)?;
         let wb = self.cli_board_id(key).await?;
         let board = self.cli_lock_board(&wb).await?;
@@ -480,6 +482,7 @@ impl PgWrite {
         b: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         let request = field(b, "requestId")?;
         let wb = self.cli_board_id(key).await?;
         let mut shape = json!({"key":key,"command":"compact"});
@@ -541,6 +544,7 @@ impl PgWrite {
         data: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<Value> {
+        self.lock_workflow().await?;
         if action == "queue/resume" {
             let key = field(data, "key")?;
             let session:String=sqlx::query_scalar("UPDATE app.cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND (session_key=$1 OR workbench_id=$1) AND pause_reason IS DISTINCT FROM 'switching' RETURNING session_key")

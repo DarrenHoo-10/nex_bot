@@ -608,3 +608,36 @@ async fn external_completions_are_idempotent_and_fenced_by_attempt() {
     }
     isolated(run).await
 }
+
+#[tokio::test]
+async fn uncommitted_user_input_serializes_with_supervisor_admission() {
+    isolated(|db| async move{
+        let store=db.store().await;
+        let (ctx,_)=workspace(db.wid,1);
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        let c=WorkspaceCipher::from_root(&[24;32],None).unwrap();
+        db.seed(&store,&ctx,&fence,SEED).await;
+        let socket=Uuid::new_v4();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        connect(&mut tx,socket).await;
+        plan(&mut tx,&c,1,"overloaded").await;
+        let id=latest(&mut tx).await.0;
+        tx.commit().await.unwrap();
+        let mut user=store.write(&ctx,&fence).await.unwrap();
+        let mut auto=store.write(&ctx,&fence).await.unwrap();
+        // Submit must take the workflow lock itself, even without a Hub.
+        user.cli_submit(KEY,&json!({"requestId":"human","clientMessageId":"human","text":"user first","delivery":"queue"}),&c).await.unwrap();
+        let mut pending=Box::pin(reserve(&mut auto,&c,socket,&id));
+        assert!(tokio::time::timeout(Duration::from_millis(50),&mut pending).await.is_err());
+        user.commit().await.unwrap();
+        assert!(pending.await.is_err());
+        drop(auto);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        assert_eq!(latest(&mut tx).await.1,"pending");
+        assert!(!tx.cli_eligible(KEY,1).await.unwrap());
+        let dispatch=tx.cli_claim(KEY,socket,Some("rpc"),&c).await.unwrap().unwrap();
+        assert_eq!(dispatch.args["text"],"user first");
+        tx.commit().await.unwrap();
+    }).await;
+}

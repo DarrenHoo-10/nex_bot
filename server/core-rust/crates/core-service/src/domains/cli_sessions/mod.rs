@@ -285,7 +285,11 @@ impl Hub {
     async fn write(&self, ctx: &WorkspaceContext, call: &Call) -> Result<PgWrite> {
         self.check(ctx)?;
         let fence = ctx.claim(&self.0.store, call).await?;
-        self.0.store.write(ctx, &fence).await
+        // Every CLI mutation enters the workflow queue before taking a
+        // device, workbench, operation or outbox row lock. GETs use PgRead.
+        let mut tx = self.0.store.write(ctx, &fence).await?;
+        tx.lock_workflow().await?;
+        Ok(tx)
     }
     async fn sessions(&self, ctx: &WorkspaceContext, key: Option<&str>) -> Result<Vec<Value>> {
         let mut list = self.0.store.read(ctx).await?.cli_list(key).await?;
@@ -893,9 +897,7 @@ pub const JOBS: &[jobs::Job] = &[
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                     let h = run.state.service::<Hub>()?;
-                    if h.0.teams.get().is_some() {
-                        tx.lock_workflow().await?;
-                    }
+                    tx.lock_workflow().await?;
                     let expired = tx.cli_expire().await?;
                     let more = expired.len() == 100;
                     if let Some(hooks) = h.0.teams.get() {
@@ -923,11 +925,13 @@ pub const JOBS: &[jobs::Job] = &[
                 let restart = matches!(run.phase, jobs::Phase::Recover);
                 if restart {
                     let mut recovery = run.state.store()?.write(&run.context, &run.fence).await?;
+                    recovery.lock_workflow().await?;
                     recovery.cli_end_producer(None, h.0.boot_ms).await?;
                     recovery.commit().await?;
                     let mut cursor = String::new();
                     loop {
                         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        tx.lock_workflow().await?;
                         let next = tx.cli_boot_page(&cursor, &h.0.cipher).await?;
                         tx.commit().await?;
                         let Some(after) = next else { break };
@@ -936,6 +940,7 @@ pub const JOBS: &[jobs::Job] = &[
                 }
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                    tx.lock_workflow().await?;
                     let more = tx.cli_recover(restart, &h.0.cipher).await?;
                     let more = if restart {
                         tx.cli_reap_nex_cards(h.0.boot_ms).await? || more
@@ -951,6 +956,7 @@ pub const JOBS: &[jobs::Job] = &[
                     let mut cursor = String::new();
                     loop {
                         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        tx.lock_workflow().await?;
                         let next = tx.cli_restore_launches(&cursor, &h.0.cipher).await?;
                         tx.commit().await?;
                         let Some(after) = next else { break };

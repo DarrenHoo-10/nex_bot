@@ -112,9 +112,7 @@ impl PgWrite {
         req: &Operation<'_>,
         cipher: &WorkspaceCipher,
     ) -> Result<Reservation> {
-        if req.source.starts_with("supervision:") || req.source.starts_with("triage_answer:") {
-            self.lock_workflow().await?;
-        }
+        self.lock_workflow().await?;
         if req.source.starts_with("triage_answer:") {
             // Keep the original waiter's receipt by op_id. Only definitive
             // rejections allow a new decision on the same card.
@@ -257,6 +255,7 @@ impl PgWrite {
         v: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<bool> {
+        self.lock_workflow().await?;
         let id = field(v, "opId")?;
         let row:Option<(String,String,String,Option<String>)>=sqlx::query_as("SELECT op,status,args_json,session_key FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND id=$2 FOR UPDATE")
  .bind(device).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -406,6 +405,7 @@ impl PgWrite {
     /// Only the producer which observed rejection before D04 admission may
     /// release this reservation. Timeouts after admission never call this.
     pub async fn cli_unsent(&mut self, id: &str, socket: Uuid, c: &WorkspaceCipher) -> Result<()> {
+        self.lock_workflow().await?;
         let row: Option<(String, String, Option<String>)> = sqlx::query_as(
             "UPDATE app.cli_agent_ops o
             SET status='failed',error_code='not_sent',finished_at=$3

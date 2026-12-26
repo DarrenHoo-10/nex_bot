@@ -8,6 +8,7 @@ use crate::{
 const SYNC_HEAD: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())";
 
 pub(super) async fn connect(tx: &mut PgWrite, socket: Uuid) {
+    tx.lock_workflow().await.unwrap();
     sqlx::query("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
         VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,$1)
         ON CONFLICT(wid,id) DO UPDATE SET connection=excluded.connection")
