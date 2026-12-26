@@ -104,13 +104,115 @@ fn plain(v: &Value, depth: u8) -> bool {
         _ => true,
     }
 }
+
+pub const RECEIPT_SOURCE: &str = "cli.environment";
+
+impl Command {
+    pub fn read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Secret(Secret::List | Secret::Show)
+                | Self::Todo(Todo::List | Todo::Show)
+                | Self::Memory(Memory::List | Memory::Show | Memory::Recall | Memory::Status)
+                | Self::Kb(Kb::List | Kb::Toc | Kb::Read | Kb::Search | Kb::Links)
+        )
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ApprovalError {
+    Preview(CoreError),
+    Card(CoreError),
+    Denied,
+    Timeout,
+    Cancelled,
+    Version,
+    Invalid(&'static str),
+}
+impl ApprovalError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Preview(err) => {
+                let text = err.public().message;
+                if !text.is_empty() {
+                    return text;
+                }
+                match err {
+                    CoreError::Forbidden => "没有权限执行该命令",
+                    CoreError::Conflict => "目标版本已变化，请刷新后重试",
+                    CoreError::Busy => "服务繁忙，请稍后重试",
+                    CoreError::Timeout => "命令预检超时，请重试",
+                    _ => "命令预检失败，请稍后重试",
+                }
+            }
+            Self::Card(_) => "无法发起确认卡片，请确认当前会话在线",
+            Self::Denied => "用户拒绝，未执行操作",
+            Self::Timeout => "审批超时，未执行操作",
+            Self::Cancelled => "审批已取消，未执行操作",
+            Self::Version => "目标版本已变化，请刷新后重试",
+            Self::Invalid(message) => message,
+        }
+        .into()
+    }
+}
+
+fn safe_int(n: f64) -> Option<i64> {
+    (n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0).then_some(n as i64)
+}
+fn js_integer(raw: &str) -> Option<i64> {
+    let s = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if s.is_empty() {
+        return Some(0);
+    }
+    for (prefix, base) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+        if s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+            let digits = &s[2..];
+            if digits.starts_with(['+', '-']) {
+                return None;
+            }
+            let n = i64::from_str_radix(digits, base).ok()?;
+            return (n <= 9007199254740991).then_some(n);
+        }
+    }
+    safe_int(s.parse().ok()?)
+}
+fn version(family: Family, args: &Value) -> std::result::Result<Option<i64>, ApprovalError> {
+    let supplied = args.get("expectedVersion");
+    if family == Family::Secret {
+        return supplied
+            .or_else(|| args.get("version"))
+            .map(|v| {
+                v.as_f64()
+                    .and_then(safe_int)
+                    .filter(|n| *n >= 1)
+                    .ok_or(ApprovalError::Invalid("密钥版本号无效"))
+            })
+            .transpose();
+    }
+    let Some(value) = supplied
+        .filter(|v| !v.is_null())
+        .or_else(|| args.get("version"))
+    else {
+        return Ok(None);
+    };
+    if value.is_null() || value == "" {
+        return Ok(None);
+    }
+    value
+        .as_f64()
+        .and_then(safe_int)
+        .or_else(|| js_integer(value.as_str()?))
+        .map(Some)
+        .ok_or(ApprovalError::Invalid("参数 version 必须为整数"))
+}
+
 pub struct Request<'a> {
     pub id: &'a str,
     pub request: &'a str,
     pub command: Command,
     pub key: String,
     pub args: &'a Value,
-    approved: Option<(String, i64)>,
+    approved: Option<Preview>,
 }
 impl<'a> Request<'a> {
     pub fn parse(dev: &str, v: &'a Value) -> Result<Self> {
@@ -174,7 +276,7 @@ impl<'a> Request<'a> {
             }
         }
         !(matches!(self.command, Command::Kb(Kb::Create | Kb::CreateBook))
-            && self.args["scope"] == "bot")
+            && self.args["scope"].as_str().map(str::trim) == Some("bot"))
     }
     /// Common actor recorded by Vault, Memory and Knowledge Base providers.
     pub fn actor(&self) -> String {
@@ -201,9 +303,10 @@ impl<'a> Request<'a> {
         }
     }
     pub fn approved(&self) -> Option<(&str, i64)> {
-        self.approved
-            .as_ref()
-            .map(|(id, version)| (id.as_str(), *version))
+        self.approved.as_ref().map(|p| (p.id.as_str(), p.version))
+    }
+    pub fn approved_snapshot(&self) -> Option<&str> {
+        self.approved.as_ref()?.snapshot.as_deref()
     }
     pub async fn confirm(
         &mut self,
@@ -213,44 +316,62 @@ impl<'a> Request<'a> {
         commands: &dyn Commands,
         sessions: &dyn LiveSessions,
         call: &Call,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), ApprovalError> {
         let Some(tool) = self.confirmation_tool() else {
             return Ok(());
         };
-        let preview = commands.preview(ctx, live, self, call).await?;
-        if preview.id.trim().is_empty() || preview.version < 0 {
-            return Err(CoreError::Invalid);
-        }
-        if let Some(v) = self
-            .args
-            .get("expectedVersion")
-            .filter(|x| !x.is_null())
-            .or(self.args.get("version"))
-        {
-            let supplied = v.as_i64().or_else(|| v.as_str()?.trim().parse().ok());
-            if supplied != Some(preview.version) {
-                return Err(CoreError::Conflict);
+        let check = || {
+            if call.cancel.is_cancelled() {
+                Err(ApprovalError::Cancelled)
+            } else if tokio::time::Instant::now() >= call.deadline {
+                Err(ApprovalError::Timeout)
+            } else {
+                Ok(())
             }
+        };
+        check()?;
+        let preview = commands
+            .preview(ctx, live, self, call)
+            .await
+            .map_err(ApprovalError::Preview)?;
+        check()?;
+        if preview.id.trim().is_empty() || !(0..=9007199254740991).contains(&preview.version) {
+            return Err(ApprovalError::Invalid("审批目标或版本无效"));
+        }
+        if version(self.command.family(), self.args)?.is_some_and(|n| n != preview.version) {
+            return Err(ApprovalError::Version);
         }
         let card = Confirmation {
             tool,
             receipt,
+            digest: self.receipt().1,
             command: self.command,
             preview: &preview,
         };
-        let deadline = call
-            .deadline
-            .min(tokio::time::Instant::now() + std::time::Duration::from_secs(540));
-        let approved = tokio::select! {
-            biased;
-            ()=call.cancel.cancelled()=>return Err(CoreError::Busy),
-            result=tokio::time::timeout_at(deadline,sessions.confirm(ctx,live,card,call))=>
-                result.map_err(|_|CoreError::Timeout)??,
+        let child = Call {
+            deadline: call
+                .deadline
+                .min(tokio::time::Instant::now() + std::time::Duration::from_secs(540)),
+            cancel: call.cancel.child_token(),
         };
-        if !approved {
-            return Err(CoreError::Forbidden);
+        // D25 owns the timeout and closes the durable card before returning.
+        // Dropping its future here would strand a pending approval.
+        let decision = sessions.confirm(ctx, live, card, &child).await;
+        if matches!(decision, Ok(false)) {
+            return Err(ApprovalError::Denied);
         }
-        self.approved = Some((preview.id, preview.version));
+        if child.cancel.is_cancelled() {
+            return Err(ApprovalError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= child.deadline {
+            return Err(ApprovalError::Timeout);
+        }
+        decision.map_err(|e| match e {
+            CoreError::Timeout => ApprovalError::Timeout,
+            CoreError::Busy => ApprovalError::Cancelled,
+            other => ApprovalError::Card(other),
+        })?;
+        self.approved = Some(preview);
         Ok(())
     }
 
@@ -299,7 +420,7 @@ impl<'a> Request<'a> {
     pub fn response(&self, r: &Reply) -> Result<Value> {
         let mut out =
             json!({"type":self.command.family().result(),"callId":self.id,"ok":r.error.is_none()});
-        if let Some(error) = r.error {
+        if let Some(error) = &r.error {
             out["error"] = json!(error)
         }
         if let Some(t) = &r.text {
@@ -358,12 +479,14 @@ impl Live {
 pub struct Reply {
     pub text: Option<String>,
     pub data: Option<Value>,
-    pub error: Option<&'static str>,
+    pub error: Option<String>,
     pub undelivered: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 /// Resource owners resolve the requested id or slug and construct only
 /// the public preview. Secret values must not enter the permission card.
 pub struct Preview {
+    /// Opaque resource-kind and page-set identity, never shown on a card.
+    pub snapshot: Option<String>,
     pub id: String,
     pub version: i64,
     pub summary: String,
@@ -373,6 +496,7 @@ pub struct Confirmation<'a> {
     pub tool: &'static str,
     pub command: Command,
     pub receipt: &'a str,
+    pub digest: RequestHash,
     pub preview: &'a Preview,
 }
 /// D25 confirms the current generation and a successful managed start/continue.
@@ -381,7 +505,11 @@ pub struct Confirmation<'a> {
 pub trait LiveSessions: Send + Sync {
     /// D25 issues a ten-minute core permission card bound to the original
     /// workspace, socket, session generation, command, receipt, id and version.
-    /// Drop or cancel the waiter on disconnect, cancellation or timeout.
+    /// Close the card before returning on deadline, disconnection or cancellation.
+    /// Persist an explicit refusal via cli_record_denial(card.receipt, card.digest)
+    /// in the card decision transaction. Only human denial returns Ok(false).
+    /// Busy indicates cancellation,
+    /// Timeout indicates the supplied deadline elapsed. Never infer approval.
     fn confirm<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
@@ -413,8 +541,10 @@ pub trait Commands: Send + Sync {
         req: &'a Request<'_>,
         call: &'a Call,
     ) -> Pending<'a, Preview>;
-    /// Compare req.approved() to the effective resource id and locked
-    /// version in the write transaction before applying a confirmed change.
+    /// For writes call tx.cli_accept_command(req, receipt) inside the same
+    /// transaction as the mutation and domain result. On Some(id), do not
+    /// mutate again. Compare approved() and approved_snapshot() to the
+    /// locked target. Pure reads never claim a write fence or a receipt.
     fn execute<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
@@ -431,4 +561,38 @@ pub trait Commands: Send + Sync {
         receipt: &'a str,
         call: &'a Call,
     ) -> Pending<'a, Reply>;
+}
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    #[test]
+    fn legacy_samples() {
+        let rows: Value = serde_json::from_str(include_str!(
+            "../../../../../fixtures/D24/nex-versions.json"
+        ))
+        .unwrap();
+        for row in rows.as_array().unwrap() {
+            for (f, k) in [
+                (Family::Secret, "secret"),
+                (Family::Memory, "memory"),
+                (Family::Kb, "memory"),
+            ] {
+                for name in ["expectedVersion", "version"] {
+                    let mut args = json!({});
+                    if let Some(v) = row.get("value") {
+                        args[name] = v.clone()
+                    }
+                    let value = version(f, &args)
+                        .map(|n| json!(n))
+                        .unwrap_or_else(|_| json!("invalid"));
+                    assert_eq!(value, row[k], "{name}: {row}");
+                }
+            }
+        }
+        assert_eq!(
+            version(Family::Kb, &json!({"expectedVersion":null,"version":3.0})),
+            Ok(Some(3))
+        );
+        assert!(version(Family::Secret, &json!({"expectedVersion":null,"version":3})).is_err());
+    }
 }

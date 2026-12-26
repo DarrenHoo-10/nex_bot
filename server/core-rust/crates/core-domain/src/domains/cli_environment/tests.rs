@@ -88,12 +88,43 @@ fn choices() -> Vec<Value> {
 fn switch_keeps_previous_account_and_refuses_unrelated_device() {
     let v = json!({"accountId":"new"});
     let mut rows = choices();
-    assert!(sessions::plan("a:pi:s", &v, board(), &rows[..2]).is_err());
-    let plan = sessions::plan("a:pi:s", &v, board(), &rows).unwrap();
+    assert!(sessions::plan(Uuid::from_u128(1), "a:pi:s", &v, board(), &rows[..2]).is_err());
+    let plan = sessions::plan(Uuid::from_u128(1), "a:pi:s", &v, board(), &rows).unwrap();
+    assert_eq!(plan.socket, Uuid::from_u128(1));
+    let request = sessions::SwitchRequest {
+        key: "a:pi:s",
+        actor: "owner",
+        socket: Uuid::from_u128(1),
+        args: &v,
+    };
+    let mut link = sessions::Link {
+        socket: Uuid::from_u128(2),
+        features: vec!["accounts".into()],
+        syncing: false,
+    };
+    assert!(request.plan(&link, board(), &rows).is_err());
+    link.socket = request.socket;
+    assert_eq!(
+        request.plan(&link, board(), &rows).unwrap().socket,
+        request.socket
+    );
+    assert!(
+        request
+            .plan(
+                &link,
+                Snapshot {
+                    external: true,
+                    ..board()
+                },
+                &rows
+            )
+            .is_err()
+    );
     assert_eq!(plan.change, Change::Handoff);
     assert_eq!(plan.previous.unwrap()["id"], "old");
     assert!(
         sessions::plan(
+            Uuid::from_u128(1),
             "a:pi:s",
             &v,
             Snapshot {
@@ -106,6 +137,7 @@ fn switch_keeps_previous_account_and_refuses_unrelated_device() {
     );
     assert!(
         sessions::plan(
+            Uuid::from_u128(1),
             "a:pi:s",
             &v,
             Snapshot {
@@ -118,10 +150,12 @@ fn switch_keeps_previous_account_and_refuses_unrelated_device() {
     );
     rows[2]["continuationKey"] = json!("dir");
     assert_eq!(
-        sessions::plan("a:pi:s", &v, board(), &rows).unwrap().change,
+        sessions::plan(Uuid::from_u128(1), "a:pi:s", &v, board(), &rows)
+            .unwrap()
+            .change,
         Change::Native
     );
-    assert!(sessions::plan("b:pi:s", &v, board(), &rows).is_err());
+    assert!(sessions::plan(Uuid::from_u128(1), "b:pi:s", &v, board(), &rows).is_err());
 }
 #[test]
 fn abandon_requires_exact_unknown_start_and_never_fails_compact_or_unrelated_deliveries() {
@@ -137,9 +171,9 @@ fn abandon_requires_exact_unknown_start_and_never_fails_compact_or_unrelated_del
     let v = json!({"accountId":"new","forceStop":true,"expectedStartOpId":"op"});
     let mut wrong = v.clone();
     wrong["expectedStartOpId"] = json!("old");
-    assert!(sessions::plan("a:pi:s", &wrong, s(), &choices()).is_err());
-    assert!(sessions::plan("a:pi:s", &v, board(), &choices()).is_err());
-    let p = sessions::plan("a:pi:s", &v, s(), &choices()).unwrap();
+    assert!(sessions::plan(Uuid::from_u128(1), "a:pi:s", &wrong, s(), &choices()).is_err());
+    assert!(sessions::plan(Uuid::from_u128(1), "a:pi:s", &v, board(), &choices()).is_err());
+    let p = sessions::plan(Uuid::from_u128(1), "a:pi:s", &v, s(), &choices()).unwrap();
     let entry = |id, seq, status, delivery| {
         p.fail_entry(&sessions::QueueEntry {
             id,
@@ -236,6 +270,22 @@ fn terminal_never_restarts_an_unknown_or_unrelated_start() {
         features: vec!["permissions".into()],
         syncing: false,
     };
+    for opts in [json!({"model":"test"}), json!({"effort":"low"})] {
+        assert!(
+            terminal_plan(
+                "a:codex:src",
+                pending(StartState::Ready {
+                    key: "a:codex:src".into(),
+                    stopped: false,
+                    managed: true,
+                    permissions: None
+                }),
+                opts,
+                &link
+            )
+            .is_err()
+        );
+    }
     let plan = |state| terminal_plan("a:codex:src", pending(state), json!({}), &link);
     assert!(plan(StartState::Unknown).is_err());
     assert!(

@@ -285,31 +285,14 @@ impl Request<'_> {
             return Err(invalid());
         }
         if route == "sessions/materialize-handoff" {
-            let opts = sessions::launch(e, v)?;
-            let Some(view) = sessions
-                .terminal(&mut store.read(self.ctx).await?, key)
-                .await?
-            else {
-                return Ok(json!({"key":key}));
+            let request = sessions::TerminalRequest {
+                key,
+                actor: self.actor,
+                socket: self.link(dev).map(|l| l.socket),
+                options: sessions::launch(e, v)?,
             };
-            if matches!(e, "pi" | "agy" | "zcode") {
-                return Err(cli(Code::Conflict, "该引擎不支持远程终端"));
-            }
-            let (device, engine, _) = parse_key(&view.current)?;
-            if device != dev || engine != e {
-                return Err(CoreError::Forbidden);
-            }
-            let Some(pending) = view.pending else {
-                let mut response = json!({"key":view.current});
-                if let Some(p) = view.permissions {
-                    response["permissions"] = json!(p)
-                }
-                return Ok(response);
-            };
-            let link = self.link(dev).ok_or_else(|| cli(Code::DeviceOffline, ""))?;
-            let plan = sessions::terminal_plan(key, pending, opts, &link)?;
             let reply = sessions
-                .materialize(self.ctx, key, plan, self.call)
+                .materialize(self.ctx, request, self.call)
                 .await
                 .map_err(|e| match e {
                     CoreError::UnknownEffect
@@ -323,37 +306,19 @@ impl Request<'_> {
             check(dev == d && engine == e)?;
             return Ok(fields(&reply, &["key", "permissions", "applied"]));
         }
-        let target = accounts::id(&v["accountId"])?;
+        accounts::id(&v["accountId"])?;
         let link = self.link(dev).ok_or_else(|| cli(Code::DeviceOffline, ""))?;
         link.ready()?;
-        if !link.has("accounts") {
-            return Err(cli(Code::Invalid, "电脑端版本过旧，升级后可用"));
-        }
-        let mut tx = store.write(self.ctx, self.write_fence()?).await?;
-        tx.lock_workflow().await?;
-        tx.cli_environment_link(dev, link.socket).await?;
-        let s = sessions.snapshot(&mut tx, key).await?;
-        let plan = sessions::plan(key, v, s, &tx.cli_accounts(dev).await?)?;
-        self.svc
-            .audit
-            .record(
-                &mut tx,
-                "cli.switch_account",
-                "cli_session",
-                key,
-                json!({"sessionId":self.actor,"accountId":target,"forceStop":plan.force}),
-            )
-            .await?;
-        tx.commit().await?;
-        if !self
-            .link(dev)
-            .is_some_and(|l| l.socket == link.socket && !l.syncing)
-        {
-            return Err(cli(Code::DeviceOffline, ""));
-        }
-        let mode = plan.mode();
-        let session = sessions.apply(self.ctx, plan, self.call).await?;
-        Ok(json!({"mode":mode,"session":session}))
+        let request = sessions::SwitchRequest {
+            key,
+            actor: self.actor,
+            socket: link.socket,
+            args: v,
+        };
+        sessions
+            .apply(self.ctx, request, self.call)
+            .await
+            .map(sessions::Switched::response)
     }
 }
 

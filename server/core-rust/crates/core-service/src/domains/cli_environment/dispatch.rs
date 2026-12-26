@@ -259,6 +259,7 @@ impl Request<'_> {
                 self.call,
             )
             .await;
+            self.call.check()?;
         }
         let link = self.link(dev);
         let store = self.state.store()?;

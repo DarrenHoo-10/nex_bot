@@ -5,7 +5,7 @@ use core_domain::{
     domains::{
         cli_environment::{
             calls::{self, Commands, Family, Live, LiveSessions, Reply},
-            sessions::{Branch, Link, Parent, Snapshot, Switch},
+            sessions::{Branch, Link, Parent},
         },
         sync_push::now_ms,
     },
@@ -28,6 +28,11 @@ struct Fake {
     exec: AtomicUsize,
     replay: AtomicUsize,
     generation: AtomicUsize,
+    cards: AtomicUsize,
+    previews: AtomicUsize,
+    store: core_store::postgres::PgStore,
+    waiting: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 impl GrantVerifier for Fake {
     async fn verify(&self, r: Verification<'_>, _: &Call) -> Result<Grant> {
@@ -171,33 +176,21 @@ impl Sessions<PgRead, PgWrite> for Fake {
     ) -> Pending<'a, Value> {
         Box::pin(async move { Ok(json!({"id":"child","parentId":p.id,"version":1})) })
     }
-    fn snapshot<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Snapshot> {
-        Box::pin(async { Err(CoreError::NotFound) })
-    }
-    fn apply<'a>(&'a self, _: &'a WorkspaceContext, _: Switch, _: &'a Call) -> Pending<'a, Value> {
-        Box::pin(async { Err(CoreError::NotFound) })
-    }
-    fn terminal<'a>(
+    fn apply<'a>(
         &'a self,
-        _: &'a mut PgRead,
-        key: &'a str,
-    ) -> Pending<'a, Option<sessions::Terminal>> {
-        Box::pin(async move {
-            Ok(Some(sessions::Terminal {
-                current: key.into(),
-                permissions: None,
-                pending: None,
-            }))
-        })
+        _: &'a WorkspaceContext,
+        _: sessions::SwitchRequest<'a>,
+        _: &'a Call,
+    ) -> Pending<'a, sessions::Switched> {
+        Box::pin(async { Err(CoreError::NotFound) })
     }
     fn materialize<'a>(
         &'a self,
         _: &'a WorkspaceContext,
-        key: &'a str,
-        _: sessions::TerminalPlan,
+        request: sessions::TerminalRequest<'a>,
         _: &'a Call,
     ) -> Pending<'a, Value> {
-        Box::pin(async move { Ok(json!({"key":key})) })
+        Box::pin(async move { Ok(json!({"key":request.key})) })
     }
 }
 impl stats::Identity for Fake {
@@ -226,12 +219,31 @@ impl LiveSessions for Fake {
         ctx: &'a WorkspaceContext,
         live: &'a Live,
         card: calls::Confirmation<'a>,
-        _: &'a Call,
+        call: &'a Call,
     ) -> Pending<'a, bool> {
         Box::pin(async move {
             assert_eq!(ctx.wid(), self.wid);
             assert_eq!(live.socket, self.socket);
+            self.cards.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                call.deadline <= tokio::time::Instant::now() + std::time::Duration::from_secs(540)
+            );
+            if card.tool == "nexbot:kb:confirm" {
+                assert_eq!(card.preview.snapshot.as_deref(), Some("book-revision"));
+                return Ok(true);
+            }
             assert_eq!(card.tool, "nexbot:memory:confirm");
+            match card.preview.id.as_str() {
+                "wait" => {
+                    self.waiting.notify_one();
+                    self.release.notified().await;
+                    return Ok(true);
+                }
+                "timeout" => return Err(CoreError::Timeout),
+                "cancel" => return Err(CoreError::Busy),
+                "card" => return Err(CoreError::Internal),
+                _ => {}
+            }
             assert_eq!(card.preview.version, 3);
             assert!(!card.receipt.is_empty());
             if card.preview.id == "stale" {
@@ -283,7 +295,16 @@ impl Commands for Fake {
         _: &'a Call,
     ) -> Pending<'a, calls::Preview> {
         Box::pin(async move {
+            self.previews.fetch_add(1, Ordering::SeqCst);
+            if req.args["id"] == "protected" {
+                return Err(CoreError::Legacy {
+                    status: 403,
+                    message: "此条记忆受保护".into(),
+                    code: None,
+                });
+            }
             Ok(calls::Preview {
+                snapshot: (req.command.family() == Family::Kb).then(|| "book-revision".into()),
                 id: text(&req.args["id"], 100)?.into(),
                 version: 3,
                 summary: "note".into(),
@@ -293,17 +314,33 @@ impl Commands for Fake {
     }
     fn execute<'a>(
         &'a self,
-        _: &'a WorkspaceContext,
+        ctx: &'a WorkspaceContext,
         live: &'a Live,
         req: &'a calls::Request<'_>,
         id: &'a str,
-        _: &'a Call,
+        call: &'a Call,
     ) -> Pending<'a, Reply> {
         Box::pin(async move {
             assert_eq!(live.key, "a:pi:s");
-            if req.confirmation_tool().is_some() {
-                assert_eq!(req.approved(), Some(("visible", 3)))
+            if req.command.read_only() {
+                self.exec.fetch_add(1, Ordering::SeqCst);
+                return Ok(response("read"));
             }
+            if req.confirmation_tool().is_some() {
+                assert_eq!(req.approved(), Some((req.args["id"].as_str().unwrap(), 3)));
+                if req.command.family() == Family::Kb {
+                    assert_eq!(req.approved_snapshot(), Some("book-revision"))
+                }
+            }
+            let fence = ctx.claim(&self.store, call).await?;
+            let mut tx = self.store.write(ctx, &fence).await?;
+            if let Some(old) = tx.cli_accept_command(req, id).await? {
+                return Ok(response(&old));
+            }
+            if req.args["fail"] == true {
+                return Err(CoreError::Conflict);
+            }
+            tx.commit().await?;
             self.exec.fetch_add(1, Ordering::SeqCst);
             Ok(response(id))
         })
@@ -350,8 +387,14 @@ async fn workspace_routes_and_nex_receipts() {
             exec: AtomicUsize::default(),
             replay: AtomicUsize::default(),
             generation: AtomicUsize::new(1),
+            store: store.clone(),
+            cards: Default::default(),
+            previews: Default::default(),
+            waiting: Default::default(),
+            release: Default::default(),
         });
-        let c = call();
+        let mut c = call();
+        c.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1000);
         let ctx = fake
             .context(RouteId("/dcp/v1/connect"), "GET", true, &c)
             .await
@@ -389,7 +432,7 @@ async fn workspace_routes_and_nex_receipts() {
         let input = |device| dcp::Incoming {
             state: &state,
             ctx: &ctx,
-            fence: &fence,
+            fence: Some(&fence),
             call: &c,
             device,
             socket: fake.socket,
@@ -431,13 +474,21 @@ async fn workspace_routes_and_nex_receipts() {
         assert!(request(&app, "auth/flow?deviceId=a&flowId=f", None).await.1["flow"].is_null());
         assert_eq!(request(&app, "auth/start", Some(start)).await.0, 409);
         let mut v = json!({"type":"cli.memory.call","ref":"pi:s","callId":"c","command":"recall","requestId":"r","args":{"query":"topic"}});
-        let first = dcp::receive(input("a"), &v).await.unwrap();
+        let first = dcp::receive(
+            dcp::Incoming {
+                fence: None,
+                ..input("a")
+            },
+            &v,
+        )
+        .await
+        .unwrap();
         v["callId"] = json!("c2");
         let second = dcp::receive(input("a"), &v).await.unwrap();
         assert_eq!(first["text"], second["text"]);
         assert_eq!(second["callId"], "c2");
         v["args"]["query"] = json!("changed");
-        assert_eq!(dcp::receive(input("a"), &v).await.unwrap()["ok"], false);
+        assert_eq!(dcp::receive(input("a"), &v).await.unwrap()["ok"], true);
         v["ref"] = json!("pi:closed");
         assert_eq!(dcp::receive(input("a"), &v).await.unwrap()["ok"], false);
         v["ref"] = json!("pi:shared");
@@ -456,8 +507,8 @@ async fn workspace_routes_and_nex_receipts() {
         let denied = dcp::receive(input("a"), &v).await.unwrap();
         assert_eq!(denied["type"], "cli.kb.result");
         assert_eq!(denied["ok"], false);
-        assert_eq!(fake.exec.load(Ordering::SeqCst), 1);
-        assert_eq!(fake.replay.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.exec.load(Ordering::SeqCst), 3);
+        assert_eq!(fake.replay.load(Ordering::SeqCst), 0);
         for (name, version, ok) in [
             ("visible", 2, false),
             ("denied", 3, false),
@@ -468,7 +519,135 @@ async fn workspace_routes_and_nex_receipts() {
                 "callId":format!("{name}-{version}"),"args":{"id":name,"expectedVersion":version}});
             assert_eq!(dcp::receive(input("a"), &frame).await.unwrap()["ok"], ok);
         }
-        assert_eq!(fake.exec.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.exec.load(Ordering::SeqCst), 4);
+        let command = |name: &str, id: &str| json!({"type":"cli.memory.call","command":"forget","ref":"pi:s","callId":id,"requestId":id,"args":{"id":name,"expectedVersion":3}});
+        let cards = || fake.cards.load(Ordering::SeqCst);
+        let count = cards();
+        let reviews = fake.previews.load(Ordering::SeqCst);
+        let refused = command("denied", "denied-3");
+        let no = dcp::receive(input("a"), &refused).await.unwrap();
+        assert_eq!(no["error"], "用户拒绝，未执行操作");
+        assert_eq!(cards(), count);
+        assert_eq!(fake.previews.load(Ordering::SeqCst), reviews);
+        let approved = command("visible", "visible-3");
+        assert_eq!(
+            dcp::receive(input("a"), &approved).await.unwrap()["ok"],
+            true
+        );
+        assert_eq!(fake.replay.load(Ordering::SeqCst), 1);
+        let different = command("other", "visible-3");
+        assert_eq!(
+            dcp::receive(input("a"), &different).await.unwrap()["error"],
+            "请求编号已用于不同内容"
+        );
+        let mut conflict = command("visible", "visible-2");
+        conflict["args"]["expectedVersion"] = json!(2);
+        for _ in 0..2 {
+            assert_eq!(
+                dcp::receive(input("a"), &conflict).await.unwrap()["error"],
+                "目标版本已变化，请刷新后重试"
+            );
+        }
+        assert_eq!(cards(), count);
+        for (name, msg) in [
+            ("protected", "此条记忆受保护"),
+            ("timeout", "审批超时，未执行操作"),
+            ("cancel", "审批已取消，未执行操作"),
+            ("card", "无法发起确认卡片，请确认当前会话在线"),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(
+                    dcp::receive(input("a"), &command(name, name))
+                        .await
+                        .unwrap()["error"],
+                    msg
+                )
+            }
+        }
+        let mut book = command("book", "book");
+        book["type"] = json!("cli.kb.call");
+        book["command"] = json!("delete");
+        assert_eq!(dcp::receive(input("a"), &book).await.unwrap()["ok"], true);
+        let mut failed = command("visible", "rollback");
+        failed["args"]["fail"] = json!(true);
+        let count = cards();
+        for _ in 0..2 {
+            assert_eq!(
+                dcp::receive(input("a"), &failed).await.unwrap()["error"],
+                "目标版本已变化，请刷新后重试"
+            );
+        }
+        assert_eq!(cards(), count + 2);
+        let wait = command("wait", "concurrent");
+        let mut retry = wait.clone();
+        retry["callId"] = json!("also");
+        let count = cards();
+        let before = fake.exec.load(Ordering::SeqCst);
+        let first = dcp::receive(input("a"), &wait);
+        let concurrent = async {
+            fake.waiting.notified().await;
+            let mut second = Box::pin(dcp::receive(input("a"), &retry));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(25), &mut second)
+                    .await
+                    .is_err()
+            );
+            let mismatch = command("other", "concurrent");
+            assert_eq!(
+                dcp::receive(input("a"), &mismatch).await.unwrap()["error"],
+                "请求编号已用于不同内容"
+            );
+            fake.release.notify_one();
+            second.await.unwrap()
+        };
+        let (first, second) = tokio::join!(first, concurrent);
+        assert_eq!(first.unwrap()["text"], second["text"]);
+        assert_eq!(second["callId"], "also");
+        assert_eq!(cards(), count + 1);
+        assert_eq!(fake.exec.load(Ordering::SeqCst), before + 1);
+
+        // Drop the pending task and rebuild the router over the same DB.
+        let restart = command("wait", "restart");
+        let count = cards();
+        tokio::select! {
+            _=fake.waiting.notified()=>{},
+            _=dcp::receive(input("a"),&restart)=>panic!("approval returned before decision"),
+        }
+        let fresh = state.clone().with_service(dcp::Router::new(
+            fake.clone(),
+            HashMap::from([(Family::Memory, fake.clone() as Arc<dyn Commands>)]),
+        ));
+        fake.release.notify_one();
+        let resumed = dcp::receive(
+            dcp::Incoming {
+                state: &fresh,
+                ..input("a")
+            },
+            &restart,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed["ok"], true);
+        assert_eq!(cards(), count + 2);
+        let again = dcp::receive(
+            dcp::Incoming {
+                state: &fresh,
+                ..input("a")
+            },
+            &refused,
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, no);
+        assert_eq!(cards(), count + 2);
+        let pair = command("visible", "simultaneous");
+        let count = cards();
+        let (a, b) = tokio::join!(
+            dcp::receive(input("a"), &pair),
+            dcp::receive(input("a"), &pair)
+        );
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert_eq!(cards(), count + 1);
     }
     isolated(scenario).await
 }

@@ -105,6 +105,22 @@ async fn scenario(db: Database) {
         "owner",
         Uuid::from_u128(1)
     );
+    sqlx::query("SET LOCAL plan_cache_mode=force_generic_plan")
+        .execute(tx.connection())
+        .await
+        .unwrap();
+    plan!(
+        "cancel_offline",
+        journal::CANCEL_FLOW,
+        "d1",
+        "201",
+        "owner",
+        None::<Uuid>
+    );
+    sqlx::query("SET LOCAL plan_cache_mode=auto")
+        .execute(tx.connection())
+        .await
+        .unwrap();
     plan!("supersede", journal::SUPERSEDE, "d1", "id0", "new");
     plan!("due", journal::DUE, 10000_i64);
     plan!("prune", journal::PRUNE, 9000_i64);

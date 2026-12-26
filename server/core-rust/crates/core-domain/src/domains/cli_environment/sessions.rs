@@ -182,6 +182,7 @@ pub enum Change {
     Handoff,
 }
 pub struct Switch {
+    pub socket: Uuid,
     pub current: String,
     pub version: i64,
     pub target: Value,
@@ -213,17 +214,13 @@ impl Switch {
             }
     }
     pub fn mode(&self) -> &'static str {
-        match self.change {
-            Change::Noop | Change::Cancel => "noop",
-            Change::Bind | Change::Native => "native",
-            Change::Handoff => "handoff",
-        }
+        self.change.mode()
     }
     pub fn needs_barrier(&self) -> bool {
         !matches!(self.change, Change::Noop | Change::Bind)
     }
 }
-pub fn plan(key: &str, v: &Value, s: Snapshot, accounts: &[Value]) -> Result<Switch> {
+pub fn plan(socket: Uuid, key: &str, v: &Value, s: Snapshot, accounts: &[Value]) -> Result<Switch> {
     let (dev, e, _) = parse_key(key)?;
     let validate = |k: &str| parse_key(k).is_ok_and(|(d, eng, _)| d == dev && eng == e);
     if !validate(&s.key)
@@ -258,6 +255,7 @@ pub fn plan(key: &str, v: &Value, s: Snapshot, accounts: &[Value]) -> Result<Swi
         None => scoped.find(|a| a["builtIn"] == true),
     };
     let mut plan = Switch {
+        socket,
         current: s.key,
         version: s.version,
         previous: base.cloned(),
@@ -406,6 +404,9 @@ pub fn terminal_plan(
         }
     }
     let dirty = edited || pending.dirty;
+    if !link.has("launchOptions") && (opts.get("model").is_some() || opts.get("effort").is_some()) {
+        return Err(cli(Code::Invalid, "电脑端版本过旧，升级后可用"));
+    }
     if !dirty && !link.has("launchOptions") {
         launch = fields(&launch, &["permissions"])
     }
@@ -490,22 +491,96 @@ pub trait Sessions<R, W>: Send + Sync {
         request: Branch<'a>,
         fingerprint: String,
     ) -> Pending<'a, Value>;
-    fn snapshot<'a>(&'a self, tx: &'a mut W, key: &'a str) -> Pending<'a, Snapshot>;
-    /// Return just the confirmed workbench view. D24 supplies the wire mode.
+    /// D25 owns the workbench lock. Read the session, queue, account rows and
+    /// socket there, call request.plan, and atomically persist the transition
+    /// and cli.switch_account audit. Keep the barrier through device work.
     fn apply<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
-        plan: Switch,
+        request: SwitchRequest<'a>,
         call: &'a Call,
-    ) -> Pending<'a, Value>;
-    fn terminal<'a>(&'a self, tx: &'a mut R, key: &'a str) -> Pending<'a, Option<Terminal>>;
-    /// Compare generation/version, bind the start id before dispatch and
-    /// return only executor-confirmed permissions. Do not touch the queue.
+    ) -> Pending<'a, Switched>;
+    /// Resolve the current key and pending launch under the same workbench
+    /// lock as the queue pump. Bind the start id before any device operation.
     fn materialize<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
-        key: &'a str,
-        launch: TerminalPlan,
+        request: TerminalRequest<'a>,
         call: &'a Call,
     ) -> Pending<'a, Value>;
+}
+
+pub struct SwitchRequest<'a> {
+    pub key: &'a str,
+    pub actor: &'a str,
+    pub socket: Uuid,
+    pub args: &'a Value,
+}
+impl SwitchRequest<'_> {
+    pub fn plan(&self, link: &Link, state: Snapshot, accounts: &[Value]) -> Result<Switch> {
+        if self.socket != link.socket {
+            return Err(cli(Code::DeviceOffline, ""));
+        }
+        link.ready()?;
+        if !link.has("accounts") {
+            return Err(cli(Code::Invalid, "电脑端版本过旧，升级后可用"));
+        }
+        plan(self.socket, self.key, self.args, state, accounts)
+    }
+}
+pub struct Switched {
+    pub change: Change,
+    pub session: Value,
+}
+impl Switched {
+    pub fn response(self) -> Value {
+        json!({"mode":self.change.mode(),"session":self.session})
+    }
+}
+
+pub struct TerminalRequest<'a> {
+    pub key: &'a str,
+    pub actor: &'a str,
+    pub socket: Option<Uuid>,
+    pub options: Value,
+}
+pub enum Materialization {
+    Current(Value),
+    Launch(TerminalPlan),
+}
+impl TerminalRequest<'_> {
+    pub fn plan(&self, view: Option<Terminal>, current: Option<&Link>) -> Result<Materialization> {
+        let Some(view) = view else {
+            return Ok(Materialization::Current(json!({"key":self.key})));
+        };
+        let (dev, e, _) = parse_key(self.key)?;
+        if matches!(e, "pi" | "agy" | "zcode") {
+            return Err(cli(Code::Conflict, "该引擎不支持远程终端"));
+        }
+        let (device, engine, _) = parse_key(&view.current)?;
+        if dev != device || e != engine {
+            return Err(CoreError::Forbidden);
+        }
+        let Some(pending) = view.pending else {
+            let mut response = json!({"key":view.current});
+            if let Some(p) = view.permissions {
+                response["permissions"] = json!(p)
+            }
+            return Ok(Materialization::Current(response));
+        };
+        let link = current
+            .filter(|l| Some(l.socket) == self.socket)
+            .ok_or_else(|| cli(Code::DeviceOffline, ""))?;
+        terminal_plan(self.key, pending, self.options.clone(), link).map(Materialization::Launch)
+    }
+}
+
+impl Change {
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Self::Noop | Self::Cancel => "noop",
+            Self::Bind | Self::Native => "native",
+            Self::Handoff => "handoff",
+        }
+    }
 }
