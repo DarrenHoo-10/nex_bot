@@ -1,1 +1,1 @@
-pub const JOBS: &[crate::http::jobs::Job] = &[];
+pub use crate::domains::jobs::JOBS;
