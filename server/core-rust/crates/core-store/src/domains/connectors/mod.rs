@@ -25,6 +25,7 @@ mod monitors;
 pub use monitors::HookAnswer;
 mod oauth;
 mod work;
+pub use work::ConnectorResult;
 type Port = dyn Runtime<PgWrite, PgRead>;
 pub struct Services<'a> {
     pub port: &'a Port,

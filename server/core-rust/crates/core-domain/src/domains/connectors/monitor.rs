@@ -126,9 +126,9 @@ pub fn failed(s: &str) -> bool {
         "failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure" | "stale"
     )
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Event {
-    pub kind: &'static str,
+    pub kind: String,
     pub fingerprint: String,
     pub body: String,
     pub shared: Option<String>,
@@ -136,7 +136,7 @@ pub struct Event {
 impl Event {
     pub fn new(kind: &'static str, repo: &str, id: &str, body: String) -> Self {
         Self {
-            kind,
+            kind: kind.to_owned(),
             fingerprint: sha(&format!("{kind}|{repo}|{id}")),
             body,
             shared: None,
@@ -149,7 +149,7 @@ impl Event {
         self
     }
     pub fn label(&self) -> &str {
-        match self.kind {
+        match self.kind.as_str() {
             "pr_opened" => "新 PR",
             "review_requested" => "请求评审",
             "mention" => "提及",
@@ -308,7 +308,7 @@ pub fn webhook(
         _ => return Err("event not mapped"),
     })
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Scan {
     pub state: Value,
     pub events: Vec<Event>,

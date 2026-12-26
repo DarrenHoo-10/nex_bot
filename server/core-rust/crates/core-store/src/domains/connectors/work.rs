@@ -1,4 +1,27 @@
 use super::*;
+use crate::{
+    events::RequestHash,
+    postgres::registration::{Registration, sealed},
+};
+/// Only the database session checks and audit hooks are used for settlement.
+/// Transport calls and monitor task admission are outside the retry scope.
+pub struct ConnectorResult<'a> {
+    pub svc: &'a Services<'a>,
+    pub attempt: &'a Attempt,
+    pub reply: &'a Completion,
+}
+impl sealed::Sealed for ConnectorResult<'_> {}
+impl Registration for ConnectorResult<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        if matches!(self.reply, Completion::Busy) {
+            return Err(CoreError::Invalid);
+        }
+        tx.settle_connector(self.svc, self.attempt, self.reply.clone())
+            .await
+    }
+}
+
 pub(super) struct Intent<'a> {
     pub op: &'static str,
     pub provider: &'a str,
@@ -199,7 +222,12 @@ impl<M: Send> PgTx<M>
 where
     Port: SessionCheck<PgTx<M>>,
 {
-    async fn valid_work(&mut self, svc: &Services<'_>, r: &Value, now: i64) -> Result<bool> {
+    pub(super) async fn valid_work(
+        &mut self,
+        svc: &Services<'_>,
+        r: &Value,
+        now: i64,
+    ) -> Result<bool> {
         let wid = self.context().wid();
         let target = get(r, "target")?;
         let op = get(r, "operation")?;
@@ -319,18 +347,33 @@ impl PgWrite {
         self.notify_on_commit("connector.result");
         Ok(())
     }
-    pub async fn settle_connector(
+    /// The transport has not run. Requeue through the normal outbox budget.
+    pub async fn defer_unsent_connector(&mut self, svc: &Services<'_>, a: &Attempt) -> Result<()> {
+        self.settle_connector(svc, a, Completion::Busy).await
+    }
+    pub(super) async fn settle_connector(
         &mut self,
         svc: &Services<'_>,
         a: &Attempt,
         completion: Completion,
     ) -> Result<()> {
+        job(self)?;
+        if !matches!(completion, Completion::Busy) {
+            let bytes = zeroize::Zeroizing::new(
+                serde_json::to_vec(&completion).map_err(|_| CoreError::Internal)?,
+            );
+            if !self
+                .new_workflow_result(a, WORK, RequestHash::of(&bytes))
+                .await?
+            {
+                return Ok(());
+            }
+        }
         let now = self.connector_lock().await?;
         let wid = self.context().wid();
         let r = self.work_row(a).await?;
-        // A previous commit may have succeeded despite a lost database ACK.
         if !r["result"].is_null() {
-            return Ok(());
+            return Err(CoreError::Conflict);
         }
         let target = get(&r, "target")?;
         let op = get(&r, "operation")?;
@@ -419,11 +462,18 @@ impl PgWrite {
                 }
             }
             Completion::Scan(scan) if op == "scan" => {
-                let data: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)
-                    .map_err(|_| CoreError::Internal)?;
-                self.apply_scan(svc, &data["monitor"], scan, get(&r, "stamp")?, now)
-                    .await?;
-                json!({"ok":true})
+                // Admission can create tasks. Register only the encrypted observation.
+                // A null result keeps the existing single-flight constraint active.
+                self.finish(a, Outcome::Sent(&a.payload_ref)).await?;
+                sqlx::query("UPDATE app.connector_work SET pending_scan=$3 WHERE wid=$1 AND id=$2")
+                    .bind(wid)
+                    .bind(&a.payload_ref)
+                    .bind(svc.key.encrypt_json(&scan)?)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                self.notify_on_commit(TICK);
+                return Ok(());
             }
             other => {
                 let denied = matches!(other, Completion::Denied);

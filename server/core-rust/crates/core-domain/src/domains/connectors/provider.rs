@@ -57,7 +57,7 @@ pub struct Task {
     pub args: Value,
     pub now: i64,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
 pub enum Completion {
     Busy,
     Value(Value),

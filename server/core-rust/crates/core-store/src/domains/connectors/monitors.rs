@@ -213,7 +213,7 @@ impl PgWrite {
         if let Some(identity)=&e.shared&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.connector_matches WHERE wid=$1 AND monitor_id=$2 AND identity=$3 AND fingerprint=$4 AND paired)")
             .bind(wid).bind(mid).bind(identity).bind(&e.fingerprint).fetch_one(self.connection()).await.map_err(db_error)?{return Ok(())}
         if !self
-            .record_delivery(mid, &e.fingerprint, e.kind, &summary, now)
+            .record_delivery(mid, &e.fingerprint, &e.kind, &summary, now)
             .await?
         {
             return Ok(());
@@ -349,6 +349,7 @@ impl PgWrite {
         let wid = self.context().wid();
         self.recover_effects().await?;
         let mut more = self.expire_connectors(svc, now).await?;
+        more |= self.admit_scans(svc, now).await?;
         for (sql, age) in CLEANUP {
             let removed = sqlx::query(sql)
                 .bind(wid)
@@ -396,7 +397,52 @@ impl PgWrite {
         )
         .await
     }
-    pub(super) async fn apply_scan(
+    /// Recover a committed observation even when its sender lost the COMMIT
+    /// reply. Recheck the monitor and credential before admitting any task.
+    async fn admit_scans(&mut self, svc: &Services<'_>, now: i64) -> Result<bool> {
+        let wid = self.context().wid();
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(w) FROM app.connector_work w
+            WHERE wid=$1 AND pending_scan IS NOT NULL ORDER BY created_at,id LIMIT 4 FOR UPDATE",
+        )
+        .bind(wid)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let more = rows.len() == 4;
+        for r in rows {
+            self.begin_workflow_item().await?;
+            let applied = async {
+                if !self.valid_work(svc, &r, now).await? {
+                    return Ok(json!({"error":CHANGED}));
+                }
+                let data: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)
+                    .map_err(|_| CoreError::Internal)?;
+                let scan = serde_json::from_str(&svc.key.decrypt(get(&r, "pending_scan")?)?)
+                    .map_err(|_| CoreError::Internal)?;
+                self.apply_scan(svc, &data["monitor"], scan, get(&r, "stamp")?, now)
+                    .await?;
+                Ok(json!({"ok":true}))
+            }
+            .await;
+            use crate::domains::routines::WorkflowItem;
+            let result = match self.finish_workflow_item(applied).await? {
+                WorkflowItem::Deferred => continue,
+                WorkflowItem::Done(answer) => answer,
+                WorkflowItem::Failed => {
+                    sqlx::query("UPDATE app.personal_connector_monitors SET last_error='轮询失败',last_run_at=$3
+                        WHERE wid=$1 AND id=$2 AND version=$4").bind(wid).bind(get(&r,"target")?)
+                        .bind(now).bind(num(&r,"version")?).execute(self.connection()).await.map_err(db_error)?;
+                    json!({"error":"轮询失败"})
+                }
+            };
+            sqlx::query("UPDATE app.connector_work SET result=$3,material=NULL,pending_scan=NULL WHERE wid=$1 AND id=$2")
+                .bind(wid).bind(get(&r,"id")?).bind(result).execute(self.connection()).await.map_err(db_error)?;
+            self.notify_on_commit("connector.result");
+        }
+        Ok(more)
+    }
+    async fn apply_scan(
         &mut self,
         svc: &Services<'_>,
         m: &Value,
