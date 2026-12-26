@@ -20,7 +20,7 @@ pub struct Site {
     pub initial_epoch: u64,
     pub supervisor: PathBuf,
     pub supervisor_sha256: String,
-    pub protection: PathBuf,
+    pub protection: ProtectionDirs,
     pub inventory: backup::Inventory,
     pub postgres: Pg,
     pub public_timeout_ms: i64,
@@ -36,6 +36,9 @@ impl Site {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            if nix::unistd::geteuid().as_raw() != 0 {
+                return Err(Failure::Permission);
+            }
             for path in [root.to_path_buf(), root.join("site.json")] {
                 if std::fs::symlink_metadata(path)
                     .map_err(|_| Failure::Permission)?
@@ -47,13 +50,13 @@ impl Site {
             }
         }
         let site: Self = files::json(&root.join("site.json"))?;
+        site.protection.validate()?;
         if !(1..=90_000).contains(&site.public_timeout_ms)
             || !(1000..=60_000).contains(&site.return_timeout_ms)
             || !valid_hash(&site.release)
             || !valid_hash(&site.supervisor_sha256)
             || site.wid == site.edge
             || site.inventory.accounts.is_empty()
-            || !site.protection.is_absolute()
         {
             return Err(Failure::InvalidConfig);
         }
@@ -265,6 +268,17 @@ fn terminate(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
+pub(super) fn optional_seals(
+    result: Result<postgres::ScopedSeals>,
+) -> Result<Option<postgres::ScopedSeals>> {
+    match result {
+        Ok(ids) => Ok(Some(ids)),
+        // Only genuine database connectivity/availability failures degrade to offline.
+        // Permission/RLS misconfigurations (42501/28*) must halt as InvalidConfig.
+        Err(Failure::Postgres) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
 impl ReturnProvider for Local<'_> {
     fn with_routine_epoch(
         &self,
@@ -297,53 +311,15 @@ impl ReturnProvider for Local<'_> {
         })
     }
 
-    fn seals(&mut self, s: &State) -> Result<Option<BTreeSet<String>>> {
+    fn seals(&mut self, s: &State) -> Result<Option<postgres::ScopedSeals>> {
         if s.pg_offline && !s.preserved {
             return Ok(None);
         }
         let result = run(async {
             let pool = self.site.postgres.source.pool().await?;
-            let mut tx = pool.begin().await.map_err(|_| Failure::Postgres)?;
-            sqlx::query("SET LOCAL row_security=off")
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| Failure::Postgres)?;
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| Failure::Postgres)?;
-            let system: i64 =
-                sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|_| Failure::Postgres)?;
-            if s.pg_system_id != Some(system) {
-                return Err(Failure::Stale);
-            }
-            let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM control.authority WHERE wid IN ($1,$2)
-               AND phase='FROZEN' AND cut_id=$3 AND cut_epoch=$4",
-            )
-            .bind(s.edge)
-            .bind(s.wid)
-            .bind(s.cut_id)
-            .bind(s.cut_epoch as i64)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| Failure::Postgres)?;
-            if count != 2 {
-                return Err(Failure::Stale);
-            }
-            let ids:Vec<String>=sqlx::query_scalar("SELECT event_id FROM control.protection_commit WHERE wid=$1 AND cut_id=$3 AND sealed
-               UNION ALL SELECT event_id FROM app.protection_commit WHERE wid=$2 AND cut_id=$3 AND sealed")
-               .bind(s.edge).bind(s.wid).bind(s.cut_id).fetch_all(&mut *tx).await.map_err(|_|Failure::Postgres)?;
-            tx.commit().await.map_err(|_| Failure::Postgres)?;
-            Ok(Some(ids.into_iter().collect()))
+            postgres::seals(&pool, s).await
         });
-        match result {
-            Err(Failure::Postgres) => Ok(None),
-            other => other,
-        }
+        optional_seals(result)
     }
     fn prepare_return(&mut self, s: &State, domain: Domain) -> Result<ReturnProof> {
         let name = serde_json::to_value(domain).map_err(|_| Failure::InvalidConfig)?;

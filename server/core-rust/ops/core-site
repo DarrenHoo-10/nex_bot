@@ -19,7 +19,7 @@ case "$1" in
             drain|fence_primary|snapshot_primary|fence_public|snapshot_public|cancel) program=node-fence ;;
             route_public|enable_work|route_node|route_legacy) program=traffic ;;
             hold|stop_rust|freeze|restore|prepare_return|preserve) program=offline ;;
-            start_safe|check_node|resume_node) program=node-return ;;
+            start_safe|check_node|resume_node|resume_domain) program=node-return ;;
             *) exit 20 ;;
         esac ;;
     *) exit 20 ;;

@@ -5,7 +5,16 @@
   "initial_epoch": 1,
   "supervisor": "/Users/Shared/nexbot-local/ops/core-site",
   "supervisor_sha256": "REPLACE_WITH_CORE_SITE_SHA256",
-  "protection": "/Users/Shared/nexbot-local/recovery",
+  "protection": {
+    "edge": {
+      "dir": "/Users/Shared/nexbot-local/recovery/edge",
+      "user": "_nex_edge"
+    },
+    "workspace": {
+      "dir": "/Users/Shared/nexbot-local/recovery/workspace",
+      "user": "_nex_work"
+    }
+  },
   "public_timeout_ms": 15000,
   "return_timeout_ms": 10000,
   "inventory": {

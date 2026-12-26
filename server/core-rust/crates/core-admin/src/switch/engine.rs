@@ -18,8 +18,9 @@ pub trait Platform: ReturnProvider {
 pub struct Engine<'a, T> {
     pub platform: &'a mut T,
     pub root: &'a Path,
-    pub protection: &'a Path,
+    pub protection: &'a ProtectionDirs,
     pub inventory: &'a backup::Inventory,
+    pub supervisor_sha256: &'a str,
     pub public_timeout_ms: i64,
 }
 impl<T: Platform> Engine<'_, T> {
@@ -80,7 +81,8 @@ impl<T: Platform> Engine<'_, T> {
             Uuid::new_v4()
         ));
         files::save(&path, &proof)?;
-        proof.verify(s, &self.inventory.accounts.keys().copied().collect())?;
+        let others: BTreeSet<Uuid> = self.inventory.accounts.keys().copied().collect();
+        proof.verify(s, self.supervisor_sha256, &others)?;
         if matches!(s.next, Preflight | Verify | Ready | Activate) {
             let audit = proof.audit.as_ref().ok_or(Failure::Drill)?;
             for drill in &audit.drills {
@@ -88,24 +90,8 @@ impl<T: Platform> Engine<'_, T> {
                 if files::hash(&path)? != drill.report_hash {
                     return Err(Failure::Drill);
                 }
-                let report: State = files::json(&path)?;
-                if report.cut_id != drill.id
-                    || report.rollback_id.is_none()
-                    || !report.switched
-                    || report.pg_offline != drill.offline
-                    || report.wid != s.wid
-                    || report.edge != s.edge
-                    || report.pg_system_id != s.pg_system_id
-                    || report.release != s.release
-                    || report.config_digest != s.config_digest
-                    || report.exit() != drill.result
-                    || report.paused != drill.paused
-                    || report.started > drill.completed_ms
-                    || drill.completed_ms.saturating_sub(report.started) > 86_400_000
-                    || !matches!(report.phase, Phase::NodeActive | Phase::NodeSafe)
-                {
-                    return Err(Failure::Drill);
-                }
+                let report: DrillReport = files::json(&path).map_err(|_| Failure::Drill)?;
+                report.verify(drill, s, self.supervisor_sha256, &others)?;
             }
         }
         Ok(proof)
@@ -151,8 +137,22 @@ impl<T: Platform> Driver for Engine<'_, T> {
                     return Err(Failure::Backup);
                 }
                 self.budget(&dir)?;
-                s.pg_backup = Some(self.platform.pg_backup(&dir, "sealed", false)?);
+                s.primary_pg = Some(self.platform.pg_backup(&dir, "primary_pg", false)?);
                 return self.window(s);
+            }
+            ArchiveSealed => {
+                if s.primary_pg.is_none() || s.public_import.is_none() || s.work_live_ms.is_none()
+                {
+                    return Err(Failure::Backup);
+                }
+                self.budget(&dir)?;
+                s.pg_backup = Some(self.platform.pg_backup(&dir, "sealed", false)?);
+                return Ok(());
+            }
+            Observe => {
+                if s.pg_backup.is_none() {
+                    return Err(Failure::Backup);
+                }
             }
             Verify => {
                 protections::prepare(self.protection, s)?;
@@ -257,7 +257,10 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 if Some(self.platform.database_id()?) != s.pg_system_id {
                     return Err(Failure::Stale);
                 }
-                if s.phase != Phase::RustReady || s.pg_backup.is_none() || s.before_pg.is_none() {
+                if s.phase != Phase::RustReady
+                    || s.primary_pg.is_none()
+                    || s.before_pg.is_none()
+                {
                     return Err(Failure::Backup);
                 }
                 for (kind, expected) in [

@@ -17,6 +17,8 @@ enum Action {
     Pending,
     Reconcile,
     ResumeDomain,
+    ExportDrill,
+    RecoverHold,
 }
 use Action::*;
 
@@ -79,6 +81,14 @@ pub const COMMANDS: &[crate::Command] = &[
         name: "switch-preserve",
         run: |args| invoke(Preserve, args),
     },
+    crate::Command {
+        name: "switch-export-drill",
+        run: |args| invoke(ExportDrill, args),
+    },
+    crate::Command {
+        name: "switch-recover-hold",
+        run: |args| invoke(RecoverHold, args),
+    },
 ];
 
 fn status(host: &Local<'_>, s: &State) {
@@ -92,15 +102,17 @@ fn status(host: &Local<'_>, s: &State) {
         "total_bytes":total,"free_bytes":free,"admit":host.site.inventory.budget.check(total,free).is_ok()
     }));
     let processes = host.health(s).ok();
-    let db = postgres::run(async {
+    let (db, pg_error) = match postgres::run(async {
         postgres::status(&host.site.postgres.source.pool().await?, s).await
-    })
-    .ok();
+    }) {
+        Ok(view) => (Some(view), None),
+        Err(err) => (None, Some(err)),
+    };
     let traffic = processes.as_ref().map_or(Traffic::Unknown, |h| h.traffic);
     println!(
         "{}",
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
-        "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,
+        "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,"pg_error":pg_error,
         "disk":capacity,"daily":latest,"paused":s.paused,"backup_ms":s.backup_ms,"pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
         "primary_window_ms":s.drain_ms.map(|t|s.work_live_ms.unwrap_or_else(now).saturating_sub(t)),
         "public_window_ms":s.public_ms.map(|t|s.public_live_ms.unwrap_or_else(now).saturating_sub(t))})
@@ -139,7 +151,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         || extra.len()
             != match action {
                 Reconcile => 2,
-                ResumeDomain => 1,
+                ResumeDomain | ExportDrill | RecoverHold => 1,
                 _ => 0,
             }
     {
@@ -167,9 +179,38 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         );
         return Ok(0);
     }
-    if matches!(action, Status | Pending) {
+    if matches!(action, Status | Pending | ExportDrill) {
         let s = Journal::read(&root)?;
         site.bind(&s)?;
+        if action == ExportDrill {
+            let out = PathBuf::from(&extra[0]);
+            if !out.is_absolute() {
+                return Err(Failure::Usage);
+            }
+            let accounts: BTreeSet<Uuid> = site.inventory.accounts.keys().copied().collect();
+            let report = DrillReport::export(
+                &root,
+                &site.release,
+                &site.supervisor_sha256,
+                &accounts,
+                site.wid,
+                site.edge,
+                &site.fingerprint()?,
+            )?;
+            files::save(&out, &report)?;
+            println!(
+                "{}",
+                json!({
+                    "id": report.id,
+                    "offline": report.offline,
+                    "result": report.result,
+                    "report_hash": files::hash(&out)?,
+                    "journal_tip": report.journal_tip,
+                    "completed_ms": report.completed_ms
+                })
+            );
+            return Ok(0);
+        }
         if action == Pending {
             println!(
                 "{}",
@@ -183,7 +224,24 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     let (mut journal, mut s) = Journal::resume(&root)?;
     site.bind(&s)?;
     match action {
-        Init | Status | Pending => return Err(Failure::Usage),
+        Init | Status | Pending | ExportDrill => return Err(Failure::Usage),
+        RecoverHold => {
+            let mode = match extra[0].to_str() {
+                Some("pg") => HoldRecovery::PgVerified,
+                Some("offline") => HoldRecovery::OfflineRestricted,
+                _ => return Err(Failure::Usage),
+            };
+            if mode == HoldRecovery::PgVerified {
+                host.switch_pg(&s, false)?;
+                let mut probe_state = s.clone();
+                probe_state.pg_offline = false;
+                if host.seals(&probe_state)?.is_none() {
+                    return Err(Failure::Postgres);
+                }
+            }
+            returning::begin_hold_recovery(&mut s, mode)?;
+            journal.append(&s)?;
+        }
         Reconcile | ResumeDomain => {
             if s.exit() == 20
                 || !s.switched
@@ -213,8 +271,13 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
                 return Ok(s.exit());
             }
             let d = domain()?;
+            let seals = if s.incomplete_protections.contains(&d) {
+                host.seals(&s)?
+            } else {
+                None
+            };
             let proof = host.fresh_return(&s, d)?;
-            returning::resume_domain(&dir, &mut s, d, &proof, &host)?;
+            returning::resume_domain(&dir, &mut s, d, &proof, &host, seals.as_ref())?;
             journal.append(&s)?;
         }
         Next => {
@@ -226,6 +289,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             {
                 return Err(Failure::Stale);
             }
+            returning::check_ready_for_next(&files::generation(&root, &s)?, &s)?;
             s = new(s.epoch().checked_add(1).ok_or(Failure::Stale)?)?;
             journal.append(&s)?;
             println!(
@@ -306,6 +370,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         root: &root,
         protection: &site.protection,
         inventory: &site.inventory,
+        supervisor_sha256: &site.supervisor_sha256,
         public_timeout_ms: site.public_timeout_ms,
     };
     let mut result = drive(&mut journal, &mut s, &mut driver);

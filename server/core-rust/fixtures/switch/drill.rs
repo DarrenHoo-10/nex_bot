@@ -11,7 +11,8 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 struct Sandbox {
     root: PathBuf,
     source: Inventory,
-    log: PathBuf,
+    log: ProtectionDirs,
+    supervisor_sha256: String,
 }
 impl Drop for Sandbox {
     fn drop(&mut self) {
@@ -20,6 +21,10 @@ impl Drop for Sandbox {
 }
 impl Sandbox {
     fn new() -> Self {
+        let accounts = (0..12).map(|_| Uuid::new_v4()).collect();
+        Self::with_accounts(accounts, digest(b"core-site-v1"))
+    }
+    fn with_accounts(account_ids: Vec<Uuid>, supervisor_sha256: String) -> Self {
         let root = std::env::temp_dir().join(format!("switch-{}", Uuid::new_v4()));
         files::directory(&root).unwrap();
         let sql = |name: &str| {
@@ -43,8 +48,10 @@ impl Sandbox {
         )
         .unwrap();
         let runtime = sql("runtime.db");
-        let accounts = (0..12)
-            .map(|n| (Uuid::new_v4(), sql(&format!("n{n}.db"))))
+        let accounts = account_ids
+            .into_iter()
+            .enumerate()
+            .map(|(n, id)| (id, sql(&format!("n{n}.db"))))
             .collect();
         let mut files = BTreeMap::new();
         for name in [
@@ -58,8 +65,83 @@ impl Sandbox {
             files::save(&path, &name).unwrap();
             files.insert(name.to_string(), path);
         }
-        let log = root.join("denials");
-        files::directory(&log).unwrap();
+        let edge_log = root.join("denials-edge");
+        let work_log = root.join("denials-workspace");
+        files::directory(&edge_log).unwrap();
+        files::directory(&work_log).unwrap();
+        let log = {
+            #[cfg(unix)]
+            {
+                if nix::unistd::geteuid().as_raw() == 0 {
+                    let candidates = [
+                        "_nex_edge",
+                        "_nex_work",
+                        "daemon",
+                        "bin",
+                        "sys",
+                        "sync",
+                        "games",
+                        "man",
+                        "lp",
+                        "mail",
+                        "nobody",
+                        "_www",
+                        "_nobody",
+                    ];
+                    let mut picked: Vec<(String, u32, u32)> = Vec::new();
+                    for name in candidates {
+                        if let Ok(Some(u)) = nix::unistd::User::from_name(name) {
+                            let uid = u.uid.as_raw();
+                            if uid != 0 && picked.iter().all(|(_, seen, _)| *seen != uid) {
+                                picked.push((name.to_owned(), uid, u.gid.as_raw()));
+                                if picked.len() == 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(picked.len(), 2, "need two distinct non-root Unix users");
+                    std::os::unix::fs::chown(&edge_log, Some(picked[0].1), Some(picked[0].2))
+                        .unwrap();
+                    std::os::unix::fs::chown(&work_log, Some(picked[1].1), Some(picked[1].2))
+                        .unwrap();
+                    ProtectionDirs {
+                        edge: ProtectionDir {
+                            dir: edge_log,
+                            user: picked[0].0.clone(),
+                        },
+                        workspace: ProtectionDir {
+                            dir: work_log,
+                            user: picked[1].0.clone(),
+                        },
+                    }
+                } else {
+                    ProtectionDirs {
+                        edge: ProtectionDir {
+                            dir: edge_log,
+                            user: "_nex_edge".into(),
+                        },
+                        workspace: ProtectionDir {
+                            dir: work_log,
+                            user: "_nex_work".into(),
+                        },
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                ProtectionDirs {
+                    edge: ProtectionDir {
+                        dir: edge_log,
+                        user: "_nex_edge".into(),
+                    },
+                    workspace: ProtectionDir {
+                        dir: work_log,
+                        user: "_nex_work".into(),
+                    },
+                }
+            }
+        };
         let source = Inventory {
             main,
             runtime,
@@ -75,7 +157,12 @@ impl Sandbox {
                 growth: 1,
             },
         };
-        Self { root, source, log }
+        Self {
+            root,
+            source,
+            log,
+            supervisor_sha256,
+        }
     }
     fn initial(&self) -> State {
         let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), "a".repeat(64), 1).unwrap();
@@ -88,6 +175,7 @@ impl Sandbox {
             root: &self.root,
             protection: &self.log,
             inventory: &self.source,
+            supervisor_sha256: &self.supervisor_sha256,
             public_timeout_ms: 90_000,
         }
     }
@@ -98,7 +186,7 @@ impl Sandbox {
         let row=serde_json::to_vec(&serde_json::json!({"cutId":s.cut_id,"eventId":id,"object":obj,"action":"session","version":1})).unwrap();
         let mut out = std::fs::OpenOptions::new()
             .append(true)
-            .open(self.log.join(format!("identity-{}.log", s.cut_id)))
+            .open(self.log.path(s.cut_id, None))
             .unwrap();
         for _ in 0..2 {
             out.write_all(&(row.len() as u32).to_be_bytes()).unwrap();
@@ -111,8 +199,9 @@ impl Sandbox {
 
 struct Node {
     root: PathBuf,
+    supervisor_sha256: String,
     drills: Vec<Drill>,
-    applied: BTreeSet<(Uuid, u64, Step)>,
+    applied: BTreeMap<(Uuid, u64, Step, Option<String>), (BTreeSet<Domain>, Option<String>)>,
     accounts: BTreeSet<Uuid>,
     node_primary: bool,
     node_public: bool,
@@ -121,10 +210,13 @@ struct Node {
     pg: bool,
     off: bool,
     fail: Option<Step>,
-    missing: Option<Domain>,
+    missing: BTreeSet<Domain>,
     visited: BTreeSet<Domain>,
+    seals: Option<postgres::ScopedSeals>,
     claims: usize,
     freeze: usize,
+    preserve_calls: usize,
+    pg_backups: Vec<String>,
     freeze_failure: Option<Failure>,
     held: bool,
 }
@@ -132,8 +224,9 @@ impl Node {
     fn new(x: &Sandbox) -> Self {
         Self {
             root: x.root.clone(),
+            supervisor_sha256: x.supervisor_sha256.clone(),
             drills: Vec::new(),
-            applied: BTreeSet::new(),
+            applied: BTreeMap::new(),
             accounts: x.source.accounts.keys().copied().collect(),
             node_primary: true,
             node_public: true,
@@ -142,13 +235,20 @@ impl Node {
             pg: false,
             off: false,
             fail: None,
-            missing: None,
+            missing: BTreeSet::new(),
             visited: BTreeSet::new(),
+            seals: None,
             claims: 0,
             freeze: 0,
+            preserve_calls: 0,
+            pg_backups: Vec::new(),
             freeze_failure: None,
             held: false,
         }
+    }
+    fn receipt_key(s: &State) -> (Uuid, u64, Step, Option<String>) {
+        let policy = (s.next == Step::ResumeDomain).then(|| s.policy.clone()).flatten();
+        (s.cut_id, s.epoch(), s.next, policy)
     }
     fn check(&self) {
         assert!(!(self.node_primary && (self.workspace || self.pg)));
@@ -160,7 +260,12 @@ impl Node {
         files::directory(&reports).unwrap();
         self.drills.clear();
         for offline in [false, true] {
-            let x = Sandbox::new();
+            // Isolated drill sandbox: distinct paths (config_digest) and distinct PG system_id,
+            // matching release, supervisor_sha256, wid/edge, and the 12 legacy accounts.
+            let x = Sandbox::with_accounts(
+                self.accounts.iter().copied().collect(),
+                self.supervisor_sha256.clone(),
+            );
             let mut n = Node::new(&x);
             let mut s = State::new(
                 target.wid,
@@ -169,8 +274,12 @@ impl Node {
                 target.cut_epoch,
             )
             .unwrap();
-            s.config_digest = target.config_digest.clone();
-            s.pg_system_id = target.pg_system_id;
+            let drill_config = digest(&serde_json::to_vec(&x.source).unwrap());
+            let drill_pg_id = n.database_id().unwrap();
+            assert_ne!(Some(&drill_config), target.config_digest.as_ref());
+            assert_ne!(Some(drill_pg_id), target.pg_system_id);
+            s.config_digest = Some(drill_config.clone());
+            s.pg_system_id = Some(drill_pg_id);
             let dir = files::generation(&x.root, &s).unwrap();
             s.primary = Some(x.source.snapshot(&dir, &s, "primary").unwrap());
             s.public = Some(x.source.snapshot(&dir, &s, "public").unwrap());
@@ -188,8 +297,19 @@ impl Node {
             let mut journal = Journal::init(&x.root, &s).unwrap();
             rollback(&mut journal, &mut s).unwrap();
             drive(&mut journal, &mut s, &mut x.engine(&mut n)).unwrap();
+            drop(journal);
+            let exported = DrillReport::export(
+                &x.root,
+                &s.release,
+                &self.supervisor_sha256,
+                &self.accounts,
+                s.wid,
+                s.edge,
+                &drill_config,
+            )
+            .unwrap();
             let path = reports.join(format!("{}.json", s.cut_id));
-            files::save(&path, &s).unwrap();
+            files::save(&path, &exported).unwrap();
             let restored =
                 Connection::open(dir.join(s.rollback_id.unwrap().to_string()).join("core.db"))
                     .unwrap();
@@ -201,17 +321,18 @@ impl Node {
                 )
                 .unwrap();
             self.drills.push(Drill {
-                id: s.cut_id,
-                wid: s.wid,
-                edge: s.edge,
-                offline: s.pg_offline,
-                result: s.exit(),
-                paused: s.paused,
+                id: exported.id,
+                wid: exported.wid,
+                edge: exported.edge,
+                offline: exported.offline,
+                result: exported.result,
+                paused: exported.paused,
                 replays,
-                release: s.release,
-                config_digest: s.config_digest.unwrap(),
-                pg_system_id: s.pg_system_id.unwrap(),
-                completed_ms: now(),
+                release: exported.release,
+                supervisor_sha256: exported.supervisor_sha256,
+                config_digest: exported.config_digest,
+                pg_system_id: exported.pg_system_id,
+                completed_ms: exported.completed_ms,
                 report_hash: files::hash(&path).unwrap(),
             });
         }
@@ -320,6 +441,15 @@ impl Node {
                     .map(|files| files.count() as u64)
                     .unwrap_or_default(),
                 restore_errors: 0,
+                flows: MAIN_FLOWS
+                    .iter()
+                    .map(|&flow| FlowSample {
+                        flow,
+                        observed_ms: now(),
+                        passed: 1,
+                        failed: 0,
+                    })
+                    .collect(),
                 active_workers: 0,
                 unconfirmed_starts: 0,
                 resources: (1..=6)
@@ -365,17 +495,22 @@ impl Platform for Node {
         Ok(())
     }
     fn probe(&mut self, s: &State) -> Result<Option<Evidence>> {
-        Ok(self
-            .applied
-            .contains(&(s.cut_id, s.epoch(), s.next))
-            .then(|| self.proof(s)))
+        let Some((paused, policy)) = self.applied.get(&Self::receipt_key(s)).cloned() else {
+            return Ok(None);
+        };
+        let mut proof = self.proof(s);
+        proof.paused = paused;
+        proof.policy = policy;
+        Ok(Some(proof))
     }
     fn perform(&mut self, s: &State) -> Result<()> {
         if self.fail == Some(s.next) {
             return Err(Failure::Uncertain);
         }
         assert!(
-            self.applied.insert((s.cut_id, s.epoch(), s.next)),
+            self.applied
+                .insert(Self::receipt_key(s), (s.paused.clone(), s.policy.clone()))
+                .is_none(),
             "replayed host action"
         );
         match s.next {
@@ -413,6 +548,9 @@ impl Platform for Node {
                 self.node_public = true;
                 self.held = true;
             }
+            Preserve => {
+                self.preserve_calls += 1;
+            }
             _ => (),
         }
         self.check();
@@ -425,6 +563,7 @@ impl Platform for Node {
         if self.off {
             return Err(Failure::Postgres);
         }
+        self.pg_backups.push(kind.to_owned());
         Ok(digest(kind.as_bytes()))
     }
     fn prepare_pg(&mut self, _: &State, _: bool) -> Result<()> {
@@ -458,9 +597,15 @@ impl ReturnProvider for Node {
     ) -> Result<bool> {
         apply(7)
     }
+    fn seals(&mut self, s: &State) -> Result<Option<postgres::ScopedSeals>> {
+        if s.pg_offline && !s.preserved {
+            return Ok(None);
+        }
+        Ok(self.seals.clone())
+    }
     fn prepare_return(&mut self, s: &State, domain: Domain) -> Result<ReturnProof> {
         self.visited.insert(domain);
-        if self.missing == Some(domain) {
+        if self.missing.contains(&domain) {
             return Err(Failure::Uncertain);
         }
         let effects = if domain == Domain::Teams {
@@ -667,12 +812,12 @@ fn offline_rollback_torn_tail_and_one_failed_domain() {
     n.off = true;
     n.workspace = false;
     n.gateway = false;
-    n.missing = Some(Domain::Routines);
+    n.missing.insert(Domain::Routines);
     x.deny(&s);
     use std::io::Write;
     fs::OpenOptions::new()
         .append(true)
-        .open(x.log.join(format!("identity-{}.log", s.cut_id)))
+        .open(x.log.path(s.cut_id, None))
         .unwrap()
         .write_all(&[1, 2])
         .unwrap();
@@ -718,7 +863,7 @@ fn missing_or_damaged_protection_stops_before_routing_and_keeps_verified_prefix(
         let mut j = Journal::init(&x.root, &s).unwrap();
         drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
         x.deny(&s);
-        let path = x.log.join(format!("identity-{}.log", s.cut_id));
+        let path = x.log.path(s.cut_id, None);
         if missing {
             fs::remove_file(&path).unwrap()
         } else {
@@ -762,8 +907,15 @@ fn public_fence_uses_only_main_and_keeps_the_existing_archive() {
     while s.next != FencePublic {
         advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
     }
-    assert!(s.public_ms.is_none() && s.pg_backup.is_some());
+    assert!(s.public_ms.is_none() && s.primary_pg.is_some() && s.pg_backup.is_none());
+    while s.next != ArchiveSealed {
+        advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    }
+    // Public and primary windows have closed before the full sealed archive runs.
+    assert!(s.public_live_ms.is_some() && s.work_live_ms.is_some() && s.pg_backup.is_none());
     drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(s.primary_pg.is_some() && s.pg_backup.is_some() && s.primary_pg != s.pg_backup);
+    assert_eq!(n.pg_backups, vec!["before", "before", "primary_pg", "sealed"]);
     assert!(
         !x.root
             .join(s.cut_id.to_string())
@@ -815,6 +967,10 @@ fn launch_contract_never_promotes_a_missing_mode_and_tolerates_full_logs() {
         assert!(script.contains(mode));
     }
     assert!(script.contains("permits/node-mode") && script.contains("0:644"));
+    assert!(script.contains("load_permit \"$base/permits/first-cut\""));
+    assert!(script.contains("load_permit \"$base/permits/node-mode\""));
+    assert!(script.contains("sysctl -n kern.bootsessionuuid"));
+    assert!(script.contains("valid_uuid") && script.contains("valid_epoch"));
     assert!(
         script
             .lines()
@@ -874,9 +1030,15 @@ fn paused_domain_has_an_audited_operator_exit_and_unknown_keys_stay_blocked() {
     let mut j = Journal::init(&x.root, &s).unwrap();
     drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
     rollback(&mut j, &mut s).unwrap();
-    n.missing = Some(Domain::Conversations);
+    n.missing.extend([Domain::Conversations, Domain::Routines]);
     drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
-    assert_eq!(s.exit(), 10);
+    assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeSafe, Complete, 10));
+    assert_eq!(
+        s.paused,
+        BTreeSet::from([Domain::Conversations, Domain::Routines])
+    );
+    assert_eq!(n.preserve_calls, 1);
+
     let dir = x.root.join(s.cut_id.to_string());
     let pending = returning::pending(&dir, &s).unwrap();
     assert_eq!(pending["pending"].as_array().unwrap().len(), 2);
@@ -892,11 +1054,35 @@ fn paused_domain_has_an_audited_operator_exit_and_unknown_keys_stay_blocked() {
             .len(),
         1
     );
-    n.missing = None;
+
+    // Unpause first domain via dedicated ResumeDomain step: must NOT rerun Preserve
+    // (whose cached receipt still carries the original 2-domain policy digest).
+    n.missing.remove(&Domain::Conversations);
     let proof = n.prepare_return(&s, Domain::Conversations).unwrap();
-    returning::resume_domain(&dir, &mut s, Domain::Conversations, &proof, &n).unwrap();
-    assert_eq!(s.next, ResumeNode);
-    assert!(s.paused.is_empty());
+    returning::resume_domain(&dir, &mut s, Domain::Conversations, &proof, &n, None).unwrap();
+    assert_eq!(s.next, ResumeDomain);
+    j.append(&s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeSafe, Complete, 10));
+    assert_eq!(s.paused, BTreeSet::from([Domain::Routines]));
+    assert_eq!(n.preserve_calls, 1);
+
+    // Unpause second domain with a simulated crash before drive() finishes:
+    // resuming via drive() completes ResumeDomain and restores Phase::NodeActive (exit 0).
+    n.missing.remove(&Domain::Routines);
+    let proof = n.prepare_return(&s, Domain::Routines).unwrap();
+    returning::resume_domain(&dir, &mut s, Domain::Routines, &proof, &n, None).unwrap();
+    assert_eq!(s.next, ResumeDomain);
+    j.append(&s).unwrap();
+    drop(j);
+    let (mut j, mut resumed) = Journal::resume(&x.root).unwrap();
+    drive(&mut j, &mut resumed, &mut x.engine(&mut n)).unwrap();
+    assert_eq!(
+        (resumed.phase, resumed.next, resumed.exit()),
+        (Phase::NodeActive, Complete, 0)
+    );
+    assert!(resumed.paused.is_empty());
+    assert_eq!(n.preserve_calls, 1);
 }
 
 #[test]
@@ -935,7 +1121,7 @@ async fn unresolved_workspace_intents_hide_objects_until_the_database_can_confir
         s.switched = true;
         s.begin_return();
         protections::prepare(&x.log, &s).unwrap();
-        let log = ProtectionLog::open_workspace(&x.log, s.cut_id, s.wid).unwrap();
+        let log = ProtectionLog::open_existing(&x.log.workspace.dir, s.cut_id, Some(s.wid)).unwrap();
         let ctx = core_store::test_support::workspace(s.wid, 1).0;
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -955,16 +1141,19 @@ async fn unresolved_workspace_intents_hide_objects_until_the_database_can_confir
                 tx.commit().await.unwrap();
             }
         }
-        let seals = store
-            .read(&ctx)
-            .await
-            .unwrap()
-            .committed_protections(&log, "committed")
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.event_id)
-            .collect();
+        let seals = postgres::ScopedSeals {
+            edge: BTreeMap::new(),
+            workspace: store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .committed_protections(&log, "committed")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.event_id, r.operation_id.unwrap_or_default()))
+                .collect(),
+        };
         drop(log);
         let mut candidate = Connection::open_in_memory().unwrap();
         returning::initialize(&candidate, &s).unwrap();
@@ -1012,20 +1201,39 @@ fn activation_rejects_stale_drills_a_changed_resource_inventory_or_another_snaps
         advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
     }
     let valid = n.proof(&s);
+    assert!(valid.verify(&s, &x.supervisor_sha256, &n.accounts).is_ok());
     let mut other = valid.clone();
     other.audit.as_mut().unwrap().resources[0].key = digest(b"another");
-    assert_eq!(other.verify(&s, &n.accounts), Err(Failure::Isolation));
+    assert_eq!(
+        other.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Isolation)
+    );
     let mut old = valid.clone();
     old.audit.as_mut().unwrap().drills[0].completed_ms = now() - 86_400_001;
-    assert_eq!(old.verify(&s, &n.accounts), Err(Failure::Drill));
-    let mut cross = valid.clone();
-    cross.audit.as_mut().unwrap().drills[0].pg_system_id += 1;
-    assert_eq!(cross.verify(&s, &n.accounts), Err(Failure::Drill));
+    assert_eq!(
+        old.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
+    let mut wrong_sup = valid.clone();
+    wrong_sup.audit.as_mut().unwrap().drills[0].supervisor_sha256 = digest(b"other-site");
+    assert_eq!(
+        wrong_sup.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
+    let mut zero_pg = valid.clone();
+    zero_pg.audit.as_mut().unwrap().drills[0].pg_system_id = 0;
+    assert_eq!(
+        zero_pg.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
     let mut restricted = valid;
     restricted.audit.as_mut().unwrap().drills[0]
         .paused
         .insert(Domain::Teams);
-    assert_eq!(restricted.verify(&s, &n.accounts), Err(Failure::Drill));
+    assert_eq!(
+        restricted.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
     let dir = files::generation(&x.root, &s).unwrap();
     let primary = backup::source_hash(&dir, &s, false).unwrap();
     assert_ne!(primary, backup::source_hash(&dir, &s, true).unwrap());
@@ -1034,6 +1242,269 @@ fn activation_rejects_stale_drills_a_changed_resource_inventory_or_another_snaps
         advance(&mut j, &mut s, &mut x.engine(&mut n)),
         Err(Failure::Import)
     );
+}
+
+#[test]
+fn isolated_drill_export_rejects_wrong_accounts_release_or_broken_journal_chain() {
+    let x = Sandbox::new();
+    let mut n = Node::new(&x);
+    let mut s = x.initial();
+    let mut j = Journal::init(&x.root, &s).unwrap();
+    advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    let valid = n.proof(&s);
+    let drill = &valid.audit.as_ref().unwrap().drills[0];
+    let path = x.root.join("drills").join(format!("{}.json", drill.id));
+    let report: DrillReport = files::json(&path).unwrap();
+    // Isolated drill has distinct PG system_id & config_digest yet passes verification.
+    assert_ne!(Some(report.pg_system_id), s.pg_system_id);
+    assert_ne!(Some(&report.config_digest), s.config_digest.as_ref());
+    assert!(report.verify(drill, &s, &x.supervisor_sha256, &n.accounts).is_ok());
+
+    // Wrong account list rejected
+    let mut wrong_accounts = report.clone();
+    wrong_accounts.accounts.pop_first();
+    assert_eq!(
+        wrong_accounts.verify(drill, &s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
+    // Wrong supervisor digest rejected
+    let mut wrong_sup = report.clone();
+    wrong_sup.supervisor_sha256 = digest(b"tampered-supervisor");
+    assert_eq!(
+        wrong_sup.verify(drill, &s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
+    // Tampered journal hash chain rejected
+    let mut bad_chain = report.clone();
+    bad_chain.journal[0].body = "{}".into();
+    assert_eq!(
+        bad_chain.verify(drill, &s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
+    // Stub single-row report without real rollback progression rejected
+    let mut stub = report;
+    let only = stub.journal.last().unwrap().body.clone();
+    let stub_hash = digest(format!("first-cut/v1\n{only}").as_bytes());
+    stub.journal = vec![journal::ChainRow {
+        n: 1,
+        body: only,
+        checksum: stub_hash.clone(),
+    }];
+    stub.journal_tip = stub_hash;
+    assert_eq!(
+        stub.verify(drill, &s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
+}
+
+#[test]
+fn incomplete_tail_domain_requires_pg_preserve_and_seal_verification_before_resume() {
+    use std::io::Write;
+    let x = Sandbox::new();
+    let mut n = Node::new(&x);
+    let mut s = x.initial();
+    let mut j = Journal::init(&x.root, &s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    n.off = true;
+    n.workspace = false;
+    n.gateway = false;
+    x.deny(&s);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(x.log.path(s.cut_id, None))
+        .unwrap()
+        .write_all(&[1, 2])
+        .unwrap();
+    rollback(&mut j, &mut s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeSafe, Complete, 10));
+    assert!(s.paused.contains(&Domain::Identity));
+    assert!(s.incomplete_protections.contains(&Domain::Identity));
+
+    // RouteLegacy evidence must match paused set
+    let mut rl_state = s.clone();
+    rl_state.next = RouteLegacy;
+    let mut rl_proof = n.proof(&rl_state);
+    rl_proof.facts.extend([PrimaryUnavailable, LegacyResponsive]);
+    assert!(rl_proof.verify(&rl_state, &x.supervisor_sha256, &n.accounts).is_ok());
+    rl_proof.paused.clear();
+    assert_eq!(
+        rl_proof.verify(&rl_state, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Ledger)
+    );
+
+    let dir = x.root.join(s.cut_id.to_string());
+    let proof = n.prepare_return(&s, Domain::Identity).unwrap();
+    // While PG is offline / not preserved, unpausing an incomplete-tail domain is forbidden.
+    assert_eq!(
+        returning::resume_domain(&dir, &mut s, Domain::Identity, &proof, &n, None),
+        Err(Failure::Ledger)
+    );
+
+    // Even after PG comes back & preserve succeeds, an unaccounted committed seal blocks resume.
+    s.preserved = true;
+    s.pg_offline = false;
+    let mut missing_seal = postgres::ScopedSeals::default();
+    missing_seal
+        .edge
+        .insert(digest(b"lost-in-tail"), "op-lost".into());
+    assert_eq!(
+        returning::resume_domain(&dir, &mut s, Domain::Identity, &proof, &n, Some(&missing_seal)),
+        Err(Failure::Ledger)
+    );
+
+    // Once PG seals confirm zero missing committed edge protections, resume-domain succeeds.
+    let clean_seals = postgres::ScopedSeals::default();
+    returning::resume_domain(&dir, &mut s, Domain::Identity, &proof, &n, Some(&clean_seals)).unwrap();
+    assert!(!s.incomplete_protections.contains(&Domain::Identity));
+    assert_eq!(s.next, ResumeDomain);
+    j.append(&s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeActive, Complete, 0));
+}
+
+#[test]
+fn hold_exits_cover_pg_verified_recovery_and_offline_restricted_recovery() {
+    // Exit 1a: PG available, mid-corrupted edge log, PG confirms zero missing committed seals.
+    {
+        let x = Sandbox::new();
+        let mut n = Node::new(&x);
+        let mut s = x.initial();
+        let mut j = Journal::init(&x.root, &s).unwrap();
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        x.deny(&s);
+        let path = x.log.path(s.cut_id, None);
+        let mut data = fs::read(&path).unwrap();
+        let mid = data.len() / 2;
+        data[mid + 5] ^= 1;
+        fs::write(&path, data).unwrap();
+        rollback(&mut j, &mut s).unwrap();
+        assert_eq!(
+            drive(&mut j, &mut s, &mut x.engine(&mut n)),
+            Err(Failure::Ledger)
+        );
+        assert_eq!((s.phase, s.next, s.exit()), (Phase::Hold, RouteLegacy, 20));
+
+        n.seals = Some(postgres::ScopedSeals::default());
+        returning::begin_hold_recovery(&mut s, HoldRecovery::PgVerified).unwrap();
+        j.append(&s).unwrap();
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeActive, Complete, 0));
+        let candidate = Connection::open(
+            x.root
+                .join(s.cut_id.to_string())
+                .join(s.rollback_id.unwrap().to_string())
+                .join("core.db"),
+        )
+        .unwrap();
+        let revoked: i64 = candidate
+            .query_row(
+                "SELECT count(*) FROM user_sessions WHERE revoked_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(revoked, 1);
+    }
+
+    // Exit 1b: PG available, missing edge log WITH an unaccounted PG sealed event ->
+    // records pending unknown_pg_seal, revokes all sessions, pauses Identity (exit 10).
+    {
+        let x = Sandbox::new();
+        let mut n = Node::new(&x);
+        let mut s = x.initial();
+        let mut j = Journal::init(&x.root, &s).unwrap();
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        fs::remove_file(x.log.path(s.cut_id, None)).unwrap();
+        rollback(&mut j, &mut s).unwrap();
+        assert_eq!(
+            drive(&mut j, &mut s, &mut x.engine(&mut n)),
+            Err(Failure::Ledger)
+        );
+        assert_eq!((s.phase, s.next, s.exit()), (Phase::Hold, RouteLegacy, 20));
+
+        let mut pg_seals = postgres::ScopedSeals::default();
+        let lost_id = digest(b"pg-committed-revoke");
+        pg_seals.edge.insert(lost_id.clone(), "op-revoke-99".into());
+        n.seals = Some(pg_seals.clone());
+        returning::begin_hold_recovery(&mut s, HoldRecovery::PgVerified).unwrap();
+        j.append(&s).unwrap();
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeSafe, Complete, 10));
+        assert!(s.paused.contains(&Domain::Identity));
+        assert!(s.incomplete_protections.contains(&Domain::Identity));
+        assert!(s.revoke_all_sessions);
+        let dir = x.root.join(s.cut_id.to_string());
+        let candidate =
+            Connection::open(dir.join(s.rollback_id.unwrap().to_string()).join("core.db")).unwrap();
+        let still_active: i64 = candidate
+            .query_row(
+                "SELECT count(*) FROM user_sessions WHERE revoked_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_active, 0);
+        // Operator sees the missing seal in pending, reconciles it, then unpauses Identity.
+        let pend = returning::pending(&dir, &s).unwrap();
+        assert!(
+            pend["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["domain"] == "protection" && item["key"] == lost_id)
+        );
+        assert!(returning::resolve_protection(&dir, &s, &lost_id, &pg_seals).unwrap());
+        let proof = n.prepare_return(&s, Domain::Identity).unwrap();
+        returning::resume_domain(&dir, &mut s, Domain::Identity, &proof, &n, Some(&pg_seals)).unwrap();
+        j.append(&s).unwrap();
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeActive, Complete, 0));
+    }
+
+    // Exit 2: PG offline + missing edge log -> offline restricted recovery (NodeSafe, exit 10,
+    // all sessions revoked, Identity paused & blocked from resume until PG returns).
+    {
+        let x = Sandbox::new();
+        let mut n = Node::new(&x);
+        let mut s = x.initial();
+        let mut j = Journal::init(&x.root, &s).unwrap();
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        n.off = true;
+        n.workspace = false;
+        n.gateway = false;
+        fs::remove_file(x.log.path(s.cut_id, None)).unwrap();
+        rollback(&mut j, &mut s).unwrap();
+        assert_eq!(
+            drive(&mut j, &mut s, &mut x.engine(&mut n)),
+            Err(Failure::Ledger)
+        );
+        assert_eq!((s.phase, s.next, s.exit()), (Phase::Hold, RouteLegacy, 20));
+
+        returning::begin_hold_recovery(&mut s, HoldRecovery::OfflineRestricted).unwrap();
+        j.append(&s).unwrap();
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeSafe, Complete, 10));
+        assert!(s.pg_offline && !s.preserved && s.revoke_all_sessions);
+        assert!(s.paused.contains(&Domain::Identity));
+        assert!(s.incomplete_protections.contains(&Domain::Identity));
+        let dir = x.root.join(s.cut_id.to_string());
+        let candidate =
+            Connection::open(dir.join(s.rollback_id.unwrap().to_string()).join("core.db")).unwrap();
+        let still_active: i64 = candidate
+            .query_row(
+                "SELECT count(*) FROM user_sessions WHERE revoked_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_active, 0);
+        let proof = n.prepare_return(&s, Domain::Identity).unwrap();
+        assert_eq!(
+            returning::resume_domain(&dir, &mut s, Domain::Identity, &proof, &n, None),
+            Err(Failure::Ledger)
+        );
+    }
 }
 
 #[test]
@@ -1047,15 +1518,24 @@ fn missing_evidence_wrong_cut_and_failed_handoff_never_grant_access() {
         for fact in *gate {
             let mut proof = n.proof(&s);
             proof.facts.remove(fact);
-            assert_eq!(proof.verify(&s, &n.accounts), Err(*failure));
+            assert_eq!(
+                proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+                Err(*failure)
+            );
         }
     }
     let mut proof = n.proof(&s);
     proof.epoch += 1;
-    assert_eq!(proof.verify(&s, &n.accounts), Err(Failure::Stale));
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Stale)
+    );
     let mut proof = n.proof(&s);
     proof.other_accounts.pop_first();
-    assert_eq!(proof.verify(&s, &n.accounts), Err(Failure::Isolation));
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Isolation)
+    );
     assert_eq!(
         x.source.budget.check(100 << 30, 14 << 30),
         Err(Failure::Disk)
@@ -1188,25 +1668,154 @@ fn gate_evidence_must_match_real_counts_not_just_pass_flags() {
     let mut j = Journal::init(&x.root, &s).unwrap();
     advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
     let valid = n.proof(&s);
-    assert!(valid.verify(&s, &n.accounts).is_ok());
+    assert!(valid.verify(&s, &x.supervisor_sha256, &n.accounts).is_ok());
     let mut proof = valid.clone();
     proof.audit.as_mut().unwrap().restore_errors = 1;
-    assert_eq!(proof.verify(&s, &n.accounts), Err(Failure::Backup));
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
     let mut proof = valid.clone();
     proof.audit.as_mut().unwrap().resources[2].rust = 1;
-    assert_eq!(proof.verify(&s, &n.accounts), Err(Failure::SingleWriter));
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::SingleWriter)
+    );
     let mut proof = valid.clone();
     proof.audit.as_mut().unwrap().isolation[0].login_while_down = 0;
-    assert_eq!(proof.verify(&s, &n.accounts), Err(Failure::Isolation));
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Isolation)
+    );
     let mut proof = valid.clone();
     proof.audit.as_mut().unwrap().drills[0].wid = s.edge;
-    assert_eq!(proof.verify(&s, &n.accounts), Err(Failure::Drill));
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
     let mut proof = valid.clone();
     proof.audit.as_mut().unwrap().restored_files -= 1;
-    assert_eq!(proof.verify(&s, &n.accounts), Err(Failure::Backup));
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
+    let mut proof = valid.clone();
+    proof.audit.as_mut().unwrap().flows[0].passed = 0;
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
+    let mut proof = valid.clone();
+    proof.audit.as_mut().unwrap().flows[1].failed = 1;
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
+    let mut proof = valid.clone();
+    proof.audit.as_mut().unwrap().flows[2].observed_ms = now() - 86_400_001;
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
+    let mut proof = valid.clone();
+    proof.audit.as_mut().unwrap().flows.pop();
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Backup)
+    );
     let mut proof = valid;
     proof.audit.as_mut().unwrap().drills[1].replays = 1;
-    assert_eq!(proof.verify(&s, &n.accounts), Err(Failure::Drill));
+    assert_eq!(
+        proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+        Err(Failure::Drill)
+    );
+}
+
+#[test]
+fn public_snapshot_rejects_live_runtime_modification_after_primary_fence() {
+    for wal_mode in [false, true] {
+        let x = Sandbox::new();
+        let wal_conn = wal_mode.then(|| {
+            let c = Connection::open(&x.source.runtime).unwrap();
+            c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
+            c
+        });
+        let mut n = Node::new(&x);
+        let mut s = x.initial();
+        let mut j = Journal::init(&x.root, &s).unwrap();
+        while s.next != SnapshotPublic {
+            advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        }
+        // Simulate an illegal write to live runtime.db between SnapshotPrimary and SnapshotPublic.
+        // In WAL mode with autocheckpoint=0 this mutates only runtime.db-wal without touching the
+        // main file header, proving WAL hashing catches out-of-band writes too.
+        if let Some(conn) = wal_conn.as_ref() {
+            conn.execute("INSERT INTO records VALUES(99, 'rogue-write')", [])
+                .unwrap();
+        } else {
+            Connection::open(&x.source.runtime)
+                .unwrap()
+                .execute("INSERT INTO records VALUES(99, 'rogue-write')", [])
+                .unwrap();
+        }
+        assert_eq!(
+            advance(&mut j, &mut s, &mut x.engine(&mut n)),
+            Err(Failure::SingleWriter)
+        );
+        drop(wal_conn);
+    }
+}
+
+#[test]
+fn next_generation_rejects_unsettled_effects_or_pending_protections() {
+    let x = Sandbox::new();
+    let mut n = Node::new(&x);
+    let mut s = x.initial();
+    let mut j = Journal::init(&x.root, &s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    rollback(&mut j, &mut s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert_eq!((s.phase, s.next, s.exit()), (Phase::NodeActive, Complete, 0));
+
+    let dir = x.root.join(s.cut_id.to_string());
+    // Teams domain left two unsettled effects (Unknown & Sending) in candidate core.db.
+    assert_eq!(returning::check_ready_for_next(&dir, &s), Err(Failure::Ledger));
+
+    // Settle both unsettled effects.
+    let mut proof = n.prepare_return(&s, Domain::Teams).unwrap();
+    for idx in [1usize, 2usize] {
+        let op = proof.effects[idx].key.clone();
+        proof.effects[idx].outcome = Outcome::Completed;
+        assert!(returning::reconcile(&dir, &s, Domain::Teams, &op, proof.clone()).unwrap());
+    }
+    assert!(returning::check_ready_for_next(&dir, &s).is_ok());
+
+    // A pending protection record must also block advancing to the next cut.
+    let candidate =
+        Connection::open(dir.join(s.rollback_id.unwrap().to_string()).join("core.db")).unwrap();
+    let pending_ev = digest(b"pending-prot");
+    candidate
+        .execute(
+            "INSERT INTO cut_protection VALUES(?,?,?,?,?,?,?,?)",
+            rusqlite::params![
+                pending_ev,
+                s.cut_id.to_string(),
+                s.wid.to_string(),
+                Some("op-1"),
+                "bot_delete",
+                "bot-1",
+                1i64,
+                "pending"
+            ],
+        )
+        .unwrap();
+    drop(candidate);
+    assert_eq!(returning::check_ready_for_next(&dir, &s), Err(Failure::Ledger));
+
+    let seals = postgres::ScopedSeals::default();
+    assert!(returning::resolve_protection(&dir, &s, &pending_ev, &seals).unwrap());
+    assert!(returning::check_ready_for_next(&dir, &s).is_ok());
 }
 
 #[test]

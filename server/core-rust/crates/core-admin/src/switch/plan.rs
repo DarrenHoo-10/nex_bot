@@ -34,6 +34,7 @@ pub enum Step {
     Activate,
     RoutePublic,
     EnableWork,
+    ArchiveSealed,
     Observe,
     Hold,
     StopRust,
@@ -45,6 +46,7 @@ pub enum Step {
     RouteNode,
     CheckNode,
     ResumeNode,
+    ResumeDomain,
     Preserve,
     Cancel,
     Complete,
@@ -67,7 +69,8 @@ impl Step {
             Ready => Activate,
             Activate => RoutePublic,
             RoutePublic => EnableWork,
-            EnableWork => Observe,
+            EnableWork => ArchiveSealed,
+            ArchiveSealed => Observe,
             Observe => Complete,
             Hold => StopRust,
             StopRust => Freeze,
@@ -79,9 +82,16 @@ impl Step {
             RouteNode => CheckNode,
             CheckNode => ResumeNode,
             ResumeNode => Preserve,
-            Preserve | Cancel | Complete => Complete,
+            ResumeDomain | Preserve | Cancel | Complete => Complete,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldRecovery {
+    PgVerified,
+    OfflineRestricted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +124,8 @@ pub struct State {
     pub backup_hash: Option<String>,
     pub policy: Option<String>,
     pub preserved: bool,
+    #[serde(default)]
+    pub primary_pg: Option<String>,
     pub pg_backup: Option<String>,
     pub primary_import: Option<ImportProof>,
     pub public_import: Option<ImportProof>,
@@ -121,6 +133,12 @@ pub struct State {
     pub primary: Option<String>,
     pub public: Option<String>,
     pub paused: BTreeSet<Domain>,
+    #[serde(default)]
+    pub incomplete_protections: BTreeSet<Domain>,
+    #[serde(default)]
+    pub hold_recovery: Option<HoldRecovery>,
+    #[serde(default)]
+    pub revoke_all_sessions: bool,
     pub boot: Uuid,
 }
 #[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
@@ -219,6 +237,7 @@ impl State {
             backup_hash: None,
             policy: None,
             preserved: false,
+            primary_pg: None,
             pg_backup: None,
             primary_import: None,
             public_import: None,
@@ -226,6 +245,9 @@ impl State {
             primary: None,
             public: None,
             paused: BTreeSet::new(),
+            incomplete_protections: BTreeSet::new(),
+            hold_recovery: None,
+            revoke_all_sessions: false,
             boot: Uuid::new_v4(),
         })
     }
@@ -277,7 +299,9 @@ impl State {
             RoutePublic => self.public_live_ms = Some(now()),
             EnableWork => self.work_live_ms = Some(now()),
             StartSafe => self.phase = Phase::NodeSafe,
-            ResumeNode | Cancel if self.paused.is_empty() => self.phase = Phase::NodeActive,
+            ResumeNode | ResumeDomain | Cancel if self.paused.is_empty() => {
+                self.phase = Phase::NodeActive
+            }
             _ => (),
         }
         self.pending = false;

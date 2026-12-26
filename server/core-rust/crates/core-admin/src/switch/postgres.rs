@@ -44,7 +44,7 @@ impl Cluster {
             .acquire_timeout(Duration::from_secs(3))
             .connect_with(opts)
             .await
-            .map_err(|_| Failure::Postgres)
+            .map_err(pg)
     }
 }
 pub fn run<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
@@ -63,6 +63,10 @@ pub struct DbStatus {
 }
 pub async fn status(pool: &PgPool, s: &State) -> Result<DbStatus> {
     let mut tx = pool.begin().await.map_err(pg)?;
+    sqlx::query("SET LOCAL row_security=off")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await
@@ -87,10 +91,89 @@ pub async fn status(pool: &PgPool, s: &State) -> Result<DbStatus> {
         unknown,
     })
 }
-fn pg(error: sqlx::Error) -> Failure {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopedSeals {
+    /// Sealed event_id -> operation_id from control.protection_commit (edge scope).
+    pub edge: std::collections::BTreeMap<String, String>,
+    /// Sealed event_id -> operation_id from app.protection_commit (workspace scope).
+    pub workspace: std::collections::BTreeMap<String, String>,
+}
+impl ScopedSeals {
+    pub fn scope(&self, workspace: Option<Uuid>) -> &std::collections::BTreeMap<String, String> {
+        if workspace.is_none() {
+            &self.edge
+        } else {
+            &self.workspace
+        }
+    }
+    pub fn contains(&self, workspace: Option<Uuid>, event_id: &str) -> bool {
+        self.scope(workspace).contains_key(event_id)
+    }
+}
+pub async fn seals(pool: &PgPool, s: &State) -> Result<ScopedSeals> {
+    let mut tx = pool.begin().await.map_err(pg)?;
+    sqlx::query("SET LOCAL row_security=off")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg)?;
+    let system: i64 = sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg)?;
+    if s.pg_system_id != Some(system) {
+        return Err(Failure::Stale);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM control.authority WHERE wid IN ($1,$2)
+       AND phase='FROZEN' AND cut_id=$3 AND cut_epoch=$4",
+    )
+    .bind(s.edge)
+    .bind(s.wid)
+    .bind(s.cut_id)
+    .bind(s.cut_epoch as i64)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(pg)?;
+    if count != 2 {
+        return Err(Failure::Stale);
+    }
+    let edge_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT event_id, operation_id FROM control.protection_commit WHERE wid=$1 AND cut_id=$2 AND sealed",
+    )
+    .bind(s.edge)
+    .bind(s.cut_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(pg)?;
+    let work_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT event_id, operation_id FROM app.protection_commit WHERE wid=$1 AND cut_id=$2 AND sealed",
+    )
+    .bind(s.wid)
+    .bind(s.cut_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(pg)?;
+    tx.commit().await.map_err(pg)?;
+    Ok(ScopedSeals {
+        edge: edge_rows.into_iter().collect(),
+        workspace: work_rows.into_iter().collect(),
+    })
+}
+pub(super) fn pg(error: sqlx::Error) -> Failure {
     match error {
         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
             Failure::Postgres
+        }
+        sqlx::Error::Database(ref db)
+            if db
+                .code()
+                .is_some_and(|code| code == "42501" || code.starts_with("28")) =>
+        {
+            Failure::InvalidConfig
         }
         sqlx::Error::Database(ref db)
             if db.code().is_some_and(|code| {
@@ -263,7 +346,7 @@ impl Pg {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&path)
-                .and_then(|f| f.sync_all())
+                .and_then(|f| files::full_sync(&f))
                 .map_err(|_| Failure::Backup)?;
         }
         Self::quiet(
@@ -291,8 +374,8 @@ impl Pg {
                     .await
                     .map_err(pg)?;
                 self.export(tmp, &id)?;
-                let counts = restore_check::tables(&mut tx).await?;
-                save(&tmp.join("tables.json"), &counts)?;
+                let audit = restore_check::snapshot(&mut tx).await?;
+                save(&tmp.join("tables.json"), &audit)?;
                 tx.commit().await.map_err(pg)
             })?;
             let pair = [
@@ -352,8 +435,8 @@ impl Pg {
                 return Err(Failure::Restore);
             }
             let mut tx = db.begin().await.map_err(pg)?;
-            let expected: restore_check::Tables = json(&dir.join("tables.json"))?;
-            if restore_check::tables(&mut tx).await? != expected {
+            let expected: restore_check::SnapshotAudit = json(&dir.join("tables.json"))?;
+            if restore_check::snapshot(&mut tx).await? != expected {
                 return Err(Failure::Restore);
             }
             // Rebind source OIDs exclusively inside the disposable target.
