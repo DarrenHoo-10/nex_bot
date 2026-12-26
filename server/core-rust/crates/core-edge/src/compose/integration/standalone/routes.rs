@@ -1,6 +1,7 @@
 //! Compare raw HTTP status on isolated child processes. Only emit a method,
 //! synthetic route and status codes. No URLs, bodies or credentials.
 use super::*;
+mod domains;
 use reqwest::{Client, Method};
 use tokio::{net::TcpStream, process::Child, time::sleep};
 
@@ -322,6 +323,7 @@ impl Programs {
             }
             probe.check(&pair.client, method, path, template).await;
         }
+        pair.domains(owner, db, probe.wid, &probe.session.id).await;
         edge.kill().await.unwrap();
         worker.kill().await.unwrap();
         assert!(

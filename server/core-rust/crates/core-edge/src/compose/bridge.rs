@@ -123,20 +123,11 @@ impl Devices for Bridge {
         Box::pin(async { Err(identity::error(503, "D04 devices / D22 wake 服务不可用")) })
     }
 }
-impl IdentityChanges for Bridge {
-    fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()> {
-        Box::pin(async move {
-            let body = json!({
-                "type": "change",
-                "id": change.id,
-                "kind": change.kind,
-                "reference": change.reference,
-            });
-            let data = self.send(body, call).await?;
-            if data["receipt"] != change.id {
-                return Err(CoreError::Conflict);
-            }
-            Ok(())
-        })
+// Public control events may belong to another account. Keep them queued
+// until the controller is installed, never forward them to the primary W.
+pub(super) struct Control;
+impl IdentityChanges for Control {
+    fn deliver<'a>(&'a self, _: &'a Change, _: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::MissingService) })
     }
 }

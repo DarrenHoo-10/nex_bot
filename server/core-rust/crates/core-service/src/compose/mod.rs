@@ -53,6 +53,7 @@ pub struct Application {
 }
 const JOBS: &[&[http::jobs::Job]] = &[
     domains::sync_push::JOBS.split_at(1).0,
+    domains::identity::JOBS,
     domains::models::JOBS,
 ];
 impl Application {
@@ -328,6 +329,7 @@ async fn compose(
         auth,
     )
     .with_service(http::jobs::Authorization(job.clone()))
+    .with_service(domains::identity::Publisher(links.auth.clone()))
     .with_service(vault)
     .with_service(devices::gateway(owner, links.clone()))
     .with_service(links.sync(workspace_core))
@@ -336,6 +338,7 @@ async fn compose(
     .with_service(links.files(files_key))
     .with_service(domains::identity::Avatars(links))
     .with_unavailable(unavailable);
+    let state = bridge::install(state, job.clone())?;
     // D23/D24 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.
     let routes: Vec<_> = domains::REGISTRY

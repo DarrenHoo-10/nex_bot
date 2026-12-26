@@ -122,13 +122,18 @@ async fn execute(link: &Channel, headers: HeaderMap, body: Bytes) -> Result<Json
     // A broken or repeated service proof is not a browser session verdict.
     link.verify(&headers, &body)
         .map_err(core_domain::domains::identity::private_failure)?;
-    let service = link.app.service::<domains::devices::Gateway>()?;
-    let store = link.app.store()?;
     let ctx = &link.job;
     let command: Command = serde_json::from_slice(&body).map_err(|_| CoreError::Invalid)?;
     match command {
         Command::Login { instance } => {
-            let devices = store.read(ctx).await?.devices(&service.owner, None).await?;
+            let service = link.app.service::<domains::devices::Gateway>()?;
+            let devices = link
+                .app
+                .store()?
+                .read(ctx)
+                .await?
+                .devices(&service.owner, None)
+                .await?;
             let mut online = std::collections::BTreeSet::new();
             let mut name = None;
             for d in devices.into_iter().filter(|d| d.status == "bound") {
@@ -148,39 +153,118 @@ async fn execute(link: &Channel, headers: HeaderMap, body: Bytes) -> Result<Json
             kind,
             reference,
         } => {
-            if id.is_empty() || reference.is_empty() {
-                return Err(CoreError::Invalid);
-            }
-            let call = Call {
-                deadline: tokio::time::Instant::now() + Duration::from_secs(4),
-                cancel: link.app.shutdown.child_token(),
-            };
-            let fence = ctx.claim(store, &call).await?;
-            let mut tx = store.write(ctx, &fence).await?;
-            let duplicate = tx
-                .accept_delivery("identity.change", &id, RequestHash::of(&body), &id)
-                .await?
-                .is_some();
-            // Check the body against any existing receipt first. Returning
-            // before COMMIT also rolls back a new unsupported delivery.
-            if !matches!(kind.as_str(), "login" | "profile" | "revoked" | "rotated") {
-                return Err(missing("D02 identity lifecycle"));
-            }
-            if !duplicate && kind == "revoked" {
-                tx.unregister_push(&reference).await?;
-            }
-            tx.commit().await?;
-            let sync = link.app.service::<domains::sync_push::Sync>()?;
-            // A rotation references "session:version". Wake subscribers to
-            // recheck each signed version against G. Closing by session alone
-            // would also kill a replacement connection opened before delivery.
-            if kind == "revoked" {
-                sync.streams.revoke(ctx.wid(), &reference);
-                service.close_session(&reference);
-            }
-            // A previous response may have been lost between COMMIT and wake.
-            sync.streams.notify_change(ctx.wid());
+            // Retain the signed wake endpoint for in-flight notifications.
+            notify(
+                &link.app,
+                ctx,
+                &id,
+                &kind,
+                &reference,
+                &Call {
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(4),
+                    cancel: link.app.shutdown.child_token(),
+                },
+            )
+            .await?;
             Ok(Json(json!({"receipt":id})))
         }
     }
+}
+
+use core_domain::domains::{
+    connectors::Delivery,
+    identity::{Change, IdentityChanges, Pending},
+};
+use core_store::{
+    domains::identity::{ConnectorEvents, ConnectorLinks},
+    postgres::PgWrite,
+};
+
+pub(super) fn install(state: http::AppState, job: WorkspaceContext) -> Result<http::AppState> {
+    use domains::identity::{ChangeReceiver, WorkspaceChanges};
+    let receiver = WorkspaceChanges {
+        store: state.store()?.clone(),
+        context: job.clone(),
+        devices: state.service()?,
+        connectors: Arc::new(ConnectorLinks(ConnectorDependencies)),
+        downstream: Arc::new(Notifications {
+            state: state.clone(),
+            job,
+        }),
+    };
+    Ok(state.with_service(ChangeReceiver(Arc::new(receiver))))
+}
+
+// D02 implements the session check and callback withdrawal used by logout.
+// No D17 tool delivery or finance probe is installed by this binding.
+struct ConnectorDependencies;
+impl ConnectorEvents for ConnectorDependencies {
+    fn deliver<'a>(&'a self, _: &'a mut PgWrite, _: Delivery<'a>) -> Pending<'a, Option<String>> {
+        Box::pin(async { Err(missing("D17 delivery")) })
+    }
+    fn audit<'a>(&'a self, _: &'a mut PgWrite, _: &'static str, _: &'a str) -> Pending<'a, ()> {
+        Box::pin(async { Err(missing("D08 audit")) })
+    }
+    fn finance_test<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Pending<'a, Value> {
+        Box::pin(async { Err(missing("D21 finance")) })
+    }
+}
+
+struct Notifications {
+    state: http::AppState,
+    job: WorkspaceContext,
+}
+impl IdentityChanges for Notifications {
+    fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()> {
+        Box::pin(notify(
+            &self.state,
+            &self.job,
+            &change.id,
+            &change.kind,
+            &change.reference,
+            call,
+        ))
+    }
+}
+
+async fn notify(
+    state: &http::AppState,
+    ctx: &WorkspaceContext,
+    id: &str,
+    kind: &str,
+    reference: &str,
+    call: &Call,
+) -> Result<()> {
+    if id.is_empty() || reference.is_empty() {
+        return Err(CoreError::Invalid);
+    }
+    // Facts can advance between attempts. The delivery identity, subject
+    // and event kind must stay stable, including across the bridge upgrade.
+    let body = json!({"type":"change","id":id,"kind":kind,"reference":reference}).to_string();
+    let store = state.store()?;
+    let fence = ctx.claim(store, call).await?;
+    let mut tx = store.write(ctx, &fence).await?;
+    let duplicate = tx
+        .accept_delivery("identity.change", id, RequestHash::of(body.as_bytes()), id)
+        .await?
+        .is_some();
+    if !matches!(kind, "login" | "profile" | "revoked" | "rotated") {
+        return Err(missing("D02 identity lifecycle"));
+    }
+    if !duplicate && kind == "revoked" {
+        tx.unregister_push(reference).await?;
+    }
+    tx.commit().await?;
+    let sync = state.service::<domains::sync_push::Sync>()?;
+    if kind == "revoked" {
+        sync.streams.revoke(ctx.wid(), reference);
+        state
+            .service::<domains::devices::Gateway>()?
+            .close_session(reference);
+    }
+    // A previous response may have been lost between COMMIT and wake.
+    // Rotation wakes streams for version revalidation without closing a
+    // replacement connection opened before delivery.
+    sync.streams.notify_change(ctx.wid());
+    Ok(())
 }

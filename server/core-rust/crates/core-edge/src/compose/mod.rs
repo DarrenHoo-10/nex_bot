@@ -169,6 +169,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         cancel: shutdown.child_token(),
     };
     let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
+    let events = Arc::new(network.changes(Arc::new(bridge::Control)));
     let gateway = Arc::new(Gateway::new(
         store,
         job,
@@ -180,8 +181,8 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             legacy,
             protection: ProtectionLog::open(&c.protection, c.cut_id, c.wid)?,
             index_key: keys[4].clone(),
-            devices: link.clone(),
-            events: link,
+            devices: link,
+            events,
         },
     )?);
     let (public, internal) = gateway.install(shutdown);
@@ -210,7 +211,6 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     );
     Ok(Application {
         public: public.with_service(assets).with_unavailable(disabled),
-        // InternalAuth only accepts the signed identity check at this stage.
         internal,
     })
 }
