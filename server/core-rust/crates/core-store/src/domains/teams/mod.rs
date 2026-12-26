@@ -329,6 +329,10 @@ impl PgWrite {
             )
         }
         if worker.is_null()
+            && !facts
+                .sessions
+                .get(&key)
+                .is_some_and(|d| d["pushable"] == true)
             && matches!(s(&run, "status"), "active" | "paused")
             && matches!(cmd, "pull" | "pull-ack")
         {
@@ -386,7 +390,8 @@ impl PgWrite {
                 "decide" => self.team_decide(&c).await?,
                 "task" => self.team_task_details(&c).await?,
                 "ask" | "note" | "escalate" => self.team_worker_message(&c).await?,
-                "inbox" | "pull" | "pull-ack" => self.team_inbox(&c).await?,
+                "pull" => self.team_pull(&c).await?,
+                "inbox" | "pull-ack" => self.team_inbox(&c).await?,
                 "send" | "reply" => self.team_lead_message(&c).await?,
                 "report" => self.team_report(&c).await?,
                 "start" => self.team_start(&c).await?,
@@ -395,6 +400,12 @@ impl PgWrite {
                 _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
             }
         };
+        if result["ok"] == true
+            && c.worker.is_null()
+            && (matches!(cmd, "guide" | "agents") || (cmd == "start" && c.run.is_null()))
+        {
+            self.team_script(&c.key, cmd, &mut result, now).await?;
+        }
         if call.native && result["ok"] == true && !matches!(cmd, "inbox" | "pull" | "pull-ack") {
             let pending=one!(self,"SELECT to_jsonb(count(*)) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND status='pending' AND read_at IS NULL",c.run_id()).as_i64().unwrap_or_default();
             if pending > 0 {
@@ -427,6 +438,17 @@ impl PgWrite {
 }
 mod bots;
 mod dispatch;
+mod models;
+mod pull;
+mod scripts;
+#[cfg(test)]
+fn legacy_cases() -> V {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/D23/legacy.json"
+    )))
+    .unwrap()
+}
 mod effects;
 mod help;
 mod life;

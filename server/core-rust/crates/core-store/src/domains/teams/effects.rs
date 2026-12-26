@@ -295,8 +295,22 @@ impl PgWrite {
                 V::Null
             }
             "wake-start" | "start" => {
-                self.team_settle_start(cipher, &op, reply, uncertain, now)
-                    .await?
+                let mut response = self
+                    .team_settle_start(cipher, &op, reply, uncertain, now)
+                    .await?;
+                if response["ok"] == true && op["first"] == true {
+                    self.team_script(s(&op["receipt"], "caller"), "start", &mut response, now)
+                        .await?;
+                }
+                if response["ok"] == true
+                    && let (Some(engine), Some(rounds)) = (
+                        op["review"]["engine"].as_str(),
+                        op["review"]["rounds"].as_i64(),
+                    )
+                {
+                    response["text"]=format!("{} 已启用自动审查（{engine}，最多 {rounds} 轮）。中间自动修复和复审，等待验收或裁决通知。\n{}",s(&op,"workerName"),s(&response,"text")).into()
+                }
+                response
             }
             "approve" if ok && !uncertain => {
                 let name = s(&op, "workerName");

@@ -23,8 +23,12 @@ pub(super) fn label(e: &str) -> &str {
     }
 }
 pub(super) fn account(d: &V, e: &str, wanted: &str) -> std::result::Result<Option<String>, String> {
+    let wanted = wanted.trim();
     if wanted.is_empty() {
         return Ok(None);
+    }
+    if d["accountApi"] == false {
+        return Err("电脑端版本过旧，升级后可用".into());
     }
     let all = d["accounts"]
         .as_array()
@@ -72,7 +76,7 @@ fn catalog(c: &Command<'_>, cfg: &V, max: i64) -> V {
         return fail("`--account` 需要同时指定 Agent，例如 `nex models claude --account <账号名>`");
     }
     let account = if models {
-        match account(d, &requested, s(a, "account")) {
+        match account(d, &requested, &field(a, &["account"], 128)) {
             Ok(v) => v,
             Err(e) => return fail(e),
         }

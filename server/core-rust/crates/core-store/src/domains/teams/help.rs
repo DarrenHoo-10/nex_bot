@@ -15,14 +15,10 @@ pub(super) fn guide(cfg: &V, limit: i64, native: bool, worker: bool) -> V {
     } else {
         "- **子会话审批先由主会话处理**：工人触发普通工具权限审批时，系统会先路由给你审核，不会直接打扰用户。常规低风险操作用 `nex approve <请求ID>` 放行或 `--deny` 拒绝；若判定涉及高危/不可逆操作或你不确认，必须用 `nex approve <请求ID> --escalate --reason <原因>` 转交用户本人审批。"
     };
-    let script = s(cfg, "script").trim();
-    let mut data =
-        json!({"dispatchMode":cfg["dispatchMode"],"maxWorkers":limit,"pushable":!native});
+
+    let data =
+        json!({"dispatchMode":cfg["dispatchMode"],"maxWorkers":limit,"pushable":worker||!native});
     let mut text = String::new();
-    if !worker && !script.is_empty() {
-        data["script"] = script.into();
-        text.push_str(&format!("## 用户协作配置脚本\n{script}\n\n"))
-    }
     text.push_str(&format!(r###"
 ## 核心角色边界（开启协作模式时）
 - 主会话以规划、派发、决策和审查闭环为主。实现工作和审查发现的问题通常交给工人。需要时，主会话可以直接修改文件，例如更新方案、文档或记忆，或做小幅修正。

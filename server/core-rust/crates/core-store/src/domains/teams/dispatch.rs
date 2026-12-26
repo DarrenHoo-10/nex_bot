@@ -205,7 +205,7 @@ impl PgWrite {
                 if engine.is_empty() { "(空)" } else { &engine }
             )));
         }
-        let review = match review_spec(a) {
+        let mut review = match review_spec(a) {
             Ok(r) => r,
             Err(e) => return Ok(fail(e)),
         };
@@ -273,8 +273,31 @@ impl PgWrite {
                 return Ok(fail(format!("目标电脑未安装 {e}")));
             }
         }
-        if a.get("model").is_some() && !valid_model(s(a, "model")) {
-            return Ok(fail(format!("无效的模型名：{}", s(a, "model"))));
+        let catalog = if let Some(account) = &account {
+            &d["accountCatalogs"][account]
+        } else {
+            &d["catalogs"][&engine]
+        };
+        let model = match models::resolve(
+            catalog,
+            &engine,
+            &field(a, &["model"], 200),
+            c.retry.is_some(),
+        ) {
+            Ok(model) => model,
+            Err(err) => return Ok(fail(err)),
+        };
+        if let Some(spec) = &mut review
+            && spec["model"].is_string()
+        {
+            let eng = s(spec, "engine");
+            let result = models::resolve(&d["catalogs"][eng], eng, s(spec, "model"), false);
+            let Ok(m) = result else {
+                return Ok(fail(
+                    "未找到唯一的审查模型，请用 nex models 核对 --review-model",
+                ));
+            };
+            spec["model"] = json!(m)
         }
         if !s(a, "effort").is_empty() && !valid_effort(&engine, s(a, "effort")) {
             return Ok(fail(format!("{engine} 不支持推理强度：{}", s(a, "effort"))));
@@ -364,7 +387,7 @@ impl PgWrite {
             c.run_id().to_owned()
         };
         let spec = compact(
-            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":a["model"],"effort":a["effort"],"role":a["role"],"accountId":account,"callRequestId":c.request,"goal":a["goal"],"brief":a["brief"]}),
+            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":model,"effort":a["effort"],"role":a["role"],"accountId":account,"callRequestId":c.request,"goal":a["goal"],"brief":a["brief"]}),
         );
         let (worker, name) = self.team_reserve_worker(&run, &spec, &title, c.now).await?;
         let task = c.retry.clone().unwrap_or_else(id);
@@ -386,7 +409,7 @@ impl PgWrite {
             },
             c.now
         );
-        if let Some(mut r) = review {
+        if let Some(mut r) = review.clone() {
             r["cwd"] = cwd.into();
             r["deviceId"] = device.into();
             r["role"] = "审查".into();
@@ -439,7 +462,7 @@ impl PgWrite {
                 data,
             ));
         }
-        self.team_launch(c.cipher,&worker,&task,json!({"data":data,"receipt":c.receipt(),"name":d["name"],"wake":d["status"]=="sleeping","native":c.call.native}),c.now).await?;
+        self.team_launch(c.cipher,&worker,&task,json!({"first":c.run.is_null(),"review":review,"data":data,"receipt":c.receipt(),"name":d["name"],"wake":d["status"]=="sleeping","native":c.call.native}),c.now).await?;
         let mut res = unknown(&c.request);
         res["error"]=format!("启动 {name} 的结果待确认。设备重连后会自动核对；请运行 `nex status` 或 `nex inbox` 核对，不要重复派发。").into();
         data["status"] = "unknown".into();
