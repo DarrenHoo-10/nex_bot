@@ -3,6 +3,9 @@ pub mod domains;
 #[path = "../../../http/mod.rs"]
 pub mod http;
 
-pub fn router(shutdown: tokio_util::sync::CancellationToken) -> axum::Router {
-    http::router(domains::REGISTRY, shutdown)
+pub use http::AppState as EdgeState;
+pub const OWNER: http::jobs::Owner = http::jobs::Owner::Edge;
+
+pub fn router(state: EdgeState) -> axum::Router {
+    http::router(domains::REGISTRY, state)
 }

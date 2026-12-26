@@ -11,14 +11,17 @@ fn app() -> Router {
     router(
         &[&[
             Route {
+                access: Access::Public,
                 path: "/api/cli-agents/fixture",
                 methods: || get(|| async { ApiError(CoreError::Busy) }),
             },
             Route {
+                access: Access::Public,
                 path: "/api/cli-agents/translate",
                 methods: || post(|| async { ApiError(CoreError::CLI_TRANSLATION_FAILED) }),
             },
             Route {
+                access: Access::Public,
                 path: "/expired",
                 methods: || {
                     get(|| async {
@@ -27,6 +30,7 @@ fn app() -> Router {
                 },
             },
             Route {
+                access: Access::Public,
                 path: "/api/fixture",
                 methods: || {
                     post(|Json(_): Json<serde_json::Map<String, Value>>| async {
@@ -35,7 +39,7 @@ fn app() -> Router {
                 },
             },
         ]],
-        CancellationToken::new(),
+        AppState::locked(CancellationToken::new()),
     )
 }
 
@@ -124,4 +128,107 @@ async fn maps_route_errors_and_hides_extractor_details() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body(response).await, json!({"error":error}));
     }
+}
+
+#[tokio::test]
+async fn authorization_is_required_by_default() {
+    let app = router(
+        &[&[Route::new("/private", || get(|| async { StatusCode::OK }))]],
+        AppState::locked(CancellationToken::new()),
+    );
+    let response = app
+        .oneshot(
+            HttpRequest::get("/private")
+                .body(Body::empty())
+                .expect("fixture"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sse_survives_request_timeout_and_drains_on_shutdown() {
+    use futures_util::{StreamExt, stream};
+    let stop = CancellationToken::new();
+    let app = router(
+        &[&[Route::new("/events", || {
+            get(|| async {
+                let data = stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(100)).await;
+                    Ok::<_, io::Error>("data: x\n\n")
+                })
+                .chain(stream::pending());
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(data),
+                )
+            })
+        })
+        .public()]],
+        AppState::locked(stop.clone()),
+    );
+    let response = app
+        .oneshot(
+            HttpRequest::get("/events")
+                .body(Body::empty())
+                .expect("fixture"),
+        )
+        .await
+        .expect("response");
+    let mut stream = response.into_body().into_data_stream();
+    assert_eq!(
+        stream.next().await.expect("data").expect("bytes"),
+        "data: x\n\n"
+    );
+    stop.cancel();
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn websocket_survives_deadline_and_sends_close_on_shutdown() {
+    use axum::{
+        Extension,
+        extract::ws::{Message, WebSocketUpgrade},
+    };
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as Client;
+    let stop = CancellationToken::new();
+    let app = router(
+        &[&[Route::new("/ws", || {
+            get(
+                |upgrade: WebSocketUpgrade,
+                 Extension(call): Extension<Call>,
+                 Extension(drain): Extension<Drain>| async move {
+                    websocket(upgrade, call, drain, |socket| {
+                        Box::pin(async move {
+                            tokio::time::sleep(Duration::from_secs(100)).await;
+                            socket
+                                .send(Message::Text("alive".into()))
+                                .await
+                                .expect("send");
+                            std::future::pending().await
+                        })
+                    })
+                },
+            )
+        })
+        .public()]],
+        AppState::locked(stop.clone()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fixture");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(serve(listener, app, stop.clone()));
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("upgrade");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(101)).await;
+    tokio::time::resume();
+    assert!(matches!(client.next().await, Some(Ok(Client::Text(_)))));
+    stop.cancel();
+    server.await.expect("join").expect("drained");
+    assert!(matches!(client.next().await, Some(Ok(Client::Close(_)))));
 }

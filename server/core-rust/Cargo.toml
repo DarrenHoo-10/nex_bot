@@ -12,6 +12,7 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "matched-path", "tokio", "ws", "query"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 http-body-util = "=0.1.5"
 regex = "=1.13.1"
 ring = "=0.17.14"

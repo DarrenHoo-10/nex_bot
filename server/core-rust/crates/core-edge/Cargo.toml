@@ -12,6 +12,7 @@ core-domain = { path = "../core-domain" }
 core-wire = { path = "../core-wire" }
 core-store = { path = "../core-store" }
 axum.workspace = true
+futures-util.workspace = true
 http-body-util.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -20,5 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = "=0.29.0"
 tower.workspace = true
 core-store = { path = "../core-store", features = ["test-support"] }

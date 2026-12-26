@@ -111,3 +111,25 @@ pub(super) fn public_text<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     }
     text
 }
+
+pub fn task_failure(value: &str) -> String {
+    let mut reason = value;
+    let mut title = "";
+    if (value.starts_with("定时任务「") || value.starts_with("后台任务「"))
+        && let Some((prefix, rest)) = value.split_once('」')
+        && (1..=200).contains(&prefix.chars().skip(5).count())
+        && !prefix.contains(['\r', '\n'])
+    {
+        reason = rest.trim_start();
+        let candidate = &value[..value.len() - rest.len()];
+        if public_text(candidate, "") == candidate {
+            title = candidate;
+        }
+    }
+    let text = public_text(reason, "任务未能完成，请稍后再试。");
+    if title.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{title}\n{text}")
+    }
+}

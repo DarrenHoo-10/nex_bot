@@ -14,5 +14,7 @@ test-support = ["core-domain/test-support"]
 core-domain = { path = "../core-domain" }
 core-wire = { path = "../core-wire" }
 tokio.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+tokio-util.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true

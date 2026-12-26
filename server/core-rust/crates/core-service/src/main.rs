@@ -10,7 +10,12 @@ async fn main() -> io::Result<()> {
     // Windows development only. The production listener is a private socket.
     #[cfg(not(unix))]
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 8801)).await?;
-    http::serve(listener, router(shutdown.clone()), shutdown).await
+    http::serve(
+        listener,
+        router(http::AppState::locked(shutdown.clone())),
+        shutdown,
+    )
+    .await
 }
 
 #[cfg(unix)]

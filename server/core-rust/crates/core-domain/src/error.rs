@@ -2,6 +2,7 @@ use core_wire::public::{CliErrorCode, NicknameQuota, PublicError, RouteId};
 use time::{OffsetDateTime, UtcOffset};
 
 mod wording;
+pub use wording::task_failure;
 pub type Result<T> = std::result::Result<T, CoreError>;
 
 /// Dynamic diagnostics, parser messages and database errors do not belong here.

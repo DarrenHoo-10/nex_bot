@@ -18,9 +18,40 @@ use uuid::Uuid;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
+pub mod jobs;
+mod state;
+mod streams;
+pub use state::{AppState, Config, RequestAuth};
+pub use streams::{Drain, websocket};
+
+#[derive(Clone, Copy)]
+enum Access {
+    Protected,
+    Write,
+    Public,
+}
+
 pub struct Route {
-    pub path: &'static str,
-    pub methods: fn() -> MethodRouter,
+    path: &'static str,
+    methods: fn() -> MethodRouter<AppState>,
+    access: Access,
+}
+impl Route {
+    pub const fn new(path: &'static str, methods: fn() -> MethodRouter<AppState>) -> Self {
+        Self {
+            path,
+            methods,
+            access: Access::Protected,
+        }
+    }
+    pub const fn public(mut self) -> Self {
+        self.access = Access::Public;
+        self
+    }
+    pub const fn write(mut self) -> Self {
+        self.access = Access::Write;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -71,14 +102,14 @@ async fn missing(uri: Uri) -> Response {
     }
 }
 
-pub fn router(registry: &[&[Route]], shutdown: CancellationToken) -> Router {
+pub fn router(registry: &[&[Route]], state: AppState) -> Router {
     let mut app = Router::new();
     for route in registry.iter().flat_map(|routes| routes.iter()) {
         let id = RouteId(route.path);
         let methods = (route.methods)()
             .route_layer(DefaultBodyLimit::max(id.body_limit()))
             .route_layer(middleware::from_fn_with_state(
-                (id, shutdown.clone()),
+                (id, route.access, state.clone()),
                 bounded,
             ));
         app = app.route(route.path, methods);
@@ -86,6 +117,7 @@ pub fn router(registry: &[&[Route]], shutdown: CancellationToken) -> Router {
     app.method_not_allowed_fallback(missing)
         .fallback(missing)
         .layer(middleware::from_fn(request_id))
+        .with_state(state)
 }
 
 async fn request_id(mut request: Request, next: Next) -> Response {
@@ -105,21 +137,30 @@ async fn request_id(mut request: Request, next: Next) -> Response {
 }
 
 async fn bounded(
-    State((route, shutdown)): State<(RouteId, CancellationToken)>,
+    State((route, access, state)): State<(RouteId, Access, AppState)>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let cancel = shutdown.child_token();
+    let cancel = state.shutdown.child_token();
     let guard = cancel.clone().drop_guard();
-    request.extensions_mut().insert(Call { deadline, cancel });
+    let call = Call {
+        deadline,
+        cancel: cancel.clone(),
+    };
+    request.extensions_mut().insert(call.clone());
     request.extensions_mut().insert(route);
     // Limit acquisition of the initial response only. Never buffer, re-encode
     // or append an error to an already started upgrade, download or SSE stream.
-    match timeout_at(deadline, dispatch(route, request, next)).await {
+    match timeout_at(
+        deadline,
+        dispatch(route, access, &state, &call, request, next),
+    )
+    .await
+    {
         Ok(response) => {
             guard.disarm();
-            response
+            streams::close_sse(response, cancel)
         }
         Err(_) => public_error(CoreError::Timeout.public(route)),
     }
@@ -135,9 +176,16 @@ fn oversized(route: RouteId) -> Response {
     public_error(CoreError::TooLarge.public(route))
 }
 
-async fn dispatch(route: RouteId, request: Request, next: Next) -> Response {
+async fn dispatch(
+    route: RouteId,
+    access: Access,
+    state: &AppState,
+    call: &Call,
+    request: Request,
+    next: Next,
+) -> Response {
     let limit = route.body_limit();
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     if let Some(size) = parts.headers.get(header::CONTENT_LENGTH) {
         match size.to_str().ok().and_then(|s| s.parse::<u64>().ok()) {
             Some(n) if n > limit as u64 => return oversized(route),
@@ -157,6 +205,27 @@ async fn dispatch(route: RouteId, request: Request, next: Next) -> Response {
         }
         Err(_) => return public_error(CoreError::Invalid.public(route)),
     };
+    if !matches!(access, Access::Public) {
+        let ctx = match state.authorize(route, &parts, &bytes, call).await {
+            Ok(ctx) => ctx,
+            Err(error) => return public_error(error.public(route)),
+        };
+        if matches!(access, Access::Write)
+            || !matches!(
+                parts.method,
+                axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+            )
+        {
+            let claim = async { ctx.claim(state.store()?, call).await };
+            match claim.await {
+                Ok(fence) => {
+                    parts.extensions.insert(fence);
+                }
+                Err(error) => return public_error(error.public(route)),
+            }
+        }
+        parts.extensions.insert(ctx);
+    }
     let mut response = next
         .run(Request::from_parts(parts, Body::from(bytes)))
         .await;
@@ -191,19 +260,25 @@ where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Debug,
 {
+    let (sender, mut drain) = tokio::sync::mpsc::channel(1);
+    let router = router.layer(axum::Extension(Drain(sender)));
     let server = axum::serve(listener, router.into_make_service())
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .into_future();
     tokio::pin!(server);
     tokio::select! {
-        result = &mut server => return result,
+        result = &mut server => { result?; shutdown.cancel(); return timeout(DRAIN_TIMEOUT,drain.recv()).await.map(|_|()).map_err(|_|io::ErrorKind::TimedOut.into()); },
         result = stop_signal() => result?,
         () = shutdown.cancelled() => {}
     }
     shutdown.cancel();
-    timeout(DRAIN_TIMEOUT, server)
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    timeout(DRAIN_TIMEOUT, async {
+        server.await?;
+        drain.recv().await;
+        Ok(())
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
 async fn stop_signal() -> io::Result<()> {
