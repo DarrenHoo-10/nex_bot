@@ -17,14 +17,7 @@ struct Case {
     name: String,
     input: String,
     overrides: Vec<Override>,
-    #[serde(flatten)]
-    ordered: Expected,
-    map: Option<Expected>,
     stringify: Option<[String; 2]>,
-}
-
-#[derive(Deserialize)]
-struct Expected {
     en: Option<[String; 2]>,
     zh: Option<[String; 2]>,
 }
@@ -68,6 +61,18 @@ fn check(name: &str, method: &str, text: Option<String>, expected: &Option<[Stri
 }
 
 #[test]
+fn value_preserves_insertion_order_for_collation_ties() {
+    let raw = r#"{"é":1,"e\u0301":2}"#;
+    let value: Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(
+        value.as_object().unwrap().keys().next().unwrap(),
+        "é",
+        "legacy digests require serde_json/preserve_order"
+    );
+    assert_eq!(canonical(&value), "{\"é\":1,\"e\u{301}\":2}");
+}
+
+#[test]
 fn node_preimages_and_digests() {
     let mut lines = FIXTURE.lines();
     let meta: Metadata = serde_json::from_str(lines.next().unwrap()).unwrap();
@@ -83,8 +88,7 @@ fn node_preimages_and_digests() {
             .count()
             >= 200
     );
-    assert!(cases.iter().any(|c| c.ordered.en != c.ordered.zh));
-    assert!(cases.iter().any(|c| c.map.is_some()));
+    assert!(cases.iter().any(|c| c.en != c.zh));
     for case in &cases {
         let name = &case.name;
         let js = ordered(case);
@@ -92,27 +96,24 @@ fn node_preimages_and_digests() {
             name,
             "canonical(en-US)",
             js.canonical(Locale::EnUs),
-            &case.ordered.en,
+            &case.en,
         );
         check(
             name,
             "canonical(zh-CN)",
             js.canonical(Locale::ZhCn),
-            &case.ordered.zh,
+            &case.zh,
         );
         check(name, "JSON.stringify", json_stringify(&js), &case.stringify);
 
         if case.overrides.is_empty() {
             let plain: Value = serde_json::from_str(&case.input).unwrap();
-            // Verify against the old helper given the same key order that
-            // survived parsing. The ordered input above always uses the original.
-            let expected = case.map.as_ref().unwrap_or(&case.ordered);
-            check(name, "Value default", Some(canonical(&plain)), &expected.en);
+            check(name, "Value default", Some(canonical(&plain)), &case.en);
             check(
                 name,
                 "Value zh-CN",
                 Some(canonical_with_locale(&plain, Locale::ZhCn)),
-                &expected.zh,
+                &case.zh,
             );
         }
     }

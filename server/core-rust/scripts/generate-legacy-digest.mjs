@@ -23,16 +23,6 @@ const en = legacy('en-US');
 const zh = legacy('zh-CN');
 const { hash } = en;
 
-// A serde_json::Value has already lost insertion order. Generate a second
-// oracle only when that loss changes a stable tie in the legacy comparator.
-function mapOrder(value) {
-  if (Array.isArray(value)) return value.map(mapOrder);
-  if (value === null || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value)
-    .sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
-    .map(([key, item]) => [key, mapOrder(item)]));
-}
-
 const cases = [];
 function add(name, input, overrides = []) {
   let value = JSON.parse(input);
@@ -46,17 +36,8 @@ function add(name, input, overrides = []) {
     }
   }
   const output = text => text === undefined ? null : [text, hash(text)];
-  const row = { name, input, overrides, en: output(en.canonical(value)),
-    zh: output(zh.canonical(value)), stringify: output(JSON.stringify(value)) };
-  if (!overrides.length) {
-    const sorted = mapOrder(value);
-    const english = en.canonical(sorted);
-    const chinese = zh.canonical(sorted);
-    if (english !== row.en[0] || chinese !== row.zh[0]) {
-      row.map = { en: output(english), zh: output(chinese) };
-    }
-  }
-  cases.push(row);
+  cases.push({ name, input, overrides, en: output(en.canonical(value)),
+    zh: output(zh.canonical(value)), stringify: output(JSON.stringify(value)) });
 }
 
 for (const number of [

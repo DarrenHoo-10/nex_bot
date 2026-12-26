@@ -2,8 +2,8 @@
 //! raw text, canonical(value), or JSON.stringify(value). Never canonicalize
 //! a signature or replace a domain's existing pre-processing with this module.
 //!
-//! For fixed fields use `hash(&canonical(&value))`. For external keys or
-//! JSON.stringify, preserve insertion order from the start.
+//! The workspace enables serde_json/preserve_order. Use `hash(&canonical(&value))`
+//! on the original JSON. Use JsValue for explicit undefined or JSON.stringify.
 //!
 //! ```
 //! use core_domain::legacy_digest::{JsValue, Locale, json_stringify};
@@ -60,15 +60,15 @@ pub fn hash(text: &str) -> String {
     hex
 }
 
-/// English default, independent of the host locale. For arbitrary object
-/// keys use JsValue directly from the source JSON: Value may have already
-/// reordered *distinct* keys that compare equal, such as é and e + U+0301.
+/// English default, independent of the host locale. Parse Value from the
+/// original JSON with preserve_order so distinct keys that compare equal
+/// (such as é and e + U+0301) keep their insertion order. JSONB loses it.
 pub fn canonical(value: &Value) -> String {
     canonical_with_locale(value, Locale::default())
 }
 
 /// As with [canonical], the order of collation ties is the map's iteration
-/// order. Select [JsValue::canonical] when the input can contain such ties.
+/// order. Use [JsValue::canonical] for explicit undefined values.
 pub fn canonical_with_locale(value: &Value, locale: Locale) -> String {
     let mut out = String::new();
     Node::Json(value).write(&mut out, Some(locale));

@@ -45,10 +45,10 @@ G 组合根分别创建 `public_state` 和 `internal_state`，**必须注入不�
 各域必须统一使用 `core_domain::legacy_digest`，禁止各自实现排序或数字格式化。先复现旧调用点的选字段、去重、数组顺序和文本处理，再按旧代码选择输入。
 
 - `hash(text)` 按 UTF-8 取 SHA-256 小写十六进制。普通 Bot 消息直接传处理后的正文。需要二进制收据时对同一段原文调用 `RequestHash::of(text.as_bytes())`，避免重复哈希。
-- 旧版 `hash(canonical(...))` 的固定字段用 `hash(&canonical(&value))`。默认固定 `en-US`，确认旧服务的排序环境后可用 `canonical_with_locale(&value, Locale::ZhCn)`。切换前核对原 Node 进程的 ICU 版本及 `Intl.Collator().resolvedOptions()`。
-- 外部键名或旧版 `hash(JSON.stringify(...))` 必须保留插入顺序。用 `serde_json::from_slice::<JsValue>(raw)?` 直接读原文，分别取 `value.canonical(locale)` 或 `json_stringify(&value)` 后再哈希。后者仅提前排列整数索引键。普通 `Value` 和 JSONB 无法恢复插入顺序，连 `localeCompare` 相等的不同键也可能颠倒。
+- 旧版 `hash(canonical(...))` 用 `hash(&canonical(&value))`。默认固定 `en-US`，与旧服务一致。其他排序环境可显式指定，如 `canonical_with_locale(&value, Locale::ZhCn)`。
+- 工作区启用 `serde_json/preserve_order`，从原始 JSON 解析的 `Value` 保留插入顺序，`localeCompare` 相等的不同键也能按原序处理。JSONB 读回后无法恢复这个顺序。旧版 `hash(JSON.stringify(...))` 用 `serde_json::from_slice::<JsValue>(raw)?` 解析原文，取 `json_stringify(&value)` 后再哈希，仅提前排列整数索引键。
 
-显式 `undefined` 用 `JsValue::Undefined` 构造，根值返回 `None`，不可当成缺字段、`null` 或空串。数字按 JS 双精度舍入，超安全整数可能合并。孤立 UTF-16 代理项和溢出数字在 JSON 解析时拒绝。见[可执行示例](crates/core-domain/src/legacy_digest.rs)。用完整 ICU 的 Node 24 运行 `node scripts/generate-legacy-digest.mjs` 可从旧版生成固定对照样本。
+显式 `undefined` 用 `JsValue::Undefined` 构造，旧版 canonical 用 `value.canonical(locale)`。两种编码的根值为 `undefined` 时返回 `None`，不可当成缺字段、`null` 或空串。数字按 JS 双精度舍入，超安全整数可能合并。孤立 UTF-16 代理项和溢出数字在 JSON 解析时拒绝。见[可执行示例](crates/core-domain/src/legacy_digest.rs)。用完整 ICU 的 Node 24 运行 `node scripts/generate-legacy-digest.mjs` 可从旧版生成固定对照样本。
 
 ### 服务、提取器和后台任务
 
