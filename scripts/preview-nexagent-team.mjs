@@ -650,7 +650,7 @@ let teamSettings = {
   enabledEngines: ["claude", "codex", "agy"],
   installedEngines: ["claude", "codex", "agy"],
   defaultPermissions: { claude: "default", codex: "readonly", agy: "full" },
-  limits: { mailPerHour: 60, idlePauseHours: 24, circuitBreakerFailures: 3 },
+  limits: { mailPerHour: 1000, idlePauseHours: 24, circuitBreakerFailures: 3 },
 };
 
 const TONE_BEFORE = ".na-stage .cli-app .cli-row[aria-current=\"true\"] {\n  background: var(--na-selected);\n}\n.na-stage .cli-app .cli-row:hover {\n  background: var(--na-hover);\n}";
