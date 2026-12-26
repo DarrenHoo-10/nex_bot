@@ -72,12 +72,34 @@ pub struct Dispatch {
 
 pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND status NOT IN ('confirmed','withdrawn') ORDER BY seq,id LIMIT 200";
 
-pub(super) const READY_HEADS: &str = "SELECT w.session_key FROM app.cli_agent_workbench w JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id
- LEFT JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
- JOIN LATERAL (SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND status IN ('pending','claimed') ORDER BY CASE WHEN status='claimed' THEN 0 WHEN revises_message_id IS NOT NULL OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1) h ON h.status='pending'
- WHERE w.wid=app.current_wid() AND w.device_id=ANY($1) AND w.deleted_at IS NULL AND NOT EXISTS(SELECT FROM app.cli_board_changes g WHERE g.wid=w.wid AND g.workbench_id=w.id) AND w.archived=0 AND q.paused=0
+// Start with the sparse pending set. The bounded lookups below keep a
+// workspace with thousands of dormant sessions off the one-second hot path.
+pub(super) const READY_HEADS:&str="WITH candidates AS MATERIALIZED (
+    SELECT DISTINCT workbench_id FROM app.cli_agent_outbox
+    WHERE wid=app.current_wid() AND status='pending'
+)
+SELECT w.session_key FROM candidates c
+JOIN LATERAL (
+  SELECT wid,id,session_key,pending_handoff_json FROM app.cli_agent_workbench
+  WHERE wid=app.current_wid() AND id=c.workbench_id AND device_id=ANY($1) AND deleted_at IS NULL AND archived=0
+  LIMIT 1
+) w ON true
+JOIN LATERAL (
+  SELECT 1 FROM app.cli_agent_queue_state WHERE wid=w.wid AND workbench_id=w.id AND paused=0 LIMIT 1
+) q ON true
+LEFT JOIN LATERAL (
+  SELECT state FROM app.cli_agent_sessions WHERE wid=w.wid AND key=w.session_key LIMIT 1
+) s ON true
+JOIN LATERAL (
+  SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o
+  WHERE o.wid=w.wid AND o.workbench_id=w.id AND o.status IN ('pending','claimed')
+  ORDER BY CASE WHEN status='claimed' THEN 0 WHEN revises_message_id IS NOT NULL
+    OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1
+) h ON h.status='pending'
+WHERE NOT EXISTS(SELECT FROM app.cli_board_changes g WHERE g.wid=w.wid AND g.workbench_id=w.id)
  AND (h.delivery='steer' AND s.state IN ('running','waiting') OR h.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
- AND (w.pending_handoff_json IS NOT NULL OR s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting'))) ORDER BY h.created_at,w.id LIMIT 32";
+ AND (w.pending_handoff_json IS NOT NULL OR s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting')))
+ORDER BY h.created_at,w.id LIMIT 32";
 
 impl<M> PgTx<M> {
     pub async fn cli_entry_view(&mut self, id: &str, c: &WorkspaceCipher) -> Result<Value> {

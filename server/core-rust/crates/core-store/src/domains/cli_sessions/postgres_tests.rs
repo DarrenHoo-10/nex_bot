@@ -173,6 +173,21 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
                 store.renew_current().await.unwrap()
             }
             let mut tx = store.write(&ctx, &f).await.unwrap();
+            // Populate the join targets as well as the outbox. One thousand
+            // workbenches share the requested device, only one has a ready head.
+            let end = (start + 249).min(9999);
+            sqlx::query("INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+                SELECT app.current_wid(),CASE WHEN n<1000 THEN 'd' ELSE 'other' END||':pi:'||n,CASE WHEN n<1000 THEN 'd' ELSE 'other' END,
+                'pi',n::text,'','/demo','idle',1,1,1 FROM generate_series($1::bigint,$2::bigint)n")
+                .bind(start).bind(end).execute(tx.connection()).await.unwrap();
+            sqlx::query("INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,created_at,updated_at)
+                SELECT app.current_wid(),'w'||n,CASE WHEN n<1000 THEN 'd' ELSE 'other' END||':pi:'||n,
+                CASE WHEN n<1000 THEN 'd' ELSE 'other' END,1,1 FROM generate_series($1::bigint,$2::bigint)n")
+                .bind(start).bind(end).execute(tx.connection()).await.unwrap();
+            sqlx::query("INSERT INTO app.cli_agent_queue_state(wid,workbench_id,session_key,paused,updated_at)
+                SELECT app.current_wid(),'w'||n,CASE WHEN n<1000 THEN 'd' ELSE 'other' END||':pi:'||n,n%2,1
+                FROM generate_series($1::bigint,$2::bigint)n")
+                .bind(start).bind(end).execute(tx.connection()).await.unwrap();
             sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
  SELECT app.current_wid(),n::text,CASE WHEN n%100<10 THEN 'd' ELSE 'other-'||(n%100)::text END,
  'd:pi:n',CASE WHEN n=1 THEN 'start' ELSE 'send' END,'{}',CASE WHEN n%10=0 THEN 'unknown' ELSE 'succeeded' END,'test',n
@@ -192,7 +207,16 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
  .bind(start).bind(start+249).bind(&body).execute(tx.connection()).await.unwrap();
             tx.commit().await.unwrap();
         }
-        for name in ["cli_agent_items", "cli_agent_ops", "cli_agent_outbox"] {
+        db.seed(&store,&ctx,&f,"INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,turn_device_ended_at)
+            VALUES(app.current_wid(),'d:pi:2','ws','owner',9)").await;
+        for name in [
+            "cli_agent_items",
+            "cli_agent_ops",
+            "cli_agent_outbox",
+            "cli_agent_workbench",
+            "cli_agent_sessions",
+            "cli_agent_queue_state",
+        ] {
             sqlx::query(&format!("ANALYZE app.{name}"))
                 .execute(&db.admin)
                 .await
@@ -235,7 +259,31 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
             .fetch_all(read.connection())
             .await
             .unwrap();
+        for table in [
+            "cli_agent_workbench",
+            "cli_agent_sessions",
+            "cli_agent_queue_state",
+            "cli_agent_outbox",
+        ] {
+            assert!(
+                !plan
+                    .iter()
+                    .any(|s: &String| s.contains(&format!("Seq Scan on {table}"))),
+                "{plan:#?}"
+            );
+        }
         indexed(plan, "cli_agent_outbox", "cli_pending_heads");
+        let plan=sqlx::query_scalar(&explain("SELECT paused FROM app.cli_agent_queue_state WHERE wid=app.current_wid() AND session_key=$1"))
+            .bind("d:pi:2").fetch_all(read.connection()).await.unwrap();
+        indexed(plan, "cli_agent_queue_state", "cli_queue_state_session");
+        let plan = sqlx::query_scalar(&explain(tasks::ELIGIBLE))
+            .bind("d:pi:2")
+            .bind(9i64)
+            .fetch_all(read.connection())
+            .await
+            .unwrap();
+        indexed(plan, "cli_agent_queue_state", "cli_queue_state_session");
+        assert!(read.cli_eligible("d:pi:2", 9).await.unwrap());
         let page = read
             .cli_page("d:pi:n", Some("1000"), false, &c)
             .await
