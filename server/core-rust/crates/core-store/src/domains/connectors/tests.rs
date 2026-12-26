@@ -168,7 +168,7 @@ fn config() -> Config {
         allow_private: false,
     }
 }
-const SEED: &str = "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()); INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active'); INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');";
+const SEED: &str = "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()); INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active'); INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','local-owner','active');";
 #[tokio::test]
 async fn oauth_consume_refresh_race_and_revocation() {
     async fn scenario(db: Database) {
