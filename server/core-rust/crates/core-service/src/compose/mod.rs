@@ -44,7 +44,7 @@ pub struct Settings {
     pub public_core: String,
     pub workspace_core: String,
     pub origin: String,
-    pub cipher: Arc<WorkspaceCipher>,
+    pub cipher: WorkspaceCipher,
     pub files_key: WorkspaceCipher,
     pub vault: VaultKey,
 }
@@ -242,6 +242,15 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.insert((Method::POST, path), "D24 cli_environment / D08 audit");
     }
+    // Accept/cancel are fully transactional D23 operations. Stopping a
+    // session needs D25 delivery. A Bot answer requires D08 and D13.
+    for path in ["/api/bots/dispatches/accept", "/api/bots/dispatches/cancel"] {
+        map.remove(&(Method::POST, path));
+    }
+    map.insert(
+        (Method::POST, "/api/bots/collaborations/decide"),
+        "D23 teams / D08 D13",
+    );
     map.insert(
         (Method::POST, "/api/client/push/register"),
         "D03 APNs / D02",
@@ -321,12 +330,6 @@ async fn compose(
         host: None,
         nex_user: None,
     };
-    let links = Arc::new(adapters::Links::new(
-        auth.clone(),
-        origin,
-        cipher,
-        store.clone(),
-    )?);
     let mut unavailable = unavailable();
     let placeholders: Vec<_> = legacy::missing_routes()
         .into_iter()
@@ -346,19 +349,23 @@ async fn compose(
             core_id: public_core.into(),
             now: std::time::SystemTime::now,
         },
-        store,
-        auth,
+        store.clone(),
+        auth.clone(),
     )
-    .with_service(http::jobs::Authorization(job.clone()))
-    .with_service(domains::identity::Publisher(links.auth.clone()))
-    .with_service(vault)
-    .with_service(devices::gateway(owner, links.clone()))
-    .with_service(links.sync(workspace_core))
-    .with_service(links.models())
-    .with_service(links.bots(protection)?)
-    .with_service(links.files(files_key))
-    .with_service(domains::identity::Avatars(links))
-    .with_unavailable(unavailable);
+    .with_service(cipher)
+    .with_service(domains::teams::TeamLogins(Box::new(adapters::TeamOwner)));
+    let links = Arc::new(adapters::Links::new(auth, origin, state.service()?, store)?);
+    let state = state
+        .with_service(http::jobs::Authorization(job.clone()))
+        .with_service(domains::identity::Publisher(links.auth.clone()))
+        .with_service(vault)
+        .with_service(devices::gateway(owner, links.clone()))
+        .with_service(links.sync(workspace_core))
+        .with_service(links.models())
+        .with_service(links.bots(protection)?)
+        .with_service(links.files(files_key))
+        .with_service(domains::identity::Avatars(links))
+        .with_unavailable(unavailable);
     let state = bridge::install(state, job.clone())?;
     let state = cli::install(state);
     // D23/D24 replace legacy placeholders. Preserve the same-site gate
@@ -473,7 +480,7 @@ pub async fn start() -> io::Result<()> {
             public_core: c.core_id,
             workspace_core: c.workspace_core_id,
             origin: c.origin,
-            cipher: Arc::new(WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?),
+            cipher: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
             files_key: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
             vault: VaultKey::from_root(&*root, None).map_err(|_| invalid())?,
         },

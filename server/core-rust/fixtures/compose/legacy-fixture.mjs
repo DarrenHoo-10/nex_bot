@@ -64,6 +64,10 @@ const app = await createPersonalApp({
 if (process.argv[5] === 'routes') {
   // A provider with no credential. Only local settings can be changed.
   app.store.run("INSERT INTO model_connections(id,workspace_id,owner_user_id,display_name,provider_id,endpoint,default_model,status,enabled,created_at) VALUES('compose',?,?,'Compose','openai','https://example.invalid/v1','demo','disabled',0,1)", app.store.workspace, app.store.owner);
+  const botId = app.store.createBot("Team fixture", "");
+  for (const [id, state] of [["approve", "needs_user"], ["cancel", "running"]]) {
+    app.store.run("INSERT INTO bot_cli_dispatches(id,bot_id,session_key,title,status,sent_at,created_at,updated_at) VALUES(?,?,?,'Offline',?,1,1,1)", id, botId, "dev:pi:" + id, state);
+  }
   const { code } = app.externalBots.startPairing({ platform: 'dot' }, app.origin);
   const { token } = app.externalBots.pair({ code }, app.origin);
   writeFileSync('external.fixture', token, { mode: 0o600, flag: 'wx' });

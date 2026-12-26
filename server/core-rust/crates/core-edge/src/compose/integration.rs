@@ -405,7 +405,7 @@ async fn scenario(db: Database, end: End) {
         public_core: "core".into(),
         workspace_core: "personal".into(),
         origin: origin.clone(),
-        cipher: Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
+        cipher: WorkspaceCipher::from_root(&root, None).unwrap(),
         files_key: WorkspaceCipher::from_root(&root, None).unwrap(),
         vault: VaultKey::from_root(&root, None).unwrap(),
     };

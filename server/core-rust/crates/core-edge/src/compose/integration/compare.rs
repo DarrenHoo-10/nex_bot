@@ -23,6 +23,10 @@ impl Peer {
         fence: &core_domain::access::WriteFence,
     ) {
         if !self.external.is_empty() {
+            db.seed(&db.other,ctx,fence,"INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'team','personal','local-owner','active','Team fixture');
+                INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at) VALUES
+                (app.current_wid(),'approve','team','dev:pi:approve','Offline','needs_user',1,1,1),
+                (app.current_wid(),'cancel','team','dev:pi:cancel','Offline','running',1,1,1)").await;
             db.seed(&db.other, ctx, fence, "INSERT INTO app.model_connections(wid,id,workspace_id,owner_user_id,display_name,provider_id,endpoint,default_model,status,enabled,created_at)
                 VALUES(app.current_wid(),'compose','personal','local-owner','Compose','openai','https://example.invalid/v1','demo','disabled',false,1)").await;
         }

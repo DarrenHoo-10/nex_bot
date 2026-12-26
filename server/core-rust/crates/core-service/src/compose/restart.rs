@@ -81,7 +81,7 @@ async fn run(db: core_store::postgres::fixture::Database) {
         public_core: "core".into(),
         workspace_core: "personal".into(),
         origin: format!("http://{addr}"),
-        cipher: Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
+        cipher: WorkspaceCipher::from_root(&root, None).unwrap(),
         files_key: WorkspaceCipher::from_root(&root, None).unwrap(),
         vault: VaultKey::from_root(&root, None).unwrap(),
     };

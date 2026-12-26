@@ -396,3 +396,21 @@ impl bots::Objects for Links {
         not_connected()
     }
 }
+
+pub(super) struct TeamOwner;
+impl core_domain::domains::teams::LoginSource for TeamOwner {
+    fn classify(&self, ctx: &WorkspaceContext) -> Result<core_domain::domains::teams::Login> {
+        use core_domain::domains::teams::Login;
+        // Only D02-confirmed local-owner grants arrive here. Finance is
+        // served by its own signed route and cannot inherit owner access.
+        Ok(
+            if matches!(ctx.principal(),Principal::User(id) if id=="local-owner")
+                && ctx.session().is_some()
+            {
+                Login::Owner
+            } else {
+                Login::Other
+            },
+        )
+    }
+}

@@ -60,6 +60,7 @@ impl Pair<'_> {
         self.bots(user, db, wid).await;
         self.models(user).await;
         self.cli(user).await;
+        self.teams(user, db, wid).await;
         let profile = &["/nickname", "/isCustom", "/quota/used", "/quota/limit"];
         self.fields(
             user,
@@ -301,5 +302,42 @@ impl Pair<'_> {
         assert_eq!(a["worktree"]["name"], "offline");
         assert_eq!(b["code"], "domain_unavailable");
         assert!(b["error"].as_str().unwrap().contains("D08"));
+    }
+}
+
+impl Pair<'_> {
+    async fn teams(&mut self, user: (&str, &str), db: &Database, wid: Uuid) {
+        for (path, input, result) in [
+            (
+                "/api/bots/dispatches/accept",
+                json!({"id":"approve"}),
+                "/accepted",
+            ),
+            (
+                "/api/bots/dispatches/cancel",
+                json!({"key":"dev:pi:cancel"}),
+                "/cancelled",
+            ),
+        ] {
+            self.fields(
+                user,
+                "POST",
+                path,
+                input.clone(),
+                200,
+                &["/ok", result, "/id", "/key"],
+            )
+            .await;
+            self.fields(user, "POST", path, input, 200, &["/ok", result])
+                .await;
+        }
+        let result: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM app.bot_cli_dispatches WHERE wid=$1 ORDER BY id",
+        )
+        .bind(wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(result, ["accepted", "cancelled"]);
     }
 }
