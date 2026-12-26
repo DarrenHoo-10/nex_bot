@@ -79,6 +79,16 @@ impl LegacyAccounts for Dependencies {
             if g.upstream.subject != "new" {
                 return Err(CoreError::Forbidden);
             }
+            if g.name == "Auto device" {
+                assert_eq!(g.new_account, Some(""));
+                assert_eq!(
+                    g.instance,
+                    Some(hash("f9876543-1234-4123-8123-123456789abc").as_str())
+                );
+                assert_eq!(g.upstream.email.as_deref(), Some("new@example.org"));
+            } else {
+                assert!(g.new_account.is_none());
+            }
             Ok(Login {
                 token: "enrolled".into(),
                 session_id: "new-client".into(),
@@ -142,6 +152,8 @@ struct Counters {
     resume: tokio::sync::Notify,
     status: AtomicUsize,
     logout: AtomicUsize,
+    logout_response: AtomicUsize,
+    registrations: AtomicUsize,
     sms: AtomicUsize,
     exchange: AtomicUsize,
     code: AtomicUsize,
@@ -168,27 +180,29 @@ impl Drop for Fixture {
 fn registration_reply(data: Value, code: bool) -> (axum::http::StatusCode, Json<Value>) {
     use axum::http::StatusCode;
     let email = data["email"].as_str().unwrap_or_default();
-    let invited = email == "invited@example.org";
-    if email == "closed@example.org" {
+    let error = match email {
+        "closed@example.org" => Some((503, "registration_unavailable")),
+        "invited@example.org" => Some((403, "invalid_invite")),
+        "taken@example.org" => Some((409, "exists")),
+        "busy@example.org" => Some((429, "busy")),
+        "broken@example.org" => Some((500, "other")),
+        _ => None,
+    };
+    if let Some((status, code)) = error {
         return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error":"registration_unavailable"})),
-        );
-    }
-    if invited && data["invite"] != "ABCD-2345-XYZA-6723-PQRS" {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"invalid_invite"})),
+            StatusCode::from_u16(status).unwrap(),
+            Json(json!({"error":code})),
         );
     }
     let mut expected = json!({"email":email});
     if !code {
-        expected["displayName"] = json!("Dev");
+        expected["displayName"] = if email == "dev@example.org" {
+            json!("Dev")
+        } else {
+            json!(default_name("", email))
+        };
         expected["code"] = json!("123456");
         expected["password"] = json!("synthetic");
-    }
-    if invited {
-        expected["invite"] = data["invite"].clone();
     }
     if data != expected {
         return (
@@ -208,6 +222,17 @@ async fn fixture_with_receivers(
     db: &Database,
     receiver: Arc<dyn IdentityChanges>,
     node_router: Option<Router>,
+) -> Fixture {
+    fixture_settings(db, receiver, node_router, false).await
+}
+async fn sms_fixture(db: &Database) -> Fixture {
+    fixture_settings(db, Arc::new(Dependencies), None, true).await
+}
+async fn fixture_settings(
+    db: &Database,
+    receiver: Arc<dyn IdentityChanges>,
+    node_router: Option<Router>,
+    phone_enabled: bool,
 ) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
@@ -252,7 +277,13 @@ async fn fixture_with_receivers(
     type Stats = Extension<Arc<Counters>>;
     let server=Router::new()
         .route(provider::PASSWORD,post(move |Json(v):Json<Value>|async move{
-            if v["email"]=="new@example.org"{login("new","4")}else{login("one","1")}
+            match v["email"].as_str() {
+                Some("badpassword@example.org")=>return StatusCode::UNAUTHORIZED.into_response(),
+                Some("new@example.org")=>login("new","4"),
+                Some("mismatch@example.org")=>login("other","1"),
+                Some("refused@example.org")=>login("old","3"),
+                _=>login("one","1"),
+            }.into_response()
         }))
         .route("/v1/nexbot/session",get(move |h:HeaderMap,Extension(stats):Stats|async move{
             let cookie=h["cookie"].to_str().unwrap();
@@ -262,7 +293,7 @@ async fn fixture_with_receivers(
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             Json(json!({"user":{"userId":id,"displayName":"Login name","isInternal":!stats.public_account.load(SeqCst)}}))
         }))
-        .route("/v1/nexbot/logout",post(|Extension(c):Stats|async move{c.logout.fetch_add(1,SeqCst);Json(json!({}))}))
+        .route("/v1/nexbot/logout",post(|Extension(c):Stats|async move{c.logout.fetch_add(1,SeqCst);(StatusCode::from_u16(c.logout_response.load(SeqCst) as u16).unwrap_or(StatusCode::OK),Json(json!({})))}))
         .route(provider::DELETE,post(|Extension(c):Stats|async move{
             c.delete_sent.fetch_add(1,SeqCst);
             let status=c.delete.load(SeqCst) as u16;
@@ -288,7 +319,7 @@ async fn fixture_with_receivers(
         .layer(Extension(counters))
         .route(
             "/v1/nexbot/providers",
-            get(|| async { Json(json!({"google":true})) }),
+            get(|| async { Json(json!({"google":true,"phone":true})) }),
         )
         .route(
             "/v1/nexbot/register/code",
@@ -296,7 +327,19 @@ async fn fixture_with_receivers(
         )
         .route(
             "/v1/nexbot/register",
-            post(|Json(data): Json<Value>| async move { registration_reply(data, false) }),
+            post(|Extension(c):Stats,Json(data): Json<Value>| async move {
+                c.registrations.fetch_add(1,SeqCst);
+                if data["email"]=="lost@example.org" {
+                    // The provider accepted the request, but the response
+                    // stream breaks before the registration receipt arrives.
+                    let broken=futures_util::stream::iter([
+                        Ok("{"),
+                        Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                    ]);
+                    return ([(header::CONTENT_TYPE,"application/json")],Body::from_stream(broken)).into_response();
+                }
+                registration_reply(data, false).into_response()
+            }).layer(Extension(counts.clone())),
         )
         .route(
             "/v1/nexbot/account/methods",
@@ -345,24 +388,26 @@ async fn fixture_with_receivers(
     } else {
         Arc::new(Dependencies)
     };
-    let g = Arc::new(
-        Gateway::new(
-            store,
-            ctx,
-            network,
-            provider,
-            vault,
-            ("core", "https://example.org"),
-            Bindings {
-                events,
-                legacy: legacy_accounts,
-                devices: Arc::new(Dependencies),
-                protection: ProtectionLog::memory(db.cut),
-                index_key: key(5),
-            },
-        )
-        .unwrap(),
-    );
+    let mut g = Gateway::new(
+        store,
+        ctx,
+        network,
+        provider,
+        vault,
+        ("core", "https://example.org"),
+        Bindings {
+            events,
+            legacy: legacy_accounts,
+            devices: Arc::new(Dependencies),
+            protection: ProtectionLog::memory(db.cut),
+            index_key: key(5),
+        },
+    )
+    .unwrap()
+    .ingress(&["localhost:8800".into()], None, None)
+    .unwrap();
+    g.phone_enabled = phone_enabled;
+    let g = Arc::new(g);
     let (a, b) = g.clone().install(CancellationToken::new());
     let assets = crate::domains::public_assets::Assets::new(
         None,
@@ -918,6 +963,17 @@ async fn owner_link_requires_a_local_bootstrap_on_both_steps() {
         };
         let (_, status) = run(&f.public, local("/api/auth/status", None), 200).await;
         assert_eq!(status["canInitialize"], true);
+        let (_, branch) = run(
+            &f.public,
+            req(
+                "/api/auth/email/continue",
+                "",
+                Some(json!({"email":" DEV@example.org "})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(branch, json!({"status":"login","email":"dev@example.org"}));
         let account = json!({"account":"dev@example.org"});
         run(
             &f.public,
@@ -1445,106 +1501,7 @@ async fn validation_order_and_terminal_state_messages() {
     .await
 }
 
-#[test]
-fn register_invite_validates_raw_length_before_trimming() {
-    use routes::register_invite;
-    assert!(register_invite(None).unwrap().is_none());
-    assert!(register_invite(Some(&json!(""))).unwrap().is_none());
-    for length in [20, 64] {
-        let raw = json!("x".repeat(length));
-        assert!(
-            register_invite(Some(&raw))
-                .unwrap()
-                .is_some_and(|s| s == "X".repeat(length))
-        );
-    }
-    let minimum = "a".repeat(20);
-    let padded = json!(format!("\u{feff}{minimum}\u{3000}"));
-    assert!(
-        register_invite(Some(&padded))
-            .unwrap()
-            .is_some_and(|s| s == "A".repeat(20))
-    );
-    for bad in [
-        Value::Null,
-        json!(false),
-        json!(3),
-        json!([]),
-        json!({}),
-        json!(" "),
-        json!("a".repeat(19)),
-        json!("a".repeat(65)),
-        json!(format!(" {}", "a".repeat(64))),
-        json!(format!("{minimum}\n")),
-        json!(format!("\u{0085}{minimum}")),
-        json!(format!("{minimum} x")),
-        json!(format!("{minimum}é")),
-        json!(format!("{minimum}_")),
-        json!(format!("{minimum}0")),
-        json!(format!("{minimum}1")),
-        json!(format!("{minimum}8")),
-        json!(format!("{minimum}9")),
-    ] {
-        let Err(e) = register_invite(Some(&bad)) else {
-            panic!("invalid registration field accepted")
-        };
-        assert_eq!(e, error(400, "请输入有效的邀请码"));
-    }
-}
-
-#[tokio::test]
-async fn register_routes_omit_empty_invites_and_support_in_place_retry() {
-    async fn scenario(db: Database) {
-        let f = fixture(&db).await;
-        for (path, status, success) in [
-            ("/api/auth/register/code", 202, "accepted"),
-            ("/api/auth/register", 201, "registered"),
-        ] {
-            let mut data = json!({
-                "email":"dev@example.org","displayName":"Dev",
-                "code":"123456","password":"synthetic","role":"admin"
-            });
-            for empty in [false, true] {
-                if empty {
-                    data["invite"] = json!("");
-                }
-                let (h, v) = run(&f.public, req(path, "", Some(data.clone())), status).await;
-                assert_eq!(v, json!({"status":success}));
-                assert!(!h.contains_key("set-cookie"));
-            }
-            data["email"] = json!("invited@example.org");
-            data.as_object_mut().unwrap().remove("invite");
-            let (_, missing) = run(&f.public, req(path, "", Some(data.clone())), 409).await;
-            assert_eq!(
-                missing,
-                json!({"error":"请输入有效的邀请码","code":"invite_required"})
-            );
-            data["invite"] = json!("invalid\ninput");
-            let (_, malformed) = run(&f.public, req(path, "", Some(data.clone())), 400).await;
-            assert_eq!(malformed, json!({"error":"请输入有效的邀请码"}));
-            data["invite"] = json!("  abcd-2345-xyza-6723-pqrs  ");
-            let (h, v) = run(&f.public, req(path, "", Some(data.clone())), status).await;
-            assert_eq!(v, json!({"status":success}));
-            assert!(!h.contains_key("set-cookie"));
-            data["email"] = json!("closed@example.org");
-            let (_, closed) = run(&f.public, req(path, "", Some(data)), 503).await;
-            assert_eq!(
-                closed,
-                json!({"error":"邮箱注册暂未开放","code":"identity_unavailable"})
-            );
-        }
-        // Only the operation reference is persisted. Malformed requests
-        // never create an outbox row or contact the provider.
-        let (total,redacted):(i64,i64)=sqlx::query_as(
-            "SELECT count(*),count(*) FILTER(WHERE ref ~ '^[a-f0-9]{64}$')
-             FROM control.identity_effect WHERE kind IN ('/v1/nexbot/register','/v1/nexbot/register/code')")
-            .fetch_one(&db.admin).await.unwrap();
-        assert_eq!((total, redacted), (10, 10));
-        let unique:i64=sqlx::query_scalar("SELECT count(DISTINCT ref) FROM control.identity_effect WHERE kind IN ('/v1/nexbot/register','/v1/nexbot/register/code')").fetch_one(&db.admin).await.unwrap();
-        assert_eq!(unique, 6);
-    }
-    isolated(scenario).await
-}
+mod registration;
 
 #[tokio::test]
 async fn upload_limit_errors_survive_hyper_and_legacy_route_fallback() {
@@ -2048,7 +2005,12 @@ async fn browser_double_callback_and_only_definitive_issuance_failure_revokes() 
 #[tokio::test]
 async fn sms_and_choice_only_send_once_and_quota_precedes_provider() {
     isolated(|db| async move {
-        let f = fixture(&db).await;
+        let f = sms_fixture(&db).await;
+        let (_, info) = run(&f.public, req("/api/client/identity", "", None), 200).await;
+        assert_eq!(
+            info["loginMethods"],
+            json!(["password", "sms", "browser:google"])
+        );
         let start = || {
             req(
                 "/api/auth/start",
@@ -2084,6 +2046,9 @@ async fn sms_and_choice_only_send_once_and_quota_precedes_provider() {
         }
         assert_eq!(f.counts.choice.load(SeqCst), 1);
         assert_eq!(f.counts.code.load(SeqCst), 1);
+        let profile = f.g.read().await.unwrap().identity_profile().await.unwrap();
+        assert!(profile.needs_nickname);
+        assert_eq!(profile.suggested_nickname.as_deref(), Some("Login name"));
         for _ in 0..10 {
             run(&f.public, start(), 200).await;
         }

@@ -87,6 +87,8 @@ CREATE TABLE identity_revocations(session_id TEXT,secret_ref TEXT,attempts INTEG
 CREATE TABLE login_transactions(id TEXT,provider_id TEXT,protocol TEXT,client_binding_hash TEXT,nonce_hash TEXT,status TEXT,state_hash TEXT,secret_ref TEXT,challenge_json TEXT,attempts INTEGER,created_at INTEGER,expires_at INTEGER,consumed_at INTEGER,version INTEGER,PRIMARY KEY(id));
 CREATE TABLE user_nickname_changes(id TEXT,user_id TEXT,nickname TEXT,changed_at INTEGER,PRIMARY KEY(id));
 CREATE TABLE account_flags(key TEXT,value TEXT,updated_at INTEGER,PRIMARY KEY(key));
+CREATE TABLE user_preferences(key TEXT PRIMARY KEY,value_json TEXT,version INTEGER,updated_at INTEGER);
+INSERT INTO user_preferences VALUES('user.nickname.onboarding','{\"pending\":true,\"suggestedNickname\":\"Demo\"}',3,501),('other','{}',1,502);
 CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMARY KEY(issuer,subject));
  INSERT INTO users VALUES('local-owner','owner','active',1,3,NULL,NULL);
  INSERT INTO workspaces VALUES('personal','old-core',1,'local-owner','test','active',1,1);
@@ -252,6 +254,12 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
         let counts:(i64,i64,i64)=sqlx::query_as("SELECT count(*),count(c.session_id),count(k.ciphertext) FROM control.user_sessions s LEFT JOIN control.client_sessions c ON c.session_id=s.id JOIN control.identity_secrets k ON k.id=s.upstream_session_ref WHERE s.version=9 AND s.status_checked_at=5")
  .fetch_one(&db.admin).await.unwrap();
         assert_eq!(counts, (38, 10, 38));
+        let prefs: Vec<(String, i64, i64)> =
+            sqlx::query_as("SELECT key,version,updated_at FROM control.user_preferences")
+                .fetch_all(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(prefs, vec![("user.nickname.onboarding".into(), 3, 501)]);
         let unrelated: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM control.identity_secrets WHERE id='unrelated')",
         )

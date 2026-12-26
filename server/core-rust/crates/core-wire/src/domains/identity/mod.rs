@@ -20,6 +20,9 @@ pub struct Login {
 pub struct Profile {
     pub nickname: String,
     pub is_custom: bool,
+    pub needs_nickname: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_nickname: Option<String>,
     pub version: i64,
     pub quota: NicknameQuota,
 }

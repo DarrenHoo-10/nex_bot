@@ -258,6 +258,23 @@ pub const TABLES: &[Mapping] = &[
             Column::new("changed_at", Kind::Integer),
         ],
     ),
+    // Only the primary owner's nickname prompt crosses into G. The full
+    // preferences table is imported separately under the workspace role.
+    Mapping {
+        disposition: Disposition::Split,
+        filter: |r| Ok(matches!(r.get("key")?,Value::Text(key) if key=="user.nickname.onboarding")),
+        ..Mapping::copy(
+            "user_preferences",
+            "control.user_preferences",
+            &["key"],
+            &[
+                Column::new("key", Kind::Text),
+                Column::new("value_json", Kind::Text),
+                Column::new("version", Kind::Integer),
+                Column::new("updated_at", Kind::Integer),
+            ],
+        )
+    },
     Mapping::copy(
         "account_flags",
         "control.account_flags",

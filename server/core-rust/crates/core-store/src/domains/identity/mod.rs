@@ -294,12 +294,24 @@ impl<M: Send> PgTx<M> {
             .await
             .map_err(db_error)?;
         let nick = nick.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let onboarding = if nick.is_none() {
+            let raw: Option<String> = sqlx::query_scalar(
+                "SELECT value_json FROM control.user_preferences WHERE wid=$1 AND key='user.nickname.onboarding'"
+            ).bind(w).fetch_optional(self.connection()).await.map_err(db_error)?;
+            raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .filter(|v| v["pending"] == true)
+        } else {
+            None
+        };
         let used = n as u32;
         Ok(Profile {
             nickname: nick
                 .map(str::to_owned)
                 .unwrap_or_else(|| default_name(&display, mail.as_deref().unwrap_or_default())),
             is_custom: nick.is_some(),
+            needs_nickname: onboarding.is_some(),
+            suggested_nickname: onboarding
+                .and_then(|v| v["suggestedNickname"].as_str().and_then(suggested_nickname)),
             version,
             quota: NicknameQuota {
                 used,
@@ -372,6 +384,31 @@ impl PgWrite {
             .ok_or(CoreError::Busy)?;
         Ok(())
     }
+    /// Called under the owner lock in the issuing/renaming transaction.
+    pub async fn nickname_onboarding(&mut self, suggestion: Option<&str>) -> Result<()> {
+        let mut value = serde_json::json!({"pending":suggestion.is_some()});
+        if let Some(s) = suggestion {
+            let nick: Option<String> = sqlx::query_scalar(
+                "SELECT nickname FROM control.users WHERE wid=$1 AND id='local-owner'",
+            )
+            .bind(self.context().wid())
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if nick.is_some_and(|s| !s.trim().is_empty()) {
+                return Ok(());
+            }
+            if let Some(clean) = suggested_nickname(s) {
+                value["suggestedNickname"] = Value::String(clean);
+            }
+        }
+        sqlx::query("INSERT INTO control.user_preferences AS p(wid,key,value_json,updated_at)
+            VALUES($1,'user.nickname.onboarding',$2,$3)
+            ON CONFLICT(wid,key) DO UPDATE SET value_json=excluded.value_json,version=p.version+1,updated_at=excluded.updated_at")
+            .bind(self.context().wid()).bind(value.to_string()).bind(now())
+            .execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
     pub async fn identity_rename(&mut self, s: &Session, value: &Value) -> Result<Profile> {
         let name = nickname(value)?;
         self.lock_owner().await?;
@@ -379,21 +416,32 @@ impl PgWrite {
             .await?
             .ok_or(CoreError::Unauthorized)?;
         let p = self.identity_profile().await?;
-        if name == p.nickname {
-            return Ok(p);
-        }
-        if p.quota.used >= 3 {
-            return Err(CoreError::NicknameRateLimited(p.quota));
-        }
-        let w = self.context().wid();
-        sqlx::query("INSERT INTO control.user_nickname_changes VALUES($1,$2,'local-owner',$3,$4)")
-            .bind(w)
+        if p.needs_nickname {
+            self.nickname_onboarding(None).await?;
+            let audit = Uuid::new_v4().to_string();
+            let metadata = serde_json::json!({"version":p.version+1,"used":p.quota.used,"limit":p.quota.limit,"onboarding":true});
+            self.start_identity_effect(&audit, "user.nickname.update", &metadata.to_string())
+                .await?;
+            self.finish_identity_effect(&audit, "done").await?;
+        } else {
+            if name == p.nickname {
+                return Ok(p);
+            }
+            if p.quota.used >= 3 {
+                return Err(CoreError::NicknameRateLimited(p.quota));
+            }
+            sqlx::query(
+                "INSERT INTO control.user_nickname_changes VALUES($1,$2,'local-owner',$3,$4)",
+            )
+            .bind(self.context().wid())
             .bind(Uuid::new_v4().to_string())
             .bind(name)
             .bind(now())
             .execute(self.connection())
             .await
             .map_err(db_error)?;
+        }
+        let w = self.context().wid();
         let sql = "UPDATE control.users SET nickname=$2,display_name=$2,version=version+1
                    WHERE wid=$1 AND id='local-owner'";
         sqlx::query(sql)
