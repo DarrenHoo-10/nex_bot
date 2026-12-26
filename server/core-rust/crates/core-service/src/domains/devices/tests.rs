@@ -1171,7 +1171,11 @@ async fn phone_requires_trusted_login_and_non_finance_session() {
                     .device,
                 rows[0].id
             );
-            let (key, _) = read.next_directory_probe("").await.unwrap().unwrap();
+            let (key, _) = read
+                .next_directory_probe("", fence.owner_boot())
+                .await
+                .unwrap()
+                .unwrap();
             drop(read);
             let g = app.service::<Gateway>().unwrap();
             let r = Request {
@@ -2218,7 +2222,7 @@ async fn directory_reconciles_before_retry_and_never_revives_a_revoked_token() {
             .read(&ctx)
             .await
             .unwrap()
-            .next_directory_probe("")
+            .next_directory_probe("", f.owner_boot())
             .await
             .unwrap()
             .unwrap();
@@ -2482,11 +2486,21 @@ async fn directory_probe_parks_after_eight_failures_until_owner_updates_device()
         tx.commit().await.unwrap();
         for i in 1..=8 {
             let mut tx = store.write(&ctx, &f).await.unwrap();
-            assert!(tx.next_directory_probe("").await.unwrap().is_some());
+            assert!(
+                tx.next_directory_probe("", f.owner_boot())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
             tx.defer_directory_probe(&a.key, a.attempt_id)
                 .await
                 .unwrap();
-            assert!(tx.next_directory_probe("").await.unwrap().is_none());
+            assert!(
+                tx.next_directory_probe("", f.owner_boot())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             tx.commit().await.unwrap();
             let (checks,delay):(i32,f64)=sqlx::query_as("SELECT checks,extract(epoch FROM next_check-clock_timestamp())::float8 FROM app.device_directory_probe").fetch_one(&db.admin).await.unwrap();
             assert_eq!(checks, i);
@@ -2496,11 +2510,16 @@ async fn directory_probe_parks_after_eight_failures_until_owner_updates_device()
         }
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        assert!(tx.next_directory_probe("").await.unwrap().is_none());
+        assert!(
+            tx.next_directory_probe("", f.owner_boot())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(tx.take_directory(None).await.unwrap().is_none());
         tx.rename_device(&link.device, "renamed").await.unwrap();
         assert_eq!(
-            tx.next_directory_probe("")
+            tx.next_directory_probe("", f.owner_boot())
                 .await
                 .unwrap()
                 .unwrap()
@@ -2513,6 +2532,102 @@ async fn directory_probe_parks_after_eight_failures_until_owner_updates_device()
             Some(EffectState::Unknown)
         );
         tx.commit().await.unwrap();
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn revoked_directory_gets_a_fresh_probe_budget_after_restart() {
+    use core_store::ReadTx;
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let link = attach(&mut tx, &"d".repeat(64)).await;
+        let (initial, _) = tx
+            .take_directory(Some(&link.device))
+            .await
+            .unwrap()
+            .unwrap();
+        tx.finish(&initial, Outcome::Sent("bound")).await.unwrap();
+        tx.revoke_device(&owner(), &link.device, &Value::Null)
+            .await
+            .unwrap();
+        let (a, op) = tx
+            .take_directory(Some(&link.device))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(op, Auxiliary::Directory { digest: None, .. }));
+        tx.finish(&a, Outcome::Unknown).await.unwrap();
+        for _ in 0..8 {
+            tx.defer_directory_probe(&a.key, a.attempt_id)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .next_directory_probe("", fence.owner_boot())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE boot IS NOT NULL")
+            .execute(&db.admin).await.unwrap();
+        let next = db.fresh_store().await;
+        let f = ctx.claim(&next, &call()).await.unwrap();
+        assert_ne!(fence.owner_boot(), f.owner_boot());
+        let mut read = next.read(&ctx).await.unwrap();
+        let (key, attempt) = read
+            .next_directory_probe("", f.owner_boot())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.as_str(), a.key.as_str());
+        assert_eq!(attempt, a.attempt_id);
+        drop(read);
+        let mut tx = next.write(&ctx, &f).await.unwrap();
+        tx.defer_directory_probe(&key, attempt).await.unwrap();
+        tx.commit().await.unwrap();
+        let (n, boot): (i32, Uuid) =
+            sqlx::query_as("SELECT checks,owner_boot FROM app.device_directory_probe")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!((n, boot), (1, f.owner_boot()));
+        db.seed(&next,&ctx,&f,"UPDATE app.device_directory_probe SET next_check=clock_timestamp()-interval '1 minute'").await;
+        let app = device_app(&next, &ctx, "native");
+        let g = app.service::<Gateway>().unwrap();
+        let request = Request {
+            app: &app,
+            g: &g,
+            ctx: &ctx,
+            call: &call(),
+            fence: &f,
+        };
+        request.probe_directory().await.unwrap();
+        let mut read = next.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.effect_state(&key).await.unwrap(),
+            Some(EffectState::Sent)
+        );
+        assert!(
+            read.next_directory_probe("", f.owner_boot())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            read.devices(&owner(), Some(&link.device)).await.unwrap()[0].status,
+            "revoked"
+        );
+        assert!(read.check_device_connection(&link).await.is_err());
     }
     isolated(run).await
 }
