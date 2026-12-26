@@ -594,3 +594,5 @@ async fn job_context(wid: Uuid) -> WorkspaceContext {
     .await
     .expect("job")
 }
+#[path = "commands_test.rs"]
+mod commands_test;

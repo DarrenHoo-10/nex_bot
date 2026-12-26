@@ -23,3 +23,5 @@ pub fn today(now: SystemTime) -> Result<String> {
         .date()
         .to_string())
 }
+mod commands;
+pub use commands::*;
