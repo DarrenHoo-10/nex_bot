@@ -14,6 +14,8 @@
 
 ## 进程组合
 
+构造 `Network::new` 时，最后一个参数按 `(HTTP 方法, W 路径模板)` 列出已注册的路由，包括与参数路径同级的静态路径。同一路径接受多个方法时逐项列出。G 按方法选择匹配表，签名仍覆盖原始 URI。
+
 手机号登录默认关闭。需要时在 G 启动前设置 `NEXBOT_ENABLE_PHONE_LOGIN=1`，并配置与用户中心共用的服务认证密钥。仅已启用且上游支持时才在登录方式中列出短信。
 
 G 通过已签名的 `/internal/legacy/accept` 传递新账号引导参数。邮箱注册自动登录时 `options` 为 `{"isNewAccount":true,"suggestedNickname":""}`，选择新建账号时建议名取上游显示名，其他情况省略 `options`。N 接收端需在校验签名和请求摘要后将它作为第三个参数交给 `acceptVerified`，与授权回执在同一事务提交。导入 G 时只取主账号的 `user.nickname.onboarding` 偏好。

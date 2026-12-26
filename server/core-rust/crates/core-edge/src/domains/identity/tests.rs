@@ -378,7 +378,7 @@ async fn fixture_settings(
         Backend::new(Endpoint::Loopback(workspace_addr), key(1), 10).unwrap(),
         Backend::new(Endpoint::Loopback(node), key(2), 10).unwrap(),
         key(3),
-        &["/api/thing/{id}"],
+        &[("GET", "/api/thing/{id}")],
     )
     .unwrap();
 
