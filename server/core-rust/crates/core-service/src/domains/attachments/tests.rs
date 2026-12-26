@@ -144,7 +144,7 @@ async fn durable_multipart_and_concurrent_annotations() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let upload_id = Uuid::new_v4().to_string();
-        let cipher = Cipher::new(&[2; 32]).unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[2; 32]).unwrap();
         let part = |index, digest: &str| Upload {
             file: core_wire::domains::attachments::File {
                 id: upload_id.clone(),
@@ -153,7 +153,7 @@ async fn durable_multipart_and_concurrent_annotations() {
                 size: (PART + 1) as i64,
                 bot_id: "b".into(),
             },
-            ciphertext: cipher.seal("YQ==").unwrap(),
+            ciphertext: cipher.encrypt("YQ==").unwrap(),
             part: Some(Part {
                 index,
                 count: 2,
@@ -202,7 +202,7 @@ async fn durable_multipart_and_concurrent_annotations() {
             let ctx = ctx.clone();
             let f = f.clone();
             async move {
-                let key = Cipher::new(&[42; 32]).unwrap();
+                let key = WorkspaceCipher::from_workspace_key(&[42; 32]).unwrap();
                 let mut tx = store.write(&ctx, &f).await.unwrap();
                 let note = Annotation {
                     id: "n".into(),
@@ -254,11 +254,10 @@ async fn object(
             assert_eq!(headers["x-oss-forbid-overwrite"], "true");
             assert_eq!(headers["x-oss-object-acl"], "private");
             assert!(headers.contains_key("content-md5"));
-            server
-                .puts
-                .lock()
-                .unwrap()
-                .push((uri.path().to_owned(), hash(&body)));
+            server.puts.lock().unwrap().push((
+                uri.path().to_owned(),
+                hash(std::str::from_utf8(&body).unwrap()),
+            ));
             if server.lose_put.swap(false, Ordering::SeqCst) {
                 return (StatusCode::BAD_GATEWAY, Bytes::new());
             }
@@ -319,7 +318,7 @@ async fn isolated_oss_range_withdraw_and_retry() {
             proof.clone(),
         )
         .with_service(Files {
-            key: Cipher::new(&[4; 32]).unwrap(),
+            key: WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap(),
             objects: Some(oss),
             root: None,
             auth: proof.clone(),
@@ -504,7 +503,7 @@ async fn isolated_oss_range_withdraw_and_retry() {
 #[test]
 fn validation_and_range() {
     let input = json!({"name":"sample.zip","size":4,"part":0,"botId":"b","uploadId":Uuid::new_v4(),"data":"UEsDBA=="});
-    let cipher = Cipher::new(&[3; 32]).unwrap();
+    let cipher = WorkspaceCipher::from_workspace_key(&[3; 32]).unwrap();
     assert!(archive(&input, &cipher).is_ok());
     let mut bad = input;
     bad["data"] = json!("YWJjZA==");
@@ -541,7 +540,7 @@ async fn lost_multipart_and_delete_replies_recover_without_reencrypting() {
             proof.clone(),
         )
         .with_service(Files {
-            key: Cipher::new(&[4; 32]).unwrap(),
+            key: WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap(),
             objects: Some(oss),
             root: None,
             auth: proof.clone(),
@@ -572,7 +571,7 @@ async fn lost_multipart_and_delete_replies_recover_without_reencrypting() {
                 },
                 ciphertext: files
                     .key
-                    .seal(if index == 0 { "YWJj" } else { "ZA==" })
+                    .encrypt(if index == 0 { "YWJj" } else { "ZA==" })
                     .unwrap(),
                 part: Some(Part {
                     index,
@@ -597,10 +596,10 @@ async fn lost_multipart_and_delete_replies_recover_without_reencrypting() {
             Some(EffectState::Unknown)
         );
         let frozen = read.wire_bytes(&id).await.unwrap();
-        assert_eq!(*files.key.open(&frozen).unwrap(), "YWJjZA==");
+        assert_eq!(*files.key.decrypt(&frozen).unwrap(), "YWJjZA==");
         drop(read);
         // Same plaintext, different authenticated envelope is not proof.
-        *server.data.lock().unwrap() = Some(files.key.seal("YWJjZA==").unwrap().into());
+        *server.data.lock().unwrap() = Some(files.key.encrypt("YWJjZA==").unwrap().into());
         objects::sweep(run()).await.unwrap();
         assert_eq!(
             store
@@ -787,7 +786,7 @@ async fn quota_serializes_two_competing_uploads() {
         db.seed(&store, &ctx, &f, SEED).await;
         let save = || async {
             let mut tx = store.write(&ctx, &f).await.unwrap();
-            let cipher = Cipher::new(&[4; 32]).unwrap();
+            let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
             let input =
                 upload(&json!({"botId":"b","name":"a.txt","data":"YQ=="}), &cipher).unwrap();
             let result = tx
@@ -831,7 +830,7 @@ async fn preview_archive_and_annotation_routes() {
             proof.clone(),
         )
         .with_service(Files {
-            key: Cipher::new(&[5; 32]).unwrap(),
+            key: WorkspaceCipher::from_workspace_key(&[5; 32]).unwrap(),
             objects: None,
             root: Some(root.clone()),
             auth: proof.clone(),
@@ -943,6 +942,76 @@ async fn preview_archive_and_annotation_routes() {
             std::fs::remove_file(root.join(file)).unwrap()
         }
         std::fs::remove_dir(root).unwrap();
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn sweep_isolates_bad_rows_and_bounds_deletion_scan() {
+    async fn run(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at,message_id)
+          VALUES(app.current_wid(),'bad/key','b','fixture','bad','text/plain',1,1,'m'),
+                (app.current_wid(),'abcd','b','fixture','ok','text/plain',1,2,'m')").await;
+        let proof = Arc::new(Proof(ctx.clone(), AtomicBool::new(true)));
+        let oss = storage("workspace");
+        let key = oss.key("abcd").unwrap();
+        let app = AppState::new(
+            Default::default(),
+            crate::http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            proof.clone(),
+        )
+        .with_service(Files {
+            key: WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap(),
+            objects: Some(oss),
+            root: None,
+            auth: proof.clone(),
+            references: proof,
+        });
+        objects::sweep(jobs::Run {
+            state: app,
+            context: ctx.clone(),
+            fence: f.clone(),
+            stop: Default::default(),
+            phase: jobs::Phase::Tick,
+        })
+        .await
+        .unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.object_pending(&key).await.unwrap().as_deref(),
+            Some("abcd")
+        );
+        assert!(
+            read.message_attachments("b", &["m".into()], true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(read);
+        for i in 0..10 {
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at,next_retry_at)
+                SELECT app.current_wid(),id::text,id,id FROM generate_series({}::int,{}::int) id",1000*i+1,1000*i+1000)).await;
+        }
+        sqlx::query("ANALYZE app.pending_attachment_deletions")
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        let plan=sqlx::query_scalar::<_,String>("EXPLAIN (ANALYZE, COSTS OFF) SELECT object_key FROM app.pending_attachment_deletions
+            WHERE wid=$1 AND next_retry_at<=$2 ORDER BY next_retry_at,created_at,object_key LIMIT 64")
+            .bind(db.wid).bind(now_ms()).fetch_all(&db.admin).await.unwrap().join("\n");
+        assert!(plan.contains("attachment_delete_due"));
+        eprintln!(
+            "D14 10k deletion scan used attachment_delete_due, {}",
+            plan.lines().last().unwrap_or_default()
+        );
     }
     isolated(run).await
 }
