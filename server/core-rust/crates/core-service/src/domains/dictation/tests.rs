@@ -414,7 +414,14 @@ async fn run_streams(db: Database, busy: bool) {
     .fetch_one(&db.admin)
     .await
     .unwrap();
-    assert_eq!(counts, (4, 1, 3));
+    // Explicit cancel is audited and terminal. The first disconnect can
+    // commit before or after its replacement starts, but can never replay.
+    assert_eq!((counts.0, counts.1), (4, 1));
+    assert!((1..=2).contains(&counts.2));
+    let closed:i64=sqlx::query_scalar("SELECT count(*) FROM app.outbox o JOIN control.effect_decision d USING(wid,effect_key,attempt_id)
+          WHERE o.kind LIKE 'dictation.%' AND o.state='cancelled' AND d.actor='dictation-closed' AND d.decision='cancelled'")
+        .fetch_one(&db.admin).await.unwrap();
+    assert_eq!(closed + counts.2, 3);
 }
 
 #[tokio::test(start_paused = true)]
