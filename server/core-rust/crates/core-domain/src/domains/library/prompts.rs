@@ -45,6 +45,16 @@ pub fn clip_tokens(s: &str, budget: usize) -> &str {
     }
     s
 }
+pub fn turn_query(t: &Value) -> String {
+    [
+        clip(string(&t["prompt"]), 600),
+        clip(string(&t["reply"]), 300),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
+}
 /// Rank three pages per turn, interleaving first choices before second
 /// choices. Loose folders must not expose the entire project's index.
 pub fn related<'a>(
@@ -59,14 +69,7 @@ pub fn related<'a>(
     let rankings = turns
         .iter()
         .map(|t| {
-            let q = [
-                clip(string(&t["prompt"]), 600),
-                clip(string(&t["reply"]), 300),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+            let q = turn_query(t);
             retrieval.lexical(&q, &fields, 4)
         })
         .collect::<Vec<_>>();

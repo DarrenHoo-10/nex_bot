@@ -373,14 +373,32 @@ pub(super) async fn draft_step(
 async fn compose(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
     let store = r.state.store()?;
-    let mut tx = store.write(&r.context, &r.fence).await?;
-    let inv = svc.write(&mut tx).await?;
-    if !inv.compose || !inv.source.enabled || !tx.library_idle().await? {
+    let mut read = store.read(&r.context).await?;
+    let revision = read.library_job_revision().await?;
+    if !read.library_compose_enabled().await? {
         return Ok(None);
     }
+    // Topic evidence is not part of the header-only catalog. Acquire it
+    // before the short write and keep no unrelated document in the plan.
+    let mut source = svc.reader.snapshot(&mut read).await?;
+    // Wiki chapters have one source each and cannot be composed. Only
+    // multi-source legacy decision documents and topics need material.
+    source.documents.retain(|doc| {
+        doc.book_id.is_none() && doc.page.source["generatedBy"] == "nexagent-decisions"
+    });
+    let inv = read.library_inventory(source, &svc.cipher).await?;
+    if !inv.compose || !inv.source.enabled {
+        return Ok(None);
+    }
+    drop(read);
     let w = r.state.service::<Workers>()?;
-    let at = now(&r.state)?;
     let s = inv.render(&*svc.memory);
+    let mut tx = store.write(&r.context, &r.fence).await?;
+    tx.library_lock().await?;
+    if tx.library_job_revision().await? != revision || !tx.library_idle().await? {
+        return Ok(None);
+    }
+    let at = now(&r.state)?;
     let mut per_bot = HashMap::new();
     let mut model_busy = false;
     let lane = hash("library.drafts");
@@ -491,30 +509,57 @@ enum Outcome {
     More,
 }
 
+fn matters_next(again: bool) -> Option<Instant> {
+    // A full budget can also mean no row was writable. Never spin.
+    Some(Instant::now() + Duration::from_secs(if again { 5 } else { 30 }))
+}
+
 async fn matters_job(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
     let store = r.state.store()?;
+    let mut read = store.read(&r.context).await?;
+    let revision = read.library_job_revision().await?;
+    let inv = read.library_projects(&*svc.reader).await?;
+    drop(read);
+    matters_write(r, revision, inv).await
+}
+pub(super) async fn matters_write(
+    r: Run,
+    revision: (uuid::Uuid, i64, i64),
+    mut inv: Inventory,
+) -> Result<Option<Instant>> {
+    let store = r.state.store()?;
+    let svc = r.state.service::<Services>()?;
     let w = r.state.service::<Workers>()?;
+    if r.stop.is_cancelled() {
+        return Ok(None);
+    }
     let at = now(&r.state)?;
     let mut tx = store.write(&r.context, &r.fence).await?;
     tx.library_lock().await?;
-    let mut inv = tx.library_projects(&*svc.memory).await?;
+    if tx.library_job_revision().await? != revision {
+        return Ok(matters_next(true));
+    }
     let mut again = tx.library_gc(at).await?;
     if !inv.source.enabled {
         tx.commit().await?;
-        return Ok(next(again));
+        return Ok(matters_next(again));
     }
     if tx.batch_full()
         || super::regroup::regroup(&mut tx, &svc, &w, &mut inv, at).await?
         || tx.batch_full()
     {
         tx.commit().await?;
-        return Ok(next(true));
+        return Ok(matters_next(true));
     }
     let organized = w.0.organized("matters");
     let mut after = String::new();
     let mut queue = vec![];
     loop {
+        if tx.batch_full() || r.stop.is_cancelled() {
+            again = true;
+            break;
+        }
         let folders = w.0.folders(&mut tx, &after, 32).await?;
         if folders.is_empty() {
             break;
@@ -599,7 +644,54 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
         }
     }
     tx.commit().await?;
-    Ok(next(again))
+    Ok(matters_next(again))
+}
+
+/// Use D27's authorized lexical ranking to avoid materializing every
+/// project's bodies for a turn with no repository. Only the three best
+/// candidates per turn can participate in the existing round-robin.
+async fn loose_candidates(
+    tx: &mut PgWrite,
+    svc: &Services,
+    inv: &mut Inventory,
+    batch: &Batch,
+) -> Result<std::collections::HashSet<String>> {
+    let allowed = inv
+        .books
+        .iter()
+        .filter(|b| projects::visible(inv, b))
+        .flat_map(|b| &b.pages)
+        .filter(|p| p.matter.is_some())
+        .map(|p| p.id.clone())
+        .collect::<Vec<_>>();
+    let mut ids = std::collections::HashSet::new();
+    if allowed.is_empty() {
+        return Ok(ids);
+    }
+    for turn in &batch.turns {
+        let query = prompts::turn_query(turn);
+        ids.extend(
+            svc.memory
+                .lexical_pages(tx, &query, &allowed)
+                .await?
+                .into_iter()
+                .take(3),
+        );
+    }
+    for book in &mut inv.books {
+        let Some(project) = book.project_key.as_ref() else {
+            continue;
+        };
+        if !inv.unloaded_projects.contains(project) {
+            continue;
+        }
+        for i in 0..book.pages.len() {
+            if ids.contains(&book.pages[i].id) {
+                tx.library_load_pages(&*svc.memory, book, i..i + 1).await?;
+            }
+        }
+    }
+    Ok(ids)
 }
 
 fn source_hash(bot: &str, batch: &Batch) -> String {
@@ -665,6 +757,13 @@ async fn organize(
         answer
     } else {
         let loose = batch.project.is_empty();
+        let candidates = if loose {
+            Some(loose_candidates(tx, svc, fresh, &batch).await?)
+        } else {
+            tx.library_load_project(&*svc.memory, fresh, &batch.project)
+                .await?;
+            None
+        };
         let all = fresh
             .books
             .iter()
@@ -673,7 +772,9 @@ async fn organize(
                     && (loose || b.project_key.as_deref() == Some(&batch.project))
             })
             .flat_map(|b| &b.pages)
-            .filter(|p| p.matter.is_some())
+            .filter(|p| {
+                p.matter.is_some() && candidates.as_ref().is_none_or(|ids| ids.contains(&p.id))
+            })
             .collect::<Vec<_>>();
         let mut related = prompts::related(&all, &batch.turns, &*svc.retrieval);
         if loose {
@@ -772,6 +873,8 @@ async fn organize(
                 tx.library_save_flight(Some(&c.key), &flight).await?;
                 return Ok(Outcome::Waiting(0));
             }
+            tx.library_load_project(&*svc.memory, fresh, &batch.project)
+                .await?;
             let refs = flight
                 .pages
                 .iter()
@@ -784,6 +887,22 @@ async fn organize(
                 .iter()
                 .map(|v| slug(string(&v["slug"]), "item"))
                 .collect::<std::collections::HashSet<_>>();
+            if batch.project.is_empty() {
+                let keys = fresh
+                    .books
+                    .iter()
+                    .filter(|b| projects::visible(fresh, b))
+                    .filter(|b| {
+                        b.pages
+                            .iter()
+                            .any(|p| wanted.contains(&p.slug) && refs.contains_key(p.id.as_str()))
+                    })
+                    .filter_map(|b| b.project_key.clone())
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    tx.library_load_project(&*svc.memory, fresh, &key).await?;
+                }
+            }
             for b in fresh.books.iter().filter(|b| projects::visible(fresh, b)) {
                 let key = b.project_key.as_deref().unwrap();
                 for p in b

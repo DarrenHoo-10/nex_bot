@@ -70,18 +70,51 @@ impl<M: Send> PgTx<M> {
         let page = book.pages.pop().ok_or(CoreError::Invalid)?;
         Ok(Some(IndexView::document(book, page, reader)))
     }
-    // Organizing matters needs neither decrypted drafts nor unrelated bodies.
+    pub async fn library_compose_enabled(&mut self) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_settings WHERE wid=$1 AND id=1 AND compose_enabled)")
+            .bind(self.context().wid()).fetch_one(self.connection()).await.map_err(db_error)
+    }
+    /// Bind the repeatable-read plan to the same workspace and privacy
+    /// revision. Recheck under the workflow lock before any use of it.
+    pub async fn library_job_revision(&mut self) -> Result<(uuid::Uuid, i64, i64)> {
+        sqlx::query_as("SELECT boot_id,revision,privacy_epoch FROM app.sync_head WHERE wid=$1")
+            .bind(self.context().wid())
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
+    }
     pub async fn library_projects(&mut self, reader: &dyn Sources<Self>) -> Result<Inventory> {
         let input = reader.catalog(self).await?;
+        if input.documents.iter().any(|d| !d.page.content.is_empty()) {
+            return Err(CoreError::Invalid);
+        }
         let mut inv = self.load_inventory(input, None).await?;
-        for b in inv
+        inv.unloaded_projects = inv
+            .books
+            .iter()
+            .filter(|b| core_domain::domains::library::projects::visible(&inv, b))
+            .filter_map(|b| b.project_key.clone())
+            .collect();
+        Ok(inv)
+    }
+    pub async fn library_load_project(
+        &mut self,
+        reader: &dyn Sources<Self>,
+        inv: &mut Inventory,
+        key: &str,
+    ) -> Result<()> {
+        if !inv.unloaded_projects.contains(key) {
+            return Ok(());
+        }
+        let book = inv
             .books
             .iter_mut()
-            .filter(|b| b.project_key.is_some() && !inv.source.hidden_books.contains(&b.id))
-        {
-            self.library_load_pages(reader, b, 0..b.pages.len()).await?;
-        }
-        Ok(inv)
+            .find(|b| b.scope == "workspace" && b.project_key.as_deref() == Some(key))
+            .ok_or_else(stale)?;
+        let n = book.pages.len();
+        self.library_load_pages(reader, book, 0..n).await?;
+        inv.unloaded_projects.remove(key);
+        Ok(())
     }
     async fn load_inventory(
         &mut self,

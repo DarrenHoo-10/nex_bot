@@ -489,3 +489,70 @@ async fn invalid_external_group_or_rejected_final_merge_ends_once() {
         assert!(memory.1.lock().unwrap().is_empty());
     }).await;
 }
+
+#[tokio::test]
+async fn twenty_thousand_project_pages_only_load_the_selected_book_in_the_writer() {
+    isolated(|db| async move {
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+          SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k
+          FROM (SELECT CASE WHEN i=0 THEN 'repo' ELSE 'repo-'||i END k FROM generate_series(0,99)i) s;").await;
+        let memory=Memory::default();
+        for start in (0..20000).step_by(1000) {
+            db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.matter_pages
+                SELECT app.current_wid(),'d'||i,CASE WHEN i<200 THEN 'repo' ELSE 'repo-'||(i/200) END,
+                '[]','',false,1,'[]','[]',1,'{{}}',1 FROM generate_series({start},{})i",start+999)).await;
+        }
+        sqlx::raw_sql("ANALYZE app.kb_books; ANALYZE app.matter_pages").execute(&db.admin).await.unwrap();
+        {
+            let mut docs=memory.0.lock().unwrap();
+            let mut f=memory.6.lock().unwrap();
+            for i in 0..20_000 {
+                let key=if i<200 {"repo".into()}else{format!("repo-{}",i/200)};
+                let id=format!("d{i}");
+                f.positions.insert(id.clone(),i);
+                docs.push((key,Page{id,slug:format!("old-{i}"),title:format!("合成标题{i}"),
+                    version:1,content:"x".repeat(2048),..Default::default()}));
+            }
+        }
+        let model=Model::default();
+        let run=||Run{state:command_tests::app(db.wid,store.clone(),&memory).with_service(Workers(Box::new(model.clone()))),
+            context:ctx.clone(),fence:fence.clone(),phase:Phase::Recover,stop:CancellationToken::new()};
+        let mut longest=Duration::ZERO;
+        for phase in ["stale","dispatch","pending","apply"] {
+            if phase=="apply" {
+                *model.ready.lock().unwrap()=Some(json!({"pages":(0..8).map(synthetic_page).collect::<Vec<_>>() }));
+                db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET next_at=0").await;
+            }
+            let mut read=store.read(&ctx).await.unwrap();
+            let revision=read.library_job_revision().await.unwrap();
+            let plan=read.library_projects(&memory).await.unwrap();
+            assert_eq!(plan.unloaded_projects.len(),100);
+            assert!(plan.books.iter().flat_map(|b|&b.pages).all(|p|p.content.is_empty()));
+            drop(read);
+            if phase=="stale" {
+                db.seed(&store,&ctx,&fence,"UPDATE app.kb_books SET cover='tech' WHERE id='repo'").await;
+            }
+            let (rows,batches)={let f=memory.6.lock().unwrap();(f.page_rows,f.page_batches)};
+            let job=run();
+            let start=std::time::Instant::now();
+            let wake=worker::matters_write(job,revision,plan).await.unwrap().unwrap();
+            let elapsed=start.elapsed();
+            longest=longest.max(elapsed);
+            let f=memory.6.lock().unwrap();
+            eprintln!("D26 100x200 2048B {phase} writer={elapsed:?} D27 body rows={} requests={}",f.page_rows-rows,f.page_batches-batches);
+            assert_eq!(f.page_rows-rows,if matches!(phase,"apply"|"dispatch"){200}else{0});
+            if phase=="stale" {
+                assert!(wake>tokio::time::Instant::now()+Duration::from_secs(4));
+                assert_eq!(model.inbox.load(Ordering::SeqCst),0);
+            }
+        }
+        eprintln!("D26 100x200 2048B longest write {longest:?}");
+        assert_eq!(model.inbox.load(Ordering::SeqCst),1);
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key='repo'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(count,208);
+    }).await;
+}

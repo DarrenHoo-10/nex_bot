@@ -368,3 +368,47 @@ async fn title_before_body_withdrawal_cannot_preserve_an_old_summary() {
         assert_eq!(summaries,["","","new"]);
     }).await;
 }
+
+#[tokio::test]
+async fn graph_diff_leaves_unchanged_and_unrelated_edges_untouched() {
+    isolated(|db|async move{
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"
+            INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+            SELECT app.current_wid(),k,'w','local-owner',k,'test','','workspace','active',1,1,1 FROM unnest(ARRAY['book','other']) k;
+            INSERT INTO app.kb_links SELECT app.current_wid(),'z','x','other','preserved','ref';
+        ").await;
+        let mut book=Book{id:"book".into(),pages:["a","b","c","d"].into_iter().map(|key| Page{
+            id:key.into(),slug:key.into(),title:key.into(),..Default::default()
+        }).collect(),..Default::default()};
+        book.pages[0].content="[[b|old]] [[c]]".into();
+        book.pages[1].content="[[d]]".into();
+        let persist=|book:Book|{
+            let (store,ctx,fence)=(store.clone(),ctx.clone(),fence.clone());
+            async move{
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                tx.library_lock().await.unwrap();
+                tx.library_links(&book).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+        };
+        persist(book.clone()).await;
+        let rows=||sqlx::query_as::<_,(String,String,String)>(
+            "SELECT from_document_id||to_document_id,link_text,xmin::text FROM app.kb_links ORDER BY 1"
+        ).fetch_all(&db.admin);
+        let before=rows().await.unwrap();
+        assert_eq!(before.len(),4);
+        book.pages[0].content="[[b|new]] [[d]]".into();
+        persist(book.clone()).await;
+        let after=rows().await.unwrap();
+        assert_eq!(after.len(),4);
+        assert_eq!(after[0].1,"new");
+        assert_eq!(after[1].0,"ad");
+        assert_eq!(after[2..],before[2..]);
+        persist(book).await;
+        assert_eq!(rows().await.unwrap(),after);
+    }).await;
+}

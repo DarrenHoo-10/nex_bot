@@ -370,11 +370,13 @@ pub(super) async fn regroup(
                 tx.library_save_flight(None, &flight).await?;
                 return Ok(true);
             }
+            let first = first.to_owned();
+            tx.library_load_project(&*svc.memory, inv, &first).await?;
             tx.library_memory(
                 inv,
                 &*svc.memory,
                 "project-update",
-                &json!({"key":feed::project(first),"name":name}),
+                &json!({"key":feed::project(&first),"name":name}),
                 at,
             )
             .await?;
@@ -508,6 +510,7 @@ async fn move_folder(
     at: i64,
 ) -> Result<PageOutcome> {
     let mut moved = false;
+    tx.library_load_project(&*svc.memory, inv, folder).await?;
     if let Some(b) = projects::existing(inv, folder) {
         let mut ids = b
             .pages
@@ -636,6 +639,8 @@ async fn merge_step(
     at: i64,
 ) -> Result<bool> {
     let (from, to, moved) = flight.merge.as_mut().ok_or(CoreError::Invalid)?;
+    tx.library_load_project(&*svc.memory, inv, from).await?;
+    tx.library_load_project(&*svc.memory, inv, to).await?;
     let mut ids = projects::existing(inv, from)
         .ok_or(CoreError::Conflict)?
         .pages

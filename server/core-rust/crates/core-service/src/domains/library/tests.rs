@@ -113,6 +113,9 @@ impl RequestAuth for Auth {
 }
 #[derive(Default)]
 struct IndexFixture {
+    page_rows: usize,
+    page_batches: usize,
+    positions: HashMap<String, usize>,
     materials: Vec<Value>,
     notes: Vec<Value>,
     embedded: Vec<String>,
@@ -156,6 +159,7 @@ impl<T: Send> Sources<T> for Memory {
             for d in &mut s.documents {
                 d.page.content = String::new();
             }
+            s.materials.clear();
             for n in &mut s.notes {
                 n.as_object_mut().unwrap().remove("content");
             }
@@ -193,6 +197,27 @@ impl<T: Send> Sources<T> for Memory {
     }
     fn pages<'a>(&'a self, tx: &'a mut T, ids: &'a [String]) -> Reply<'a, Vec<Document>> {
         Box::pin(async move {
+            {
+                let docs = self.0.lock().unwrap();
+                let mut f = self.6.lock().unwrap();
+                f.page_rows += ids.len();
+                f.page_batches += 1;
+                if !f.positions.is_empty() {
+                    return Ok(ids
+                        .iter()
+                        .filter_map(|id| {
+                            let (book, page) = docs.get(*f.positions.get(id)?)?;
+                            Some(Document {
+                                book_id: Some(book.clone()),
+                                scope: "workspace".into(),
+                                bot_id: None,
+                                bot_name: None,
+                                page: page.clone(),
+                            })
+                        })
+                        .collect());
+                }
+            }
             Ok(self
                 .snapshot(tx)
                 .await?

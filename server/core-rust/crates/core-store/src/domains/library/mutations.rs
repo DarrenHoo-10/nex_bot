@@ -54,17 +54,32 @@ impl PgWrite {
     }
     pub async fn library_links(&mut self, b: &Book) -> Result<()> {
         let wid = self.context().wid();
-        sqlx::query("DELETE FROM app.kb_links WHERE wid=$1 AND book_id=$2")
-            .bind(wid)
-            .bind(&b.id)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        for batch in b.graph().links.chunks(256) {
-            let data=batch.iter().map(|e|json!({"src":b.pages[e.from].id,"dst":b.pages[e.to].id,"label":e.label,"kind":e.kind})).collect::<Vec<_>>();
-            sqlx::query("INSERT INTO app.kb_links(wid,book_id,from_document_id,to_document_id,link_text,kind) SELECT $1,$2,src,dst,label,kind FROM jsonb_to_recordset($3::jsonb) r(src text,dst text,label text,kind text)")
-             .bind(wid).bind(&b.id).bind(json!(data)).execute(self.connection()).await.map_err(db_error)?;
-        }
+        // A rename may retarget inbound links from other chapters. Resolve
+        // the graph once, but never rewrite or lock unchanged edge rows.
+        let links = b
+            .graph()
+            .links
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "src":b.pages[e.from].id,"dst":b.pages[e.to].id,"label":e.label,"kind":e.kind
+                })
+            })
+            .collect::<Vec<_>>();
+        sqlx::query("WITH desired AS MATERIALIZED (
+            SELECT * FROM jsonb_to_recordset($3) AS l(src text,dst text,label text,kind text)
+          ), removed AS (
+            DELETE FROM app.kb_links k WHERE k.wid=$1 AND k.book_id=$2
+              AND NOT EXISTS(SELECT FROM desired d WHERE
+                (k.from_document_id,k.to_document_id,k.kind)=(d.src,d.dst,d.kind))
+          )
+          INSERT INTO app.kb_links(wid,book_id,from_document_id,to_document_id,link_text,kind)
+            SELECT $1,$2,d.src,d.dst,d.label,d.kind FROM desired d WHERE NOT EXISTS(
+              SELECT FROM app.kb_links k WHERE k.wid=$1 AND k.book_id=$2
+              AND (k.from_document_id,k.to_document_id,k.kind,k.link_text)=(d.src,d.dst,d.kind,d.label))
+          ON CONFLICT(wid,from_document_id,to_document_id,kind) DO UPDATE
+            SET book_id=excluded.book_id,link_text=excluded.link_text")
+            .bind(wid).bind(&b.id).bind(json!(links)).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     async fn promote(

@@ -309,6 +309,7 @@ impl PgWrite {
                     .map(|v| v.0)
                     .unwrap_or_else(|| "日常".into())
                 }
+                self.library_load_project(mem, inv, &key).await?;
                 let (_, book) = self
                     .write_matter(inv, mem, &key, old, data, ("nexagent-matters", at))
                     .await?;
@@ -408,6 +409,15 @@ impl PgWrite {
         name: &str,
         at: i64,
     ) -> Result<PageOutcome> {
+        let source = inv
+            .books
+            .iter()
+            .find(|b| b.pages.iter().any(|p| p.id == id))
+            .and_then(|b| b.project_key.clone());
+        if let Some(source) = source {
+            self.library_load_project(mem, inv, &source).await?;
+        }
+        self.library_load_project(mem, inv, target).await?;
         self.begin_item().await?;
         let result = async {
             let Some(from) = inv

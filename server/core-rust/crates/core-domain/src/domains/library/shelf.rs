@@ -18,6 +18,9 @@ pub(super) static EN: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
 
 #[derive(Default)]
 pub struct Inventory {
+    /// Body-free project headers selected by the read-side organizer plan.
+    /// Only books actually used in a write are materialized.
+    pub unloaded_projects: HashSet<String>,
     pub merged: HashMap<String, Vec<Value>>,
     pub source: Snapshot,
     pub books: Vec<Book>,
