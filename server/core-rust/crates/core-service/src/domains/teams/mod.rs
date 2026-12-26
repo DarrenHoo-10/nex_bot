@@ -10,6 +10,7 @@ use core_wire::domains::teams::TeamCall;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+mod bridge;
 mod routes;
 pub use routes::{BotTeams, ROUTES};
 pub struct Teams(pub Box<dyn Sessions>);
@@ -42,10 +43,15 @@ async fn handle(
     if result["uncertain"] == true
         && matches!(call.command.as_str(), "start" | "wake" | "approve" | "send")
     {
-        let _ = drain(state, ctx, fence, false).await;
-        let mut tx = state.store()?.read(ctx).await?;
-        if let Some(final_result) = tx.team_result(call, facts).await? {
-            result = final_result;
+        for _ in 0..3 {
+            let progressed = drain(state, ctx, fence, false).await.unwrap_or(false);
+            let mut tx = state.store()?.read(ctx).await?;
+            if let Some(final_result) = tx.team_result(call, facts).await? {
+                result = final_result;
+            }
+            if result["uncertain"] != true || !progressed {
+                break;
+            }
         }
     }
     Ok(result)
@@ -67,16 +73,7 @@ async fn drain(
     tx.commit().await?;
     let Some(job) = next else { return Ok(false) };
     store.validate(ctx, fence).await?;
-    let future = if job.lookup() {
-        sessions.0.reconcile(ctx, &job.operation)
-    } else {
-        sessions.0.perform(ctx, fence, &job.operation)
-    };
-    let result = tokio::time::timeout(Duration::from_secs(90), future)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_else(|| json!({"ok":false,"uncertain":true}));
+    let result = bridge::invoke(state, ctx, fence, &job.operation, job.lookup()).await?;
     let mut tx = store.write(ctx, fence).await?;
     tx.team_settle(&cipher, job, &result).await?;
     tx.commit().await?;

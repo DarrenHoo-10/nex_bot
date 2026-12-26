@@ -57,6 +57,32 @@ fn idle(session: &V) -> bool {
         && session["queued"] != true
 }
 impl PgWrite {
+    /// Called by D25 in its transaction before accepting a human message.
+    pub async fn team_user_input(&mut self, session: &str) -> Result<()> {
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        let member = one!(
+            self,
+            "SELECT to_jsonb(w.id) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id) WHERE w.wid=app.current_wid() AND w.session_key=$1 AND w.status='active' AND r.status IN ('active','paused') LIMIT 1",
+            session
+        );
+        if let Some(w) = member.as_str() {
+            exec!(
+                self,
+                "UPDATE app.cli_team_dispatches SET nudged_turn=NULL WHERE wid=app.current_wid() AND worker_id=$1 AND status='running'",
+                w
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_reviews SET implementer_inputs=implementer_inputs+CASE WHEN implementer=$1 AND phase IN ('reviewing','needs_decision') THEN 1 ELSE 0 END,decision_version_json=CASE WHEN implementer<>$1 THEN decision_version_json END,stalled_at=NULL,updated_at=$2 WHERE wid=app.current_wid() AND $1 IN (implementer,reviewer) AND phase NOT IN ('accepted','failed','cancelled')",
+                w,
+                now
+            );
+            self.team_changed(now).await?
+        }
+        Ok(())
+    }
+
     pub(super) async fn team_member(&mut self, worker: &str) -> Result<V> {
         Ok(one!(
             self,

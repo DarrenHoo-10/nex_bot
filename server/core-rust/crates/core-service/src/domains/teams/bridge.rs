@@ -1,0 +1,160 @@
+//! Translate domain intents to the D25 SessionPort arguments. The adapter
+//! supplies the current job grant and performs only the requested operation.
+use super::*;
+use core_domain::CoreError;
+use core_wire::public::CliErrorCode;
+
+fn request(op: &Value) -> Value {
+    let mut action = json!({"op":op["op"],"id":op["id"]});
+    match op["op"].as_str().unwrap_or_default() {
+        "wake" | "wake-start" => {
+            action["op"] = "wake".into();
+            action["deviceId"] = op["deviceId"].clone();
+            action["timeoutMs"] = 60000.into();
+            if op["op"] == "wake-start" {
+                action["id"] = format!("wake:{}", op["id"].as_str().unwrap_or_default()).into()
+            }
+        }
+        "start" => {
+            action["deviceId"] = op["deviceId"].clone();
+            action["args"] = op["args"].clone()
+        }
+        "bot-send" | "send" => {
+            action["op"] = "send".into();
+            action["key"] = op["sessionKey"].clone();
+            let mut body = op["text"].as_str().unwrap_or_default().to_owned();
+            if op["op"] == "send" && !op["payload"].is_null() && op["payload"]["cardKind"] != "task"
+            {
+                let header = op["payload"].to_string().replace("-->", "--\\>");
+                body = format!("<!-- nexagent-team:{header} -->\n{body}")
+            }
+            action["body"] = json!({"text":body,"delivery":if op["mode"]=="steer"{"steer"}else{"send"},"requestId":op["id"],"clientMessageId":op["id"]});
+            action["outboxId"] = op["outboxId"].clone();
+        }
+        "stop" => {
+            action["key"] = op["sessionKey"].clone();
+            action["force"] = false.into();
+            action["withdrawTeamOutbox"] = op["withdrawTeamOutbox"].clone()
+        }
+        _ => {
+            action = op.clone();
+            if let Some(o) = action.as_object_mut() {
+                o.remove("receipt");
+            }
+        }
+    }
+    action
+}
+fn response(op: &Value, outcome: Result<Value>) -> Value {
+    let unknown = || json!({"ok":false,"status":"unknown","uncertain":true});
+    let mut v = match outcome {
+        Ok(v) if v.is_object() => v,
+        Err(CoreError::Cli {
+            code: CliErrorCode::Unknown,
+            ..
+        }) => return unknown(),
+        Err(err @ CoreError::Cli { .. }) => return json!({"ok":false,"error":err.public().message}),
+        _ => return unknown(),
+    };
+    if v["uncertain"] == true || v["ok"] == false || v["status"] == "unknown" {
+        return v;
+    }
+    if v["status"] == "withdrawn" || v["status"] == "failed" {
+        v["ok"] = false.into();
+        return v;
+    }
+    match op["op"].as_str().unwrap_or_default() {
+        "start" => {
+            let device = op["deviceId"].as_str().unwrap_or_default();
+            let key = v["sessionKey"]
+                .as_str()
+                .or(v["key"].as_str())
+                .map(str::to_owned)
+                .or_else(|| v["ref"].as_str().map(|r| format!("{device}:{r}")));
+            let Some(key) = key else { return unknown() };
+            if !key.starts_with(&format!("{device}:")) {
+                return unknown();
+            }
+            v["sessionKey"] = key.into();
+        }
+        "send" | "bot-send" => {
+            if matches!(v["status"].as_str(), Some("pending" | "claimed" | "queued"))
+                || v["queued"] == true
+            {
+                v["status"] = "queued".into()
+            } else if v["ok"] != true
+                && v.get("turn").is_none()
+                && !matches!(
+                    v["status"].as_str(),
+                    Some("sent" | "confirmed" | "delivered")
+                )
+            {
+                return unknown();
+            }
+        }
+        "wake" | "wake-start"
+            if v["device"]["id"] != op["deviceId"] || v["device"]["online"] != true =>
+        {
+            return json!({"ok":false,"error":format!("唤醒 {} 后尚未就绪，请稍后重试",op["name"])});
+        }
+        _ => {}
+    }
+    v["ok"] = true.into();
+    v
+}
+pub(super) async fn invoke(
+    state: &AppState,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+    op: &Value,
+    lookup: bool,
+) -> Result<Value> {
+    let sessions = state.service::<Teams>()?;
+    let action = request(op);
+    let future = if lookup {
+        sessions.0.reconcile(ctx, &action)
+    } else {
+        sessions.0.perform(ctx, fence, &action)
+    };
+    let timeout = if lookup {
+        5
+    } else if action["op"] == "wake" {
+        65
+    } else {
+        90
+    };
+    let result = tokio::time::timeout(Duration::from_secs(timeout), future)
+        .await
+        .unwrap_or(Err(CoreError::Timeout));
+    Ok(response(op, result))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn translate_started_and_unknown() {
+        let op = json!({"op":"start","deviceId":"node","id":"old","args":{"engine":"pi"}});
+        assert_eq!(
+            response(&op, Ok(json!({"ref":"pi:w"})))["sessionKey"],
+            "node:pi:w"
+        );
+        assert_eq!(
+            response(&op, Ok(json!({"key":"other:pi:w"})))["uncertain"],
+            true
+        );
+        assert_eq!(response(&op, Err(CoreError::Timeout))["uncertain"], true);
+        assert_eq!(request(&op)["args"]["engine"], "pi");
+    }
+    #[test]
+    fn steer_keeps_its_key_and_never_falls_back() {
+        let op = json!({"op":"send","sessionKey":"d:pi:1","id":"team-steer:x","mode":"steer","text":"hello","receipt":{"caller":"private"}});
+        let action = request(&op);
+        assert!(action.get("receipt").is_none());
+        assert_eq!(action["body"]["requestId"], "team-steer:x");
+        assert_eq!(action["body"]["delivery"], "steer");
+        assert_eq!(
+            response(&op, Ok(json!({"queued":true})))["status"],
+            "queued"
+        );
+    }
+}

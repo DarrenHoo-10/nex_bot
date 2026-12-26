@@ -71,10 +71,11 @@ fn strings(value: &V, max: usize) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(V::as_str)
+        .chain(value.as_str().into_iter().flat_map(|x| x.split(',')))
         .map(str::trim)
         .filter(|x| !x.is_empty())
         .take(max)
-        .map(str::to_owned)
+        .map(|x| x.chars().take(400).collect())
         .collect()
 }
 fn body(a: &V) -> String {
@@ -257,6 +258,19 @@ impl PgWrite {
         if track {
             let cache = self.team_cache(&key, cmd, &req).await?;
             if !cache.is_null() {
+                if matches!(s(&cache, "status"), "unknown" | "in_progress")
+                    && let Some(res) = self.team_evidence(cipher, &key, cmd, &req).await?
+                {
+                    let at = self.team_time().await?;
+                    self.team_finish_call(
+                        &json!({"caller":key,"command":cmd,"request":req}),
+                        &res,
+                        at,
+                    )
+                    .await?;
+                    self.team_changed(at).await?;
+                    return Ok(res);
+                }
                 return Ok(stored(&cache, &req));
             }
         }
@@ -367,7 +381,7 @@ impl PgWrite {
             if pending > 0 {
                 let text = s(&result, "text");
                 result["text"] =
-                    format!("{text}\\n\\n另有 {pending} 条待拉取汇报，运行 `nex inbox` 查看。")
+                    format!("{text}\n\n另有 {pending} 条待拉取汇报，运行 `nex inbox` 查看。")
                         .into();
                 result["data"]["unread"] = pending.into()
             }
@@ -399,6 +413,7 @@ mod help;
 mod life;
 mod mail;
 mod panel;
+mod receipts;
 mod recover;
 mod report;
 mod review;

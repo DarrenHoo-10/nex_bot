@@ -69,7 +69,7 @@ impl PgWrite {
         let req = if m["mode"] == "steer" {
             format!("team-steer:{mid}")
         } else {
-            format!("team:{mid}")
+            format!("team-mail:{mid}")
         };
         exec!(self,"INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,payload_json,status,reply_to,created_at,delivery_request_id)
  SELECT app.current_wid(),$1,$2,coalesce(max(seq),0)+1,$3,$4,$5,$6,$7,$8,'pending',$9,$10,$11 FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$2",
@@ -123,7 +123,7 @@ impl PgWrite {
             let run = s(&op, "runId");
             if op["lookupOnly"] != true
                 && !run.is_empty()
-                && matches!(s(&op, "op"), "start" | "send" | "approve")
+                && matches!(s(&op, "op"), "start" | "wake-start" | "send" | "approve")
             {
                 let state = one!(
                     self,
@@ -213,7 +213,25 @@ impl PgWrite {
         }
         let run = s(&op, "runId");
         let result = match s(&op, "op") {
-            "start" => {
+            "bot-send" if uncertain || !ok => {
+                exec!(
+                    self,
+                    "UPDATE app.bot_cli_dispatches SET status='needs_user',question='派活投递未确认，请核对会话',question_id=$3,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running'",
+                    s(&op, "dispatchId"),
+                    op["sentAt"].as_i64(),
+                    id(),
+                    now
+                );
+                reply.clone()
+            }
+            "wake-start" if ok && !uncertain => {
+                let mut next = op.clone();
+                next["op"] = "start".into();
+                next["wake"] = false.into();
+                self.team_stage(cipher, next, now).await?;
+                V::Null
+            }
+            "wake-start" | "start" => {
                 self.team_settle_start(cipher, &op, reply, uncertain, now)
                     .await?
             }
@@ -225,7 +243,18 @@ impl PgWrite {
             }
             _ => reply.clone(),
         };
-        if !op["receipt"].is_null() && !uncertain {
+        if !result.is_null()
+            && !op["receipt"].is_null()
+            && !uncertain
+            && self
+                .team_cache(
+                    s(&op["receipt"], "caller"),
+                    s(&op["receipt"], "command"),
+                    s(&op["receipt"], "request"),
+                )
+                .await?["status"]
+                != "done"
+        {
             self.team_finish_call(&op["receipt"], &result, now).await?
         }
         if !uncertain {
@@ -436,7 +465,9 @@ impl PgWrite {
             mid,
             state,
             reply["outboxId"].as_str(),
-            if uncertain {
+            if state == "queued" {
+                None
+            } else if uncertain {
                 Some("uncertain")
             } else if state == "held" {
                 Some("denied")
@@ -445,6 +476,15 @@ impl PgWrite {
             },
             now
         );
+        if changed == 0 && !uncertain {
+            exec!(
+                self,
+                "UPDATE app.cli_team_mail SET delivered_at=CASE WHEN $2 THEN coalesce(delivered_at,$3) ELSE delivered_at END, hold_reason=CASE WHEN $2 THEN NULL ELSE 'withdrawn' END,outbox_id=NULL WHERE wid=app.current_wid() AND id=$1 AND read_at IS NOT NULL AND hold_reason='uncertain'",
+                mid,
+                delivered,
+                now
+            );
+        }
         if changed == 0 && state == "queued" {
             self.team_stage(cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":reply["outboxId"],"requestId":op["id"],"sessionKey":op["sessionKey"]}),now).await?;
         }

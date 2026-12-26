@@ -61,7 +61,7 @@ impl PgWrite {
         // never issue a second start, including for an empty or missing receipt.
         let starts = rows!(
             self,
-            "SELECT to_jsonb(d)||jsonb_build_object('device',w.device_id,'name',w.name,'title',w.title) FROM app.cli_team_workers w JOIN app.cli_team_dispatches d ON (d.wid,d.worker_id)=(w.wid,w.id) WHERE w.wid=app.current_wid() AND w.run_id=$1 AND d.status IN ('starting','unknown') AND (d.status='starting' OR d.start_op_id IS NOT NULL) AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=d.wid AND e.worker_id=d.worker_id AND e.operation='start') ORDER BY d.created_at,d.legacy_seq LIMIT 20",
+            "SELECT to_jsonb(d)||jsonb_build_object('device',w.device_id,'name',w.name,'title',w.title) FROM app.cli_team_workers w JOIN app.cli_team_dispatches d ON (d.wid,d.worker_id)=(w.wid,w.id) WHERE w.wid=app.current_wid() AND w.run_id=$1 AND d.status IN ('starting','unknown') AND (d.status='starting' OR d.start_op_id IS NOT NULL) AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=d.wid AND e.worker_id=d.worker_id AND e.operation IN ('start','wake-start')) ORDER BY d.created_at,d.legacy_seq LIMIT 20",
             run
         );
         for d in starts {
@@ -93,7 +93,7 @@ impl PgWrite {
         }
         let mails = rows!(
             self,
-            "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND (status IN ('queued','pending') OR hold_reason='uncertain' AND status IN ('held','read')) AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=m.wid AND e.mail_id=m.id) ORDER BY seq LIMIT 20",
+            "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND coalesce(hold_reason,'')<>'pull' AND (status IN ('queued','pending') OR hold_reason='uncertain' AND status IN ('held','read')) AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=m.wid AND e.mail_id=m.id) ORDER BY seq LIMIT 20",
             run
         );
         for m in mails {
@@ -112,7 +112,7 @@ impl PgWrite {
                 || !m["delivery_request_id"].is_null();
             let op_id = m["delivery_request_id"]
                 .as_str()
-                .map_or_else(|| format!("legacy:{mid}"), str::to_owned);
+                .map_or_else(|| format!("team-mail:{mid}"), str::to_owned);
             let text = if legacy {
                 String::new()
             } else if m["type"] == "task" {

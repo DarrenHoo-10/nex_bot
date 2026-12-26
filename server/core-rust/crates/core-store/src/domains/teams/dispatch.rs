@@ -52,7 +52,9 @@ pub(super) fn wake_reply(d: &V, already: bool) -> V {
                 &tools
             }
         ),
-        json!({"deviceId":d["id"],"name":d["name"],"platform":d["platform"],"status":"online","online":true,"alreadyOnline":already,"engines":d["engines"]}),
+        compact(
+            json!({"deviceId":d["id"],"name":d["name"],"platform":d["platform"],"status":"online","online":true,"alreadyOnline":already.then_some(true),"woke":(!already).then_some(true),"needsUpgrade":(!already&&d["needsUpgrade"]==true).then_some(true),"engines":d["engines"]}),
+        ),
     )
 }
 pub(super) fn review_spec(a: &V) -> std::result::Result<Option<V>, &'static str> {
@@ -334,6 +336,11 @@ impl PgWrite {
                 _ => pending.push(dep.clone()),
             }
         }
+        if by_worker && pending.is_empty() && other["session_key"].is_null() {
+            return Ok(fail(format!(
+                "工人 {mode} 尚未启动完成，无法立即共用其目录；请加上 `--after {mode}` 或等待其启动完成"
+            )));
+        }
         let run = if c.run.is_null() {
             let r = format!("team_{}", id());
             exec!(
@@ -352,7 +359,7 @@ impl PgWrite {
             c.run_id().to_owned()
         };
         let spec = compact(
-            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":a["model"],"effort":a["effort"],"role":a["role"],"accountId":account,"goal":a["goal"],"brief":a["brief"]}),
+            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":a["model"],"effort":a["effort"],"role":a["role"],"accountId":account,"callRequestId":c.request,"goal":a["goal"],"brief":a["brief"]}),
         );
         let (worker, name) = self.team_reserve_worker(&run, &spec, &title, c.now).await?;
         let task = c.retry.clone().unwrap_or_else(id);
@@ -427,7 +434,7 @@ impl PgWrite {
                 data,
             ));
         }
-        self.team_launch(c.cipher,&worker,&task,json!({"data":data,"receipt":c.receipt(),"wake":d["status"]=="sleeping","native":c.call.native}),c.now).await?;
+        self.team_launch(c.cipher,&worker,&task,json!({"data":data,"receipt":c.receipt(),"name":d["name"],"wake":d["status"]=="sleeping","native":c.call.native}),c.now).await?;
         let mut res = unknown(&c.request);
         data["status"] = "unknown".into();
         res["data"] = data;
@@ -453,6 +460,59 @@ impl PgWrite {
         }
         let dispatch = id();
         let start = id();
+        let run = one!(
+            self,
+            "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1",
+            s(&record, "run_id")
+        );
+        let mut spec = parse(&record, "launch_json");
+        let mode = s(&spec, "inTarget").to_owned();
+        if mode == "worktree" && spec["worktree"].is_null() {
+            let slug = s(&run, "title")
+                .to_ascii_lowercase()
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            let slug = if slug.is_empty() {
+                "work"
+            } else {
+                &slug[..slug.len().min(24)]
+            };
+            let suffix = s(&run, "id")
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .rev()
+                .take(6)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>();
+            spec["worktree"] = json!({"branch":format!("team/{slug}-{suffix}/{}",s(&record,"name")),"requestId":format!("team-{dispatch}")});
+            exec!(
+                self,
+                "UPDATE app.cli_team_tasks SET launch_json=$2 WHERE wid=app.current_wid() AND id=$1",
+                task,
+                spec.to_string()
+            );
+        } else if !matches!(mode.as_str(), "worktree" | "here" | "") {
+            let source = self.team_worker(s(&record, "run_id"), &mode).await?;
+            if source["device_id"] != record["device"] || source["session_key"].is_null() {
+                return Err(CoreError::Conflict);
+            }
+            spec["cwd"] = source["cwd"].clone();
+        }
+        let lead_ref = if run["device_id"] == record["device"] {
+            s(&run, "lead_key").split_once(':').map(|v| v.1)
+        } else {
+            None
+        };
+        let meta = compact(
+            json!({"runId":record["run_id"],"taskId":task,"dispatchId":op["data"]["dispatchId"],"workerName":record["name"],"role":record["role"],"title":record["title"],"leadRef":lead_ref}),
+        );
+        op["args"] = compact(
+            json!({"engine":spec["engine"],"cwd":spec["cwd"],"permissions":"full","team":meta,"worktree":spec["worktree"],"model":spec["model"],"effort":spec["effort"],"accountId":spec["accountId"]}),
+        );
         exec!(
             self,
             "INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,start_op_id,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,'starting',$5,$5)",
@@ -469,9 +529,11 @@ impl PgWrite {
         op["runId"] = record["run_id"].clone();
         op["taskId"] = task.into();
         op["deviceId"] = record["device"].clone();
-        op["spec"] = parse(&record, "launch_json");
         op["workerName"] = record["name"].clone();
         op["title"] = record["title"].clone();
+        if op["wake"] == true {
+            op["op"] = "wake-start".into()
+        }
         self.team_stage(cipher, op, now).await
     }
 }

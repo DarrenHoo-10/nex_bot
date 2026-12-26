@@ -187,12 +187,26 @@ impl PgWrite {
         let mut data = compact(
             json!({"runId":run,"taskId":task["id"],"worker":w["name"],"role":w["role"],"title":task["title"],"cwd":w["cwd"],"baseRef":w["base_ref"],"spec":spec,"followups":followups}),
         );
-        let mut text = format!(
-            "协作规则：\n- 只做这个任务，不能再派工人。复杂的部分可以用你自己的子代理（例如 Claude 的 Task 工具），用不用由你决定。\n- 不要用本地提问工具（例如 AskUserQuestion），主控看不到。有问题就运行 `nex ask --text \"...\"`，然后结束本轮。\n- 未经用户本人明确批准，不要推送、合并、部署、发布、付款或对外发送消息。\n\n# 当前任务：{}\n工人代号：{}\n工作目录：{}\n\n## 任务说明\n{spec}\n",
-            s(&task, "title"),
+        let role = s(w, "role");
+        let read_only = w["permissions"] == "readonly";
+        let review = role.to_lowercase().contains("review")
+            || ["审查", "评审", "验收", "复核"]
+                .iter()
+                .any(|k| role.contains(k));
+        let mut text = help::worker_rules(read_only, review);
+        text.push_str(&format!("\n\n# 当前任务：{}", s(&task, "title")));
+        if !role.is_empty() {
+            text.push_str(&format!("\n角色：{role}"))
+        }
+        text.push_str(&format!(
+            "\n工人代号：{}\n工作目录：{}",
             s(w, "name"),
             s(w, "cwd")
-        );
+        ));
+        if let Some(base) = w["base_ref"].as_str() {
+            text.push_str(&format!("\n基线提交（base_ref）：{base}"))
+        }
+        text.push_str(&format!("\n\n## 任务说明\n{spec}\n"));
         if !followups.is_empty() {
             text.push_str(&format!("\n## 主控补充消息\n{}\n", followups.join("\n")))
         }
@@ -200,11 +214,13 @@ impl PgWrite {
             let assign = s(&task, "assignment_id");
             data["assignmentId"] = assign.into();
             data["phase"] = gate["phase"].clone();
-            data["round"] = gate["round"].clone();
-            data["maxRounds"] = gate["max_rounds"].clone();
+            data["reviewRound"] = gate["round"].clone();
+            data["reviewRounds"] = gate["max_rounds"].clone();
             text.push_str(&format!("本次指派编号 {assign}。仅用这个编号汇报：nex report --assignment {assign} --outcome succeeded --brief \"<简报>\"（MCP nex_report 传 assignmentId）。\n"));
             text.push_str(if gate["reviewer"]==worker{"完成审查必须加 --verdict pass（无问题）或 --verdict fail（必须用 --findings 附 JSON 数组，逐项给出 file、issue、severity，可含 line）。无法审查用 --outcome failed。"}else{"汇报前停止全部写入和后台写入任务。无法完成用 --outcome failed。"});
             text.push_str("\n汇报后立即结束本轮。")
+        } else if read_only {
+            text.push_str("\n完成后请用 `nex_report` 提交 outcome、brief 和 body，可附 findings。遇到阻塞用 `nex_escalate`，然后结束本轮。")
         } else {
             text.push_str("\n完成后请运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate`），然后结束本轮。")
         }
