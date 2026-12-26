@@ -4,7 +4,7 @@ impl PgRead {
     pub async fn prepared(&mut self, conv: &str) -> Result<Option<PreparedHandover>> {
         let data:Option<(Value,)>=get!(self,"SELECT jsonb_build_object('firstEntry',h.first_entry,'lastEntry',h.last_entry,'startedAt',h.started_at,
           'endedAt',h.ended_at,'createdAt',h.created_at,'body',h.body,'historyThrough',p.history_through,
-          'privacyEpoch',p.privacy_epoch,'mergedSummaryIds',p.dependencies)
+          'privacyEpoch',p.privacy_epoch)
           FROM app.conversation_handovers h JOIN app.runtime_handover_proof p USING(wid,conversation_id) WHERE h.conversation_id=$1",conv);
         data.map(|(v,)| serde_json::from_value(v).map_err(|_| CoreError::Invalid))
             .transpose()
@@ -133,13 +133,16 @@ impl PgWrite {
             &run.conversation,
             through
         );
-        if number(c.privacy_epoch)? != epoch || number(c.history_through)? > through {
+        if (!matches!(c.compact_mode, CompactMode::ActivatePrepared)
+            && number(c.privacy_epoch)? != epoch)
+            || number(c.history_through)? > through
+        {
             return Err(CoreError::StaleFence);
         }
         let summary = if matches!(c.compact_mode, CompactMode::ActivatePrepared) {
             let prepared:Option<(String,)>=get!(self,"SELECT h.body FROM app.conversation_handovers h JOIN app.runtime_handover_proof p USING(wid,conversation_id)
-              WHERE h.conversation_id=$1 AND h.first_entry=$2 AND h.last_entry=$3 AND p.history_through=$4 AND p.privacy_epoch=$5 AND p.dependencies=$6 FOR UPDATE",
-              &run.conversation,&c.first_entry,&c.last_entry,number(c.history_through)?,epoch,&c.merged_summary_ids);
+              WHERE h.conversation_id=$1 AND h.first_entry=$2 AND h.last_entry=$3 AND p.history_through=$4 AND p.privacy_epoch=$5 FOR UPDATE",
+              &run.conversation,&c.first_entry,&c.last_entry,number(c.history_through)?,number(c.privacy_epoch)?);
             prepared.ok_or(CoreError::StaleFence)?.0
         } else {
             let Some((model,input,output,read,write))=get!(self,"SELECT coalesce(r.model_id,m.model_id),i.input_tokens,i.output_tokens,coalesce(i.cache_read,0),coalesce(i.cache_write,0)
@@ -165,11 +168,10 @@ impl PgWrite {
                   &safe,model,input,output,read,write,number(c.duration_ms.unwrap_or_default())?,json!(c.notes_snapshot).to_string(),c.gathered_at.unwrap_or_else(now),now());
                 exec!(
                     self,
-                    "INSERT INTO app.runtime_handover_proof VALUES(app.current_wid(),$1,$2,$3,$4)",
+                    "INSERT INTO app.runtime_handover_proof VALUES(app.current_wid(),$1,$2,$3)",
                     &run.conversation,
                     number(c.history_through)?,
                     epoch,
-                    &c.merged_summary_ids
                 );
             }
             safe

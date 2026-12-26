@@ -26,7 +26,103 @@ pub struct Candidate {
     pub reason: Option<MaintainReason>,
     pub estimate: i64,
 }
-/// D15 resolves the current connection at claim and again at every permit.
+/// D06/D15 supply the saved task selection, falling back to the input or
+/// bot default only when no saved selection exists. Keep credentials out
+/// of this contract. The adapter receives a credential only at permit time.
+pub trait TaskModels<W>: Send + Sync {
+    fn task_model<'a>(
+        &'a self,
+        tx: &'a mut W,
+        bot: &'a str,
+        task: &'a str,
+        selection: &'a Value,
+    ) -> Pending<'a, TaskModel>;
+}
+
+pub struct TaskModel {
+    pub connection_id: String,
+    pub version: i64,
+    pub model: String,
+    pub provider: String,
+    pub endpoint: String,
+    pub api_protocol: ApiProtocol,
+    pub auth_scheme: AuthScheme,
+    pub reasoning: Option<Reasoning>,
+    pub image_input: bool,
+    pub context_window: u32,
+    pub max_output_tokens: u32,
+    pub context_budget: Option<u32>,
+    pub calibration: Option<f64>,
+    pub calibration_trusted: bool,
+}
+
+/// Execution policy and prompt material stay with D08, separate from D15.
+pub struct RunOptions {
+    pub deadline: i64,
+    pub tools: Vec<ToolDefinition>,
+    pub policy_ref: String,
+    pub system_prompt: String,
+    pub volatile_prompt: String,
+    pub opening_gap: Option<OpeningGap>,
+    pub handover_idle_timeout_ms: Option<u64>,
+    pub handover_total_timeout_ms: Option<u64>,
+    pub handover_extended_timeout_ms: Option<u64>,
+    pub restrict_private_network: bool,
+    pub allowed_private_model_hosts: Vec<String>,
+}
+
+impl TaskModel {
+    pub fn plan(self, options: RunOptions) -> crate::Result<Plan> {
+        if self.connection_id.trim().is_empty()
+            || self.version <= 0
+            || self.model.trim().is_empty()
+            || self.context_window == 0
+            || self.max_output_tokens == 0
+            || self.context_budget == Some(0)
+            || self.calibration.is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            return Err(crate::CoreError::Invalid);
+        }
+        Ok(Plan {
+            connection: self.connection_id,
+            connection_version: self.version,
+            start: StartRun {
+                conversation_id: String::new(),
+                task_id: None,
+                mode: Mode::Answer,
+                maintain_reason: None,
+                task_input_ids: vec![],
+                inputs: vec![],
+                committed_through: 0,
+                tools: options.tools,
+                api_protocol: self.api_protocol,
+                auth_scheme: self.auth_scheme,
+                policy_ref: options.policy_ref,
+                provider: self.provider,
+                endpoint: self.endpoint,
+                model: self.model,
+                system_prompt: options.system_prompt,
+                volatile_prompt: options.volatile_prompt,
+                context_window: self.context_window,
+                max_output_tokens: self.max_output_tokens,
+                reasoning: self.reasoning,
+                image_input: self.image_input,
+                context_budget: self.context_budget,
+                calibration: self.calibration,
+                calibration_trusted: self.calibration_trusted,
+                blocked_ranges: vec![],
+                opening_gap: options.opening_gap,
+                prepared_handover: None,
+                handover_idle_timeout_ms: options.handover_idle_timeout_ms,
+                handover_total_timeout_ms: options.handover_total_timeout_ms,
+                handover_extended_timeout_ms: options.handover_extended_timeout_ms,
+                restrict_private_network: options.restrict_private_network,
+                allowed_private_model_hosts: options.allowed_private_model_hosts,
+                deadline: options.deadline,
+            },
+        })
+    }
+}
 pub struct Plan {
     pub start: StartRun,
     pub connection: String,
@@ -80,8 +176,8 @@ pub enum Retention {
 
 /// W operations are short and local to the same PgWrite. Only dispatch and
 /// media may perform external I/O. D16 must mask all material before commit.
-pub trait Dependencies<W>: Send + Sync {
-    fn plan<'a>(&'a self, tx: &'a mut W, work: &'a Candidate) -> Pending<'a, Plan>;
+pub trait Dependencies<W>: TaskModels<W> {
+    fn run_options<'a>(&'a self, tx: &'a mut W, work: &'a Candidate) -> Pending<'a, RunOptions>;
     fn permit<'a>(
         &'a self,
         tx: &'a mut W,
@@ -199,7 +295,6 @@ pub fn event_cost(event: &crate::session::v1::Event) -> crate::Result<i64> {
                 total += match part {
                     Content::Text { text } => estimate_text(text),
                     Content::Media(_) => 2000,
-                    Content::SummaryRef { .. } => 0,
                     _ => estimate_text(
                         &serde_json::to_string(part).map_err(|_| crate::CoreError::Invalid)?,
                     ),

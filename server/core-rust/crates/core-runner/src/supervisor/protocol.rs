@@ -2,7 +2,7 @@ use super::checkpoint::{Assembly, part_size};
 use FailureCode::{InvalidFrame, SequenceGap};
 use core_domain::{
     ports::{RunCommand, RunEvent, RunOutcome, RunSpec},
-    session::v1::{Event, Snapshot, SummaryLineage, VERSION as SCHEMA},
+    session::v1::{Event, Snapshot, VERSION as SCHEMA},
 };
 use core_wire::runner::v1::*;
 use std::collections::{HashMap, HashSet};
@@ -27,7 +27,7 @@ struct Delta {
     consumed: Vec<String>,
     progress: u64,
     events: HashMap<String, (u64, i64)>,
-    lineage: Option<SummaryLineage>,
+    retained: HashSet<String>,
     summary_id: Option<String>,
     proposals: HashMap<String, (String, ToolCall)>,
     results: HashSet<String>,
@@ -125,7 +125,10 @@ pub struct Protocol {
     proposals: HashMap<String, (String, ToolCall)>,
     delivered: HashMap<String, ToolResult>,
     ids: Ids,
-    lineage: SummaryLineage,
+    snapshot_through: u64,
+    generated_through: u64,
+    retained: HashSet<String>,
+    branch_seq: HashSet<u64>,
     prepared: Option<PreparedHandover>,
     summary_id: Option<String>,
     consumed: Vec<String>,
@@ -144,7 +147,7 @@ impl Protocol {
             && self.ids.inputs.contains_key(&input.event_id)
     }
 
-    pub fn new(spec: &RunSpec, mut ids: Ids, lineage: SummaryLineage) -> Result<Self, FailureCode> {
+    pub fn new(spec: &RunSpec, mut ids: Ids) -> Result<Self, FailureCode> {
         let cp = &spec.history.checkpoint;
         for input in &spec.start.inputs {
             ids.add(input)?;
@@ -177,8 +180,21 @@ impl Protocol {
             effects: spec.pending_calls.clone(),
             proposals: HashMap::new(),
             delivered: HashMap::new(),
+            snapshot_through: cp.through,
+            generated_through: spec
+                .start
+                .prepared_handover
+                .as_ref()
+                .map_or(cp.through, |p| cp.through.min(p.history_through)),
+            retained: spec
+                .history
+                .events
+                .iter()
+                .filter(|r| r.visible())
+                .map(|r| r.event_id.clone())
+                .collect(),
+            branch_seq: ids.events.values().flatten().map(|(seq, _)| *seq).collect(),
             ids,
-            lineage,
             prepared: spec.start.prepared_handover.clone(),
             summary_id: cp.summary_id.clone(),
             consumed: spec.history.consumed_input_ids.clone(),
@@ -191,7 +207,7 @@ impl Protocol {
         })
     }
 
-    fn validate(&self, id: String, s: &Snapshot) -> Result<Delta, FailureCode> {
+    fn validate(&self, id: String, s: &mut Snapshot) -> Result<Delta, FailureCode> {
         let cp = &s.checkpoint;
         if s.schema_version != SCHEMA
             || cp.schema_version != SCHEMA
@@ -214,7 +230,7 @@ impl Protocol {
             consumed: s.consumed_input_ids.clone(),
             progress: s.progress_length,
             events: HashMap::new(),
-            lineage: None,
+            retained: HashSet::new(),
             summary_id: self.summary_id.clone(),
             proposals: HashMap::new(),
             results: HashSet::new(),
@@ -226,9 +242,19 @@ impl Protocol {
             .chain(self.delivered.keys())
             .cloned()
             .collect();
-        for record in &s.events {
+        for record in &mut s.events {
+            record
+                .event
+                .stamp(if matches!(record.event, Event::Excerpt { .. }) {
+                    self.snapshot_through
+                } else {
+                    self.generated_through
+                });
             d.through = d.through.checked_add(1).ok_or(SequenceGap)?;
-            record.check(d.through).map_err(|_| SequenceGap)?;
+            record.check(d.through).map_err(|e| match e {
+                core_domain::session::v1::SessionError::SequenceGap => SequenceGap,
+                _ => InvalidFrame,
+            })?;
             let eid = &record.event_id;
             if record.conversation_id != self.conversation
                 || record.parent_id.as_ref() != Some(&d.head)
@@ -242,13 +268,18 @@ impl Protocol {
             }
             let position = |id: &str| d.events.get(id).copied().or_else(|| self.ids.position(id));
             match &record.event {
-                Event::Summary { content, .. }
-                    if content.iter().all(|c| {
-                        matches!(c, Content::Text { .. } | Content::SummaryRef { .. })
-                    }) => {}
-                Event::Excerpt { content, target_id }
-                    if position(target_id).is_some()
-                        && content.iter().all(|c| matches!(c, Content::Text { .. })) => {}
+                Event::Summary {
+                    from,
+                    through,
+                    content,
+                    ..
+                } if [from, through].iter().all(|&&n| {
+                    self.branch_seq.contains(&n) || (n > self.through && n < record.seq)
+                }) && content.iter().all(|p| matches!(p, Content::Text { .. })) => {}
+                Event::Excerpt {
+                    content, target_id, ..
+                } if position(target_id).is_some()
+                    && content.iter().all(|c| matches!(c, Content::Text { .. })) => {}
                 Event::Handover {
                     keep_from,
                     source_first_id,
@@ -258,7 +289,7 @@ impl Protocol {
                     from,
                     through,
                     ..
-                } if position(keep_from).is_some()
+                } if (self.retained.contains(keep_from) || d.retained.contains(keep_from))
                     && !source_first_id.is_empty()
                     && !source_last_id.is_empty()
                     && position(source_first_id) == Some((*from, *source_first_ms))
@@ -311,11 +342,10 @@ impl Protocol {
                 _ => return Err(InvalidFrame),
             }
             if matches!(record.event, Event::Summary { .. } | Event::Handover { .. }) {
-                d.lineage
-                    .get_or_insert_with(|| self.lineage.clone())
-                    .extend(record)
-                    .map_err(|_| InvalidFrame)?;
                 d.summary_id = Some(eid.clone());
+            }
+            if record.visible() {
+                d.retained.insert(eid.clone());
             }
             d.events
                 .insert(eid.clone(), (record.seq, record.created_ms));
@@ -343,6 +373,8 @@ impl Protocol {
     fn commit(&mut self, d: Delta) {
         self.base = d.id;
         self.head = d.head;
+        self.branch_seq
+            .extend(d.events.values().map(|(seq, _)| *seq));
         self.through = d.through;
         self.consumed = d.consumed;
         self.progress_length = d.progress;
@@ -351,10 +383,8 @@ impl Protocol {
                 .into_iter()
                 .map(|(id, position)| (id, Some(position))),
         );
-        if let Some(lineage) = d.lineage {
-            self.lineage = lineage;
-            self.summary_id = d.summary_id;
-        }
+        self.summary_id = d.summary_id;
+        self.retained.extend(d.retained);
         self.ids.calls.extend(d.proposals.keys().cloned());
         self.proposals.extend(d.proposals);
         for key in d.results {
@@ -363,7 +393,7 @@ impl Protocol {
         }
     }
 
-    pub fn receive(&mut self, frame: Frame) -> Result<Option<RunEvent>, FailureCode> {
+    pub fn receive(&mut self, mut frame: Frame) -> Result<Option<RunEvent>, FailureCode> {
         if self.finishing
             || self.unknown
             || (self.assembly.active() && !matches!(frame.message, Message::Checkpoint(_)))
@@ -376,19 +406,32 @@ impl Protocol {
         }
         let key = frame.request_id.as_deref().unwrap_or_default();
         let mut assembled = None;
+        if let Message::Compact(c) = &mut frame.message {
+            let (water, epoch) = if matches!(c.compact_mode, CompactMode::ActivatePrepared) {
+                let p = self.prepared.take().ok_or(InvalidFrame)?;
+                if p.first_entry != c.first_entry || p.last_entry != c.last_entry {
+                    return Err(InvalidFrame);
+                }
+                (p.history_through, p.privacy_epoch)
+            } else {
+                (self.snapshot_through, self.privacy_epoch)
+            };
+            c.history_through = water;
+            c.privacy_epoch = epoch;
+        }
         let reply = match &frame.message {
             Message::Checkpoint(chunk) => {
                 if chunk.base_id.as_deref() != Some(&self.base) || chunk.checkpoint_id == self.base
                 {
                     return Err(SequenceGap);
                 }
-                let Some(snapshot) =
+                let Some(mut snapshot) =
                     self.assembly
                         .append(key, chunk.clone(), part_size(self.limit))?
                 else {
                     return Ok(None);
                 };
-                let delta = self.validate(chunk.checkpoint_id.clone(), &snapshot)?;
+                let delta = self.validate(chunk.checkpoint_id.clone(), &mut snapshot)?;
                 assembled = Some(RunEvent::Checkpoint {
                     seq: frame.seq,
                     request_id: key.to_owned(),
@@ -461,28 +504,7 @@ impl Protocol {
             Message::Compact(c) if !matches!(c.compact_mode, CompactMode::RecordFailure) => {
                 let (first, start) = self.ids.position(&c.first_entry).ok_or(InvalidFrame)?;
                 let (last, end) = self.ids.position(&c.last_entry).ok_or(InvalidFrame)?;
-                let scope_matches = if matches!(c.compact_mode, CompactMode::ActivatePrepared) {
-                    self.prepared.take().is_some_and(|p| {
-                        p.first_entry == c.first_entry
-                            && p.last_entry == c.last_entry
-                            && p.history_through == c.history_through
-                            && p.privacy_epoch == c.privacy_epoch
-                            && p.merged_summary_ids == c.merged_summary_ids
-                    })
-                } else {
-                    c.history_through == self.through && c.privacy_epoch == self.privacy_epoch
-                };
-                if !scope_matches
-                    || first > last
-                    || last > c.history_through
-                    || c.started_at != Some(start)
-                    || c.ended_at != Some(end)
-                    || !self.lineage.proves(
-                        first..=last,
-                        c.history_through,
-                        c.merged_summary_ids.iter().map(String::as_str),
-                    )
-                {
+                if first > last || c.started_at != Some(start) || c.ended_at != Some(end) {
                     return Err(InvalidFrame);
                 }
                 if matches!(

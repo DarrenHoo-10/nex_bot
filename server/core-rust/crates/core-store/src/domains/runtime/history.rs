@@ -33,57 +33,36 @@ impl PgRead {
         Ok(valid)
     }
 
-    /// Read the certified suffix and one predecessor, never fetch covered
-    /// payloads just to find an anchor. The sender revalidates the suffix.
+    /// Read the complete structural history and hydrate only the visible
+    /// suffix. The consistent read fixes both the branch and its watermark.
     pub async fn load_run(&mut self, run: &Run, mut start: StartRun) -> Result<RunSpec> {
         if !self.run_alive(run).await? {
             return Err(CoreError::StaleFence);
         }
-        let (head,branch,summary,first,epoch,progress):(String,String,Option<String>,i64,i64,i64)=get!(self,
-          "SELECT branch_head,branch_id,summary_id,first_kept,privacy_epoch,progress_length FROM app.session_checkpoint
+        let (head,branch,summary,epoch,progress):(String,String,Option<String>,i64,i64)=get!(self,
+          "SELECT branch_head,branch_id,summary_id,privacy_epoch,progress_length FROM app.session_checkpoint
            WHERE conversation_id=$1 AND through=$2",&run.conversation,run.through).ok_or(CoreError::StaleFence)?;
-        let raw: Vec<(Value,)> = rows!(
-            self,
-            "SELECT to_jsonb(e)-'wid'-'work_tokens' FROM app.session_event e
-          WHERE e.conversation_id=$1 AND e.seq BETWEEN $2 AND $3 ORDER BY e.seq",
-            &run.conversation,
-            first,
-            run.through
-        );
-        let events = raw
+        type Meta = (i64, String, Option<String>, i32, String, Value, i64);
+        let meta:Vec<Meta>=rows!(self,"SELECT seq,event_id,parent_id,schema_version,kind,metadata,created_ms FROM app.session_event
+           WHERE conversation_id=$1 AND seq<=$2 ORDER BY seq",&run.conversation,run.through);
+        let events = meta
             .into_iter()
-            .map(|(value,)| {
-                serde_json::from_value::<SessionEvent>(value).map_err(|_| CoreError::Invalid)
-            })
+            .map(
+                |(seq, event_id, parent_id, version, kind, payload, created_ms)| {
+                    Ok(SessionEvent {
+                        conversation_id: run.conversation.clone(),
+                        seq: seq as u64,
+                        event_id,
+                        parent_id,
+                        created_ms,
+                        schema_version: version.try_into().map_err(|_| CoreError::Invalid)?,
+                        source_ref: None,
+                        event: serde_json::from_value(json!({"kind":kind,"payload":payload}))
+                            .map_err(|_| CoreError::Invalid)?,
+                    })
+                },
+            )
             .collect::<Result<Vec<_>>>()?;
-        let anchor = if first > 0 {
-            let entry = events.first().ok_or(CoreError::Invalid)?;
-            let parent_id = entry.parent_id.clone().ok_or(CoreError::Invalid)?;
-            let parent_seq: i64 = val!(
-                self,
-                "SELECT seq FROM app.session_event WHERE conversation_id=$1 AND event_id=$2",
-                &run.conversation,
-                &parent_id
-            );
-            let summary_id = summary.clone().ok_or(CoreError::Invalid)?;
-            let summary_seq = events
-                .iter()
-                .find(|r| r.event_id == summary_id)
-                .ok_or(CoreError::Invalid)?
-                .seq;
-            Some(Anchor {
-                parent_id,
-                parent_seq: parent_seq as u64,
-                summary_id,
-                summary_seq,
-                first_id: entry.event_id.clone(),
-                privacy_epoch: epoch as u64,
-                branch_id: branch.clone(),
-                through: run.through as u64,
-            })
-        } else {
-            None
-        };
         let calls:Vec<(String,Option<String>)>=rows!(self,"SELECT p.call_id,c.status FROM app.pending_tool p LEFT JOIN app.tool_calls c ON c.id=p.call_id
           WHERE p.conversation_id=$1 AND p.through=$2 ORDER BY p.call_id",&run.conversation,run.through);
         let mut pending_calls = HashMap::new();
@@ -116,10 +95,10 @@ impl PgRead {
         }
         start.prepared_handover = self.prepared(&run.conversation).await?;
         start.blocked_ranges = self.blocked(&run.runtime).await?;
-        let history = Snapshot {
+        let mut history = Snapshot {
             schema_version: 1,
             events,
-            anchor,
+            anchor: None,
             applied_input_ids,
             consumed_input_ids,
             progress_length: if run.task.is_some() {
@@ -140,6 +119,43 @@ impl PgRead {
                 pending_input_ids,
             },
         };
+        // Calculate visibility in the same repeatable read as hydration.
+        // Keep the full structure so Supervisor can independently validate
+        // input identities, reject reused IDs and stamp the actual snapshot.
+        let mut view = history.clone();
+        view.project().map_err(|_| CoreError::Invalid)?;
+        let hydrate: Vec<i64> = view
+            .events
+            .iter()
+            .filter(|r| {
+                !matches!(
+                    r.event,
+                    Event::Redaction { .. } | Event::Branch { .. } | Event::SessionStart { .. }
+                )
+            })
+            .map(|r| r.seq as i64)
+            .collect();
+        drop(view);
+        if !hydrate.is_empty() {
+            let rows: Vec<(i64, String, Value, Option<String>)> = rows!(
+                self,
+                "SELECT seq,kind,payload,source_ref FROM app.session_event WHERE conversation_id=$1 AND seq=ANY($2) ORDER BY seq",
+                &run.conversation,
+                &hydrate
+            );
+            if rows.len() != hydrate.len() {
+                return Err(CoreError::StaleFence);
+            }
+            let mut iter = history.events.iter_mut();
+            for (seq, kind, payload, source_ref) in rows {
+                let entry = iter
+                    .find(|r| r.seq == seq as u64)
+                    .ok_or(CoreError::Invalid)?;
+                entry.event = serde_json::from_value(json!({"kind":kind,"payload":payload}))
+                    .map_err(|_| CoreError::Invalid)?;
+                entry.source_ref = source_ref;
+            }
+        }
         Ok(RunSpec {
             context: self.context().clone(),
             history,

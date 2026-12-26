@@ -52,5 +52,8 @@ async fn legacy_tables_and_handover_cut_resume_in_one_batch() {
         assert_eq!(replay.inserted,0);
         let row:(i64,String,String,i64)=sqlx::query_as("SELECT first_kept,summary_id,(SELECT result_summary FROM app.tasks),(SELECT count(*) FROM app.audit_records) FROM app.session_checkpoint").fetch_one(&db.admin).await.unwrap();
         assert_eq!(row,(2,"h".into(),"done".into(),1));
+        let generated:(i64,i64)=sqlx::query_as("SELECT p.history_through,(e.payload->>'history_through')::bigint FROM app.runtime_handover_proof p
+            JOIN app.session_event e USING(wid,conversation_id) WHERE e.kind='handover'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(generated,(3,3));
     }).await;
 }

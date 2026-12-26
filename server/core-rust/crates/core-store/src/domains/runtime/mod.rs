@@ -13,7 +13,7 @@ use core_domain::{
     },
     legacy_digest::{canonical, hash},
     ports::{Effect, RunOutcome, RunSpec},
-    session::v1::{Anchor, Checkpoint as SessionCheckpoint, Event, SessionEvent, Snapshot},
+    session::v1::{Checkpoint as SessionCheckpoint, Event, SessionEvent, Snapshot},
 };
 use core_wire::runner::v1::*;
 use serde_json::{Value, json};
@@ -80,17 +80,9 @@ impl PgWrite {
         maintenance: bool,
         ports: &Ports,
     ) -> Result<Option<(Run, StartRun)>> {
-        type DueRow = (
-            String,
-            String,
-            String,
-            Option<String>,
-            Value,
-            Option<String>,
-            i64,
-        );
+        type DueRow = (String, String, String, String, Value, Option<String>, i64);
         let candidate: Option<DueRow> = if maintenance {
-            get!(self,"SELECT c.id,c.bot_id,r.id,NULL::text,coalesce(d.selection,'{}'),m.reason,m.estimate FROM app.runtime_maintenance_due m
+            get!(self,"SELECT c.id,c.bot_id,r.id,last.id,coalesce(d.selection,'{}'),m.reason,m.estimate FROM app.runtime_maintenance_due m
              JOIN app.conversations c ON m.conversation_id=c.id JOIN app.runtime_sessions r ON r.conversation_id=c.id AND r.status='active'
              JOIN LATERAL (SELECT id FROM app.tasks WHERE conversation_id=c.id ORDER BY created_at DESC,legacy_seq DESC LIMIT 1) last ON true
              JOIN app.agent_task_links a ON a.task_id=last.id AND a.origin='owner'
@@ -107,7 +99,7 @@ impl PgWrite {
              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=t.id)
              ORDER BY d.due_ms,t.created_at,t.legacy_seq LIMIT 1",now())
         };
-        let Some((conversation, bot, runtime, task, selection, reason, estimate)) = candidate
+        let Some((conversation, bot, runtime, model_task, selection, reason, estimate)) = candidate
         else {
             return Ok(None);
         };
@@ -128,12 +120,22 @@ impl PgWrite {
             conversation,
             bot,
             runtime,
-            task,
+            task: (!maintenance).then(|| model_task.clone()),
             selection,
             reason,
             estimate,
         };
-        let mut plan = match ports.plan(self, &work).await {
+        let planned = async {
+            let settings = ports.run_options(self, &work).await?;
+            // Maintenance inherits the last task's pinned selection but has
+            // no task principal, tool privileges or input delivery of its own.
+            let model = ports
+                .task_model(self, &work.bot, &model_task, &work.selection)
+                .await?;
+            model.plan(settings)
+        }
+        .await;
+        let mut plan = match planned {
             Ok(plan) => plan,
             // A capacity/gate failure for one bot must not indefinitely hold
             // the head of the queue for unrelated conversations.
@@ -225,7 +227,7 @@ impl PgWrite {
         }
         let run_id = id();
         let generation = if let Some(task) = &work.task {
-            let row:Option<(i64,)>=get!(self,"UPDATE app.tasks SET status='running',run_generation=greatest(run_generation,coalesce((SELECT max(run_no) FROM app.task_runs WHERE task_id=$1),0))+1,version=version+1
+            let row:Option<(i64,)>=get!(self,"UPDATE app.tasks SET status='running',run_generation=run_generation+1,version=version+1
               WHERE id=$1 AND status='queued' AND ended_at IS NULL RETURNING run_generation",task);
             let Some((generation,)) = row else {
                 return Ok(None);

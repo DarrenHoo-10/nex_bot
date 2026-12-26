@@ -1,5 +1,37 @@
 //! Shared by D07 and D08 scoped PostgreSQL fixtures.
 use super::*;
+/// Only for fresh, isolated runtime fixtures while the shared 0010 change
+/// is pending. Imports exercise the untouched production column definitions.
+/// Drop this helper once the domain migrations call control.attach_legacy_seq.
+pub async fn install_test_ordering(db: &crate::postgres::fixture::Database) {
+    for table in [
+        "message",
+        "conversations",
+        "transcript",
+        "agent_topic_inputs",
+        "runtime_sessions",
+        "tasks",
+        "tool_calls",
+        "model_invocations",
+        "audit_records",
+        "maintenance_runs",
+    ] {
+        let column = if table == "agent_topic_inputs" {
+            "position"
+        } else {
+            "legacy_seq"
+        };
+        let sql = format!(
+            "ALTER TABLE app.{table} ALTER COLUMN {column}
+                         ADD GENERATED ALWAYS AS IDENTITY (START WITH 1009 INCREMENT BY 7)"
+        );
+        sqlx::query(&sql)
+            .execute(&db.admin)
+            .await
+            .expect("install isolated test counter");
+    }
+}
+
 pub struct Local;
 #[allow(unused_variables)]
 impl Hooks<PgRead, PgWrite> for Local {

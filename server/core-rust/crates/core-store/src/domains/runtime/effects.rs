@@ -84,7 +84,7 @@ impl PgWrite {
         key: &str,
     ) -> Result<Option<(String, ToolCall)>> {
         let through = self.assert_run(run).await?;
-        let row:Option<(Value,)>=get!(self,"SELECT to_jsonb(e)-'wid'-'work_tokens' FROM app.runtime_proposal p
+        let row:Option<(Value,)>=get!(self,"SELECT to_jsonb(e)-'wid'-'work_tokens'-'metadata' FROM app.runtime_proposal p
          JOIN app.session_event e USING(wid,conversation_id,event_id)
          JOIN app.pending_tool t ON t.conversation_id=p.conversation_id AND t.call_id=p.call_id AND t.through=$4
          WHERE p.call_id=$1 AND p.conversation_id=$2 AND p.task_id=$3 AND NOT EXISTS(SELECT FROM app.tool_calls WHERE id=$1)",
@@ -125,7 +125,7 @@ impl PgWrite {
         self.assert_run(run).await?;
         let task = run.task.as_ref().ok_or(CoreError::Forbidden)?;
         let key = &intent.call.call_id;
-        let record:Option<(Value,)>=get!(self,"SELECT to_jsonb(e)-'wid'-'work_tokens' FROM app.runtime_proposal p JOIN app.session_event e USING(wid,conversation_id,event_id)
+        let record:Option<(Value,)>=get!(self,"SELECT to_jsonb(e)-'wid'-'work_tokens'-'metadata' FROM app.runtime_proposal p JOIN app.session_event e USING(wid,conversation_id,event_id)
             WHERE p.call_id=$1 AND p.event_id=$2 AND p.task_id=$3 AND p.provider_id=$4",key,&intent.event,task,&intent.call.provider_id);
         let source: SessionEvent = serde_json::from_value(record.ok_or(CoreError::Conflict)?.0)
             .map_err(|_| CoreError::Invalid)?;

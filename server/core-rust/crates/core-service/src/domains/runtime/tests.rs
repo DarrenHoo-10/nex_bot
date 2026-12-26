@@ -51,24 +51,61 @@ fn prompt() -> Prompt {
         public_child: false,
     }
 }
-fn settings() -> StartRun {
-    serde_json::from_value(json!({
-     "mode":"answer","taskId":"t","conversationId":"c","taskInputIds":[],"provider":"openai","model":"mock",
-     "endpoint":"http://127.0.0.1:1","policyRef":"test","systemPrompt":"","volatilePrompt":"",
-     "apiProtocol":"openai_completions","authScheme":"bearer","imageInput":false,"tools":[],"committedThrough":0,
-     "deadline":now()+60000,"contextWindow":100000,"maxOutputTokens":1000,"calibrationTrusted":false,"blockedRanges":[],
-     "restrictPrivateNetwork":true,"allowedPrivateModelHosts":[],"inputs":[]
-    })).unwrap()
-}
 struct Fake;
+impl TaskModels<PgWrite> for Fake {
+    fn task_model<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        bot: &'a str,
+        task: &'a str,
+        selection: &'a Value,
+    ) -> Pending<'a, TaskModel> {
+        Box::pin(async move {
+            if bot != "b" || task.is_empty() {
+                return Err(CoreError::Forbidden);
+            }
+            Ok(TaskModel {
+                connection_id: selection["connectionId"]
+                    .as_str()
+                    .unwrap_or("fixture")
+                    .into(),
+                version: 7,
+                model: selection["model"].as_str().unwrap_or("mock").into(),
+                provider: "openai".into(),
+                endpoint: "http://127.0.0.1:1".into(),
+                api_protocol: ApiProtocol::OpenaiCompletions,
+                auth_scheme: AuthScheme::Bearer,
+                image_input: false,
+                reasoning: None,
+                context_window: 100000,
+                max_output_tokens: 1000,
+                context_budget: Some(64000),
+                calibration: Some(1.0),
+                calibration_trusted: false,
+            })
+        })
+    }
+}
 #[allow(unused_variables)]
 impl Dependencies<PgWrite> for Fake {
-    fn plan<'a>(&'a self, tx: &'a mut PgWrite, work: &'a Candidate) -> Pending<'a, Plan> {
-        Box::pin(async move {
-            Ok(Plan {
-                connection: "mock".into(),
-                connection_version: 1,
-                start: settings(),
+    fn run_options<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        work: &'a Candidate,
+    ) -> Pending<'a, RunOptions> {
+        Box::pin(async {
+            Ok(RunOptions {
+                deadline: now() + 60000,
+                tools: vec![],
+                policy_ref: "test".into(),
+                system_prompt: String::new(),
+                volatile_prompt: String::new(),
+                opening_gap: None,
+                handover_idle_timeout_ms: None,
+                handover_total_timeout_ms: None,
+                handover_extended_timeout_ms: None,
+                restrict_private_network: true,
+                allowed_private_model_hosts: vec![],
             })
         })
     }
@@ -204,6 +241,7 @@ INSERT INTO app.runtime_input_deliveries(wid,input_id,workspace_id,owner_user_id
  VALUES(app.current_wid(),'i','personal','fixture','b','c','r','prompt','pending',100);
 ";
 async fn driver(db: &Database) -> Driver {
+    core_store::domains::conversations::fixture::install_test_ordering(db).await;
     let store = db.store().await;
     let ctx = workspace(db.wid, 1).0;
     let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -441,7 +479,7 @@ async fn compact_proof_backoff_and_background_preemption() {
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.runtime_maintenance_due SET due_ms=0,reason='budget'").await;
         let (bg,_)=d.claim(true).await;
         assert!(bg.task.is_none());
-        let mut compact:Compact=serde_json::from_value(json!({"historyThrough":2,"privacyEpoch":0,"mergedSummaryIds":[],
+        let mut compact:Compact=serde_json::from_value(json!({"historyThrough":2,"privacyEpoch":0,
             "compactMode":"record_failure","firstEntry":"i","lastEntry":"i","startedAt":0,"endedAt":0,"failure":"service_busy"})).unwrap();
         for n in 1..=3{
             let mut tx=d.tx().await;
@@ -540,11 +578,19 @@ async fn large_recovery_loads_only_the_certified_suffix() {
         let mut read=d.store.read(&d.ctx).await.unwrap();
         let t=Instant::now();
         let mut spec=read.load_run(&run,plan).await.unwrap();
-        eprintln!("D08 claim {:?}, 10002 to {} restore {:?}",claim_time,spec.history.events.len(),t.elapsed());
+        eprintln!("D08 claim {:?}, 10002 metadata restore {:?}",claim_time,t.elapsed());
+        assert_eq!(spec.history.events.len(),10002);
+        assert!(spec.history.anchor.is_none());
+        assert!(matches!(&spec.history.events[1].event,Event::Assistant{content} if content.iter().all(|p|matches!(p,Content::Text{text} if text.is_empty()))));
+        assert!(matches!(&spec.history.events[9999].event,Event::Assistant{content} if matches!(&content[0],Content::Text{text} if text.len()==1024)));
+        drop(read);
+        let proof=d.store.read(&d.ctx).await.unwrap().load_run(&run,spec.start.clone()).await.unwrap();
+        let probe=d.engine.supervisor.start(proof,&call()).await.unwrap();
+        probe.cancel.cancel();
+        let _=probe.outcome.await;
         spec.history.project().unwrap();
         assert_eq!(spec.history.events.len(),3);
         assert_eq!(spec.history.events[0].event_id,"e9999");
-        drop(read);
         let mut tx=d.tx().await;
         let t=Instant::now();
         assert_eq!(tx.prune_calls(&Fake,now()).await.unwrap(),0);
@@ -941,5 +987,19 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
         tx.commit().await.unwrap();
         let links:i64=sqlx::query_scalar("SELECT count(*) FROM app.agent_task_links WHERE origin='owner'").fetch_one(&db.admin).await.unwrap();
         assert_eq!(links,1);
+    }).await;
+}
+
+#[tokio::test]
+async fn selected_connection_and_limits_are_pinned_before_runner_start() {
+    isolated(|db|async move{
+        let d=driver(&db).await;
+        db.seed(&d.store,&d.ctx,&d.fence,r#"UPDATE app.chat_dispatch SET selection='{"connectionId":"saved","model":"chosen"}' WHERE task_id='t'"#).await;
+        let (run,start)=d.claim(false).await;
+        assert_eq!(start.model,"chosen");
+        assert_eq!((start.context_window,start.max_output_tokens,start.context_budget),(100000,1000,Some(64000)));
+        let saved:(String,i64,String)=sqlx::query_as("SELECT model_connection_id,model_connection_version,model_id FROM app.task_runs WHERE id=$1")
+            .bind(&run.id).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(saved,("saved".into(),7,"chosen".into()));
     }).await;
 }

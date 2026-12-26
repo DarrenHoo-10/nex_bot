@@ -1,7 +1,6 @@
 //! Durable canonical events. Workspace comes from the transaction, never the payload.
 pub use core_wire::content::{Content, Delivery, ToolCall, ToolOutcome, ToolResult};
 use serde::{Deserialize, Serialize};
-use std::ops::RangeInclusive;
 
 pub const VERSION: u16 = 1;
 
@@ -35,6 +34,8 @@ pub enum Event {
         content: Vec<Content>,
     },
     Excerpt {
+        #[serde(default)]
+        history_through: u64,
         target_id: String,
         content: Vec<Content>,
     },
@@ -44,6 +45,8 @@ pub enum Event {
     ToolRequest(ToolCall),
     ToolResult(ToolResult),
     Summary {
+        #[serde(default)]
+        history_through: u64,
         from: u64,
         through: u64,
         content: Vec<Content>,
@@ -53,7 +56,8 @@ pub enum Event {
         branch_id: String,
     },
     Handover {
-        merged_summary_ids: Vec<String>,
+        #[serde(default)]
+        history_through: u64,
         source_first_id: String,
         source_first_ms: i64,
         source_last_id: String,
@@ -156,7 +160,7 @@ pub struct Anchor {
 impl SessionEvent {
     // Mirrors isKeptEntry in the adapter. A standalone withdrawal changes
     // visibility, but has no model message and cannot be a compaction boundary.
-    fn visible(&self) -> bool {
+    pub fn visible(&self) -> bool {
         match &self.event {
             Event::SessionStart { .. } | Event::Branch { .. } | Event::Excerpt { .. } => false,
             Event::Redaction {
@@ -168,31 +172,23 @@ impl SessionEvent {
 }
 
 impl Event {
-    fn summary_range(&self) -> Option<RangeInclusive<u64>> {
+    /// Written by Core from the snapshot used for generation, never from
+    /// the engine's requested range or the commit-time high-water mark.
+    pub fn stamp(&mut self, watermark: u64) {
         match self {
-            Self::Summary { from, through, .. } | Self::Handover { from, through, .. } => {
-                Some(*from..=*through)
+            Self::Summary {
+                history_through, ..
             }
-            _ => None,
+            | Self::Handover {
+                history_through, ..
+            }
+            | Self::Excerpt {
+                history_through, ..
+            } => *history_through = watermark,
+            _ => (),
         }
     }
 
-    pub fn dependencies(&self) -> impl Iterator<Item = &str> {
-        let (linked, blocks) = match self {
-            Self::Handover {
-                merged_summary_ids, ..
-            } => (merged_summary_ids.as_slice(), &[][..]),
-            Self::Summary { content, .. } => (&[][..], content.as_slice()),
-            _ => (&[][..], &[][..]),
-        };
-        linked
-            .iter()
-            .map(String::as_str)
-            .chain(blocks.iter().filter_map(|part| match part {
-                Content::SummaryRef { event_id } => Some(event_id.as_str()),
-                _ => None,
-            }))
-    }
     pub fn calls(&self) -> impl Iterator<Item = &ToolCall> {
         let (single, parts) = match self {
             Self::ToolRequest(c) => (Some(c), &[][..]),
@@ -205,114 +201,6 @@ impl Event {
                 Content::ToolRequest(c) => Some(c),
                 _ => None,
             }))
-    }
-}
-
-/// For D08 only. Pass a single conversation in parent-before-child order,
-/// before projection. Old Pi compactions have no list of summaries read.
-/// Inherit the closest compaction on the parent chain, never a sibling's.
-pub fn link_legacy_handovers(events: &mut [SessionEvent]) -> Result<(), SessionError> {
-    use std::collections::HashMap;
-    let mut latest = HashMap::<&String, (usize, Option<usize>)>::new();
-    let mut links = Vec::new();
-    for (index, record) in events.iter().enumerate() {
-        let previous = match record.parent_id.as_ref() {
-            None if matches!(record.event, Event::SessionStart { .. }) => None,
-            Some(id) => {
-                let &(parent, previous) = latest.get(id).ok_or(SessionError::MissingParent)?;
-                if events[parent].conversation_id != record.conversation_id
-                    || events[parent].seq >= record.seq
-                    || matches!(&record.event, Event::Branch { from_event_id, .. } if from_event_id != id)
-                {
-                    return Err(SessionError::MissingParent);
-                }
-                previous
-            }
-            _ => return Err(SessionError::MissingParent),
-        };
-        if let Event::Handover {
-            merged_summary_ids, ..
-        } = &record.event
-            && merged_summary_ids.is_empty()
-            && let Some(i) = previous
-        {
-            links.push((index, events[i].event_id.clone()));
-        }
-        let current = record.event.summary_range().map(|_| index).or(previous);
-        if record.event_id.is_empty() || latest.insert(&record.event_id, (index, current)).is_some()
-        {
-            return Err(SessionError::SequenceGap);
-        }
-    }
-    for (index, previous) in links {
-        if let Event::Handover {
-            merged_summary_ids, ..
-        } = &mut events[index].event
-        {
-            merged_summary_ids.push(previous);
-        }
-    }
-    Ok(())
-}
-
-/// Active branch only. Invalid records still constrain the start of a rebuild
-/// without dependencies. A prepared summary may predate newer compactions.
-#[derive(Clone, Default)]
-pub struct SummaryLineage {
-    // Prefix bounds over previous start positions, indexed by record seq.
-    starts: Vec<(u64, RangeInclusive<u64>)>,
-    valid: std::collections::HashMap<String, u64>,
-}
-
-impl SummaryLineage {
-    fn remember(&mut self, seq: u64, from: u64) {
-        let bounds = if let Some((_, prev)) = self.starts.last() {
-            if prev.contains(&from) {
-                return;
-            }
-            from.min(*prev.start())..=from.max(*prev.end())
-        } else {
-            from..=from
-        };
-        self.starts.push((seq, bounds));
-    }
-
-    fn covers_prefix(&self, range: RangeInclusive<u64>, water: u64) -> bool {
-        let n = self.starts.partition_point(|(seq, _)| *seq <= water);
-        self.starts[..n].last().is_none_or(|(_, bounds)| {
-            range.contains(bounds.start()) && range.contains(bounds.end())
-        })
-    }
-
-    pub fn proves<'a>(
-        &self,
-        range: RangeInclusive<u64>,
-        water: u64,
-        dependencies: impl Iterator<Item = &'a str>,
-    ) -> bool {
-        let mut dependencies = dependencies.peekable();
-        if dependencies.peek().is_none() {
-            return self.covers_prefix(range, water);
-        }
-        dependencies.all(|id| self.valid.get(id).is_some_and(|&seq| seq <= water))
-    }
-
-    /// Validate one proposed summary before exposing it to subsequent records.
-    pub fn extend(&mut self, record: &SessionEvent) -> Result<(), SessionError> {
-        let range = record
-            .event
-            .summary_range()
-            .ok_or(SessionError::InvalidCoverage)?;
-        let water = record
-            .seq
-            .checked_sub(1)
-            .ok_or(SessionError::InvalidCoverage)?;
-        if !self.proves(range.clone(), water, record.event.dependencies()) {
-            return Err(SessionError::InvalidCoverage);
-        }
-        self.remember(record.seq, *range.start());
-        self.valid.insert(record.event_id.clone(), record.seq);
-        Ok(())
     }
 }
 
@@ -364,15 +252,6 @@ impl Snapshot {
         &mut self,
         prepared: &mut Option<core_wire::runner::v1::PreparedHandover>,
     ) -> Result<(), SessionError> {
-        self.project_with_lineage(prepared).map(drop)
-    }
-
-    /// Preserve the proof for validating future checkpoints, even when the
-    /// last compaction or its predecessors no longer appear in the sent tail.
-    pub fn project_with_lineage(
-        &mut self,
-        prepared: &mut Option<core_wire::runner::v1::PreparedHandover>,
-    ) -> Result<SummaryLineage, SessionError> {
         use std::collections::{HashMap, HashSet};
         if self.anchor.is_some() {
             self.validate_anchor()?;
@@ -380,7 +259,7 @@ impl Snapshot {
         let cp = &self.checkpoint;
         let mut records = HashMap::with_capacity(self.events.len());
         let mut masked = HashMap::new();
-        let mut epochs = HashSet::new();
+        let mut root = false;
         let mut withdrawn_at = HashMap::new();
         for event in self.events.drain(..) {
             event.check(event.seq)?;
@@ -399,14 +278,25 @@ impl Snapshot {
                 if *privacy_epoch > cp.privacy_epoch {
                     return Err(SessionError::InvalidCoverage);
                 }
-                epochs.insert(*privacy_epoch);
+
                 for id in event_ids {
+                    // An in-place tombstone is already projected data. Its
+                    // position is not the sequence of a new withdrawal.
+                    if *id == event.event_id {
+                        continue;
+                    }
                     let last = withdrawn_at.entry(id.clone()).or_insert(0u64);
                     if *last <= event.seq {
                         *last = event.seq;
                         masked.insert(id.clone(), *reason);
                     }
                 }
+            }
+            if self.anchor.is_none() && event.parent_id.is_none() {
+                if root || !matches!(event.event, Event::SessionStart { .. }) {
+                    return Err(SessionError::MissingParent);
+                }
+                root = true;
             }
             if records.insert(event.event_id.clone(), event).is_some() {
                 return Err(SessionError::SequenceGap);
@@ -452,8 +342,7 @@ impl Snapshot {
                 return Err(SessionError::DuplicateCall);
             }
         }
-        // Each missing half carries the withdrawal of its counterpart. An
-        // orphan with no withdrawal was already absent at its own sequence.
+        // Orphans are hidden but do not manufacture a new withdrawal.
         let pending: HashSet<_> = cp.pending_call_ids.iter().cloned().collect();
         let mut hidden = HashMap::new();
         for (call, &i) in &calls {
@@ -463,124 +352,98 @@ impl Snapshot {
                 .get(&request.event_id)
                 .copied()
                 .max(result.and_then(|r| withdrawn_at.get(&r.event_id).copied()))
-                .or_else(|| (result.is_none() && !pending.contains(call)).then_some(request.seq));
+                .or_else(|| (result.is_none() && !pending.contains(call)).then_some(0));
             if let Some(at) = cause {
                 hidden.insert(call.clone(), at);
             }
         }
-        for (call, &i) in &results {
-            let result = &self.events[i];
-            if let Some(at) = hidden
-                .get(call)
-                .copied()
-                .or_else(|| (!calls.contains_key(call)).then_some(result.seq))
-            {
-                let cause = withdrawn_at.entry(result.event_id.clone()).or_insert(at);
-                *cause = (*cause).max(at);
+        for call in results.keys() {
+            if !calls.contains_key(call) {
+                hidden.insert(call.clone(), 0);
             }
         }
         self.checkpoint.pending_call_ids.retain(|id| {
             calls.contains_key(id) && !hidden.contains_key(id) && !results.contains_key(id)
         });
 
-        let mut lineage = SummaryLineage::default();
-        let mut invalid = std::collections::BTreeMap::<u64, u64>::new();
-        let mut invalid_at = HashMap::new();
-        let mut seen = HashSet::new();
+        let cp = &self.checkpoint;
+        // Redactions are global, but only IDs encountered on this parent
+        // chain contribute to the high-water mark. Check an event *before*
+        // adding its own withdrawal, so descendants alone inherit that hit.
+        let mut latest = 0;
+        let mut target_hits = HashMap::new();
         for record in &mut self.events {
             let id = &record.event_id;
-            let seq = record.seq;
             let direct = withdrawn_at.get(id).copied();
-            let mut partial = None;
+            let mut paired = match &record.event {
+                Event::ToolRequest(c) => hidden.get(&c.call_id).copied(),
+                Event::ToolResult(r) => hidden.get(&r.call_id).copied(),
+                _ => None,
+            };
             if let Event::Assistant { content } = &mut record.event {
                 content.retain(|part| {
                     if let Content::ToolRequest(call) = part
-                        && let Some(&at) = hidden.get(&call.call_id)
+                        && let Some(&hit) = hidden.get(&call.call_id)
                     {
-                        partial = partial.max(Some(at));
+                        paired = paired.max(Some(hit));
                         return false;
                     }
                     true
                 });
             }
-            let derived = match &record.event {
-                Event::Summary { from, through, .. } | Event::Handover { from, through, .. } => {
-                    let range_at = invalid
-                        .range(*from..=*through)
-                        .map(|(_, &at)| at)
-                        .filter(|&at| at >= seq)
-                        .max();
-                    // Core already verified the anchor before removing its ancestors.
-                    let dependency_at = if self.anchor.as_ref().is_some_and(|a| &a.summary_id == id)
-                    {
-                        None
-                    } else if record.event.dependencies().next().is_none() {
-                        (!lineage.covers_prefix(*from..=*through, seq)).then_some(seq)
-                    } else {
-                        record
-                            .event
-                            .dependencies()
-                            .filter(|dep| !lineage.valid.contains_key(*dep))
-                            .map(|dep| invalid_at.get(dep).copied().unwrap_or(seq))
-                            .max()
-                    };
-                    lineage.remember(seq, *from);
-                    range_at.max(dependency_at)
+            let stale = match &record.event {
+                Event::Summary {
+                    history_through, ..
                 }
-                Event::Excerpt { target_id, .. } => invalid_at
+                | Event::Handover {
+                    history_through, ..
+                } => latest > *history_through,
+                Event::Excerpt {
+                    target_id,
+                    history_through,
+                    ..
+                } => target_hits
                     .get(target_id)
-                    .copied()
-                    .or_else(|| (!seen.contains(target_id.as_str())).then_some(seq)),
-                Event::ToolRequest(call) => hidden.get(&call.call_id).copied(),
-                Event::Assistant { content } if content.is_empty() => partial,
-                _ => None,
+                    .is_none_or(|hit| *hit > *history_through),
+                Event::ToolRequest(_) | Event::ToolResult(_) => paired.is_some(),
+                Event::Assistant { content } => content.is_empty() && paired.is_some(),
+                _ => false,
             };
-            let cause = direct.max(derived);
-            if let Some(at) = cause.max(partial) {
-                invalid.insert(seq, at);
-                invalid_at.insert(id.clone(), at);
-            }
-            if cause.is_some() {
+            // A projected tombstone already reflects the whole conversation.
+            // On a second pass the selected branch may still contain an older
+            // withdrawal, but not the newer one on a sibling branch.
+            let projected = matches!(&record.event, Event::Redaction{event_ids,privacy_epoch,..}
+                if *privacy_epoch==cp.privacy_epoch && event_ids.contains(id));
+            if !projected && (direct.is_some() || stale) {
                 record.event = Event::Redaction {
                     event_ids: vec![id.clone()],
                     reason: masked.get(id).copied().unwrap_or(RedactionReason::Deleted),
-                    privacy_epoch: self.checkpoint.privacy_epoch,
+                    privacy_epoch: cp.privacy_epoch,
                 };
                 record.source_ref = None;
-            } else if record.event.summary_range().is_some() {
-                lineage.valid.insert(id.clone(), seq);
             }
-            seen.insert(id.as_str());
+            // A stripped tool changes excerpts of its enclosing assistant,
+            // even if the assistant still contains text or other calls.
+            target_hits.insert(id.clone(), direct.max(paired).unwrap_or(0));
+            latest = latest.max(direct.unwrap_or(0));
         }
         if let Some(p) = prepared {
-            let cp = &self.checkpoint;
-            let find = |id: &str| self.events.iter().find(|r| r.event_id == id && r.visible());
-            let proof = p.history_through <= cp.through
-                && p.privacy_epoch <= cp.privacy_epoch
-                && epochs.iter().filter(|&&e| e > p.privacy_epoch).count() as u64
-                    == cp.privacy_epoch - p.privacy_epoch
-                && find(&p.first_entry)
+            let find = |id: &str| self.events.iter().find(|r| r.event_id == id);
+            if p.history_through > cp.through
+                || latest > p.history_through
+                || !find(&p.first_entry)
                     .zip(find(&p.last_entry))
                     .is_some_and(|(first, last)| {
-                        lineage.proves(
-                            first.seq..=last.seq,
-                            p.history_through,
-                            p.merged_summary_ids.iter().map(String::as_str),
-                        ) && first.seq <= last.seq
-                            && last.seq <= p.history_through
+                        first.seq <= last.seq
                             && first.created_ms == p.started_at
                             && last.created_ms == p.ended_at
-                            && !invalid
-                                .range(first.seq..=last.seq)
-                                .any(|(_, at)| *at > p.history_through)
-                    });
-            if !proof {
+                    })
+            {
                 *prepared = None;
             }
         }
         self.cut_prefix(&calls)?;
-        self.validate_anchor()?;
-        Ok(lineage)
+        self.validate_anchor()
     }
 
     fn cut_prefix(

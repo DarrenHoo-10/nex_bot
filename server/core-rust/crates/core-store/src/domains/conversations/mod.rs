@@ -170,5 +170,5 @@ impl PgWrite {
         topic.ok_or_else(|| invalid("话题不存在"))
     }
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub mod fixture;

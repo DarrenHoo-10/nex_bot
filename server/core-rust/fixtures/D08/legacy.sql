@@ -249,3 +249,4 @@ CREATE TABLE tool_calls (
 INSERT INTO tasks VALUES('task','personal','fixture','c','b','sess','sess','inspect','succeeded',3,4,500,300,1,'done',100,200,1);
 INSERT INTO agent_task_links VALUES('task','b','owner','owner-task:task');
 INSERT INTO audit_records VALUES('audit','personal','fixture','task.start','task','task','{}',100);
+INSERT INTO conversation_handovers VALUES('c','b','a','b',1735689600000,1735689600000,'预备摘要','mock',5,2,0,0,12,'{}',1735689600000,1735689600001);

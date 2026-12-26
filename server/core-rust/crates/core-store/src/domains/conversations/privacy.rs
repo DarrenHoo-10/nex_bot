@@ -148,18 +148,83 @@ impl PgWrite {
         let conversations: Vec<_> = affected.into_iter().map(|r| r.0).collect();
         if !conversations.is_empty() {
             let epoch: i64 = val!(self, "SELECT privacy_epoch+1 FROM app.sync_head");
-            exec!(self,"UPDATE app.session_event e SET source_ref=NULL,work_tokens=0,kind='redaction',payload=jsonb_build_object('event_ids',jsonb_build_array(e.event_id),
-                'reason',CASE WHEN $4 OR kind IN ('excerpt','handover','summary','tool_request','tool_result') THEN 'deleted' ELSE 'forgotten' END,'privacy_epoch',$5::bigint)
+            let batches:Vec<(String,Vec<String>,bool)>=rows!(self,"WITH RECURSIVE hit(conversation_id,event_id) AS (
+              SELECT e.conversation_id,e.event_id FROM app.session_event e
               WHERE e.conversation_id=ANY($1) AND kind NOT IN ('session_start','branch','redaction') AND (
-                source_ref=ANY($2) OR kind IN ('excerpt','summary','handover') OR event_id IN (SELECT id FROM app.conversation_inputs WHERE task_id=ANY($3))
+                source_ref=ANY($2) OR event_id IN (SELECT id FROM app.conversation_inputs WHERE task_id=ANY($3))
                 OR EXISTS(SELECT FROM app.chat_provenance p WHERE p.conversation_id=e.conversation_id AND p.event_id=e.event_id AND p.task_id=ANY($3))
-                OR (kind IN ('assistant','tool_request','tool_result') AND NOT EXISTS(SELECT FROM app.chat_provenance p WHERE p.conversation_id=e.conversation_id AND p.event_id=e.event_id)))",
-                &conversations,&refs,&tasks,delete,epoch);
+                OR (kind IN ('assistant','tool_request','tool_result') AND NOT EXISTS(SELECT FROM app.chat_provenance p WHERE p.conversation_id=e.conversation_id AND p.event_id=e.event_id)))),
+              descendants(conversation_id,event_id) AS (
+                SELECT conversation_id,event_id FROM hit UNION
+                SELECT e.conversation_id,e.event_id FROM app.session_event e JOIN descendants d
+                  ON d.conversation_id=e.conversation_id AND d.event_id=e.parent_id),
+              changed AS (
+                UPDATE app.session_event e SET source_ref=NULL,work_tokens=0,kind='redaction',payload=jsonb_build_object('event_ids',jsonb_build_array(e.event_id),
+                  'reason',CASE WHEN $4 OR kind IN ('excerpt','handover','summary','tool_request','tool_result') THEN 'deleted' ELSE 'forgotten' END,'privacy_epoch',$5::bigint)
+                WHERE e.conversation_id=ANY($1) AND (
+                    (e.conversation_id,e.event_id) IN (SELECT * FROM hit)
+                    OR (e.kind IN ('summary','handover') AND (e.conversation_id,e.event_id) IN (SELECT * FROM descendants))
+                    OR (e.kind='excerpt' AND (e.conversation_id,e.payload->>'target_id') IN (SELECT * FROM hit)))
+                RETURNING conversation_id,event_id,seq)
+              SELECT changed.conversation_id,array_agg(changed.event_id ORDER BY changed.seq),
+                     EXISTS(SELECT FROM descendants d WHERE d.conversation_id=changed.conversation_id AND d.event_id=(
+                       SELECT branch_head FROM app.session_checkpoint cp WHERE cp.conversation_id=changed.conversation_id ORDER BY through DESC LIMIT 1))
+                FROM changed GROUP BY changed.conversation_id ORDER BY changed.conversation_id",
+              &conversations,&refs,&tasks,delete,epoch);
             exec!(self,"UPDATE app.session_checkpoint SET privacy_epoch=$2,summary_id=NULL,first_kept=0,
               pending_input_ids=ARRAY(SELECT unnest(pending_input_ids) EXCEPT SELECT id FROM app.conversation_inputs WHERE task_id=ANY($3))
               WHERE conversation_id=ANY($1)",&conversations,epoch,&tasks);
             exec!(self,"DELETE FROM app.pending_tool p USING app.session_event e WHERE p.conversation_id=e.conversation_id AND p.event_id=e.event_id
               AND e.kind='redaction' AND p.conversation_id=ANY($1)",&conversations);
+            // Overwriting content protects storage. The independent withdrawal
+            // also records when the change happened relative to an old run.
+            // The conversation row was locked above, before reading through.
+            let mut affected_heads = Vec::new();
+            for (conv, targets, active) in batches {
+                if active {
+                    affected_heads.push(conv.clone())
+                }
+                let redaction = id();
+                let (through, parent, branch): (i64, String, String) = get!(
+                    self,
+                    "SELECT through,branch_head,branch_id FROM app.session_checkpoint
+                  WHERE conversation_id=$1 ORDER BY through DESC LIMIT 1 FOR UPDATE",
+                    &conv
+                )
+                .ok_or(CoreError::Invalid)?;
+                let next = through.checked_add(1).ok_or(CoreError::Invalid)?;
+                exec!(self,"INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+                  VALUES(app.current_wid(),$1,$2,$3,$4,1,'redaction',$5,$6)",&conv,next,&redaction,&parent,
+                  json!({"event_ids":targets,"privacy_epoch":epoch,"reason":if delete{"deleted"}else{"forgotten"}}),now());
+                exec!(self,"INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids,privacy_epoch,branch_id)
+                  SELECT wid,conversation_id,$3,$4,model,pending_input_ids,privacy_epoch,branch_id
+                  FROM app.session_checkpoint WHERE conversation_id=$1 AND through=$2",&conv,through,next,&redaction);
+                exec!(
+                    self,
+                    "UPDATE app.pending_tool SET through=$3 WHERE conversation_id=$1 AND through=$2",
+                    &conv,
+                    through,
+                    next
+                );
+                exec!(
+                    self,
+                    "UPDATE app.session_branch SET head_id=$3 WHERE conversation_id=$1 AND branch_id=$2",
+                    &conv,
+                    &branch,
+                    &redaction
+                );
+                exec!(
+                    self,
+                    "UPDATE app.maintenance_runs SET status='interrupted',ended_at=$2 WHERE conversation_id=$1 AND status='active'",
+                    &conv,
+                    now()
+                );
+                exec!(
+                    self,
+                    "DELETE FROM app.run_lease WHERE conversation_id=$1 AND task_id IS NULL",
+                    &conv
+                );
+            }
             exec!(
                 self,
                 "DELETE FROM app.context_checkpoints WHERE conversation_id=ANY($1)",
@@ -168,7 +233,7 @@ impl PgWrite {
             exec!(
                 self,
                 "DELETE FROM app.conversation_handovers WHERE conversation_id=ANY($1)",
-                &conversations
+                &affected_heads
             );
             let in_flight: Vec<(String,)> = rows!(
                 self,

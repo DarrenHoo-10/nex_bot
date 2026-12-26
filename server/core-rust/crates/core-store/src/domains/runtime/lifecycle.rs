@@ -134,7 +134,8 @@ impl PgWrite {
         );
         exec!(self,"UPDATE app.tasks t SET status=CASE WHEN EXISTS(SELECT FROM app.tool_calls c WHERE c.task_id=t.id AND c.status='unknown') THEN 'needs_reconciliation'
            WHEN EXISTS(SELECT FROM app.tool_calls c WHERE c.task_id=t.id AND c.status='awaiting_approval') THEN 'awaiting_approval' ELSE 'queued' END,
-           run_generation=run_generation+1,version=version+1 WHERE status IN ('running','paused','queued')");
+           run_generation=greatest(run_generation,coalesce((SELECT run_no FROM app.task_runs WHERE task_id=t.id ORDER BY run_no DESC LIMIT 1),0))+1,
+           version=version+1 WHERE status IN ('running','paused','queued')");
         exec!(self,"INSERT INTO app.chat_dispatch(wid,task_id,selection,due_ms) SELECT wid,id,'{}',$1 FROM app.tasks
              WHERE ended_at IS NULL ON CONFLICT(wid,task_id) DO UPDATE SET stream_text=''",at);
         // A migrated workspace has no due rows yet. Re-arm idle owner

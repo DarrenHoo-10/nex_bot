@@ -99,6 +99,7 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
     let mut tasks = HashMap::new();
     let mut task = None::<String>;
     let mut revoked = HashSet::new();
+    let mut deleted = HashSet::new();
     for (i, row) in entries.into_iter().enumerate() {
         let raw = string(&row, "id")?;
         if positions.contains_key(raw) {
@@ -251,13 +252,41 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
                     _ => return Err(Error::Invalid),
                 }
             }
+            "compaction"
+                if row["details"]["checkpoint"]
+                    .as_str()
+                    .is_none_or(str::is_empty) =>
+            {
+                // A plain Pi compaction (including stock-history) carries
+                // only a kept tail. It is not an episode boundary.
+                let keep = alias(string(&row, "firstKeptEntryId")?)?;
+                let source = |key: &str| {
+                    row["details"][key]
+                        .as_str()
+                        .map(|id| alias(id).map(|item| item.seq))
+                        .transpose()
+                };
+                let from = source("sourceFirst")?.unwrap_or(0);
+                let end = source("sourceLast")?.unwrap_or_else(|| {
+                    keep.parent_id
+                        .as_ref()
+                        .and_then(|id| events.iter().rev().find(|e| &e.event_id == id))
+                        .map_or(0, |e| e.seq)
+                });
+                Event::Summary {
+                    history_through: 0,
+                    from,
+                    through: end,
+                    content: vec![part(string(&row, "summary")?)],
+                }
+            }
             "compaction" => {
                 let details = &row["details"];
                 let keep = alias(string(&row, "firstKeptEntryId")?)?;
                 let first = alias(string(details, "sourceFirst")?)?;
                 let last = alias(string(details, "sourceLast")?)?;
                 Event::Handover {
-                    merged_summary_ids: Vec::new(),
+                    history_through: 0,
                     source_first_id: first.event_id.clone(),
                     source_first_ms: first.created_ms,
                     source_last_id: last.event_id.clone(),
@@ -273,14 +302,13 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
             "context_edit" => {
                 let target = alias(string(&row, "targetId")?)?.event_id.clone();
                 if row["replacement"].is_null() {
-                    revoked.insert(target.clone());
-                    Event::Redaction {
-                        event_ids: vec![target],
-                        reason: RedactionReason::Deleted,
-                        privacy_epoch: 0,
-                    }
+                    deleted.insert(target.clone());
+                    revoked.insert(target);
+                    positions.insert(raw.into(), parent.ok_or(Error::Integrity)?);
+                    continue;
                 } else {
                     Event::Excerpt {
+                        history_through: 0,
                         target_id: target,
                         content: blocks(&row["replacement"]["content"])?,
                     }
@@ -298,7 +326,9 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
         };
         if let Some(t) = &task {
             tasks.insert(event_id.clone(), t.clone());
-            if facts.forgotten.contains(t) {
+            if facts.forgotten.contains(t)
+                && !matches!(event, Event::Handover { .. } | Event::Summary { .. })
+            {
                 revoked.insert(event_id.clone());
             }
         }
@@ -316,26 +346,47 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
         record.check(seq).map_err(|_| Error::Integrity)?;
         events.push(record);
     }
-    link_legacy_handovers(&mut events).map_err(|_| Error::Integrity)?;
-    // Unattributed archived compactions must never bypass an old privacy edit.
-    if !revoked.is_empty() || !facts.forgotten.is_empty() {
-        for r in &mut events {
-            if revoked.contains(&r.event_id)
-                || matches!(
-                    r.event,
-                    Event::Summary { .. } | Event::Handover { .. } | Event::Excerpt { .. }
-                )
-            {
-                r.event = Event::Redaction {
-                    event_ids: vec![r.event_id.clone()],
-                    reason: RedactionReason::Deleted,
-                    privacy_epoch: 0,
-                };
-                r.source_ref = None;
+    // Legacy compactions have already passed the source's privacy edits.
+    // Stamp every derived record with the imported snapshot's *final* seq.
+    let through = events.last().map_or(0, |e| e.seq);
+    let mut erased_calls = HashSet::new();
+    for r in &events {
+        if revoked.contains(&r.event_id) {
+            erased_calls.extend(r.event.calls().map(|c| c.call_id.clone()));
+            if let Event::ToolResult(result) = &r.event {
+                erased_calls.insert(result.call_id.clone());
             }
         }
     }
-    let pending = calls.into_values().collect();
+    for r in &mut events {
+        r.event.stamp(through);
+        let strip = match &mut r.event {
+            Event::ToolResult(result) => erased_calls.contains(&result.call_id),
+            Event::Assistant { content } => {
+                let count = content.len();
+                content.retain(|part|!matches!(part,Content::ToolRequest(c) if erased_calls.contains(&c.call_id)));
+                count != 0 && content.is_empty()
+            }
+            Event::Excerpt { target_id, .. } => revoked.contains(target_id),
+            _ => false,
+        };
+        if strip || revoked.contains(&r.event_id) {
+            r.event = Event::Redaction {
+                event_ids: vec![r.event_id.clone()],
+                reason: if strip || deleted.contains(&r.event_id) {
+                    RedactionReason::Deleted
+                } else {
+                    RedactionReason::Forgotten
+                },
+                privacy_epoch: 0,
+            };
+            r.source_ref = None;
+        }
+    }
+    let pending = calls
+        .into_values()
+        .filter(|id| !erased_calls.contains(id))
+        .collect();
     Ok(Converted {
         events,
         tasks,
@@ -496,7 +547,7 @@ pub async fn import_sessions(
                    INSERT INTO app.chat_provenance SELECT app.current_wid(),conversation_id,event_id,task FROM data JOIN saved USING(event_id) WHERE task IS NOT NULL")
                     .bind(json!(&records)).execute(&mut *tx).await?;
 
-                let actual:Vec<(Value,)>=sqlx::query_as("SELECT to_jsonb(e)-'wid' FROM app.session_event e WHERE conversation_id=$1 AND seq BETWEEN $2 AND $3 ORDER BY seq")
+                let actual:Vec<(Value,)>=sqlx::query_as("SELECT to_jsonb(e)-'wid'-'metadata' FROM app.session_event e WHERE conversation_id=$1 AND seq BETWEEN $2 AND $3 ORDER BY seq")
                    .bind(&conv).bind(records[0]["seq"].as_i64()).bind(event.seq as i64).fetch_all(&mut *tx).await?;
                 if actual.len() != records.len() {
                     return Err(Error::Integrity);
@@ -525,7 +576,7 @@ pub async fn import_sessions(
 mod tests {
     use super::*;
     #[test]
-    fn checked_projection_links_previous_summary_and_rejects_gaps() {
+    fn projection_stamps_legacy_compactions_and_rejects_gaps() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE projections(id TEXT PRIMARY KEY,entries TEXT);CREATE TABLE projection_entries(runtime_id TEXT,seq INTEGER,entry_id TEXT,json TEXT,PRIMARY KEY(runtime_id,seq));").unwrap();
         let mut entries = vec![
@@ -567,7 +618,20 @@ mod tests {
             assert!(
                 matches!(&events[3].event,Event::Handover{source_first_id,..} if source_first_id=="i")
             );
-            assert_eq!(events[5].event.dependencies().collect::<Vec<_>>(), ["h1"]);
+            assert!(matches!(
+                events[5].event,
+                Event::Handover {
+                    history_through: 5,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                events[3].event,
+                Event::Handover {
+                    history_through: 5,
+                    ..
+                }
+            ));
             assert!(
                 matches!(&events[5].event,Event::Handover{keep_from,summary,..} if keep_from=="b"&&summary=="摘要二")
             );
@@ -575,8 +639,43 @@ mod tests {
                 matches!(&events[4].event,Event::Assistant{content} if content==&[part("保留")])
             );
         }
+        let mut mixed = entries.clone();
+        mixed[3]["details"] = json!({"sourceFirst":"u","sourceLast":"u","origin":"stock-history"});
+        let old = convert("conv", mixed, &facts).unwrap();
+        assert!(matches!(
+            old.events[3].event,
+            Event::Summary {
+                from: 1,
+                through: 1,
+                history_through: 5,
+                ..
+            }
+        ));
+        assert!(matches!(
+            old.events[5].event,
+            Event::Handover {
+                history_through: 5,
+                ..
+            }
+        ));
         facts.forgotten.insert("t".into());
         let erased = convert("conv", projection(&db, "r").unwrap(), &facts).unwrap();
+        assert_eq!(erased.events.len(), entries.len());
+        assert!(matches!(erased.events[1].event, Event::Redaction { .. }));
+        assert!(matches!(
+            erased.events[3].event,
+            Event::Handover {
+                history_through: 5,
+                ..
+            }
+        ));
+        assert!(matches!(
+            erased.events[5].event,
+            Event::Handover {
+                history_through: 5,
+                ..
+            }
+        ));
         assert!(
             !json_of(&erased.events)
                 .unwrap()

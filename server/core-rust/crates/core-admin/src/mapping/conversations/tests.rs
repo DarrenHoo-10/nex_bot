@@ -56,6 +56,9 @@ async fn import_and_resume_conversation_without_reordering_or_duplicate_events()
         assert_eq!(replay.inserted,0);
         let ids:Vec<String>=sqlx::query_scalar("SELECT event_id FROM app.session_event ORDER BY seq").fetch_all(&db.admin).await.unwrap();
         assert_eq!(ids,["root:r","z","a"]);
+        let positions:Vec<i64>=sqlx::query_scalar("SELECT position FROM app.agent_topic_inputs ORDER BY position")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(positions,[91,104]);
         db.phase("RUST_ACTIVE").await;
         let store=db.store().await;
         let ctx=workspace(db.wid,1).0;

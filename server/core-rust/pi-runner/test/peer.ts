@@ -8,6 +8,17 @@ if (process.env.CORE_RUST_TEST_DATABASE_URL || process.env.PATH || !process.env.
 const pipe = new Pipe();
 pipe.onStart = (_start, history) => {
   if (mode === "no-init") return;
+  if (mode === "init-failure") {
+    process.stdin.once("close", () => {
+      void pipe.request("MediaRead", { attachmentRef: "item", offset: 0, limit: 16 }, "MediaChunk");
+      setTimeout(() => {
+        pipe.send("Failure", { code: "auth_failed" });
+        process.stdout.write("", () => process.exit(1));
+      }, 150);
+    });
+    process.stdin.destroy(new Error("fixture"));
+    return;
+  }
   if (mode === "late-init") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
   pipe.send("Initialized", undefined);
   if (mode === "failure-exit") {
@@ -17,10 +28,22 @@ pipe.onStart = (_start, history) => {
       pipe.send("Failure", { code: "auth_failed" });
       process.stdout.write("", () => process.exit(1));
     });
-  } else if (mode === "inherited-output") {
-    spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)"], { stdio: ["ignore", "inherit", "ignore"] });
-    pipe.send("TextDelta", { offset: 0, text: "inherited" });
-    process.stdout.write("", () => process.exit(1));
+  } else if (mode.startsWith("inherited-")) {
+    // Windows needs a separately started process and an explicitly inherited
+    // fd. On Unix keep the grandchild in the supervised process group.
+    const script = mode === "inherited-trickle"
+      ? "process.stdout.on('error',()=>process.exit(1));setInterval(()=>process.stdout.write(' '),80);setTimeout(()=>process.exit(),12000)"
+      : "setTimeout(()=>{},12000)";
+    const holder = spawn(process.execPath, ["-e", script], {
+      detached: process.platform === "win32", stdio: ["ignore", 1, "ignore"], windowsHide: true,
+    });
+    holder.on("spawn", () => {
+      pipe.send("TextDelta", { offset: 0, text: "inherited" });
+      if (mode === "inherited-prefix") process.stdout.write(Buffer.from([0, 0]));
+      if (mode === "inherited-half") process.stdout.write(Buffer.from([0, 0, 0, 8, 123, 34, 118, 34]));
+      if (mode === "inherited-trickle") process.stdout.write(Buffer.from([0, 0, 32, 0]));
+      process.stdout.write("", () => process.exit(1));
+    });
   } else if (mode === "stalled") {
     pipe.send("TextDelta", { offset: 0, text: "before" });
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 750);
@@ -37,33 +60,32 @@ pipe.onStart = (_start, history) => {
       first: history.events[0].event_id, summary: history.checkpoint.summary_id,
     }) });
     pipe.onInput = () => pipe.send("Failure", { code: "internal" });
-  } else if (mode.startsWith("lineage-")) {
+  } else if (mode.startsWith("water-")) {
     const cp = history.checkpoint;
-    const dep = mode.slice("lineage-".length);
-    const refs = dep === "omitted" || dep === "summary" ? [] : [dep === "empty" || dep === "time" || dep === "valid" ? "h" : dep];
-    const event = { ...history.events[0], event_id: "next", parent_id: cp.branch_head, seq: ++cp.through };
-    cp.branch_head = cp.summary_id = event.event_id;
-    const payload = { from: 5, through: 5, source_first_id: dep === "empty" ? "" : "continued", source_last_id: "continued",
-      source_first_ms: 0, source_last_ms: dep === "time" ? 1 : 0, merged_summary_ids: refs, keep_from: "continued",
-      summary: "echo", checkpoint: "cp" };
-    if (dep === "prepared") {
+    const scenario = mode.slice(6);
+    const make = (id: string) => {
+      const event = { ...history.events[0], event_id: id, parent_id: cp.branch_head, seq: ++cp.through };
+      cp.branch_head = cp.summary_id = id;
+      const payload = { from: 5, through: 5, source_first_id: "continued", source_last_id: "continued",
+        source_first_ms: 0, source_last_ms: 0, keep_from: "continued", history_through: 999999,
+        summary: "echo", checkpoint: "cp" };
+      if (scenario === "hidden") payload.keep_from = "old-delete";
+      if (scenario === "time") payload.source_last_ms = 1;
+      if (scenario === "unknown") payload.source_first_id = "missing";
+      if (scenario === "sibling") { payload.source_last_id = "sibling"; payload.through = 6; }
+      return { ...event, kind: "handover" as const, payload };
+    };
+    if (scenario === "prepare") {
       void pipe.request("Compact", { compactMode: "prepare", firstEntry: "continued", lastEntry: "continued", startedAt: 0, endedAt: 0,
-        historyThrough: _start.committedThrough, privacyEpoch: 1, mergedSummaryIds: [] }, "Ack");
-    } else if (["summary", "missing", "sibling", "later"].includes(dep)) {
-      const events = [{ ...event, kind: "summary" as const, payload: { from: 5, through: 5,
-        content: refs.map(eventId => ({ type: "summary_ref" as const, eventId })) } }];
-      if (dep === "later") {
-        events.push({ ...event, event_id: "later", parent_id: "next", seq: ++cp.through, kind: "summary",
-          payload: { from: 5, through: 5, content: [{ type: "summary_ref", eventId: "h" }] } });
-        cp.branch_head = cp.summary_id = "later";
-      }
+        historyThrough: 999999, privacyEpoch: 999999 }, "Ack");
+    } else if (["future", "branch", "summary"].includes(scenario)) {
+      const next = make("next");
+      const events = [{ ...next, kind: "summary" as const, payload: { from: 5, through: scenario === "future" ? 7 : scenario === "branch" ? 6 : 5,
+        history_through: 999999, content: [{ type: "text" as const, text: "clean" }] } }];
       void pipe.save({ ...history, anchor: null, events });
     } else {
-      void pipe.save({ ...history, anchor: null, events: [{ ...event, kind: "handover", payload }] }).then(() => {
-        const second = { ...event, event_id: "second", parent_id: "next", seq: ++cp.through };
-        cp.branch_head = cp.summary_id = second.event_id;
-        return pipe.save({ ...history, anchor: null, events: [{ ...second, kind: "handover", payload: { ...payload, merged_summary_ids: ["next"] } }] });
-      });
+      void pipe.save({ ...history, anchor: null, events: [make("next")] }).then(() =>
+        pipe.save({ ...history, anchor: null, events: [make("second")] }));
     }
   } else if (mode.startsWith("forge-")) {
     const cp = history.checkpoint;
@@ -119,4 +141,4 @@ pipe.onStart = (_start, history) => {
     setInterval(() => {}, 1000);
   }
 };
-await pipe.listen("fixture");
+await pipe.listen("fixture").catch(error => { if (mode !== "init-failure") throw error; });

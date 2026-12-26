@@ -138,10 +138,7 @@ pub const TABLES: &[Mapping] = &[
             "app.agent_topic_inputs",
             &["position"],
             &[
-                Column {
-                    target: "legacy_seq",
-                    ..Column::new("position", Kind::Integer)
-                },
+                Column::new("position", Kind::Integer),
                 Column::new("bot_id", Kind::Text),
                 Column::new("client_id", Kind::Text),
                 Column::new("request_hash", Kind::Text),

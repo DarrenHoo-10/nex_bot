@@ -31,9 +31,7 @@ CREATE TABLE app.audit_records (
   PRIMARY KEY(wid, id)
 );
 SELECT control.protect('app.audit_records'), control.guard('app.audit_records');
-CREATE UNIQUE INDEX audit_records_legacy ON app.audit_records(wid,legacy_seq);
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.audit_records FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.audit_records FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+ALTER TABLE app.audit_records ADD CONSTRAINT audit_records_legacy UNIQUE(wid,legacy_seq);
 
 CREATE TABLE app.call_reconciliations (
   wid uuid NOT NULL REFERENCES control.workspace,
@@ -99,9 +97,7 @@ CREATE TABLE app.maintenance_runs (
   CHECK((status='active')=(ended_at IS NULL))
 );
 SELECT control.protect('app.maintenance_runs'), control.guard('app.maintenance_runs');
-CREATE UNIQUE INDEX maintenance_runs_legacy ON app.maintenance_runs(wid,legacy_seq);
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.maintenance_runs FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.maintenance_runs FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+ALTER TABLE app.maintenance_runs ADD CONSTRAINT maintenance_runs_legacy UNIQUE(wid,legacy_seq);
 
 CREATE TABLE app.outbox_events (
   wid uuid NOT NULL REFERENCES control.workspace,
@@ -183,7 +179,7 @@ CREATE TABLE app.runtime_proposal(
 );
 CREATE INDEX task_proposals ON app.runtime_proposal(wid,task_id);
 CREATE TABLE app.runtime_handover_proof (
- wid uuid,conversation_id text,history_through bigint NOT NULL,privacy_epoch bigint NOT NULL,dependencies text[] NOT NULL,
+ wid uuid,conversation_id text,history_through bigint NOT NULL,privacy_epoch bigint NOT NULL,
  PRIMARY KEY(wid,conversation_id), FOREIGN KEY(wid,conversation_id) REFERENCES app.conversation_handovers(wid,conversation_id) ON DELETE CASCADE
 );
 CREATE TABLE app.runtime_receipt (
@@ -252,3 +248,26 @@ CREATE TRIGGER runtime_stop_effect AFTER UPDATE OF status,retention_stage ON app
 ALTER TABLE app.session_event ADD COLUMN work_tokens bigint NOT NULL DEFAULT 0 CHECK(work_tokens>=0);
 CREATE INDEX runtime_cost ON app.session_event(wid,conversation_id,seq) INCLUDE(kind,work_tokens);
 CREATE INDEX runtime_last_end ON app.tasks(wid,conversation_id,created_at DESC,legacy_seq DESC) INCLUDE(ended_at);
+
+-- The supervisor needs the complete parent chain and every withdrawal.
+-- Store the fields needed to prove the cut separately so cold reads never
+-- fetch covered message bodies, media references or tool arguments.
+CREATE FUNCTION app.session_metadata(kind text, body jsonb)
+RETURNS jsonb LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+ SELECT CASE kind
+   WHEN 'assistant' THEN jsonb_build_object('content',coalesce((
+       SELECT jsonb_agg(CASE WHEN part->>'type'='tool_request'
+         THEN part || '{"arguments":{}}'::jsonb ELSE '{"type":"text","text":""}'::jsonb END ORDER BY n)
+       FROM jsonb_array_elements(body->'content') WITH ORDINALITY t(part,n)
+     ),'[]'::jsonb))
+   WHEN 'tool_request' THEN body || '{"arguments":{}}'::jsonb
+   WHEN 'tool_result' THEN body || '{"result":null,"media":[]}'::jsonb
+   WHEN 'handover' THEN body || '{"summary":""}'::jsonb
+   WHEN 'branch' THEN body
+   WHEN 'redaction' THEN body
+   WHEN 'session_start' THEN body
+   ELSE body || '{"content":[]}'::jsonb END
+$$;
+ALTER TABLE app.session_event ADD COLUMN metadata jsonb
+ GENERATED ALWAYS AS (app.session_metadata(kind,payload)) STORED;
+CREATE INDEX runtime_parent ON app.session_event(wid,conversation_id,parent_id);

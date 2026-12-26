@@ -20,9 +20,7 @@ CREATE TABLE app.runtime_sessions (
   UNIQUE (wid, id, workspace_id, owner_user_id, conversation_id)
 );
 SELECT control.protect('app.runtime_sessions'), control.guard('app.runtime_sessions');
-CREATE UNIQUE INDEX runtime_sessions_legacy ON app.runtime_sessions(wid,legacy_seq);
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.runtime_sessions FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.runtime_sessions FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+ALTER TABLE app.runtime_sessions ADD CONSTRAINT runtime_sessions_legacy UNIQUE(wid,legacy_seq);
 
 ALTER TABLE app.tasks
   ADD COLUMN workspace_id text NOT NULL DEFAULT '',
@@ -33,9 +31,7 @@ ALTER TABLE app.tasks
   ADD COLUMN legacy_max_tool_calls bigint NOT NULL CHECK (legacy_max_tool_calls > 0) DEFAULT 1,
   ADD COLUMN legacy_token_budget bigint NOT NULL CHECK (legacy_token_budget > 0) DEFAULT 1,
   ADD COLUMN legacy_seq bigint NOT NULL;
-CREATE UNIQUE INDEX tasks_legacy ON app.tasks(wid,legacy_seq);
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.tasks FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.tasks FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+ALTER TABLE app.tasks ADD CONSTRAINT tasks_legacy UNIQUE(wid,legacy_seq);
 CREATE TRIGGER tasks_insert AFTER INSERT ON app.tasks FOR EACH ROW WHEN (NEW.workspace_id <> '') EXECUTE FUNCTION app.state_event();
 CREATE TRIGGER tasks_state AFTER UPDATE OR DELETE ON app.tasks FOR EACH ROW EXECUTE FUNCTION app.state_event();
 
@@ -137,9 +133,7 @@ CREATE TABLE app.tool_calls (
   CHECK (status NOT IN ('succeeded','failed') OR (result_hash IS NOT NULL AND (result_json IS NOT NULL OR result_artifact_id IS NOT NULL)))
 );
 SELECT control.protect('app.tool_calls'), control.guard('app.tool_calls');
-CREATE UNIQUE INDEX tool_calls_legacy ON app.tool_calls(wid,legacy_seq);
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.tool_calls FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.tool_calls FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+ALTER TABLE app.tool_calls ADD CONSTRAINT tool_calls_legacy UNIQUE(wid,legacy_seq);
 
 CREATE TABLE app.model_invocations (
   wid uuid NOT NULL REFERENCES control.workspace,
@@ -165,9 +159,7 @@ CREATE TABLE app.model_invocations (
   CHECK ((purpose = 'runtime_internal' AND purpose_detail IS NOT NULL AND length(purpose_detail) BETWEEN 1 AND 64) OR (purpose != 'runtime_internal' AND purpose_detail IS NULL))
 );
 SELECT control.protect('app.model_invocations'), control.guard('app.model_invocations');
-CREATE UNIQUE INDEX model_invocations_legacy ON app.model_invocations(wid,legacy_seq);
-CREATE TRIGGER ensure_position BEFORE INSERT ON app.model_invocations FOR EACH ROW EXECUTE FUNCTION app.chat_position();
-CREATE TRIGGER legacy BEFORE INSERT OR UPDATE OF legacy_seq ON app.model_invocations FOR EACH ROW EXECUTE FUNCTION control.assign_legacy_seq();
+ALTER TABLE app.model_invocations ADD CONSTRAINT model_invocations_legacy UNIQUE(wid,legacy_seq);
 
 CREATE TABLE app.retired_call_keys (
   wid uuid NOT NULL REFERENCES control.workspace,

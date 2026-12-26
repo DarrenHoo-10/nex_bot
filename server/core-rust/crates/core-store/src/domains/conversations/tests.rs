@@ -11,6 +11,7 @@ use crate::{
 use core_domain::access::{WorkspaceContext, WriteFence};
 use std::time::Instant;
 async fn setup(db: &Database) -> (PgStore, WorkspaceContext, WriteFence) {
+    super::fixture::install_test_ordering(db).await;
     let store = db.store().await;
     let ctx = workspace(db.wid, 1).0;
     let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -64,6 +65,12 @@ async fn lost_ack_steer_queue_edit_and_recover() {
         let conv=&first.conversation_id;
         let queued=send(&store,&c,&f,submission("waiting","旧内容",Some(conv))).await.unwrap();
         assert_eq!(queued.queued,Some(true));
+        let positions:Vec<(String,i64)>=sqlx::query_as("SELECT client_id,position FROM app.agent_topic_inputs ORDER BY position")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(positions.len(),2);
+        assert_eq!(positions[0].0,"topic");
+        assert_eq!(positions[1].0,"waiting");
+        assert!(positions[0].1<positions[1].1);
         let mut t=store.write(&c,&f).await.unwrap();
         let edited=t.edit_queued(conv,&queued.message_id,submission("edit","新内容",Some(conv)),&Local).await.unwrap();
         assert_eq!(edited.queued,Some(true));
@@ -180,6 +187,14 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
         assert_eq!(found["results"][0]["id"],"m9000");
         assert_eq!(found["results"][1]["id"],"m20");
         assert_eq!(found["results"].as_array().unwrap().len(),2);
+        // A page boundary is the last returned storage position. It is
+        // independent of both message seq and the number of rows returned.
+        let first_page=measured!("search-page",r.search_chat("普通中文",None,&Local));
+        let before=first_page["nextBefore"].as_i64().unwrap();
+        let key:i64=sqlx::query_scalar("SELECT legacy_seq FROM app.message WHERE id='m9952'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(before,key);
+        let second_page=measured!("search-continuation",r.search_chat("普通中文",Some(&before.to_string()),&Local));
+        assert_eq!(second_page["results"][0]["id"],"m9951");
         let hist=measured!("history",r.search_history("b","文",&Local));
         assert_eq!(hist.as_array().unwrap().len(),10);
         let topics=measured!("topics",r.topics("b",false,None));
@@ -208,7 +223,10 @@ async fn topic_tombstone_rejects_late_drains_and_scrubs_attached_context() {
             SELECT wid,conversation_id,1,'answer',event_id,1,'assistant','{{\"content\":[{{\"type\":\"text\",\"text\":\"遗忘标记\"}}]}}',100 FROM app.session_event WHERE conversation_id='{conv}' AND seq=0;
             INSERT INTO app.chat_provenance VALUES(app.current_wid(),'{conv}','answer','{task}');
             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
-            VALUES(app.current_wid(),'{conv}',2,'summary','answer',1,'summary','{{\"from\":1,\"through\":1,\"content\":[{{\"type\":\"text\",\"text\":\"遗忘标记\"}}]}}',101)")).await;
+            VALUES(app.current_wid(),'{conv}',2,'summary','answer',1,'summary','{{\"from\":1,\"through\":1,\"content\":[{{\"type\":\"text\",\"text\":\"遗忘标记\"}}]}}',101);
+            UPDATE app.session_branch SET head_id='summary' WHERE conversation_id='{conv}';
+            INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids,summary_id)
+              VALUES(app.current_wid(),'{conv}',2,'summary','mock','{{}}','summary')")).await;
         let mut tx=store.write(&c,&f).await.unwrap();
         for _ in 0..2{
             assert_eq!(tx.delete_topic("b",conv,&Local).await.unwrap()["deleted"],true);
@@ -222,5 +240,9 @@ async fn topic_tombstone_rejects_late_drains_and_scrubs_attached_context() {
           OR EXISTS(SELECT FROM app.conversation_inputs WHERE content_json LIKE '%遗忘标记%')
           OR EXISTS(SELECT FROM app.transcript WHERE content='遗忘标记')").fetch_one(tx.connection()).await.unwrap();
         assert!(!remains);
+        let revoked:(i64,String,Vec<String>)=sqlx::query_as("SELECT c.through,e.kind,ARRAY(SELECT jsonb_array_elements_text(e.payload->'event_ids')) FROM app.session_checkpoint c
+           JOIN app.session_event e ON e.conversation_id=c.conversation_id AND e.event_id=c.branch_head
+           WHERE c.conversation_id=$1 ORDER BY c.through DESC LIMIT 1").bind(conv).fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(revoked,(3,"redaction".into(),vec!["answer".into(),"summary".into()]));
     }).await
 }

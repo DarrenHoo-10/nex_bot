@@ -495,6 +495,11 @@ pub(super) async fn index_session(
         sqlx::query("INSERT INTO app.pending_tool VALUES(app.current_wid(),$1,$2,$3,$4) ON CONFLICT DO NOTHING")
           .bind(&conv).bind(through).bind(call).bind(&origin.event_id).execute(&mut *conn).await?;
     }
+    // Active legacy preparations use the same frozen import watermark.
+    // project_for still checks the selected branch and exact timestamps.
+    sqlx::query("INSERT INTO app.runtime_handover_proof(wid,conversation_id,history_through,privacy_epoch)
+        SELECT wid,conversation_id,$2,$3 FROM app.conversation_handovers WHERE conversation_id=$1 ON CONFLICT DO NOTHING")
+        .bind(&conv).bind(through).bind(cp.privacy_epoch as i64).execute(&mut *conn).await?;
     sqlx::query("INSERT INTO app.runtime_proposal(wid,call_id,conversation_id,event_id,task_id,provider_id)
       SELECT c.wid,c.id,c.conversation_id,p.event_id,c.task_id,c.provider_tool_call_id FROM app.pending_tool p
       JOIN app.tool_calls c ON c.id=p.call_id AND c.conversation_id=p.conversation_id
