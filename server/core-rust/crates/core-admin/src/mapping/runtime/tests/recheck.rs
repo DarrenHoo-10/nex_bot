@@ -9,6 +9,7 @@ use core_store::{
 use serde_json::json;
 
 const GROUPS: &[Mapping] = &[
+    Mapping::omit("agent_jobs", Disposition::Rebuild),
     Mapping::omit("group_projection_cleanup", Disposition::Rebuild),
     Mapping::omit("group_conversations", Disposition::Rebuild),
     Mapping::omit("group_task_origins", Disposition::Rebuild),
@@ -25,7 +26,8 @@ async fn import(
     conn.execute_batch(include_str!("../../../../../../fixtures/D08/legacy.sql"))
         .unwrap();
     conn.execute_batch(
-        "CREATE TABLE group_projection_cleanup(runtime_id TEXT PRIMARY KEY);
+        "CREATE TABLE agent_jobs(origin_task_id TEXT,conversation_id TEXT);
+        CREATE TABLE group_projection_cleanup(runtime_id TEXT PRIMARY KEY);
         CREATE TABLE group_conversations(group_id TEXT,bot_id TEXT,conversation_id TEXT);
         CREATE TABLE group_task_origins(task_id TEXT,group_id TEXT,execution INTEGER);
         CREATE TABLE group_messages(group_id TEXT,deleted_at INTEGER);
@@ -197,8 +199,32 @@ async fn deleted_group_messages_drop_saved_state_even_after_new_projection() {
             (1, 1)
         );
         assert_eq!(report.uncertain_sessions, 0);
+        assert_eq!(report.events, 1);
+        clean(&db).await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn withdrawn_group_projection_is_discarded_for_direct_delegate_and_job_sessions() {
+    for route in [
+        "INSERT INTO group_conversations VALUES('g','b','c')",
+        "INSERT INTO a2a_messages VALUES('a2a','call','parent','b','b','c','task','parent',1,'succeeded','{}','{}',1,2)",
+        "INSERT INTO agent_jobs VALUES('parent','c')",
+    ] {
+        isolated(move |db| async move {
+            let setup = format!("INSERT INTO group_messages VALUES('g',100);
+                 INSERT INTO conversations VALUES('source','personal','fixture','b','src','open',NULL,1,100,1);
+                 INSERT INTO tasks VALUES('parent','personal','fixture','source','b','sess','sess',
+                    'parent','succeeded',3,4,500,300,1,'done',100,200,1);
+                 INSERT INTO group_task_origins VALUES('parent','g',1);
+                 {route};");
+            let report = import(&db, &setup, true).await;
+            clean(&db).await;
+            assert_eq!((report.events, report.group_placeholders), (1, 1));
+            assert_eq!((report.dropped_checkpoints,report.dropped_preparations), (1,1));
+        }).await;
+    }
 }
 #[tokio::test]
 async fn ambiguous_notices_stay_unlinked_and_no_hit_invalidates_old_preparation() {
@@ -222,5 +248,47 @@ async fn ambiguous_notices_stay_unlinked_and_no_hit_invalidates_old_preparation(
         let stale:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.session_event WHERE kind IN ('handover','summary','excerpt'))")
             .fetch_one(&db.admin).await.unwrap();
         assert!(!stale);
+    }).await;
+}
+
+#[tokio::test]
+async fn large_group_restart_is_bounded_and_replay_preserves_verified_cursor() {
+    isolated(|db| async move {
+        let main=Copy::create(include_str!("../../../../../../fixtures/D07/chat.sql"));
+        let conn=Connection::open(&main.0).unwrap();
+        conn.execute_batch(include_str!("../../../../../../fixtures/D08/legacy.sql")).unwrap();
+        conn.execute_batch(r#"CREATE TABLE native_groups(id PRIMARY KEY,name,rules,version,archived,read_seq,updated_at,lead_bot_id,dispatch_consent);
+            CREATE TABLE group_members(group_id,bot_id,position,manager,PRIMARY KEY(group_id,bot_id));
+            CREATE TABLE group_roots(id PRIMARY KEY,used,stopped,session_id,fallback_used);
+            CREATE TABLE group_messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id,group_id,root_id,sender_id,author,content,mentions,quote_id,route,note,snapshot,rule_version,defaults_version,source_task,created_at,return_pending,deleted_at);
+            CREATE TABLE group_conversations(group_id,bot_id,conversation_id,through_seq,PRIMARY KEY(group_id,bot_id));
+            INSERT INTO native_groups VALUES('g','name','{"history":8}',1,0,0,1,'b',NULL);
+            INSERT INTO group_members VALUES('g','b',1,1);
+            INSERT INTO group_roots VALUES('root',0,0,'s',0);
+            INSERT INTO group_conversations VALUES('g','b','c',5000);
+            WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<5000)
+            INSERT INTO group_messages SELECT i,'m'||i,'g','root',NULL,'owner','item'||i,'[]',NULL,'quiet','',NULL,NULL,NULL,NULL,i,0,
+                CASE WHEN i=4999 THEN 1 END FROM nums;"#).unwrap();
+        drop(conn);
+        // A discarded projection must not even be parsed.
+        let runtime=Copy::create("CREATE TABLE projections(id TEXT PRIMARY KEY,entries TEXT);
+           CREATE TABLE projection_entries(runtime_id TEXT,seq INTEGER,entry_id TEXT,json TEXT,PRIMARY KEY(runtime_id,seq));
+           INSERT INTO projections VALUES('r','ERASED-MARKER');");
+        let groups:Vec<_>=crate::mapping::groups::TABLES.iter().copied().filter(|m| matches!(m.source,
+           "group_members"|"native_groups"|"group_messages"|"group_conversations"|"group_roots")).collect();
+        let tables=[ROOTS,crate::mapping::conversations::TABLES,TABLES,&groups].concat();
+        let files=[Snapshot{path:&main.0,tables:&tables},Snapshot{path:&runtime.0,tables:PROJECTIONS}];
+        db.phase("IMPORTING").await;
+        for seal in [false,true] {
+            let plan=Plan{wid:db.wid,version:"group-restart",chunk_size:500,secrets:None,seal};
+            let report=plan.run(&db.import,&files,|_|true).await.unwrap();
+            assert_eq!(report.sessions.unwrap().events,1);
+            clean(&db).await;
+            let cursor:(i64,i64,i64)=sqlx::query_as("SELECT c.through_seq,r.through_seq,
+               (SELECT count(*) FROM app.group_messages WHERE seq>r.through_seq AND deleted_at IS NULL)
+               FROM app.group_conversations c JOIN app.chat_group_restart r USING(wid,group_id,conversation_id)")
+              .fetch_one(&db.admin).await.unwrap();
+            assert_eq!(cursor,(5000,4991,8));
+        }
     }).await;
 }

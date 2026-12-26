@@ -651,9 +651,12 @@ pub(crate) async fn import_sessions(
         report.rebuilt_cleanups += u64::from(cleanup);
         report.removed_sessions += u64::from(scope.removed);
         report.uncertain_sessions += u64::from(scope.uncertain);
-        // A deleted session or a pending cleanup must not even parse an old
-        // projection. With ambiguous ownership, prefer a fresh empty session.
-        let entries = if scope.removed || scope.uncertain || cleanup {
+        if scope.withdrawals && !scope.removed && !scope.uncertain {
+            legacy::restart_group(&mut tx, &conv).await?;
+        }
+        // Cleanup queues omit delegated work and may already be drained.
+        // A nonempty projection cannot prove that it postdates every deletion.
+        let entries = if scope.removed || scope.uncertain || cleanup || scope.withdrawals {
             vec![]
         } else {
             projection(source, &runtime)?

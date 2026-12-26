@@ -1,0 +1,107 @@
+use super::*;
+use core_domain::{
+    access::{Grant, GrantVerifier, Principal, SignedEnvelope, Verification},
+    domains::vault::VaultKey,
+    ports::Authorize,
+};
+use core_store::domains::groups::Services;
+use core_wire::{
+    internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+    public::RouteId,
+};
+
+struct Job(WorkspaceId);
+impl GrantVerifier for Job {
+    async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+        Ok(req.grant(
+            RouteTarget {
+                wid: self.0,
+                target: Target::Workspace,
+            },
+            Principal::Job(groups::DRAIN.into()),
+            Default::default(),
+            1,
+            None,
+        ))
+    }
+}
+
+impl bridge::GroupState for Fake {
+    fn joined<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, i64> {
+        unreachable!()
+    }
+    fn membership<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: Option<i64>,
+    ) -> Pending<'a, ()> {
+        unreachable!()
+    }
+    fn dispatch<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        op: &'static str,
+        _: Value,
+    ) -> Pending<'a, bool> {
+        assert_eq!(op, "cleanup-pending");
+        Box::pin(async { Ok(false) })
+    }
+    fn erase<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: bool) -> Pending<'a, Vec<String>> {
+        unreachable!()
+    }
+    fn cleanup<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
+        unreachable!()
+    }
+    fn public_prose(&self, text: &str) -> String {
+        text.into()
+    }
+    fn mime(&self, _: &[u8]) -> Result<String> {
+        unreachable!()
+    }
+    fn read_file(&self, _: &str, _: &str, _: &str) -> Result<Value> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn first_delivery_after_group_rebuild_injects_only_eight_live_messages() {
+    isolated(|db| async move {
+        let store=db.store().await;
+        let raw=serde_json::to_vec(&RouteEnvelope{version:ROUTE_VERSION,wid:db.wid,target:Target::Workspace,route:"POST /fixture".into(),session_id:None,
+            session_version:None,cut_epoch:1,request_id:uuid::Uuid::new_v4(),deadline:i64::MAX,nonce:"test".into()}).unwrap();
+        let ctx=Job(db.wid).check(SignedEnvelope{raw:&raw,signature:b"fixture"},"POST",RouteId("/fixture"),&call()).await.unwrap();
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        let port=bridge();
+        let key=VaultKey::from_root(&[1;32],None).unwrap();
+        let svc=Services{port:&port,key:&key};
+        db.seed(&store,&ctx,&fence,&FIXTURE.replace("'fixture'","'local-owner'")).await;
+        db.seed(&store,&ctx,&fence,r#"UPDATE app.tasks SET status='succeeded',ended_at=120;
+            INSERT INTO app.native_groups VALUES(app.current_wid(),'g','name','{"history":8}',1,0,0,1,'b',NULL);
+            INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES(app.current_wid(),'g','b',1,1);
+            INSERT INTO app.group_roots VALUES(app.current_wid(),'root',0,0,'s',0);
+            INSERT INTO app.group_conversations VALUES(app.current_wid(),'g','b','c',5000);
+            INSERT INTO app.chat_group_restart VALUES(app.current_wid(),'c','g',4991);"#).await;
+        for start in (1..=5001).step_by(250) {
+            db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.group_messages
+                SELECT app.current_wid(),NULL,'m'||i,'g','root',NULL,'owner','item'||i,'[]',NULL,'quiet','',NULL,NULL,NULL,NULL,i,0,
+                CASE WHEN i=4999 THEN 1 END FROM generate_series({start},{}) i",(start+249).min(5001))).await;
+        }
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt)
+               VALUES(app.current_wid(),'next','g','root','m5001','b','respond','queued','',0,1)").await;
+        for pass in 0..2 {
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.drain_groups(&svc,false).await.unwrap();
+            tx.commit().await.unwrap();
+            let cursor:i64=sqlx::query_scalar("SELECT through_seq FROM app.group_conversations").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(cursor,if pass==0 {4991} else {5001});
+        }
+        let prompt:String=sqlx::query_scalar("SELECT content_json::jsonb->>'text' FROM app.conversation_inputs WHERE client_message_id='next:1'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(prompt.matches("更早的发言").count(),8);
+        for id in [4992,4993,4994,4995,4996,4997,4998,5000,5001] {assert!(prompt.contains(&format!("item{id}")));}
+        assert!(!prompt.contains("item4999") && !prompt.contains("item4991"));
+    }).await;
+}

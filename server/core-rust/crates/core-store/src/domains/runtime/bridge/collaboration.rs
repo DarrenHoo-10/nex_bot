@@ -355,7 +355,30 @@ SELECT a.parent_task_id FROM app.a2a_messages a JOIN parents p ON p.id=a.child_t
         op: &'static str,
         info: Value,
     ) -> Pending<'a, bool> {
-        self.adjacent.dispatch(tx, group, op, info)
+        Box::pin(async move {
+            if op == "cleanup-pending" {
+                // D13 has already assembled this attempt using the old cursor.
+                // Discard that material and wake a new pass after commit. The
+                // marker and cursor change survive or roll back together.
+                let conv = info["conversationId"].as_str().ok_or(CoreError::Invalid)?;
+                tx.lock_workflow().await?;
+                if exec!(
+                    tx,
+                    "WITH restart AS (
+                        DELETE FROM app.chat_group_restart WHERE conversation_id=$1 AND group_id=$2
+                        RETURNING conversation_id,group_id,through_seq)
+                    UPDATE app.group_conversations g SET through_seq=r.through_seq FROM restart r
+                     WHERE g.conversation_id=r.conversation_id AND g.group_id=r.group_id",
+                    conv,
+                    group
+                ) != 0
+                {
+                    tx.notify_on_commit(groups::DRAIN);
+                    return Ok(true);
+                }
+            }
+            self.adjacent.dispatch(tx, group, op, info).await
+        })
     }
     fn erase<'a>(
         &'a self,
