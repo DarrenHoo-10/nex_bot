@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 const ROWS: i64 = 96;
 const SLICE: i64 = 24;
-const TIME: Duration = Duration::from_millis(700);
+const VERIFY_AFTER: Duration = Duration::from_millis(350);
 
 struct Progress {
     phase: String,
@@ -120,7 +120,7 @@ impl PgWrite {
         };
         let mut scope = None;
         let mut moved = pages == 0;
-        while p.rows < budget && started.elapsed() < TIME {
+        while p.rows < budget && !self.batch_full() {
             let limit = (budget - p.rows).min(SLICE);
             match p.phase.as_str() {
                 "stop" => {
@@ -233,7 +233,7 @@ impl PgWrite {
                 "verify" => {
                     // Give the final check its own deadline when this page
                     // already used most of its share.
-                    if moved && started.elapsed() > TIME / 2 {
+                    if moved && started.elapsed() > VERIFY_AFTER {
                         break;
                     }
                     if scope.is_none() {

@@ -5,6 +5,7 @@ use crate::{
     test_support::workspace,
 };
 mod automatic;
+mod batch;
 const BASE: &str = r#"
 INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'fixture','active'),(app.current_wid(),'other','active');
@@ -309,7 +310,7 @@ async fn only_one_work_receipt_survives_restart() {
     db.seed(&store,&ctx,&fence,"UPDATE app.workspace_memory_settings SET organizer_bot_id='ext'; INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     let due=tx.memory_due("fixture").await.unwrap();
-    assert_eq!(tx.memory_batch("fixture",&Inbox,&due,&Default::default()).await.unwrap(),1);
+    assert_eq!(tx.memory_batch("fixture",&Inbox,&due,&due,&Default::default()).await.unwrap(),1);
     tx.commit().await.unwrap();
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     assert!(!tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
@@ -1186,9 +1187,10 @@ impl MemoryPorts<PgRead, PgWrite> for AcceptThenFail {
     fn reflect<'a>(&'a self, _: &'a str, _: &'a str, _: Vec<Value>) -> Reply<'a, Value> {
         unreachable!()
     }
-    fn submit<'a>(&'a self, _: &'a mut PgWrite, w: &'a Work) -> Reply<'a, ()> {
+    fn submit<'a>(&'a self, tx: &'a mut PgWrite, w: &'a Work) -> Reply<'a, ()> {
         Box::pin(async move {
             if w.organizer.is_none() || w.kind == "topic-correction" {
+                batch::partial_submission(tx, w).await?;
                 Err(CoreError::Busy)
             } else {
                 Ok(())

@@ -1,17 +1,24 @@
 use super::*;
 pub type Ports = dyn MemoryPorts<PgRead, PgWrite>;
+enum Scheduled {
+    Done(bool),
+    Dispatch(Box<Work>),
+}
+
 impl PgWrite {
     pub async fn memory_due(&mut self, owner: &str) -> Result<Vec<String>> {
         self.lock_workflow().await?;
         self.check_manager(owner)?;
         Ok(vals!(
             self,
-            "SELECT s.bot_id FROM app.assistant_memory_settings s JOIN app.bots b ON b.id=s.bot_id
+            "SELECT s.bot_id FROM app.assistant_memory_settings s JOIN app.bots b ON b.wid=s.wid AND b.id=s.bot_id
+    LEFT JOIN app.memory_schedule_cursor c ON c.wid=s.wid
     WHERE b.owner_user_id=$1 AND b.status='active' AND s.enabled=1 AND s.next_attempt<=$2
     AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE enabled=1)
     AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.bot_id=s.bot_id)
     AND s.bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')
-    ORDER BY s.next_attempt,s.bot_id LIMIT 16 FOR UPDATE OF s",
+    ORDER BY (s.bot_id COLLATE \"C\" <= coalesce(c.after_bot,'')),s.bot_id COLLATE \"C\"
+    LIMIT 16 FOR UPDATE OF s SKIP LOCKED",
             owner,
             now()
         ))
@@ -20,6 +27,7 @@ impl PgWrite {
     pub async fn memory_schedule(&mut self, owner: &str, bot: &str, ports: &Ports) -> Result<bool> {
         self.schedule_window(owner, bot, ports, None).await
     }
+    #[cfg(test)]
     pub(super) async fn schedule_window(
         &mut self,
         owner: &str,
@@ -29,14 +37,37 @@ impl PgWrite {
     ) -> Result<bool> {
         self.lock_workflow().await?;
         self.check_manager(owner)?;
+        self.schedule_item(owner, bot, ports, proposal).await?
+    }
+
+    async fn schedule_item(
+        &mut self,
+        owner: &str,
+        bot: &str,
+        ports: &Ports,
+        proposal: Option<&DedupeWindow>,
+    ) -> Result<Result<bool>> {
+        self.begin_item().await?;
+        match self.prepare_window(owner, bot, proposal).await {
+            Ok(Scheduled::Done(moved)) => self.end_item(Ok(moved)).await,
+            Ok(Scheduled::Dispatch(job)) => self.finish_dispatch(ports, *job).await,
+            Err(e) => self.end_item(Err(e)).await,
+        }
+    }
+    async fn prepare_window(
+        &mut self,
+        owner: &str,
+        bot: &str,
+        proposal: Option<&DedupeWindow>,
+    ) -> Result<Scheduled> {
         let settings = self.memory_settings(owner).await?;
         if settings["enabled"] != 1 {
-            return Ok(false);
+            return Ok(Scheduled::Done(false));
         }
         let state:Option<(i64,i64)>=sqlx::query_as("SELECT cursor_seq,cursor_offset FROM app.assistant_memory_settings s WHERE bot_id=$1 AND bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots') AND enabled=1 AND next_attempt<=$2
-          AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.bot_id=$1) FOR UPDATE").bind(bot).bind(now()).fetch_optional(self.connection()).await.map_err(db_error)?;
+          AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.bot_id=$1) FOR UPDATE SKIP LOCKED").bind(bot).bind(now()).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some((cursor, cursor_offset)) = state else {
-            return Ok(false);
+            return Ok(Scheduled::Done(false));
         };
         let import:Option<(String,i64,i64,i64)>=sqlx::query_as(r#"SELECT id,from_seq,to_seq,"offset" FROM app.assistant_memory_imports WHERE bot_id=$1 ORDER BY legacy_seq LIMIT 1 FOR UPDATE"#)
             .bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -56,7 +87,7 @@ impl PgWrite {
             if let Some(seq) = skipped {
                 self.advance_retention(bot, import.as_ref().map(|i| i.0.as_str()), seq, 0)
                     .await?;
-                return Ok(true);
+                return Ok(Scheduled::Done(true));
             }
             rows = input;
         }
@@ -67,12 +98,12 @@ impl PgWrite {
                     "DELETE FROM app.assistant_memory_imports WHERE id=$1",
                     key
                 );
-                return Ok(true);
+                return Ok(Scheduled::Done(true));
             }
             if let Some(batch) = self.cleanup_next(owner, bot, proposal).await? {
                 (kind, rows) = batch;
             } else if proposal.is_some_and(DedupeWindow::advanced) {
-                return Ok(true);
+                return Ok(Scheduled::Done(true));
             } else {
                 (kind, rows) = self.next_topics(owner, bot).await?;
             }
@@ -94,7 +125,7 @@ impl PgWrite {
                     rows.retain(|v| validate_outbound(v).is_ok());
                     if rows.is_empty() {
                         self.advance_episode(&conv, last).await?;
-                        return Ok(true);
+                        return Ok(Scheduled::Done(true));
                     }
                 }
             }
@@ -106,7 +137,7 @@ impl PgWrite {
                 bot,
                 now() + 5000
             );
-            return Ok(false);
+            return Ok(Scheduled::Done(false));
         }
         let ids: Vec<_> = rows.iter().map(|v| string(v, "id").to_owned()).collect();
         let last = rows
@@ -136,55 +167,48 @@ impl PgWrite {
             last,
             now(),job.organizer.as_deref()
         );
-        self.dispatch_work(ports, job).await?;
-        Ok(true)
+        Ok(Scheduled::Dispatch(Box::new(job)))
     }
-    async fn dispatch_work(&mut self, ports: &Ports, job: Work) -> Result<()> {
-        // One outstanding receipt per bot. Only a definitive unavailability
-        // before inbox acceptance may fall back to the configured model.
-        validate_outbound(&job.input)?;
-        exec!(self, "SAVEPOINT memory_inbox");
-        match ports.submit(self, &job).await {
-            Err(CoreError::NotFound) if job.organizer.is_some() => {
-                exec!(self, "ROLLBACK TO SAVEPOINT memory_inbox");
-                exec!(
-                    self,
-                    "UPDATE app.memory_work SET organizer=NULL WHERE id=$1",
-                    &job.id
-                );
-                self.submit_model(
-                    ports,
-                    Work {
-                        organizer: None,
-                        ..job
-                    },
-                )
-                .await?;
-            }
-            Err(CoreError::UnknownEffect | CoreError::Timeout) => {
-                exec!(
-                    self,
-                    "UPDATE app.memory_work SET uncertain=true WHERE id=$1",
-                    &job.id
-                );
-            }
-            value => value?,
+
+    // The outer item owns the work row. Each submission has its own item
+    // so a rejected inbox cannot leave input reservations, effects or notices
+    // in the model fallback. A failed savepoint operation aborts the caller.
+    async fn finish_dispatch(&mut self, ports: &Ports, mut job: Work) -> Result<Result<bool>> {
+        if let Err(error) = validate_outbound(&job.input) {
+            return self.end_item(Err(error)).await;
         }
-        exec!(self, "RELEASE SAVEPOINT memory_inbox");
-        Ok(())
-    }
-    async fn submit_model(&mut self, ports: &Ports, job: Work) -> Result<()> {
-        validate_outbound(&job.input)?;
-        match ports.submit(self, &job).await {
-            Err(CoreError::UnknownEffect | CoreError::Timeout) => {
-                exec!(
-                    self,
-                    "UPDATE app.memory_work SET uncertain=true WHERE id=$1",
-                    &job.id
-                );
-                Ok(())
-            }
-            result => result,
+        loop {
+            self.begin_item().await?;
+            let submitted = ports.submit(self, &job).await;
+            let result = match self.end_item(submitted).await? {
+                Err(CoreError::NotFound) if job.organizer.is_some() => {
+                    job.organizer = None;
+                    match sqlx::query("UPDATE app.memory_work SET organizer=NULL WHERE id=$1")
+                        .bind(&job.id)
+                        .execute(self.connection())
+                        .await
+                    {
+                        Ok(_) => continue,
+                        Err(error) => Err(db_error(error)),
+                    }
+                }
+                Err(CoreError::UnknownEffect | CoreError::Timeout) => {
+                    sqlx::query("UPDATE app.memory_work SET uncertain=true WHERE id=$1")
+                        .bind(&job.id)
+                        .execute(self.connection())
+                        .await
+                        .map(|_| true)
+                        .map_err(db_error)
+                }
+                Err(error) => {
+                    // The inner item already counted a busy submission.
+                    // Cancel its parent without charging the same wait twice.
+                    let _ = self.end_item::<()>(Err(CoreError::Conflict)).await?;
+                    return Ok(Err(error));
+                }
+                Ok(()) => Ok(true),
+            };
+            return self.end_item(result).await;
         }
     }
     async fn memory_job_failed(&mut self, bot: &str, step: &str) -> Result<()> {
@@ -200,29 +224,51 @@ impl PgWrite {
         );
         Ok(())
     }
+    /// Advance only through the candidates actually visited. A denied,
+    /// unavailable or locked candidate remains eligible on the next lap.
     pub async fn memory_batch(
         &mut self,
         owner: &str,
         ports: &Ports,
-        bots: &[String],
+        candidates: &[String],
+        allowed: &[String],
         windows: &std::collections::HashMap<String, DedupeWindow>,
     ) -> Result<usize> {
         self.lock_workflow().await?;
         self.check_manager(owner)?;
         let mut total = 0;
-        for bot in bots {
-            exec!(self, "SAVEPOINT memory_item");
-            match self
-                .schedule_window(owner, bot, ports, windows.get(bot))
-                .await
-            {
-                Ok(queued) => total += usize::from(queued),
-                Err(_) => {
-                    exec!(self, "ROLLBACK TO SAVEPOINT memory_item");
-                    self.memory_job_failed(bot, "schedule").await?;
+        let mut last = None;
+        for bot in candidates {
+            if self.batch_full() {
+                break;
+            }
+            if allowed.contains(bot) {
+                match self
+                    .schedule_item(owner, bot, ports, windows.get(bot))
+                    .await?
+                {
+                    Ok(queued) => total += usize::from(queued),
+                    Err(_) => {
+                        // Contention on the retry record must not roll back
+                        // jobs already submitted for other bots.
+                        self.begin_item().await?;
+                        let deferred = self.memory_job_failed(bot, "schedule").await;
+                        if self.end_item(deferred).await?.is_err() {
+                            eprintln!("memory.due: retry record deferred");
+                        }
+                    }
                 }
             }
-            exec!(self, "RELEASE SAVEPOINT memory_item");
+            last = Some(bot);
+        }
+        if let Some(bot) = last {
+            exec!(
+                self,
+                "INSERT INTO app.memory_schedule_cursor(wid,after_bot) VALUES(app.current_wid(),$1)
+                ON CONFLICT(wid) DO UPDATE SET after_bot=excluded.after_bot
+                WHERE memory_schedule_cursor.after_bot<>excluded.after_bot",
+                bot
+            );
         }
         Ok(total)
     }
@@ -335,17 +381,19 @@ impl PgWrite {
             };
             // The original receipt is settled before this savepoint. Only
             // the attempted replacement can roll back on definite failure.
-            exec!(self, "SAVEPOINT memory_replacement");
-            let dispatched:Result<()>=async{
+            self.begin_item().await?;
+            let inserted:Result<()>=async{
                 exec!(self,"INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,import_id,last_seq,created_at,organizer)
                   VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",&job.id,bot,&job.kind,&ids,string(&w,"source_hash"),w["config_version"].as_i64(),w["import_id"].as_str(),w["last_seq"].as_i64(),ts,&job.organizer);
-                self.dispatch_work(ports,job).await
+                Ok(())
             }.await;
+            let dispatched = match inserted {
+                Ok(()) => self.finish_dispatch(ports, job).await?,
+                Err(error) => self.end_item(Err(error)).await?,
+            };
             if dispatched.is_err() {
-                exec!(self, "ROLLBACK TO SAVEPOINT memory_replacement");
                 self.memory_job_failed(bot, kind).await?;
             }
-            exec!(self, "RELEASE SAVEPOINT memory_replacement");
             return Ok(false);
         }
         if kind == "message-deletion" {
