@@ -61,15 +61,6 @@ pub struct File {
     pub name: String,
     pub data: Vec<u8>,
 }
-pub trait Attachments<T>: Send + Sync {
-    fn upload_and_bind<'a>(
-        &'a self,
-        tx: &'a mut T,
-        bot: &'a str,
-        client: &'a str,
-        files: Vec<File>,
-    ) -> Reply<'a, String>;
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receiver {
     pub id: String,

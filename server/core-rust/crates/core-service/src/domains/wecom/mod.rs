@@ -30,6 +30,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use uuid::Uuid;
+mod files;
 mod receiver;
 mod transport;
 pub struct Wecom {
@@ -37,7 +38,7 @@ pub struct Wecom {
     pub key: WorkspaceCipher,
     pub vault: VaultKey,
     pub chat: Arc<Services>,
-    pub files: Arc<dyn Attachments<PgWrite>>,
+    pub files: Arc<crate::domains::attachments::Files>,
     pub approvals: Arc<dyn Runtime<PgWrite>>,
     pub session: String,
     pub changed: Notify,

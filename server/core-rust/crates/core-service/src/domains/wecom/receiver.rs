@@ -34,7 +34,7 @@ impl Channel {
             if m.files.len() > 5 {
                 return Err(CoreError::TooLarge);
             }
-            let mut files = vec![];
+            let mut uploads = Vec::with_capacity(m.files.len());
             for f in &m.files {
                 let _own = self
                     .downloads
@@ -43,37 +43,49 @@ impl Channel {
                     .map_err(|_| CoreError::Busy)?;
                 let _all = self.slots.acquire().await.map_err(|_| CoreError::Busy)?;
                 self.row().await?;
-                files.push(
-                    timeout(Duration::from_secs(30), transport::download(f))
+                let file = timeout(Duration::from_secs(30), transport::download(f))
+                    .await
+                    .map_err(|_| CoreError::Timeout)??;
+                // Validate and encrypt outside the transaction and the socket read loop.
+                let storage = self.api.files.clone();
+                let bot = self.r.bot.clone();
+                uploads.push(
+                    tokio::task::spawn_blocking(move || files::prepare(file, &bot, &storage.key))
                         .await
-                        .map_err(|_| CoreError::Timeout)??,
-                )
+                        .map_err(|_| CoreError::Internal)??,
+                );
             }
             let mut tx = self.write().await?;
             tx.lock_workflow().await?;
             tx.wecom_live(&self.r).await?;
-            let refs = if files.is_empty() {
-                String::new()
+            let session = &self.api.session;
+            let bot = &self.r.bot;
+            let (ids, refs) = if uploads.is_empty() {
+                (Vec::new(), String::new())
             } else {
-                self.api
-                    .files
-                    .upload_and_bind(&mut tx, &self.r.bot, &m.client_id(&self.r), files)
-                    .await?
+                let storage = &self.api.files;
+                for row in tx.sweep_attachments(now(), false).await? {
+                    if !storage.references.retained(&mut tx, &row).await? {
+                        tx.withdraw_attachment(&row.file.id).await?;
+                    }
+                }
+                let cli = storage.references.cli_bytes(&mut tx).await?;
+                let ids =
+                    files::save(&mut tx, uploads, session, cli, storage.objects.as_ref()).await?;
+                let refs = tx.attachment_links(&ids, bot, session).await?;
+                (ids, refs)
             };
             let input = [m.content.as_str(), refs.as_str()]
                 .into_iter()
                 .filter(|v| !v.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            tx.wecom_accept(
-                &self.r,
-                &m,
-                &token,
-                &input,
-                &self.api.session,
-                self.api.chat.as_ref(),
-            )
-            .await?;
+            let message = tx
+                .wecom_accept(&self.r, &m, &token, &input, session, self.api.chat.as_ref())
+                .await?;
+            if !ids.is_empty() {
+                tx.bind_attachments(&ids, bot, session, &message).await?;
+            }
             tx.commit().await?;
             Ok(())
         }

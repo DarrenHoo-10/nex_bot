@@ -194,7 +194,7 @@ impl PgWrite {
         content: &str,
         session: &str,
         hooks: &Services,
-    ) -> Result<()> {
+    ) -> Result<String> {
         self.lock_workflow().await?;
         if self.wecom_live(r).await?["owner_userid"] != m.sender {
             return Err(CoreError::Forbidden);
@@ -282,7 +282,8 @@ impl PgWrite {
         .and_then(|v| v.as_i64())
         .ok_or(CoreError::Conflict)?;
         self.wecom_finish(r, m, token, true, Some((&task, seq)))
-            .await
+            .await?;
+        Ok(message)
     }
     pub async fn wecom_allowed(
         &mut self,
