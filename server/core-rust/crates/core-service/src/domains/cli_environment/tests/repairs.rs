@@ -466,3 +466,45 @@ async fn duplicate_cards_across_restart_commit_only_the_first_decision() {
         assert_eq!(fake.cards.load(Ordering::SeqCst), 4);
     }).await
 }
+
+#[tokio::test]
+async fn device_registration_retries_database_only_and_replays_exact_receipt() {
+    use core_store::domains::cli_environment::{DeviceResult, Evidence};
+    isolated(|db| async move {
+        let f = setup(&db).await;
+        assert_eq!(f.install().await["code"], "unknown");
+        let row = f.unresolved().await.pop().unwrap();
+        let answer = json!({"version":"v1"});
+        let mut receipt = DeviceResult {
+            row: &row,
+            proof: Evidence::Answer(&answer),
+            current: Some(row.socket),
+            audit: f.fake.as_ref(),
+            id: Uuid::new_v4(),
+        };
+        f.fake.mode.store(11, Ordering::SeqCst);
+        let store = &f.fake.store;
+        let ctx = &f.run.context;
+        let fence = &f.run.fence;
+        let saved = store.register_result(ctx, fence, &receipt).await.unwrap();
+        assert_eq!(f.fake.mode.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.register_result(ctx, fence, &receipt).await.unwrap(),
+            saved
+        );
+        receipt.id = Uuid::new_v4();
+        assert_eq!(
+            store.register_result(ctx, fence, &receipt).await.unwrap(),
+            saved
+        );
+        receipt.proof = Evidence::Negative(Code::CliMissing);
+        assert_eq!(
+            store.register_result(ctx, fence, &receipt).await,
+            Err(CoreError::Conflict)
+        );
+        assert_eq!(f.fake.audited.load(Ordering::SeqCst), 1);
+        assert_eq!(f.fake.sent.load(Ordering::SeqCst), 1);
+        assert!(f.unresolved().await.is_empty());
+    })
+    .await
+}

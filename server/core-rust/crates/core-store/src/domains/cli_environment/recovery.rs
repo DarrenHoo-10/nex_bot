@@ -6,7 +6,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Resolution {
+pub(super) enum Resolution {
     Completed(Option<Code>),
     Unavailable,
     NotExecuted,
@@ -46,18 +46,20 @@ impl PgWrite {
         } else {
             Resolution::Completed(code)
         };
-        self.resolve_cli(dev, source, decision).await
+        self.resolve_cli(dev, source, decision, None).await
     }
     /// Only for an interrupted pre-send reservation, or explicit evidence
     /// from an online synchronized peer for this exact operation.
     pub async fn cli_not_executed(&mut self, dev: &str, source: Uuid) -> Result<bool> {
-        self.resolve_cli(dev, source, Resolution::NotExecuted).await
+        self.resolve_cli(dev, source, Resolution::NotExecuted, None)
+            .await
     }
-    async fn resolve_cli(
+    pub(super) async fn resolve_cli(
         &mut self,
         dev: &str,
         source: Uuid,
         mut decision: Resolution,
+        registration: Option<(&str, &Recorded)>,
     ) -> Result<bool> {
         let wid = self.context().wid();
         let Some((checks,name,flow))=sqlx::query_as::<_,(i32,String,Option<String>)>(
@@ -137,8 +139,10 @@ impl PgWrite {
                 checks,
             ),
         };
-        sqlx::query("UPDATE app.cli_environment_ops SET state=$3,error_code=$4,finished_at=$5,due_at=$6,checks=$7 WHERE wid=$1 AND op_id=$2")
-            .bind(wid).bind(source).bind(next).bind(error).bind(finished).bind(due).bind(checks).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE app.cli_environment_ops SET state=$3,error_code=$4,finished_at=$5,due_at=$6,checks=$7,result_hash=$8,result_id=$9,result_projected=$10,result_flow_until=$11 WHERE wid=$1 AND op_id=$2")
+            .bind(wid).bind(source).bind(next).bind(error).bind(finished).bind(due).bind(checks)
+            .bind(registration.map(|(digest,_)|digest)).bind(registration.map(|(_,r)|r.id))
+            .bind(registration.is_some_and(|(_,r)|r.projected)).bind(registration.and_then(|(_,r)|r.flow_until)).execute(self.connection()).await.map_err(db_error)?;
         if decision == Resolution::NotExecuted
             && let Some(flow) = flow
         {

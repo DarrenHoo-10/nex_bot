@@ -2,6 +2,7 @@ mod commands;
 pub use commands::CommandReceipt;
 mod journal;
 mod recovery;
+mod registration;
 use crate::{
     ReadTx,
     postgres::{PgTx, PgWrite, db_error},
@@ -15,6 +16,7 @@ use core_domain::{
 };
 use core_wire::public::CliErrorCode as Code;
 pub use journal::*;
+pub use registration::{Audit, DeviceResult, Evidence, Recorded};
 use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;

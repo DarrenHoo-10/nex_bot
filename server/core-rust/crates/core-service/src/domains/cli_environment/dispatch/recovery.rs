@@ -1,15 +1,10 @@
 use super::*;
 use core_domain::domains::cli_environment::sessions::ReceiptStatus;
 
-/// Transport failures are never negative evidence. A terminal error must
-/// come from the device receipt itself, matched to the original source.
-enum Evidence<'a> {
-    Answer(&'a Value),
-    Negative(Code),
-    Absent(Uuid),
-    Unsent,
-    Unknown,
-}
+use core_store::{
+    domains::cli_environment::{DeviceResult, Evidence},
+    postgres::registration::Registration,
+};
 
 async fn settle(
     state: &AppState,
@@ -20,70 +15,70 @@ async fn settle(
     proof: Evidence<'_>,
 ) -> Result<bool> {
     let store = state.store()?;
-    let mut tx = store.write(ctx, fence).await?;
     let dev = &row.device;
     let wid = ctx.wid();
-    let connected = |socket| {
+    let current = || {
         svc.executor
             .link(wid, dev)
-            .is_some_and(|l| l.socket == socket && !l.syncing)
+            .filter(|l| !l.syncing)
+            .map(|l| l.socket)
     };
-    let answer = if let Evidence::Answer(v) = proof {
-        Some(v)
-    } else {
-        None
-    };
-    // Lock device before operation/outbox. A stale socket can prevent a
-    // projection update but cannot erase a confirmed delivery.
-    let snapshot = answer
-        .and_then(|v| v.get("accounts"))
-        .filter(|v| v.is_array());
-    let project =
-        snapshot.is_some() && connected(row.socket) && tx.cli_lock_current(dev, row.socket).await?;
-    let absent = match proof {
-        Evidence::Absent(socket) => connected(socket) && tx.cli_lock_current(dev, socket).await?,
-        Evidence::Unsent => true,
-        _ => false,
-    };
-    let code = match proof {
-        Evidence::Answer(_) => None,
-        Evidence::Negative(code) => Some(code),
-        _ => Some(Code::Unknown),
-    };
-    let changed = if absent {
-        tx.cli_not_executed(dev, row.source).await?
-    } else {
-        tx.cli_settle(dev, row.source, code).await?
-    };
-    if !changed {
+    let socket = current();
+    // Loss of contact is not an external outcome. Only advance the existing
+    // receipt lookup's backoff; never submit an external action here.
+    if matches!(proof, Evidence::Unknown) || matches!(proof,Evidence::Absent(s) if socket!=Some(s))
+    {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.lock_workflow().await?;
+        tx.cli_settle(dev, row.source, Some(Code::Unknown)).await?;
+        tx.commit().await?;
         return Ok(false);
     }
-    if row.name == "harness_install" && (absent || code != Some(Code::Unknown)) {
-        let mut info = json!({"sessionId":row.actor,"engine":row.engine,"ok":answer.is_some()});
-        if absent {
-            info["code"] = json!("not_executed")
-        } else if let Some(v) = answer {
-            info["version"] = v["version"].clone()
-        } else {
-            info["code"] = json!(code)
-        }
-        svc.audit
-            .record(&mut tx, "cli.harness_install_result", "device", dev, info)
-            .await?;
+    let record = DeviceResult {
+        row,
+        proof,
+        current: socket,
+        audit: svc.audit.as_ref(),
+        id: Uuid::new_v4(),
+    };
+    let result = if matches!(proof, Evidence::Unsent) {
+        let mut tx = store.write(ctx, fence).await?;
+        let r = record.record(&mut tx).await?;
+        tx.commit().await?;
+        r
+    } else {
+        store.register_result(ctx, fence, &record).await?
+    };
+    if result.id != record.id {
+        return Ok(false);
     }
-    if project && let Some(accounts) = snapshot {
-        tx.cli_replace_accounts(dev, row.socket, accounts).await?;
-    }
-    tx.commit().await?;
-    if project
-        && connected(row.socket)
-        && let Some(accounts) = snapshot
+    if let Evidence::Answer(value) = proof
+        && current() == Some(row.socket)
     {
-        svc.executor.publish(
-            wid,
-            dev,
-            json!({"type":"cli.accounts","deviceId":dev,"accounts":accounts}),
-        )
+        if result.projected {
+            svc.executor.publish(
+                wid,
+                dev,
+                json!({"type":"cli.accounts","deviceId":dev,"accounts":value["accounts"]}),
+            );
+        }
+        if let Some(until) = result.flow_until {
+            let mut flow = value["flow"].clone();
+            flow["expiresAt"] = json!(until);
+            let id = text(&flow["flowId"], 128)?;
+            let key = Key::new(wid, dev, row.socket, id);
+            let f = Flow {
+                device: dev,
+                socket: row.socket,
+                actor: &row.actor,
+                id,
+            };
+            if store.read(ctx).await?.cli_visible_flow(&f).await? {
+                svc.flows.set(key, &flow)?;
+                svc.executor
+                    .publish(wid, dev, json!({"type":"cli.auth","flow":flow}));
+            }
+        }
     }
     Ok(true)
 }

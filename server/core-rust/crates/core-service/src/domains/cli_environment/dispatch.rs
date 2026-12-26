@@ -57,38 +57,9 @@ impl Flows {
         Ok(())
     }
 }
-pub(super) async fn update_flow(
-    r: &Request<'_>,
-    dev: &str,
-    socket: Uuid,
-    mut flow: Value,
-) -> Result<Value> {
-    let id = text(&flow["flowId"], 128)?.to_owned();
-    let key = Key::new(r.ctx.wid(), dev, socket, &id);
-    let mut tx = r.state.store()?.write(r.ctx, r.write_fence()?).await?;
-    tx.cli_environment_link(dev, socket).await?;
-    let changed = tx.cli_update_flow(dev, socket, &mut flow).await?;
-    tx.commit().await?;
-    if changed {
-        r.svc.flows.set(key, &flow)?;
-    }
-    let visible = r.flow(dev, &id).await?;
-    if visible["flow"].is_null() {
-        return Err(cli(Code::Conflict, "登录流程已失效"));
-    }
-    if changed {
-        r.svc.executor.publish(
-            r.ctx.wid(),
-            dev,
-            json!({"type":"cli.auth","flow":visible["flow"]}),
-        )
-    }
-    Ok(visible)
-}
 fn code(err: &CoreError) -> Code {
     match err {
         CoreError::Cli { code, .. } => *code,
-        CoreError::Busy => Code::Busy,
         CoreError::Invalid => Code::Invalid,
         CoreError::NotFound => Code::NotFound,
         CoreError::Conflict => Code::Conflict,
@@ -378,6 +349,7 @@ impl Request<'_> {
                     e
                 }
             }),
+            Err(CoreError::Busy) => Err(CoreError::Busy),
             Err(e) => Err(if sensitive {
                 cli(code(e), "")
             } else {
@@ -416,7 +388,11 @@ impl Request<'_> {
         let mut data = result?;
         if let Some(f) = data.get("flow") {
             check(f["flowId"] == v["flowId"])?;
-            return update_flow(self, dev, link.socket, f.clone()).await;
+            let visible = self.flow(dev, text(&f["flowId"], 128)?).await?;
+            if visible["flow"].is_null() {
+                return Err(cli(Code::Conflict, "登录流程已失效"));
+            }
+            return Ok(visible);
         }
         if (name == "harness_install" || name == "harness_status" && refresh)
             && let Ok(raw) = raw
@@ -470,7 +446,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: "cli_environment.receipts",
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Cancel,
+    stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
     run: |run| {
         Box::pin(async move {
             let svc = run.state.service::<Services>()?;

@@ -37,18 +37,7 @@ pub struct Services {
     pub identity: Arc<dyn stats::Identity>,
     pub audit: Arc<dyn Audit>,
 }
-/// The adapter writes D08 audit rows in the caller's transaction. It only
-/// receives the projection below, never arbitrary args or operation replies.
-pub trait Audit: Send + Sync {
-    fn record<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        action: &'static str,
-        entity: &'static str,
-        id: &'a str,
-        info: Value,
-    ) -> Pending<'a, ()>;
-}
+pub use core_store::domains::cli_environment::Audit;
 macro_rules! route {
     ($path:literal,$method:ident,$handler:ident,$limit:ident) => {
         Route::new(concat!("/api/cli-agents/", $path), Timeout::$limit, || {

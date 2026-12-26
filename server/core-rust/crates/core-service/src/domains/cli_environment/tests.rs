@@ -273,6 +273,14 @@ impl Audit for Fake {
             if action == "cli.harness_install" && self.mode.load(Ordering::SeqCst) == 9 {
                 self.mode.store(1, Ordering::SeqCst);
             }
+            if action == "cli.harness_install_result"
+                && self
+                    .mode
+                    .compare_exchange(11, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                return Err(CoreError::Busy);
+            }
             if action == "cli.harness_install_result" || action == "cli.git" {
                 self.audited.fetch_add(1, Ordering::SeqCst);
             }
