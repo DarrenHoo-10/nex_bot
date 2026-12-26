@@ -120,138 +120,227 @@ impl Hub {
         q: &Value,
         call: &Call,
     ) -> Result<Value> {
-        let get = |k: &str| {
-            q[k].as_str()
-                .filter(|s| s.len() <= 15 && s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<i64>().ok())
-                .ok_or(CoreError::CLI_INVALID_RANGE)
-        };
-        let (from, to) = (get("from")?, get("to")?);
-        if !(1..=7 * DAY + 3600000).contains(&(to - from)) {
-            return Err(CoreError::CLI_INVALID_RANGE);
-        }
+        let (from, to) = window(q)?;
         let now = now_ms();
         let hours = to - from <= 93600000;
-        let mut days = vec![];
-        if !hours {
-            let mut t = day(from);
-            while t < to {
-                days.push((date(t)?, t));
-                t += DAY
-            }
-        }
         let model = self.settings(ctx, "summary-settings", call).await?;
         let summary_model = if model["available"] == true {
             model["selection"]["model"].clone()
         } else {
             Value::Null
         };
-        let sessions = self
-            .sessions(ctx, None)
-            .await?
-            .into_iter()
-            .filter_map(|s| Some((s["key"].as_str()?.to_owned(), s)))
-            .collect::<HashMap<_, _>>();
         let mut tx = self.0.store.read(ctx).await?;
         let rows = tx.cli_window(from, to, now, hours).await?;
-        let mut output = vec![];
-        for group in rows.chunk_by(|a, b| a["session_key"] == b["session_key"]) {
-            let key = string(&group[0], "session_key")?;
-            let Some(session) = sessions.get(key) else {
-                continue;
-            };
-            let mut base = json!({"key":key,"state":session["state"],"title":session["title"].as_str().filter(|s|!s.is_empty()).unwrap_or(string(session,"nativeId")?)});
-            if !summary_model.is_null() {
-                let summary = tx.cli_summary(key, &self.0.cipher).await?;
-                if let Some(s) = summary.get("summary") {
-                    base["summary"] = s.clone()
-                }
+        let keys = rows
+            .chunk_by(|a, b| a["session_key"] == b["session_key"])
+            .map(|group| string(&group[0], "session_key"))
+            .collect::<Result<Vec<_>>>()?;
+        let metadata = tx
+            .cli_timeline_sessions(&keys, hours, !summary_model.is_null())
+            .await?;
+        drop(tx);
+        let mut sessions = HashMap::new();
+        {
+            let links = self.links()?;
+            for mut session in metadata {
+                session["online"] = json!(links.contains_key(string(&session, "deviceId")?));
+                sessions.insert(string(&session, "key")?.to_owned(), session);
             }
-            let mut ledger = vec![];
-            let mut spans = vec![];
-            for row in group {
-                let turn = row["kind"] == "turn";
-                let wait = row["kind"] == "waiting";
-                let start = n(row, "started_at");
-                let live = !turn || session["online"] == true && session["state"] == "running";
-                let end = row["ended_at"].as_i64().unwrap_or_else(|| {
-                    if live {
-                        now
-                    } else {
-                        (start + 1).max(now.min(n(session, "lastActivityAt")))
-                    }
-                });
-                let s = start.max(from);
-                let e = end.min(to);
-                if s >= e {
-                    continue;
-                }
-                let mut v = json!({"id":row["id"],"s":s,"e":e,"kind":if wait{"wait"}else{"run"},"outcome":if !live&&row["outcome"]=="open"{json!("end")}else{row["outcome"].clone()}});
-                if turn {
-                    if hours {
-                        let digest: Value = self.0.cipher.decrypt_json(string(row, "body")?)?;
-                        for k in ["plan", "prompt", "reply", "events"] {
-                            v[k] = digest[k].clone()
-                        }
-                        for ev in v["events"].as_array_mut().into_iter().flatten() {
-                            ev["ts"] = json!(n(ev, "ts") + start - n(&digest, "startedAt"))
-                        }
-                    }
-                    ledger.push(v)
-                } else {
-                    if let Some(req) = row["request"].as_str() {
-                        v["prompt"] = self.0.cipher.decrypt_json::<Value>(req)?["summary"].clone()
-                    }
-                    spans.push(v)
-                }
-            }
-            let has = !ledger.is_empty();
-            let segments = merge(ledger, spans);
-            if segments.is_empty() {
-                continue;
-            }
-            if hours {
-                base["online"] = session["online"].clone();
-                base["hasLedger"] = json!(has);
-                if let Some(w) = session.get("waitingFor") {
-                    base["waitingFor"] = w.clone()
-                }
-                base["turns"] = json!(lane(&segments))
-            } else {
-                let mut stats = vec![];
-                for (date, start) in &days {
-                    let end = *start + DAY;
-                    let mut prev = *start;
-                    let mut count = 0;
-                    let mut active = 0;
-                    for t in &segments {
-                        let s = n(t, "s");
-                        let e = n(t, "e");
-                        if e <= *start || s >= end {
-                            continue;
-                        }
-                        count += 1;
-                        active += (e.min(end) - prev.max(s)).max(0);
-                        prev = prev.max(e.min(end))
-                    }
-                    if count > 0 {
-                        stats.push(json!({"date":date,"activeMs":active,"turns":count}))
-                    }
-                }
-                base["days"] = json!(stats)
-            }
-            output.push(base)
         }
-        let mut v = json!({"level":if hours{"hours"}else{"days"},"now":now,"sessions":output,"summaryModel":summary_model});
-        if !hours {
-            v["days"] = json!(days.iter().map(|d| &d.0).collect::<Vec<_>>())
-        }
-        Ok(v)
+        render(
+            (from, to),
+            now,
+            &summary_model,
+            &sessions,
+            &rows,
+            &self.0.cipher,
+        )
     }
 }
+fn window(q: &Value) -> Result<(i64, i64)> {
+    let get = |k: &str| {
+        q[k].as_str()
+            .filter(|s| s.len() <= 15 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or(CoreError::CLI_INVALID_RANGE)
+    };
+    let (from, to) = (get("from")?, get("to")?);
+    if !(1..=7 * DAY + 3600000).contains(&(to - from)) {
+        return Err(CoreError::CLI_INVALID_RANGE);
+    }
+
+    Ok((from, to))
+}
+fn render(
+    (from, to): (i64, i64),
+    now: i64,
+    summary_model: &Value,
+    sessions: &HashMap<String, Value>,
+    rows: &[Value],
+    cipher: &WorkspaceCipher,
+) -> Result<Value> {
+    let hours = to - from <= 93600000;
+    let mut days = vec![];
+    if !hours {
+        let mut t = day(from);
+        while t < to {
+            days.push((date(t)?, t));
+            t += DAY
+        }
+    }
+
+    let mut output = vec![];
+    for group in rows.chunk_by(|a, b| a["session_key"] == b["session_key"]) {
+        let key = string(&group[0], "session_key")?;
+        let Some(session) = sessions.get(key) else {
+            continue;
+        };
+        let mut base = json!({"key":key,"state":session["state"],"title":session["title"].as_str().filter(|s|!s.is_empty()).unwrap_or(string(session,"nativeId")?)});
+
+        if !summary_model.is_null()
+            && let Some(saved) = session.get("saved")
+        {
+            let mut summary: Value = cipher.decrypt_json(string(saved, "data")?)?;
+            if summary.is_object() {
+                summary["generatedAt"] = saved["generatedAt"].clone();
+                base["summary"] = summary;
+            }
+        }
+        let mut ledger = vec![];
+        let mut spans = vec![];
+        for row in group {
+            let turn = row["kind"] == "turn";
+            let wait = row["kind"] == "waiting";
+            let start = n(row, "started_at");
+            let live = row["ended_at"].is_null()
+                && (!turn || session["online"] == true && session["state"] == "running");
+            let end = row["ended_at"].as_i64().unwrap_or_else(|| {
+                if live {
+                    now
+                } else {
+                    (start + 1).max(now.min(n(session, "lastActivityAt")))
+                }
+            });
+            let s = start.max(from);
+            let e = end.min(to);
+            if s >= e {
+                continue;
+            }
+            let mut v = json!({"id":row["id"],"s":s,"e":e,"kind":if wait{"wait"}else{"run"},"outcome":if !live&&row["outcome"]=="open"{json!("end")}else{row["outcome"].clone()}});
+            if turn {
+                if hours {
+                    let digest: Value = cipher.decrypt_json(string(row, "body")?)?;
+                    for k in ["plan", "prompt", "reply", "events"] {
+                        if let Some(value) = digest.get(k) {
+                            v[k] = value.clone()
+                        }
+                    }
+                    for ev in v["events"].as_array_mut().into_iter().flatten() {
+                        ev["ts"] = json!(n(ev, "ts") + start - n(&digest, "startedAt"))
+                    }
+                }
+                ledger.push(v)
+            } else {
+                if hours
+                    && wait
+                    && session["hasLedger"] == true
+                    && let Some(req) = row["request"].as_str()
+                {
+                    v["prompt"] = cipher.decrypt_json::<Value>(req)?["summary"].clone()
+                }
+                spans.push(v)
+            }
+        }
+        let has = !ledger.is_empty() || session["hasLedger"] == true;
+        let segments = merge(ledger, spans);
+        if segments.is_empty() {
+            continue;
+        }
+        if hours {
+            base["online"] = session["online"].clone();
+            base["hasLedger"] = json!(has);
+            if let Some(w) = session.get("waitingFor") {
+                base["waitingFor"] = w.clone()
+            }
+            base["turns"] = json!(lane(&segments))
+        } else {
+            let mut stats = vec![];
+            for (date, start) in &days {
+                let end = *start + DAY;
+                let mut prev = *start;
+                let mut count = 0;
+                let mut active = 0;
+                for t in &segments {
+                    let s = n(t, "s");
+                    let e = n(t, "e");
+                    if e <= *start || s >= end {
+                        continue;
+                    }
+                    count += 1;
+                    active += (e.min(end) - prev.max(s)).max(0);
+                    prev = prev.max(e.min(end))
+                }
+                if count > 0 {
+                    stats.push(json!({"date":date,"activeMs":active,"turns":count}))
+                }
+            }
+            base["days"] = json!(stats)
+        }
+        output.push(base)
+    }
+    let mut v = json!({"level":if hours{"hours"}else{"days"},"now":now,"sessions":output,"summaryModel":summary_model});
+    if !hours {
+        v["days"] = json!(days.iter().map(|d| &d.0).collect::<Vec<_>>())
+    }
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+
+    fn legacy_full_timeline() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../fixtures/D25/cli-timeline.json"
+        ))
+        .unwrap();
+        let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+        for range in fixture["ranges"].as_array().unwrap() {
+            assert_eq!(
+                window(range)
+                    .ok()
+                    .map(|(from, to)| json!({"from":from,"to":to}))
+                    .unwrap_or(Value::Null),
+                range["expected"]
+            );
+        }
+        for case in fixture["result"].as_array().unwrap() {
+            let mut rows = case["rows"].as_array().unwrap().clone();
+            for row in &mut rows {
+                row["session_key"] = case["session"]["key"].clone();
+                for k in ["body", "request"] {
+                    if let Some(text) = row[k].as_str() {
+                        row[k] = json!(cipher.encrypt(text).unwrap());
+                    }
+                }
+            }
+            let mut session = case["session"].clone();
+            session["hasLedger"] = case["hasLedger"].clone();
+            session["saved"] = json!({"data":cipher.encrypt_json(&case["summary"]["summary"]).unwrap(),"generatedAt":case["summary"]["summary"]["generatedAt"]});
+            let sessions = HashMap::from([(session["key"].as_str().unwrap().to_owned(), session)]);
+            let actual = render(
+                (n(case, "from"), n(case, "to")),
+                n(case, "now"),
+                &case["model"],
+                &sessions,
+                &rows,
+                &cipher,
+            )
+            .unwrap();
+            assert_eq!(actual, case["expected"]);
+        }
+    }
     #[test]
     fn resumes_after_wait() {
         let v = merge(

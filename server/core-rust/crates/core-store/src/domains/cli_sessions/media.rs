@@ -1,4 +1,19 @@
 use super::*;
+// The array caps the DELETE at 64 primary-key lookups. An IN subquery
+// can otherwise produce a hash join scanning all images in the workspace.
+const SWEEP:&str="WITH gone AS (
+ DELETE FROM app.cli_agent_images WHERE wid=app.current_wid() AND id=ANY(ARRAY(
+   SELECT i.id FROM app.cli_agent_images i WHERE i.wid=app.current_wid() AND i.published=0
+   AND i.created_at<$1::bigint-86400000 AND NOT EXISTS(
+     SELECT FROM app.cli_history_images h WHERE h.wid=app.current_wid() AND h.file_id=i.id)
+   ORDER BY i.created_at,i.id LIMIT 64 FOR UPDATE OF i SKIP LOCKED))
+ RETURNING object_key),
+ queued AS (INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at)
+   SELECT app.current_wid(),object_key,$1 FROM gone WHERE object_key IS NOT NULL ON CONFLICT DO NOTHING)
+ SELECT count(*) FROM gone";
+const RECENT: &str = "SELECT key,last_activity_at FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=ANY($1)";
+const HISTORY: &str = "SELECT session_key,item_id,locator,file_id FROM app.cli_history_images WHERE wid=app.current_wid() AND id=$1";
+
 pub struct Image {
     pub id: String,
     pub device: String,
@@ -34,6 +49,7 @@ impl<M> PgTx<M> {
 impl PgWrite {
     pub async fn cli_media_quota(&mut self, size: i64) -> Result<()> {
         self.lock_workflow().await?;
+        self.cli_clean_images().await?;
         let used:i64=sqlx::query_scalar("SELECT ((SELECT coalesce(sum(size),0) FROM app.chat_attachments WHERE wid=app.current_wid())+(SELECT coalesce(sum(size),0) FROM app.archive_upload WHERE wid=app.current_wid() AND NOT complete))::bigint").fetch_one(self.connection()).await.map_err(db_error)?;
         if size <= 0
             || used
@@ -90,8 +106,11 @@ impl PgWrite {
     }
     pub async fn cli_clean_images(&mut self) -> Result<bool> {
         self.lock_workflow().await?;
-        let n:i64=sqlx::query_scalar("WITH gone AS (DELETE FROM app.cli_agent_images WHERE wid=app.current_wid() AND id IN (SELECT id FROM app.cli_agent_images WHERE wid=app.current_wid() AND published=0 AND created_at<$1::bigint-86400000 AND NOT EXISTS(SELECT FROM app.cli_history_images WHERE wid=app.current_wid() AND file_id=cli_agent_images.id) ORDER BY created_at,id LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING object_key),
- queued AS (INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at) SELECT app.current_wid(),object_key,$1 FROM gone WHERE object_key IS NOT NULL ON CONFLICT DO NOTHING) SELECT count(*) FROM gone").bind(now_ms()).fetch_one(self.connection()).await.map_err(db_error)?;
+        let n: i64 = sqlx::query_scalar(SWEEP)
+            .bind(now_ms())
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(n == 64)
     }
 }
@@ -101,7 +120,11 @@ impl<M> PgTx<M> {
         &mut self,
         id: &str,
     ) -> Result<Option<(String, String, String, Option<String>)>> {
-        sqlx::query_as("SELECT session_key,item_id,locator,file_id FROM app.cli_history_images WHERE wid=app.current_wid() AND id=$1").bind(id).fetch_optional(self.connection()).await.map_err(db_error)
+        sqlx::query_as(HISTORY)
+            .bind(id)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)
     }
 }
 impl PgWrite {
@@ -110,3 +133,63 @@ impl PgWrite {
         Ok(())
     }
 }
+impl<M> PgTx<M> {
+    pub async fn cli_existing_locators(
+        &mut self,
+        key: &str,
+        entries: &[(String, String)],
+    ) -> Result<Vec<(String, String, String)>> {
+        if entries.is_empty() || entries.len() > 200 {
+            return Err(CoreError::Invalid);
+        }
+        let values = entries
+            .iter()
+            .map(|(item, locator)| json!({"item":item,"locator":locator}))
+            .collect::<Vec<_>>();
+        sqlx::query_as(LOCATORS)
+            .bind(key)
+            .bind(Value::Array(values))
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
+    pub async fn cli_search_times(&mut self, keys: &[&str]) -> Result<Vec<(String, i64)>> {
+        if keys.len() > 100 {
+            return Err(CoreError::Invalid);
+        }
+        sqlx::query_as(RECENT)
+            .bind(keys)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
+}
+
+impl PgWrite {
+    /// One ordered, bounded batch per frame fragment, including duplicate locators.
+    pub async fn cli_locators(
+        &mut self,
+        key: &str,
+        entries: &[(String, String)],
+    ) -> Result<Vec<(String, String, String)>> {
+        if entries.is_empty() || entries.len() > 200 {
+            return Err(CoreError::Invalid);
+        }
+        let values=entries.iter().map(|(item,locator)|json!({"item":item,"locator":locator,"id":Uuid::new_v4().to_string()})).collect::<Vec<_>>();
+        let values = Value::Array(values);
+        sqlx::query("INSERT INTO app.cli_history_images(wid,id,session_key,item_id,locator)
+          SELECT app.current_wid(),v.id,$1,v.item,v.locator FROM jsonb_to_recordset($2) v(id text,item text,locator text)
+          ORDER BY item,locator ON CONFLICT(wid,session_key,item_id,locator) DO NOTHING")
+            .bind(key).bind(&values).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query_as(LOCATORS)
+            .bind(key)
+            .bind(values)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
+}
+const LOCATORS:&str="SELECT h.item_id,h.locator,h.id FROM jsonb_to_recordset($2) v(item text,locator text)
+    JOIN app.cli_history_images h ON h.wid=app.current_wid() AND h.session_key=$1 AND h.item_id=v.item AND h.locator=v.locator";
+#[cfg(all(test, feature = "test-support"))]
+mod plans;

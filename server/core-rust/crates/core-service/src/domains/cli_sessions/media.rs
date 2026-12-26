@@ -1,11 +1,15 @@
 use super::*;
+use crate::domains::attachments::oss::{ImageTickets, cli_records};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use core_domain::{
     domains::attachments::{MB, RAW, mime},
     legacy_digest::hash,
 };
 use regex::Regex;
-use ring::{aead, hmac};
+mod history;
+mod preview;
+pub(super) use history::private_links;
+pub(super) const OSS_MIME: &str = "application/vnd.nexbot.oss-download+json";
 use std::collections::HashSet;
 use zeroize::Zeroizing;
 
@@ -13,7 +17,7 @@ fn media_type(b: &[u8]) -> Result<&'static str> {
     let mime = mime(b);
     let limit = if mime.starts_with("video/") {
         25 * MB
-    } else if mime.starts_with("image/") {
+    } else if matches!(mime, "image/png" | "image/jpeg" | "image/webp") {
         5 * MB
     } else {
         return Err(CoreError::Invalid);
@@ -26,62 +30,106 @@ fn media_type(b: &[u8]) -> Result<&'static str> {
 fn oss_size(n: usize) -> usize {
     n + if n > 4096 { 56 } else { 28 }
 }
-fn open(data: &mut [u8], file_key: &str, size: usize) -> Result<Vec<u8>> {
-    if size > 25 * MB || data.len() != oss_size(size) {
+fn open(data: &[u8], file_key: &str, size: usize) -> Result<Vec<u8>> {
+    if size > 25 * MB {
         return Err(CoreError::Invalid);
     }
     let secret = Zeroizing::new(STANDARD.decode(file_key).map_err(|_| CoreError::Invalid)?);
-    let key = aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::AES_256_GCM, &secret).map_err(|_| CoreError::Invalid)?,
-    );
-    let mut result = Vec::with_capacity(size);
-    let mut record = |data: &mut [u8]| -> Result<()> {
-        let (nonce, ciphertext) = data.split_at_mut(12);
-        let nonce =
-            aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| CoreError::Invalid)?;
-        let b = key
-            .open_in_place(nonce, aead::Aad::empty(), ciphertext)
-            .map_err(|_| CoreError::Invalid)?;
-        result.extend_from_slice(b);
-        Ok(())
+    cli_records(data, &secret, size, false)
+}
+fn verify(key: &ImageTickets, id: &str, ticket: &str, now: i64) -> Result<()> {
+    key.valid(id, ticket, now)
+        .then_some(())
+        .ok_or(CoreError::Forbidden)
+}
+
+fn download(f: &Files, cipher: &WorkspaceCipher, row: &Image) -> Result<Option<Value>> {
+    let id = &row.id;
+    let Some(secret) = row.ciphertext.strip_prefix("oss-gcm-v1:") else {
+        return Ok(None);
     };
-    if size > 4096 {
-        let (a, b) = data.split_at_mut(4124);
-        record(a)?;
-        record(b)?
-    } else {
-        record(data)?
+    let object = f.resources.object(id)?;
+    if row.object.as_deref() != Some(&object) || !(1..=25 * MB as i64).contains(&row.size) {
+        return Err(CoreError::Invalid);
     }
-    Ok(result)
-}
-fn signed(key: &hmac::Key, id: &str, at: i64) -> String {
-    let sig = hmac::sign(key, format!("nexagent-image:{id}:{at}").as_bytes());
-    let hex: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    format!("{at}.{hex}")
-}
-fn verify(key: &hmac::Key, id: &str, ticket: &str, now: i64) -> Result<()> {
-    let (at, s) = ticket.split_once('.').ok_or(CoreError::Forbidden)?;
-    if at.len() != 13
-        || at.parse::<i64>().map_err(|_| CoreError::Forbidden)? <= now
-        || s.len() != 64
-        || !s
+    let Some(url) = f.resources.signed_get(&object)? else {
+        return Ok(None);
+    };
+    let etag = row.digest.as_deref().ok_or(CoreError::Invalid)?;
+    let key = cipher.decrypt(secret)?;
+    let tag = etag
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or(CoreError::Invalid)?;
+    if !(1..=128).contains(&tag.len())
+        || !tag
             .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || STANDARD
+            .decode(key.as_str())
+            .map_err(|_| CoreError::Invalid)?
+            .len()
+            != 32
     {
+        return Err(CoreError::Invalid);
+    }
+
+    Ok(Some(
+        json!({"url":url,"size":row.size,"fileKey":key.as_str(),"etag":etag}),
+    ))
+}
+
+async fn offloaded(
+    f: &Files,
+    c: &WorkspaceCipher,
+    row: &Image,
+    n: usize,
+    call: &Call,
+) -> Result<Vec<u8>> {
+    let object = f.resources.object(&row.id)?;
+    if row.object.as_deref() != Some(&object) {
         return Err(CoreError::Forbidden);
     }
-    let decoded = (0..64)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| CoreError::Forbidden))
-        .collect::<Result<Vec<_>>>()?;
-    hmac::verify(
-        key,
-        format!("nexagent-image:{id}:{at}").as_bytes(),
-        &decoded,
-    )
-    .map_err(|_| CoreError::Forbidden)
+    let digest = row.digest.as_deref().ok_or(CoreError::Invalid)?;
+    let b = if let Some(key) = row.ciphertext.strip_prefix("oss-gcm-v1:") {
+        let (data, etag) = f
+            .resources
+            .get(&object, oss_size(n), Some(digest), call)
+            .await?;
+        if etag != digest {
+            return Err(CoreError::Conflict);
+        }
+        open(&data, &c.decrypt(key)?, n)?
+    } else {
+        let size = (n.div_ceil(3) * 4 + 28).div_ceil(3) * 4;
+        let (data, _) = f.resources.get(&object, size, None, call).await?;
+        let ciphertext = std::str::from_utf8(&data).map_err(|_| CoreError::Invalid)?;
+        if ciphertext.len() != size || hash(ciphertext) != digest {
+            return Err(CoreError::Conflict);
+        }
+        STANDARD
+            .decode(c.decrypt(ciphertext)?.as_bytes())
+            .map_err(|_| CoreError::Invalid)?
+    };
+    Ok(b)
 }
 impl Hub {
+    pub(super) async fn device_download(
+        &self,
+        ctx: &WorkspaceContext,
+        id: &str,
+        ticket: &str,
+    ) -> Result<Option<Value>> {
+        let f = self.files()?;
+        if ctx.wid() != self.0.job.wid() || Uuid::parse_str(id).is_err() {
+            return Err(CoreError::Forbidden);
+        }
+        verify(&f.signing, id, ticket, now_ms())?;
+        let row = self.0.store.read(ctx).await?.cli_image(id).await?;
+        let grant = download(f, &self.0.cipher, &row)?;
+        verify(&f.signing, id, ticket, now_ms())?;
+        Ok(grant)
+    }
     pub(super) async fn upload_image(
         &self,
         ctx: &WorkspaceContext,
@@ -115,6 +163,7 @@ impl Hub {
         ctx: &WorkspaceContext,
         id: &str,
         ticket: Option<&str>,
+        mut preview: bool,
         call: &Call,
     ) -> Result<(String, Vec<u8>)> {
         if ctx.wid() != self.0.job.wid() || Uuid::parse_str(id).is_err() {
@@ -126,12 +175,21 @@ impl Hub {
             verify(&f.signing, id, t, now_ms())?
         } else {
             self.owner(ctx, call).await?;
-            if let Some((key, item, locator, bound)) =
-                self.0.store.read(ctx).await?.cli_history_image(id).await?
-            {
+            let lock = f.image_lock(id)?;
+            let _guard = tokio::select! {
+                g=lock.lock()=>g,
+                _=call.cancel.cancelled()=>return Err(CoreError::Busy),
+                _=tokio::time::sleep_until(call.deadline)=>return Err(CoreError::Timeout)
+            };
+            let history = self.0.store.read(ctx).await?.cli_history_image(id).await?;
+            if let Some((key, item, locator, bound)) = history {
+                preview = false;
                 if let Some(target) = bound {
                     file_id = target
                 } else {
+                    if !history::valid(&locator) {
+                        return Err(CoreError::Invalid);
+                    }
                     let (d, r) = split(&key)?;
                     let v = self
                         .op(
@@ -147,6 +205,7 @@ impl Hub {
                         .decode(string(&v, "data")?)
                         .map_err(|_| CoreError::Invalid)?;
                     let mime = media_type(&b)?;
+                    self.owner(ctx, call).await?;
                     let mut tx = self.write(ctx, call).await?;
                     let image = Image {
                         id: Uuid::new_v4().to_string(),
@@ -173,32 +232,15 @@ impl Hub {
             .filter(|n| *n <= 25 * MB)
             .ok_or(CoreError::Invalid)?;
         let data = if row.ciphertext.is_empty() || row.ciphertext.starts_with("oss-gcm-v1:") {
-            let object = f.resources.object(&file_id)?;
-            if row.object.as_deref() != Some(&object) {
-                return Err(CoreError::Forbidden);
+            let b = offloaded(f, c, &row, n, call).await?;
+            let live = self.0.store.read(ctx).await?.cli_image(&file_id).await?;
+            if live.object != row.object
+                || live.digest != row.digest
+                || live.size != row.size
+                || live.mime != row.mime
+            {
+                return Err(CoreError::Conflict);
             }
-            let digest = row.digest.ok_or(CoreError::Invalid)?;
-            let b = if let Some(key) = row.ciphertext.strip_prefix("oss-gcm-v1:") {
-                let (mut data, etag) = f
-                    .resources
-                    .get(&object, oss_size(n), Some(&digest), call)
-                    .await?;
-                if etag != digest {
-                    return Err(CoreError::Conflict);
-                }
-                open(&mut data, &c.decrypt(key)?, n)?
-            } else {
-                let size = (n.div_ceil(3) * 4 + 28).div_ceil(3) * 4;
-                let (data, _) = f.resources.get(&object, size, None, call).await?;
-                let ciphertext = std::str::from_utf8(&data).map_err(|_| CoreError::Invalid)?;
-                if hash(ciphertext) != digest {
-                    return Err(CoreError::Conflict);
-                }
-                STANDARD
-                    .decode(c.decrypt(ciphertext)?.as_bytes())
-                    .map_err(|_| CoreError::Invalid)?
-            };
-            self.0.store.read(ctx).await?.cli_image(&file_id).await?;
             b
         } else {
             STANDARD
@@ -207,6 +249,9 @@ impl Hub {
         };
         if data.len() != n || media_type(&data)? != row.mime {
             return Err(CoreError::Invalid);
+        }
+        if preview && ticket.is_none() && row.mime.starts_with("image/") {
+            return Ok(("image/webp".into(), preview::compress(data, call).await?));
         }
         Ok((row.mime, data))
     }
@@ -295,9 +340,9 @@ impl Hub {
         if b["objectUrl"] != url {
             return Err(CoreError::Invalid);
         }
-        let (mut bytes, etag) = resources.get(&object, oss_size(size), None, call).await?;
+        let (bytes, etag) = resources.get(&object, oss_size(size), None, call).await?;
         let secret = string(&g, "fileKey")?;
-        let data = open(&mut bytes, secret, size)?;
+        let data = open(&bytes, secret, size)?;
         let image = g["kind"] == "images";
         let mut tx = self.write(ctx, call).await?;
         tx.cli_claim_upload(&object, expires, image).await?;
@@ -354,7 +399,6 @@ impl Hub {
         let mut replace = HashMap::new();
         for id in ids {
             let origin = tx.cli_publish_image(id, d).await?;
-            let expires = now_ms() + 3600000;
             let f = self.files()?;
             if origin != f.resources.origin(d)? {
                 return Err(CoreError::Forbidden);
@@ -364,7 +408,7 @@ impl Hub {
                 format!(
                     "{}/api/cli-agents/images/{id}?ticket={}",
                     origin.trim_end_matches('/'),
-                    signed(&f.signing, id, expires)
+                    f.signing.issue(id, now_ms())
                 ),
             );
         }
@@ -411,8 +455,8 @@ mod tests {
     use super::*;
     #[test]
     fn expires_and_binds_id() {
-        let k = hmac::Key::new(hmac::HMAC_SHA256, &[17; 32]);
-        let t = signed(&k, "a", 1700000000000);
+        let k = ImageTickets::new(&[17; 32]).unwrap();
+        let t = k.issue("a", 1700000000000 - 3600000);
         assert!(verify(&k, "a", &t, 1699999999999).is_ok());
         assert!(verify(&k, "a", &t, 1700000000000).is_err());
         assert!(verify(&k, "b", &t, 1699999999999).is_err());
@@ -420,3 +464,5 @@ mod tests {
         assert_eq!(oss_size(4097), 4153)
     }
 }
+#[cfg(test)]
+mod objects;

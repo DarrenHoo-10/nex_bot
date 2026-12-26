@@ -1,5 +1,7 @@
+mod timing;
 use regex::Regex;
 use std::sync::OnceLock;
+pub use timing::*;
 
 /// Only a known transient failure may generate a new continue command.
 /// A transport timeout of the previous command is never a turn event.
