@@ -749,11 +749,21 @@ async fn loopback_call_and_read_only_preview() {
         // write. The receiver cannot make space by draining reserved permits.
         let conn = g.connection(&s.device).unwrap();
         let all_slots = conn.cli_data.try_reserve_many(256).unwrap();
+        let controls = conn.send.try_reserve_many(256).unwrap();
+        assert_eq!(conn.send.capacity(), 0);
         assert_eq!(conn.cli_data.capacity(), 0);
         Gateway::cancel_task(&cancel_app, &cancel_ctx, &cancel_fence, "task")
             .await
             .unwrap();
-        assert_eq!(json_frame(&mut node).await["type"], "cancel");
+        let stop_frame = json_frame(&mut node).await;
+        assert_eq!(stop_frame["type"], "cancel");
+        // Explicit stop can be repeated while no matching result has arrived.
+        Gateway::cancel_task(&cancel_app, &cancel_ctx, &cancel_fence, "task")
+            .await
+            .unwrap();
+        assert_eq!(json_frame(&mut node).await, stop_frame);
+        assert_eq!(conn.send.capacity(), 0);
+        drop(controls);
         conn.ping.notify_one();
         assert!(matches!(receive(&mut node).await, Wire::Ping(_)));
         let round = Uuid::new_v4();
@@ -788,6 +798,7 @@ async fn loopback_call_and_read_only_preview() {
                 .unwrap()
                 .is_empty()
         );
+        let controls = conn.send.try_reserve_many(256).unwrap();
         let (mut viewer, _) = tokio_tungstenite::connect_async(format!(
             "ws://{addr}/api/computer/stream?taskId=task"
         ))
@@ -799,6 +810,8 @@ async fn loopback_call_and_read_only_preview() {
         assert!(step.get("pointer").is_none());
         let control = json_frame(&mut node).await;
         assert_eq!(control["allowedCallIds"], json!(["op"]));
+        assert_eq!(conn.send.capacity(), 0);
+        drop(controls);
         let data = json!({"type":"computer.frame","streamId":control["streamId"],"callId":"op","seq":5,"capturedAt":120,"window":{"pid":1,"windowId":2},"width":1,"height":1,"jpeg":"/9j/wAAHCAABAAE="});
         node.send(Wire::text(data.to_string())).await.unwrap();
         assert_eq!(json_frame(&mut viewer).await["status"], "live");
@@ -1292,6 +1305,78 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
 }
 
 #[tokio::test]
+async fn imported_unissued_or_cancelled_calls_only_record_late_receipts() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        for (status, machine) in [("queued", "1"), ("cancelled", "2")] {
+            let (fixture, link) = pending_call(&store, &ctx, &f, &machine.repeat(64), status).await;
+            db.seed(
+                &store,
+                &ctx,
+                &f,
+                &format!(
+                    "DELETE FROM app.device_dispatch WHERE id='{status}';
+                UPDATE app.device_calls SET status='{status}' WHERE id='{status}'"
+                ),
+            )
+            .await;
+            let proof = ReceiptProof {
+                id: status,
+                device: &link.device,
+                digest: &hash("{}"),
+                wire_hash: &hash("{}"),
+                failed: false,
+            };
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            assert!(matches!(
+                tx.accept_device_result(
+                    &link,
+                    &ReceiptProof {
+                        digest: "wrong",
+                        ..proof
+                    },
+                    json!({}),
+                    &fixture
+                )
+                .await,
+                Err(CoreError::Forbidden)
+            ));
+            for _ in 0..2 {
+                assert_eq!(
+                    tx.accept_device_result(&link, &proof, json!({}), &fixture)
+                        .await
+                        .unwrap(),
+                    ReceiptStatus::Duplicate
+                );
+            }
+            assert_eq!(fixture.count.load(Ordering::SeqCst), 0);
+            assert!(
+                tx.pending_device_reviews(&owner())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            tx.commit().await.unwrap();
+            let row: (String, bool, i64) = sqlx::query_as(
+                "SELECT status,received_at IS NULL AND result_hash IS NULL AND result_json IS NULL,
+                (SELECT count(*) FROM app.device_late_receipts WHERE call_id=$1 AND wire_hash=$2)
+                FROM app.device_calls WHERE id=$1",
+            )
+            .bind(status)
+            .bind(proof.wire_hash)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(row, (status.into(), true, 1));
+        }
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
 async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
     async fn run(db: Database) {
         let store = db.store().await;
@@ -1440,6 +1525,70 @@ async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
     isolated(run).await
 }
 
+async fn post_revoke(app: &AppState, body: Value) -> Value {
+    use tower::ServiceExt;
+    let request = axum::http::Request::post("/api/devices/revoke")
+        .header("content-type", "application/json")
+        .header("host", "fixture.test")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = http::router(&[ROUTES], app.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn self_revoke_matches_legacy_types_and_interrupts_in_flight_calls() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (_, link) = pending_call(&store, &ctx, &f, &"1".repeat(64), "logout").await;
+        let app = device_app(&store, &ctx, &link.device);
+        for value in [Value::Null, json!(false), json!("true"), json!(1)] {
+            assert!(!is_self_revoke(&json!({"selfRevoke":value})));
+            for key in ["expectedCredentialId", "deviceToken"] {
+                let body = json!({"id":link.device, (key):value, "selfRevoke":false});
+                assert!(is_self_revoke(&body));
+                assert_eq!(
+                    post_revoke(&app, body).await["reason"],
+                    "credential_mismatch"
+                );
+            }
+        }
+        assert_eq!(
+            post_revoke(&app, json!({"id":link.device,"selfRevoke":true})).await["reason"],
+            "proof_required"
+        );
+        let body = json!({"id":link.device, "expectedCredentialId":link.credential});
+        assert_eq!(post_revoke(&app, body.clone()).await["revoked"], true);
+        assert_eq!(post_revoke(&app, body).await["reason"], "already_revoked");
+        let status:(String, bool)=sqlx::query_as("SELECT c.status,r.decision IS NULL AND r.evidence_hash IS NULL
+            FROM app.device_calls c JOIN app.device_receipt_reviews r ON r.wid=c.wid AND r.call_id=c.id WHERE c.id='logout'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(status, ("unknown".into(), true));
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .device_effect(&link.device, "logout")
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+    }
+    isolated(run).await
+}
+
 #[tokio::test]
 async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
     async fn run(db: Database) {
@@ -1482,16 +1631,19 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
         assert!(
             matches!(attempt(&other,true,"c").await,Err(CoreError::Legacy{message,..}) if message.contains("重连原设备") && message.contains("设备页移除"))
         );
-        let g = app.service::<Gateway>().unwrap();
-        let r = Request {
-            app: &app,
-            ctx: &ctx,
-            fence: &f,
-            call: &call(),
-            g: &g,
-        };
+        let logout =
+            json!({"id":link.device,"selfRevoke":true,"expectedCredentialId":link.credential});
+        assert_eq!(post_revoke(&app, logout).await["revoked"], true);
+        let open:(String,String,bool,i64)=sqlx::query_as("SELECT d.status,c.status,r.decision IS NULL AND r.evidence_hash IS NULL AND r.reviewer_hash IS NULL,
+            (SELECT count(*) FROM app.device_resource_leases WHERE resource='screen')
+            FROM app.device_calls c JOIN app.device_receipt_reviews r ON r.wid=c.wid AND r.call_id=c.id
+            JOIN app.devices d ON d.wid=c.wid AND d.id=c.device_id WHERE c.id='removed'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(open, ("revoked".into(), "unknown".into(), true, 1));
+        assert!(
+            matches!(attempt(&other,true,"c").await,Err(CoreError::Legacy{message,..}) if message.contains("重连原设备"))
+        );
         assert_eq!(
-            r.revoke(&link.device, &Value::Null).await.unwrap()["revoked"],
+            post_revoke(&app, json!({"id":link.device})).await["revoked"],
             true
         );
         let review:(String,bool,i64)=sqlx::query_as("SELECT decision,evidence_hash IS NOT NULL AND reviewer_hash IS NOT NULL,(SELECT count(*) FROM app.device_resource_leases) FROM app.device_receipt_reviews WHERE call_id='removed'").fetch_one(&db.admin).await.unwrap();
@@ -1511,12 +1663,15 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
     isolated(run).await
 }
 
-fn connection(link: Link) -> (Arc<Connection>, mpsc::Receiver<Message>) {
+fn connection(link: Link) -> (Arc<Connection>, mpsc::Receiver<Outbound>) {
     let (send, rx) = mpsc::channel(1);
     (
         Arc::new(Connection {
             link,
             send,
+            call_order: Default::default(),
+            preview: watch::channel(None).0,
+            cancel: mpsc::channel(1).0,
             cli_data: mpsc::channel(256).0,
             cli_done: watch::channel(None).0,
             ping: Default::default(),
@@ -1720,7 +1875,9 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
         );
         let (_, offline) = pending_call(&store, &ctx, &f, &"c".repeat(64), "offline").await;
         let (_, other) = pending_call(&store, &ctx, &f, &"b".repeat(64), "other").await;
-        let (second, mut rx) = connection(other);
+        let (mut second, _control) = connection(other);
+        let (cancel, mut rx) = mpsc::channel(1);
+        Arc::get_mut(&mut second).unwrap().cancel = cancel;
         gateway
             .links
             .lock()
@@ -1752,6 +1909,116 @@ async fn full_socket_cleans_pending_and_does_not_block_other_cancellations() {
                 .iter()
                 .any(|review| review.call == "offline" && review.device == offline.device)
         );
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect() {
+    async fn run(db: Database) {
+        use core_store::{ReadTx, domains::devices::operation_key};
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let pair = tx
+            .pair_device(&owner(), "test", None, "linux", None, &[])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let app = device_app(&store, &ctx, &pair.device_id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(http::serve(
+            listener,
+            http::router(&[ROUTES], app.clone()),
+            stop.clone(),
+        ));
+        let connect = async || {
+            let mut request = format!("ws://{addr}/dcp/v1/connect")
+                .into_client_request()
+                .unwrap();
+            request.headers_mut().insert(
+                "authorization",
+                format!("Bearer {}", pair.token).parse().unwrap(),
+            );
+            let (mut node, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            node.send(Wire::text(hello().to_string())).await.unwrap();
+            assert_eq!(json_frame(&mut node).await["type"], "bound");
+            node
+        };
+        let mut node = connect().await;
+        let work = {
+            let (app, ctx, f, id) = (app.clone(), ctx.clone(), f.clone(), pair.device_id.clone());
+            tokio::spawn(
+                async move { Gateway::execute(&app, &ctx, &f, "stalled", &id, &call()).await },
+            )
+        };
+        let cmd = json_frame(&mut node).await;
+        assert_eq!(cmd["type"], "call");
+        let g = app.service::<Gateway>().unwrap();
+        let c = g.connection(&pair.device_id).unwrap();
+        // Reserved permits cannot be drained by the real socket writer.
+        let slots = c.cancel.try_reserve_many(c.cancel.max_capacity()).unwrap();
+        let key = operation_key("device.cancel", "stalled", &pair.device_id).unwrap();
+        let check = async {
+            assert!(work.await.unwrap().is_err());
+            // The writer lock is free while the sender waits for capacity.
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            assert_eq!(
+                tx.effect_state(&key).await.unwrap(),
+                Some(EffectState::Sending)
+            );
+            assert!(!c.stop.is_cancelled());
+            tx.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(Gateway::cancel_task(&app, &ctx, &f, "task"), check);
+        result.unwrap();
+        assert!(c.stop.is_cancelled());
+        assert!(matches!(receive(&mut node).await, Wire::Close(_)));
+        drop(slots);
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            read.effect_state(&key).await.unwrap(),
+            Some(EffectState::Unknown)
+        );
+        assert_eq!(
+            read.device_effect(&pair.device_id, "stalled")
+                .await
+                .unwrap(),
+            Some(EffectState::Unknown)
+        );
+        drop(read);
+        // No app.tasks row in this fixture. Reconnect must use the durable
+        // cancellation, even after the task has moved to review.
+        let mut reconnected = connect().await;
+        let cancel = json!({"type":"cancel","callId":"stalled","argumentHash":cmd["argumentHash"]});
+        assert_eq!(json_frame(&mut reconnected).await, cancel);
+        assert_eq!(json_frame(&mut reconnected).await["type"], "reconcile");
+        Gateway::cancel_task(&app, &ctx, &f, "task").await.unwrap();
+        assert_eq!(json_frame(&mut reconnected).await, cancel);
+        let result = json!({"type":"result","callId":"stalled","argumentHash":cmd["argumentHash"],"resultHash":hash("{}"),"result":{}});
+        reconnected
+            .send(Wire::text(result.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(json_frame(&mut reconnected).await["type"], "ack");
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&key)
+                .await
+                .unwrap(),
+            Some(EffectState::Sent)
+        );
+        drop(reconnected);
+        stop.cancel();
+        server.await.unwrap().unwrap();
     }
     isolated(run).await
 }
@@ -1796,12 +2063,9 @@ async fn interrupted_cancel_delivery_retires_only_the_orphan_intent() {
             tx.effect_state(&fresh).await.unwrap(),
             Some(EffectState::Ready)
         );
-        assert!(
-            tx.cancel_device_task("task", &fixture)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let retry = tx.cancel_device_task("task", &fixture).await.unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].3.as_str(), key.as_str());
         tx.commit().await.unwrap();
         let mut read = store.read(&ctx).await.unwrap();
         assert_eq!(

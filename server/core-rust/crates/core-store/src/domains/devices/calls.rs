@@ -370,14 +370,41 @@ impl PgWrite {
         let rows=sqlx::query_as::<_,(String,String,String,Option<String>)>("SELECT c.id,p.argument_hash,coalesce(t.status,'unknown'),p.operation FROM app.device_calls c JOIN app.device_dispatch p USING(wid,id)
  LEFT JOIN app.tasks t ON t.wid=c.wid AND t.id=p.task_id WHERE c.wid=$1 AND c.device_id=$2 AND p.device_id=c.device_id AND c.status='unknown' ORDER BY c.created_at,c.id")
  .bind(w).bind(&link.device).fetch_all(self.connection()).await.map_err(db_error)?;
+        // The task may already be in review or retired. A committed stop
+        // still applies to this exact unresolved call. Look up the outbox
+        // primary keys together, even if the original socket is gone.
+        let keys = rows
+            .iter()
+            .map(|(id, ..)| {
+                operation_key("device.cancel", id, &link.device).map(|key| key.as_str().to_owned())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let cancelled = sqlx::query_scalar::<_, String>(
+            "SELECT effect_key FROM app.outbox
+             WHERE wid=$1 AND kind='device.cancel' AND effect_key=ANY($2)",
+        )
+        .bind(w)
+        .bind(&keys)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
         Ok(rows
             .into_iter()
-            .map(|(id, argument_hash, task_status, operation)| Outstanding {
-                id,
-                argument_hash,
-                task_status,
-                operation,
-            })
+            .zip(keys)
+            .map(
+                |((id, argument_hash, task_status, operation), key)| Outstanding {
+                    id,
+                    argument_hash,
+                    task_status: if task_status != "cancelled" && cancelled.contains(&key) {
+                        "cancelling".into()
+                    } else {
+                        task_status
+                    },
+                    operation,
+                },
+            )
             .collect())
     }
     pub async fn accept_device_result(
@@ -403,10 +430,14 @@ impl PgWrite {
                 Err(CoreError::Forbidden)
             };
         };
-        if row.try_get::<String, _>("status").map_err(db_error)? == "cancelled" {
-            let digest = sqlx::query_scalar::<_, String>(
+        let status: String = row.try_get("status").map_err(db_error)?;
+        let origin: Option<Uuid> = row.try_get("cut_id").map_err(db_error)?;
+        if matches!(status.as_str(), "queued" | "cancelled") {
+            // A pre-import call can lack both a dispatch and a review. Verify
+            // its original arguments before acknowledging any late evidence.
+            let stored = sqlx::query_scalar::<_, String>(
                 "SELECT argument_hash FROM app.device_receipt_reviews
-             WHERE wid=$1 AND call_id=$2 AND device_id=$3 AND resolved_at IS NOT NULL",
+                WHERE wid=$1 AND call_id=$2 AND device_id=$3",
             )
             .bind(f.wid())
             .bind(proof.id)
@@ -414,25 +445,55 @@ impl PgWrite {
             .fetch_optional(self.connection())
             .await
             .map_err(db_error)?;
-            if let Some(digest) = digest {
-                if digest != proof.digest {
-                    return Err(CoreError::Forbidden);
-                }
-                sqlx::query(
-                    "INSERT INTO app.device_late_receipts(wid,call_id,wire_hash,received_at)
-                 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+            let mut digest = row
+                .try_get::<Option<String>, _>("argument_hash")
+                .map_err(db_error)?;
+            if stored.is_none() && digest.is_none() {
+                digest = sqlx::query_scalar(
+                    "SELECT argument_hash FROM app.tool_calls
+                    WHERE wid=$1 AND id=$2 AND target_kind='device' AND target_id=$3",
                 )
                 .bind(f.wid())
                 .bind(proof.id)
-                .bind(proof.wire_hash)
-                .bind(now_ms())
-                .execute(self.connection())
+                .bind(proof.device)
+                .fetch_optional(self.connection())
                 .await
                 .map_err(db_error)?;
-                return Ok(ReceiptStatus::Duplicate);
             }
+            if stored.as_deref().is_some_and(|v| v != proof.digest)
+                || digest.as_deref().is_some_and(|v| v != proof.digest)
+            {
+                return Err(CoreError::Forbidden);
+            }
+            if stored.is_none() {
+                if digest.is_none() && !runtime.retired(self, proof).await? {
+                    let op = runtime.prepare(self, proof.id).await?;
+                    if op.id != proof.id || op.device != link.device || op.digest != proof.digest {
+                        return Err(CoreError::Forbidden);
+                    }
+                }
+                // The late-receipt FK requires a parent. Store provenance
+                // only, without fabricating an owner decision. Only unknown
+                // calls are listed for review.
+                sqlx::query("INSERT INTO app.device_receipt_reviews(wid,call_id,device_id,argument_hash,source_cut,source_epoch,recorded_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7)")
+                    .bind(f.wid()).bind(proof.id).bind(proof.device).bind(proof.digest)
+                    .bind(origin.unwrap_or_default()).bind(row.try_get::<Option<i64>,_>("cut_epoch").map_err(db_error)?.unwrap_or_default())
+                    .bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            }
+            sqlx::query(
+                "INSERT INTO app.device_late_receipts(wid,call_id,wire_hash,received_at)
+                 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+            )
+            .bind(f.wid())
+            .bind(proof.id)
+            .bind(proof.wire_hash)
+            .bind(now_ms())
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            return Ok(ReceiptStatus::Duplicate);
         }
-        let origin: Option<Uuid> = row.try_get("cut_id").map_err(db_error)?;
         if origin.is_some() {
             if row
                 .try_get::<String, _>("argument_hash")
@@ -480,15 +541,16 @@ impl PgWrite {
             }
             return Ok(ReceiptStatus::Duplicate);
         }
+        if !matches!(status.as_str(), "unknown" | "running" | "delivered") {
+            return Err(CoreError::Forbidden);
+        }
         if origin.is_some() {
             let generation: i64 = row.try_get("owner_epoch").map_err(db_error)?;
             let connection: Uuid = row.try_get("connection").map_err(db_error)?;
-            let status: String = row.try_get("status").map_err(db_error)?;
             // Only an interrupted operation may cross credentials, boots or
             // cuts. The current device, argument and wire hashes were checked.
             if status != "unknown"
-                && (!matches!(status.as_str(), "running" | "delivered")
-                    || connection != link.socket
+                && (connection != link.socket
                     || generation != f.epoch() as i64
                     || origin != Some(f.cut_id())
                     || row.try_get::<i64, _>("cut_epoch").map_err(db_error)?
@@ -589,12 +651,59 @@ impl PgWrite {
                 .await
                 .map_err(db_error)?;
             let key = operation_key("device.cancel", &id, &device)?;
-            if self.effect_state(&key).await?.is_none() {
-                self.device_intent("device.cancel", &id, &device).await?;
-                out.push((device, id, digest, key))
+            match self.effect_state(&key).await? {
+                None => {
+                    self.device_intent("device.cancel", &id, &device).await?;
+                }
+                Some(EffectState::Sent) => continue,
+                // A stop is idempotent. Reuse the intent, never replay the call.
+                Some(_) => {}
             }
+            out.push((device, id, digest, key));
         }
         Ok(out)
+    }
+    /// Recheck after the intent commit. A receipt or owner removal may
+    /// have closed this call before the caller found its live connection.
+    pub async fn begin_device_cancel(
+        &mut self,
+        link: &Link,
+        id: &str,
+        digest: &str,
+    ) -> Result<bool> {
+        self.lock_workflow().await?;
+        self.guard_connection(link).await?;
+        let w = self.context().wid();
+        let active=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.device_calls c
+            JOIN app.device_dispatch p USING(wid,id)
+            WHERE c.wid=$1 AND c.id=$2 AND c.device_id=$3 AND p.device_id=c.device_id AND p.argument_hash=$4
+             AND c.received_at IS NULL AND c.status IN ('unknown','running','delivered'))")
+             .bind(w).bind(id).bind(&link.device).bind(digest).fetch_one(self.connection()).await.map_err(db_error)?;
+        let key = operation_key("device.cancel", id, &link.device)?;
+        if !active {
+            self.drop_unsent_cancel(&key).await?;
+            return Ok(false);
+        }
+        match self.effect_state(&key).await? {
+            Some(EffectState::Ready) => {
+                let attempt = self.device_claim(&key).await?;
+                self.sending(&attempt).await?;
+            }
+            // The original attempt remains the only one settled by a receipt.
+            // Offline stops can also have a retired, never-claimed queue row.
+            Some(
+                EffectState::Sending
+                | EffectState::Unknown
+                | EffectState::Cancelled
+                | EffectState::Failed,
+            ) => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+    pub async fn interrupt_device_cancel(&mut self, device: &str, id: &str) -> Result<()> {
+        self.lock_workflow().await?;
+        self.device_outcome("device.cancel", device, id, None).await
     }
     pub async fn sweep_devices(
         &mut self,

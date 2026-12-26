@@ -67,7 +67,7 @@ impl Feed {
             self.resync = Instant::now();
             frame["resync"] = json!(true)
         }
-        let _ = c.frame(frame);
+        c.preview.send_replace(Some(message(frame)));
     }
 }
 struct SessionViewers {
