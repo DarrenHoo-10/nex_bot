@@ -174,3 +174,31 @@ async fn concurrent_withdrawals_use_successive_committed_epochs() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn no_event_hit_still_interrupts_only_the_affected_maintenance() {
+    isolated(|db|async move {
+        let (store,c,f)=setup(&db).await;
+        let mut tx=store.write(&c,&f).await.unwrap();
+        let main=tx.open_conversation("b","main").await.unwrap();
+        let other=tx.open_conversation("b","other").await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&store,&c,&f,&format!("INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id)
+            VALUES(app.current_wid(),'nohit','personal','b','fixture',1,'user','message','withdraw','legacy:1',10,'{main}');
+            INSERT INTO app.maintenance_runs(wid,id,conversation_id,bot_id,runtime_session_id,model_id,reason,status,estimate,started_at)
+              SELECT wid,id,conversation_id,bot_id,id,'mock','digest','active',0,10 FROM app.runtime_sessions WHERE conversation_id IN ('{main}','{other}');
+            INSERT INTO app.run_lease(wid,conversation_id,run_id,generation,runtime_id,owner_epoch,checkpoint_id,through,deadline_ms,created_ms)
+              SELECT wid,conversation_id,id,1,id,1,'root',0,200,1 FROM app.maintenance_runs")).await;
+        let mut tx=store.write(&c,&f).await.unwrap();
+        tx.revoke_chat("b",&["nohit".into()],true,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let ok:bool=sqlx::query_scalar("SELECT
+             EXISTS(SELECT FROM app.maintenance_runs WHERE conversation_id=$1 AND status='interrupted')
+             AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=$1)
+             AND EXISTS(SELECT FROM app.maintenance_runs WHERE conversation_id=$2 AND status='active')
+             AND EXISTS(SELECT FROM app.run_lease WHERE conversation_id=$2)
+             AND NOT EXISTS(SELECT FROM app.session_event WHERE kind='redaction')")
+            .bind(main).bind(other).fetch_one(&db.admin).await.unwrap();
+        assert!(ok);
+    }).await;
+}
