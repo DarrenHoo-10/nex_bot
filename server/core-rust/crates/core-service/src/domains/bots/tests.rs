@@ -139,6 +139,7 @@ struct Partners {
     deletes: AtomicUsize,
     probes: AtomicUsize,
     confirmed: std::sync::atomic::AtomicBool,
+    present: std::sync::atomic::AtomicBool,
     journal: std::sync::Mutex<Vec<(Cut, Retirement)>>,
     fail_append: std::sync::atomic::AtomicBool,
     stages: AtomicUsize,
@@ -268,6 +269,8 @@ impl Objects for Partners {
             self.probes.fetch_add(1, Ordering::Relaxed);
             if self.confirmed.load(Ordering::Relaxed) {
                 Ok(Deleted::Confirmed)
+            } else if self.present.load(Ordering::Relaxed) {
+                Ok(Deleted::Present)
             } else {
                 Err(CoreError::Timeout)
             }
@@ -1444,5 +1447,53 @@ async fn owner_wakes_failed_and_backed_off_deletes_even_after_many_reference_fai
         let counts:(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE state='sent'),count(*) FILTER(WHERE state='failed') FROM app.outbox WHERE kind='bots.object.delete'")
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(counts,(2,1));
+    }).await;
+}
+
+#[tokio::test]
+async fn present_requires_a_fresh_probe_grace_period_and_continuous_reservation() {
+    isolated(|db|async move{
+        let (state,ctx,fence,partners)=state(&db).await;
+        let store=state.store().unwrap();
+        let app=crate::http::router(&[ROUTES],state.clone());
+        let avatar=upload(&app).await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.attach_avatar_object(&avatar,"unknown").await.unwrap();
+        tx.drop_avatar(&avatar,None).await.unwrap();
+        tx.commit().await.unwrap();
+        let tick=||jobs::Run{state:state.clone(),context:ctx.clone(),fence:fence.clone(),phase:jobs::Phase::Tick,stop:Default::default()};
+        sweep(tick()).await.unwrap();
+        partners.present.store(true,Ordering::Relaxed);
+        sweep(tick()).await.unwrap();
+        assert_eq!(partners.deletes.load(Ordering::Relaxed),1);
+        let held:bool=sqlx::query_scalar("SELECT check_at=retry_after AND retry_after>clock_timestamp()+interval '90 seconds' FROM app.bot_object_cleanup")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(held);
+        db.seed(store,&ctx,&fence,"UPDATE app.bot_object_cleanup SET retry_after=now(),check_at=now()").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let (probe,elapsed)=tx.claim_bot_probe().await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.present_bot_object(partners.as_ref(),&probe,elapsed).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert_eq!(tx.guard_bot_object_reference("unknown").await,Err(CoreError::Conflict));
+        tx.finish_bot_object(&probe,Deleted::Confirmed).await.unwrap();
+        tx.commit().await.unwrap();
+        sweep(tick()).await.unwrap();
+        assert_eq!(partners.deletes.load(Ordering::Relaxed),2);
+        let path="/api/bots/lifecycle/recheck";
+        let response=get_url(&app,path).await;
+        let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+        let list:Value=serde_json::from_slice(&bytes).unwrap();
+        let close=json!({"action":"close_unknown","attemptId":list["unknown"][0]["attemptId"]});
+        assert_eq!(post_json(&app,"member",path,close.clone()).await.0,403);
+        for _ in 0..2 {assert_eq!(post_json(&app,"owner",path,close.clone()).await.0,200);}
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert_eq!(tx.guard_bot_object_reference("unknown").await,Err(CoreError::Conflict));
+        tx.guard_bot_object_reference("other").await.unwrap();
+        let audit:(i64,i64,i64)=sqlx::query_as("SELECT count(*),(SELECT count(*) FROM app.bot_object_cleanup),(SELECT count(*) FROM app.bot_object_reservations) FROM app.bot_object_closures")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(audit,(2,0,0));
     }).await;
 }

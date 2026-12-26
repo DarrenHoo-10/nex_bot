@@ -96,7 +96,7 @@ pub const ROUTES: &[Route] = &[
         post(|s, c, f, method, i| command(s, c, f, method, i, Action::Execute))
     }),
     Route::new("/api/bots/lifecycle/recheck", Timeout::Normal, || {
-        post(recheck)
+        get(unknown_objects).post(recheck)
     }),
 ];
 fn user(ctx: &WorkspaceContext) -> Result<&str> {
@@ -169,7 +169,15 @@ async fn operation(
         .await?;
     Ok(ok(json!(op)))
 }
-// A user may ask for another bounded set of read-only storage checks.
+async fn unknown_objects(
+    State(state): State<AppState>,
+    method: Method,
+    Required(ctx): Required<WorkspaceContext>,
+) -> std::result::Result<Response, ApiError> {
+    let mut tx = authorized_read(&state, &ctx, &method, Action::Status, None).await?;
+    Ok(ok(json!({"unknown":tx.unknown_bot_objects().await?})))
+}
+// Recheck unknown attempts or wake known unsent deletions.
 // Omitting requestId scopes the check to independent avatar cleanups.
 async fn recheck(
     State(state): State<AppState>,
@@ -185,10 +193,21 @@ async fn recheck(
         .transpose()?;
     let bots = state.service::<Bots>()?;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
+    tx.lock_workflow().await?;
     bots.links
         .authorize(&mut tx, Action::Status, None)
         .await?
         .check(Action::Status, "POST", None)?;
+    if let Some(action) = input.value.get("action") {
+        if action != "close_unknown" || id.is_some() {
+            return Err(CoreError::Invalid.into());
+        }
+        let attempt = Uuid::parse_str(text(&input.value["attemptId"], 36)?)
+            .map_err(|_| CoreError::Invalid)?;
+        tx.close_bot_object(attempt).await?;
+        tx.commit().await?;
+        return Ok(ok(json!({"status":"closed_unknown"})));
+    }
     let scheduled = tx.recheck_bot_objects(id).await?;
     tx.commit().await?;
     Ok(ok(json!({"scheduled":scheduled})))
@@ -328,7 +347,7 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
     let mut tx = write().await?;
     let probe = tx.claim_bot_probe().await?;
     tx.commit().await?;
-    if let Some(probe) = probe {
+    if let Some((probe, elapsed)) = probe {
         let a = &probe.attempt;
         if let Ok(Ok(result)) = tokio::time::timeout(
             Duration::from_secs(5),
@@ -339,7 +358,12 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             && result != Deleted::Unknown
         {
             let mut tx = write().await?;
-            tx.finish_bot_object(&probe, result).await?;
+            if result == Deleted::Present {
+                tx.present_bot_object(bots.links.as_ref(), &probe, elapsed)
+                    .await?;
+            } else {
+                tx.finish_bot_object(&probe, result).await?;
+            }
             tx.commit().await?;
         }
         more = true;
@@ -349,6 +373,7 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             return Ok(None);
         }
         let mut tx = write().await?;
+        let started = Instant::now();
         let Some(attempt) = tx.claim_bot_object().await? else {
             break;
         };
@@ -376,6 +401,12 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
                     undo.commit().await?;
                 }
                 return Err(error);
+            }
+            if started.elapsed() >= Duration::from_secs(30) {
+                let mut undo = write().await?;
+                undo.finish_bot_object(&claim, Deleted::NotExecuted).await?;
+                undo.commit().await?;
+                continue;
             }
             let result = tokio::time::timeout(
                 Duration::from_secs(30),

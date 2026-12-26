@@ -201,9 +201,21 @@ CREATE TABLE app.bot_object_cleanup(
     operation_id text, effect_key text NOT NULL, PRIMARY KEY(wid,token),
     checks integer NOT NULL DEFAULT 0 CHECK(checks BETWEEN 0 AND 8),
     check_at timestamptz DEFAULT '-infinity',
+    retry_after timestamptz NOT NULL DEFAULT clock_timestamp()+interval '2 minutes',
     UNIQUE(wid,object_key), UNIQUE(wid,effect_key), FOREIGN KEY(wid,operation_id) REFERENCES app.bot_lifecycle_operations(wid,id)
 );
 SELECT control.protect('app.bot_object_cleanup'),control.guard('app.bot_object_cleanup');
+-- An owner close is not evidence of a successful deletion. Preserve the
+-- original unknown attempt and permanently retire only its immutable key.
+CREATE TABLE app.bot_object_closures(
+    wid uuid REFERENCES control.workspace, attempt_id uuid, object_key text NOT NULL,
+    effect_key text NOT NULL, reason text NOT NULL CHECK(reason IN ('owner_closed','still_present')),
+    actor text NOT NULL, closed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(wid,attempt_id), FOREIGN KEY(wid,effect_key) REFERENCES app.outbox(wid,effect_key)
+);
+CREATE UNIQUE INDEX bot_retired_object ON app.bot_object_closures(wid,object_key) WHERE reason='owner_closed';
+SELECT control.protect('app.bot_object_closures'),control.guard('app.bot_object_closures');
+CREATE TRIGGER preserve_bot_object_close BEFORE UPDATE OR DELETE ON app.bot_object_closures FOR EACH ROW EXECUTE FUNCTION app.immutable();
 CREATE INDEX bot_cleanup_check ON app.bot_object_cleanup(wid,check_at,token) WHERE check_at IS NOT NULL;
 CREATE INDEX bot_cleanup_operation ON app.bot_object_cleanup(wid,operation_id);
 CREATE INDEX bot_reservation_token ON app.bot_object_reservations(wid,token);

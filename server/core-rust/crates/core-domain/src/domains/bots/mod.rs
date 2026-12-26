@@ -328,6 +328,8 @@ pub trait Links<W>: AttachmentStatus<W> {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Deleted {
+    /// A successful read-only HEAD found this immutable key.
+    Present,
     Confirmed,
     NotExecuted,
     Unknown,
@@ -341,7 +343,7 @@ pub trait Objects: Send + Sync {
     ) -> Pending<'a, Deleted>;
     /// Read-only. Confirmed requires a matching receipt or verified absence of
     /// this immutable key. NotExecuted needs positive evidence for this attempt.
-    /// A still-visible key, an offline store or a timeout alone are inconclusive.
+    /// Return Present only for verified existence. Offline and timeout are Unknown.
     fn check_delete<'a>(
         &'a self,
         key: &'a str,
