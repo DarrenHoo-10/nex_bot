@@ -161,7 +161,7 @@ describe("policy, risk and approval scope", () => {
   }
 
   it("lists the tools in the catalog and the default policy, directly callable in owner chat", () => {
-    const names = ["cli.list", "cli.status", "cli.read", "cli.start", "cli.send", "cli.interrupt"];
+    const names = ["cli.list", "cli.status", "cli.read", "cli.start", "cli.send", "cli.interrupt", "device.wake"];
     for (const name of names) {
       expect(toolCatalog.some((entry) => entry.action === name && entry.brief)).toBe(true);
       expect(ownerMayCall(name, {})).toBe(true);
@@ -676,5 +676,38 @@ describe("the main chat", () => {
     expect(startOps).toHaveLength(2);
     expect(startOps[0]?.args).toMatchObject({ engine: "agy", cwd: "/work/repo", permissions: "full" });
     expect(startOps[1]?.args).toMatchObject({ engine: "claude", cwd: "/work/repo", permissions: "full" });
+  }, 60_000);
+
+  it("reports sleeping status in cli.list and auto-wakes a sleeping device before cli.start(team=true)", async () => {
+    const f = await ready([], {}, { engines: ["claude", "codex"], features: ["permissions", "team"] });
+    const exec = cliToolExecutor(f.app.cliHub, f.app.store, f.app.botLinks, undefined, undefined, undefined, f.app.cliTeams);
+    const savedCap = f.app.cliHub.deviceCapability(f.deviceId)!;
+    f.app.cliHub.deviceOffline(f.deviceId);
+
+    let wakeCalls = 0;
+    f.app.cliHub.wakeableDevicesProvider = () => new Set([f.deviceId]);
+    f.app.cliHub.wakeInfoProvider = (id) => (id === f.deviceId ? { wakeable: true, wakeState: "idle" } : undefined);
+    f.app.cliHub.onWakeDevice = async (id) => {
+      wakeCalls += 1;
+      if (id !== f.deviceId) return { ok: false, online: false };
+      f.app.cliHub.deviceOnline(f.deviceId, savedCap);
+      return { ok: true, online: true };
+    };
+
+    const listed = await exec(
+      { id: "call-list-sleeping", bot_id: f.bot, tool_name: "cli.list", task_id: null, conversation_id: null },
+      {},
+    ) as { devices: Array<Record<string, unknown>> };
+    expect(wakeCalls).toBe(0);
+    expect(listed.devices).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: f.deviceId, online: false, status: "sleeping", wakeable: true }),
+    ]));
+
+    const started = await exec(
+      { id: "call-team-wake", bot_id: f.bot, tool_name: "cli.start", task_id: null, conversation_id: null },
+      { deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", team: true },
+    );
+    expect(wakeCalls).toBe(1);
+    expect(started).toMatchObject({ started: true, deviceId: f.deviceId, engine: "claude" });
   }, 60_000);
 });

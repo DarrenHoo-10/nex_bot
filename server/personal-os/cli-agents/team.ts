@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { BOT_TEAM_LEAD_ROLE, type BotTeamRole } from "../../../shared/bot-collaboration.ts";
 import {
   CLI_ERROR_TEXT,
+  CLI_LIMITS,
   CLI_OUTDATED_TEXT,
   CLI_PERMISSION_MODES,
   MAX_SEND_TEXT,
@@ -2122,6 +2123,9 @@ export class CliAgentTeamScheduler {
       switch (command) {
         case "devices":
           return this.withNativePullHint(isNative, callerKey, command, this.cmdDevices(deviceId));
+        case "wake":
+          if (workerIdentity) return { ok: false, error: "仅主会话可以使用 `nex wake`" };
+          return this.withNativePullHint(isNative, callerKey, command, await this.cmdWake(deviceId, args));
         case "guide":
           return this.withNativePullHint(isNative, callerKey, command, this.cmdGuide(callerKey, Boolean(workerIdentity), isNative, callerSession));
         case "agents":
@@ -2327,10 +2331,11 @@ export class CliAgentTeamScheduler {
       "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
       "",
       "## 基本命令（主会话）",
-      "- `nex devices` — 查看同账号下在线电脑的设备 ID、平台与可用协作工具",
+      "- `nex devices` — 查看同账号下在线及休眠（可唤醒）电脑的设备 ID、平台、状态与可用协作工具（只读，不触发唤醒）",
+      "- `nex wake <设备ID或唯一名称>` — 唤醒处于休眠状态的云电脑（如 Grok Bot 云电脑）并等待上线就绪（已在线时直接返回，不重复消耗额度）",
       "- `nex agents [--device <设备ID或唯一名称>]` — 查看本机或目标设备可派活的 Agent、可用账号与各引擎当前可用模型 ID",
       "- `nex models [agent] [--account <账号名>] [--device <设备ID或唯一名称>]` — 查看指定（或全部）Agent 的完整可用模型 ID、显示名与推理强度",
-      "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--device <设备ID或唯一名称>] [--in here|worktree|<工人>] [--cwd <目标绝对目录>] [--after <工人,...>] [--account <账号名>] [--model <模型ID>] [--effort <强度>]`（跨仓库或已有工作树可传 `--cwd`，不可与 `--in <工人>` 同时使用；跨设备先用 `nex devices` 确认在线设备再传 `--device` 与目标电脑上的 `--cwd`，`~/` 路径需加引号；`--in <工人>` 自动跟随该工人的设备与目录）",
+      "- `nex start <agent> --title <标题> --file <任务文件> [--role <角色>] [--device <设备ID或唯一名称>] [--in here|worktree|<工人>] [--cwd <目标绝对目录>] [--after <工人,...>] [--account <账号名>] [--model <模型ID>] [--effort <强度>]`（跨仓库或已有工作树可传 `--cwd`，不可与 `--in <工人>` 同时使用；跨设备先用 `nex devices` 确认设备再传 `--device` 与目标电脑上的 `--cwd`，`~/` 路径需加引号；目标处于休眠状态时会按需自动唤醒；`--in <工人>` 自动跟随该工人的设备与目录）",
       "- `nex status` — 查看所有工人状态、最近汇报摘要和未读消息数",
       "- `nex inbox` — 读取新消息并标记已读",
       `- \`nex send <工人> [--steer|--queue] --file <正文文件>\` — 给工人补充说明、派回修复或请审查员复审；由主会话决定方式：默认 \`--queue\` 写入该工人的有界队列（最多 ${this.maxPendingPerRecipient} 条）等对方本轮结束后按序投递，\`--steer\` 直接引导运行中的工人（不支持或无法实时引导时直接报错，不自动改排队）`,
@@ -2349,7 +2354,7 @@ export class CliAgentTeamScheduler {
       triggerRule,
       `- 用户提出协作后由你安排分工，不用每一步都问用户。同时最多占用 ${maxWorkers} 个工人名额。已汇报的工人默认保留，可用 \`nex send <工人>\` 复用。无需跟进时可用 \`nex stop <工人>\` 释放名额，再用 \`nex start\` 派新工人。`,
       "- **严禁绕过协作模式**：不要在终端/PowerShell 直接执行 `claude`/`codex`/`agy` CLI 来做评审或协作；跨仓库或已有工作树请传 `--cwd <本机绝对目录>`。",
-      "- **跨设备派发**：先用 `nex devices` 查看同账号在线设备，再用 `nex agents --device <设备>` / `nex models --device <设备>` 确认目标设备的工具与模型，最后用 `nex start <agent> --device <设备> --cwd \"<目标目录>\"` 派发（`--in here|worktree` 均可用，`--in <工人>` 跟随该工人的设备与目录）。跨设备工人看不到主会话本机文件，任务说明要写全所需背景与上下文，不要假设目标电脑上有本机未提交文件。",
+      "- **跨设备派发**：先用 `nex devices` 查看同账号在线/休眠设备（休眠云电脑可先 `nex wake <设备>` 唤醒再查 `nex agents --device <设备>` / `nex models --device <设备>`，也可直接 `nex start <agent> --device <设备> --cwd \"<目标目录>\"` 按需唤醒并派发；`--in here|worktree` 均可用，`--in <工人>` 跟随该工人的设备与目录）。跨设备工人看不到主会话本机文件，任务说明要写全所需背景与上下文，不要假设目标电脑上有本机未提交文件。",
       "- 所有协作工人均以最高权限（full）启动，无需传 `--permissions`；审查角色（review、审查、评审、验收、复核）通过任务规则软约束为只读，仅阅读与分析代码，不得修改代码。",
       "- `--account` 只能用 `nex agents` 列出的账号；其中带 API 标记的按量计费，用户没指定时用默认账号。",
       "- 指定 `--model` 时，必须先运行 `nex agents` 或 `nex models <agent>` 并选用返回列表中的精确模型 ID，不要自行猜测简称。",
@@ -2611,20 +2616,83 @@ export class CliAgentTeamScheduler {
 
   private cmdDevices(sourceId: string): TeamCallResult {
     const settings = this.settings();
-    const online = deviceTargets(this.hub, sourceId, settings.enabledEngines).filter((d) => d.online);
-    const devices = online.map(({ id, name, platform, current, needsUpgrade, engines }) => ({
+    const visible = deviceTargets(this.hub, sourceId, settings.enabledEngines)
+      .filter((d) => d.status === "online" || d.status === "sleeping");
+    const devices = visible.map(({ id, name, platform, current, online, status, wakeable, wakeState, needsUpgrade, engines }) => ({
       id,
       name,
       platform,
       current,
+      online,
+      status,
+      ...(wakeable ? { wakeable: true } : {}),
+      ...(wakeState && !online ? { wakeState } : {}),
       engines,
       ...(needsUpgrade ? { needsUpgrade: true } : {}),
     }));
     const text = devices.map((d) => {
-      const status = d.needsUpgrade ? "需升级" : (d.engines.join("、") || "无可用工具");
-      return `${JSON.stringify(d.name)} (${d.id}) · ${d.platform}${d.current ? " · 本机" : ""} · ${status}`;
+      if (d.status === "sleeping") {
+        const cached = d.engines.length ? `上次可用：${d.engines.join("、")}` : "唤醒后核对可用工具";
+        const stateLabel = d.wakeState === "waking" ? "唤醒中" : "休眠（可唤醒）";
+        return `${JSON.stringify(d.name)} (${d.id}) · ${d.platform} · ${stateLabel} · ${cached} · 用 \`nex wake\` 或 \`nex start --device\` 按需唤醒`;
+      }
+      const statusText = d.needsUpgrade ? "需升级" : (d.engines.join("、") || "无可用工具");
+      return `${JSON.stringify(d.name)} (${d.id}) · ${d.platform}${d.current ? " · 本机" : ""} · 在线 · ${statusText}`;
     }).join("\n");
     return { ok: true, text, data: { devices } };
+  }
+
+  private async cmdWake(sourceDeviceId: string, args: Record<string, unknown>): Promise<TeamCallResult> {
+    const selector = asStr(args.device, CLI_LIMITS.deviceName).trim();
+    if (!selector) {
+      return { ok: false, error: "用法: nex wake <设备名或ID>（先用 `nex devices` 查看休眠设备）" };
+    }
+    const settings = this.settings();
+    const devices = deviceTargets(this.hub, sourceDeviceId, settings.enabledEngines);
+    const target = selectDevice(devices, selector, { allowSleeping: true });
+    if (target.online) {
+      const tools = target.engines.length ? target.engines.join("、") : "无可用工具";
+      return {
+        ok: true,
+        text: `设备 ${JSON.stringify(target.name)} (${target.id}) 已在线，无需唤醒。可用工具：${tools}`,
+        data: {
+          deviceId: target.id,
+          name: target.name,
+          platform: target.platform,
+          status: "online",
+          online: true,
+          alreadyOnline: true,
+          engines: target.engines,
+        },
+      };
+    }
+    if (!target.wakeable) {
+      return { ok: false, error: `设备 ${JSON.stringify(target.name)} 离线且不支持远程唤醒` };
+    }
+    const woken = await this.hub.wakeDevice(target.id, 60_000);
+    if (!woken.ok || !woken.online) {
+      return { ok: false, error: `唤醒 ${JSON.stringify(target.name)} 失败：${woken.detail || "设备尚未上线，请稍后重试"}` };
+    }
+    const refreshed = deviceTargets(this.hub, sourceDeviceId, this.settings().enabledEngines)
+      .find((d) => d.id === target.id);
+    if (!refreshed?.online) {
+      return { ok: false, error: `唤醒 ${JSON.stringify(target.name)} 后尚未就绪，请稍后重试` };
+    }
+    const tools = refreshed.needsUpgrade ? "需升级" : (refreshed.engines.join("、") || "无可用工具");
+    return {
+      ok: true,
+      text: `设备 ${JSON.stringify(refreshed.name)} (${refreshed.id}) 已唤醒上线 · 可用工具：${tools}`,
+      data: {
+        deviceId: refreshed.id,
+        name: refreshed.name,
+        platform: refreshed.platform,
+        status: "online",
+        online: true,
+        woke: true,
+        ...(refreshed.needsUpgrade ? { needsUpgrade: true } : {}),
+        engines: refreshed.engines,
+      },
+    };
   }
 
   private async cmdStart(
@@ -2669,8 +2737,9 @@ export class CliAgentTeamScheduler {
     if (effort && !isCliEffort(engine, effort)) return { ok: false, error: `${ENGINE_DISPLAY[engine]} 不支持推理强度：${effort}` };
 
     // Unified target resolution used both before async preflight and for post-async revalidation.
-    const resolveStartTarget = (
+    const lookupStartTarget = (
       currentSettings: CliTeamSettings,
+      allowSleeping: boolean,
     ): { ok: true; target: DeviceTarget; isRemote: boolean } | { ok: false; error: string } => {
       if (currentSettings.dispatchMode === "off") return { ok: false, error: "协作派活已在设置中关闭" };
       if (!currentSettings.enabledEngines.includes(engine)) {
@@ -2698,18 +2767,27 @@ export class CliAgentTeamScheduler {
           return { ok: false, error: "目标设备已变更，请重新确认" };
         }
         // Internal persisted `device_id` MUST resolve strictly by ID (never fall back to device name).
-        target = selectDeviceById(devices, refDeviceId);
+        target = selectDeviceById(devices, refDeviceId, { allowSleeping });
         if (!retry && args.device !== undefined) {
-          const explicit = selectDevice(devices, args.device);
+          const explicit = selectDevice(devices, args.device, { allowSleeping });
           if (explicit.id !== target.id) {
             return { ok: false, error: `--device 指定的设备与工人 ${inTarget} 所在设备不一致` };
           }
         }
       } else if (retry) {
-        target = selectDeviceById(devices, retry.targetDeviceId);
+        target = selectDeviceById(devices, retry.targetDeviceId, { allowSleeping });
       } else {
-        target = selectDevice(devices, args.device);
+        target = selectDevice(devices, args.device, { allowSleeping });
       }
+      return { ok: true, target, isRemote: !target.current };
+    };
+
+    const resolveStartTarget = (
+      currentSettings: CliTeamSettings,
+    ): { ok: true; target: DeviceTarget; isRemote: boolean } | { ok: false; error: string } => {
+      const found = lookupStartTarget(currentSettings, false);
+      if (!found.ok) return found;
+      const { target, isRemote } = found;
       const checked = validateTargetEngine(
         target,
         this.hub.deviceCapability(target.id),
@@ -2723,10 +2801,79 @@ export class CliAgentTeamScheduler {
           currentSettings.enabledEngines, ENGINE_DISPLAY[review.engine]);
         if (!reviewer.ok) return { ok: false, error: `审查者不可用：${reviewer.error}` };
       }
-      return { ok: true, target, isRemote: !target.current };
+      return { ok: true, target, isRemote };
     };
 
-    const initialResolved = resolveStartTarget(settings);
+    // The insert trigger links to the running dispatch at insertion time. Async lookups
+    // may outlive this dispatch, or even the current rework round.
+    const runningDispatch = () => this.store.get(
+      "SELECT id,rework_count,team_runs_json IS NOT NULL AS explicit_links FROM bot_cli_dispatches WHERE session_key=? AND status='running'", leadKey,
+    );
+    const origin = runningDispatch();
+    const priorRunId = retry ? retry.runId : this.activeRunRow(leadKey)?.id;
+    if (args.dispatchId !== undefined && args.dispatchId !== origin?.id) {
+      return { ok: false, error: "派活已变更，请确认当前任务" };
+    }
+    const sourceLinkGen = this.hub.linkGen(sourceDeviceId);
+    const sourceManagedGen = this.hub.sessionLiveGen(sourceDeviceId, leadRef);
+    const sourceActiveGen = this.hub.activeSessionGen(sourceDeviceId, leadRef);
+    if (this.deletingLeads.has(leadKey)) return { ok: false, error: "主会话正在删除" };
+    if (!retry) {
+      const initialLeadSession = this.hub.session(leadKey);
+      if (!initialLeadSession || !initialLeadSession.online || initialLeadSession.state === "stopped" || initialLeadSession.archived) {
+        return { ok: false, error: "当前主会话未在线或已停止，无法派活" };
+      }
+    }
+
+    // Wake a sleeping cloud computer on demand before validating live capabilities or opening any worker row.
+    // Validate remote cwd syntax first so an invalid path never wastes wake quota.
+    const preTarget = lookupStartTarget(settings, true);
+    if (!preTarget.ok) return preTarget;
+    if (!inWorkerMode && preTarget.isRemote) {
+      remoteCwd(preTarget.target.platform, args.cwd);
+    }
+    if (preTarget.target.status === "sleeping") {
+      const woken = await this.hub.wakeDevice(preTarget.target.id, 60_000);
+      if (!woken.ok || !woken.online) {
+        return { ok: false, error: `无法唤醒目标电脑 ${JSON.stringify(preTarget.target.name)}：${woken.detail || "设备尚未上线，请稍后重试"}` };
+      }
+      if (this.deletingLeads.has(leadKey)) return { ok: false, error: "主会话正在删除" };
+      const currentAfterWake = runningDispatch();
+      if (origin?.id !== currentAfterWake?.id || origin?.rework_count !== currentAfterWake?.rework_count) {
+        return { ok: false, error: "派活已变更，请确认当前任务" };
+      }
+      const runAfterWake = this.activeRunRow(leadKey);
+      if (retry && runAfterWake?.id !== retry.runId) {
+        throw new CliOpError("conflict", "当前协作已结束");
+      }
+      if ((priorRunId !== undefined && priorRunId !== runAfterWake?.id) || (args.runId !== undefined && args.runId !== runAfterWake?.id)) {
+        return { ok: false, error: "协作已变更，请确认当前任务" };
+      }
+      if (!retry) {
+        if (sourceLinkGen === undefined || this.hub.linkGen(sourceDeviceId) !== sourceLinkGen) {
+          throw new CliOpError("conflict", "设备或会话已变更，请重新确认目标");
+        }
+        if (isNative) {
+          if (sourceActiveGen === undefined || this.hub.activeSessionGen(sourceDeviceId, leadRef) !== sourceActiveGen) {
+            throw new CliOpError("conflict", "设备或会话已变更，请重新确认目标");
+          }
+          const nativeStillValid = this.validateNativeCaller(sourceDeviceId, leadRef);
+          if (!nativeStillValid.ok) {
+            throw new CliOpError("conflict", "设备或会话已变更，请重新确认目标");
+          }
+        } else {
+          const currentLead = this.hub.session(leadKey);
+          const sessionGenOk = sourceManagedGen !== undefined
+            ? this.hub.sessionLiveGen(sourceDeviceId, leadRef) === sourceManagedGen
+            : (sourceActiveGen !== undefined && this.hub.activeSessionGen(sourceDeviceId, leadRef) === sourceActiveGen);
+          if (!sessionGenOk || !currentLead || !currentLead.online || currentLead.state === "stopped" || currentLead.archived) {
+            throw new CliOpError("conflict", "设备或会话已变更，请重新确认目标");
+          }
+        }
+      }
+    }
+
+    const initialResolved = resolveStartTarget(this.settings());
     if (!initialResolved.ok) return initialResolved;
     const { target: initialTarget, isRemote } = initialResolved;
     const targetDeviceId = initialTarget.id;
@@ -2765,29 +2912,8 @@ export class CliAgentTeamScheduler {
     // Validate/resolve remote `~` and `--model` against the target device BEFORE creating any worker row,
     // so invalid remote paths or nicknamed/invalid model IDs never waste a failed launch attempt.
     let model = requestedModel;
-    // The insert trigger links to the running dispatch at insertion time. Async lookups
-    // may outlive this dispatch, or even the current rework round.
-    const runningDispatch = () => this.store.get(
-      "SELECT id,rework_count,team_runs_json IS NOT NULL AS explicit_links FROM bot_cli_dispatches WHERE session_key=? AND status='running'", leadKey,
-    );
-    const origin = runningDispatch();
-    const priorRunId = retry ? retry.runId : this.activeRunRow(leadKey)?.id;
-    if (args.dispatchId !== undefined && args.dispatchId !== origin?.id) {
-      return { ok: false, error: "派活已变更，请确认当前任务" };
-    }
-    const sourceLinkGen = this.hub.linkGen(sourceDeviceId);
     const targetLinkGen = this.hub.linkGen(targetDeviceId);
-    const sourceManagedGen = this.hub.sessionLiveGen(sourceDeviceId, leadRef);
-    const sourceActiveGen = this.hub.activeSessionGen(sourceDeviceId, leadRef);
-    if (this.deletingLeads.has(leadKey)) return { ok: false, error: "主会话正在删除" };
-    if (!retry) {
-      const initialLeadSession = this.hub.session(leadKey);
-      if (!initialLeadSession || !initialLeadSession.online || initialLeadSession.state === "stopped" || initialLeadSession.archived) {
-        return { ok: false, error: "当前主会话未在线或已停止，无法派活" };
-      }
-    }
-
-    let activeSettings = settings;
+    let activeSettings = this.settings();
     const revalidateAfterAsync = (): { ok: true; freshSettings: CliTeamSettings } | { ok: false; error: string } => {
       const freshSettings = this.settings();
       if (freshSettings.dispatchMode === "off") return { ok: false, error: "协作派活已在设置中关闭" };

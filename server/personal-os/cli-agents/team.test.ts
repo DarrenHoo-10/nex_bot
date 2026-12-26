@@ -6366,4 +6366,95 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect((await f2.call("cli-agents/answer", { id: "perm-lead-a", decision: "allow" })).status).toBe(200);
     expect(answerOps2.some((a) => a.id === "perm-lead-a" && a.decision === "allow")).toBe(true);
   });
+
+  it("exposes sleeping cloud computers in nex devices, supports explicit nex wake, and auto-wakes on nex start --device", async () => {
+    const f = await fixture();
+    const mac = await connectDevice(f, "Mac Air", CAP.features, "darwin");
+    const grok = await connectDevice(f, "Grok 云电脑", CAP.features, "linux", { engines: ["claude", "codex", "pi"] });
+    mac.sessions([
+      { engine: "claude", nativeId: "lead-wake", configDir: "/cfg", cwd: "/repo", title: "主会话", state: "idle", liveIn: "nexbot", terminal: "hc://lead-wake", lastActivityAt: Date.now() },
+    ]);
+    grok.sessions([]);
+    await until(() => f.app.cliHub.isSessionsSynced(mac.id) && f.app.cliHub.isSessionsSynced(grok.id), "both devices synced");
+
+    // Put Grok cloud computer to sleep; lastCaps preserves cached engines for read-only discovery.
+    await grok.disconnect();
+    await until(() => !f.app.cliHub.isDeviceOnline(grok.id), "grok sleeping");
+
+    let wakeCalls = 0;
+    f.app.cliHub.wakeableDevicesProvider = () => new Set([grok.id]);
+    f.app.cliHub.wakeInfoProvider = (deviceId) => (
+      deviceId === grok.id ? { wakeable: true, wakeState: "idle" } : undefined
+    );
+    f.app.cliHub.onWakeDevice = async (deviceId) => {
+      wakeCalls += 1;
+      if (deviceId !== grok.id) return { ok: false, online: false, detail: "不支持唤醒" };
+      await grok.reconnect();
+      grok.sessions([]);
+      await until(() => f.app.cliHub.isDeviceOnline(grok.id), "grok online after wake");
+      return { ok: true, online: true, detail: "已唤醒" };
+    };
+
+    const leadRef: CliSessionRef = "claude:lead-wake";
+
+    // 1. nex devices lists sleeping device with cached engines and never fires wake webhook.
+    const listed = await mac.teamCall(leadRef, "devices", {});
+    expect(listed.ok).toBe(true);
+    expect(wakeCalls).toBe(0);
+    expect(listed.data?.devices).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: mac.id, status: "online", online: true }),
+      expect.objectContaining({ id: grok.id, name: "Grok 云电脑", status: "sleeping", online: false, wakeable: true, engines: ["claude", "codex", "pi"] }),
+    ]));
+    expect(String(listed.text)).toContain("休眠（可唤醒）");
+
+    // 2. Read-only nex agents --device refuses sleeping device without burning wake quota.
+    const agentsWhileSleeping = await mac.teamCall(leadRef, "agents", { device: "Grok 云电脑" });
+    expect(agentsWhileSleeping.ok).toBe(false);
+    expect(String(agentsWhileSleeping.error)).toContain("正在休眠");
+    expect(String(agentsWhileSleeping.error)).toContain("nex wake");
+    expect(wakeCalls).toBe(0);
+
+    // 3. Explicit nex wake wakes the cloud computer once, and repeats idempotently without re-firing webhook.
+    const woke = await mac.teamCall(leadRef, "wake", { device: "Grok 云电脑" });
+    expect(woke.ok).toBe(true);
+    expect(woke.data).toMatchObject({ deviceId: grok.id, status: "online", online: true, woke: true });
+    expect(wakeCalls).toBe(1);
+
+    const wokeAgain = await mac.teamCall(leadRef, "wake", { device: "Grok 云电脑" });
+    expect(wokeAgain.ok).toBe(true);
+    expect(wokeAgain.data).toMatchObject({ deviceId: grok.id, status: "online", alreadyOnline: true });
+    expect(wakeCalls).toBe(1);
+
+    // 4. Put Grok back to sleep: bad --cwd must fail BEFORE waking; valid nex start --device auto-wakes & launches.
+    await grok.disconnect();
+    await until(() => !f.app.cliHub.isDeviceOnline(grok.id), "grok sleeping again");
+
+    const badCwd = await mac.teamCall(leadRef, "start", {
+      agent: "codex",
+      device: "Grok 云电脑",
+      cwd: "relative/not-abs",
+      title: "非法目录不应唤醒",
+      body: "测试目录前置校验",
+    });
+    expect(badCwd.ok).toBe(false);
+    expect(wakeCalls).toBe(1);
+
+    const started = await mac.teamCall(leadRef, "start", {
+      agent: "codex",
+      device: "Grok 云电脑",
+      cwd: "/workspace/repo",
+      title: "云电脑跑编译",
+      body: "执行 cargo test",
+    });
+    expect(started.ok).toBe(true);
+    expect(wakeCalls).toBe(2);
+    expect(grok.started).toHaveLength(1);
+    expect(grok.started[0]).toMatchObject({ engine: "codex", cwd: "/workspace/repo" });
+
+    // 5. Workers cannot invoke nex wake.
+    const workerRef = grok.started[0]!.ref as CliSessionRef;
+    const workerWake = await grok.teamCall(workerRef, "wake", { device: mac.id });
+    expect(workerWake.ok).toBe(false);
+    expect(String(workerWake.error)).toContain("仅主会话");
+  }, 60_000);
 });

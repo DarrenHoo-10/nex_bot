@@ -9,12 +9,18 @@ import { CliOpError, DISPATCH_PERMISSIONS, type CliAgentHub } from "./hub.ts";
 
 export { SUPPORTED_TEAM_ENGINES };
 
+export type DeviceTargetStatus = "online" | "sleeping" | "offline";
+
 export interface DeviceTarget {
   id: string;
   name: string;
   platform: string;
   current: boolean;
   online: boolean;
+  status: DeviceTargetStatus;
+  wakeable: boolean;
+  wakeState?: "idle" | "waking" | "failed";
+  wakeError?: string;
   needsUpgrade: boolean;
   engines: CliEngine[];
 }
@@ -24,26 +30,55 @@ export interface AccountDeviceRow {
   name: string;
   platform: string;
   capability?: CliAgentsCapability;
+  wakeable?: boolean;
+  wakeState?: "idle" | "waking" | "failed";
+  wakeError?: string;
+  cachedCapability?: CliAgentsCapability;
+}
+
+function supportedEnginesFromCap(capability: CliAgentsCapability | undefined, enabled: readonly CliEngine[]): { supported: boolean; engines: CliEngine[] } {
+  if (!capability) return { supported: false, engines: [] };
+  const features = capability.features ?? [];
+  const supported = features.includes("team") && features.includes("permissions");
+  if (!supported) return { supported: false, engines: [] };
+  const engines = capability.engines.filter((engine) => {
+    if (!(SUPPORTED_TEAM_ENGINES as readonly string[]).includes(engine)) return false;
+    if ((engine === "claude" || engine === "codex") && !capability.terminal.ready) return false;
+    if (!enabled.includes(engine)) return false;
+    return cliPermissionModes(engine, features).includes(DISPATCH_PERMISSIONS);
+  });
+  return { supported: true, engines };
 }
 
 export function mapDeviceTarget(
-  { id, name, platform, capability }: AccountDeviceRow,
+  { id, name, platform, capability, wakeable: rawWakeable, wakeState, wakeError, cachedCapability }: AccountDeviceRow,
   sourceId: string,
   enabled: readonly CliEngine[],
 ): DeviceTarget {
   const online = !!capability;
-  const features = capability?.features ?? [];
-  const supported = online && features.includes("team") && features.includes("permissions");
-  const needsUpgrade = online && !supported;
-  const engines = supported
-    ? capability!.engines.filter((engine) => {
-        if (!(SUPPORTED_TEAM_ENGINES as readonly string[]).includes(engine)) return false;
-        if ((engine === "claude" || engine === "codex") && !capability!.terminal.ready) return false;
-        if (!enabled.includes(engine)) return false;
-        return cliPermissionModes(engine, features).includes(DISPATCH_PERMISSIONS);
-      })
-    : [];
-  return { id, name, platform, current: id === sourceId, online, needsUpgrade, engines };
+  const wakeable = Boolean(rawWakeable);
+  const status: DeviceTargetStatus = online ? "online" : wakeable ? "sleeping" : "offline";
+  const live = supportedEnginesFromCap(capability, enabled);
+  const needsUpgrade = online && !live.supported;
+  // Sleeping devices may report last known engines for discovery display; launches always wake and revalidate live capability.
+  const engines = online
+    ? live.engines
+    : status === "sleeping"
+      ? supportedEnginesFromCap(cachedCapability, enabled).engines
+      : [];
+  return {
+    id,
+    name,
+    platform,
+    current: id === sourceId,
+    online,
+    status,
+    wakeable,
+    ...(wakeState ? { wakeState } : {}),
+    ...(wakeError ? { wakeError } : {}),
+    needsUpgrade,
+    engines,
+  };
 }
 
 export function deviceTargets(hub: CliAgentHub, sourceId: string, enabled: readonly CliEngine[]): DeviceTarget[] {
@@ -58,7 +93,23 @@ export function accountDeviceTargets(hub: CliAgentHub, currentDeviceId: string, 
   return hub.accountDesktopDevices().map((row) => mapDeviceTarget(row, currentDeviceId, enabled));
 }
 
-export function selectDevice(devices: readonly DeviceTarget[], selector: unknown): DeviceTarget {
+export interface SelectDeviceOptions {
+  /** Allow selecting a sleeping (wakeable) cloud computer without throwing `device_offline`. */
+  allowSleeping?: boolean;
+}
+
+function offlineReasonFor(device: DeviceTarget, selectorHint?: string): string {
+  if (device.status === "sleeping") {
+    const arg = selectorHint ? JSON.stringify(selectorHint) : JSON.stringify(device.name);
+    return `目标电脑 ${JSON.stringify(device.name)} 正在休眠，只读查询不自动唤醒以免消耗额度；可先运行 \`nex wake ${arg}\` 唤醒，或直接用 \`nex start ... --device ${arg}\` 按需唤醒并派发`;
+  }
+  if (device.wakeState === "failed") {
+    return `目标电脑 ${JSON.stringify(device.name)} 唤醒已失效，请重新绑定`;
+  }
+  return "目标电脑离线或未开启 NexAgent";
+}
+
+export function selectDevice(devices: readonly DeviceTarget[], selector: unknown, options: SelectDeviceOptions = {}): DeviceTarget {
   if (selector === undefined) {
     const current = devices.find((d) => d.current);
     if (!current || !current.online) throw new CliOpError("device_offline");
@@ -72,19 +123,24 @@ export function selectDevice(devices: readonly DeviceTarget[], selector: unknown
   const matches = byId ? [byId] : devices.filter((d) => d.name.trim().toLowerCase() === value.toLowerCase());
   if (!matches.length) throw new CliOpError("not_found", "找不到目标设备，请用 nex devices 查看本账号的电脑");
   if (matches.length !== 1) throw new CliOpError("conflict", "存在同名设备，请用 nex devices 查看并指定设备 ID");
-  if (!matches[0].online) throw new CliOpError("device_offline", "目标电脑离线或未开启 NexAgent");
-  return matches[0];
+  const chosen = matches[0];
+  if (!chosen.online && !(options.allowSleeping && chosen.status === "sleeping")) {
+    throw new CliOpError("device_offline", offlineReasonFor(chosen, value));
+  }
+  return chosen;
 }
 
 /** Strict ID-only lookup for internal persisted `device_id` references (e.g. `--in <worker>`, user retry).
  * Never falls back to name matching or to the local device. */
-export function selectDeviceById(devices: readonly DeviceTarget[], deviceId: string): DeviceTarget {
+export function selectDeviceById(devices: readonly DeviceTarget[], deviceId: string, options: SelectDeviceOptions = {}): DeviceTarget {
   if (typeof deviceId !== "string" || !deviceId.trim() || deviceId.length > 128 || /\p{Cc}/u.test(deviceId)) {
     throw new CliOpError("invalid", "无效的目标设备 ID");
   }
   const match = devices.find((d) => d.id === deviceId.trim());
   if (!match) throw new CliOpError("not_found", "找不到目标设备，请用 nex devices 查看本账号的电脑");
-  if (!match.online) throw new CliOpError("device_offline", "目标电脑离线或未开启 NexAgent");
+  if (!match.online && !(options.allowSleeping && match.status === "sleeping")) {
+    throw new CliOpError("device_offline", offlineReasonFor(match, match.id));
+  }
   return match;
 }
 

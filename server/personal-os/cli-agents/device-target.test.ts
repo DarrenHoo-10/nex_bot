@@ -35,11 +35,11 @@ describe("device-target", () => {
 
     const targets = deviceTargets(hub, "dev-win", ["claude", "agy"]);
     expect(targets).toEqual([
-      { id: "dev-win", name: "Win PC", platform: "windows", current: true, online: true, needsUpgrade: false, engines: ["claude", "agy"] },
-      { id: "dev-mac", name: "Mac Air", platform: "macos", current: false, online: true, needsUpgrade: false, engines: ["agy"] },
-      { id: "dev-old-team", name: "Old Team", platform: "linux", current: false, online: true, needsUpgrade: true, engines: [] },
-      { id: "dev-old-perm", name: "Old Perm", platform: "linux", current: false, online: true, needsUpgrade: true, engines: [] },
-      { id: "dev-off", name: "Offline Box", platform: "linux", current: false, online: false, needsUpgrade: false, engines: [] },
+      { id: "dev-win", name: "Win PC", platform: "windows", current: true, online: true, status: "online", wakeable: false, needsUpgrade: false, engines: ["claude", "agy"] },
+      { id: "dev-mac", name: "Mac Air", platform: "macos", current: false, online: true, status: "online", wakeable: false, needsUpgrade: false, engines: ["agy"] },
+      { id: "dev-old-team", name: "Old Team", platform: "linux", current: false, online: true, status: "online", wakeable: false, needsUpgrade: true, engines: [] },
+      { id: "dev-old-perm", name: "Old Perm", platform: "linux", current: false, online: true, status: "online", wakeable: false, needsUpgrade: true, engines: [] },
+      { id: "dev-off", name: "Offline Box", platform: "linux", current: false, online: false, status: "offline", wakeable: false, needsUpgrade: false, engines: [] },
     ]);
     // zcode is never included even if passed in enabledEngines
     const withZcode = deviceTargets(hub, "dev-win", ["claude", "codex", "agy", "zcode"]);
@@ -54,11 +54,13 @@ describe("device-target", () => {
 
   it("selects target devices strictly by ID or unique case-insensitive name", () => {
     const devices: DeviceTarget[] = [
-      { id: "d1", name: "Win PC", platform: "windows", current: true, online: true, needsUpgrade: false, engines: ["claude"] },
-      { id: "d2", name: "Mac Air", platform: "macos", current: false, online: true, needsUpgrade: false, engines: ["codex"] },
-      { id: "d3", name: "Build", platform: "linux", current: false, online: true, needsUpgrade: false, engines: ["codex"] },
-      { id: "d4", name: "build", platform: "linux", current: false, online: false, needsUpgrade: false, engines: [] },
-      { id: "d5", name: "Offline", platform: "macos", current: false, online: false, needsUpgrade: false, engines: [] },
+      { id: "d1", name: "Win PC", platform: "windows", current: true, online: true, status: "online", wakeable: false, needsUpgrade: false, engines: ["claude"] },
+      { id: "d2", name: "Mac Air", platform: "macos", current: false, online: true, status: "online", wakeable: false, needsUpgrade: false, engines: ["codex"] },
+      { id: "d3", name: "Build", platform: "linux", current: false, online: true, status: "online", wakeable: false, needsUpgrade: false, engines: ["codex"] },
+      { id: "d4", name: "build", platform: "linux", current: false, online: false, status: "offline", wakeable: false, needsUpgrade: false, engines: [] },
+      { id: "d5", name: "Offline", platform: "macos", current: false, online: false, status: "offline", wakeable: false, needsUpgrade: false, engines: [] },
+      { id: "d6", name: "Grok 云电脑", platform: "linux", current: false, online: false, status: "sleeping", wakeable: true, wakeState: "idle", needsUpgrade: false, engines: ["claude", "codex"] },
+      { id: "d7", name: "Broken Cloud", platform: "linux", current: false, online: false, status: "offline", wakeable: false, wakeState: "failed", needsUpgrade: false, engines: [] },
     ];
 
     expect(selectDevice(devices, undefined).id).toBe("d1");
@@ -68,24 +70,61 @@ describe("device-target", () => {
 
     expect(() => selectDevice(devices, "Build")).toThrow(/同名/);
     expect(() => selectDevice(devices, "d5")).toThrow(/离线/);
+    expect(() => selectDevice(devices, "d6")).toThrow(/正在休眠.*nex wake/);
+    expect(selectDevice(devices, "d6", { allowSleeping: true }).id).toBe("d6");
+    expect(selectDevice(devices, "Grok 云电脑", { allowSleeping: true }).status).toBe("sleeping");
+    expect(() => selectDevice(devices, "d7", { allowSleeping: true })).toThrow(/唤醒已失效/);
     expect(() => selectDevice(devices, "missing")).toThrow(/找不到/);
     expect(() => selectDevice(devices, "")).toThrow(/nex devices/);
     expect(() => selectDevice(devices, "bad\u0000name")).toThrow(/nex devices/);
   });
 
+  it("maps sleeping wakeable cloud computers with cached engines for read-only discovery", () => {
+    const hub = {
+      sessionOpenDevices: () => [
+        { id: "dev-mac", name: "Mac Air", platform: "macos", capability: fullCap() },
+        { id: "dev-grok", name: "Grok 云电脑", platform: "linux", wakeable: true, wakeState: "idle" as const, cachedCapability: fullCap({ engines: ["claude", "codex", "pi"] }) },
+        { id: "dev-broken", name: "Broken Grok", platform: "linux", wakeable: false, wakeState: "failed" as const, wakeError: "唤醒已失效，请重新绑定" },
+      ],
+      accountDesktopDevices: () => [],
+    } as unknown as CliAgentHub;
+    const targets = deviceTargets(hub, "dev-mac", ["claude", "codex", "pi"]);
+    expect(targets.find((d) => d.id === "dev-grok")).toEqual({
+      id: "dev-grok",
+      name: "Grok 云电脑",
+      platform: "linux",
+      current: false,
+      online: false,
+      status: "sleeping",
+      wakeable: true,
+      wakeState: "idle",
+      needsUpgrade: false,
+      engines: ["claude", "codex", "pi"],
+    });
+    expect(targets.find((d) => d.id === "dev-broken")).toMatchObject({
+      status: "offline",
+      wakeable: false,
+      wakeState: "failed",
+      engines: [],
+    });
+  });
+
   it("selects persisted device_id strictly by ID without falling back to device name", () => {
     const devices: DeviceTarget[] = [
-      { id: "d1", name: "Win PC", platform: "windows", current: true, online: true, needsUpgrade: false, engines: ["claude"] },
+      { id: "d1", name: "Win PC", platform: "windows", current: true, online: true, status: "online", wakeable: false, needsUpgrade: false, engines: ["claude"] },
       // Deliberately name another online device with the exact ID of a missing/offline device.
-      { id: "d2", name: "dev-missing", platform: "macos", current: false, online: true, needsUpgrade: false, engines: ["codex"] },
-      { id: "d3", name: "dev-offline", platform: "linux", current: false, online: true, needsUpgrade: false, engines: ["codex"] },
-      { id: "dev-offline", name: "Real Offline", platform: "linux", current: false, online: false, needsUpgrade: false, engines: [] },
+      { id: "d2", name: "dev-missing", platform: "macos", current: false, online: true, status: "online", wakeable: false, needsUpgrade: false, engines: ["codex"] },
+      { id: "d3", name: "dev-offline", platform: "linux", current: false, online: true, status: "online", wakeable: false, needsUpgrade: false, engines: ["codex"] },
+      { id: "dev-offline", name: "Real Offline", platform: "linux", current: false, online: false, status: "offline", wakeable: false, needsUpgrade: false, engines: [] },
+      { id: "dev-sleep", name: "Grok 云电脑", platform: "linux", current: false, online: false, status: "sleeping", wakeable: true, needsUpgrade: false, engines: ["claude"] },
     ];
 
     expect(selectDeviceById(devices, "d1").id).toBe("d1");
     expect(selectDeviceById(devices, "d2").id).toBe("d2");
     expect(() => selectDeviceById(devices, "dev-missing")).toThrow(/找不到/);
     expect(() => selectDeviceById(devices, "dev-offline")).toThrow(/离线/);
+    expect(() => selectDeviceById(devices, "dev-sleep")).toThrow(/正在休眠/);
+    expect(selectDeviceById(devices, "dev-sleep", { allowSleeping: true }).id).toBe("dev-sleep");
     expect(() => selectDeviceById(devices, "")).toThrow(/无效/);
     expect(() => selectDeviceById(devices, "bad\u0000id")).toThrow(/无效/);
   });
