@@ -185,7 +185,7 @@ impl PgWrite {
         } else {
             row!(
                 self,
-                "SELECT state,message_id,id FROM app.feishu_delivery_parts WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=0 FOR SHARE",
+                "SELECT state,message_id,id FROM app.feishu_delivery_parts WHERE wid=$1 AND source_key=$2 AND app_id=$3 AND chat_id=$4 AND part=0 FOR UPDATE",
                 w,
                 placeholder,
                 app,
@@ -199,6 +199,9 @@ impl PgWrite {
             }
             _ => None,
         };
+        if let Some(card_id) = &patch {
+            self.supersede_progress(app, &chat, card_id).await?;
+        }
         let mut body = self.vault_redact(vault, value(&row["content"])).await?;
         if system {
             body = format!("出错了：{body}")
@@ -365,5 +368,83 @@ impl PgWrite {
             }
         }
         Ok(queued)
+    }
+}
+
+impl PgWrite {
+    async fn supersede_progress(&mut self, app: &str, chat: &str, target: &str) -> Result<()> {
+        let w = self.context().wid();
+        exec!(
+            self,
+            "UPDATE app.feishu_delivery_parts SET state='cancelled',error='superseded' WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND target_id=$4 AND operation='patch' AND source_key LIKE 'progress:%' AND state='pending'",
+            w,
+            app,
+            chat,
+            target
+        );
+        Ok(())
+    }
+    /// Called on an owner task progress event. Serialize with queue_reply
+    /// on the placeholder, and never write a progress patch after the final.
+    pub async fn feishu_progress(
+        &mut self,
+        task: &str,
+        raw: &str,
+        vault: &VaultKey,
+    ) -> Result<bool> {
+        let w = self.context().wid();
+        if raw.trim().is_empty() {
+            return Ok(false);
+        }
+        let Some(m) = self.feishu_authorize_tool(task, false, false, None).await? else {
+            return Ok(false);
+        };
+        if m["chat_type"] != "p2p" {
+            return Ok(false);
+        }
+        let app = value(&m["app_id"]);
+        let chat = value(&m["chat_id"]);
+        let source = format!("placeholder:{app}:{chat}:{}", value(&m["message_id"]));
+        let Some(target): Option<String> = opt!(
+            self,
+            "SELECT message_id FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND source_key=$4 AND part=0 AND state='sent' AND message_id IS NOT NULL AND binding IS NOT DISTINCT FROM $5 FOR UPDATE",
+            w,
+            app,
+            chat,
+            source,
+            (!m["binding"].is_null()).then_some(&m["binding"])
+        ) else {
+            return Ok(false);
+        };
+        let masked = self.vault_redact(vault, raw.trim()).await?;
+        let short = clip(&masked, 3200);
+        let interim = if short.len() == masked.len() {
+            masked
+        } else {
+            format!("{}…", short.trim_end())
+        };
+        let content = card(&format!("{interim}\n\n*正在继续处理…*"), None);
+        if val!(self,"SELECT EXISTS(SELECT FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND target_id=$4 AND operation='patch'
+          AND (source_key NOT LIKE 'progress:%' OR (state IN ('pending','sending','unknown','needs_reconciliation') AND content=$5)))",w,app,chat,&target,&content){return Ok(false)}
+        self.supersede_progress(app, chat, &target).await?;
+        self.enqueue_feishu(&Intent {
+            source: &format!("progress:{}", id()),
+            app,
+            chat,
+            actor: value(&m["sender_open_id"]),
+            audience: "private",
+            conversation: value(&m["conversation_id"]),
+            root: m["root_id"].as_str(),
+            target: Some(&target),
+            inline: false,
+            part: 0,
+            job: None,
+            subscription: None,
+            kind: None,
+            scenario: "conversation",
+            msg_type: "interactive",
+            content,
+        })
+        .await
     }
 }

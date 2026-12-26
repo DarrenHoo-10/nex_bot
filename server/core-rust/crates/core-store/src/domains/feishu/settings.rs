@@ -31,7 +31,7 @@ impl<M: Send> PgTx<M> {
         let w = self.context().wid();
         let rows = list!(
             self,
-            "SELECT to_jsonb(s)||jsonb_build_object('has_image',i.sticker_id IS NOT NULL) FROM app.feishu_stickers s LEFT JOIN app.feishu_images i ON i.wid=s.wid AND i.sticker_id=s.id WHERE s.wid=$1 AND ($2::text IS NULL OR s.id=$2) ORDER BY use_count DESC,created_at DESC,id LIMIT 200",
+            "SELECT to_jsonb(s)||jsonb_build_object('has_image',i.sticker_id IS NOT NULL) FROM app.feishu_stickers s LEFT JOIN app.feishu_images i ON i.wid=s.wid AND i.sticker_id=s.id WHERE s.wid=$1 AND ($2::text IS NULL OR s.id=$2) ORDER BY use_count DESC,created_at DESC,id",
             w,
             only
         );
@@ -45,7 +45,7 @@ impl<M: Send> PgTx<M> {
         let w = self.context().wid();
         Ok(Value::Array(list!(
             self,
-            "SELECT to_jsonb(d)-ARRAY['wid','actor_open_id','binding'] FROM app.feishu_destinations d WHERE wid=$1 ORDER BY app_id,chat_id LIMIT 1000",
+            "SELECT to_jsonb(d)-ARRAY['wid','actor_open_id','binding','ingest_until','member_profiles','member_sync_at'] FROM app.feishu_destinations d WHERE wid=$1 ORDER BY app_id,chat_id",
             w
         )))
     }
@@ -53,7 +53,7 @@ impl<M: Send> PgTx<M> {
         let w = self.context().wid();
         Ok(Value::Array(list!(
             self,
-            "SELECT (to_jsonb(s)-'wid')||jsonb_build_object('kinds',kinds_json::jsonb,'scenarios',scenarios_json::jsonb) FROM app.feishu_subscriptions s WHERE wid=$1 ORDER BY updated_at DESC,id LIMIT 1000",
+            "SELECT (to_jsonb(s)-'wid')||jsonb_build_object('kinds',kinds_json::jsonb,'scenarios',scenarios_json::jsonb) FROM app.feishu_subscriptions s WHERE wid=$1 ORDER BY updated_at DESC,id",
             w
         )))
     }
@@ -112,7 +112,7 @@ impl<M: Send> PgTx<M> {
         let config = self.feishu_defaults(configured).await?;
         let rows = list!(
             self,
-            "SELECT to_jsonb(s)||jsonb_build_object('claimed',d.chat_id IS NOT NULL) FROM app.feishu_group_settings s LEFT JOIN app.feishu_destinations d ON d.wid=s.wid AND d.app_id=s.app_id AND d.chat_id=s.chat_id AND d.chat_type='group' AND d.enabled=1 WHERE s.wid=$1 AND s.app_id=$2 AND s.in_group=1 AND ($3::text IS NULL OR s.chat_id=$3) ORDER BY s.name NULLS LAST,s.chat_id LIMIT 1000",
+            "SELECT to_jsonb(s)||jsonb_build_object('claimed',d.chat_id IS NOT NULL) FROM app.feishu_group_settings s LEFT JOIN app.feishu_destinations d ON d.wid=s.wid AND d.app_id=s.app_id AND d.chat_id=s.chat_id AND d.chat_type='group' AND d.enabled=1 WHERE s.wid=$1 AND s.app_id=$2 AND s.in_group=1 AND ($3::text IS NULL OR s.chat_id=$3) ORDER BY s.name NULLS LAST,s.chat_id",
             w,
             value(&a["app_id"]),
             chat
@@ -181,7 +181,14 @@ impl PgWrite {
         let file = v["stickerFileKey"].as_str().filter(|s| !s.is_empty());
         let image = (!raw.is_empty()).then(|| sticker_bytes(raw)).transpose()?;
         let (kind, digest) = match (&image, file) {
-            (Some((bytes, _)), _) => ("local_image", image_digest(bytes)),
+            (Some((bytes, _)), _) => (
+                if file.is_some() {
+                    "feishu_sticker"
+                } else {
+                    "local_image"
+                },
+                image_digest(bytes),
+            ),
             (None, Some(k)) => ("feishu_sticker", hash(&format!("feishu_sticker:{k}"))),
             _ => return Err(error("请提供表情包图片或飞书表情标识")),
         };
@@ -241,6 +248,17 @@ impl PgWrite {
                 &key,
                 app,
                 f,
+                now()
+            );
+        }
+        if let (Some(k), Some(app)) = (v["imageKey"].as_str(), v["appId"].as_str()) {
+            exec!(
+                self,
+                "INSERT INTO app.feishu_sticker_keys(wid,sticker_id,app_id,image_key,updated_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid,sticker_id,app_id) DO UPDATE SET image_key=excluded.image_key,updated_at=excluded.updated_at",
+                w,
+                &key,
+                app,
+                k,
                 now()
             );
         }

@@ -185,17 +185,29 @@ async fn inbound(r: Run) -> Next {
             } else {
                 cfg.permit(&x.app_id)?;
             }
-            let input = if x.chat_type == "group" {
+            let mut input = if x.chat_type == "group" {
                 store.read(&r.context).await?.feishu_judge_input(&x).await?
             } else {
                 None
             };
+            let mut attachments = media::collect(&r, &cfg, &x, &mut input).await?;
+            if let Some(b) = &x.binding {
+                cfg.verify_scope(b).await?;
+            } else {
+                cfg.permit(&x.app_id)?;
+            }
             let scores = match &input {
-                Some(v) if cfg.channels.configured() => {
-                    timeout(Duration::from_secs(15), cfg.channels.judge(v))
+                Some(v)
+                    if cfg.channels.configured()
+                        && v["imageDownloadFailed"] != true
+                        && v["skipJudge"] != true =>
+                {
+                    let body = jev::gate(v);
+                    timeout(Duration::from_secs(15), cfg.channels.judge(&body))
                         .await
                         .ok()
                         .and_then(Result::ok)
+                        .and_then(jev::scores)
                 }
                 _ => None,
             };
@@ -208,12 +220,18 @@ async fn inbound(r: Run) -> Next {
                 None
             };
             let mut tx = write(&r).await?;
-            tx.route_feishu(
+            if !attachments.images.is_empty() {
+                tx.lock_workflow().await?;
+                let files = r.state.service::<crate::domains::attachments::Files>()?;
+                attachments.cli_bytes = files.references.cli_bytes(&mut tx).await?;
+            }
+            tx.route_feishu_media(
                 &x,
                 bot,
                 input.as_ref().map(|v| (v, scores)),
                 &*cfg.hooks,
                 &*chat.0,
+                attachments,
             )
             .await?;
             tx.commit().await?;
@@ -298,15 +316,44 @@ async fn profile(r: Run) -> Next {
                 .private_credentials(&app, &cfg.cipher)
                 .await?;
             let api = a.authenticate().await?;
-            let latest = store.read(&r.context).await?.feishu_app(&connector).await?;
-            store.validate(&r.context, &r.fence).await?;
-            if permit.is_cancelled() || number(&latest["profile_revision"]) != Some(revision) {
-                return Err(CoreError::Forbidden);
-            }
-            api.profile(
+            let validate = || async {
+                let latest = store.read(&r.context).await?.feishu_app(&connector).await?;
+                store.validate(&r.context, &r.fence).await?;
+                if permit.is_cancelled()
+                    || number(&latest["profile_revision"]) != Some(revision)
+                    || latest["profile_status"] != "sending"
+                    || latest["bot_id"] != bot
+                    || latest["connection"] == "disabled"
+                {
+                    return Err(CoreError::StaleFence);
+                }
+                Ok(())
+            };
+            let avatar = match store
+                .read(&r.context)
+                .await?
+                .feishu_custom_avatar(&bot, &cfg.cipher)
+                .await?
+            {
+                Some(image) => Some(image),
+                None => cfg
+                    .channels
+                    .profile_asset(&bot)
+                    .await?
+                    .map(|data| ("image/png", data)),
+            };
+            let url = if let Some((mime, bytes)) = avatar {
+                validate().await?;
+                Some(api.upload_avatar(&bytes, mime).await?)
+            } else {
+                None
+            };
+            validate().await?;
+            api.profile_with_avatar(
                 &app,
                 &name,
                 if a.brand == "lark" { "en_us" } else { "zh_cn" },
+                url.as_deref(),
             )
             .await
         }
@@ -400,7 +447,8 @@ async fn refresh_groups(r: &Run, cfg: &Feishu, app: &str) -> Result<()> {
     let api = creds.authenticate().await?;
     let mut url = "/open-apis/im/v1/chats?page_size=100".to_owned();
     let mut seen = Vec::new();
-    for _ in 0..10 {
+    let mut tokens = std::collections::HashSet::new();
+    loop {
         let v = api.get(&url).await?;
         let data = &v["data"];
         let complete = !data["has_more"].as_bool().ok_or(CoreError::Invalid)?;
@@ -420,12 +468,15 @@ async fn refresh_groups(r: &Run, cfg: &Feishu, app: &str) -> Result<()> {
         if complete {
             return Ok(());
         }
+        let token = value(&data["page_token"]);
+        if token.is_empty() || !tokens.insert(token.to_owned()) {
+            return Err(CoreError::Invalid);
+        }
         url = format!(
             "/open-apis/im/v1/chats?page_size=100&page_token={}",
-            transport::identifier(value(&data["page_token"]))?
+            page_token(token)
         )
     }
-    Err(CoreError::TooLarge)
 }
 
 async fn private(r: Run) -> Next {

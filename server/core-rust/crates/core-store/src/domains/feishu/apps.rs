@@ -82,7 +82,7 @@ impl<M: Send> PgTx<M> {
     }
     pub async fn feishu_private_ids(&mut self) -> Result<Vec<String>> {
         let w = self.context().wid();
-        sqlx::query_scalar("SELECT app_id FROM app.personal_feishu_apps WHERE wid=$1 AND connection<>'disabled' ORDER BY created_at,connector_id LIMIT 128").bind(w).fetch_all(self.connection()).await.map_err(db_error)
+        sqlx::query_scalar("SELECT app_id FROM app.personal_feishu_apps WHERE wid=$1 AND connection<>'disabled' ORDER BY created_at,connector_id").bind(w).fetch_all(self.connection()).await.map_err(db_error)
     }
     pub async fn next_feishu_flow(&mut self) -> Result<i64> {
         let w = self.context().wid();
@@ -632,4 +632,29 @@ fn cached_token(v: &Value, status: Option<&str>) -> Result<Option<String>> {
         return Err(error("上次刷新飞书授权的结果不明，请重新发起授权"));
     }
     Ok(None)
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn feishu_custom_avatar(
+        &mut self,
+        bot: &str,
+        cipher: &WorkspaceCipher,
+    ) -> Result<Option<(&'static str, Vec<u8>)>> {
+        let w = self.context().wid();
+        let profile: Option<String> = opt!(
+            self,
+            "SELECT appearance_json FROM app.bot_appearance WHERE wid=$1 AND bot_id=$2",
+            w,
+            bot
+        );
+        let Some(profile) = profile else {
+            return Ok(None);
+        };
+        let appearance = parse(&profile);
+        let Some(id) = core_domain::domains::bots::custom(&appearance) else {
+            return Ok(None);
+        };
+        let encoded:String=opt!(self,"SELECT ciphertext FROM app.bot_custom_avatars WHERE wid=$1 AND id=$2 AND workspace_id='personal' AND owner_user_id='local-owner'",w,id).ok_or(CoreError::NotFound)?;
+        core_domain::domains::bots::avatar(&cipher.decrypt(&encoded)?).map(Some)
+    }
 }

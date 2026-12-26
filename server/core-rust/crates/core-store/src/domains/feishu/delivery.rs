@@ -65,17 +65,29 @@ impl<M: Send> PgTx<M> {
  jsonb_build_object('dedupUntil',p.first_post_at+3600000,'state',CASE WHEN p.state='unknown' OR
  (p.state='pending' AND p.operation='send' AND (p.first_post_at>$2 OR p.first_post_at<=$2-3600000)) THEN 'needs_reconciliation' ELSE p.state END,
  'reconciliation',COALESCE((SELECT jsonb_agg(to_jsonb(h)-'id' ORDER BY h.recorded_at,h.id) FROM
- (SELECT action,actor,evidence,message_id,recorded_at,id FROM app.feishu_delivery_reconciliations WHERE wid=p.wid AND part_id=p.id ORDER BY recorded_at,id LIMIT 200) h),'[]'))
+ (SELECT action,actor,evidence,message_id,previous_uuid,recorded_at,id FROM app.feishu_delivery_reconciliations WHERE wid=p.wid AND part_id=p.id ORDER BY recorded_at,id) h),'[]'))
  FROM app.feishu_delivery_parts p JOIN app.feishu_destinations d USING(wid,app_id,chat_id)
  LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
  WHERE p.wid=$1 AND ((p.binding IS NULL AND a.owner_open_id=d.actor_open_id) OR (p.binding IS NOT NULL AND p.binding=d.binding AND p.binding->>'actorOpenId'=d.actor_open_id))
- ORDER BY p.created_at DESC,p.source_key,p.part,p.id LIMIT 1000",w,now());
-        let unresolved:Vec<String>=sqlx::query_scalar("SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND state IN ('unknown','needs_reconciliation') ORDER BY created_at DESC,id LIMIT 1000")
+ ORDER BY p.created_at DESC,p.source_key,p.part,p.id",w,now());
+        let unresolved:Vec<String>=sqlx::query_scalar("SELECT id FROM app.feishu_delivery_parts WHERE wid=$1 AND state IN ('unknown','needs_reconciliation') ORDER BY created_at DESC,id")
             .bind(w).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(json!({"parts":rows,"unresolvedIds":unresolved}))
     }
     pub async fn feishu_send_allowed(&mut self, p: &Part) -> Result<bool> {
         let w = self.context().wid();
+        if p.source_key.starts_with("progress:")
+            && val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND operation='patch' AND target_id=$4 AND source_key NOT LIKE 'progress:%')",
+                w,
+                &p.app_id,
+                &p.chat_id,
+                &p.target_id
+            )
+        {
+            return Ok(false);
+        }
         Ok(val!(self,"SELECT EXISTS(SELECT FROM app.feishu_destinations d LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
  WHERE d.wid=$1 AND d.app_id=$2 AND d.chat_id=$3 AND d.enabled=1 AND
  ((d.binding IS NULL AND $4::jsonb IS NULL AND a.connection<>'disabled' AND a.owner_open_id=d.actor_open_id)
@@ -164,6 +176,29 @@ impl PgWrite {
         );
         let Some(v) = raw else { return Ok(None) };
         let mut p = part(v)?;
+        if p.operation == "patch" {
+            // Different cards can progress concurrently. Only one request can
+            // be in flight for this target, even across multiple claimers.
+            let target = p.target_id.as_ref().ok_or(CoreError::Invalid)?;
+            let busy: bool = val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND target_id=$4 AND operation='patch' AND state='sending')",
+                w,
+                &p.app_id,
+                &p.chat_id,
+                target
+            );
+            if busy {
+                exec!(
+                    self,
+                    "UPDATE app.feishu_delivery_parts SET next_at=$3 WHERE wid=$1 AND id=$2",
+                    w,
+                    &p.id,
+                    at + 1000
+                );
+                return Ok(None);
+            }
+        }
         let expired = p.operation == "send"
             && (p
                 .first_post_at
@@ -285,7 +320,7 @@ impl PgWrite {
             }
             exec!(
                 self,
-                "UPDATE app.feishu_delivery_parts SET msg_type='image',content=$3,first_post_at=NULL,next_at=0,attempts=0,state='pending',error=NULL WHERE wid=$1 AND id=$2",
+                "UPDATE app.feishu_delivery_parts SET msg_type='image',uuid=left(id,32),content=$3,first_post_at=NULL,next_at=0,attempts=0,state='pending',error=NULL WHERE wid=$1 AND id=$2",
                 w,
                 &p.id,
                 json!({"image_key":mid}).to_string()
@@ -341,7 +376,10 @@ impl PgWrite {
                 mid
             );
         }
-        if !p.source_key.starts_with("placeholder:") && p.msg_type != "reaction" {
+        if !p.source_key.starts_with("placeholder:")
+            && !p.source_key.starts_with("progress:")
+            && p.msg_type != "reaction"
+        {
             let content = extract(&json!({"message_type":p.msg_type,"content":p.content}));
             if !content.is_empty() {
                 exec!(self,"INSERT INTO app.feishu_chat_history(wid,app_id,chat_id,message_id,sender_open_id,sender_name,is_bot,msg_type,text_content,parent_id,root_id,created_at)
@@ -373,6 +411,7 @@ impl PgWrite {
             return self.record_feishu_delivery(p, mid).await;
         }
         let state = match outcome.state.as_str() {
+            "retry" if p.source_key.starts_with("progress:") => "failed",
             "failed" => "failed",
             "cancelled" => "cancelled",
             "retry" if attempts < 8 => "pending",
@@ -403,6 +442,15 @@ impl PgWrite {
         prior: &Part,
         r: &Reconcile,
         actor: &str,
+    ) -> Result<Value> {
+        self.reconcile_feishu_decision(prior, r, actor, None).await
+    }
+    pub async fn reconcile_feishu_decision(
+        &mut self,
+        prior: &Part,
+        r: &Reconcile,
+        actor: &str,
+        replacement: Option<String>,
     ) -> Result<Value> {
         let mid = validate_reconciliation(r)?;
         let w = self.context().wid();
@@ -456,12 +504,19 @@ impl PgWrite {
             if !self.feishu_send_allowed(&p).await? {
                 return Err(error("当前投递规则不允许重试，请先核对目的地与订阅"));
             }
-            // Manual evidence unlocks the same operation. Never mint a second UUID.
+            // Only an explicit negative decision rotates the provider UUID.
+            // G owns the rotation for shared deliveries and replays it on ACK loss.
+            let new = match (p.binding.is_some(), replacement) {
+                (false, None) => id(),
+                (true, Some(uuid)) if uuid != p.uuid && Uuid::parse_str(&uuid).is_ok() => uuid,
+                _ => return Err(CoreError::InputMismatch),
+            };
             exec!(
                 self,
-                "UPDATE app.feishu_delivery_parts SET state='pending',lookup_count=0,first_post_at=NULL,post_tracking_version=1,next_at=0,error=NULL WHERE wid=$1 AND id=$2",
+                "UPDATE app.feishu_delivery_parts SET state='pending',uuid=$3,attempt=NULL,claim_epoch=NULL,started_at=NULL,lookup_count=0,first_post_at=NULL,post_tracking_version=1,next_at=0,error=NULL WHERE wid=$1 AND id=$2",
                 w,
-                &r.id
+                &r.id,
+                new
             );
             self.notify_on_commit(SEND);
             "pending"
@@ -476,7 +531,7 @@ impl PgWrite {
             actor,
             r.evidence.trim(),
             mid,
-            &p.uuid,
+            &request(&p).uuid,
             p.first_post_at,
             now()
         );

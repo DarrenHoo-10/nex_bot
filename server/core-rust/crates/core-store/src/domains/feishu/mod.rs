@@ -35,10 +35,13 @@ mod apps;
 pub use apps::Access;
 mod delivery;
 mod inbound;
+mod media;
+pub use media::*;
 mod publication;
 mod settings;
 mod tools;
 pub use delivery::*;
+pub use tools::Management;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 

@@ -196,3 +196,262 @@ impl Feishu {
         Ok(response)
     }
 }
+
+impl Feishu {
+    /// D17 binds call to a durable tool invocation before entering here.
+    pub async fn feishu_interactive(&self, c: ToolCall<'_>, call: &str) -> Result<Value> {
+        let mut read = c.store.read(c.context).await?;
+        self.hooks
+            .check_connector(&mut read, c.connector, c.version)
+            .await?;
+        let app = read.feishu_group_app(c.connector).await?;
+        let op = value(&c.parameters["operation"]);
+        let manage = Management {
+            task: c.task,
+            other_group: c.other_group,
+            connector: c.connector,
+            tool: c.operation,
+            args: c.parameters,
+            configured: self.channels.configured(),
+        };
+        let admin = matches!(c.operation, "feishu_group_config" | "feishu_sticker_manage");
+        let origin = read
+            .feishu_authorize_tool(
+                c.task,
+                admin || c.operation == "feishu_delivery",
+                c.other_group,
+                None,
+            )
+            .await?;
+        let scope = origin
+            .as_ref()
+            .and_then(|m| m.get("binding"))
+            .filter(|b| !b.is_null())
+            .map(|b| serde_json::from_value::<Scope>(b.clone()).map_err(|_| CoreError::Forbidden))
+            .transpose()?;
+        drop(read);
+        if let Some(s) = scope {
+            self.verify_scope(&s).await?;
+        }
+        let mut read = c.store.read(c.context).await?;
+        self.hooks
+            .check_connector(&mut read, c.connector, c.version)
+            .await?;
+        if admin && matches!(op, "list" | "get" | "decisions") {
+            return read.feishu_manage_read(&manage).await;
+        }
+        if c.operation == "feishu_delivery" && op == "list" {
+            return read.feishu_delivery_list(c.task, c.other_group).await;
+        }
+        drop(read);
+        let mut tx = c.store.write(c.context, c.fence).await?;
+        tx.lock_workflow().await?;
+        if tx.feishu_group_app(c.connector).await?["app_id"] != app["app_id"]
+            || tx.feishu_origin(c.task).await? != origin
+        {
+            return Err(CoreError::Conflict);
+        }
+        let result = if admin {
+            tx.feishu_manage_write(call, &manage).await?
+        } else if c.operation == "feishu_delivery" {
+            tx.feishu_delivery_tool(c.task, c.other_group, call, c.parameters)
+                .await?
+        } else {
+            tx.feishu_action(
+                c.task,
+                call,
+                value(&app["app_id"]),
+                c.operation,
+                c.parameters,
+                &self.vault,
+            )
+            .await?
+        };
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+
+use crate::domains::attachments::Files;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use core_domain::legacy_digest::{canonical, hash};
+impl Feishu {
+    /// D08 rechecks the live worker and policy version after attachment I/O.
+    pub async fn save_chat_sticker<F: Future<Output = Result<()>>>(
+        &self,
+        c: ToolCall<'_>,
+        call: &str,
+        files: &Files,
+        reauthorize: impl FnOnce() -> F,
+    ) -> Result<Value> {
+        use core_store::domains::attachments::Blob;
+        if c.other_group || c.operation != "sticker.save" {
+            return Err(CoreError::Forbidden);
+        }
+        let file = text(&c.parameters["attachmentId"], 100)?;
+        let mut read = c.store.read(c.context).await?;
+        let source = read.feishu_sticker_source(c.task, file).await?;
+        let blob = read.attachment_blob(file).await?;
+        drop(read);
+        let parts = match blob {
+            Blob::Local(parts) => parts,
+            Blob::Remote { key, digest } => {
+                let oss = files.objects.as_ref().ok_or(CoreError::MissingService)?;
+                if key != oss.key(file)? {
+                    return Err(CoreError::Forbidden);
+                }
+                let encrypted = oss.get(&key).await?.ok_or(CoreError::NotFound)?;
+                if hash(&encrypted) != digest {
+                    return Err(CoreError::InputMismatch);
+                }
+                vec![encrypted]
+            }
+        };
+        let mut data = vec![];
+        for part in parts {
+            STANDARD
+                .decode_vec(files.key.decrypt(&part)?.as_bytes(), &mut data)
+                .map_err(|_| CoreError::Invalid)?;
+            if data.len() > 10 * 1024 * 1024 {
+                return Err(CoreError::TooLarge);
+            }
+        }
+        if data.len() as i64 != source.file.size {
+            return Err(CoreError::InputMismatch);
+        }
+        reauthorize().await?;
+        let mut tx = c.store.write(c.context, c.fence).await?;
+        let result = tx
+            .feishu_chat_sticker(c.task, call, c.parameters, &STANDARD.encode(data))
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    /// D17 entry point for Feishu connector calls. A resource read creates
+    /// an attachment and its chat message under the same durable call key.
+    pub async fn feishu_call(&self, c: ToolCall<'_>, call: &str, files: &Files) -> Result<Value> {
+        if !matches!(c.operation, "feishu_read" | "feishu_write") {
+            return self.feishu_interactive(c, call).await;
+        }
+        let path = value(&c.parameters["path"]);
+        let segments: Vec<_> = path.split('/').collect();
+        let [
+            "",
+            "open-apis",
+            "im",
+            "v1",
+            "messages",
+            mid,
+            "resources",
+            key,
+        ] = segments.as_slice()
+        else {
+            return self.feishu_object(c).await;
+        };
+        if c.operation != "feishu_read"
+            || c.parameters["as"] == "user"
+            || !matches!(value(&c.parameters["params"]["type"]), "" | "image")
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let mut read = c.store.read(c.context).await?;
+        self.hooks
+            .check_connector(&mut read, c.connector, c.version)
+            .await?;
+        let app = read.feishu_group_app(c.connector).await?;
+        let app = value(&app["app_id"]);
+        let origin = read
+            .feishu_authorize_tool(c.task, false, c.other_group, None)
+            .await?;
+        let (bot, _, _) = read.feishu_task_chat(c.task).await?;
+        let digest = hash(&canonical(&json!([
+            "resource",
+            c.task,
+            c.connector,
+            c.parameters
+        ])));
+        if let Some(prior) = read.feishu_tool_result(call, &digest).await? {
+            return Ok(prior);
+        }
+        drop(read);
+        let mut scope = None;
+        let mut chat = "";
+        if let Some(m) = &origin {
+            if m["app_id"] != app {
+                return Err(CoreError::Forbidden);
+            }
+            chat = value(&m["chat_id"]);
+            if !m["binding"].is_null() {
+                scope = Some(
+                    serde_json::from_value::<Scope>(m["binding"].clone())
+                        .map_err(|_| CoreError::Forbidden)?,
+                )
+            }
+        } else if c.other_group {
+            return Err(CoreError::Forbidden);
+        }
+        let mut reader = media::Reader {
+            cfg: self,
+            scope: scope.as_ref(),
+            private: None,
+            app,
+            chat,
+            group: origin.as_ref().is_some_and(|m| m["chat_type"] == "group"),
+            message: mid,
+            parent: None,
+        };
+        reader.prepare(c.store, c.context).await?;
+        if !chat.is_empty()
+            && let Some(api) = &reader.private
+        {
+            let info = api.message(mid).await?;
+            if info["chat_id"] != chat || info["message_id"] != *mid {
+                return Err(CoreError::Forbidden);
+            }
+        }
+        let data = reader
+            .get(Resource::Image {
+                key: key.to_string(),
+                quoted: false,
+            })
+            .await?;
+        let (upload, object) = media::prepare_image(files, &bot, "飞书图片", &data)?;
+        if let Some(s) = &scope {
+            self.verify_scope(s).await?
+        } else {
+            self.permit(app)?;
+        }
+        let mut read = c.store.read(c.context).await?;
+        self.hooks
+            .check_connector(&mut read, c.connector, c.version)
+            .await?;
+        drop(read);
+        let mut tx = c.store.write(c.context, c.fence).await?;
+        tx.lock_workflow().await?;
+        if tx
+            .feishu_authorize_tool(c.task, false, c.other_group, None)
+            .await?
+            != origin
+            || tx.feishu_group_app(c.connector).await?["app_id"] != app
+        {
+            return Err(CoreError::Conflict);
+        }
+        let cli = files.references.cli_bytes(&mut tx).await?;
+        let result = tx
+            .feishu_tool_image(
+                c.task,
+                call,
+                &digest,
+                ChatImage {
+                    key: key.to_string(),
+                    quoted: false,
+                    upload,
+                    object,
+                },
+                cli,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+}

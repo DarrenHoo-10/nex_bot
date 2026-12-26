@@ -29,7 +29,7 @@ const SEED:&str="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid()
  INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,brand,owner_open_id,app_secret,bot_id,created_at) VALUES(app.current_wid(),'connector','a','feishu','alice','secret','bot',1);
  INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id) VALUES(app.current_wid(),'a','c','p2p','alice')";
 #[tokio::test]
-async fn lost_response_never_changes_uuid() {
+async fn only_confirmed_non_delivery_rotates_uuid() {
     async fn scenario(db: crate::postgres::fixture::Database) {
         let store = db.store().await;
         let ctx = workspace(db.wid, 1).0;
@@ -72,10 +72,19 @@ async fn lost_response_never_changes_uuid() {
         tx.reconcile_feishu(&current, &r, "owner").await.unwrap();
         assert!(tx.reconcile_feishu(&current, &r, "owner").await.is_err());
         let retry = tx.claim_feishu_part().await.unwrap().unwrap();
-        assert_eq!(
-            (retry.part.uuid.as_str(), retry.part.part),
-            (a.part.uuid.as_str(), 0)
-        );
+        assert_eq!(current.uuid, a.part.uuid);
+        assert_ne!(retry.part.uuid, a.part.uuid);
+        assert_eq!(retry.part.part, 0);
+        assert!(Uuid::parse_str(&retry.part.uuid).is_ok());
+        let saved: String = sqlx::query_scalar(
+            "SELECT previous_uuid FROM app.feishu_delivery_reconciliations WHERE part_id=$1",
+        )
+        .bind(&a.part.id)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(saved, a.part.uuid);
+        assert!(tx.settle_feishu(&a, &transport::unknown()).await.is_err());
         tx.settle_feishu(
             &retry,
             &Outcome {
@@ -1223,6 +1232,511 @@ async fn group_cache_reads_do_not_schedule_or_lock() {
         );
         drop(read);
         assert!(tx.feishu_next_group_refresh().await.unwrap().is_none());
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+async fn private_input(tx: &mut PgWrite, id: &str, kind: &str, data: Value, media: Media) {
+    tx.lock_workflow().await.unwrap();
+    let payload=json!({"message":{"message_type":kind,"parent_id":media.parent.as_ref().map(|_|"previous"),"content":data.to_string()}}).to_string();
+    sqlx::query("INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,state,payload) VALUES(app.current_wid(),'a','c',$1,'p2p','alice',1,'pending',$2)").bind(id).bind(&payload).execute(tx.connection()).await.unwrap();
+    let (x, _) = tx.feishu_next_inbound().await.unwrap().unwrap();
+    assert_eq!(x.message_id, id);
+    tx.route_feishu_media(&x, None, None, &Fixture, &Local, media)
+        .await
+        .unwrap();
+    tx.route_feishu(&x, None, None, &Fixture, &Local)
+        .await
+        .unwrap();
+}
+#[tokio::test]
+async fn private_window_expires_and_quoted_images_bind_once() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active')").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        private_input(
+            &mut tx,
+            "start",
+            "text",
+            json!({"text":"存表情包"}),
+            Media::default(),
+        )
+        .await;
+        let until: i64 = sqlx::query_scalar("SELECT ingest_until FROM app.feishu_destinations")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert!((now() + 295000..=now() + 300000).contains(&until));
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let image = json!({"base64":"iVBORw0KGgo=","mime":"image/png"});
+        private_input(
+            &mut tx,
+            "inside",
+            "image",
+            json!({"image_key":"k"}),
+            Media {
+                sticker: Some(image.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        private_input(
+            &mut tx,
+            "native",
+            "sticker",
+            json!({"file_key":"f"}),
+            Media::default(),
+        )
+        .await;
+        assert_eq!(tx.feishu_stickers(None).await.unwrap().len(), 2);
+        sqlx::query("UPDATE app.feishu_destinations SET ingest_until=1")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap();
+        let files = |key: &str, quoted: bool| ChatImage {
+            key: key.into(),
+            quoted,
+            object: None,
+            upload: core_domain::domains::attachments::upload(
+                &json!({"botId":"bot","name":format!("{key}.png"),"data":image["base64"]}),
+                &cipher,
+            )
+            .unwrap(),
+        };
+        let media = Media {
+            images: vec![files("a", false), files("b", false), files("q", true)],
+            parent: Some(
+                json!({"msg_type":"image","body":{"content":json!({"image_key":"q"}).to_string()}}),
+            ),
+            ..Default::default()
+        };
+        private_input(
+            &mut tx,
+            "post",
+            "post",
+            json!({"content":[[{"tag":"img","image_key":"a"},{"tag":"img","image_key":"b"}]]}),
+            media,
+        )
+        .await;
+        private_input(
+            &mut tx,
+            "outside",
+            "image",
+            json!({"image_key":"other"}),
+            Media {
+                images: vec![files("other", false)],
+                sticker: Some(image.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let links:Vec<String>=sqlx::query_scalar("SELECT m.content FROM app.chat_visible m JOIN app.chat_attachments a ON m.id=a.message_id ORDER BY m.seq").fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(links.len(), 4);
+        assert!(links[0].starts_with("> 引用消息：[q.png]("));
+        assert_eq!(links[0].matches("/api/attachments/").count(), 3);
+        assert!(links[3].starts_with("[other.png]"));
+        assert_eq!(tx.feishu_stickers(None).await.unwrap().len(), 2);
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+const PERSONAL: &str = "INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,task_id,created_at,state,conversation_id) VALUES(app.current_wid(),'a','c','m','p2p','alice','task',1,'routed','conv')";
+#[tokio::test]
+async fn progress_edits_are_coalesced_and_final_wins() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, PERSONAL).await;
+        let vault = VaultKey::from_root(&[1; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let initial = Intent {
+            source: "placeholder:a:c:m",
+            msg_type: "interactive",
+            content: card("处理中", None),
+            ..reply(0)
+        };
+        assert!(tx.enqueue_feishu(&initial).await.unwrap());
+        let p = tx.claim_feishu_part().await.unwrap().unwrap();
+        let sent = Outcome {
+            state: "sent".into(),
+            message_id: Some("om_card".into()),
+            evidence: None,
+        };
+        tx.settle_feishu(&p, &sent).await.unwrap();
+        assert!(tx.feishu_progress("task", "first", &vault).await.unwrap());
+        assert!(!tx.feishu_progress("task", "first", &vault).await.unwrap());
+        assert!(tx.feishu_progress("task", "second", &vault).await.unwrap());
+        let p = tx.claim_feishu_part().await.unwrap().unwrap();
+        assert!(p.part.content.contains("second") && p.part.content.contains("正在继续处理"));
+        assert_eq!(p.part.operation, "patch");
+        assert!(
+            tx.enqueue_feishu(&Intent {
+                source: "reply:final",
+                target: Some("om_card"),
+                ..reply(0)
+            })
+            .await
+            .unwrap()
+        );
+        assert!(tx.claim_feishu_part().await.unwrap().is_none());
+        tx.settle_feishu(&p, &transport::unknown()).await.unwrap();
+        assert!(!tx.feishu_progress("task", "stale", &vault).await.unwrap());
+        sqlx::query("UPDATE app.feishu_delivery_parts SET next_at=0 WHERE state='pending'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.claim_feishu_part()
+                .await
+                .unwrap()
+                .unwrap()
+                .part
+                .source_key,
+            "reply:final"
+        );
+        assert!(!tx.feishu_send_allowed(&p.part).await.unwrap());
+        tx.commit().await.unwrap();
+    })
+    .await
+}
+#[tokio::test]
+async fn management_receipts_variants_and_all_destinations() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, PERSONAL).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.feishu_group_settings(wid,app_id,chat_id,updated_at) VALUES(app.current_wid(),'a','g',1);
+        INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id) SELECT app.current_wid(),'a','g'||i,'group','alice' FROM generate_series(1,1001) i").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let s = tx
+            .feishu_sticker("create", &json!({"name":"yes","data":"iVBORw0KGgo="}))
+            .await
+            .unwrap();
+        let sid = &s["sticker"]["id"];
+        let vault = VaultKey::from_root(&[2; 32], None).unwrap();
+        for (tool, arg) in [
+            (
+                "feishu_sticker_manage",
+                json!({"operation":"update","sticker_id":sid,"usage_hint":"ok"}),
+            ),
+            (
+                "feishu_group_config",
+                json!({"operation":"update_defaults","jev_config":{"aliases":["foo"]}}),
+            ),
+            (
+                "feishu_group_config",
+                json!({"operation":"update_group","chat_id":"g","trigger":"jev","reply_in_thread":true}),
+            ),
+        ] {
+            let m = Management {
+                task: "task",
+                other_group: false,
+                connector: "connector",
+                tool,
+                args: &arg,
+                configured: true,
+            };
+            let key = value(&arg["operation"]);
+            let v = tx.feishu_manage_write(key, &m).await.unwrap();
+            assert_eq!(v, tx.feishu_manage_write(key, &m).await.unwrap());
+            assert_eq!(v["ok"], true);
+        }
+        tx.feishu_members("a", "g", &json!({"ou_a":"A","ou_b":"B"}))
+            .await
+            .unwrap();
+        assert!(!tx.feishu_need_members("a", "g").await.unwrap());
+        let incoming=Inbound{app_id:"a".into(),chat_id:"g".into(),chat_type:"group".into(),sender_open_id:"ou_a".into(),message_id:"new".into(),payload:json!({"message":{"message_type":"image","content":json!({"image_key":"image"}).to_string()}}).to_string(),binding:None,attempts:0};
+        let input = tx.feishu_judge_input(&incoming).await.unwrap().unwrap();
+        assert_eq!(input["currentMessage"]["sender"], "A");
+        assert_eq!(input["currentMessage"]["has_image"], true);
+        assert_eq!(input["skipJudge"], false);
+        for (tool, arg) in [
+            ("feishu_sticker", json!({"query":"yes"})),
+            ("feishu_send", json!({"format":"card","content":"hi"})),
+            ("feishu_react", json!({"emoji_type":"OK"})),
+            ("feishu_silence", json!({"reason":"ack"})),
+        ] {
+            let v = tx
+                .feishu_action("task", tool, "a", tool, &arg, &vault)
+                .await
+                .unwrap();
+            assert_eq!(
+                v,
+                tx.feishu_action("task", tool, "a", tool, &arg, &vault)
+                    .await
+                    .unwrap()
+            );
+        }
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(
+            read.feishu_destinations()
+                .await
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len()
+                > 1000
+        );
+        for (tool, op) in [
+            ("feishu_sticker_manage", "list"),
+            ("feishu_group_config", "get"),
+            ("feishu_group_config", "decisions"),
+        ] {
+            let arg = json!({"operation":op});
+            let mut m = Management {
+                task: "task",
+                other_group: false,
+                connector: "connector",
+                tool,
+                args: &arg,
+                configured: true,
+            };
+            let v = read.feishu_manage_read(&m).await.unwrap();
+            if op == "get" {
+                assert_eq!(v["groups"][0]["trigger"], "jev")
+            }
+            if op == "list" {
+                assert_eq!(v["stickers"][0]["usageHint"], "ok")
+            }
+            m.other_group = true;
+            assert!(read.feishu_manage_read(&m).await.is_err())
+        }
+        drop(read);
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let arg = json!({"operation":"delete","sticker_id":sid});
+        let m = Management {
+            task: "task",
+            other_group: false,
+            connector: "connector",
+            tool: "feishu_sticker_manage",
+            args: &arg,
+            configured: true,
+        };
+        tx.feishu_manage_write("delete", &m).await.unwrap();
+        tx.feishu_manage_write("delete", &m).await.unwrap();
+        assert!(tx.feishu_stickers(None).await.unwrap().is_empty());
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn chat_sticker_and_download_are_scoped_and_receipted() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        use crate::domains::conversations::Submission;
+        use core_domain::domains::attachments::upload;
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active')").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap();
+        let raw = "iVBORw0KGgo=";
+        let fixture = || {
+            upload(
+                &json!({"name":"test.png","data":raw,"botId":"bot"}),
+                &cipher,
+            )
+            .unwrap()
+        };
+        let picture = fixture();
+        let file = picture.file.id.clone();
+        tx.save_attachment(picture, "fixture", 0, None)
+            .await
+            .unwrap();
+        let sent = tx
+            .send_chat(
+                Submission {
+                    bot: "bot",
+                    session: "fixture",
+                    content: &format!("存入表情包 [test.png](/api/attachments/{file})"),
+                    client: "sticker-input",
+                    queued_model: None,
+                    options: Default::default(),
+                },
+                &Local,
+            )
+            .await
+            .unwrap();
+        tx.bind_attachments(
+            std::slice::from_ref(&file),
+            "bot",
+            "fixture",
+            &sent.message_id,
+        )
+        .await
+        .unwrap();
+        let task = sent.task_id.unwrap();
+        let args = json!({"attachmentId":file});
+        let result = tx
+            .feishu_chat_sticker(&task, "save", &args, raw)
+            .await
+            .unwrap();
+        assert_eq!(result["name"], "test");
+        assert_eq!(
+            tx.feishu_chat_sticker(&task, "save", &args, raw)
+                .await
+                .unwrap(),
+            result
+        );
+        assert!(tx.feishu_sticker_source("other", &file).await.is_err());
+        let image = || ChatImage {
+            key: "img".into(),
+            quoted: false,
+            upload: fixture(),
+            object: None,
+        };
+        let result = tx
+            .feishu_tool_image(&task, "fetch", "digest", image(), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            tx.feishu_tool_image(&task, "fetch", "digest", image(), 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            tx.feishu_tool_image(&task, "fetch", "changed", image(), 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            tx.feishu_sticker_source(&task, value(&result["attachmentId"]))
+                .await
+                .is_err()
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.chat_attachments WHERE message_id IS NOT NULL",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn custom_profile_bytes_and_stale_generation() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active');
+            INSERT INTO app.bot_appearance(wid,bot_id,appearance_json) VALUES(app.current_wid(),'bot','{\"kind\":\"custom\",\"id\":\"avatar_fixture\"}')").await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[3; 32]).unwrap();
+        let data = cipher.encrypt("iVBORw0KGgo=").unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        sqlx::query("INSERT INTO app.bot_custom_avatars(wid,id,workspace_id,owner_user_id,mime,size,ciphertext,created_at)
+            VALUES(app.current_wid(),'avatar_fixture','personal','local-owner','image/png',8,$1,1)").bind(data).execute(tx.connection()).await.unwrap();
+        tx.feishu_queue_profile("bot").await.unwrap();
+        let (id, _, bot, revision) = tx.feishu_claim_profile().await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        let (mime, bytes) = read
+            .feishu_custom_avatar(&bot, &cipher)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\n");
+        assert!(
+            read.feishu_custom_avatar("other", &cipher)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(read);
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.feishu_profile_finish(&id, revision, "publication")
+            .await
+            .unwrap();
+        tx.feishu_queue_profile("bot").await.unwrap();
+        let _ = tx.feishu_profile_finish(&id, revision, "error").await;
+        let status = tx.feishu_app(&id).await.unwrap();
+        assert_eq!(status["profile_status"], "pending");
+        assert_eq!(status["profile_revision"], revision + 1);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn shared_rotation_requires_gateway_proof_and_rejects_stale_lookup() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let scope = Scope {
+            app_id: "shared".into(),
+            actor_open_id: "alice".into(),
+            tenant_key: "tenant".into(),
+            chat_id: "chat".into(),
+            group: false,
+            identity_version: 1,
+            binding_version: 3,
+        };
+        sqlx::query("INSERT INTO app.feishu_destinations(wid,app_id,chat_id,actor_open_id,chat_type,binding) VALUES(app.current_wid(),'shared','chat','alice','p2p',$1)").bind(json!(scope)).execute(tx.connection()).await.unwrap();
+        tx.enqueue_feishu(&Intent {
+            app: "shared",
+            chat: "chat",
+            ..reply(0)
+        })
+        .await
+        .unwrap();
+        let a = tx.claim_feishu_part().await.unwrap().unwrap();
+        tx.settle_feishu(&a, &transport::unknown()).await.unwrap();
+        let p = tx.feishu_part(&a.part.id).await.unwrap();
+        let r = Reconcile {
+            id: p.id.clone(),
+            action: "not_delivered".into(),
+            evidence: "checked".into(),
+            message_id: None,
+            confirmed_not_delivered: true,
+        };
+        assert!(tx.reconcile_feishu(&p, &r, "owner").await.is_err());
+        let replacement = Uuid::new_v4().to_string();
+        tx.reconcile_feishu_decision(&p, &r, "owner", Some(replacement.clone()))
+            .await
+            .unwrap();
+        tx.feishu_accept_lookup(
+            &p,
+            &Outcome {
+                state: "sent".into(),
+                message_id: Some("om_old".into()),
+                evidence: None,
+            },
+        )
+        .await
+        .unwrap();
+        let fresh = tx.claim_feishu_part().await.unwrap().unwrap();
+        assert_eq!(request(&fresh.part).uuid, replacement);
+        let visible = tx.feishu_deliveries().await.unwrap();
+        assert_eq!(
+            visible["parts"][0]["reconciliation"][0]["previous_uuid"],
+            p.uuid
+        );
         tx.commit().await.unwrap();
     }
     isolated(scenario).await

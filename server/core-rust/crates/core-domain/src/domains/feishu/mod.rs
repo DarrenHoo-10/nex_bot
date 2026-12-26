@@ -142,18 +142,27 @@ pub fn chunks(input: &str, markdown: bool) -> Vec<String> {
             {
                 end = i + 1
             }
-            for line in rest[..end].lines() {
-                let line = line.trim_start();
-                if !fence.is_empty()
-                    && line.starts_with(&fence)
-                    && line.trim_end().chars().all(|c| fence.starts_with(c))
+            // JS multiline ^ also matches after CR, LS and PS. The original
+            // fence accepts at most three literal spaces (never tabs).
+            for line in rest[..end].split(['\r', '\n', '\u{2028}', '\u{2029}']) {
+                let trimmed = line.trim_start_matches(' ');
+                let Some(marker @ ('~' | '`')) = trimmed.chars().next() else {
+                    continue;
+                };
+                let n = trimmed.bytes().take_while(|b| *b == marker as u8).count();
+                if line.len() - trimmed.len() > 3 || n < 3 {
+                    continue;
+                }
+                if fence.is_empty() {
+                    if n <= 64 {
+                        fence = trimmed[..n].to_owned()
+                    }
+                } else if trimmed.starts_with(&fence)
+                    && trimmed[n..]
+                        .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                        .is_empty()
                 {
                     fence.clear()
-                } else if fence.is_empty() && (line.starts_with("```") || line.starts_with("~~~")) {
-                    let mark: String = line.chars().take_while(|&c| line.starts_with(c)).collect();
-                    if mark.len() <= 64 {
-                        fence = mark
-                    }
                 }
             }
         }
@@ -172,10 +181,57 @@ pub fn post(s: &str) -> String {
     json!({"zh_cn":{"content":[[{"tag":"md","text":s}]]}}).to_string()
 }
 pub fn formatted(s: &str) -> bool {
-    static MD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^ {0,3}(#{1,6} |[-+*>] |\d+\. |```|~~~|---$)|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|~~[^~]+~~").unwrap()
-    });
-    MD.is_match(clip(s, 17500))
+    use markdown::{ParseOptions, mdast::Node, to_mdast};
+    let source = clip(s, 17500);
+    let Ok(Node::Root(tree)) = to_mdast(source, &ParseOptions::gfm()) else {
+        return false;
+    };
+    tree.children.iter().any(|block| {
+        let start = block
+            .position()
+            .and_then(|p| source.get(p.start.offset..))
+            .unwrap_or_default();
+        match block {
+            Node::Heading(_) => start.trim_start_matches(' ').starts_with('#'),
+            Node::Code(_) => start.starts_with("```") || start.starts_with("~~~"),
+            Node::Blockquote(_) | Node::List(_) | Node::Table(_) | Node::ThematicBreak(_) => true,
+            Node::Paragraph(p) => p
+                .children
+                .iter()
+                .any(|n| !matches!(n, Node::Text(_) | Node::Html(_))),
+            _ => false,
+        }
+    })
+}
+#[test]
+fn legacy_markdown_byte_vectors() {
+    let vectors: Vec<Value> =
+        serde_json::from_str(include_str!("../../../../../fixtures/D19/markdown.json")).unwrap();
+    assert!(vectors.len() >= 100);
+    let mut differences = vec![];
+    for (index, v) in vectors.iter().enumerate() {
+        let source: String = v["recipe"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|token| {
+                if let Some(piece) = token.as_str() {
+                    piece.to_owned()
+                } else {
+                    value(&token[0]).repeat(token[1].as_u64().unwrap() as usize)
+                }
+            })
+            .collect();
+        let parts: Vec<_> = chunks(&source, true).iter().map(|s| post(s)).collect();
+        let fmt = if formatted(&source) { "post" } else { "text" };
+        if v["format"] != fmt
+            || v["parts"] != parts.len()
+            || v["digest"] != hash(&json!(parts).to_string())
+        {
+            differences.push((index, fmt, v["recipe"].clone()));
+        }
+    }
+    assert!(differences.is_empty(), "{differences:?}");
 }
 pub fn report_body(s: &str) -> String {
     static FILE: LazyLock<Regex> = LazyLock::new(|| {
@@ -202,7 +258,7 @@ pub fn request(p: &Part) -> SendPart {
     } else {
         p.source_key.clone()
     };
-    let uuid = if upload {
+    let uuid = if upload && p.uuid.len() == 32 {
         part_key(&source_key, &p.app_id, &p.chat_id, p.part)[..32].to_owned()
     } else {
         p.uuid.clone()
@@ -322,36 +378,12 @@ pub fn authorize_resource(
 pub fn image_digest(bytes: &[u8]) -> String {
     hash(&STANDARD.encode(bytes))
 }
-pub fn extract(m: &Value) -> String {
-    let kind = value(&m["message_type"]);
-    let payload = serde_json::from_str::<Value>(value(&m["content"])).unwrap_or_default();
-    let text = match kind {
-        "image" => "[图片]".to_owned(),
-        "sticker" => "[表情]".into(),
-        "file" => "[文件]".into(),
-        "audio" => "[语音]".into(),
-        "post" => {
-            let post = payload
-                .get("zh_cn")
-                .or_else(|| payload.get("en_us"))
-                .unwrap_or(&payload);
-            let mut lines = vec![value(&post["title"]).to_owned()];
-            for line in post["content"].as_array().into_iter().flatten() {
-                let mut text = String::new();
-                for node in line.as_array().into_iter().flatten() {
-                    match value(&node["tag"]) {
-                        "img" => text.push_str("[图片]"),
-                        "at" => text.push_str(&format!("@{}", value(&node["user_name"]))),
-                        _ => text.push_str(value(&node["text"])),
-                    }
-                }
-                lines.push(text)
-            }
-            lines.join("\n")
-        }
-        _ => value(&payload["text"]).into(),
-    };
-    text.trim().to_owned()
+mod interactive;
+mod media;
+pub use interactive::*;
+pub use media::*;
+pub fn page_token(raw: &str) -> String {
+    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
 }
 pub fn client_id(app: &str, chat: &str, mid: &str) -> String {
     format!("feishu:{}", hash(&format!("{app}:{chat}:{mid}")))

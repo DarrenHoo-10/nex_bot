@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
+mod media;
 mod tools;
 mod worker;
 pub use tools::ToolCall;
@@ -48,7 +49,11 @@ pub trait Channels: Send + Sync {
     fn private(&self, app: &str) -> Result<CancellationToken>;
     fn scan<'a>(&'a self, token: &'a str, expires: i64) -> BoxFuture<'a, Result<()>>;
     fn profile<'a>(&'a self, bot: &'a str) -> BoxFuture<'a, Result<String>>;
+    /// Bundled avatar assets, selected by the host using the active bot's
+    /// appearance and the default for the first bot. Custom images use D03.
+    fn profile_asset<'a>(&'a self, bot: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
     fn configured(&self) -> bool;
+    /// Submit the feishuInteraction request body (state, questions, optional assets).
     fn judge<'a>(&'a self, input: &'a Value) -> BoxFuture<'a, Result<Value>>;
 }
 pub struct Feishu {
@@ -398,10 +403,11 @@ async fn reconcile(
     if !cancel && mid.is_none() && !store.read(&ctx).await?.feishu_send_allowed(&p).await? {
         return Err(error("当前投递规则不允许重试，请先核对目的地与订阅").into());
     }
+    let mut replacement = None;
     if p.binding.is_some() && p.state != "cancelled" {
         cfg.auth.recheck(&ctx, &call).await?;
         let decision = r.action.trim();
-        let outcome: Outcome = cfg
+        let response: Reconciled = cfg
             .shared(&p.app_id)?
             .link
             .post(
@@ -414,6 +420,8 @@ async fn reconcile(
                 },
             )
             .await?;
+        let outcome = response.outcome;
+        replacement = response.replacement_uuid;
         let expected = if cancel {
             "cancelled"
         } else if mid.is_some() {
@@ -445,7 +453,9 @@ async fn reconcile(
     }
     cfg.auth.recheck(&ctx, &call).await?;
     let mut tx = store.write(&ctx, &fence).await?;
-    let out = tx.reconcile_feishu(&p, &r, "local-owner").await?;
+    let out = tx
+        .reconcile_feishu_decision(&p, &r, "local-owner", replacement)
+        .await?;
     tx.commit().await?;
     Ok(ok(out))
 }

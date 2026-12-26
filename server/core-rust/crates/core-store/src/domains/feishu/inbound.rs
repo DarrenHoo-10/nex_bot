@@ -29,6 +29,14 @@ impl<M: Send> PgTx<M> {
         ) else {
             return Ok(None);
         };
+        let Some((sender,assistant,open)):Option<(String,String,String)>=row!(self,"SELECT
+           coalesce(d.member_profiles->>$4::text,(SELECT name FROM app.feishu_users WHERE wid=$1 AND app_id=$2 AND open_id=$4),$4),
+           coalesce(a.bot_name,'助手'),coalesce(a.bot_open_id,b.bot_open_id,'')
+           FROM app.feishu_destinations d LEFT JOIN app.personal_feishu_apps a USING(wid,app_id)
+           LEFT JOIN app.feishu_shared_apps b USING(wid,app_id)
+           WHERE d.wid=$1 AND d.app_id=$2 AND d.chat_id=$3 AND d.enabled=1 AND d.chat_type='group'
+           AND d.binding IS NOT DISTINCT FROM $5 AND (d.binding IS NOT NULL OR (a.owner_open_id=d.actor_open_id AND a.connection<>'disabled'))",
+           w,&x.app_id,&x.chat_id,&x.sender_open_id,x.binding.as_ref().map(|s|json!(s))) else{return Ok(None)};
         let defaults = self.feishu_defaults(true).await?;
         let cfg = jev::merge(defaults["config"].clone(), &parse(&overrides));
         let mut recent = list!(
@@ -42,8 +50,47 @@ impl<M: Send> PgTx<M> {
         );
         recent.reverse();
         let payload = parse(&x.payload);
+        let m = &payload["message"];
+        let raw = extract(m);
+        let mentioned = m["mentions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| !open.is_empty() && entry["id"]["open_id"] == open);
+        let names: Vec<_> = m["mentions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                entry["name"]
+                    .as_str()
+                    .or_else(|| entry["id"]["open_id"].as_str())
+            })
+            .collect();
+        let reply: bool = val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND message_id=$4 AND state='sent')",
+            w,
+            &x.app_id,
+            &x.chat_id,
+            m["parent_id"].as_str()
+        );
+        let mut aliases = words(&cfg["aliases"], 20, 40);
+        aliases.push(assistant.clone());
+        let has_image = !image_keys(m).is_empty() || message_type(m) == "sticker";
+        let pre = jev::precheck(
+            &mentions(m, raw.clone(), Some(&open)),
+            &aliases,
+            mentioned,
+            !names.is_empty(),
+            reply,
+            has_image || recent.iter().any(|v| v["is_assistant"] == true),
+            &cfg,
+        );
         Ok(Some(
-            json!({"groupName":name.unwrap_or_else(||x.chat_id.clone()),"recentMessages":recent,"currentMessage":{"sender":x.sender_open_id,"text":extract(&payload["message"])},"version":version,"config":cfg}),
+            json!({"groupName":name.unwrap_or_else(||x.chat_id.clone()),"assistantName":assistant,"aliases":cfg["aliases"],"recentMessages":recent,
+            "currentMessage":{"sender":sender,"text":mentions(m,raw,None),"mentions":names,"is_reply_to_assistant":reply,"addressed_explicitly":matches!(pre,Some((true,_))),"has_image":has_image},
+            "skipJudge":matches!(pre,Some((false,_))),"version":version,"config":cfg}),
         ))
     }
 }
@@ -233,7 +280,7 @@ impl PgWrite {
     ) -> Result<()> {
         let w = self.context().wid();
         exec!(self,"INSERT INTO app.feishu_destinations AS d(wid,app_id,chat_id,chat_type,actor_open_id,binding) VALUES($1,$2,$3,$4,$5,$6)
- ON CONFLICT(wid,app_id,chat_id) DO UPDATE SET enabled=1,version=d.version+1,binding=excluded.binding,actor_open_id=excluded.actor_open_id WHERE (d.enabled,d.binding,d.actor_open_id) IS DISTINCT FROM (1,excluded.binding,excluded.actor_open_id)",w,app,chat,kind,actor,scope);
+ ON CONFLICT(wid,app_id,chat_id) DO UPDATE SET enabled=1,version=d.version+1,ingest_until=NULL,member_sync_at=NULL,member_profiles='{}',binding=excluded.binding,actor_open_id=excluded.actor_open_id WHERE (d.enabled,d.binding,d.actor_open_id) IS DISTINCT FROM (1,excluded.binding,excluded.actor_open_id)",w,app,chat,kind,actor,scope);
         if kind == "group" {
             exec!(
                 self,
@@ -283,6 +330,25 @@ impl PgWrite {
         assessment: Option<(&Value, Option<Value>)>,
         hooks: &Services,
         chat_hooks: &Chat,
+    ) -> Result<()> {
+        self.route_feishu_media(
+            x,
+            shared_bot,
+            assessment,
+            hooks,
+            chat_hooks,
+            Media::default(),
+        )
+        .await
+    }
+    pub async fn route_feishu_media(
+        &mut self,
+        x: &Inbound,
+        shared_bot: Option<(&str, &str)>,
+        assessment: Option<(&Value, Option<Value>)>,
+        hooks: &Services,
+        chat_hooks: &Chat,
+        mut media: Media,
     ) -> Result<()> {
         self.lock_workflow().await?;
         let w = self.context().wid();
@@ -358,11 +424,11 @@ impl PgWrite {
                 )
             }
         }
-        let msg_type = m["message_type"].as_str().unwrap_or("text");
+        let msg_type = message_type(m);
         let raw = parse(value(&m["content"]));
         exec!(self,"INSERT INTO app.feishu_chat_history(wid,app_id,chat_id,message_id,sender_open_id,sender_name,msg_type,text_content,parent_id,root_id,thread_id,mentions_json,image_key,file_key,created_at)
  VALUES($1,$2,$3,$4,$5,COALESCE((SELECT name FROM app.feishu_users WHERE wid=$1 AND app_id=$2 AND open_id=$5),$5),$6,$7,$8,$9,$10,$11,$12,$13,$14)
- ON CONFLICT(wid,app_id,chat_id,message_id) DO UPDATE SET text_content=excluded.text_content,legacy_seq=NULL,created_at=excluded.created_at",w,app,chat,mid,actor,msg_type,clip(&body,1200),parent,root,thread,json!(mentions).to_string(),raw["image_key"].as_str(),raw["file_key"].as_str(),now());
+ ON CONFLICT(wid,app_id,chat_id,message_id) DO UPDATE SET text_content=excluded.text_content,legacy_seq=NULL,created_at=excluded.created_at",w,app,chat,mid,actor,msg_type,clip(&body,1200),parent,root,thread,json!(mentions).to_string(),image_keys(m).first(),raw["file_key"].as_str(),now());
         self.trim_feishu_history(app, chat).await?;
         let mut inline = false;
         let refs: Vec<&str> = [parent, root, thread, Some(mid)]
@@ -394,13 +460,8 @@ impl PgWrite {
                 if x.binding.is_none() {
                     self.bind_destination(app, chat, "p2p", actor, None).await?;
                 }
-                if msg_type == "sticker" && raw["file_key"].is_string() {
-                    self.feishu_sticker(
-                        "create",
-                        &json!({"name":"表情包","appId":app,"stickerFileKey":raw["file_key"]}),
-                    )
-                    .await?;
-                    allow = false;
+                if self.ingest_feishu(x, m, &body, &media).await? {
+                    allow = false
                 }
             }
         } else {
@@ -420,6 +481,9 @@ impl PgWrite {
                 self.bind_destination(app, chat, "group", actor, None)
                     .await?;
             }
+            if let Some(members) = &media.members {
+                self.feishu_members(app, chat, members).await?;
+            }
             let group:Value=opt!(self,"SELECT to_jsonb(s) FROM app.feishu_group_settings s WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND in_group=1 FOR UPDATE",w,app,chat).ok_or(CoreError::Forbidden)?;
             inline = group["kind"] != "topic" && thread.is_none() && group["reply_in_thread"] != 1;
             if inline {
@@ -428,7 +492,12 @@ impl PgWrite {
             let trigger = value(&group["trigger"]);
             if trigger == "jev" {
                 let (input, scores) = assessment.ok_or(CoreError::Busy)?;
-                if input["version"] != group["version"] {
+                let defaults = self.feishu_defaults(true).await?;
+                let current = jev::merge(
+                    defaults["config"].clone(),
+                    &parse(value(&group["jev_config_json"])),
+                );
+                if input["version"] != group["version"] || current != input["config"] {
                     return Err(CoreError::Conflict);
                 }
                 let config = &input["config"];
@@ -441,7 +510,10 @@ impl PgWrite {
                         chat,
                         parent
                     );
-                let names = words(&config["aliases"], 20, 40);
+                let mut names = words(&config["aliases"], 20, 40);
+                if let Some(assistant) = input["assistantName"].as_str() {
+                    names.push(assistant.into())
+                }
                 let recent = input["recentMessages"]
                     .as_array()
                     .is_some_and(|rows| rows.iter().any(|v| v["is_assistant"] == true));
@@ -451,10 +523,13 @@ impl PgWrite {
                     mention,
                     !mentions.is_empty(),
                     reply_to_bot,
-                    recent || matches!(msg_type, "image" | "sticker"),
+                    recent || msg_type == "sticker" || !image_keys(m).is_empty(),
                     config,
                 );
                 let (wake, why) = match (pre, &scores) {
+                    (None, _) if input["imageDownloadFailed"] == true => {
+                        (false, "image_download_failed")
+                    }
                     (Some((false, reason)), _) => (false, reason),
                     (explicit, Some(scores)) => jev::wake(scores, config, explicit.map(|v| v.1)),
                     (pre, None) => pre.unwrap_or((false, "jev_error")),
@@ -517,6 +592,23 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         let session = hooks.session(self, app, chat).await?;
+        let include_parent=parent.is_some() && media.parent.is_some() && !val!(self,
+            "SELECT EXISTS(SELECT FROM app.personal_feishu_messages WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND message_id=$4 AND conversation_id=$5 AND state='routed')
+             OR EXISTS(SELECT FROM app.feishu_delivery_parts WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND message_id=$4 AND conversation_id=$5)
+             OR EXISTS(SELECT FROM app.feishu_topic_aliases WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND alias=$4 AND job_id IS NOT NULL)",w,app,chat,parent,&conv);
+        let (own, quoted, ids) = self
+            .save_feishu_images(&mut media, &bot, &session, include_parent)
+            .await?;
+        if !own.is_empty() {
+            body = core_domain::domains::feishu::mentions(
+                m,
+                render(m, &own),
+                group.then_some(bot_open.as_str()),
+            )
+        }
+        if include_parent && let Some(parent) = &media.parent {
+            body = with_quote(body.trim(), &quoted_text(parent, &quoted));
+        }
         let client = client_id(app, chat, mid);
         let context = json!({"channel":"feishu","appId":app,"chatId":chat,"chatType":x.chat_type,"actorOpenId":actor,"tenantKey":payload["sender"]["tenant_key"],"inline":inline});
         let options = Topic {
@@ -551,6 +643,10 @@ impl PgWrite {
                 chat_hooks,
             )
             .await?;
+        if !ids.is_empty() {
+            self.bind_attachments(&ids, &bot, &session, &accepted.message_id)
+                .await?;
+        }
         let cid = &accepted.conversation_id;
         if inline {
             exec!(
