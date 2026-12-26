@@ -394,3 +394,95 @@ async fn twenty_thousand_events_allow_single_deletion_topic_removal_and_forgetti
         assert!(clear && peak<std::time::Duration::from_secs(2));
     }).await;
 }
+
+#[tokio::test]
+async fn forgetting_ten_thousand_bot_messages_fences_once_then_scrubs_in_pages() {
+    use std::time::Duration;
+    isolated(|db| async move {
+        let (store, c, f) = setup(&db).await;
+        let mut tx = store.write(&c, &f).await.unwrap();
+        let main = tx.main_conversation("b").await.unwrap();
+        let topic = tx.open_conversation("b", "Topic").await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&store, &c, &f, &format!("
+          INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+            VALUES(app.current_wid(),'{topic}','b','private','{{}}',1);
+          UPDATE app.inbox SET next_seq=10001 WHERE bot_id='b';
+          INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id,next_seq)
+            VALUES(app.current_wid(),'foreign','another','personal',2);
+          INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms)
+            VALUES(app.current_wid(),'other','personal','foreign','another',1,'user','message','UNRELATED','other',1);
+        ")).await;
+
+        // 5,000 legacy inbox messages, plus 2,500 task-backed pairs in a topic.
+        for start in (1..=10000).step_by(100) {
+            if start % 500 == 1 { store.renew(&c, &f).await.unwrap(); }
+            db.seed(&store,&c,&f,&format!("
+              INSERT INTO app.tasks(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,status,objective,created_at,deadline_at,ended_at)
+                SELECT app.current_wid(),'task-'||i,'personal','fixture','b','{topic}','succeeded','OLD',i,i+2,i+1
+                FROM generate_series({start},{end}) i WHERE i>5000 AND i%2=1;
+              INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id,task_id)
+                SELECT app.current_wid(),'old-'||i,'personal','b','fixture',i,
+                  CASE WHEN i%2=1 THEN 'user' ELSE 'assistant' END,'message','OLD-'||i,'src-'||i,i,
+                  CASE WHEN i>5000 THEN '{topic}' END,
+                  CASE WHEN i>5000 THEN 'task-'||(i-1+i%2) END
+                FROM generate_series({start},{end}) i;",end=start+99)).await;
+        }
+        for table in ["tasks","message"] {
+            sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
+        }
+        store.renew(&c,&f).await.unwrap();
+        let start = Instant::now();
+        let mut tx = store.write(&c,&f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let all: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM app.chat_visible WHERE bot_id='b' AND content<>'[已遗忘]'"
+        ).fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(all.len(), 10000);
+        tx.revoke_chat("b",&all,false,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let foreground = start.elapsed();
+        eprintln!("D07 10000 messages forget commit {foreground:?}");
+        assert!(foreground < Duration::from_secs(2));
+        let queue:(i64,i64,i64,i32)=sqlx::query_as(
+            "SELECT count(*) FILTER(WHERE kind='message'),count(*) FILTER(WHERE kind='task'),
+                    sum(cardinality(ids)) FILTER(WHERE kind='message'),max(cardinality(ids))
+             FROM app.chat_erase_batch WHERE NOT hard"
+        ).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(queue,(157,40,10000,64));
+        let fenced: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM app.chat_visible WHERE bot_id='b' AND content LIKE 'OLD-%')
+                AND (SELECT count(*) FROM app.message WHERE content LIKE 'OLD-%')=10000
+                AND (SELECT count(*) FROM app.message_deletion_jobs WHERE completed_at IS NULL)=1
+                AND (SELECT count(*) FROM app.memory_forgotten_tasks)=2500
+                AND (SELECT count(*) FROM app.session_checkpoint WHERE conversation_id IN ($1,$2) AND privacy_epoch>0)=2"
+        ).bind(&main).bind(&topic).fetch_one(&db.admin).await.unwrap();
+        assert!(fenced);
+
+        let mut peak = Duration::ZERO;
+        for page in 1..=queue.0+queue.1 {
+            if page%20==1 {store.renew(&c,&f).await.unwrap();}
+            let started = Instant::now();
+            assert!(drain(&store,&c,&f).await);
+            peak=peak.max(started.elapsed());
+            if page==1 {
+                let left:i64=sqlx::query_scalar("SELECT count(*) FROM app.message WHERE content LIKE 'OLD-%'")
+                    .fetch_one(&db.admin).await.unwrap();
+                assert_eq!(left,10000-64);
+                let fresh=send(&store,&c,&f,submission("after","NEW",None)).await.unwrap();
+                assert_eq!(fresh.conversation_id,main);
+            }
+        }
+        eprintln!("D07 10000 messages pages={} peak cleanup {peak:?}",queue.0+queue.1);
+        assert!(peak < Duration::from_secs(2));
+        let complete:bool=sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM app.chat_erase_batch)
+             AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)
+             AND (SELECT count(*) FROM app.message WHERE bot_id='b' AND content='[已遗忘]' AND deleted_ms IS NULL)=10000
+             AND NOT EXISTS(SELECT FROM app.tasks WHERE objective='OLD')
+             AND EXISTS(SELECT FROM app.chat_visible WHERE bot_id='b' AND content='NEW')
+             AND EXISTS(SELECT FROM app.chat_visible WHERE bot_id='foreign' AND content='UNRELATED')"
+        ).fetch_one(&db.admin).await.unwrap();
+        assert!(complete);
+    }).await;
+}
