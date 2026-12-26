@@ -184,10 +184,14 @@ BEGIN
     WITH loaded AS (
       SELECT DISTINCT replace(split_part(source,':',-1),'"','') AS dest
       FROM control.import_chunk WHERE wid=w AND batch_id=id
+    ), required AS (
+      SELECT target,col FROM control.legacy_binding
+      -- D03 restores the sync head, so it has no entry in legacy_binding.
+      UNION ALL SELECT 'app.sync_event'::regclass,'seq'::name
     )
     SELECT FROM loaded l JOIN pg_class c ON c.relnamespace='app'::regnamespace
       AND l.dest IN (c.relname::text,'app.' || c.relname)
-    JOIN control.legacy_binding b ON b.target=c.oid
+    JOIN required b ON b.target=c.oid
     WHERE NOT EXISTS (
       SELECT FROM control.import_watermark m WHERE m.wid=w AND m.batch_id=id
         AND m.source::regclass=b.target AND m.seq_column=b.col::text

@@ -215,19 +215,56 @@ async fn all_domain_sequence_columns_are_attached_and_fenced() {
               OR (b.allow_replace AND b.target IS DISTINCT FROM to_regclass('app.feishu_chat_history')))"
         ).fetch_one(&db.admin).await.expect("role privileges");
         assert!(!invalid);
-        let exposed:bool=sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM pg_proc p
-             CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
-             WHERE p.pronamespace='control'::regnamespace
-               AND p.proname IN ('legacy_step','assign_legacy_seq','check_legacy_seq','attach_legacy_seq')
-               AND a.grantee=0 AND a.privilege_type='EXECUTE')
-             OR EXISTS(SELECT FROM pg_class c
-             CROSS JOIN LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
-             WHERE c.oid='control.legacy_binding'::regclass AND a.grantee=0)"
-        ).fetch_one(&db.admin).await.expect("public privileges");
-        assert!(!exposed);
+        let mut conn = db.admin.acquire().await.expect("owner");
+        assert!(controls_are_private(&mut conn).await);
+        // Prove that a grant to a single login cannot hide behind revoked
+        // PUBLIC privileges. Roll back each change before the next probe.
+        let role: String = sqlx::query_scalar(
+            "SELECT quote_ident(login) FROM control.principal
+            WHERE purpose='runtime' AND wid=$1",
+        )
+        .bind(db.wid)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("runtime");
+        for statement in [
+            format!("GRANT EXECUTE ON FUNCTION control.legacy_step(regclass,bigint) TO {role}"),
+            format!("GRANT SELECT ON control.legacy_binding TO {role}"),
+            "ALTER FUNCTION control.attach_legacy_seq(regclass,text,boolean) RENAME TO missing"
+                .into(),
+        ] {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("probe");
+            tx.execute(statement.as_str())
+                .await
+                .expect("temporary change");
+            assert!(!controls_are_private(&mut tx).await);
+            tx.rollback().await.expect("undo probe");
+        }
     }
     isolated(scenario).await;
+}
+
+async fn controls_are_private(conn: &mut sqlx::PgConnection) -> bool {
+    sqlx::query_scalar(
+        "WITH routines AS (
+             SELECT oid,proacl,proowner FROM pg_proc WHERE oid IN (
+                to_regprocedure('control.legacy_step(regclass,bigint)'),
+                to_regprocedure('control.assign_legacy_seq()'),
+                to_regprocedure('control.check_legacy_seq(regclass,text,boolean)'),
+                to_regprocedure('control.attach_legacy_seq(regclass,text,boolean)'))
+         )
+         SELECT (SELECT count(*)=4 FROM routines)
+           AND NOT EXISTS (SELECT FROM routines f
+               CROSS JOIN LATERAL aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) a
+               WHERE a.grantee=0)
+           AND NOT EXISTS (SELECT FROM pg_class c
+               CROSS JOIN LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+               WHERE c.oid='control.legacy_binding'::regclass AND a.grantee=0)
+           AND NOT EXISTS (SELECT FROM control.principal p
+               WHERE has_table_privilege(p.role_oid,'control.legacy_binding',
+                         'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+                  OR EXISTS(SELECT FROM routines f WHERE has_function_privilege(p.role_oid,f.oid,'EXECUTE')))"
+    ).fetch_one(conn).await.expect("control catalog")
 }
 
 #[tokio::test]
@@ -276,11 +313,6 @@ async fn seal_checks_all_loaded_targets_before_advancing_any_sequence() {
             "INSERT INTO control.import_chunk VALUES(app.current_wid(),'{batch}',$1,0,1,
                 decode(repeat('00',32),'hex'),decode(repeat('00',32),'hex'))"
         );
-        sqlx::query(&record)
-            .bind("0:some_source:app.more")
-            .execute(&mut *tx)
-            .await
-            .expect("chunk");
         tx.commit().await.expect("load");
         let counter: String = sqlx::query_scalar(
             "SELECT counter::text FROM control.legacy_binding WHERE target='app.feed'::regclass",
@@ -288,14 +320,20 @@ async fn seal_checks_all_loaded_targets_before_advancing_any_sequence() {
         .fetch_one(&db.admin)
         .await
         .expect("counter");
-        for (next, col) in [
-            (None, "id"),
-            (Some(26), "other"),
-            (Some(25), "id"),
-            (Some(24), "id"),
+        for (target, next, col) in [
+            ("more", None, "id"),
+            ("app.more", None, "id"),
+            ("app.more", Some(26), "other"),
+            ("app.more", Some(25), "id"),
+            ("app.more", Some(24), "id"),
         ] {
             let mut tx = db.import.begin().await.expect("tx");
             tx.execute(bind.as_str()).await.expect("bind");
+            sqlx::query(&record)
+                .bind(format!("0:some_source:{target}"))
+                .execute(&mut *tx)
+                .await
+                .expect("chunk");
             if let Some(next) = next {
                 sqlx::query("INSERT INTO control.import_watermark VALUES(app.current_wid(),$1,'app.more',0,$2,$3)")
                     .bind(batch).bind(i64::from(next)).bind(col).execute(&mut *tx).await.expect("watermark");
@@ -324,12 +362,59 @@ async fn seal_checks_all_loaded_targets_before_advancing_any_sequence() {
         }
         let mut tx = db.import.begin().await.expect("tx");
         tx.execute(bind.as_str()).await.expect("bind");
+        sqlx::query(&record)
+            .bind("0:some_source:more")
+            .execute(&mut *tx)
+            .await
+            .expect("bare name");
         sqlx::query(r#"INSERT INTO control.import_watermark VALUES(app.current_wid(),$1,'app."more"',25,26,'id')"#)
             .bind(batch).execute(&mut *tx).await.expect("correct");
         tx.commit().await.expect("verify");
         seal(&db.import, db.wid, batch)
             .await
             .expect("seal after correction");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn sync_chunks_need_a_verified_cursor_before_sealing() {
+    async fn scenario(db: Database) {
+        install(&db).await;
+        let batch = begin_import(&db.import, db.wid, 999).await;
+        let bind = format!(
+            "SELECT set_config('app.wid','{}',true); SELECT control.bind_batch('{batch}');",
+            db.wid
+        );
+        let mut tx = db.import.begin().await.expect("tx");
+        tx.execute(bind.as_str()).await.expect("bind");
+        tx.execute("INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+            INSERT INTO app.sync_event VALUES(app.current_wid(),202,'state',10);
+            INSERT INTO control.import_chunk SELECT app.current_wid(),current_setting('app.batch')::uuid,
+                '0:sync_events:app.sync_event',0,1,decode(repeat('00',32),'hex'),decode(repeat('00',32),'hex')")
+            .await.expect("load sync event");
+        tx.commit().await.expect("commit");
+        let err = seal(&db.import, db.wid, batch)
+            .await
+            .expect_err("sync watermark missing");
+        assert_eq!(
+            err.as_database_error().map(|e| e.message()),
+            Some("missing legacy watermark")
+        );
+        let value: Option<i64> = sqlx::query_scalar(
+            "SELECT pg_sequence_last_value(counter) FROM control.legacy_binding
+            WHERE target='app.feed'::regclass",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .expect("other sequence");
+        assert_eq!(value, None);
+        let mut tx = db.import.begin().await.expect("tx");
+        tx.execute(bind.as_str()).await.expect("bind");
+        sqlx::query("INSERT INTO control.import_watermark VALUES(app.current_wid(),$1,'app.sync_event',202,210,'seq')")
+            .bind(batch).execute(&mut *tx).await.expect("restore sync head");
+        tx.commit().await.expect("commit");
+        seal(&db.import, db.wid, batch).await.expect("valid cursor");
     }
     isolated(scenario).await;
 }
