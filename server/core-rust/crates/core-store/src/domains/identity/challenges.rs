@@ -369,14 +369,20 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        // Auto-login has no challenge row. Once the upstream session has
-        // expired, retire its uncertain cleanup without asserting success.
+        // The one-shot revoke may have been sent before a crash. Do not
+        // retain its cookie or resubmit it when its outcome is unknown.
+        sqlx::query(
+            "DELETE FROM control.identity_secrets s USING control.identity_effect f
+            WHERE f.wid=$1 AND s.wid=f.wid AND f.kind='register_revoke'
+            AND f.state='unknown' AND s.id='identity-session:grant:'||f.ref",
+        )
+        .bind(w)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        // Expiry is the only automatic close for an uncertain upstream revoke.
         sqlx::query("UPDATE control.identity_effect SET state='closed',resolution='session_expired',updated_at=$2
             WHERE wid=$1 AND kind='register_revoke' AND state='unknown' AND valid_until<=$2")
-            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='auto_login_closed',updated_at=$2
-            FROM control.identity_effect l WHERE f.wid=$1 AND l.wid=f.wid AND l.id=f.ref AND f.state='unknown'
-            AND f.kind='accept' AND l.kind='register_login' AND l.state IN ('failed','closed')")
             .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         // A consumed, expired or cancelled login cannot be continued. Close
         // its attempt without pretending to know the provider outcome.
@@ -390,13 +396,16 @@ impl PgWrite {
                 ON CONFLICT DO NOTHING").bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         // A permanently removed destination cannot acknowledge old work.
         // Retire even paused heads so they cannot hide later entries.
-        sqlx::query("UPDATE control.identity_effect f
+        let retired: Vec<String> = sqlx::query_scalar("UPDATE control.identity_effect f
             SET state='done',resolution='target_deleted',paused=false,updated_at=$2
             WHERE f.wid=$1 AND f.legacy_target IS NOT NULL AND f.state='ready' AND (
                EXISTS(SELECT FROM control.identity i WHERE i.wid=f.wid AND i.target_wid=f.legacy_target AND i.revoked_at IS NOT NULL)
                OR EXISTS(SELECT FROM control.identity_effect d WHERE d.wid=f.wid AND d.kind='delete'
-                  AND d.ref=f.legacy_target::text AND d.state='done'))")
-            .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
+                  AND d.ref=f.legacy_target::text AND d.state='done')) RETURNING f.id")
+            .bind(w).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
+        for id in retired {
+            self.settle_auto_grant(&id).await?;
+        }
         sqlx::query("DELETE FROM control.identity_nonce WHERE wid=$1 AND deadline<$2")
             .bind(w)
             .bind(at - 60_000)
@@ -438,9 +447,10 @@ impl PgWrite {
         let sql = "SELECT f.id,s.ciphertext FROM control.identity_effect f
                    LEFT JOIN control.identity_revocations r ON f.kind='logout' AND r.wid=f.wid AND r.session_id=f.ref
                    LEFT JOIN control.identity_secrets s ON f.wid=s.wid AND s.id=CASE WHEN f.kind='logout'
-                     THEN r.secret_ref ELSE 'identity-login:'||f.ref END
+                     THEN r.secret_ref WHEN f.kind='register_revoke' THEN 'identity-session:grant:'||f.ref
+                     ELSE 'identity-login:'||f.ref END
                      AND f.attempts<3 AND (f.kind<>'logout' OR (r.attempts<3 AND r.expires_at>$2))
-                   WHERE f.wid=$1 AND f.kind IN ('expire_login','logout') AND f.state='ready' AND f.due_ms<=$2
+                   WHERE f.wid=$1 AND f.kind IN ('expire_login','logout','register_revoke') AND f.state='ready' AND f.due_ms<=$2
                    ORDER BY f.updated_at,f.id LIMIT 1 FOR UPDATE OF f SKIP LOCKED";
         let row = sqlx::query_as::<_, (String, Option<String>)>(sql)
             .bind(w)
@@ -466,9 +476,11 @@ impl PgWrite {
     pub async fn retry_change(&mut self, id: &str, rejection: Option<Rejection>) -> Result<()> {
         let n = sqlx::query(
             "UPDATE control.identity_effect SET state='ready',updated_at=$3,
-                    rejection=coalesce($4,rejection),attempts=attempts+($4::text IS NOT NULL)::int,
+                    rejection=coalesce($4,rejection),
+                    attempts=attempts+($4::text IS NOT NULL OR starts_with(id,'grant_logout:'))::int,
                     paused=($4 IS NOT NULL AND attempts>=9),
-                    due_ms=CASE WHEN $4 IS NULL THEN 0 ELSE $3+1000*(1 << least(8,attempts)) END
+                    due_ms=CASE WHEN $4 IS NULL AND NOT starts_with(id,'grant_logout:') THEN 0
+                        ELSE $3+1000*(1 << least(8,attempts)) END
                     WHERE wid=$1 AND id=$2 AND state='sending' AND kind IN
                     ('login','revoked','rotated','deleted','isolate','profile','legacy_logout','rotation_log','legacy_hold')",
         )
@@ -487,6 +499,15 @@ impl PgWrite {
     // None means a missing/corrupt/expired secret. Retire only that item.
     pub async fn finish_revoke(&mut self, id: &str, success: Option<bool>) -> Result<()> {
         let w = self.context().wid();
+        if let Some(grant) = id.strip_prefix("register_revoke:") {
+            let state = match success {
+                Some(true) => "done",
+                Some(false) => "unknown",
+                None => "failed",
+            };
+            self.finish_identity_effect(id, state).await?;
+            return self.drop_grant_secret(grant).await;
+        }
         if success == Some(false) {
             let at = now();
             let n=sqlx::query("UPDATE control.identity_effect f SET state='ready',updated_at=$3,due_ms=$3+60000

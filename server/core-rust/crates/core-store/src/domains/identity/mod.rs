@@ -16,6 +16,7 @@ mod projection;
 pub use ports::*;
 mod challenges;
 mod dispatch;
+mod grants;
 pub use dispatch::{DispatchOutcome, DispatchReceipt};
 mod directory;
 mod links;

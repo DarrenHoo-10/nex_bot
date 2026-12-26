@@ -167,6 +167,8 @@ pub trait LegacyAccounts: Send + Sync {
         call: &'a Call,
     ) -> Pending<'a, ()>;
     fn accept<'a>(&'a self, grant: LegacyGrant<'a>, call: &'a Call) -> Pending<'a, Login>;
+    /// Retire this undelivered grant, including a possible late accept.
+    fn cancel_grant<'a>(&'a self, wid: Uuid, grant: Uuid, call: &'a Call) -> Pending<'a, ()>;
     /// N revalidates the original credential and the exact session before
     /// granting G permission to block a different client or isolate an account.
     fn prepare_revoke<'a>(

@@ -60,6 +60,9 @@ impl Registration for InteractiveReceipt<'_> {
         if prior != "sending" {
             return Err(CoreError::Conflict);
         }
+        if self.kind == "register_login" && self.state == "unknown" {
+            tx.release_auto_grant(self.id).await?;
+        }
         if let Some(ticket) = self.ticket {
             sqlx::query("UPDATE control.identity_effect SET link_ticket_digest=$2 WHERE wid=app.current_wid() AND id=$1")
                 .bind(self.id).bind(ticket).execute(tx.connection()).await.map_err(db_error)?;
@@ -72,6 +75,7 @@ impl PgWrite {
     /// One precommitted auto-login attempt owns at most one revoke attempt.
     /// A lost commit reply can be reconciled without sending another logout.
     pub async fn begin_registration_revoke(&mut self, login: &str, expires: i64) -> Result<()> {
+        self.withdraw_grant_cleanup(login, "grant_refused").await?;
         sqlx::query("UPDATE control.identity_effect SET state='failed',updated_at=$2,resolution='auto_login_failed'
           WHERE wid=app.current_wid() AND id=$1 AND kind='register_login' AND state='sending'")
             .bind(login).bind(now()).execute(self.connection()).await.map_err(db_error)?;
@@ -112,8 +116,11 @@ impl PgWrite {
         if kind == "delete" || object.is_empty() {
             return Err(CoreError::Invalid);
         }
-        sqlx::query("UPDATE control.identity_effect SET state='closed',updated_at=$4,resolution='superseded:'||$1
-          WHERE wid=app.current_wid() AND kind=$2 AND ref=$3 AND state='unknown'")
+        sqlx::query("UPDATE control.identity_effect f SET state='closed',updated_at=$4,resolution='superseded:'||$1
+          WHERE f.wid=app.current_wid() AND f.kind=$2 AND f.ref=$3 AND f.state='unknown'
+          AND (f.kind<>'register_login' OR NOT EXISTS(
+            SELECT FROM control.identity_effect g WHERE g.wid=f.wid AND g.id='grant_logout:'||f.id
+              AND g.state IN ('ready','sending','unknown')))")
           .bind(id).bind(kind).bind(object).bind(now()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }

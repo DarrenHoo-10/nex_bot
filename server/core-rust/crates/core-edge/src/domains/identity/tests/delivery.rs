@@ -39,7 +39,7 @@ impl CallbackSink for Receiver {
     }
 }
 
-async fn edge_tick(f: &Fixture, recover: bool) {
+pub(super) async fn edge_tick(f: &Fixture, recover: bool) {
     edge_tick_with_stop(f, recover, CancellationToken::new()).await;
 }
 

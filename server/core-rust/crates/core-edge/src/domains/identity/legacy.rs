@@ -196,6 +196,25 @@ impl LegacyAccounts for NodeAccounts {
                 .await
         })
     }
+    fn cancel_grant<'a>(&'a self, wid: Uuid, grant: Uuid, call: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let answer: Value = self
+                .command(
+                    "/internal/legacy/accept",
+                    wid,
+                    None,
+                    json!({"grantId":grant,"cancel":true}),
+                    call,
+                )
+                .await?;
+            if answer["grantId"] != grant.to_string()
+                || !matches!(answer["status"].as_str(), Some("revoked" | "absent"))
+            {
+                return Err(CoreError::Busy);
+            }
+            Ok(())
+        })
+    }
     fn prepare_revoke<'a>(
         &'a self,
         wid: Uuid,

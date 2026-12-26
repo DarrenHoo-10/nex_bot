@@ -456,7 +456,9 @@ impl Gateway {
         {
             let mut response = json!(login);
             response["status"] = json!("registered");
-            response["needsNickname"] = json!(true);
+            if login.needs_nickname {
+                response["needsNickname"] = json!(true);
+            }
             return self.cookie(
                 reply(201, response),
                 &login.token,

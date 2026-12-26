@@ -47,6 +47,7 @@ impl Gateway {
                     }
                     let ceiling = expires <= s.expires && expires - at <= 1_800_000;
                     Login {
+                        needs_nickname: false,
                         token: if ceiling { old.to_owned() } else { token()? },
                         session_id: session.id.clone(),
                         expires_at: if ceiling { s.expires } else { expires },
@@ -260,6 +261,21 @@ impl Gateway {
             })
         };
         match change.kind.as_str() {
+            "legacy_logout" if change.id.starts_with("grant_logout:") => {
+                let (wid, grant): (Uuid, Uuid) =
+                    serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;
+                if change.id != format!("grant_logout:{grant}") {
+                    return Err(CoreError::Invalid);
+                }
+                if self.read().await?.legacy_deleted(wid).await? {
+                    return Ok(());
+                }
+                self.admit_legacy(wid).await?;
+                self.bindings
+                    .legacy
+                    .cancel_grant(wid, grant, &sending()?)
+                    .await
+            }
             "legacy_logout" => {
                 let (wid, id, version): (Uuid, String, u64) =
                     serde_json::from_str(&change.reference).map_err(|_| CoreError::Invalid)?;

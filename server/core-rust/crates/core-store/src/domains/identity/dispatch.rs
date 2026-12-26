@@ -53,7 +53,7 @@ impl Registration for DispatchReceipt<'_> {
                 Err(CoreError::Conflict)
             };
         }
-        let revoke = matches!(kind.as_str(), "logout" | "expire_login");
+        let revoke = matches!(kind.as_str(), "logout" | "expire_login" | "register_revoke");
         if state != "sending"
             || revoke
                 != matches!(
@@ -64,7 +64,10 @@ impl Registration for DispatchReceipt<'_> {
             return Err(CoreError::Conflict);
         }
         match self.outcome {
-            DispatchOutcome::Delivered => tx.finish_identity_effect(self.id, "done").await?,
+            DispatchOutcome::Delivered => {
+                tx.finish_identity_effect(self.id, "done").await?;
+                tx.settle_auto_grant(self.id).await?;
+            }
             DispatchOutcome::Retry(reason) => tx.retry_change(self.id, reason).await?,
             DispatchOutcome::Revoked(result) => tx.finish_revoke(self.id, result).await?,
             DispatchOutcome::RevocationNotSent => {

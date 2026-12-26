@@ -76,6 +76,11 @@ pub struct Bindings {
     pub events: Arc<dyn IdentityChanges>,
 }
 type Flights<T> = Mutex<HashMap<String, std::sync::Weak<tokio::sync::OnceCell<T>>>>;
+#[derive(Clone, Copy)]
+enum Reservation<'a> {
+    Challenge(&'a PendingLogin, i64),
+    AutoGrant(Uuid, &'a Upstream),
+}
 async fn flight<T>(flights: &Flights<T>, id: &str) -> Arc<tokio::sync::OnceCell<T>> {
     let mut table = flights.lock().await;
     table.retain(|_, v| v.strong_count() > 0);
@@ -205,7 +210,7 @@ impl Gateway {
         kind: &str,
         reference: &str,
         call: &Call,
-        claim: Option<(&PendingLogin, i64)>,
+        claim: Option<Reservation<'_>>,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         let (id, value, fence) = self
@@ -232,22 +237,31 @@ impl Gateway {
         kind: &str,
         reference: &str,
         call: &Call,
-        claim: Option<(&PendingLogin, i64)>,
+        claim: Option<Reservation<'_>>,
         work: impl Future<Output = Result<T>>,
     ) -> Result<(String, T, core_domain::access::WriteFence)> {
         let id = Uuid::new_v4().to_string();
         let mut tx = self.write(call).await?;
         let fence = tx.fence().clone();
-        if let Some((p, max)) = claim {
-            tx.claim_login(p, max).await?;
-        }
+        let pending = match claim {
+            Some(Reservation::Challenge(p, max)) => {
+                tx.claim_login(p, max).await?;
+                Some(p)
+            }
+            Some(Reservation::AutoGrant(target, upstream)) => {
+                tx.reserve_auto_grant(reference, target, upstream, &self.vault)
+                    .await?;
+                None
+            }
+            None => None,
+        };
         tx.begin_interactive(&id, kind, reference).await?;
         if let Err(e) = tx.commit().await {
-            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            self.unsent(&id, pending).await?;
             return Err(e);
         }
         if let Err(e) = call.check().and_then(|_| self.fault(14)) {
-            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            self.unsent(&id, pending).await?;
             return Err(e);
         }
         let failure = match work.await {
@@ -261,16 +275,18 @@ impl Gateway {
                 ..
             }
         ) {
-            self.unsent(&id, claim.map(|(p, _)| p)).await?;
+            self.unsent(&id, pending).await?;
             return Err(provider::unreachable());
         }
         let state = match &failure {
+            CoreError::Forbidden if matches!(claim, Some(Reservation::AutoGrant(..))) => "failed",
             CoreError::Identity {
                 status: 400..=499, ..
             } => "failed",
             _ => "unknown",
         };
-        self.store
+        let receipt = self
+            .store
             .register_result(
                 &self.ctx,
                 &fence,
@@ -281,7 +297,13 @@ impl Gateway {
                     ticket: None,
                 },
             )
-            .await?;
+            .await;
+        if matches!(claim, Some(Reservation::AutoGrant(..)))
+            && (state == "unknown" || receipt.is_err())
+        {
+            return Err(CoreError::UnknownEffect);
+        }
+        receipt?;
         Err(failure)
     }
 }
@@ -433,7 +455,7 @@ impl Gateway {
             return DispatchOutcome::RevocationNotSent;
         }
         let held = cipher.and_then(|cipher| {
-            if id.starts_with("logout:") {
+            if id.starts_with("logout:") || id.starts_with("register_revoke:") {
                 self.vault.open::<Upstream>(&cipher).ok().map(Some)
             } else {
                 self.vault

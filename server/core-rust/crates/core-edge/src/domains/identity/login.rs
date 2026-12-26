@@ -388,7 +388,7 @@ impl Gateway {
                 route,
                 &p.id,
                 call,
-                Some((p, max)),
+                Some(Reservation::Challenge(p, max)),
                 self.provider.exchange(route, payload, ip),
             )
             .await;
@@ -660,12 +660,16 @@ impl Gateway {
                 digest: &hash(&token),
             })
             .await?;
-            if let Some(suggestion) = request.new_account {
+            let needs_nickname = if let Some(suggestion) = request.new_account {
                 tx.nickname_onboarding(Some(suggestion)).await?;
-            }
+                tx.identity_profile().await?.needs_nickname
+            } else {
+                false
+            };
             self.commit_login(tx, &hash(&token)).await?;
             self.remember(&id, 1).await;
             Login {
+                needs_nickname,
                 token,
                 session_id: id,
                 expires_at: expires,
@@ -703,17 +707,18 @@ impl Gateway {
                 instance,
                 name: request.name,
             };
+            let automatic = matches!(request.auth, Authorization::Registration(_));
             let (effect, login, _) = self
                 .send_interactive(
                     "accept",
                     grant_id,
                     call,
-                    None,
+                    automatic.then_some(Reservation::AutoGrant(target, u)),
                     self.bindings.legacy.accept(grant, call),
                 )
                 .await
                 .map_err(|e| {
-                    if retry_issuance(&e) {
+                    if !automatic && retry_issuance(&e) {
                         CoreError::UnknownEffect
                     } else {
                         e
@@ -761,25 +766,30 @@ impl Gateway {
                 tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
                     .await?;
                 tx.finish_legacy_grant(&effect, grant_id).await?;
-                if tx.commit().await.is_err() || self.fault(19).is_err() {
-                    let found = self
-                        .read()
-                        .await?
-                        .legacy(&sha(login.token.as_bytes()))
-                        .await?;
-                    if !found.is_some_and(|l| {
-                        l.wid == target
-                            && l.session == locator.session
-                            && l.subject == locator.subject
-                            && l.issuer == locator.issuer
-                    }) {
-                        return Err(CoreError::UnknownEffect);
-                    }
+                if automatic {
+                    tx.disarm_auto_grant(grant_id).await?;
                 }
-                Ok(())
+                tx.commit().await?;
+                self.fault(19)
             }
             .await;
-            recorded.map_err(|_| CoreError::UnknownEffect)?;
+            if recorded.is_err() {
+                // The locator and the disarmed cleanup are one commit. If
+                // the read is inconclusive the durable reservation decides.
+                let found = async {
+                    self.read()
+                        .await?
+                        .legacy(&sha(login.token.as_bytes()))
+                        .await
+                }
+                .await;
+                if !matches!(found, Ok(Some(l)) if l.wid == target
+                    && l.session == locator.session && l.subject == locator.subject
+                    && l.issuer == locator.issuer)
+                {
+                    return Err(CoreError::UnknownEffect);
+                }
+            }
             login
         };
         Ok(login)

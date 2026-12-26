@@ -45,6 +45,7 @@ impl LegacyAccounts for Dependencies {
     ) -> Pending<'a, Login> {
         Box::pin(async move {
             Ok(Login {
+                needs_nickname: false,
                 session_id: s.id.clone(),
                 token: "legacy-next".into(),
                 version: 1,
@@ -91,6 +92,7 @@ impl LegacyAccounts for Dependencies {
                 assert!(g.new_account.is_none());
             }
             Ok(Login {
+                needs_nickname: g.new_account.is_some(),
                 token: "enrolled".into(),
                 session_id: "new-client".into(),
                 version: 1,
@@ -99,6 +101,9 @@ impl LegacyAccounts for Dependencies {
                 expires_at: now() + MONTH,
             })
         })
+    }
+    fn cancel_grant<'a>(&'a self, _: Uuid, _: Uuid, _: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::Busy) })
     }
     fn prepare_revoke<'a>(
         &'a self,

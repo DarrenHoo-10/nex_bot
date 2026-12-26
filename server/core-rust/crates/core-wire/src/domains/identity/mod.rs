@@ -8,6 +8,10 @@ pub const CHECK: &str = "/internal/identity/check";
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Login {
+    // N returns this only after accepting onboarding in the grant transaction.
+    // G exposes it only on the registration response.
+    #[serde(default, skip_serializing)]
+    pub needs_nickname: bool,
     pub token: String,
     pub session_id: String,
     pub expires_at: i64,
