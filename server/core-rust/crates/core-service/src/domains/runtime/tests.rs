@@ -1409,6 +1409,13 @@ async fn job_facts_trace_delegates_and_job_rounds_to_the_original_input() {
             SELECT app.current_wid(),c,'b','fixture',c,'queued',100,101,'personal' FROM unnest(ARRAY['job','delegate','lost']) c;
             INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
              VALUES(app.current_wid(),'j','b','job','t','job','{}','job',1);
+            INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+                run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+             VALUES(app.current_wid(),'job-run','job','personal','fixture','job','b','job-session',1,'worker','model',1,'model','active',100);
+            INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+                assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+             VALUES(app.current_wid(),'call','job','job-run','personal','fixture','job','b','job-session','entry','provider',
+                'agent.delegate','1','connector','b','{}','{}',repeat('a',64),'executing',100);
             INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,created_at)
              VALUES(app.current_wid(),'a','call','job','b','b','delegate','delegate','job',1,'running','{}',1);").await;
         let mut read=d.store.read(&d.ctx).await.unwrap();

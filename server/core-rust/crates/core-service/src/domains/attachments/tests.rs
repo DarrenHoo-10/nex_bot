@@ -1098,10 +1098,11 @@ async fn lifecycle_cleanup_tracks_private_objects_and_never_duplicates_legacy_de
         let f = ctx.claim(&store, &call()).await.unwrap();
         let links = Proof(ctx.clone(), AtomicBool::new(true));
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, MESSAGES).await;
         db.seed(&store,&ctx,&f,"
            INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at,message_id)
             VALUES(app.current_wid(),'private','first','text/plain',4,'b','s',1,NULL),
-                  (app.current_wid(),'shared','second','text/plain',4,'b','s',1,'retained');
+                  (app.current_wid(),'shared','second','text/plain',4,'b','s',1,'message');
            INSERT INTO app.attachment_objects VALUES(app.current_wid(),'private','key1',repeat('a',64)),
                (app.current_wid(),'shared','key2',repeat('b',64));
            INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase)

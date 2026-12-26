@@ -217,6 +217,10 @@ mod tests {
                 .await
                 .expect("claim");
             db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+        INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+        INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status)
+        VALUES(app.current_wid(),'b','personal','local-owner','active');
+        INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'b','local-owner');
         INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
         VALUES(app.current_wid(),'r','b','p','x','interval',60000,'UTC',1,60001,1,1,'monitor');
         INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts,retry_at)

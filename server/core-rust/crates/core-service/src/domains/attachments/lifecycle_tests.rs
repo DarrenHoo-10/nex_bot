@@ -27,13 +27,14 @@ async fn pages(db: Database) {
     let links = Arc::new(Proof(ctx.clone(), AtomicBool::new(true)));
     let adapter = AttachmentLifecycle::new(links);
     db.seed(&store, &ctx, &f, SEED).await;
+    db.seed(&store, &ctx, &f, MESSAGES).await;
     db.seed(&store,&ctx,&f,"
         INSERT INTO app.archive_upload(wid,id,session_id,bot_id,name,mime,size,updated)
             SELECT app.current_wid(),'a'||i,'s','b','a','text/plain',1,1 FROM generate_series(1,128) i;
         INSERT INTO app.file_annotations(wid,bot_id,revision,id,\"start\",\"end\",ciphertext)
             SELECT app.current_wid(),'b','revision','n'||i,0,1,'test' FROM generate_series(1,64) i;
         INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at,message_id)
-            VALUES(app.current_wid(),'shared','saved','text/plain',4,'b','s',1,'shared');
+            VALUES(app.current_wid(),'shared','saved','text/plain',4,'b','s',1,'message');
         INSERT INTO app.archive_upload(wid,id,session_id,bot_id,name,mime,size,updated,complete)
             VALUES(app.current_wid(),'shared','s','b','saved','text/plain',4,1,true);
         INSERT INTO app.archive_part(wid,id,part,digest,ciphertext)

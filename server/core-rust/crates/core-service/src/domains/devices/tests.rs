@@ -2100,6 +2100,9 @@ async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect()
             .await
             .unwrap();
         tx.commit().await.unwrap();
+        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
+        db.seed(&store, &ctx, &f, &tool_parent(&pair.device_id, "stalled"))
+            .await;
         let app = device_app(&store, &ctx, &pair.device_id);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2152,8 +2155,15 @@ async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect()
             Some(EffectState::Unknown)
         );
         drop(read);
-        // No app.tasks row in this fixture. Reconnect must use the durable
-        // cancellation, even after the task has moved to review.
+        // The FK requires a real task. Once it is in review the task status
+        // alone cannot tell the reconnect path that a stop was requested.
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.tasks SET status='needs_reconciliation' WHERE id='task'",
+        )
+        .await;
         let mut reconnected = connect_device(addr, &pair.token).await;
         let cancel = json!({"type":"cancel","callId":"stalled","argumentHash":cmd["argumentHash"]});
         assert_eq!(json_frame(&mut reconnected).await, cancel);

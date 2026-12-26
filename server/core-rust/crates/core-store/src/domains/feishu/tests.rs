@@ -2020,8 +2020,19 @@ async fn job_reports_follow_origin_and_masked_delegated_approval_is_app_only() {
  INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active');
  INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'background','bot','fixture','open');
  INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at) VALUES(app.current_wid(),'job-task','bot','fixture','background','running',1,100);
+ INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id) VALUES(app.current_wid(),'bot','fixture','personal');
+ INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'source-topic','bot','fixture','open');
+ INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+ VALUES(app.current_wid(),'origin','bot','fixture','source-topic','succeeded',1,100,10);
  INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at) VALUES(app.current_wid(),'job','bot','background','origin','label','{}','job-key',1);
  INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,task_id,state,conversation_id) VALUES(app.current_wid(),'a','c','m','p2p','alice',1,'origin','routed','source-topic');
+ INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+     run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+  VALUES(app.current_wid(),'job-run','job-task','personal','fixture','background','bot','job-session',1,'worker','model',1,'model','active',100);
+ INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+     assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+  VALUES(app.current_wid(),'call','job-task','job-run','personal','fixture','background','bot','job-session','entry','provider',
+     'agent.delegate','1','connector','other','{}','{}',repeat('a',64),'executing',100);
  INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,created_at)
  VALUES(app.current_wid(),'delegate','call','job-task','bot','other','child','delegated','job-task',1,'running','{}',1)").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();

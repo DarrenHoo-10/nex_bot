@@ -71,6 +71,12 @@ impl Device {
 }
 
 impl LiveSessions for Device {
+    fn is_current(&self, key: &str, socket: Uuid, generation: Uuid) -> bool {
+        key == "device:pi:s"
+            && socket == self.socket
+            && generation == Uuid::from_u128(self.generation.load(Ordering::SeqCst) as u128)
+    }
+
     fn lookup<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
@@ -419,7 +425,12 @@ async fn dcp_card_refusal_timeout_generation_and_page_recheck() {
         let reply = device.send(&state, &ctx, &del).await;
         assert_eq!(reply["data"]["deleted"], true, "{reply}");
         assert_eq!(device.memory.0.lock().unwrap().len(), 1);
-        assert_eq!(device.send(&state, &ctx, &del).await["ok"], false);
+        // D24 acknowledges a committed deletion without reopening the
+        // target, issuing another approval or disclosing the old payload.
+        let replay = device.send(&state, &ctx, &del).await;
+        assert_eq!(replay["ok"], true, "{replay}");
+        assert!(replay["data"].is_null());
+        assert_eq!(device.memory.0.lock().unwrap().len(), 1);
         assert_eq!(device.cards.load(Ordering::SeqCst), 5);
         assert_eq!(counts(&db).await, (4, 4, 1, 1));
     })

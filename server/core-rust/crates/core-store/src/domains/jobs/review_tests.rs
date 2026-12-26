@@ -122,6 +122,16 @@ async fn external_caller_cannot_manage_owner_job_but_can_stop_external_round() {
         let (store, ctx, f) = setup(&db).await;
         let p = Adapter::default();
         let key = VaultKey::from_root(&[9; 32], None).expect("key");
+        db.seed(&store,&ctx,&f,"INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+            VALUES(app.current_wid(),'external','b','local-owner','main','running',1,100);
+            INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,
+            runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+            VALUES(app.current_wid(),'run','external','personal','local-owner','main','b','session',1,'worker','model',1,'m','active',1,NULL);
+            INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+            assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+            SELECT app.current_wid(),action,'external','run','personal','local-owner','main','b','session','entry',action,
+                action,'1','connector','external','{}','{}',repeat('a',64),'executing',1
+            FROM unnest(ARRAY['job.stop','job.message']) action").await;
         let mut tx = store.write(&ctx, &f).await.expect("tx");
         tx.lock_workflow().await.expect("lock");
         for id in ["personal", "external"] {
@@ -144,7 +154,7 @@ async fn external_caller_cannot_manage_owner_job_but_can_stop_external_round() {
             assert_eq!(page["jobs"][0]["stage"], stage);
         }
         for action in ["job.stop", "job.message"] {
-            let call = json!({"task_id":"external","bot_id":"b","tool_name":action,"id":action,"argument_hash":"h"});
+            let call = json!({"task_id":"external","bot_id":"b","tool_name":action,"id":action,"argument_hash":"a".repeat(64)});
             assert!(
                 tx.job_tool(&p, &key, &call, &json!({"jobId":"personal"}))
                     .await
@@ -218,6 +228,8 @@ async fn ten_thousand_history_rows_use_bounded_work_and_database_pages() {
             SELECT app.current_wid(),'t:'||i,'b','local-owner','c'||i,'succeeded',i,i+100,i+1 FROM generate_series({n},{end})i;
             INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
             SELECT app.current_wid(),'j'||i,'b','c'||i,'title','{{}}','x'||i,i FROM generate_series({n},{end})i;
+            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+            SELECT app.current_wid(),'m'||i,'b','local-owner',i,'assistant','result','job-report:r'||i,'report',i FROM generate_series({n},{end})i;
             INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
             SELECT app.current_wid(),'r'||i,'j'||i,'t:'||i,'ready','ok',1,'m'||i,i+1 FROM generate_series({n},{end})i;",end=n+49)).await;
         }
@@ -347,6 +359,9 @@ async fn failed_merge_and_resource_wake_are_isolated() {
         .execute(tx.connection())
         .await
         .expect("end");
+        sqlx::query("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+            VALUES($1,'m','b','local-owner',1,'assistant','result','merge-report','report',6)")
+            .bind(db.wid).execute(tx.connection()).await.expect("report message");
         sqlx::query("INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
             SELECT $1,j.id,j.id,t.id,'ready','ok',0,'m',6 FROM app.agent_jobs j JOIN app.tasks t ON (t.wid,t.conversation_id)=(j.wid,j.conversation_id) WHERE j.wid=$1").bind(db.wid).execute(tx.connection()).await.expect("report");
         tx.merge_jobs(&p, 8).await.expect("merge");
@@ -483,6 +498,8 @@ async fn automatic_archive_wraps_before_sleep_and_keeps_unblocked_jobs_of_the_sa
             SELECT app.current_wid(),'t:'||i,'b','local-owner','conv'||i,'failed',1,50,2 FROM unnest(ARRAY[1,2,101])i;
             INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
             SELECT app.current_wid(),'j'||i,'b','conv'||i,'test','{}','s'||i,1 FROM generate_series(1,101)i ORDER BY i;
+            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+            SELECT app.current_wid(),'m'||i,'b','local-owner',i,'assistant','result','job-report:r'||i,'report',i FROM unnest(ARRAY[1,2,101])i;
             INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
             SELECT app.current_wid(),'r'||i,'j'||i,'t:'||i,'failed','test',1,'m'||i,2 FROM unnest(ARRAY[1,2,101])i;
             INSERT INTO app.job_archive_state VALUES(app.current_wid(),'j1','t:1',1,NULL,3,'manual','restore');").await;
