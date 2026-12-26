@@ -65,9 +65,15 @@ pub async fn forget(
     )
     .await?;
     tx.queue_forget(&entry).await?;
-    let response = tx.apply_forget(OWNER, &id, Some(&*config.chat)).await?;
+    // First make the per-source read barrier durable. A failed cleanup
+    // leaves this plan pending, never a false completion or a global outage.
     tx.commit().await?;
     config.ready.store(true, Ordering::Release);
+    let mut tx = store.write(ctx, fence).await?;
+    let response = tx
+        .apply_forget(OWNER, &id, Some(&*config.chat), config.erasers.as_deref())
+        .await?;
+    tx.commit().await?;
     Ok(response)
 }
 async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
@@ -84,26 +90,31 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     }
     let pending = tx.pending_forget().await?;
     tx.commit().await?;
+    config.ready.store(true, Ordering::Release);
+    let backlog = pending.len() == 16;
     if !pending.is_empty() {
-        let mut failed = false;
         for key in pending {
             let mut tx = store.write(ctx, fence).await?;
-            match tx.apply_forget(OWNER, &key, Some(&*config.chat)).await {
+            match tx
+                .apply_forget(OWNER, &key, Some(&*config.chat), config.erasers.as_deref())
+                .await
+            {
                 Ok(_) => {
                     tx.commit().await?;
                 }
                 Err(_) => {
-                    failed = true;
+                    drop(tx);
+                    let mut retry = store.write(ctx, fence).await?;
+                    retry.defer_forget(&key).await?;
+                    retry.commit().await?;
                     eprintln!("memory.due: forget replay failed");
                 }
             }
         }
-        if failed {
-            return Err(CoreError::Busy);
+        if backlog {
+            return Ok(Some(Instant::now()));
         }
-        return Ok(Some(Instant::now()));
     }
-    config.ready.store(true, Ordering::Release);
     if matches!(run.phase, jobs::Phase::Recover) {
         return Ok(Some(Instant::now()));
     }

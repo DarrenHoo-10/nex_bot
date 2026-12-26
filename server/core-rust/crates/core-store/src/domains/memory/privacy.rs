@@ -1,5 +1,7 @@
 use super::*;
 use crate::domains::conversations::Services;
+
+pub type Erasers = dyn ForgetHooks<PgWrite>;
 use core_domain::legacy_crypto::WorkspaceCipher;
 
 impl<M: Send> PgTx<M> {
@@ -368,14 +370,22 @@ impl PgWrite {
         self.lock_workflow().await?;
         Ok(vals!(
             self,
-            "SELECT id FROM app.memory_forget_rules WHERE status<>'completed' ORDER BY created_at,id LIMIT 16 FOR UPDATE"
+            "SELECT f.id FROM app.memory_forget_rules f LEFT JOIN app.memory_forget_retry r ON f.wid=r.wid AND f.id=r.rule_id
+             WHERE f.status<>'completed' AND coalesce(r.due,0)<=$1 ORDER BY f.created_at,f.id LIMIT 16 FOR UPDATE OF f",now()
         ))
+    }
+    pub async fn defer_forget(&mut self, key: &str) -> Result<()> {
+        self.lock_workflow().await?;
+        exec!(self,"INSERT INTO app.memory_forget_retry SELECT wid,id,$2 FROM app.memory_forget_rules WHERE id=$1 AND status<>'completed'
+          ON CONFLICT(wid,rule_id) DO UPDATE SET due=excluded.due",key,now()+30_000);
+        Ok(())
     }
     pub async fn apply_forget(
         &mut self,
         owner: &str,
         key: &str,
         hooks: Option<&Services>,
+        erasers: Option<&Erasers>,
     ) -> Result<Value> {
         self.lock_workflow().await?;
         self.check_owner(owner)?;
@@ -392,6 +402,22 @@ impl PgWrite {
         if status == "completed" {
             return Ok(response);
         }
+        let erasers = erasers.ok_or(CoreError::MissingService)?;
+        if !p.tasks.is_empty() {
+            erasers.redact_routine_receipts(self, &p.tasks).await?;
+            erasers.redact_job_receipts(self, &p.tasks).await?;
+            let remaining:bool=val!(self,"WITH calls AS (SELECT id,task_id,target_id,tool_name FROM app.tool_calls WHERE wid=app.current_wid()),
+                origins AS (SELECT routine_id FROM app.routine_origins WHERE task_id=ANY($1))
+                SELECT EXISTS(SELECT FROM app.routine_tool_receipts r JOIN calls c ON r.call_id=c.id WHERE
+                (c.task_id=ANY($1) OR (c.tool_name='routine.save' AND EXISTS(SELECT FROM origins o WHERE c.target_id=o.routine_id OR 'tool:'||c.id=o.routine_id)))
+                AND r.result_json::jsonb<>jsonb_build_object('forgotten',true))
+                OR EXISTS(SELECT FROM app.job_tool_receipts r JOIN calls c ON r.call_id=c.id WHERE c.task_id=ANY($1)
+                AND r.result_json::jsonb<>jsonb_build_object('forgotten',true))",&p.tasks);
+            if remaining {
+                return Err(CoreError::Conflict);
+            }
+        }
+        erasers.redact_related(self, &p).await?;
         exec!(
             self,
             "INSERT INTO app.memory_privacy_maintenance VALUES(app.current_wid(),1,1) ON CONFLICT(wid,id) DO UPDATE SET active=1"
@@ -532,6 +558,11 @@ impl PgWrite {
         if !p.tasks.is_empty() || !p.messages.is_empty() {
             self.erase_tasks(&p, hooks).await?;
         }
+        exec!(
+            self,
+            "DELETE FROM app.memory_forget_retry WHERE rule_id=$1",
+            key
+        );
         exec!(
             self,
             "UPDATE app.memory_forget_rules SET status='completed',completed_at=$2 WHERE id=$1",

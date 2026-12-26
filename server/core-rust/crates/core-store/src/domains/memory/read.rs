@@ -10,6 +10,7 @@ const SOURCES: &str = r#"
    SELECT e.*,concat_ws(E'\n',e.title,e.summary,e.open_items,e.refs_json,e.detail_json) AS body
    FROM app.conversation_episodes e JOIN app.bots b ON b.id=e.bot_id
    WHERE b.owner_user_id=$1 AND b.status<>'deleted'
+    AND e.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='episodes')
     AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.id=e.conversation_id AND c.status='deleted')
     AND (NOT $2 OR e.conversation_id IN (SELECT conversation_id FROM public_chat))
     AND NOT EXISTS(SELECT FROM app.message m LEFT JOIN app.memory_forgotten_tasks f ON m.task_id=f.task_id
@@ -18,6 +19,7 @@ const SOURCES: &str = r#"
  ), originals AS (
    SELECT m.id,m.content,m.bot_id,m.created_at,m.role FROM app.chat_visible m JOIN app.bots b ON b.id=m.bot_id
     WHERE m.owner_user_id=$1 AND b.owner_user_id=$1 AND b.status<>'deleted' AND m.content<>'[已遗忘]'
+    AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages')
     AND (NOT $2 OR m.conversation_id IN (SELECT conversation_id FROM public_chat))
     AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
  )
@@ -44,6 +46,7 @@ const NOTE: &str = r#"
     'status',n.status,'supersededBy',n.superseded_by,'contentHash',n.content_hash,'createdAt',n.created_at) extra
  FROM app.workspace_memories n
  WHERE n.wid=app.current_wid() AND n.workspace_id='personal' AND n.owner_user_id=$1 AND n.status='active'
+ AND n.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories')
  AND NOT $2 AND (
    (n.scope='bot' AND n.bot_id=$3 AND $3<>'' AND NOT $10)
    OR (n.scope='workspace' AND NOT $10)
@@ -203,7 +206,6 @@ impl<M: Send> PgTx<M> {
      SELECT {projection}
      FROM live l LEFT JOIN app.memory_vectors v ON v.wid=app.current_wid() AND v.ref_id=l.id AND v.kind=$7 AND v.model=$5 AND ($6=0 OR v.dims=$6)
      WHERE (cardinality($4)=0 OR l.id=ANY($4)) {candidates} {missing}
-     AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')
      ORDER BY l.updated_at DESC,l.id LIMIT $8 OFFSET $14");
         let (model, dims) = filter.model.unwrap_or(("", 0));
         let mut result = Vec::new();
@@ -276,8 +278,7 @@ impl<M: Send> PgTx<M> {
       FROM app.memory_document_versions v WHERE v.document_id=d.id AND v.wid=d.wid AND v.version<d.version
       AND $4::bigint<>0 AND NOT $2 AND $5='' ORDER BY (v.version=$4) DESC,v.version DESC LIMIT 1))
     FROM app.memory_documents d JOIN app.memory_content c ON c.document_id=d.id WHERE d.id=$3 AND {DOCUMENT_VISIBLE}
-    AND (d.scope='workspace' OR EXISTS(SELECT FROM app.bots b WHERE b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted'))
-    AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')");
+    AND (d.scope='workspace' OR EXISTS(SELECT FROM app.bots b WHERE b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted'))");
         opt!(
             self,
             &sql,
@@ -328,7 +329,7 @@ impl PgRead {
     pub async fn superseded_count(&mut self, owner: &str) -> Result<i64> {
         self.check_owner(owner)?;
         Ok(val!(self,"SELECT count(*) FROM app.workspace_memories WHERE status='superseded' AND owner_user_id=$1 AND scope<>'bot' AND workspace_id='personal'
-     AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')",owner))
+     AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories')",owner))
     }
 }
 
@@ -345,7 +346,7 @@ impl<M: Send> PgTx<M> {
         self.memory_bot(owner, bot).await?;
         let public:Option<bool>=opt!(self,"WITH RECURSIVE lineage AS(
       SELECT id,conversation_id FROM app.tasks WHERE id=$1 AND bot_id=$2 AND owner_user_id=$3 AND ended_at IS NULL
-       AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=$1)
+       AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='tasks') AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=$1)
       UNION SELECT p.id,p.conversation_id FROM lineage l LEFT JOIN app.a2a_messages a ON a.child_task_id=l.id
        LEFT JOIN app.agent_jobs j ON j.conversation_id=l.conversation_id JOIN app.tasks p ON p.id=coalesce(a.parent_task_id,j.origin_task_id)
     ) SELECT bool_or(coalesce(own.audience,root.audience,'private')='public'
@@ -377,7 +378,7 @@ impl<M: Send> PgTx<M> {
       FROM app.assistant_memories m JOIN app.bots b ON b.id=m.bot_id LEFT JOIN app.assistant_topics t ON t.topic_id=m.id
       WHERE m.wid=app.current_wid() AND m.status='active' AND b.status<>'deleted' AND b.owner_user_id=$1
         AND m.kind IN ('topic','fact','experience') AND t.role IS DISTINCT FROM 'container'
-        AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')
+        AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='memories')
         AND {}
      ), current_material AS (
        SELECT v.* FROM valid v WHERE NOT EXISTS(
@@ -434,7 +435,7 @@ impl PgRead {
     WHERE n.id=$1 AND n.owner_user_id=$2 AND n.scope<>'bot' AND n.status='active' ORDER BY v.version DESC LIMIT 64",key,owner);
         let previous: Vec<String> = vals!(
             self,
-            "SELECT id FROM app.workspace_memories WHERE superseded_by=$1 AND owner_user_id=$2 AND scope<>'bot' AND status='superseded' ORDER BY id LIMIT 100",
+            "SELECT id FROM app.workspace_memories WHERE superseded_by=$1 AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND owner_user_id=$2 AND scope<>'bot' AND status='superseded' ORDER BY id LIMIT 100",
             key,
             owner
         );

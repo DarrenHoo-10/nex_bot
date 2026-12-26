@@ -79,9 +79,9 @@ impl<M: Send> PgTx<M> {
     pub async fn memory_monitor(&mut self, owner: &str, bot: &str) -> Result<Value> {
         self.memory_bot(owner, bot).await?;
         let mut v:Value=val!(self,"SELECT jsonb_build_object('settings',(SELECT to_jsonb(a)-'wid' FROM app.assistant_memory_settings a WHERE bot_id=$1),
-     'pending',(SELECT count(*) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND m.seq>a.cursor_seq AND m.role IN ('user','assistant','peer') AND m.source_key NOT LIKE 'stock-history:%'),
+     'pending',(SELECT count(*) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq>a.cursor_seq AND m.role IN ('user','assistant','peer') AND m.source_key NOT LIKE 'stock-history:%'),
      'compression',(SELECT jsonb_build_object('count',count(*),'largest',max(tokens_before)) FROM app.context_checkpoints WHERE bot_id=$1),
-     'historyRange',(SELECT jsonb_build_object('first',min(created_at),'last',max(created_at)) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND m.seq<=a.cursor_seq),
+     'historyRange',(SELECT jsonb_build_object('first',min(created_at),'last',max(created_at)) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq<=a.cursor_seq),
      'imports',coalesce((SELECT jsonb_agg(to_jsonb(i)-'wid'-'legacy_seq') FROM app.assistant_memory_imports i WHERE bot_id=$1),'[]'),
      'steps',coalesce((SELECT jsonb_agg(to_jsonb(i)-'wid') FROM app.assistant_memory_steps i WHERE bot_id=$1),'[]'),
      'migration',(SELECT to_jsonb(i)-'wid' FROM app.assistant_memory_migrations i WHERE bot_id=$1 LIMIT 1))",bot);
@@ -128,7 +128,7 @@ impl<M: Send> PgTx<M> {
         let mut topics = Vec::new();
         for (scope, k, prefix) in [("bot", bot, ""), ("workspace", "", "[共享] ")] {
             let raw:Option<Value>=opt!(self,"SELECT jsonb_build_object('version',version,'updatedAt',updated_at,'content',content::jsonb) FROM app.assistant_core_memory
-       WHERE scope=$1 AND bot_id=$2 AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')",scope,k);
+       WHERE scope=$1 AND bot_id=$2 AND bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')",scope,k);
             let mut v = raw.unwrap_or_else(
                 || json!({"version":0,"updatedAt":0,"content":{"about":[],"topics":[]}}),
             );
@@ -388,7 +388,7 @@ impl PgWrite {
             if from < 0 {
                 return Err(error("日期范围无效"));
             }
-            sqlx::query_as::<_,(i64,i64)>("SELECT min(seq),max(seq) FROM app.chat_visible WHERE bot_id=$1 AND created_at BETWEEN $2 AND $3 AND seq<=$4 AND role IN ('user','assistant','peer') AND content<>'[已遗忘]' HAVING count(*)>0")
+            sqlx::query_as::<_,(i64,i64)>("SELECT min(seq),max(seq) FROM app.chat_visible WHERE bot_id=$1 AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND created_at BETWEEN $2 AND $3 AND seq<=$4 AND role IN ('user','assistant','peer') AND content<>'[已遗忘]' HAVING count(*)>0")
             .bind(bot).bind(from).bind(to).bind(cursor).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(error("该时间段没有可导入的历史"))?
         };
         exec!(

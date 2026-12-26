@@ -11,8 +11,7 @@ pub const DOCUMENT_VISIBLE: &str = r#"
            CROSS JOIN LATERAL jsonb_array_elements_text(j.message_ids::jsonb) id(value)
            JOIN app.message m ON m.id=id.value AND m.wid=tc.wid
            WHERE j.wid=tc.wid AND j.completed_at IS NULL AND m.task_id=tc.task_id)))
- AND NOT EXISTS(SELECT FROM app.memory_forget_rules f WHERE f.wid=d.wid
-   AND f.status<>'completed' AND f.plan_json::jsonb->'documents' ? d.id)
+ AND d.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='documents')
 "#;
 
 /// At each level, a principal-specific grant wins over '*'. Nearest wins
@@ -46,6 +45,7 @@ active_topics AS (
 "#;
 pub const TOPIC_VISIBLE: &str = r#"
  (m.bot_id=$3 OR EXISTS(SELECT FROM memory_rights r WHERE r.id=m.id AND r.readable))
+ AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='memories')
  AND NOT EXISTS(SELECT FROM memory_rights r WHERE r.id=m.id AND NOT r.readable)
 "#;
 
@@ -110,5 +110,6 @@ mod settings;
 mod tests;
 mod work;
 mod writes;
+pub use privacy::Erasers;
 pub use work::Ports;
 mod mirrors;

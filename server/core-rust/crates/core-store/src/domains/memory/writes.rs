@@ -101,7 +101,7 @@ impl PgWrite {
             exec!(self,"UPDATE app.memory_documents SET title=$2,content_hash=$3,updated_at=$4,version=version+1,
         source_json=CASE WHEN source_json::jsonb->>'origin'='nexagent-decisions' OR source_json::jsonb->>'generatedBy'='nexagent-decisions'
           THEN ($5::text::jsonb||jsonb_build_object('origin','nexagent-decisions'))::text ELSE $5 END
-        WHERE id=$1 AND owner_user_id=$6 AND version=$7 AND status='active'",&key,title,&digest,now(),&source,owner,v)
+        WHERE id=$1 AND owner_user_id=$6 AND version=$7 AND status='active' AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='documents')",&key,title,&digest,now(),&source,owner,v)
         };
         if changed != 1 {
             return Err(error("记忆已被更新，请重新读取后提交"));
@@ -172,6 +172,17 @@ impl PgWrite {
         data: &Value,
         cli: bool,
     ) -> Result<Value> {
+        self.memory_note_checked(owner, action, data, cli, None)
+            .await
+    }
+    pub async fn memory_note_checked(
+        &mut self,
+        owner: &str,
+        action: &str,
+        data: &Value,
+        cli: bool,
+        erasers: Option<&Erasers>,
+    ) -> Result<Value> {
         self.lock_workflow().await?;
         self.check_owner(owner)?;
         let create = action == "create";
@@ -183,7 +194,7 @@ impl PgWrite {
         let previous: Value = if create {
             Value::Null
         } else {
-            opt!(self,"SELECT to_jsonb(n)-'wid' FROM app.workspace_memories n WHERE id=$1 AND owner_user_id=$2 AND workspace_id='personal' AND status='active' AND (NOT $3 OR scope<>'bot') FOR UPDATE",&key,owner,cli).ok_or(error("记忆不存在或已删除"))?
+            opt!(self,"SELECT to_jsonb(n)-'wid' FROM app.workspace_memories n WHERE id=$1 AND owner_user_id=$2 AND workspace_id='personal' AND status='active' AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND (NOT $3 OR scope<>'bot') FOR UPDATE",&key,owner,cli).ok_or(error("记忆不存在或已删除"))?
         };
         let version = previous["version"].as_i64().unwrap_or(0);
         if !create
@@ -199,6 +210,16 @@ impl PgWrite {
             } else {
                 self.chains(owner, &[], std::slice::from_ref(&key)).await?
             };
+            if action != "delete" {
+                let plan = ForgetPlan {
+                    workspace_memories: ids.clone(),
+                    ..Default::default()
+                };
+                erasers
+                    .ok_or(CoreError::MissingService)?
+                    .redact_related(self, &plan)
+                    .await?;
+            }
             self.retract(&ids, action != "delete").await?;
             if action == "purge" {
                 exec!(

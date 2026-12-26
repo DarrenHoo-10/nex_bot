@@ -37,6 +37,7 @@ pub struct Config {
     pub allow_local: bool,
     pub journal: PathBuf,
     pub ports: Arc<Ports>,
+    pub erasers: Option<Arc<core_store::domains::memory::Erasers>>,
     pub chat: Arc<core_store::domains::conversations::Services>,
 }
 pub const ROUTES: &[Route] = &[
@@ -260,7 +261,8 @@ async fn write(
                 }
                 "import" => tx.memory_import(OWNER, v).await?,
                 "items/create" | "items/update" | "items/delete" | "items/forget" => {
-                    tx.memory_note(OWNER, &op[6..], v, false).await?
+                    tx.memory_note_checked(OWNER, &op[6..], v, false, config.erasers.as_deref())
+                        .await?
                 }
                 _ => return Err(CoreError::NotFound.into()),
             };
@@ -486,7 +488,9 @@ pub async fn device_memory(
                 v["expectedVersion"] = json!(version);
             }
             let mut tx = store.write(ctx, fence).await?;
-            let response = tx.memory_note(OWNER, command, &v, true).await?;
+            let response = tx
+                .memory_note_checked(OWNER, command, &v, true, config.erasers.as_deref())
+                .await?;
             tx.commit().await?;
             response
         }

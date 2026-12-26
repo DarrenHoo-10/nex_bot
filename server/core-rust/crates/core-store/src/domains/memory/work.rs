@@ -10,7 +10,7 @@ impl PgWrite {
     WHERE b.owner_user_id=$1 AND b.status='active' AND s.enabled=1 AND s.next_attempt<=$2
     AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE enabled=1)
     AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.bot_id=s.bot_id)
-    AND NOT EXISTS(SELECT FROM app.memory_forget_rules WHERE status<>'completed')
+    AND s.bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')
     ORDER BY s.next_attempt,s.bot_id LIMIT 16 FOR UPDATE OF s",
             owner,
             now()
@@ -22,7 +22,7 @@ impl PgWrite {
         if settings["enabled"] != 1 {
             return Ok(false);
         }
-        let cursor:Option<i64>=opt!(self,"SELECT cursor_seq FROM app.assistant_memory_settings s WHERE bot_id=$1 AND enabled=1 AND next_attempt<=$2
+        let cursor:Option<i64>=opt!(self,"SELECT cursor_seq FROM app.assistant_memory_settings s WHERE bot_id=$1 AND bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots') AND enabled=1 AND next_attempt<=$2
       AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.bot_id=$1) FOR UPDATE",bot,now());
         let Some(cursor) = cursor else {
             return Ok(false);
@@ -35,7 +35,7 @@ impl PgWrite {
         let mut kind = "retain";
         let mut rows:Vec<Value>=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
      FROM app.chat_visible m WHERE m.bot_id=$1 AND m.seq>$2 AND m.seq<=$3 AND m.role IN ('user','assistant','peer')
-      AND m.content<>'[已遗忘]' AND ($4 OR m.source_key NOT LIKE 'stock-history:%')
+      AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND ($4 OR m.source_key NOT LIKE 'stock-history:%')
       AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL AND message_ids::jsonb ? m.id)
      ORDER BY m.seq LIMIT 32",bot,start,end,import.is_some());
         if rows.is_empty() {
@@ -67,7 +67,7 @@ impl PgWrite {
                 kind = "episode";
                 rows=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
          FROM app.chat_visible m JOIN app.conversation_topic_marks a ON a.conversation_id=m.conversation_id
-         WHERE m.bot_id=$1 AND m.content<>'[已遗忘]' AND m.seq<=a.input_seq AND m.conversation_id=(
+         WHERE m.bot_id=$1 AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq<=a.input_seq AND m.conversation_id=(
           SELECT x.conversation_id FROM app.conversation_topic_marks x JOIN app.conversations c ON c.id=x.conversation_id
           WHERE c.bot_id=$1 AND c.status<>'deleted' ORDER BY x.created_at,x.conversation_id LIMIT 1) ORDER BY m.seq LIMIT 128",bot);
             }
@@ -97,7 +97,8 @@ impl PgWrite {
         };
         exec!(
             self,
-            "INSERT INTO app.memory_work VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9)",
+            "INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,import_id,last_seq,created_at,organizer)
+             VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
             &job.id,
             bot,
             kind,
@@ -106,28 +107,52 @@ impl PgWrite {
             job.settings["version"].as_i64().unwrap_or_default(),
             import.as_ref().map(|v| &v.0),
             last,
-            now()
+            now(),job.organizer.as_deref()
         );
         // One outstanding receipt per bot. Only a definitive unavailability
         // before inbox acceptance may fall back to the configured model.
         exec!(self, "SAVEPOINT memory_inbox");
         match ports.submit(self, &job).await {
-            Err(CoreError::NotFound | CoreError::MissingService) if job.organizer.is_some() => {
+            Err(CoreError::NotFound) if job.organizer.is_some() => {
                 exec!(self, "ROLLBACK TO SAVEPOINT memory_inbox");
-                ports
-                    .submit(
-                        self,
-                        &Work {
-                            organizer: None,
-                            ..job
-                        },
-                    )
-                    .await?;
+                exec!(
+                    self,
+                    "UPDATE app.memory_work SET organizer=NULL WHERE id=$1",
+                    &job.id
+                );
+                self.submit_model(
+                    ports,
+                    Work {
+                        organizer: None,
+                        ..job
+                    },
+                )
+                .await?;
+            }
+            Err(CoreError::UnknownEffect | CoreError::Timeout) => {
+                exec!(
+                    self,
+                    "UPDATE app.memory_work SET uncertain=true WHERE id=$1",
+                    &job.id
+                );
             }
             value => value?,
         }
         exec!(self, "RELEASE SAVEPOINT memory_inbox");
         Ok(true)
+    }
+    async fn submit_model(&mut self, ports: &Ports, job: Work) -> Result<()> {
+        match ports.submit(self, &job).await {
+            Err(CoreError::UnknownEffect | CoreError::Timeout) => {
+                exec!(
+                    self,
+                    "UPDATE app.memory_work SET uncertain=true WHERE id=$1",
+                    &job.id
+                );
+                Ok(())
+            }
+            result => result,
+        }
     }
     pub async fn memory_job_failed(&mut self, bot: &str, step: &str) -> Result<()> {
         exec!(self,"INSERT INTO app.assistant_memory_steps(wid,bot_id,step,failures,next_at,error,updated_at)
@@ -170,8 +195,17 @@ impl PgWrite {
         owner: &str,
         key: &str,
         output: &Value,
+        ports: &Ports,
     ) -> Result<bool> {
         self.lock_workflow().await?;
+        if output["pending"] == true || output["unknown"] == true {
+            exec!(
+                self,
+                "UPDATE app.memory_work SET uncertain=true WHERE id=$1",
+                key
+            );
+            return Ok(false);
+        }
         let work: Option<Value> = opt!(
             self,
             "DELETE FROM app.memory_work w WHERE id=$1 RETURNING to_jsonb(w)-'wid'",
@@ -187,10 +221,6 @@ impl PgWrite {
         let ids: Vec<String> =
             serde_json::from_value(w["source_ids"].clone()).map_err(|_| CoreError::Internal)?;
         let kind = string(&w, "kind");
-        if output["failed"] == true {
-            self.memory_job_failed(bot, kind).await?;
-            return Ok(false);
-        }
         let sources: Vec<Value> = if kind == "topic" {
             let r = Reader {
                 owner,
@@ -213,12 +243,30 @@ impl PgWrite {
             .collect()
         } else {
             vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
-       FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
+       FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
         };
         if sources.is_empty() || hash(&canonical(&json!(sources))) != w["source_hash"] {
             return Ok(false);
         }
         let ts = now();
+        if output["failed"] == true {
+            if w["organizer"].as_str().is_some() {
+                let job = Work {
+                    id: id(),
+                    bot: bot.into(),
+                    kind: kind.into(),
+                    input: json!(sources),
+                    organizer: None,
+                    settings: self.memory_settings(owner).await?,
+                };
+                exec!(self,"INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,import_id,last_seq,created_at)
+                VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9)",&job.id,bot,kind,ids,string(&w,"source_hash"),w["config_version"].as_i64(),w["import_id"].as_str(),w["last_seq"].as_i64(),ts);
+                self.submit_model(ports, job).await?;
+            } else {
+                self.memory_job_failed(bot, kind).await?;
+            }
+            return Ok(false);
+        }
         if kind == "episode" {
             let first = &sources[0];
             let last = &sources[sources.len() - 1];

@@ -222,3 +222,15 @@ pub struct Work {
     pub organizer: Option<String>,
     pub settings: Value,
 }
+
+/// Commit is allowed only after every implicated domain has scrubbed its
+/// rows in this transaction. Unwired adapters must return MissingService.
+pub trait ForgetHooks<W>: Send + Sync {
+    fn redact_routine_receipts<'a>(
+        &'a self,
+        tx: &'a mut W,
+        task_ids: &'a [String],
+    ) -> Reply<'a, ()>;
+    fn redact_job_receipts<'a>(&'a self, tx: &'a mut W, task_ids: &'a [String]) -> Reply<'a, ()>;
+    fn redact_related<'a>(&'a self, tx: &'a mut W, plan: &'a ForgetPlan) -> Reply<'a, ()>;
+}

@@ -85,7 +85,9 @@ async fn journal_and_causal_closure() {
     assert!(store.read(&ctx).await.unwrap().memory_index(&reader,None).await.unwrap().is_empty());
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     assert_eq!(tx.pending_forget().await.unwrap(),["j"]);
-    tx.apply_forget("fixture","j",None).await.unwrap();
+    assert_eq!(tx.apply_forget("fixture","j",None,None).await.unwrap_err(),CoreError::MissingService);
+    assert_eq!(tx.pending_forget().await.unwrap(),["j"]);
+    tx.apply_forget("fixture","j",None,Some(&FixtureCleanup)).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     tx.import_forget_journal(&cipher,&encrypted).await.unwrap();
@@ -130,7 +132,7 @@ async fn notes_versions_dedup_and_document_history() {
     assert_eq!(tx.memory_rows(&reader,Pool::Document,&Filter{query:Some("周报"),..Default::default()},20).await.unwrap().len(),1);
     drop(tx);
     let mut tx=store.write(&ctx,&fence).await.unwrap();
-    let forgotten=tx.memory_note("fixture","forget",&json!({"id":result["item"]["id"],"expectedVersion":1}),false).await.unwrap();
+    let forgotten=tx.memory_note_checked("fixture","forget",&json!({"id":result["item"]["id"],"expectedVersion":1}),false,Some(&FixtureCleanup)).await.unwrap();
     assert_eq!(forgotten["count"],2);
     tx.memory_document_delete("fixture",id,2).await.unwrap();
     assert!(tx.remove_automatic("fixture","personal:f",None,false).await.is_err());
@@ -163,6 +165,9 @@ impl MemoryPorts<PgRead, PgWrite> for Inbox {
     }
     fn submit<'a>(&'a self, _: &'a mut PgWrite, w: &'a Work) -> Reply<'a, ()> {
         Box::pin(async move {
+            if w.organizer.as_deref() == Some("uncertain") {
+                return Err(CoreError::UnknownEffect);
+            }
             if w.organizer.is_some() {
                 return Err(CoreError::NotFound);
             }
@@ -186,8 +191,8 @@ async fn only_one_work_receipt_survives_restart() {
     assert!(!tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
     let key:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE bot_id='a'").fetch_one(tx.connection()).await.unwrap();
     let output=json!({"items":[{"title":"周报","content":"固定周报","sources":["msg"]}]});
-    assert!(tx.memory_complete("fixture",&key,&output).await.unwrap());
-    assert!(!tx.memory_complete("fixture",&key,&output).await.unwrap());
+    assert!(tx.memory_complete("fixture",&key,&output,&Inbox).await.unwrap());
+    assert!(!tx.memory_complete("fixture",&key,&output,&Inbox).await.unwrap());
     tx.commit().await.unwrap();
     let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
     let mut tx=store.read(&ctx).await.unwrap();
@@ -250,7 +255,7 @@ async fn mirror_cleanup_and_stale_embedding() {
     let row=tx.memory_rows(&reader,Pool::Note,&Filter{ids:&[key.to_owned()],..Default::default()},1).await.unwrap().pop().unwrap();
     let vector=Vector{model:"synthetic".into(),values:vec![0.,1.]};
     assert!(tx.store_embedding(&reader,&row,&vector,0).await.unwrap());
-    tx.memory_note("fixture","forget",&json!({"id":key}),true).await.unwrap();
+    tx.memory_note_checked("fixture","forget",&json!({"id":key}),true,Some(&FixtureCleanup)).await.unwrap();
     assert!(!tx.store_embedding(&reader,&row,&vector,0).await.unwrap());
     tx.commit().await.unwrap();
     let mut tx=store.read(&ctx).await.unwrap();
@@ -281,4 +286,144 @@ async fn bot_preview_revision_tracks_memory_writes_once_per_bot() {
         db.seed(&store,&ctx,&fence,"UPDATE app.assistant_topics SET summary='new' WHERE topic_id='t'; UPDATE app.assistant_memories SET title='new' WHERE id='f'").await;
         assert_eq!(revisions().await,(a+4,b+1));
     }).await;
+}
+
+struct FixtureCleanup;
+impl ForgetHooks<PgWrite> for FixtureCleanup {
+    fn redact_routine_receipts<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        ids: &'a [String],
+    ) -> Reply<'a, ()> {
+        Box::pin(async move {
+            let count: i64 = val!(
+                tx,
+                "SELECT count(*) FROM app.routine_tool_receipts r JOIN app.tool_calls c ON c.id=r.call_id WHERE c.task_id=ANY($1)",
+                ids
+            );
+            assert_eq!(count, 0);
+            Ok(())
+        })
+    }
+    fn redact_job_receipts<'a>(&'a self, tx: &'a mut PgWrite, ids: &'a [String]) -> Reply<'a, ()> {
+        Box::pin(async move {
+            let count: i64 = val!(
+                tx,
+                "SELECT count(*) FROM app.job_tool_receipts r JOIN app.tool_calls c ON c.id=r.call_id WHERE c.task_id=ANY($1)",
+                ids
+            );
+            assert_eq!(count, 0);
+            Ok(())
+        })
+    }
+    fn redact_related<'a>(&'a self, tx: &'a mut PgWrite, plan: &'a ForgetPlan) -> Reply<'a, ()> {
+        Box::pin(async move {
+            assert!(plan.kb_books.is_empty());
+            let wid: Uuid = val!(tx, "SELECT app.current_wid()");
+            assert_eq!(tx.context().wid(), wid);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn pending_plan_hides_only_affected_rows_and_mirrors() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let visible = tx
+            .memory_document_write(
+                "fixture",
+                &json!({"botId":"b","scope":"workspace","title":"无关","content":"保留"}),
+                None,
+            )
+            .await
+            .unwrap();
+        let note = tx
+            .memory_note(
+                "fixture",
+                "create",
+                &json!({"content":"镜像","sourceRef":"doc:doc:s"}),
+                true,
+            )
+            .await
+            .unwrap();
+        tx.memory_note("fixture", "create", &json!({"content":"独立笔记"}), true)
+            .await
+            .unwrap();
+        let p = ForgetPlan {
+            documents: vec!["doc".into()],
+            messages: vec!["msg".into()],
+            ..Default::default()
+        };
+        tx.queue_forget(&JournalEntry {
+            id: "blocked".into(),
+            plan: p,
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let r = Reader {
+            owner: "fixture",
+            bot: "b",
+            public: false,
+            search_allowed: true,
+        };
+        let mut tx = store.read(&ctx).await.unwrap();
+        assert!(tx.memory_detail(&r, "doc", None).await.is_err());
+        assert!(
+            tx.memory_detail(&r, string(&visible, "documentId"), None)
+                .await
+                .is_ok()
+        );
+        assert!(
+            tx.device_note("fixture", string(&note["item"], "id"))
+                .await
+                .is_err()
+        );
+        assert!(
+            tx.memory_rows(
+                &r,
+                Pool::Memory,
+                &Filter {
+                    exact: true,
+                    ..Default::default()
+                },
+                10
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        let headers = tx.memory_index(&r, None).await.unwrap();
+        assert_eq!(headers.len(), 2);
+        assert!(headers.iter().any(|v| v["title"] == "无关"));
+        assert!(headers.iter().any(|v| v["title"] == "独立笔记"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ambiguous_inbox_delivery_does_not_start_a_second_worker() {
+    isolated(|db|async move{
+    let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
+    db.seed(&store,&ctx,&fence,BASE).await;
+    db.seed(&store,&ctx,&fence,"UPDATE app.workspace_memory_settings SET organizer_bot_id='uncertain'; INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+    tx.commit().await.unwrap();
+    let mut tx=store.write(&ctx,&fence).await.unwrap();
+    let key:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE uncertain AND organizer='uncertain'").fetch_one(tx.connection()).await.unwrap();
+    assert!(!tx.memory_complete("fixture",&key,&json!({"unknown":true}),&Inbox).await.unwrap());
+    assert!(!tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
+    assert!(!tx.memory_complete("fixture",&key,&json!({"failed":true}),&Inbox).await.unwrap());
+    let next:String=sqlx::query_scalar("SELECT id FROM app.memory_work WHERE organizer IS NULL AND NOT uncertain").fetch_one(tx.connection()).await.unwrap();
+    assert_ne!(key,next);
+    assert!(!tx.memory_complete("fixture",&key,&json!({"failed":true}),&Inbox).await.unwrap());
+    assert!(tx.memory_complete("fixture",&next,&json!({"items":[]}),&Inbox).await.unwrap());
+    tx.commit().await.unwrap();
+ }).await;
 }
