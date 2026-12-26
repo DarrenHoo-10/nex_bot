@@ -106,6 +106,7 @@ impl Hub {
             }
         }
         let mut tx = self.write(ctx, call).await?;
+        tx.lock_workflow().await?;
         tx.cli_set(path, b).await?;
         tx.commit().await?;
         let result = self.settings(ctx, path, call).await?;

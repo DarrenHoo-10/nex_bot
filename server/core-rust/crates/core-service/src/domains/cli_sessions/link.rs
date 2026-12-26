@@ -200,6 +200,7 @@ impl Hub {
                     }
 
                     let mut tx = self.write(job, &self.call()).await?;
+                    tx.lock_workflow().await?;
                     tx.cli_connected(d, socket).await?;
                     let valid = tx.cli_reply(d, &v, &self.0.cipher).await?;
                     let key = tx.cli_queue_key(string(&v, "opId")?).await?;

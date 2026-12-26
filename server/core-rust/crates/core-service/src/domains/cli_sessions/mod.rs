@@ -299,6 +299,7 @@ impl Hub {
         }
         let timeout = timeout_ms(op);
         let mut tx = self.write(ctx, call).await?;
+        tx.lock_workflow().await?;
         if matches!(op, "send" | "steer")
             && matches!(ctx.principal(), Principal::Job(_))
             && tx.cli_paused().await?
@@ -325,9 +326,22 @@ impl Hub {
             self.deliver_media(&mut tx, device, &mut args).await?
         }
         let mut notify = self.0.receipts.subscribe();
-        tx.commit().await?;
         call.check()?;
-        self.register_images(&args).await?;
+        tx.commit().await?;
+        // No automatic send carries media. Avoid a suspension point between
+        // committing its intent and queueing the frame on this exact socket.
+        if source.starts_with("supervision:") {
+            if call.check().is_err() || !self.current(device, socket) {
+                let mut tx = self.write(&self.0.job, &self.call()).await?;
+                tx.lock_workflow().await?;
+                tx.cli_unsent_supervision(source, &id).await?;
+                tx.commit().await?;
+                return Err(err(CliErrorCode::DeviceOffline));
+            }
+        } else {
+            call.check()?;
+            self.register_images(&args).await?;
+        }
         self.dispatch(
             Dispatch {
                 device: device.into(),
@@ -422,6 +436,7 @@ impl Hub {
             body["recoverTerminal"] = id
         }
         let mut tx = self.write(ctx, call).await?;
+        tx.lock_workflow().await?;
         if !human && tx.cli_paused().await? {
             return Err(err(CliErrorCode::Paused));
         }

@@ -1,6 +1,12 @@
 use super::*;
 
 impl<M> PgTx<M> {
+    pub async fn cli_turn_boundary(&mut self, key: &str, end: i64) -> Result<Option<Value>> {
+        sqlx::query_scalar("SELECT jsonb_build_object('reason',turn_reason,'error',turn_error,'waiting',s.waiting_for)
+            FROM app.cli_session_attention a JOIN app.cli_agent_sessions s ON a.wid=s.wid AND a.session_key=s.key
+            WHERE a.wid=app.current_wid() AND a.session_key=$1 AND a.turn_device_ended_at=$2")
+            .bind(key).bind(end).fetch_optional(self.connection()).await.map_err(db_error)
+    }
     pub async fn cli_policy(&mut self, key: &str) -> Result<Value> {
         let session = self
             .cli_list(Some(key))
@@ -52,6 +58,23 @@ impl<M> PgTx<M> {
 }
 
 impl PgWrite {
+    pub async fn cli_unsent_supervision(&mut self, source: &str, op: &str) -> Result<()> {
+        let id = source
+            .strip_prefix("supervision:")
+            .ok_or(CoreError::Invalid)?;
+        let affected = sqlx::query("UPDATE app.cli_agent_ops o SET status='failed',error_code='not_executed',finished_at=$3
+          FROM app.cli_op_receipts r WHERE o.wid=app.current_wid() AND o.id=$1 AND o.status='sent'
+          AND r.wid=o.wid AND r.op_id=o.id AND r.source_key=$2 AND r.reply IS NULL")
+            .bind(op).bind(source).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        if affected.rows_affected() == 1 {
+            sqlx::query("UPDATE app.cli_agent_supervision_actions SET status='failed',reason='not_executed',finished_at=$2
+              WHERE wid=app.current_wid() AND id=$1 AND status='sent'")
+              .bind(id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            sqlx::query("DELETE FROM app.cli_op_receipts WHERE wid=app.current_wid() AND op_id=$1 AND source_key=$2")
+              .bind(op).bind(source).execute(self.connection()).await.map_err(db_error)?;
+        }
+        Ok(())
+    }
     pub(super) async fn plan_supervision(
         &mut self,
         key: &str,
@@ -86,6 +109,12 @@ impl PgWrite {
         let (kind, due) = match field(v, "reason")? {
             "error" => {
                 let error = v["error"].as_str().unwrap_or("");
+                // Cancellation of an intervening pending action cannot undo
+                // a send. A clean turn marks earlier sends recovered.
+                attempt=sqlx::query_scalar("SELECT CASE WHEN status='sent' AND coalesce(reason,'') NOT LIKE 'triage:%' THEN least(attempt,3)+1 ELSE 1 END
+                    FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND session_key=$1
+                    AND status IN ('sent','recovered') ORDER BY created_at DESC,legacy_seq DESC LIMIT 1")
+                    .bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(1);
                 if supervision::usage_limit(error) {
                     if p["usageLimit"] != true {
                         return Ok(());
@@ -101,14 +130,14 @@ impl PgWrite {
                         }
                         Some(at) => at.max(now),
                     };
+                    if attempt > 3 {
+                        reason = Some("max_attempts");
+                    }
                     ("usage_limit", reset + 60000)
                 } else {
                     if p["transientRetry"] != true {
                         return Ok(());
                     }
-                    attempt=sqlx::query_scalar("SELECT CASE WHEN status='sent' THEN attempt+1 ELSE 1 END FROM app.cli_agent_supervision_actions
-                        WHERE wid=app.current_wid() AND session_key=$1 AND kind='retry' AND reason IS DISTINCT FROM 'max_attempts'
-                        ORDER BY created_at DESC,legacy_seq DESC LIMIT 1").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(1);
                     let delay = supervision::backoff(error, attempt);
                     if delay.is_none() {
                         reason = Some(if attempt > 3 {

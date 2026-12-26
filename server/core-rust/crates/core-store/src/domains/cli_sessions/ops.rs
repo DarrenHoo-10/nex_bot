@@ -81,6 +81,9 @@ impl PgWrite {
         req: &Operation<'_>,
         cipher: &WorkspaceCipher,
     ) -> Result<Reservation> {
+        if req.source.starts_with("supervision:") {
+            self.lock_workflow().await?;
+        }
         let fp = hash(&canonical(&json!([req.device, req.op, req.args])));
         if let Some(v) = self.cli_receipt(req.source, Some(&fp), cipher).await? {
             return Ok(Reservation::Replay(v));
@@ -188,6 +191,12 @@ impl PgWrite {
             && let Some(card) = args["id"].as_str()
         {
             sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='user' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
+        }
+        if !uncertain && !ok && code != Some("unknown") {
+            sqlx::query("UPDATE app.cli_agent_supervision_actions a SET status='failed',finished_at=$2
+                FROM app.cli_op_receipts r WHERE r.wid=app.current_wid() AND r.op_id=$1
+                AND r.source_key LIKE 'supervision:%' AND a.wid=r.wid AND a.id=substring(r.source_key FROM 13) AND a.status='sent'")
+                .bind(id).bind(now).execute(self.connection()).await.map_err(db_error)?;
         }
         if !uncertain {
             sqlx::query("UPDATE app.cli_op_receipts SET reply=$2 WHERE wid=app.current_wid() AND op_id=$1 AND reply IS NULL").bind(id).bind(cipher.encrypt_json(&reply)?).execute(self.connection()).await.map_err(db_error)?;

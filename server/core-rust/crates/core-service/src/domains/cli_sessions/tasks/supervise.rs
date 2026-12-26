@@ -32,6 +32,28 @@ fn assistant(items: &[Value]) -> Option<&str> {
         .and_then(|i| i["text"].as_str())
         .filter(|s| !s.trim().is_empty())
 }
+fn blocked(last: &str, input: &Value, stored: &Value) -> bool {
+    let retry = matches!(input["kind"].as_str(), Some("retry" | "usage_limit"));
+    if last.trim().is_empty() || stored["reason"] != if retry { "error" } else { "end" } {
+        return true;
+    }
+    if retry
+        && [&stored["error"], &input["error"]]
+            .iter()
+            .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+    {
+        return true;
+    }
+    [
+        Some(last),
+        stored["waiting"].as_str(),
+        stored["error"].as_str(),
+        input["error"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|s| BOUNDARY.is_match(s))
+}
 fn wake(kind: &str) -> String {
     let lead = match kind {
         "triage:ci" => "你在等的 CI 现在有结果了吗？",
@@ -302,17 +324,14 @@ impl Hub {
                 now_ms(),
             ));
         }
-        if [
-            last,
-            session["waitingFor"].as_str().unwrap_or(""),
-            t.input["error"].as_str().unwrap_or(""),
-        ]
-        .iter()
-        .any(|s| BOUNDARY.is_match(s))
+        let mut tx = self.0.store.read(ctx).await?;
+        if tx
+            .cli_turn_boundary(&t.key, end)
+            .await?
+            .is_none_or(|v| blocked(last, &t.input, &v))
         {
             return Ok(skip("boundary"));
         }
-        let mut tx = self.0.store.read(ctx).await?;
         if !self.current(device, socket)
             || tx.cli_paused().await?
             || tx.cli_action(t).await?.is_none()
@@ -342,6 +361,20 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restored_errors_and_missing_evidence_stop_automatic_continuation() {
+        let input = json!({"kind":"retry","error":"overloaded"});
+        let stored = json!({"reason":"error","error":"overloaded"});
+        assert!(!blocked("waiting", &input, &stored));
+        assert!(blocked(
+            "waiting",
+            &input,
+            &json!({"reason":"error","error":"overloaded deploy"})
+        ));
+        assert!(blocked("waiting", &input, &json!({"reason":"error"})));
+        assert!(blocked("", &input, &stored));
+        assert!(blocked("waiting", &json!({"kind":"retry"}), &stored));
+    }
     #[test]
     fn user_decision_is_never_sent_or_retried() {
         let qs = json!([{"question":"which?"}]);

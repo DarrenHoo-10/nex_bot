@@ -53,9 +53,18 @@ impl PgWrite {
             }
             "cli.turn" => {
                 let reason = field(v, "reason")?;
-                sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason)
- VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7) ON CONFLICT(wid,session_key) DO UPDATE SET phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
- .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(counter(&v["endedAt"])?).bind(reason).execute(self.connection()).await.map_err(db_error)?;
+                let error = v["error"].as_str().filter(|s| !s.is_empty()).map(|s| {
+                    let mut len = 0;
+                    s.chars()
+                        .take_while(|c| {
+                            len += c.len_utf16();
+                            len <= 1000
+                        })
+                        .collect::<String>()
+                });
+                sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error)
+ VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8) ON CONFLICT(wid,session_key) DO UPDATE SET phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
+ .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(counter(&v["endedAt"])?).bind(reason).bind(error).execute(self.connection()).await.map_err(db_error)?;
             }
             _ => return Err(CoreError::Invalid),
         }

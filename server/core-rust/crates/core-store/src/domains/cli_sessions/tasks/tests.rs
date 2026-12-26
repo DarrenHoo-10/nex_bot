@@ -264,3 +264,5 @@ async fn verdicts_are_versioned_and_aborted_replies_are_not_automatic() {
     }
     isolated(run).await
 }
+
+mod guard;

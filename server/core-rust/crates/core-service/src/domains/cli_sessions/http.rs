@@ -638,6 +638,7 @@ impl Hub {
                     .await?;
                 }
                 let mut tx = self.write(ctx, call).await?;
+                tx.lock_workflow().await?;
                 let v = tx.cli_mark(path, &b).await?;
                 tx.commit().await?;
                 if v.get("session").is_some() {
