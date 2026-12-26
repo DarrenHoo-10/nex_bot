@@ -472,12 +472,20 @@ async fn isolated_oss_range_withdraw_and_retry() {
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.sending(&attempt).await.unwrap();
         tx.commit().await.unwrap();
+        let digest = hash(&payload);
         *server.data.lock().unwrap() = Some(payload.into());
-        let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.finish(&attempt, core_store::postgres::Outcome::Unknown)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &f, &ObjectResult(&attempt, Applied::Unknown))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .register_result(&ctx, &f, &ObjectResult(&attempt, Applied::Retry))
+                .await,
+            Err(CoreError::InputMismatch)
+        );
         objects::sweep(jobs::Run {
             state: app.clone(),
             context: ctx.clone(),
@@ -487,6 +495,26 @@ async fn isolated_oss_range_withdraw_and_retry() {
         })
         .await
         .unwrap();
+        let probe = ObjectProbe {
+            attempt: &attempt,
+            remote: Some(&digest),
+            verified: Some(&recovered),
+            references: files.references.as_ref(),
+        };
+        store.register_result(&ctx, &f, &probe).await.unwrap();
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &f,
+                    &ObjectProbe {
+                        remote: None,
+                        ..probe
+                    }
+                )
+                .await,
+            Err(CoreError::InputMismatch)
+        );
         let mut read = store.read(&ctx).await.unwrap();
         assert!(matches!(
             read.effect_state(&effect).await.unwrap(),

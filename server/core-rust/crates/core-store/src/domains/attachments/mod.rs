@@ -1,6 +1,7 @@
 mod lifecycle;
 pub use lifecycle::*;
 mod objects;
+mod results;
 use crate::{
     ReadTx,
     postgres::{PgTx, PgWrite, db_error},
@@ -15,6 +16,7 @@ use core_domain::{
 };
 use core_wire::domains::attachments::{Annotation, ArchiveResult, File};
 pub use objects::*;
+pub use results::{Applied, ObjectProbe, ObjectResult};
 use sqlx::{Row, postgres::PgRow};
 
 fn record(r: PgRow) -> Result<Record> {

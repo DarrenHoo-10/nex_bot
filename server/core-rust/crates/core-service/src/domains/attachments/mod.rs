@@ -64,14 +64,14 @@ pub const JOBS: &[jobs::Job] = &[
         name: "attachments.archive",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| Box::pin(objects::sweep(run)),
     },
     jobs::Job {
         name: "attachments.objects",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Drain(Duration::from_secs(10)),
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| Box::pin(objects::drain(run)),
     },
 ];
