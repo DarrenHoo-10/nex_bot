@@ -86,7 +86,7 @@ impl Request<'_> {
             .store()?
             .read(self.ctx)
             .await?
-            .next_directory_probe(&cursor)
+            .next_directory_probe(&cursor, self.fence.owner_boot())
             .await?;
         *self
             .g

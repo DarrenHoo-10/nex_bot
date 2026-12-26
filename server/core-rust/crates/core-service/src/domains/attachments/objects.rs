@@ -11,25 +11,7 @@ pub(super) async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
     tx.lock_workflow().await?;
     let at = now_ms();
     let mut more = files.objects.is_some() && tx.recover_object_intents(at).await?;
-    let rows = tx.sweep_attachments(at, files.objects.is_some()).await?;
-    more |= rows.len() == 20;
-    for row in rows {
-        tx.begin_attachment_item().await?;
-        let result = async {
-            if row.message.is_none()
-                && tx.attachment_expired(&row.file.id, at).await?
-                && !files.references.retained(&mut tx, &row).await?
-            {
-                tx.withdraw_attachment(&row.file.id).await?
-            } else if let Some(oss) = &files.objects {
-                tx.stage_object(&row.file.id, &oss.key(&row.file.id)?, at)
-                    .await?
-            }
-            Ok(())
-        }
-        .await;
-        tx.end_attachment_item(result).await?;
-    }
+    more |= sweep_page(&mut tx, &files, at, files.objects.as_ref()).await?;
     tx.commit().await?;
     if let Some(oss) = &files.objects {
         more |= reconcile(&run, &files, oss).await?;
@@ -43,6 +25,46 @@ pub(super) async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
             },
     ))
 }
+pub(super) async fn sweep_page(
+    tx: &mut PgWrite,
+    files: &Files,
+    at: i64,
+    oss: Option<&oss::Oss>,
+) -> Result<bool> {
+    if tx.batch_full() {
+        return Ok(true);
+    }
+    let rows = tx.sweep_attachments(at, oss.is_some()).await?;
+    let mut more = rows.len() == 20;
+    let mut attempted = Vec::with_capacity(rows.len());
+    for row in rows {
+        if tx.batch_full() {
+            more = true;
+            break;
+        }
+        tx.begin_item().await?;
+        let result = async {
+            if row.message.is_none()
+                && tx.attachment_expired(&row.file.id, at).await?
+                && !files.references.retained(tx, &row).await?
+            {
+                tx.withdraw_attachment(&row.file.id).await?;
+            } else if let Some(oss) = oss {
+                tx.stage_object(&row.file.id, &oss.key(&row.file.id)?, at)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if tx.end_item(result).await?.is_err() {
+            eprintln!("attachment sweep deferred one record");
+        }
+        attempted.push(row.file.id);
+    }
+    tx.finish_attachment_sweep(&attempted, at).await?;
+    Ok(more)
+}
+
 pub(super) async fn persist(
     app: &AppState,
     ctx: &WorkspaceContext,
@@ -105,15 +127,6 @@ async fn attempt_io(
     let key = &a.payload_ref;
     oss.validate(key)?;
     if a.kind == DELETE {
-        let mut tx = store.write(ctx, fence).await?;
-        tx.lock_workflow().await?;
-        if !tx.reserve_attachment_delete(a).await?
-            || files.references.cli_object(&mut tx, key).await?
-        {
-            return Ok(Applied::Referenced);
-        }
-        // The shared reservation fences references across the network gap.
-        tx.commit().await?;
         store.validate(ctx, fence).await?;
         *issued = true;
         return Ok(match oss.delete(key).await? {
@@ -215,6 +228,20 @@ pub(super) async fn execute(
         return Ok(());
     }
     tx.sending_for(&a, Duration::from_secs(300)).await?;
+    if a.kind == DELETE {
+        // Commit the sending transition, reference checks and durable
+        // reservation together. No database lock spans the network call.
+        let key = &a.payload_ref;
+        if !tx.reserve_attachment_delete(&a).await?
+            || files.references.cli_object(&mut tx, key).await?
+        {
+            ObjectResult(&a, Applied::Referenced)
+                .finish_unsent(&mut tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+    }
     tx.commit().await?;
     let mut issued = false;
     let result = tokio::select! {

@@ -67,13 +67,22 @@ impl<M: Send> PgTx<M> {
     pub async fn next_directory_probe(
         &mut self,
         cursor: &str,
+        owner_boot: Uuid,
     ) -> Result<Option<(EffectKey, Uuid)>> {
-        let row=sqlx::query_as::<_,(String,Uuid)>("SELECT o.effect_key,o.attempt_id FROM app.outbox o
+        let row = sqlx::query_as::<_, (String, Uuid)>(
+            "SELECT o.effect_key,o.attempt_id FROM app.outbox o
           LEFT JOIN app.device_directory_probe p USING(wid,effect_key)
           WHERE o.wid=$1 AND o.kind='device.directory' AND o.state='unknown' AND o.effect_key>$2
-          AND (p.attempt_id IS DISTINCT FROM o.attempt_id OR p.checks<8 AND p.next_check<=statement_timestamp())
-          ORDER BY o.effect_key LIMIT 1")
-            .bind(self.context().wid()).bind(cursor).fetch_optional(self.connection()).await.map_err(db_error)?;
+          AND (p.attempt_id IS DISTINCT FROM o.attempt_id OR p.owner_boot IS DISTINCT FROM $3
+               OR (p.checks<8 AND p.next_check<=statement_timestamp()))
+          ORDER BY o.effect_key LIMIT 1",
+        )
+        .bind(self.context().wid())
+        .bind(cursor)
+        .bind(owner_boot)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
         row.map(|(k, a)| Ok((EffectKey::from_stored(&k)?, a)))
             .transpose()
     }
@@ -82,13 +91,14 @@ impl<M: Send> PgTx<M> {
 impl PgWrite {
     pub async fn defer_directory_probe(&mut self, key: &EffectKey, attempt: Uuid) -> Result<()> {
         let w = self.context().wid();
-        sqlx::query("INSERT INTO app.device_directory_probe AS p(wid,effect_key,attempt_id,checks,next_check)
-          SELECT wid,effect_key,attempt_id,1,clock_timestamp()+interval '5 seconds' FROM app.outbox
+        let boot = self.fence().owner_boot();
+        sqlx::query("INSERT INTO app.device_directory_probe AS p(wid,effect_key,attempt_id,checks,next_check,owner_boot)
+          SELECT wid,effect_key,attempt_id,1,clock_timestamp()+interval '5 seconds',$4 FROM app.outbox
           WHERE wid=$1 AND effect_key=$2 AND attempt_id=$3 AND state='unknown' AND kind='device.directory'
-          ON CONFLICT(wid,effect_key) DO UPDATE SET attempt_id=$3,
-          checks=CASE WHEN p.attempt_id=$3 THEN least(p.checks+1,8) ELSE 1 END,
-          next_check=clock_timestamp()+(1<<CASE WHEN p.attempt_id=$3 THEN least(p.checks,7) ELSE 0 END)*interval '5 seconds'")
-            .bind(w).bind(key.as_str()).bind(attempt).execute(self.connection()).await.map_err(db_error)?;
+          ON CONFLICT(wid,effect_key) DO UPDATE SET attempt_id=$3,owner_boot=$4,
+          checks=CASE WHEN p.attempt_id=$3 AND p.owner_boot=$4 THEN least(p.checks+1,8) ELSE 1 END,
+          next_check=clock_timestamp()+(1<<CASE WHEN p.attempt_id=$3 AND p.owner_boot=$4 THEN least(p.checks,7) ELSE 0 END)*interval '5 seconds'")
+            .bind(w).bind(key.as_str()).bind(attempt).bind(boot).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn directory_can_retry(&mut self, key: &EffectKey, attempt: Uuid) -> Result<bool> {

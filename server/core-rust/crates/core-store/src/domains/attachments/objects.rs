@@ -13,8 +13,16 @@ pub fn object_effect(kind: &str, key: &str) -> Result<EffectKey> {
 impl<M: Send> PgTx<M> {
     pub async fn object_referenced(&mut self, key: &str) -> Result<bool> {
         let w = self.context().wid();
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.attachment_objects WHERE wid=$1 AND object_key=$2 UNION ALL SELECT FROM app.pending_attachment_uploads WHERE wid=$1 AND object_key=$2)")
- .bind(w).bind(key).fetch_one(self.connection()).await.map_err(db_error)
+        let legacy_id = key
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".enc"));
+        sqlx::query_scalar("SELECT EXISTS(
+            SELECT FROM app.attachment_objects WHERE wid=$1 AND object_key=$2
+            UNION ALL SELECT FROM app.pending_attachment_uploads WHERE wid=$1 AND object_key=$2
+            UNION ALL SELECT FROM app.archive_upload WHERE wid=$1 AND object_key=$2
+            UNION ALL SELECT FROM app.archive_upload WHERE wid=$1 AND object_key IS NULL AND id=$3)")
+            .bind(w).bind(key).bind(legacy_id).fetch_one(self.connection()).await.map_err(db_error)
     }
     pub async fn object_pending(&mut self, key: &str) -> Result<Option<String>> {
         let w = self.context().wid();
@@ -176,7 +184,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn stage_object(&mut self, id: &str, key: &str, at: i64) -> Result<()> {
-        self.guard_attachment_key(key).await?;
+        self.guard_attachment_object_reference(key).await?;
         let w = self.context().wid();
         sqlx::query(
             "INSERT INTO app.pending_attachment_uploads VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
@@ -191,7 +199,7 @@ impl PgWrite {
         self.enqueue_object(PUT, key, at).await
     }
     pub async fn confirm_object(&mut self, id: &str, key: &str, digest: &str) -> Result<()> {
-        self.guard_attachment_key(key).await?;
+        self.guard_attachment_object_reference(key).await?;
         let w = self.context().wid();
         let saved=sqlx::query("INSERT INTO app.attachment_objects(wid,attachment_id,object_key,ciphertext_hash)
  SELECT wid,id,$3,$4 FROM app.chat_attachments a WHERE wid=$1 AND id=$2 AND EXISTS
@@ -236,39 +244,6 @@ impl PgWrite {
             .map_err(db_error)?;
         Ok(())
     }
-    pub async fn begin_attachment_item(&mut self) -> Result<()> {
-        sqlx::query("SAVEPOINT attachment_item")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(())
-    }
-    pub async fn end_attachment_item(&mut self, result: Result<()>) -> Result<()> {
-        if let Err(err) = result {
-            if matches!(
-                err,
-                CoreError::StaleFence | CoreError::Busy | CoreError::Timeout
-            ) {
-                return Err(err);
-            }
-            sqlx::query("ROLLBACK TO SAVEPOINT attachment_item")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-            let reason = match err {
-                CoreError::Conflict => "conflict",
-                CoreError::Legacy { .. } | CoreError::Invalid => "invalid attachment",
-                CoreError::Forbidden => "permission",
-                _ => "storage",
-            };
-            eprintln!("attachment sweep deferred one record ({reason})");
-        }
-        sqlx::query("RELEASE SAVEPOINT attachment_item")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(())
-    }
     /// An imported pending upload may predate the outbox. Drop stale rows
     /// only after transferring unreferenced objects to the deletion queue.
     pub async fn recover_object_intents(&mut self, at: i64) -> Result<bool> {
@@ -291,7 +266,7 @@ impl PgWrite {
             "SELECT object_key FROM app.pending_attachment_deletions d
           WHERE wid=$1 AND next_retry_at<=$2 AND NOT EXISTS (
           SELECT FROM app.outbox o WHERE o.wid=d.wid AND o.payload_ref=d.object_key AND
-           (o.kind='attachment.put' AND o.state IN ('sending','claimed','unknown')
+           (o.kind='attachment.put' AND o.state IN ('ready','sending','claimed','unknown')
             OR o.kind='attachment.delete' AND o.state IN ('ready','claimed','sending','unknown')))
           ORDER BY next_retry_at,created_at,object_key LIMIT 64 FOR UPDATE SKIP LOCKED",
         )
@@ -302,11 +277,14 @@ impl PgWrite {
         .map_err(db_error)?;
         let full = keys.len() == 64;
         for key in keys {
-            self.begin_attachment_item().await?;
+            if self.batch_full() {
+                return Ok(true);
+            }
+            self.begin_item().await?;
             let result = self.enqueue_object(DELETE, &key, at).await;
-            let failed = result.is_err();
-            self.end_attachment_item(result).await?;
-            if failed {
+            if self.end_item(result).await?.is_err() {
+                // The parent holds the pending row. Back off only this key,
+                // including lock timeouts, so it cannot monopolize the page.
                 sqlx::query("UPDATE app.pending_attachment_deletions SET next_retry_at=$3 WHERE wid=$1 AND object_key=$2")
                     .bind(w).bind(key).bind(at+60000).execute(self.connection()).await.map_err(db_error)?;
             }
@@ -315,19 +293,28 @@ impl PgWrite {
     }
     pub async fn sweep_attachments(&mut self, at: i64, migrate: bool) -> Result<Vec<Record>> {
         let w = self.context().wid();
-        sqlx::query("DELETE FROM app.archive_upload WHERE wid=$1 AND id IN (SELECT id FROM app.archive_upload WHERE wid=$1 AND NOT complete AND updated<$2 ORDER BY updated,id LIMIT 64 FOR UPDATE SKIP LOCKED)")
-            .bind(w)
-            .bind(at - 3600000)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        let rows=sqlx::query("SELECT a.* FROM app.chat_attachments a JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id AND b.status<>'deleted'
+        sqlx::query(
+            "WITH page AS MATERIALIZED (
+            SELECT id FROM app.archive_upload WHERE wid=$1 AND NOT complete AND updated<$2
+            ORDER BY updated,id LIMIT 64 FOR UPDATE SKIP LOCKED)
+            DELETE FROM app.archive_upload a USING page p WHERE a.wid=$1 AND a.id=p.id",
+        )
+        .bind(w)
+        .bind(at - 3600000)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        sqlx::query("SELECT a.* FROM app.chat_attachments a JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id AND b.status<>'deleted'
  LEFT JOIN app.attachment_objects o ON o.wid=a.wid AND o.attachment_id=a.id
  WHERE a.wid=$1 AND a.bot_id IS NOT NULL AND a.sweep_at<=$4 AND ((a.message_id IS NULL AND a.created_at<$2) OR ($3 AND o.attachment_id IS NULL AND
  (a.message_id IS NOT NULL OR EXISTS(SELECT FROM app.pending_attachment_uploads u WHERE u.wid=a.wid AND u.attachment_id=a.id))))
  ORDER BY a.sweep_at,a.created_at,a.legacy_seq LIMIT 20 FOR UPDATE OF a SKIP LOCKED")
- .bind(w).bind(at-86400000).bind(migrate).bind(at-60000).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(record).collect::<Result<Vec<_>>>()?;
-        let ids: Vec<_> = rows.iter().map(|row| row.file.id.as_str()).collect();
+ .bind(w).bind(at-86400000).bind(migrate).bind(at-60000).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(record).collect()
+    }
+    /// Advance only the attempted prefix. Errors wait one sweep interval
+    /// like successfully inspected rows. Untouched rows stay immediately due.
+    pub async fn finish_attachment_sweep(&mut self, ids: &[String], at: i64) -> Result<()> {
+        let w = self.context().wid();
         if !ids.is_empty() {
             sqlx::query("UPDATE app.chat_attachments SET sweep_at=$3 WHERE wid=$1 AND id=ANY($2)")
                 .bind(w)
@@ -337,7 +324,7 @@ impl PgWrite {
                 .await
                 .map_err(db_error)?;
         }
-        Ok(rows)
+        Ok(())
     }
 }
 
