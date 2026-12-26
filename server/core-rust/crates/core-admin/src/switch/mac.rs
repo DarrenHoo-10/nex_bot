@@ -57,14 +57,29 @@ fn stop(label: &str) -> Result<()> {
     if ctl(&["print", &id])? {
         let _ = ctl(&["bootout", &id])?;
     }
-    if ctl(&["print", &id])? {
-        return Err(Failure::Process);
+    wait_unloaded(|| ctl(&["print", &id]), std::time::Duration::from_secs(65))
+}
+fn wait_unloaded(
+    mut loaded: impl FnMut() -> Result<bool>,
+    limit: std::time::Duration,
+) -> Result<()> {
+    let end = std::time::Instant::now() + limit;
+    while loaded()? {
+        if std::time::Instant::now() >= end {
+            return Err(Failure::Process);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
     }
-    // Independent supervisor proof of process, child and socket exit is
-    // still required. A missing launchd label alone never grants ownership.
     Ok(())
 }
 fn grant(s: &State, mode: &str) -> Result<()> {
+    permit(s, mode, "first-cut").map(|_| ())
+}
+fn node(s: &State, mode: &str) -> Result<()> {
+    permit(s, mode, "node-mode")?;
+    ensure(NODE)
+}
+fn permit(s: &State, mode: &str, name: &str) -> Result<bool> {
     let path = Path::new(PREFIX).join("permits");
     #[cfg(unix)]
     {
@@ -83,6 +98,16 @@ fn grant(s: &State, mode: &str) -> Result<()> {
         .trim();
     if !boot.status.success() || Uuid::parse_str(host).is_err() {
         return Err(Failure::Process);
+    }
+    let target = path.join(name);
+    let content = format!("{} {} {} {} {}\n", mode, s.cut_id, s.epoch(), host, s.boot);
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.is_file())
+        && fs::read_to_string(&target).is_ok_and(|v| v == content)
+    {
+        return Ok(false);
+    }
+    if name == "node-mode" {
+        stop(NODE)?;
     }
     let tmp = path.join(Uuid::new_v4().to_string());
     let mut file = files::create(&tmp)?;
@@ -104,8 +129,9 @@ fn grant(s: &State, mode: &str) -> Result<()> {
             .map_err(|_| Failure::Permission)?;
     }
     file.sync_all().map_err(|_| Failure::Disk)?;
-    fs::rename(tmp, path.join("first-cut")).map_err(|_| Failure::Disk)?;
-    files::sync_dir(&path)
+    fs::rename(tmp, target).map_err(|_| Failure::Disk)?;
+    files::sync_dir(&path)?;
+    Ok(true)
 }
 pub fn reconcile(s: &State) -> Result<()> {
     if !cfg!(target_os = "macos") {
@@ -116,7 +142,7 @@ pub fn reconcile(s: &State) -> Result<()> {
         Step::RoutePublic => {
             // The public listener must serve N even while W is starting.
             grant(s, "gateway")?;
-            ensure(NODE)?;
+            node(s, "legacy-only")?;
             ensure(EDGE)
         }
         Step::EnableWork => {
@@ -124,6 +150,20 @@ pub fn reconcile(s: &State) -> Result<()> {
             ensure(WORK)
         }
         Step::Hold => grant(s, "hold"),
+        Step::RouteLegacy => node(s, "legacy-only"),
+        Step::StartSafe => node(s, "node-safe"),
+        Step::ResumeNode => node(
+            s,
+            if s.paused.is_empty() {
+                "node-active"
+            } else {
+                "node-safe"
+            },
+        ),
+        Step::Cancel => {
+            grant(s, "hold")?;
+            node(s, "node-active")
+        }
         Step::StopRust => {
             grant(s, "hold")?;
             let work = stop(WORK);
@@ -132,4 +172,22 @@ pub fn reconcile(s: &State) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+#[test]
+fn bootout_waits_for_drain_and_times_out_closed() {
+    let mut calls = 0;
+    wait_unloaded(
+        || {
+            calls += 1;
+            Ok(calls < 3)
+        },
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert_eq!(
+        wait_unloaded(|| Ok(true), std::time::Duration::ZERO),
+        Err(Failure::Process)
+    );
 }

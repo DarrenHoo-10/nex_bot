@@ -25,6 +25,7 @@ pub enum Step {
     FencePrimary,
     SnapshotPrimary,
     ImportPrimary,
+    ArchivePrimary,
     FencePublic,
     SnapshotPublic,
     ImportPublic,
@@ -37,6 +38,7 @@ pub enum Step {
     Hold,
     StopRust,
     Freeze,
+    RouteLegacy,
     Restore,
     PrepareReturn,
     StartSafe,
@@ -56,7 +58,8 @@ impl Step {
             Drain => FencePrimary,
             FencePrimary => SnapshotPrimary,
             SnapshotPrimary => ImportPrimary,
-            ImportPrimary => FencePublic,
+            ImportPrimary => ArchivePrimary,
+            ArchivePrimary => FencePublic,
             FencePublic => SnapshotPublic,
             SnapshotPublic => ImportPublic,
             ImportPublic => Verify,
@@ -68,7 +71,8 @@ impl Step {
             Observe => Complete,
             Hold => StopRust,
             StopRust => Freeze,
-            Freeze => Restore,
+            Freeze => RouteLegacy,
+            RouteLegacy => Restore,
             Restore => PrepareReturn,
             PrepareReturn => StartSafe,
             StartSafe => RouteNode,
@@ -89,6 +93,12 @@ pub struct State {
     pub edge: Uuid,
     pub release: String,
     pub config_digest: Option<String>,
+    #[serde(default)]
+    pub pg_system_id: Option<i64>,
+    #[serde(default)]
+    pub expected_files: u64,
+    #[serde(default)]
+    pub resource_digest: Option<String>,
     pub phase: Phase,
     pub next: Step,
     pub pending: bool,
@@ -191,6 +201,9 @@ impl State {
             edge,
             release,
             config_digest: None,
+            pg_system_id: None,
+            expected_files: 0,
+            resource_digest: None,
             phase: Phase::NodeActive,
             next: Backup,
             pending: false,
@@ -283,12 +296,17 @@ impl State {
         if self.pending
             && matches!(
                 self.next,
-                RoutePublic | RouteNode | FencePublic | Hold | Cancel
+                RoutePublic | RouteNode | RouteLegacy | FencePublic | Hold | Cancel
             )
         {
             return "probe-required";
         }
         match self.phase {
+            Phase::Hold | Phase::NodeSafe
+                if matches!(self.next, Restore | PrepareReturn | StartSafe | RouteNode) =>
+            {
+                "node-legacy-primary-503"
+            }
             Phase::Hold => "hold",
             Phase::NodeSafe if self.next <= RouteNode => "hold",
             Phase::NodeActive | Phase::Prepared | Phase::NodeSafe => "node",

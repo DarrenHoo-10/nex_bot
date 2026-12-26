@@ -104,6 +104,8 @@ pub fn sqlite(src: &Path, dst: &Path) -> Result<()> {
     {
         let from = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|_| Failure::Backup)?;
+        from.busy_timeout(Duration::from_secs(2))
+            .map_err(|_| Failure::Backup)?;
         let mut to = Connection::open_with_flags(dst, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|_| Failure::Backup)?;
         to.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")
@@ -114,13 +116,21 @@ pub fn sqlite(src: &Path, dst: &Path) -> Result<()> {
             if Instant::now() > deadline {
                 return Err(Failure::Backup);
             }
-            if matches!(
-                backup.step(512).map_err(|_| Failure::Backup)?,
-                rusqlite::backup::StepResult::Done
-            ) {
-                break;
+            use rusqlite::backup::StepResult;
+            match backup.step(512) {
+                Ok(StepResult::Done) => break,
+                Ok(StepResult::More) => continue,
+                Ok(StepResult::Busy | StepResult::Locked) => (),
+                Err(e)
+                    if matches!(
+                        e.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    ) => {}
+                _ => return Err(Failure::Backup),
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
     OpenOptions::new()
@@ -138,10 +148,14 @@ struct Manifest {
     release: String,
     kind: String,
     entries: BTreeMap<String, String>,
+    sizes: BTreeMap<String, u64>,
 }
 impl Inventory {
+    pub fn count(&self, s: &State) -> Result<u64> {
+        Ok(self.sources(s, true)?.len() as u64)
+    }
     fn sources(&self, s: &State, full: bool) -> Result<BTreeMap<String, &PathBuf>> {
-        if self.accounts.len() != 12
+        if self.accounts.is_empty()
             || [s.wid, s.edge, Uuid::nil()]
                 .iter()
                 .any(|id| self.accounts.contains_key(id))
@@ -193,11 +207,15 @@ impl Inventory {
     pub fn snapshot(&self, dir: &Path, s: &State, kind: &str) -> Result<String> {
         let full = kind == "backup";
         let dest = dir.join(kind);
-        let sources = self.sources(s, full)?;
+        let mut sources = self.sources(s, full)?;
+        if kind == "public" {
+            sources.remove("runtime.db");
+        }
         if !dest.exists() {
-            let tmp = dir.join(Uuid::new_v4().to_string());
-            directory(&tmp)?;
+            let stage = Temporary::dir(dir)?;
+            let tmp = stage.path();
             let mut entries = BTreeMap::new();
+            let mut sizes = BTreeMap::new();
             for (id, path) in &sources {
                 let target = tmp.join(id);
                 if id.ends_with(".db") {
@@ -206,6 +224,10 @@ impl Inventory {
                     copy(path, &target)?
                 }
                 entries.insert(id.clone(), hash(&target)?);
+                sizes.insert(
+                    id.clone(),
+                    target.metadata().map_err(|_| Failure::Backup)?.len(),
+                );
             }
             let manifest = Manifest {
                 cut: s.cut_id,
@@ -213,10 +235,12 @@ impl Inventory {
                 release: s.release.clone(),
                 kind: kind.to_owned(),
                 entries,
+                sizes,
             };
             save(&tmp.join("manifest.json"), &manifest)?;
             fs::rename(tmp, &dest).map_err(|_| Failure::Disk)?;
             sync_dir(dir)?;
+            return hash(&dest.join("manifest.json"));
         }
         let result = verify(&dest, s, kind)?;
         if result.entries.keys().ne(sources.keys()) {
@@ -224,6 +248,58 @@ impl Inventory {
         }
         hash(&dest.join("manifest.json"))
     }
+}
+pub(super) fn metadata(base: &Path, s: &State, kind: &str, expected: Option<&str>) -> Result<()> {
+    let dir = base.join(kind);
+    let path = dir.join("manifest.json");
+    if Some(hash(&path)?.as_str()) != expected {
+        return Err(Failure::Backup);
+    }
+    let m: Manifest = json(&path)?;
+    if m.cut != s.cut_id || m.epoch != s.cut_epoch || m.kind != kind || m.release != s.release {
+        return Err(Failure::Stale);
+    }
+    for (key, size) in m.sizes {
+        let file = dir.join(key);
+        private(&file, false)?;
+        if file.metadata().map_err(|_| Failure::Backup)?.len() != size {
+            return Err(Failure::Backup);
+        }
+    }
+    Ok(())
+}
+pub fn source_hash(base: &Path, s: &State, public: bool) -> Result<String> {
+    let (kind, expected) = if public {
+        ("public", &s.public)
+    } else {
+        ("primary", &s.primary)
+    };
+    let dir = base.join(kind);
+    let path = dir.join("manifest.json");
+    if Some(hash(&path)?) != *expected {
+        return Err(Failure::Import);
+    }
+    let m: Manifest = json(&path)?;
+    if m.kind != kind
+        || m.cut != s.cut_id
+        || m.epoch != s.cut_epoch
+        || m.release != s.release
+        || m.entries.len() != if public { 1 } else { 2 }
+    {
+        return Err(Failure::Import);
+    }
+    let mut combined = Vec::new();
+    for name in ["core.db", "runtime.db"].into_iter().take(m.entries.len()) {
+        let hex = m
+            .entries
+            .get(name)
+            .filter(|v| valid_hash(v))
+            .ok_or(Failure::Import)?;
+        for i in (0..64).step_by(2) {
+            combined.push(u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| Failure::Import)?);
+        }
+    }
+    Ok(digest(&combined))
 }
 fn verify(dir: &Path, s: &State, kind: &str) -> Result<Manifest> {
     private(dir, true)?;
@@ -253,10 +329,23 @@ fn verify(dir: &Path, s: &State, kind: &str) -> Result<Manifest> {
 pub fn restore(dir: &Path, s: &State, drill: bool) -> Result<PathBuf> {
     let kind = if drill { "backup" } else { "public" };
     let source = dir.join(kind);
-    let manifest = verify(&source, s, kind)?;
+    let mut manifest = verify(&source, s, kind)?;
     let expected = if drill { &s.backup_hash } else { &s.public };
     if Some(hash(&source.join("manifest.json"))?) != *expected {
         return Err(Failure::Restore);
+    }
+    // The runtime was fenced with the primary before the public pause.
+    let runtime = dir.join("primary/runtime.db");
+    if !drill {
+        let primary = dir.join("primary");
+        if Some(hash(&primary.join("manifest.json"))?) != s.primary {
+            return Err(Failure::Restore);
+        }
+        let p = verify(&primary, s, "primary")?;
+        manifest.entries.insert(
+            "runtime.db".into(),
+            p.entries.get("runtime.db").ok_or(Failure::Restore)?.clone(),
+        );
     }
     let dst = dir.join(if drill {
         "restored".into()
@@ -276,19 +365,24 @@ pub fn restore(dir: &Path, s: &State, drill: bool) -> Result<PathBuf> {
         }
         return Ok(dst);
     }
-    let tmp = dir.join(Uuid::new_v4().to_string());
-    directory(&tmp)?;
+    let stage = Temporary::dir(dir)?;
+    let tmp = stage.path();
     for id in manifest.entries.keys() {
         if !drill && !matches!(id.as_str(), "core.db" | "runtime.db") {
             return Err(Failure::Restore);
         }
         let file = tmp.join(id);
-        copy(&source.join(id), &file)?;
+        let input = if !drill && id == "runtime.db" {
+            runtime.clone()
+        } else {
+            source.join(id)
+        };
+        copy(&input, &file)?;
         if id.ends_with(".db") {
             integrity(&file)?;
         }
     }
-    sync_dir(&tmp)?;
+    sync_dir(tmp)?;
     fs::rename(tmp, &dst).map_err(|_| Failure::Disk)?;
     sync_dir(dir)?;
     Ok(dst)

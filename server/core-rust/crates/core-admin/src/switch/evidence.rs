@@ -82,6 +82,8 @@ pub enum Fact {
     OriginalOnly,
     AdmissionChecked,
     LegacyExclusive,
+    LegacyResponsive,
+    PrimaryUnavailable,
     BackupAfterReturn,
     PgOffline,
 }
@@ -94,6 +96,11 @@ pub const GATES: &[(&[Fact], Failure)] = &[
             ConfigObjectsVerified,
             KeysVerified,
             ImportRehearsed,
+            LoginRefresh,
+            History,
+            MessageAck,
+            DeviceAdmission,
+            WorkerAck,
         ],
         Failure::Backup,
     ),
@@ -182,13 +189,14 @@ impl Evidence {
                 | Ready
                 | Activate
                 | RoutePublic
+                | RouteLegacy
                 | EnableWork
                 | Observe
                 | StartSafe
                 | CheckNode
                 | ResumeNode
                 | Cancel
-        ) && (others.len() != 12
+        ) && (others.is_empty()
             || others.contains(&s.wid)
             || others.contains(&s.edge)
             || others.contains(&Uuid::nil())
@@ -216,7 +224,7 @@ impl Evidence {
                 PiStopped,
             ],
             FencePrimary => &[PrimaryClosed, PublicStillLive, InboxDurable, NoTasks],
-            SnapshotPrimary | ImportPrimary => &[PrimaryClosed, PublicStillLive],
+            SnapshotPrimary | ImportPrimary | ArchivePrimary => &[PrimaryClosed, PublicStillLive],
             FencePublic => &[
                 PrimaryClosed,
                 PublicClosed,
@@ -277,6 +285,18 @@ impl Evidence {
                 WorkspaceStopped,
                 SocketsClosed,
                 LeaseExpired,
+            ],
+            RouteLegacy => &[
+                GatewayStopped,
+                WorkspaceStopped,
+                PermitRevoked,
+                AutostartDisabled,
+                PrimaryUnavailable,
+                LegacyResponsive,
+                LegacyExclusive,
+                QuarantineApplied,
+                AuthChecked,
+                DirectoryChecked,
             ],
             Restore | PrepareReturn => &[
                 GatewayStopped,
@@ -354,16 +374,68 @@ pub struct Audit {
     pub active_workers: u32,
     pub unconfirmed_starts: u32,
     pub isolation: Vec<IsolationSample>,
-    pub offline_drill: Uuid,
-    pub offline_result: u8,
-    pub drill_replays: u64,
-    pub drill_release: String,
+    pub drills: Vec<Drill>,
+    pub isolation_ms: i64,
+    pub config_digest: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Drill {
+    pub id: Uuid,
+    pub wid: Uuid,
+    pub edge: Uuid,
+    pub offline: bool,
+    pub result: u8,
+    pub paused: BTreeSet<Domain>,
+    pub replays: u64,
+    pub release: String,
+    pub config_digest: String,
+    pub pg_system_id: i64,
+    pub completed_ms: i64,
+    pub report_hash: String,
+}
+impl Drill {
+    pub fn check(&self, s: &State, others: &BTreeSet<Uuid>) -> Result<()> {
+        if self.id.is_nil()
+            || [s.cut_id, s.wid, s.edge].contains(&self.id)
+            || others.contains(&self.id)
+            || self.wid != s.wid
+            || self.edge != s.edge
+            || self.release != s.release
+            || s.config_digest.as_ref() != Some(&self.config_digest)
+            || s.pg_system_id != Some(self.pg_system_id)
+            || self.pg_system_id == 0
+            || !(0..=86_400_000).contains(&now().saturating_sub(self.completed_ms))
+            || !valid_hash(&self.report_hash)
+            || self.replays != 0
+            || self.result != if self.paused.is_empty() { 0 } else { 10 }
+            || [
+                Domain::Identity,
+                Domain::Conversations,
+                Domain::Teams,
+                Domain::Runtime,
+                Domain::Devices,
+            ]
+            .iter()
+            .any(|d| self.paused.contains(d))
+        {
+            return Err(Failure::Drill);
+        }
+        Ok(())
+    }
 }
 impl Audit {
+    pub fn inventory(&self) -> Result<String> {
+        let assets: BTreeSet<_> = self.resources.iter().map(|r| (r.class, &r.key)).collect();
+        Ok(digest(
+            &serde_json::to_vec(&assets).map_err(|_| Failure::Isolation)?,
+        ))
+    }
     fn verify(&self, s: &State, others: &BTreeSet<Uuid>) -> Result<()> {
         if Some(&self.backup_hash) != s.backup_hash.as_ref()
             || Some(&self.pg_hash) != s.before_pg.as_ref()
-            || self.restored_files < 19
+            || self.restored_files == 0
+            || self.restored_files != s.expected_files
             || self.restore_errors != 0
         {
             return Err(Failure::Backup);
@@ -400,17 +472,21 @@ impl Audit {
                 return Err(Failure::Isolation);
             }
         }
-        if &accounts != others {
+        if &accounts != others
+            || Some(&self.config_digest) != s.config_digest.as_ref()
+            || !(0..=3_600_000).contains(&now().saturating_sub(self.isolation_ms))
+            || (s.next != Step::Preflight && s.resource_digest.as_ref() != Some(&self.inventory()?))
+        {
             return Err(Failure::Isolation);
         }
-        if self.offline_drill.is_nil()
-            || self.offline_drill == s.cut_id
-            || !matches!(self.offline_result, 0 | 10)
-            || self.drill_replays != 0
-            || self.drill_release != s.release
-        {
+        let [a, b] = self.drills.as_slice() else {
+            return Err(Failure::Drill);
+        };
+        if a.id == b.id || a.offline == b.offline || a.report_hash == b.report_hash {
             return Err(Failure::Drill);
         }
+        a.check(s, others)?;
+        b.check(s, others)?;
         Ok(())
     }
 }

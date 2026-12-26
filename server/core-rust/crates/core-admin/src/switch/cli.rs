@@ -1,5 +1,6 @@
 use super::*;
 use host::{Health, Local, Process, Site, Traffic};
+use returning::ReturnProvider;
 use serde_json::json;
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
@@ -13,6 +14,9 @@ enum Action {
     Backup,
     RestoreCheck,
     Preserve,
+    Pending,
+    Reconcile,
+    ResumeDomain,
 }
 use Action::*;
 
@@ -20,15 +24,29 @@ fn invoke(action: Action, args: &[OsString]) -> ExitCode {
     match command(action, args) {
         Ok(code) => ExitCode::from(code),
         Err(reason) => {
+            let state = args.get(3).and_then(|p| Journal::read(Path::new(p)).ok());
             eprintln!(
                 "{}",
-                json!({"error":reason,"traffic":"unknown","next":"status","exit":20})
+                json!({"error":reason,"traffic":"unknown","next_command":"status","exit":20,
+                    "phase":state.as_ref().map(|s|s.phase),"recorded_route":state.as_ref().map(State::traffic)})
             );
             ExitCode::from(20)
         }
     }
 }
 pub const COMMANDS: &[crate::Command] = &[
+    crate::Command {
+        name: "switch-pending",
+        run: |args| invoke(Pending, args),
+    },
+    crate::Command {
+        name: "switch-reconcile",
+        run: |args| invoke(Reconcile, args),
+    },
+    crate::Command {
+        name: "switch-resume-domain",
+        run: |args| invoke(ResumeDomain, args),
+    },
     crate::Command {
         name: "switch-init",
         run: |args| invoke(Init, args),
@@ -81,14 +99,14 @@ fn status(host: &Local<'_>, s: &State) {
     let traffic = processes.as_ref().map_or(Traffic::Unknown, |h| h.traffic);
     println!(
         "{}",
-        json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next":s.next,"pending":s.pending,
+        json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
         "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,
         "disk":capacity,"daily":latest,"paused":s.paused,"backup_ms":s.backup_ms,"pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
         "primary_window_ms":s.drain_ms.map(|t|s.work_live_ms.unwrap_or_else(now).saturating_sub(t)),
         "public_window_ms":s.public_ms.map(|t|s.public_live_ms.unwrap_or_else(now).saturating_sub(t))})
     );
 }
-fn accepted(h: &Health, returning: bool) -> bool {
+fn accepted(h: &Health, returning: bool, accounts: usize) -> bool {
     let target = if returning {
         Traffic::Node
     } else {
@@ -98,7 +116,7 @@ fn accepted(h: &Health, returning: bool) -> bool {
         && h.primary_writer == target
         && h.public_writer == target
         && h.node == Process::Healthy
-        && h.other_accounts_healthy == 12
+        && h.other_accounts_healthy as usize == accounts
         && if returning {
             !h.permit_live
                 && [h.workspace, h.gateway]
@@ -112,14 +130,25 @@ fn accepted(h: &Health, returning: bool) -> bool {
         }
 }
 fn command(action: Action, args: &[OsString]) -> Result<u8> {
-    let [scope, value, flag, path] = args else {
+    let [scope, value, flag, path, extra @ ..] = args else {
         return Err(Failure::Usage);
     };
-    if scope != "--scope" || value != "first-cut" || flag != "--root" {
+    if scope != "--scope"
+        || value != "first-cut"
+        || flag != "--root"
+        || extra.len()
+            != match action {
+                Reconcile => 2,
+                ResumeDomain => 1,
+                _ => 0,
+            }
+    {
         return Err(Failure::Usage);
     }
     let root = PathBuf::from(path);
     let site = Site::load(&root)?;
+    let accepted =
+        |h: &Health, returning: bool| accepted(h, returning, site.inventory.accounts.len());
     let mut host = Local {
         root: &root,
         site: &site,
@@ -138,15 +167,56 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         );
         return Ok(0);
     }
-    if action == Status {
+    if matches!(action, Status | Pending) {
         let s = Journal::read(&root)?;
+        site.bind(&s)?;
+        if action == Pending {
+            println!(
+                "{}",
+                returning::pending(&root.join(s.cut_id.to_string()), &s)?
+            );
+            return Ok(0);
+        }
         status(&host, &s);
         return Ok(0);
     }
     let (mut journal, mut s) = Journal::resume(&root)?;
     site.bind(&s)?;
     match action {
-        Init | Status => return Err(Failure::Usage),
+        Init | Status | Pending => return Err(Failure::Usage),
+        Reconcile | ResumeDomain => {
+            if s.exit() == 20
+                || !s.switched
+                || s.rollback_id.is_none()
+                || !accepted(&host.health(&s)?, true)
+            {
+                return Err(Failure::Stale);
+            }
+            let dir = files::generation(&root, &s)?;
+            let name = extra[0].to_str().ok_or(Failure::Usage)?;
+            let domain =
+                || serde_json::from_value::<Domain>(json!(name)).map_err(|_| Failure::Usage);
+            if action == Reconcile {
+                let key = extra[1].to_str().ok_or(Failure::Usage)?;
+                let changed = if name == "protection" {
+                    let seals = host.seals(&s)?.ok_or(Failure::Postgres)?;
+                    returning::resolve_protection(&dir, &s, key, &seals)?
+                } else {
+                    let d = domain()?;
+                    let proof = host.fresh_return(&s, d)?;
+                    returning::reconcile(&dir, &s, d, key, proof)?
+                };
+                println!(
+                    "{}",
+                    json!({"phase":s.phase,"settled":changed,"exit":s.exit()})
+                );
+                return Ok(s.exit());
+            }
+            let d = domain()?;
+            let proof = host.fresh_return(&s, d)?;
+            returning::resume_domain(&dir, &mut s, d, &proof)?;
+            journal.append(&s)?;
+        }
         Next => {
             if s.rollback_id.is_none()
                 || s.phase != Phase::NodeActive
@@ -179,11 +249,13 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             };
             let dir = location.join(point.to_string());
             if action == Backup {
-                files::directory(&dir)?;
-                check.backup_hash = Some(site.inventory.snapshot(&dir, &s, "backup")?);
-                check.pg_backup = Some(site.postgres.dump(&dir, "postgres")?);
+                let stage = files::Temporary::dir(&location)?;
+                check.backup_hash = Some(site.inventory.snapshot(stage.path(), &s, "backup")?);
+                check.pg_backup = Some(site.postgres.dump(stage.path(), "postgres")?);
                 check.backup_ms = Some(now());
-                files::save(&dir.join("point.json"), &check)?;
+                files::save(&stage.path().join("point.json"), &check)?;
+                std::fs::rename(stage.path(), &dir).map_err(|_| Failure::Disk)?;
+                files::sync_dir(&location)?;
                 files::save(&current, &point)?;
             } else {
                 check = files::json(&dir.join("point.json"))?;
@@ -212,22 +284,27 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
                 return Err(Failure::Stale);
             }
             if !s.preserved {
+                let (total, free) = host.capacity()?;
+                site.inventory.budget.check(total, free)?;
                 host.switch_pg(&s, false)?;
                 host.pg_backup(&files::generation(&root, &s)?, "returned", false)?;
                 s.preserved = true;
                 journal.append(&s)?;
             }
+            println!(
+                "{}",
+                json!({"cut_id":s.cut_id,"phase":s.phase,"preserved":s.preserved,"exit":s.exit()})
+            );
             return Ok(s.exit());
         }
         Rollback => rollback(&mut journal, &mut s)?,
         Cut if s.rollback_id.is_some() => return Err(Failure::Stale),
         Cut => (),
     }
-    let protection = site.protection.join(format!("identity-{}.log", s.cut_id));
     let mut driver = Engine {
         platform: &mut host,
         root: &root,
-        protection: &protection,
+        protection: &site.protection,
         inventory: &site.inventory,
         public_timeout_ms: site.public_timeout_ms,
     };
@@ -243,6 +320,8 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         .is_some_and(|h| accepted(h, s.rollback_id.is_some()));
     let code = if !verified || s.next != Step::Complete {
         20
+    } else if !s.paused.is_empty() {
+        10
     } else if result.is_err() {
         30
     } else {
@@ -251,9 +330,9 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     println!(
         "{}",
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"traffic":health.map(|h|h.traffic),
-        "recorded_route":s.traffic(),"error":result.err(),"next":s.next,"paused":s.paused,
+        "recorded_route":s.traffic(),"error":result.err(),"next_step":s.next,"paused":s.paused,
         "pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
-        "retry":if s.rollback_id.is_some(){"rollback"}else{"cut"},"exit":code})
+        "retry":if s.next==Step::Complete{None}else if s.rollback_id.is_some(){Some("rollback")}else{Some("cut")},"exit":code})
     );
     Ok(code)
 }

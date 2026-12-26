@@ -24,6 +24,11 @@ pub struct Site {
     pub inventory: backup::Inventory,
     pub postgres: Pg,
     pub public_timeout_ms: i64,
+    #[serde(default = "return_limit")]
+    pub return_timeout_ms: i64,
+}
+fn return_limit() -> i64 {
+    10_000
 }
 impl Site {
     pub fn load(root: &Path) -> Result<Self> {
@@ -43,10 +48,11 @@ impl Site {
         }
         let site: Self = files::json(&root.join("site.json"))?;
         if !(1..=90_000).contains(&site.public_timeout_ms)
+            || !(1000..=60_000).contains(&site.return_timeout_ms)
             || !valid_hash(&site.release)
             || !valid_hash(&site.supervisor_sha256)
             || site.wid == site.edge
-            || site.inventory.accounts.len() != 12
+            || site.inventory.accounts.is_empty()
             || !site.protection.is_absolute()
         {
             return Err(Failure::InvalidConfig);
@@ -127,6 +133,9 @@ enum Observation {
 }
 
 impl Local<'_> {
+    pub(super) fn fresh_return(&self, s: &State, d: Domain) -> Result<ReturnProof> {
+        self.call("prepare_return", s, Some(d))
+    }
     pub fn health(&self, s: &State) -> Result<Health> {
         let h: Health = self.call("status", s, None)?;
         if h.cut_id != s.cut_id
@@ -145,7 +154,18 @@ impl Local<'_> {
     ) -> Result<T> {
         self.site.bind(s)?;
         let path = &self.site.supervisor;
+        if !path.exists() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"hook":verb,"step":s.next,"failure":"missing"})
+            );
+            return Err(Failure::Permission);
+        }
         if files::hash(path)? != self.site.supervisor_sha256 {
+            eprintln!(
+                "{}",
+                serde_json::json!({"hook":verb,"step":s.next,"failure":"digest"})
+            );
             return Err(Failure::Permission);
         }
         let request = serde_json::json!({"version":1,"scope":"first-cut","command":verb,"state":s,"domain":domain,
@@ -153,7 +173,13 @@ impl Local<'_> {
         let bytes = serde_json::to_vec(&request).map_err(|_| Failure::InvalidConfig)?;
         let step = serde_json::to_value(s.next).map_err(|_| Failure::InvalidConfig)?;
         let role = serde_json::to_value(domain).map_err(|_| Failure::InvalidConfig)?;
-        let mut child = Command::new(path)
+        let mut command = Command::new(path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command
             .args([
                 verb,
                 step.as_str().ok_or(Failure::InvalidConfig)?,
@@ -170,7 +196,7 @@ impl Local<'_> {
         let limit = if verb == "perform" && matches!(s.next, Step::ImportPrimary | Step::Drain) {
             570_000
         } else if verb == "prepare_return" {
-            2000
+            self.site.return_timeout_ms
         } else {
             10_000
         };
@@ -195,28 +221,99 @@ impl Local<'_> {
             let r = result.and_then(|_| output.take(16 * 1024 * 1024 + 1).read_to_end(&mut data));
             let _ = send.send((r, data));
         });
+        let fail = |reason: &str| {
+            eprintln!(
+                "{}",
+                serde_json::json!({"hook":verb,"step":s.next,"domain":domain,"failure":reason})
+            );
+            Failure::Uncertain
+        };
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
-                Ok(Some(_)) => return Err(Failure::Uncertain),
+                Ok(Some(_)) => {
+                    terminate(&mut child);
+                    return Err(fail("exit"));
+                }
                 Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Failure::Uncertain);
+                    terminate(&mut child);
+                    return Err(fail("timeout"));
                 }
             }
         }
         let (n, data) = recv
             .recv_timeout(end.saturating_duration_since(Instant::now()))
-            .map_err(|_| Failure::Uncertain)?;
-        if n.map_err(|_| Failure::Uncertain)? > 16 * 1024 * 1024 {
-            return Err(Failure::Uncertain);
+            .map_err(|_| {
+                terminate(&mut child);
+                fail("pipe_timeout")
+            })?;
+        if n.map_err(|_| fail("pipe"))? > 16 * 1024 * 1024 {
+            return Err(fail("oversize"));
         }
-        serde_json::from_slice(&data).map_err(|_| Failure::Uncertain)
+        serde_json::from_slice(&data).map_err(|_| fail("json"))
     }
 }
+fn terminate(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("/bin/kill")
+            .env_clear()
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 impl ReturnProvider for Local<'_> {
+    fn seals(&mut self, s: &State) -> Result<Option<BTreeSet<String>>> {
+        if s.pg_offline && !s.preserved {
+            return Ok(None);
+        }
+        let result = run(async {
+            let pool = self.site.postgres.source.pool().await?;
+            let mut tx = pool.begin().await.map_err(|_| Failure::Postgres)?;
+            sqlx::query("SET LOCAL row_security=off")
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| Failure::Postgres)?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| Failure::Postgres)?;
+            let system: i64 =
+                sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| Failure::Postgres)?;
+            if s.pg_system_id != Some(system) {
+                return Err(Failure::Stale);
+            }
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM control.authority WHERE wid IN ($1,$2)
+               AND phase='FROZEN' AND cut_id=$3 AND cut_epoch=$4",
+            )
+            .bind(s.edge)
+            .bind(s.wid)
+            .bind(s.cut_id)
+            .bind(s.cut_epoch as i64)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| Failure::Postgres)?;
+            if count != 2 {
+                return Err(Failure::Stale);
+            }
+            let ids:Vec<String>=sqlx::query_scalar("SELECT event_id FROM control.protection_commit WHERE wid=$1 AND cut_id=$3 AND sealed
+               UNION ALL SELECT event_id FROM app.protection_commit WHERE wid=$2 AND cut_id=$3 AND sealed")
+               .bind(s.edge).bind(s.wid).bind(s.cut_id).fetch_all(&mut *tx).await.map_err(|_|Failure::Postgres)?;
+            tx.commit().await.map_err(|_| Failure::Postgres)?;
+            Ok(Some(ids.into_iter().collect()))
+        });
+        match result {
+            Err(Failure::Postgres) => Ok(None),
+            other => other,
+        }
+    }
     fn prepare_return(&mut self, s: &State, domain: Domain) -> Result<ReturnProof> {
         let name = serde_json::to_value(domain).map_err(|_| Failure::InvalidConfig)?;
         let cached = self
@@ -231,6 +328,14 @@ impl ReturnProvider for Local<'_> {
     }
 }
 impl Platform for Local<'_> {
+    fn database_id(&self) -> Result<i64> {
+        run(async {
+            sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+                .fetch_one(&self.site.postgres.source.pool().await?)
+                .await
+                .map_err(|_| Failure::Postgres)
+        })
+    }
     fn reconcile_jobs(&mut self, s: &State) -> Result<()> {
         mac::reconcile(s)
     }

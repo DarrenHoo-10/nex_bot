@@ -3,61 +3,6 @@
 use super::*;
 use core_domain::domains::routines::{Cursor, Cutover};
 use rusqlite::{Connection, OpenFlags, params};
-use std::{fs::File, io::Read};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Protection {
-    cut_id: Uuid,
-    event_id: String,
-    action: String,
-    object: String,
-    version: i64,
-}
-
-fn protections(path: &Path, s: &State, db: &mut Connection) -> Result<()> {
-    files::private(path, false)?;
-    let mut f = File::open(path).map_err(|_| Failure::Ledger)?;
-    f.try_lock().map_err(|_| Failure::Locked)?;
-    let tx = db.transaction().map_err(|_| Failure::Ledger)?;
-    let mut length = [0u8; 4];
-    while f.read(&mut length[..1]).map_err(|_| Failure::Ledger)? != 0 {
-        f.read_exact(&mut length[1..])
-            .map_err(|_| Failure::Ledger)?;
-        let n = u32::from_be_bytes(length);
-        if !(1..=4096).contains(&n) {
-            return Err(Failure::Ledger);
-        }
-        let mut bytes = vec![0; n as usize];
-        let mut checksum = [0; 32];
-        f.read_exact(&mut bytes)
-            .and_then(|_| f.read_exact(&mut checksum))
-            .map_err(|_| Failure::Ledger)?;
-        if ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref() != checksum {
-            return Err(Failure::Ledger);
-        }
-        let p: Protection = serde_json::from_slice(&bytes).map_err(|_| Failure::Ledger)?;
-        let key = format!("{}/{}/{}/{}", p.cut_id, p.action, p.object, p.version);
-        if p.cut_id != s.cut_id || digest(key.as_bytes()) != p.event_id || p.version <= 0 {
-            return Err(Failure::Ledger);
-        }
-        match p.action.as_str() {
-            "session" if valid_hash(&p.object) => {
-                tx.execute("UPDATE user_sessions SET revoked_at=?1,version=version+1 WHERE token_hash=?2 AND revoked_at IS NULL",
-                    params![now(),p.object]).map_err(|_|Failure::Ledger)?;
-            }
-            "deleted" | "isolate" if Uuid::parse_str(&p.object).is_ok() => (),
-            _ => return Err(Failure::Ledger),
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO cut_denied VALUES(?,?,?,?)",
-            params![p.event_id, p.action, p.object, p.version],
-        )
-        .map_err(|_| Failure::Ledger)?;
-    }
-    tx.commit().map_err(|_| Failure::Ledger)
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -72,6 +17,10 @@ pub enum Outcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Effect {
+    /// Digest of the smallest resource whose next write depends on this
+    /// effect. Without one only the original operation key is isolated.
+    #[serde(default)]
+    pub resource_ref: Option<String>,
     /// A digest of the original stable key, never a new operation id.
     pub key: String,
     pub request_hash: String,
@@ -98,6 +47,10 @@ pub struct ReturnProof {
     pub routines: Option<RoutineProof>,
 }
 pub trait ReturnProvider {
+    /// None means that no trustworthy database snapshot is available.
+    fn seals(&mut self, _s: &State) -> Result<Option<BTreeSet<String>>> {
+        Ok(None)
+    }
     /// Implementations may query read-only receipts or a protected local
     /// ledger. They may never start work or acknowledge an unknown send.
     fn prepare_return(&mut self, s: &State, domain: Domain) -> Result<ReturnProof>;
@@ -157,8 +110,11 @@ fn observe(
 ) -> Result<bool> {
     use rusqlite::OptionalExtension;
     if !valid_hash(&e.key)
+        || e.resource_ref.as_ref().is_some_and(|v| !valid_hash(v))
         || !valid_hash(&e.request_hash)
-        || e.receipt.as_ref().is_some_and(|id| !valid_hash(id))
+        || e.receipt.as_ref().is_some_and(|id| {
+            id.trim().is_empty() || id.len() > 512 || id.chars().any(char::is_control)
+        })
     {
         return Err(Failure::Ledger);
     }
@@ -178,6 +134,13 @@ fn observe(
         .map_err(|_| Failure::Ledger)?;
     if existing_only && old.is_none() {
         return Err(Failure::Stale);
+    }
+    if let Some(resource) = &e.resource_ref {
+        let n=tx.execute("INSERT INTO cut_resource VALUES(?,?,?) ON CONFLICT(domain,op) DO UPDATE SET resource=excluded.resource
+            WHERE cut_resource.resource=excluded.resource",params![domain,e.key,resource]).map_err(|_|Failure::Ledger)?;
+        if n != 1 {
+            return Err(Failure::Stale);
+        }
     }
     if matches!(e.outcome, Outcome::NotExecuted | Outcome::ClosedUnknown) && e.receipt.is_none() {
         return Err(Failure::Ledger);
@@ -309,9 +272,14 @@ pub struct Policy {
     pub candidate_hash: String,
     pub runtime_hash: String,
 }
-fn initialize(db: &Connection, s: &State) -> Result<()> {
+pub(super) fn initialize(db: &Connection, s: &State) -> Result<()> {
     db.execute_batch("PRAGMA synchronous=FULL;PRAGMA fullfsync=ON;PRAGMA journal_mode=DELETE;
         CREATE TABLE IF NOT EXISTS cut_denied(event_id TEXT PRIMARY KEY,kind TEXT NOT NULL,object TEXT NOT NULL,version INTEGER NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS cut_resource(domain TEXT,op TEXT,resource TEXT NOT NULL,PRIMARY KEY(domain,op)) STRICT;
+        CREATE TABLE IF NOT EXISTS cut_resolution(rollback_id TEXT,domain TEXT,op TEXT,settled_ms INTEGER NOT NULL,PRIMARY KEY(rollback_id,domain,op)) STRICT;
+        CREATE INDEX IF NOT EXISTS cut_resource_lookup ON cut_resource(domain,resource);
+        CREATE TABLE IF NOT EXISTS cut_protection(event_id TEXT PRIMARY KEY,cut_id TEXT NOT NULL,wid TEXT NOT NULL,operation_id TEXT,
+            action TEXT NOT NULL,object TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS cut_effect(domain TEXT,op TEXT,request_hash TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,PRIMARY KEY(domain,op)) STRICT;
         CREATE TABLE IF NOT EXISTS cut_scope(id INTEGER PRIMARY KEY CHECK(id=1),cut_id TEXT NOT NULL,epoch INTEGER NOT NULL,
         rollback_id TEXT NOT NULL,boot TEXT NOT NULL,wid TEXT NOT NULL,edge TEXT NOT NULL) STRICT;
@@ -334,9 +302,8 @@ pub fn prepare_return(
     let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|_| Failure::Restore)?;
     initialize(&db, s)?;
-    if protections(protection, s, &mut db).is_err() {
-        s.paused.insert(Domain::Identity);
-    }
+    let seals = provider.seals(s)?;
+    protections::replay(protection, s, &mut db, seals.as_ref(), true)?;
     for &domain in DOMAINS {
         let applied = provider
             .prepare_return(s, domain)
@@ -345,12 +312,13 @@ pub fn prepare_return(
             if domain == Domain::Routines {
                 // A missing legacy module is a local quarantine, not a
                 // reason to discard the other proven domains.
-                let _ = crate::mapping::routines::prepare_return(
+                crate::mapping::routines::prepare_return(
                     &mut db,
                     (s.wid, s.cut_epoch),
                     None,
                     now(),
-                );
+                )
+                .map_err(|_| Failure::Ledger)?;
             }
             s.paused.insert(domain);
         }
@@ -374,9 +342,155 @@ pub fn prepare_return(
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
+    ReadOnly,
     New,
     Receipt(String),
     Blocked,
+}
+
+fn candidate(dir: &Path, s: &State, write: bool) -> Result<Connection> {
+    if !s.switched
+        || s.pending
+        || s.next != Step::Complete
+        || !matches!(s.phase, Phase::NodeActive | Phase::NodeSafe)
+    {
+        return Err(Failure::Stale);
+    }
+    let path = dir
+        .join(s.rollback_id.ok_or(Failure::Stale)?.to_string())
+        .join("core.db");
+    files::private(&path, false)?;
+    let flag = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let db = Connection::open_with_flags(path, flag | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        .map_err(|_| Failure::Ledger)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|_| Failure::Ledger)?;
+    pin(&db, s, false)?;
+    Ok(db)
+}
+pub fn pending(dir: &Path, s: &State) -> Result<serde_json::Value> {
+    let db = candidate(dir, s, false)?;
+    let mut stmt = db
+        .prepare(
+            "SELECT e.domain,e.op,e.state,r.resource FROM cut_effect e
+        LEFT JOIN cut_resource r USING(domain,op) WHERE e.state IN ('unknown','conflict')
+        UNION ALL SELECT 'protection',event_id,state,NULL FROM cut_protection WHERE state='pending'
+        ORDER BY 1,2",
+        )
+        .map_err(|_| Failure::Ledger)?;
+    let items = stmt
+        .query_map([], |row| {
+            Ok(serde_json::json!({
+                "domain":row.get::<_,String>(0)?,"key":row.get::<_,String>(1)?,
+                "state":row.get::<_,String>(2)?,"resource":row.get::<_,Option<String>>(3)?
+            }))
+        })
+        .map_err(|_| Failure::Ledger)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| Failure::Ledger)?;
+    Ok(serde_json::json!({"paused":s.paused,"pending":items}))
+}
+/// Only import a verified existing receipt. Never call an external sender.
+pub fn reconcile(dir: &Path, s: &State, d: Domain, key: &str, mut p: ReturnProof) -> Result<bool> {
+    if !valid_hash(key) {
+        return Err(Failure::Usage);
+    }
+    p.effects.retain(|e| e.key == key);
+    let mut db = candidate(dir, s, true)?;
+    settle(&mut db, s, d, &p, |tx| {
+        tx.execute(
+            "INSERT INTO cut_resolution VALUES(?,?,?,?)",
+            params![
+                s.rollback_id.ok_or(Failure::Stale)?.to_string(),
+                encode(&d)?,
+                key,
+                now()
+            ],
+        )
+        .map_err(|_| Failure::Ledger)?;
+        Ok(())
+    })
+}
+pub fn resume_domain(dir: &Path, s: &mut State, d: Domain, p: &ReturnProof) -> Result<()> {
+    if !s.paused.contains(&d) || !p.complete {
+        return Err(Failure::Ledger);
+    }
+    let mut db = candidate(dir, s, true)?;
+    if !apply(&mut db, s, d, p)? {
+        return Err(Failure::Ledger);
+    }
+    let path = dir
+        .join(s.rollback_id.ok_or(Failure::Stale)?.to_string())
+        .join("return.json");
+    let mut policy: Policy = files::json(&path)?;
+    if policy.cut_id != s.cut_id
+        || policy.boot != s.boot
+        || Some(policy.rollback_id) != s.rollback_id
+        || policy.epoch != s.epoch()
+    {
+        return Err(Failure::Stale);
+    }
+    let mut next = s.paused.clone();
+    next.remove(&d);
+    if policy.paused != next {
+        if policy.paused != s.paused || s.policy.as_ref() != Some(&files::hash(&path)?) {
+            return Err(Failure::Stale);
+        }
+        policy.paused = next.clone();
+        files::save(&path, &policy)?;
+    }
+    s.policy = Some(files::hash(&path)?);
+    s.paused = next;
+    s.next = Step::ResumeNode;
+    Ok(())
+}
+
+pub fn resolve_protection(
+    dir: &Path,
+    s: &State,
+    key: &str,
+    seals: &BTreeSet<String>,
+) -> Result<bool> {
+    if !valid_hash(key) {
+        return Err(Failure::Usage);
+    }
+    let mut db = candidate(dir, s, true)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| Failure::Ledger)?;
+    pin(&tx, s, false)?;
+    let committed = seals.contains(key);
+    let changed = tx
+        .execute(
+            "UPDATE cut_protection SET state=? WHERE cut_id=? AND event_id=? AND state='pending'",
+            params![
+                if committed { "committed" } else { "aborted" },
+                s.cut_id.to_string(),
+                key
+            ],
+        )
+        .map_err(|_| Failure::Ledger)?;
+    if changed == 1 {
+        if committed {
+            tx.execute(
+                "UPDATE cut_denied SET kind='deleted' WHERE event_id=? AND EXISTS
+                (SELECT 1 FROM cut_protection WHERE event_id=? AND action='deleted')",
+                [key, key],
+            )
+            .map_err(|_| Failure::Ledger)?;
+            tx.execute("UPDATE user_sessions SET revoked_at=?,version=version+1 WHERE revoked_at IS NULL AND token_hash IN
+                (SELECT object FROM cut_denied WHERE event_id=? AND kind='session')",params![now(),key]).map_err(|_|Failure::Ledger)?;
+        } else {
+            tx.execute("DELETE FROM cut_denied WHERE event_id=?", [key])
+                .map_err(|_| Failure::Ledger)?;
+        }
+    }
+    tx.commit().map_err(|_| Failure::Ledger)?;
+    Ok(changed == 1)
 }
 /// A missing key is safe only with evidence of post-return creation under
 /// the current boot. A device reconnect by itself proves neither property.
@@ -388,13 +502,62 @@ pub fn decide(
     request: &str,
     creation: Option<(Uuid, i64)>,
 ) -> Result<Decision> {
+    decide_for(
+        db,
+        p,
+        d,
+        Access::Write {
+            key,
+            request,
+            creation,
+            resource: None,
+        },
+    )
+}
+
+pub enum Access<'a> {
+    ReadOnly,
+    Write {
+        key: &'a str,
+        request: &'a str,
+        creation: Option<(Uuid, i64)>,
+        resource: Option<&'a str>,
+    },
+}
+/// Does not grant account access. This only gates external effects after
+/// normal authentication, privacy filtering and cut_denied enforcement.
+pub fn decide_for(db: &Connection, p: &Policy, d: Domain, access: Access<'_>) -> Result<Decision> {
     use rusqlite::OptionalExtension;
-    if !valid_hash(key) || !valid_hash(request) || p.paused.contains(&d) {
-        return Ok(Decision::Blocked);
-    }
     let same:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM cut_scope WHERE id=1 AND cut_id=? AND epoch+1=? AND rollback_id=? AND boot=?)",
        params![p.cut_id.to_string(),p.epoch,p.rollback_id.to_string(),p.boot.to_string()],|r|r.get(0)).map_err(|_|Failure::Ledger)?;
     if !same {
+        return Ok(Decision::Blocked);
+    }
+    let Access::Write {
+        key,
+        request,
+        creation,
+        resource,
+    } = access
+    else {
+        return Ok(Decision::ReadOnly);
+    };
+    if !valid_hash(key)
+        || !valid_hash(request)
+        || p.paused.contains(&d)
+        || resource.is_some_and(|r| !valid_hash(r))
+    {
+        return Ok(Decision::Blocked);
+    }
+    let held: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM cut_resource r JOIN cut_effect e USING(domain,op)
+        WHERE r.domain=?1 AND (?2 IS NULL OR r.resource=?2) AND e.state IN ('conflict','unknown'))",
+            params![encode(&d)?, resource],
+            |r| r.get(0),
+        )
+        .map_err(|_| Failure::Ledger)?;
+    if held {
         return Ok(Decision::Blocked);
     }
     let effect: Option<(String, String, Option<String>)> = db
@@ -440,6 +603,7 @@ mod tests {
             rollback_id,
             complete: true,
             effects: vec![Effect {
+                resource_ref: None,
                 key: digest(b"a"),
                 request_hash: digest(b"payload"),
                 outcome: Outcome::Sending,
@@ -470,6 +634,42 @@ mod tests {
             Some((p.boot, created)),
         )
         .unwrap()
+    }
+    #[test]
+    fn resource_hold_does_not_block_reads_or_other_devices_and_returns_original_id() {
+        let (mut db, s, mut proof, mut policy) = setup();
+        let held = digest(b"device-a");
+        proof.effects[0].resource_ref = Some(held.clone());
+        apply(&mut db, &s, proof.domain, &proof).unwrap();
+        let next = |db: &Connection, resource: &str| {
+            decide_for(
+                db,
+                &policy,
+                Domain::Devices,
+                Access::Write {
+                    key: &digest(b"new-action"),
+                    request: &digest(b"payload"),
+                    creation: Some((policy.boot, now())),
+                    resource: Some(resource),
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(next(&db, &held), Decision::Blocked);
+        assert_eq!(next(&db, &digest(b"device-b")), Decision::New);
+        proof.effects[0].outcome = Outcome::Completed;
+        proof.effects[0].receipt = Some("om_real_123".into());
+        assert!(settle(&mut db, &s, proof.domain, &proof, |_| Ok(())).unwrap());
+        assert_eq!(next(&db, &held), Decision::New);
+        assert_eq!(
+            decision(&db, &policy, b"a", now()),
+            Decision::Receipt("om_real_123".into())
+        );
+        policy.paused.insert(Domain::Devices);
+        assert_eq!(
+            decide_for(&db, &policy, Domain::Devices, Access::ReadOnly).unwrap(),
+            Decision::ReadOnly
+        );
     }
     #[test]
     fn late_receipt_and_business_write_rollback_and_commit_together() {
