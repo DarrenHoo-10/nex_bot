@@ -141,16 +141,16 @@ CREATE TABLE personal_connector_deliveries (
                     } else {
                         Some(
                             key.encrypt(if p == "gmail" {
-                                br#"{"accessToken":"mail","refreshToken":"fixture"}"#
+                                r#"{"accessToken":"mail","refreshToken":"fixture"}"#
                             } else {
-                                b"fixture"
+                                "fixture"
                             })
                             .expect("credential"),
                         )
                     };
                     copy.execute("INSERT INTO personal_connectors(id,workspace_id,owner_user_id,name,url,transport,provider,kind,credential,created_at) VALUES(?1,'personal','local-owner','sample','https://example.com','http',?2,?3,?4,1)",rusqlite::params![id,p,kind,enc]).expect("connectors");
                 }
-                copy.execute("INSERT INTO personal_connector_monitors(id,workspace_id,owner_user_id,connector_id,bot_id,name,secret_enc,created_at) VALUES('a','personal','local-owner','g','b','watch',?1,1)",[key.encrypt(b"fixture").expect("cipher")]).expect("monitor");
+                copy.execute("INSERT INTO personal_connector_monitors(id,workspace_id,owner_user_id,connector_id,bot_id,name,secret_enc,created_at) VALUES('a','personal','local-owner','g','b','watch',?1,1)",[key.encrypt("fixture").expect("cipher")]).expect("monitor");
                 copy.execute_batch("INSERT INTO personal_connector_deliveries VALUES('a','k','webhook.pull_request','sample',1,NULL),('a','l','pr_opened','example',1,NULL);").expect("deliveries");
             }
             db.phase("IMPORTING").await;

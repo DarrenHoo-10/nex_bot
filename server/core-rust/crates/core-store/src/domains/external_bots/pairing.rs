@@ -183,7 +183,7 @@ impl PgWrite {
         }
         if p == "grok" {
             let s = secret()?;
-            encrypted = Some(svc.key.encrypt(s.as_bytes())?);
+            encrypted = Some(svc.key.encrypt(&s)?);
             reply["signingSecret"] = json!(s);
             reply["signatureHeader"] = json!(HEADER);
             if let Some((command, code)) = bot.install {
@@ -292,7 +292,7 @@ impl PgWrite {
                     return self.test_external_wake(svc, r, v).await;
                 }
                 let secret = secret()?;
-                sqlx::query("UPDATE app.external_bots SET pending_secret_enc=$3,updated_at=$4 WHERE wid=$1 AND bot_id=$2").bind(wid).bind(bot).bind(svc.key.encrypt(secret.as_bytes())?).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                sqlx::query("UPDATE app.external_bots SET pending_secret_enc=$3,updated_at=$4 WHERE wid=$1 AND bot_id=$2").bind(wid).bind(bot).bind(svc.key.encrypt(&secret)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
                 json!({"secret":secret,"signatureHeader":HEADER,"format":"t=<unix_seconds>,v1=<hex_hmac_sha256_of_\"<t>.<raw_body>\">"})
             }
             _ => return Err(CoreError::Forbidden),

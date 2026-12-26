@@ -257,11 +257,9 @@ async fn hook(
         if m.trim().is_empty() || m.len() > 100 {
             return Ok(reject("webhook failure"));
         }
-        let mut tx = state.store()?.write(&ctx, &f).await?;
-        if !tx.known_hook(&m).await? {
+        if !state.store()?.read(&ctx).await?.known_hook(&m).await? {
             return Ok(reject("unknown monitor"));
         }
-        tx.commit().await?;
         let bytes = match body.read().await {
             Ok(b) => b,
             Err(ApiError(CoreError::TooLarge)) => return Ok(reject("payload too large")),

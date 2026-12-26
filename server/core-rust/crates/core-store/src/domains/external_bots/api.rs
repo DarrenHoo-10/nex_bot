@@ -10,7 +10,7 @@ impl PgWrite {
         let op = r.op;
         let (object, sub, v) = (r.object.as_str(), r.sub.as_str(), &r.data);
         if !matches!(op, Me | Inbox | Bots | Groups | Task | Mcp) {
-            self.ext_lock().await?;
+            self.lock_workflow().await?;
         }
         let row = self.credentials(digest, false, false).await?;
         if op == Mcp {

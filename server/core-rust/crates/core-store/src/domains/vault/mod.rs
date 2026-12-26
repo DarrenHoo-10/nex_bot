@@ -171,12 +171,7 @@ pub enum Edit {
 impl PgWrite {
     // Serialize count, duplicate scene, ticket and version checks for this small personal vault.
     async fn vault_lock(&mut self) -> Result<i64> {
-        let wid = self.context().wid();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('vault:'||$1::uuid::text,0))")
-            .bind(wid)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+        self.lock_workflow().await?;
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
