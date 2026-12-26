@@ -675,3 +675,161 @@ async fn card_lane_does_not_wait_for_ordinary_message() {
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn gateway_registration_replays_without_new_events_or_stale_ack() {
+    isolated(|db| async move {
+        let store = db.edge_store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let account = socket_fixture(&mut tx).await;
+        let generation = Uuid::new_v4();
+        tx.claim_feishu_socket("app", generation).await.unwrap();
+        tx.commit().await.unwrap();
+        let opened = SocketOpened {
+            app: "app",
+            generation,
+            last: None,
+            disconnected: 1,
+            authenticated: now(),
+            catchup: "gap",
+        };
+        store.register_result(&ctx, &fence, &opened).await.unwrap();
+        store.register_result(&ctx, &fence, &opened).await.unwrap();
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &fence,
+                    &SocketOpened {
+                        catchup: "changed",
+                        ..opened
+                    }
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
+
+        let target = RouteTarget {
+            target: Target::Workspace,
+            wid: db.wid,
+        };
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.feishu_receive(&event("msg", false, "input"), Some(&account), db.wid)
+            .await
+            .unwrap();
+        let (_, stale) = tx
+            .claim_feishu_dispatch(target, 100, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let (d, attempt) = tx
+            .claim_feishu_dispatch(target, 5200, false)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        let receipt = Receipt {
+            source_key: d.source_key.clone(),
+            digest: d.digest.clone(),
+            receipt_id: "ack".into(),
+            response: None,
+        };
+        let ack = DispatchResult {
+            delivery: &d,
+            receipt: &receipt,
+            attempt,
+        };
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &fence,
+                    &DispatchResult {
+                        attempt: stale,
+                        ..ack
+                    }
+                )
+                .await,
+            Err(CoreError::StaleFence)
+        );
+        store.register_result(&ctx, &fence, &ack).await.unwrap();
+        let changed = Receipt {
+            receipt_id: "different".into(),
+            ..receipt.clone()
+        };
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &fence,
+                    &DispatchResult {
+                        receipt: &changed,
+                        ..ack
+                    }
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let s = SendPart {
+            scope: d.scope.clone(),
+            source_key: "reply".into(),
+            part: 0,
+            uuid: "u".into(),
+            operation: "send".into(),
+            target_id: Some("msg".into()),
+            msg_type: "text".into(),
+            content: "{}".into(),
+            inline: false,
+        };
+        let Reservation::Start(attempt) = tx.reserve_feishu(db.wid, &s, true).await.unwrap() else {
+            panic!()
+        };
+        tx.commit().await.unwrap();
+        let outcome = Outcome {
+            state: "sent".into(),
+            message_id: Some("om_sent".into()),
+            evidence: None,
+        };
+        let sent = GatewaySendResult {
+            attempt,
+            outcome: &outcome,
+        };
+        store.register_result(&ctx, &fence, &sent).await.unwrap();
+        let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
+        store.register_result(&ctx, &fence, &sent).await.unwrap();
+        store.register_result(&ctx, &fence, &ack).await.unwrap();
+        assert!(store.read(&ctx).await.unwrap().cursor().await.unwrap() == cursor);
+        let other = Outcome {
+            message_id: Some("om_other".into()),
+            ..outcome.clone()
+        };
+        assert_eq!(
+            store
+                .register_result(
+                    &ctx,
+                    &fence,
+                    &GatewaySendResult {
+                        attempt,
+                        outcome: &other
+                    }
+                )
+                .await,
+            Err(CoreError::Conflict)
+        );
+        let closed = SocketClosed {
+            app: "app",
+            generation,
+        };
+        store.register_result(&ctx, &fence, &closed).await.unwrap();
+        store.register_result(&ctx, &fence, &closed).await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &fence, &opened).await,
+            Err(CoreError::StaleFence)
+        );
+    })
+    .await
+}

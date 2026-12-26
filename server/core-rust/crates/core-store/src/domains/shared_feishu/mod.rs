@@ -13,7 +13,9 @@ use core_wire::{domains::shared_feishu::*, internal::RouteTarget};
 use serde_json::{Value, json};
 use uuid::Uuid;
 mod inbox;
+mod registration;
 mod sends;
+pub use registration::*;
 pub use sends::Reservation;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;

@@ -189,9 +189,20 @@ impl PgWrite {
         at: i64,
         card: bool,
     ) -> Result<Option<Delivery>> {
+        Ok(self
+            .claim_feishu_dispatch(route, at, card)
+            .await?
+            .map(|(d, _)| d))
+    }
+    pub async fn claim_feishu_dispatch(
+        &mut self,
+        route: RouteTarget,
+        at: i64,
+        card: bool,
+    ) -> Result<Option<(Delivery, Uuid)>> {
         let w = self.context().wid();
         let row=sqlx::query("WITH due AS (SELECT wid,app_id,tenant_key,chat_id,message_id FROM control.feishu_router_inbox WHERE wid=$1 AND target_wid=$2 AND state='pending' AND dispatch_count<12 AND (kind='card')=$4 AND next_at<=$3 ORDER BY next_at,app_id,tenant_key,chat_id,message_id LIMIT 1 FOR UPDATE SKIP LOCKED)
- UPDATE control.feishu_router_inbox i SET dispatch_count=dispatch_count+1,next_at=$3+CASE WHEN dispatch_count>=9 THEN 1200000 << least(1,dispatch_count-9) ELSE least(300000,5000 << least(6,dispatch_count)) END FROM due d WHERE (i.wid,i.app_id,i.tenant_key,i.chat_id,i.message_id)=(d.wid,d.app_id,d.tenant_key,d.chat_id,d.message_id) RETURNING i.*")
+ UPDATE control.feishu_router_inbox i SET dispatch_attempt=gen_random_uuid(),dispatch_count=dispatch_count+1,next_at=$3+CASE WHEN dispatch_count>=9 THEN 1200000 << least(1,dispatch_count-9) ELSE least(300000,5000 << least(6,dispatch_count)) END FROM due d WHERE (i.wid,i.app_id,i.tenant_key,i.chat_id,i.message_id)=(d.wid,d.app_id,d.tenant_key,d.chat_id,d.message_id) RETURNING i.*")
  .bind(w).bind(route.wid).bind(at).bind(card).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(r) = row else { return Ok(None) };
         let get = |k: &str| r.try_get::<String, _>(k).map_err(db_error);
@@ -219,7 +230,7 @@ impl PgWrite {
         };
         d.digest = digest(&d);
         match self.feishu_live(route.wid, &d.scope).await {
-            Ok(()) => Ok(Some(d)),
+            Ok(()) => Ok(Some((d, r.try_get("dispatch_attempt").map_err(db_error)?))),
             Err(CoreError::Forbidden) => {
                 self.finish_feishu(&d, None).await?;
                 Ok(None)
@@ -247,8 +258,8 @@ impl PgWrite {
         if d.kind == "card" {
             self.notify_on_commit("feishu.card")
         }
-        let finished=sqlx::query("UPDATE control.feishu_router_inbox SET payload='{}',state=$8,receipt_id=$9,digest=$10,card_response=$12 WHERE wid=$1 AND app_id=$2 AND tenant_key=$3 AND chat_id=$4 AND message_id=$5 AND target_wid=$6 AND binding_version=$7 AND state='pending' AND identity_version=$11")
- .bind(self.context().wid()).bind(&s.app_id).bind(&s.tenant_key).bind(&s.chat_id).bind(&d.message_id).bind(d.destination.wid).bind(s.binding_version).bind(if r.is_some(){"routed"}else{"ignored"}).bind(r.map(|v|&v.receipt_id)).bind(&d.digest).bind(s.identity_version).bind(response).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1;
+        let finished=sqlx::query("UPDATE control.feishu_router_inbox SET payload='{}',state=$8,receipt_id=$9,digest=$10,card_response=$12,receipt_hash=$13 WHERE wid=$1 AND app_id=$2 AND tenant_key=$3 AND chat_id=$4 AND message_id=$5 AND target_wid=$6 AND binding_version=$7 AND state='pending' AND identity_version=$11")
+ .bind(self.context().wid()).bind(&s.app_id).bind(&s.tenant_key).bind(&s.chat_id).bind(&d.message_id).bind(d.destination.wid).bind(s.binding_version).bind(if r.is_some(){"routed"}else{"ignored"}).bind(r.map(|v|&v.receipt_id)).bind(&d.digest).bind(s.identity_version).bind(response).bind(r.map(receipt_hash)).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1;
         if finished && r.is_some() {
             // A real receipt proves this particular destination is reachable again.
             sqlx::query("WITH parked AS (SELECT ctid FROM control.feishu_router_inbox WHERE wid=$1 AND target_wid=$2 AND state='pending' AND dispatch_count>=10 LIMIT 16 FOR UPDATE SKIP LOCKED)

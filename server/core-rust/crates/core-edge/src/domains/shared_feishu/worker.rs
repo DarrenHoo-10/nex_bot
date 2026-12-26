@@ -6,28 +6,28 @@ pub const JOBS: &[Job] = &[
         name: ROUTER,
         owner: Owner::Edge,
         schedule: Schedule::Due,
-        stop: Stop::Cancel,
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(dispatch(r, Some(Target::Workspace))),
     },
     Job {
         name: LEGACY,
         owner: Owner::Edge,
         schedule: Schedule::Due,
-        stop: Stop::Cancel,
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(dispatch(r, Some(Target::Legacy))),
     },
     Job {
         name: CARDS,
         owner: Owner::Edge,
         schedule: Schedule::Due,
-        stop: Stop::Cancel,
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(dispatch(r, None)),
     },
     Job {
         name: "feishu.connection",
         owner: Owner::Edge,
         schedule: Schedule::Due,
-        stop: Stop::Drain(Duration::from_secs(4)),
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(connection(r)),
     },
 ];
@@ -100,13 +100,13 @@ async fn dispatch_link(r: &Run, cfg: &Shared, link: &Link, card: bool) -> Result
     let budget = Duration::from_millis(if card { 1250 } else { 4000 });
     let until = Instant::now() + budget;
     for _ in 0..8 {
-        if Instant::now() >= until {
+        if r.stop.is_cancelled() || Instant::now() >= until {
             break;
         }
         let mut tx = store.write(&r.context, &r.fence).await?;
-        let d = tx.next_feishu_lane(link.target, now(), card).await?;
+        let d = tx.claim_feishu_dispatch(link.target, now(), card).await?;
         tx.commit().await?;
-        let Some(d) = d else { break };
+        let Some((d, attempt)) = d else { break };
         let send = async {
             cfg.guard(&d.scope.app_id)?;
             if !d.scope.group && !cfg.authority.authorized(link.target).await? {
@@ -122,9 +122,17 @@ async fn dispatch_link(r: &Run, cfg: &Shared, link: &Link, card: bool) -> Result
         let Ok(Ok(receipt)) = tokio::time::timeout_at(until, send).await else {
             break;
         };
-        let mut tx = store.write(&r.context, &r.fence).await?;
-        tx.finish_feishu(&d, Some(&receipt)).await?;
-        tx.commit().await?;
+        store
+            .register_result(
+                &r.context,
+                &r.fence,
+                &DispatchResult {
+                    attempt,
+                    delivery: &d,
+                    receipt: &receipt,
+                },
+            )
+            .await?;
     }
     store
         .read(&r.context)
@@ -263,18 +271,20 @@ async fn connection(r: Run) -> Result<Option<Instant>> {
             _=r.stop.cancelled()=>return Ok(()),
             result=timeout(Duration::from_secs(30),creds.connect())=>result.map_err(|_|CoreError::Timeout)??,
         };
-        let mut tx = store.write(&r.context, &r.fence).await?;
-        tx.activate_feishu_socket(app, generation).await?;
-        tx.handoff_feishu(
-            app,
-            generation,
-            guard.last_key.as_deref(),
-            guard.disconnected,
-            now(),
-            &guard.catchup,
-        )
-        .await?;
-        tx.commit().await?;
+        store
+            .register_result(
+                &r.context,
+                &r.fence,
+                &SocketOpened {
+                    app,
+                    generation,
+                    last: guard.last_key.as_deref(),
+                    disconnected: guard.disconnected,
+                    authenticated: now(),
+                    catchup: &guard.catchup,
+                },
+            )
+            .await?;
         socket
             .serve_until(
                 async {
@@ -286,9 +296,9 @@ async fn connection(r: Run) -> Result<Option<Instant>> {
     };
     let result = serve.await;
     // Drop the socket before advertising that another owner may dial.
-    let mut tx = store.write(&r.context, &r.fence).await?;
-    tx.feishu_disconnect(app, generation).await?;
-    tx.commit().await?;
+    store
+        .register_result(&r.context, &r.fence, &SocketClosed { app, generation })
+        .await?;
     reservation.0 = None;
     result?;
     Ok(Some(Instant::now() + Duration::from_secs(2)))
