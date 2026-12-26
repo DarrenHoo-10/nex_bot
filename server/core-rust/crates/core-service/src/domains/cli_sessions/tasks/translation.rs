@@ -148,10 +148,14 @@ impl Hub {
             ) => None,
             Err(_) => return Err(CoreError::UnknownEffect),
         };
-        let mut tx = self.write(ctx, call).await?;
-        tx.cli_translation_result(t, &key, &source, settled, &self.0.cipher)
-            .await?;
-        tx.commit().await?;
+        self.register_cli_result(Completion::Part {
+            task: t,
+            key: &key,
+            request: &source,
+            response: &result,
+            accepted: settled.is_some(),
+        })
+        .await?;
         result
     }
     pub(super) async fn translate(
@@ -229,13 +233,18 @@ impl Hub {
                 }
                 record = tag(&digest, &selected, confidence, retry);
                 self.still_current(ctx, t, call).await?;
-                let mut tx = self.write(ctx, call).await?;
-                tx.lock_workflow().await?;
-                if tx.cli_source(&t.key, item, &self.0.cipher).await?["text"] != source {
-                    return Err(CoreError::Conflict);
+                if confidence.is_some() {
+                    self.register_cli_result(Completion::Verdict(t, &record))
+                        .await?;
+                } else {
+                    let mut tx = self.write(ctx, call).await?;
+                    tx.lock_workflow().await?;
+                    if tx.cli_source(&t.key, item, &self.0.cipher).await?["text"] != source {
+                        return Err(CoreError::Conflict);
+                    }
+                    tx.cli_save_verdict(&t.key, item, &record).await?;
+                    tx.commit().await?;
                 }
-                tx.cli_save_verdict(&t.key, item, &record).await?;
-                tx.commit().await?;
                 selected
             }
         };

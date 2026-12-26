@@ -214,11 +214,11 @@ impl Hub {
                 if input["manual"] == true && tx.cli_recheck_receipt(kind, &source).await? {
                     tx.commit().await?;
                 }
-                return Err(CoreError::Busy);
+                return Err(err(CliErrorCode::Busy));
             }
             TaskState::Done(result) => return Ok(result),
             TaskState::Failed => return Err(CoreError::CLI_TRANSLATION_FAILED),
-            TaskState::Pending => return Err(CoreError::Busy),
+            TaskState::Pending => return Err(err(CliErrorCode::Busy)),
             TaskState::Ready => {}
         }
         tx.cli_schedule(kind, key, &source, &input, now_ms(), c)
@@ -226,10 +226,10 @@ impl Hub {
         let task = tx
             .cli_take_task(kind, Some(&source), c)
             .await?
-            .ok_or(CoreError::Busy)?;
+            .ok_or_else(|| err(CliErrorCode::Busy))?;
         tx.commit().await?;
         self.execute(ctx, &task, call).await.map_err(|e| {
-            if kind == "translation" {
+            if kind == "translation" && !matches!(e, CoreError::Busy | CoreError::UnknownEffect) {
                 CoreError::CLI_TRANSLATION_FAILED
             } else {
                 e
@@ -270,13 +270,56 @@ impl Hub {
         };
         Ok(v)
     }
+    // A fresh call budget is intentional: the request that received the
+    // external answer may have expired before its registration can finish.
+    async fn register_cli_result(&self, result: Completion<'_>) -> Result<bool> {
+        let store = &self.0.store;
+        let ctx = &self.0.job;
+        let fence = ctx.claim(store, &self.call()).await?;
+        let record = CliResult {
+            result,
+            cipher: &self.0.cipher,
+            id: Uuid::new_v4(),
+        };
+        Ok(store.register_result(ctx, &fence, &record).await? == record.id)
+    }
     async fn execute(&self, ctx: &WorkspaceContext, t: &Task, call: &Call) -> Result<Value> {
         let mut res = tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::UnknownEffect),_=tokio::time::sleep_until(call.deadline)=>Err(CoreError::UnknownEffect),v=self.run_effect(ctx,t,call)=>v};
-        let mut tx = self.write(&self.0.job, &self.call()).await?;
-        tx.lock_workflow().await?;
+        // An attention batch only consumes local eligibility before broadcast.
+        // There is no device acknowledgement to register on that path.
+        let external = match (t.kind.as_str(), &res) {
+            ("attention", _) => false,
+            ("summary" | "next_step", Ok(v)) => v.get("usage").is_some(),
+            ("supervision", Ok(v)) => {
+                v["sent"] == true
+                    || v.get("questions").is_some()
+                    || v["reason"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("triage:") && s != "triage:limited")
+            }
+            ("translation", Ok(v)) => v.get("_cache").is_some() || v["decidedBy"] == "jev",
+            ("fork", Ok(_)) => true,
+            _ => false,
+        };
+        let mut local = if external {
+            if !self.register_cli_result(Completion::Task(t, &res)).await? {
+                return res.map(|mut v| {
+                    if let Some(m) = v.as_object_mut() {
+                        m.remove("_cache");
+                    }
+                    v
+                });
+            }
+            None
+        } else {
+            let mut tx = self.write(&self.0.job, &self.call()).await?;
+            tx.lock_workflow().await?;
+            Some(tx)
+        };
         if t.kind == "attention"
             && t.input["mobile"] == true
             && let Ok(v) = &mut res
+            && let Some(tx) = local.as_mut()
         {
             let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
             if !mobile.is_empty() {
@@ -286,12 +329,15 @@ impl Hub {
         let emit_step = if t.kind == "next_step"
             && let Ok(v) = &res
         {
-            self.next_allowed(&mut tx, t, v).await?
+            self.next_allowed(&mut self.0.store.read(ctx).await?, t, v)
+                .await?
         } else {
             false
         };
-        tx.cli_finish(t, &res, &self.0.cipher).await?;
-        tx.commit().await?;
+        if let Some(mut tx) = local {
+            tx.cli_finish(t, &res, &self.0.cipher).await?;
+            tx.commit().await?;
+        }
         let mut v = res?;
         if t.kind == "translation"
             && let Some(m) = v.as_object_mut()

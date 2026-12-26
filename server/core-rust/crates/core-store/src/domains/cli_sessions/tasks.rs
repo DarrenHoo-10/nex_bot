@@ -2,6 +2,8 @@ use super::*;
 use core_domain::legacy_digest::hash;
 
 mod mobile;
+mod registration;
+pub use registration::{CliResult, Completion};
 mod suggestion;
 mod summary;
 mod supervise;
@@ -227,6 +229,9 @@ impl PgWrite {
         c: &WorkspaceCipher,
     ) -> Result<()> {
         let now = now_ms();
+        if t.attempt < 1 {
+            return Err(CoreError::Conflict);
+        }
         let state = match result {
             Ok(_) => "done",
             Err(CoreError::UnknownEffect | CoreError::Timeout | CoreError::Busy) => "unknown",
@@ -237,8 +242,8 @@ impl PgWrite {
             .ok()
             .map(|v| c.encrypt_json(v))
             .transpose()?;
-        let n=sqlx::query("UPDATE app.cli_tasks SET state=$3,result=$4,updated_at=$5,due_at=CASE WHEN $6::bigint>=10 THEN 9223372036854775807 ELSE $5::bigint+least(3600000,30000*(1::bigint<<least(7,$6::int-1))) END WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2 AND state='running' AND attempts=$6::bigint")
- .bind(&t.kind).bind(&t.source).bind(state).bind(body).bind(now).bind(t.attempt).execute(self.connection()).await.map_err(db_error)?;
+        let n=sqlx::query("UPDATE app.cli_tasks SET state=$3,result=$4,updated_at=$5,due_at=CASE WHEN $6::bigint>=10 THEN 9223372036854775807 ELSE $5::bigint+least(3600000,30000*(1::bigint<<least(7,$6::int-1))) END WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2 AND state='running' AND attempts=$6::bigint AND session_key=$7")
+ .bind(&t.kind).bind(&t.source).bind(state).bind(body).bind(now).bind(t.attempt).bind(&t.key).execute(self.connection()).await.map_err(db_error)?;
         if n.rows_affected() == 0 {
             return Err(CoreError::Conflict);
         }

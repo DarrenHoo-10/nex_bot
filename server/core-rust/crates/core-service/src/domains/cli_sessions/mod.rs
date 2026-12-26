@@ -277,7 +277,7 @@ impl Hub {
             let links = self.links()?;
             let link = links.get(device).ok_or(err(CliErrorCode::DeviceOffline))?;
             if !link.ready && !matches!(op, "stop_session" | "watch" | "unwatch" | "interrupt") {
-                return Err(CoreError::Busy);
+                return Err(err(CliErrorCode::Busy));
             }
             launch::validate(ctx, &link.cap, op, &args)?;
             let via = if let Some(r) = args.get("ref") {
@@ -404,7 +404,7 @@ impl Hub {
             let links = self.links()?;
             if let Some(l) = links.get(device) {
                 if !l.ready {
-                    return Err(CoreError::Busy);
+                    return Err(err(CliErrorCode::Busy));
                 }
                 if body["regenerate"] == true && !l.cap.has("regenerate") {
                     return Err(CoreError::Invalid);
@@ -580,7 +580,7 @@ macro_rules! worker {
             name: concat!("cli.", $kind),
             owner: jobs::Owner::Workspace,
             schedule: jobs::Schedule::Every(Duration::from_secs($seconds)),
-            stop: jobs::Stop::Cancel,
+            stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
             run: |run| {
                 Box::pin(async move {
                     run.state.service::<Hub>()?.tick($kind, &run).await?;

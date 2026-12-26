@@ -138,3 +138,30 @@ fn question_only_in_last_paragraph() {
     assert!(!reply_question("可以吗？\n\n已经完成"));
     assert!(!reply_question("~~~\nlet me know?\n~~~"));
 }
+
+pub fn canonical_turn(id: &str) -> Option<&str> {
+    let raw = id.trim();
+    let id = [":started", ":ended", ":aborted"]
+        .iter()
+        .find_map(|suffix| raw.strip_suffix(suffix))
+        .unwrap_or(raw);
+    (!id.is_empty() && id.encode_utf16().count() <= 200).then_some(id)
+}
+
+pub fn latest_turn<'a>(session: &'a Value, items: &'a [Value]) -> Option<&'a str> {
+    let ledger = &session["ledger"];
+    let newest = items.iter().rev().find_map(|item| {
+        let id = item["turnId"].as_str().or_else(|| {
+            (item["kind"] == "turn")
+                .then(|| item["id"].as_str())
+                .flatten()
+        })?;
+        Some((canonical_turn(id)?, item["ts"].as_i64().unwrap_or(0)))
+    });
+    if let Some((id, at)) = newest
+        && at >= ledger["at"].as_i64().unwrap_or(0)
+    {
+        return Some(id);
+    }
+    ledger["id"].as_str().and_then(canonical_turn)
+}

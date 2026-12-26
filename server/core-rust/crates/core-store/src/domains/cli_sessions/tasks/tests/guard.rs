@@ -421,3 +421,151 @@ async fn translation_replays_completed_parts_and_looks_up_uncertain_parts() {
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn external_completions_are_idempotent_and_fenced_by_attempt() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let c = WorkspaceCipher::from_root(&[33; 32], None).unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.cli_schedule("next_step", KEY, "next", &json!({"endedAt":1}), 0, &c)
+            .await
+            .unwrap();
+        let task = tx
+            .cli_take_task("next_step", Some("next"), &c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tx.cli_book(&task, "m", 600).await.unwrap(),
+            Booking::Reserved
+        );
+        let old = task;
+        sqlx::query("UPDATE app.cli_tasks SET updated_at=0 WHERE wid=app.current_wid() AND kind='next_step' AND source_key='next'")
+             .execute(tx.connection()).await.unwrap();
+        let task = tx
+            .cli_take_task("next_step", Some("next"), &c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(task.reconcile && task.attempt == old.attempt + 1);
+        let judge = Task {
+            kind: "triage".into(),
+            source: "triage-a".into(),
+            key: KEY.into(),
+            attempt: 1,
+            input: Value::Null,
+            reconcile: false,
+        };
+        assert_eq!(
+            tx.cli_book(&judge, "m", 600).await.unwrap(),
+            Booking::Reserved
+        );
+        let part = Task {
+            kind: "translation".into(),
+            source: "translation-a".into(),
+            key: KEY.into(),
+            attempt: 1,
+            input: Value::Null,
+            reconcile: false,
+        };
+        let TranslationPart::Send(req) = tx.cli_translation_part(&part, "a", &c).await.unwrap()
+        else {
+            panic!()
+        };
+        tx.commit().await.unwrap();
+        let reply = Ok(json!({"suggestion":"first","usage":{"inputTokens":40,"outputTokens":10}}));
+        let other = Ok(json!({"suggestion":"other","usage":{"inputTokens":10,"outputTokens":5}}));
+        for (outcome, different) in [
+            (
+                Completion::Task(&task, &reply),
+                Completion::Task(&task, &other),
+            ),
+            (
+                Completion::Triage(&judge, &reply),
+                Completion::Triage(&judge, &other),
+            ),
+            (
+                Completion::Part {
+                    task: &part,
+                    key: "a",
+                    request: &req,
+                    response: &reply,
+                    accepted: true,
+                },
+                Completion::Part {
+                    task: &part,
+                    key: "a",
+                    request: &req,
+                    response: &other,
+                    accepted: true,
+                },
+            ),
+        ] {
+            let mut record = CliResult {
+                result: outcome,
+                cipher: &c,
+                id: Uuid::new_v4(),
+            };
+            let first = store.register_result(&ctx, &fence, &record).await.unwrap();
+            assert_eq!(first, record.id);
+            record.id = Uuid::new_v4();
+            assert_eq!(
+                store.register_result(&ctx, &fence, &record).await.unwrap(),
+                first
+            );
+            record.result = different;
+            assert_eq!(
+                store.register_result(&ctx, &fence, &record).await,
+                Err(CoreError::InputMismatch)
+            );
+        }
+        let late = CliResult {
+            result: Completion::Task(&old, &other),
+            cipher: &c,
+            id: Uuid::new_v4(),
+        };
+        assert_eq!(
+            store.register_result(&ctx, &fence, &late).await,
+            Err(CoreError::Conflict)
+        );
+        let mut zero = old;
+        zero.attempt = 0;
+        let unclaimed = CliResult {
+            result: Completion::Task(&zero, &other),
+            cipher: &c,
+            id: Uuid::new_v4(),
+        };
+        assert_eq!(
+            store.register_result(&ctx, &fence, &unclaimed).await,
+            Err(CoreError::Conflict)
+        );
+        let wrong = CliResult {
+            result: Completion::Part {
+                task: &part,
+                key: "a",
+                request: "old",
+                response: &other,
+                accepted: true,
+            },
+            cipher: &c,
+            id: Uuid::new_v4(),
+        };
+        assert_eq!(
+            store.register_result(&ctx, &fence, &wrong).await,
+            Err(CoreError::Conflict)
+        );
+        let mut read = store.read(&ctx).await.unwrap();
+        let State::Done(value) = read.cli_task_state("next_step", "next", &c).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(value["suggestion"], "first");
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_next_step_usage WHERE input_tokens=40 AND output_tokens=10 AND status='succeeded'").fetch_one(read.connection()).await.unwrap();
+        assert_eq!(n, 2);
+    }
+    isolated(run).await
+}

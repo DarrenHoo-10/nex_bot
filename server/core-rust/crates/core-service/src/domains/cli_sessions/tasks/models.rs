@@ -36,14 +36,6 @@ fn summary_content(input: &Value) -> String {
     json!({"title":clip(text(&input["title"]),60),"branch":clip(text(&input["branch"]),30),"previous":input["previous"],"turns":turns}).to_string()
 }
 
-pub(super) fn canonical(id: &str) -> Option<&str> {
-    let raw = id.trim();
-    let id = [":started", ":ended", ":aborted"]
-        .iter()
-        .find_map(|suffix| raw.strip_suffix(suffix))
-        .unwrap_or(raw);
-    (!id.is_empty() && id.encode_utf16().count() <= 200).then_some(id)
-}
 pub(super) fn normalize(raw: &str) -> String {
     let clean = raw
         .split(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}')
@@ -215,7 +207,7 @@ mod tests {
         let p = next_content(&json!({"engine":"pi"}), items.as_array().unwrap()).unwrap();
         assert!(!p.contains("private"));
         assert!(p.contains("a &lt; b"));
-        assert_eq!(canonical(" run:ended "), Some("run"));
+        assert_eq!(canonical_turn(" run:ended "), Some("run"));
         assert_eq!(normalize(" a \r\n b "), "a b");
         assert_eq!(normalize(&format!("{}🚀", "a".repeat(239))).len(), 239);
         assert_eq!(clip("a中😀", 2), "a中");

@@ -203,7 +203,7 @@ impl Hub {
         let source = format!("supervision:{}", t.source);
         // A durable send reservation is committed before the DCP frame. An
         // absent reservation means no send. An unresolved one is never replayed.
-        if t.reconcile {
+        if t.reconcile && t.input["observe"] != true {
             let receipt = self
                 .0
                 .store
@@ -271,7 +271,8 @@ impl Hub {
             if last.is_empty() {
                 return Ok(skip("no_reply"));
             }
-            if policy["wakeup"] == true
+            if !t.reconcile
+                && policy["wakeup"] == true
                 && let Some(ms) = supervision::wait_ms(last)
             {
                 return Ok(json!({"reschedule":(due-2000+ms).max(now_ms()),"attempt":1}));
@@ -294,24 +295,38 @@ impl Hub {
                 kind: "triage".into(),
                 source: format!("{source}:triage"),
                 key: t.key.clone(),
-                reconcile: false,
+                reconcile: t.reconcile,
                 attempt: t.attempt,
                 input,
             };
-            let mut book = self.write(ctx, call).await?;
-            if book.cli_book(&judge, "cli-triage", reserve).await? != Booking::Reserved {
-                return Ok(skip("triage:limited"));
+            if !t.reconcile {
+                let mut book = self.write(ctx, call).await?;
+                if book.cli_book(&judge, "cli-triage", reserve).await? != Booking::Reserved {
+                    return Ok(skip("triage:limited"));
+                }
+                book.commit().await?;
             }
-            book.commit().await?;
             let mut limit = call.clone();
             limit.deadline = limit.deadline.min(Instant::now() + Duration::from_secs(45));
-            let result = tokio::time::timeout_at(limit.deadline, port.perform(ctx, &judge, &limit))
+            let pending = if t.reconcile {
+                port.receipt(ctx, "triage", &judge.source, &limit)
+            } else {
+                port.perform(ctx, &judge, &limit)
+            };
+            let result = tokio::time::timeout_at(limit.deadline, pending)
                 .await
                 .unwrap_or(Err(CoreError::UnknownEffect));
-            let mut budget = self.write(ctx, call).await?;
-            budget.lock_workflow().await?;
-            budget.cli_finish_triage(&judge, &result).await?;
-            budget.commit().await?;
+            if matches!(
+                result,
+                Err(CoreError::UnknownEffect | CoreError::Timeout | CoreError::Busy)
+            ) {
+                return Err(CoreError::UnknownEffect);
+            }
+            if t.reconcile && matches!(result, Err(CoreError::NotFound)) {
+                return Ok(skip("triage:none"));
+            }
+            self.register_cli_result(Completion::Triage(&judge, &result))
+                .await?;
             let Ok(mut verdict) = result else {
                 return Ok(skip("triage:none"));
             };

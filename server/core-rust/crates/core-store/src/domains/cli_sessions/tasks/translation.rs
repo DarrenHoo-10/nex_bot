@@ -169,9 +169,12 @@ impl PgWrite {
         c: &WorkspaceCipher,
     ) -> Result<()> {
         self.lock_workflow().await?;
-        sqlx::query("UPDATE app.cli_translation_parts SET state=$4,result=$5 WHERE wid=app.current_wid() AND session_key=$1 AND part_key=$2 AND request_id=$3 AND state='running'")
+        let changed=sqlx::query("UPDATE app.cli_translation_parts SET state=$4,result=$5 WHERE wid=app.current_wid() AND session_key=$1 AND part_key=$2 AND request_id=$3 AND state='running'")
             .bind(&t.key).bind(key).bind(id).bind(if answer.is_some(){"done"}else{"failed"})
             .bind(answer.map(|v|c.encrypt_json(v)).transpose()?).execute(self.connection()).await.map_err(db_error)?;
+        if changed.rows_affected() != 1 {
+            return Err(CoreError::Conflict);
+        }
         Ok(())
     }
 }

@@ -163,7 +163,7 @@ impl PgWrite {
             let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND (revises_message_id=$2 AND status NOT IN ('failed','withdrawn') OR status IN ('claimed','uncertain')))")
  .bind(&wb).bind(field(b,"revisesMessageId")?).fetch_one(self.connection()).await.map_err(db_error)?;
             if exists {
-                return Err(CoreError::Busy);
+                return Err(device_busy());
             }
         }
         if b["delivery"] == "steer"
@@ -171,13 +171,13 @@ impl PgWrite {
             && b.get("questionId").is_none()
             && b["interruptWaiting"] != true
         {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         if b["delivery"]=="steer"&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason='stopped')")
- .bind(&wb).fetch_one(self.connection()).await.map_err(db_error)?{return Err(CoreError::Busy)}
+ .bind(&wb).fetch_one(self.connection()).await.map_err(db_error)?{return Err(device_busy())}
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='pending'").bind(&wb).fetch_one(self.connection()).await.map_err(db_error)?;
         if count >= 50 {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         let now = now_ms();
         let id = uid();
@@ -348,7 +348,7 @@ impl PgWrite {
             command = text(&cipher.decrypt_json(field(&old, "body")?)?)?.to_owned();
             self.cli_edit("queue/withdraw", retry, cipher).await?;
         } else if old.is_some() {
-            return Err(CoreError::Busy);
+            return Err(device_busy());
         }
         let inserted=self.cli_submit(key,&json!({"text":command,"delivery":"queue","requestId":request,"clientMessageId":uid()}),cipher).await?;
         sqlx::query("UPDATE app.cli_agent_outbox SET seq=0 WHERE wid=app.current_wid() AND id=$1")
