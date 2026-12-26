@@ -18,13 +18,13 @@ pub enum Reservation {
 }
 
 fn unconfirmed(op: &str, key: &str, result: &Value, args: &Value) -> bool {
+    if op == "steer" && result["accepted"] == false {
+        return true;
+    }
     if !matches!(op, "send" | "steer")
         || !session_key(key).is_some_and(|(_, r)| r.starts_with("codex:"))
     {
         return false;
-    }
-    if op == "steer" && result["accepted"] == false {
-        return true;
     }
     result["delivery"] == "unconfirmed"
         && result["nativeQueued"] != true
@@ -36,12 +36,23 @@ fn valid(op: &str, r: &Value) -> bool {
     if !r.is_object() {
         return false;
     }
+    if matches!(op, "send" | "steer")
+        && (r
+            .get("delivery")
+            .is_some_and(|d| !matches!(d.as_str(), Some("confirmed" | "unconfirmed")))
+            || ["nativeQueued", "held", "started"]
+                .iter()
+                .any(|field| r.get(field).is_some_and(|v| !v.is_boolean())))
+    {
+        return false;
+    }
     match op {
         "start" | "continue" => r["ref"].as_str().and_then(session_ref).is_some(),
         "send" => r["started"].is_boolean() && counter(&r["turn"]).is_ok(),
         "steer" => r["accepted"].is_boolean(),
         "stop_session" => r["stopped"].is_boolean(),
-        "answer" | "interrupt" => r["outcome"].is_string(),
+        "answer" => r.get("outcome").is_none_or(Value::is_string),
+        "interrupt" => r["outcome"].is_string(),
         "file" | "history_image" => r["data"].is_string(),
         "attach" => r["path"].is_string(),
         "read" => r["items"].is_array() && r["more"].is_boolean(),
@@ -50,6 +61,21 @@ fn valid(op: &str, r: &Value) -> bool {
 }
 
 impl<M> PgTx<M> {
+    pub async fn cli_receipt_by_op(
+        &mut self,
+        id: &str,
+        cipher: &WorkspaceCipher,
+    ) -> Result<Option<Value>> {
+        let reply: Option<String> = sqlx::query_scalar(
+            "SELECT reply FROM app.cli_op_receipts WHERE wid=app.current_wid() AND op_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::NotFound)?;
+        Self::cli_decode_reply(reply, cipher)
+    }
     pub async fn cli_receipt(
         &mut self,
         source: &str,
@@ -63,6 +89,10 @@ impl<M> PgTx<M> {
         if expected.is_some_and(|s| s != fp) {
             return Err(CoreError::Conflict);
         }
+        Self::cli_decode_reply(reply, cipher)
+    }
+
+    fn cli_decode_reply(reply: Option<String>, cipher: &WorkspaceCipher) -> Result<Option<Value>> {
         let v: Value = cipher.decrypt_json(&reply.ok_or(CoreError::UnknownEffect)?)?;
         if v["ok"] == true {
             Ok(Some(v["result"].clone()))
@@ -91,8 +121,11 @@ impl PgWrite {
             .as_str()
             .map(|r| format!("{}:{r}", req.device));
         if req.op == "answer" {
-            key=Some(sqlx::query_scalar("SELECT session_key FROM app.cli_agent_requests WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%' AND expires_at>$3 FOR UPDATE")
-            .bind(field(req.args,"id")?).bind(req.device).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?);
+            let session = self.cli_answer(req.args, cipher).await?;
+            if session_key(&session).map(|(device, _)| device) != Some(req.device) {
+                return Err(CoreError::Conflict);
+            }
+            key = Some(session);
         }
         let mut meta = json!({});
         for k in [
@@ -136,7 +169,8 @@ impl PgWrite {
             && !req.source.starts_with("abandoned:")
             || req.op == "interrupt" && req.source.starts_with("user:interrupt:")
         {
-            sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1,pause_reason='stopped',updated_at=$2 WHERE wid=app.current_wid() AND session_key=$1").bind(&key).bind(now).execute(self.connection()).await.map_err(db_error)?;
+            sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1,pause_reason='stopped',updated_at=$2 WHERE wid=app.current_wid() AND session_key=$1 AND paused=0
+            AND EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=app.current_wid() AND o.session_key=$1 AND o.status IN ('pending','claimed'))").bind(&key).bind(now).execute(self.connection()).await.map_err(db_error)?;
         }
         Ok(Reservation::New(id))
     }
@@ -152,7 +186,25 @@ impl PgWrite {
         let Some((op, status, meta, key)) = row else {
             return Ok(false);
         };
-        if status=="succeeded" || status=="failed" && !sqlx::query_scalar::<_,bool>("SELECT coalesce(error_code='unknown',false) FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1").bind(id).fetch_one(self.connection()).await.map_err(db_error)? {
+        if status == "succeeded" {
+            // A later delivery confirmation can retire a native hold. It
+            // cannot repeat the turn transition or rewrite the first reply.
+            let result = &v["result"];
+            if v["ok"] == true
+                && matches!(op.as_str(), "send" | "steer")
+                && valid(&op, result)
+                && result["delivery"] == "confirmed"
+                && result["accepted"] != false
+                && result["held"] != true
+                && result["nativeQueued"] != true
+            {
+                sqlx::query("UPDATE app.cli_agent_outbox SET status='confirmed',version=version+1,updated_at=$2
+                    WHERE wid=app.current_wid() AND op_id=$1 AND status='sent'")
+                    .bind(id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            }
+            return Ok(true);
+        }
+        if status=="failed" && !sqlx::query_scalar::<_,bool>("SELECT coalesce(error_code='unknown',false) FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1").bind(id).fetch_one(self.connection()).await.map_err(db_error)? {
             return Ok(true);
         }
         let args = serde_json::from_str(&meta).unwrap_or(Value::Null);
@@ -166,12 +218,12 @@ impl PgWrite {
                         .as_deref()
                         .and_then(session_key)
                         .is_some_and(|(_, r)| r.starts_with("codex:"))
-                    && !matches!(result["outcome"].as_str(), Some("ok" | "queued")))
+                    && !matches!(result["outcome"].as_str(), None | Some("ok" | "queued")))
         } else {
-            v["error"]["code"].is_string()
+            serde_json::from_value::<CliErrorCode>(v["error"]["code"].clone()).is_ok()
         };
         let uncertain = !valid
-            || !ok && v["error"]["code"] == "unknown"
+            || (!ok && v["error"]["code"] == "unknown")
             || ok && unconfirmed(&op, key.as_deref().unwrap_or(""), result, &args);
         let state = if uncertain {
             "unknown"
@@ -195,6 +247,9 @@ impl PgWrite {
                 v["error"]["code"].as_str()
             }
         };
+        if op == "answer" && ok && valid && result.get("outcome").is_none() {
+            reply["result"]["outcome"] = json!("ok");
+        }
         let mut target = key;
         if matches!(op.as_str(), "start" | "continue") && ok && valid {
             let key = format!("{device}:{}", field(result, "ref")?);
@@ -208,7 +263,10 @@ impl PgWrite {
             && !uncertain
             && let Some(card) = args["id"].as_str()
         {
-            sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='user' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
+            sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='nexbot' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
+        }
+        if op == "answer" && state == "failed" {
+            self.cli_release_answer(id, &args).await?;
         }
         if !uncertain {
             sqlx::query("UPDATE app.cli_op_receipts SET reply=$2 WHERE wid=app.current_wid() AND op_id=$1 AND reply IS NULL").bind(id).bind(cipher.encrypt_json(&reply)?).execute(self.connection()).await.map_err(db_error)?;
@@ -219,7 +277,97 @@ impl PgWrite {
         }
         self.cli_settle_entry(id, state, code, result, status != "sent", cipher)
             .await?;
+        self.cli_unstop_empty(target.as_deref()).await?;
         Ok(valid)
+    }
+
+    async fn cli_release_answer(&mut self, op: &str, args: &Value) -> Result<()> {
+        sqlx::query("UPDATE app.cli_agent_requests SET decision_json=NULL
+            WHERE wid=app.current_wid() AND id=$1 AND status='pending' AND tool NOT LIKE 'nexbot:%'")
+            .bind(field(args,"id")?).execute(self.connection()).await.map_err(db_error)?;
+        // Keep the failing receipt for its waiter but free the card id for a new decision.
+        sqlx::query(
+            "UPDATE app.cli_op_receipts SET source_key='rejected-answer:'||op_id
+            WHERE wid=app.current_wid() AND op_id=$1 AND source_key LIKE 'answer:%'",
+        )
+        .bind(op)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(super) async fn cli_unstop_empty(&mut self, key: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2
+            WHERE q.wid=app.current_wid() AND q.session_key=$1 AND q.pause_reason='stopped'
+            AND NOT EXISTS (SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND o.status IN ('pending','claimed'))
+            AND NOT EXISTS (SELECT FROM app.cli_agent_ops o WHERE o.wid=q.wid AND o.session_key=q.session_key AND o.status='sent' AND o.op IN ('interrupt','stop_session'))")
+            .bind(key).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Only the producer which observed rejection before D04 admission may
+    /// release this reservation. Timeouts after admission never call this.
+    pub async fn cli_unsent(&mut self, id: &str, socket: Uuid, c: &WorkspaceCipher) -> Result<()> {
+        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "UPDATE app.cli_agent_ops o
+            SET status='failed',error_code='not_sent',finished_at=$3
+            FROM app.cli_op_receipts r WHERE o.wid=app.current_wid() AND o.id=$1
+            AND (o.status='sent' OR (o.status='unknown' AND o.error_code IS NULL)) AND r.wid=o.wid AND r.op_id=o.id
+            AND r.socket=$2 AND r.reply IS NULL RETURNING o.op,o.args_json,o.session_key",
+        )
+        .bind(id)
+        .bind(socket)
+        .bind(now_ms())
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((op, meta, key)) = row else {
+            return Ok(());
+        };
+        if op == "answer" {
+            self.cli_release_answer(
+                id,
+                &serde_json::from_str(&meta).map_err(|_| CoreError::Internal)?,
+            )
+            .await?;
+        }
+        sqlx::query("DELETE FROM app.cli_op_receipts WHERE wid=app.current_wid() AND op_id=$1")
+            .bind(id)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        if matches!(op.as_str(), "start" | "continue") {
+            self.cli_reconcile_launch(id, "failed", None, Some("not_sent"), c)
+                .await?;
+        }
+        if matches!(op.as_str(), "interrupt" | "stop_session") {
+            sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2
+                WHERE q.wid=app.current_wid() AND session_key=$1 AND pause_reason='stopped'
+                AND NOT EXISTS(SELECT FROM app.cli_agent_ops o WHERE o.wid=q.wid AND o.session_key=q.session_key AND o.op IN ('interrupt','stop_session') AND o.status='sent')")
+                .bind(key).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        }
+        sqlx::query("DELETE FROM app.cli_agent_pastes WHERE wid=app.current_wid() AND op_id=$1")
+            .bind(id)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        let entry:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(q) FROM app.cli_agent_outbox q
+            WHERE wid=app.current_wid() AND op_id=$1 AND status IN ('claimed','uncertain') FOR UPDATE")
+            .bind(id).fetch_optional(self.connection()).await.map_err(db_error)?;
+        if let Some(row) = entry {
+            let wb = field(&row, "workbench_id")?;
+            let body: Value = c.decrypt_json(field(&row, "body")?)?;
+            // A team-only steer or replacement is tied to a specific turn.
+            // It must never become a normal background send.
+            let targeted = recovery::strict(&row, &body) || body["regenerate"] == true;
+            sqlx::query("UPDATE app.cli_agent_outbox SET status=$2,op_id=NULL,error_code=NULL,version=version+1,updated_at=$3
+                WHERE wid=app.current_wid() AND op_id=$1")
+                .bind(id).bind(if targeted {"withdrawn"} else {"pending"}).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            self.cli_withdraw_pending(field(&row, "id")?, wb, c).await?;
+            self.cli_clear_pause(wb, false).await?;
+        }
+        Ok(())
     }
 }
 #[cfg(test)]

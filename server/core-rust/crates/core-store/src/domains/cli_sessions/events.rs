@@ -42,6 +42,9 @@ impl PgWrite {
                         Some(counter(&t["endedAt"])? + offset)
                     };
                     let outcome = field(t, "outcome")?;
+                    if !matches!(outcome, "open" | "end" | "error" | "interrupted") {
+                        return Err(CoreError::Invalid);
+                    }
                     let range = (now - 8 * 86400000)..=(now + 300000);
                     if !range.contains(&start)
                         || end.is_some_and(|e| !range.contains(&e) || e < start)
@@ -56,6 +59,9 @@ impl PgWrite {
             }
             "cli.turn" => {
                 let reason = field(v, "reason")?;
+                if !matches!(reason, "end" | "error" | "interrupted") {
+                    return Err(CoreError::Invalid);
+                }
                 sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error)
  VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8) ON CONFLICT(wid,session_key) DO UPDATE SET phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
  .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(counter(&v["endedAt"])?).bind(reason).bind(v["error"].as_str().map(|e|e.chars().take(1000).collect::<String>())).execute(self.connection()).await.map_err(db_error)?;
@@ -85,9 +91,11 @@ impl PgWrite {
         }
         let (key,decision):(String,Option<String>)=sqlx::query_as("SELECT session_key,decision_json FROM app.cli_agent_requests WHERE wid=app.current_wid() AND id=$1 AND status='pending' AND tool NOT LIKE 'nexbot:%' AND expires_at>$2 FOR UPDATE").bind(id).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         if let Some(saved) = decision {
-            if cipher.decrypt_json::<Value>(&saved)? != *b {
-                return Err(CoreError::Conflict);
-            }
+            return Err(if cipher.decrypt_json::<Value>(&saved)? == *b {
+                CoreError::UnknownEffect
+            } else {
+                CoreError::Conflict
+            });
         } else {
             sqlx::query("UPDATE app.cli_agent_requests SET decision_json=$2 WHERE wid=app.current_wid() AND id=$1").bind(id).bind(cipher.encrypt_json(b)?).execute(self.connection()).await.map_err(db_error)?;
         }
@@ -203,5 +211,12 @@ impl<M> PgTx<M> {
     }
     pub async fn cli_live_queues(&mut self) -> Result<Vec<String>> {
         sqlx::query_scalar("SELECT w.id FROM app.cli_agent_workbench w LEFT JOIN app.cli_agent_queue_state q ON w.wid=q.wid AND w.id=q.workbench_id WHERE w.wid=app.current_wid() AND w.deleted_at IS NULL AND (q.paused=1 OR EXISTS (SELECT 1 FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND o.status NOT IN ('confirmed','withdrawn'))) ORDER BY w.id LIMIT 500").fetch_all(self.connection()).await.map_err(db_error)
+    }
+}
+
+impl<M> PgTx<M> {
+    pub async fn cli_card_key(&mut self, id: &str) -> Result<String> {
+        sqlx::query_scalar("SELECT session_key FROM app.cli_agent_requests WHERE wid=app.current_wid() AND id=$1 AND tool NOT LIKE 'nexbot:%'")
+          .bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)
     }
 }

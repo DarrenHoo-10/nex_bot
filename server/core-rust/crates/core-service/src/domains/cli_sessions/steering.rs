@@ -23,9 +23,7 @@ impl Hub {
                 self.deliver_media(&mut tx, d, &mut op.args).await?;
             }
             result = tx.cli_entry_view(id, &self.0.cipher).await?;
-            tx.commit().await?;
-            self.register_images(&op.args).await?;
-            self.dispatch(op, socket)?;
+            self.commit_dispatch(tx, op, socket, call).await?;
             self.publish_queue(&key).await?;
         } else if result["entry"]["version"] != b["expectedVersion"] {
             return Err(CoreError::Busy);

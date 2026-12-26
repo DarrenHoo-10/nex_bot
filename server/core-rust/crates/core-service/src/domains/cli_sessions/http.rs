@@ -553,9 +553,7 @@ impl Hub {
                     return Ok(reply);
                 }
                 let id = string(&b, "id")?;
-                let mut tx = self.write(ctx, call).await?;
-                let k = tx.cli_answer(&b, c).await?;
-                tx.commit().await?;
+                let k = self.0.store.read(ctx).await?.cli_card_key(id).await?;
                 let (device, _) = split(&k)?;
                 let result = self
                     .op(
@@ -568,7 +566,7 @@ impl Hub {
                     )
                     .await?;
                 let mut tx = self.write(ctx, call).await?;
-                tx.cli_resolve(id, device, "user").await?;
+                tx.cli_resolve(id, device, "nexbot").await?;
                 tx.commit().await?;
                 Ok(result)
             }

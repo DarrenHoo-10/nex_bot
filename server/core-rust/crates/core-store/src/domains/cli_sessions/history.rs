@@ -58,9 +58,14 @@ impl PgWrite {
             sqlx::query(if compact{"DELETE FROM app.cli_agent_conversation WHERE wid=app.current_wid() AND session_key=$1 AND item_id=ANY($2)"}else{"DELETE FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=ANY($2)"}).bind(key).bind(ids).execute(self.connection()).await.map_err(db_error)?;
         }
         let mut batch = Vec::new();
+        let mut ids = std::collections::HashSet::new();
         for item in items {
             let id = field(item, "id")?;
-            if id.is_empty() || id.encode_utf16().count() > 200 || !item["kind"].is_string() {
+            if !ids.insert(id)
+                || id.is_empty()
+                || id.encode_utf16().count() > 200
+                || !item["kind"].is_string()
+            {
                 return Err(CoreError::Invalid);
             }
             let turn = item["turnId"].as_str();

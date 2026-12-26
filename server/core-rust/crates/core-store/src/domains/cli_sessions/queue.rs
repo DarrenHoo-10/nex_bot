@@ -70,9 +70,9 @@ pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_out
 
 pub(super) const READY_HEADS: &str = "SELECT w.session_key FROM app.cli_agent_workbench w JOIN app.cli_agent_queue_state q ON q.wid=w.wid AND q.workbench_id=w.id
  LEFT JOIN app.cli_agent_sessions s ON s.wid=w.wid AND s.key=w.session_key
- JOIN LATERAL (SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND status IN ('pending','claimed','uncertain') ORDER BY CASE WHEN status IN ('claimed','uncertain') THEN 0 WHEN revises_message_id IS NOT NULL OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1) h ON h.status='pending'
+ JOIN LATERAL (SELECT status,created_at,delivery,revises_message_id FROM app.cli_agent_outbox o WHERE o.wid=w.wid AND o.workbench_id=w.id AND status IN ('pending','claimed') ORDER BY CASE WHEN status='claimed' THEN 0 WHEN revises_message_id IS NOT NULL OR delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,seq,id LIMIT 1) h ON h.status='pending'
  WHERE w.wid=app.current_wid() AND w.device_id=ANY($1) AND w.deleted_at IS NULL AND NOT EXISTS(SELECT FROM app.cli_board_changes g WHERE g.wid=w.wid AND g.workbench_id=w.id) AND w.archived=0 AND q.paused=0
- AND (h.delivery='steer' OR h.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
+ AND (h.delivery='steer' AND s.state IN ('running','waiting') OR h.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
  AND (w.pending_handoff_json IS NOT NULL OR s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting'))) ORDER BY h.created_at,w.id LIMIT 32";
 
 impl<M> PgTx<M> {
@@ -189,7 +189,7 @@ impl PgWrite {
                     message: "".into(),
                 });
             }
-            let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND (revises_message_id=$2 AND status NOT IN ('failed','withdrawn') OR status IN ('claimed','uncertain')))")
+            let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND (revises_message_id=$2 AND status NOT IN ('failed','withdrawn') OR status='claimed'))")
  .bind(&wb).bind(field(b,"revisesMessageId")?).fetch_one(self.connection()).await.map_err(db_error)?;
             if exists {
                 return Err(CoreError::Busy);
@@ -221,9 +221,6 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
-        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='uncertain' AND delivery='steer')").bind(&wb).fetch_one(self.connection()).await.map_err(db_error)?{
-            self.cli_pause_issue(&wb,"uncertain").await?;
-        }
         self.cli_send_receipt(key, req, client).await
     }
     pub async fn cli_claim(
@@ -251,7 +248,7 @@ impl PgWrite {
         }
         let handoff = board["pending_handoff_json"].is_string();
         if handoff && board["archived"] == 0 {
-            let first:Option<String>=sqlx::query_scalar("SELECT o.id FROM app.cli_agent_outbox o JOIN app.cli_agent_queue_state q USING(wid,workbench_id) WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND q.paused=0 AND o.status='pending' AND o.seq<>0 AND NOT EXISTS(SELECT FROM app.cli_agent_outbox b WHERE b.wid=o.wid AND b.workbench_id=o.workbench_id AND b.status IN ('claimed','uncertain')) ORDER BY o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
+            let first:Option<String>=sqlx::query_scalar("SELECT o.id FROM app.cli_agent_outbox o JOIN app.cli_agent_queue_state q USING(wid,workbench_id) WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND q.paused=0 AND o.status='pending' AND o.seq<>0 AND NOT EXISTS(SELECT FROM app.cli_agent_outbox b WHERE b.wid=o.wid AND b.workbench_id=o.workbench_id AND b.status='claimed') ORDER BY o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
             .bind(&wb).fetch_optional(self.connection()).await.map_err(db_error)?;
             let Some(entry) = first else { return Ok(None) };
             if let Some(start) = self
@@ -267,10 +264,10 @@ impl PgWrite {
         }
         let row:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(o)||jsonb_build_object('state',s.state) FROM app.cli_agent_outbox o JOIN app.cli_agent_queue_state q ON o.wid=q.wid AND o.workbench_id=q.workbench_id JOIN app.cli_agent_sessions s ON o.wid=s.wid AND o.session_key=s.key
  JOIN app.cli_agent_workbench w ON w.wid=o.wid AND w.id=o.workbench_id
- WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND o.session_key=$2 AND w.archived=0 AND q.paused=0 AND o.status IN ('pending','uncertain','claimed')
-        AND ($3::text IS NULL OR o.id=$3 OR o.status IN ('claimed','uncertain'))
-        AND (o.status<>'pending' OR o.delivery='steer' OR o.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
- ORDER BY CASE WHEN o.status IN ('claimed','uncertain') THEN 0 WHEN o.revises_message_id IS NOT NULL OR o.delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
+ WHERE o.wid=app.current_wid() AND o.workbench_id=$1 AND o.session_key=$2 AND w.archived=0 AND q.paused=0 AND o.status IN ('pending','claimed')
+        AND ($3::text IS NULL OR o.id=$3 OR o.status='claimed')
+        AND (o.status<>'pending' OR o.delivery='steer' AND s.state IN ('running','waiting') OR o.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
+ ORDER BY CASE WHEN o.status='claimed' THEN 0 WHEN o.revises_message_id IS NOT NULL OR o.delivery='steer' AND s.state IN ('running','waiting') THEN 1 ELSE 2 END,o.seq,o.id LIMIT 1 FOR UPDATE OF o,q")
  .bind(wb).bind(key).bind(expected).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(row) = row else { return Ok(None) };
         let steer = row["delivery"] == "steer";
@@ -334,9 +331,6 @@ impl PgWrite {
             timeout = 10000;
         } else if let Some(question) = b["questionId"].as_str() {
             args = json!({"id":question,"decision":"deny","message":steering::guidance(text(&b)?)});
-            if self.cli_answer(&args, cipher).await? != key {
-                return Err(CoreError::Conflict);
-            }
             op = "answer";
             timeout = 10000;
         } else if row["seq"] == 0 {
@@ -391,15 +385,15 @@ impl PgWrite {
     }
     pub async fn cli_clear_pause(&mut self, wb: &str, retain: bool) -> Result<()> {
         if retain {
-            sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=1,pause_reason='uncertain_retained',updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND (paused=0 OR pause_reason IN ('failed','uncertain')) AND EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status='pending')")
+            sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=1,pause_reason='uncertain_retained',updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason IN ('failed','uncertain') AND EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status='pending')")
             .bind(wb).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         }
         sqlx::query("WITH pending AS (SELECT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='pending') AS more)
  UPDATE app.cli_agent_queue_state q SET
  paused=CASE WHEN more AND ($2 OR pause_reason='uncertain_retained') THEN 1 ELSE 0 END,
  pause_reason=CASE WHEN more AND ($2 OR pause_reason='uncertain_retained') THEN 'uncertain_retained' END,
- updated_at=$3 FROM pending WHERE q.wid=app.current_wid() AND workbench_id=$1 AND (pause_reason IN ('failed','uncertain','uncertain_retained') OR $2 AND paused=0)
- AND NOT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND (status='uncertain' OR (status='failed' AND seq<>0)))")
+ updated_at=$3 FROM pending WHERE q.wid=app.current_wid() AND workbench_id=$1 AND pause_reason IN ('failed','uncertain','uncertain_retained')
+ AND NOT EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND ((more AND status='uncertain') OR (status='failed' AND seq<>0)))")
  .bind(wb).bind(retain).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
@@ -444,6 +438,7 @@ impl PgWrite {
         if let Some(retry) = shape.get("retry") {
             let old = old.ok_or(CoreError::Conflict)?;
             if old["status"] != "failed"
+                || old["error_code"] == "unknown"
                 || old["id"] != retry["entryId"]
                 || old["version"] != retry["expectedVersion"]
             {
@@ -471,11 +466,15 @@ impl PgWrite {
     ) -> Result<Value> {
         if action == "queue/resume" {
             let key = field(data, "key")?;
-            let n=sqlx::query("UPDATE app.cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND (session_key=$1 OR workbench_id=$1) AND pause_reason IS DISTINCT FROM 'uncertain'")
- .bind(key).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-            if n.rows_affected() == 0 {
-                return Err(CoreError::Conflict);
-            }
+            let session:String=sqlx::query_scalar("UPDATE app.cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND (session_key=$1 OR workbench_id=$1) AND pause_reason IS DISTINCT FROM 'switching' RETURNING session_key")
+ .bind(key).bind(now_ms()).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Conflict)?;
+            sqlx::query(
+                "DELETE FROM app.cli_turn_wait WHERE wid=app.current_wid() AND session_key=$1",
+            )
+            .bind(session)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
             return Ok(json!({"ok":true}));
         }
         let id = field(data, "entryId")?;
@@ -496,6 +495,7 @@ impl PgWrite {
             return Err(CoreError::Invalid);
         }
         if row["version"] != version
+            || (action != "queue/withdraw" && row["error_code"] == "unknown")
             || !matches!(
                 (action, row["status"].as_str()),
                 ("queue/withdraw", Some("pending" | "failed" | "uncertain"))
@@ -555,7 +555,7 @@ impl PgWrite {
  delivery=CASE WHEN $2='queue/steer' THEN 'steer' WHEN $2='queue/edit' AND delivery='steer' THEN 'queue' ELSE delivery END,body=$3,version=version+1,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 RETURNING to_jsonb(q)")
  .bind(id).bind(action).bind(cipher.encrypt_json(&b)?).bind(now_ms()).fetch_one(self.connection()).await.map_err(db_error)?;
         if action == "queue/withdraw" {
-            sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason='stopped' AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status IN ('pending','claimed','failed','uncertain'))")
+            sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason='stopped' AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status IN ('pending','claimed'))")
             .bind(field(&row,"workbench_id")?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
             self.cli_withdraw_pending(id, field(&row, "workbench_id")?, cipher)
                 .await?;

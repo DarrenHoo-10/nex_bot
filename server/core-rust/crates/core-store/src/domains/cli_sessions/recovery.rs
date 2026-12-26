@@ -19,7 +19,15 @@ fn human(actor: &str) -> bool {
             .iter()
             .any(|prefix| actor.starts_with(prefix))
 }
-fn settled(row: &Value, b: &Value, success: bool, result: &Value, late: bool) -> &'static str {
+fn hidden_command(body: &Value) -> bool {
+    matches!(
+        body["text"]
+            .as_str()
+            .and_then(|s| s.split_whitespace().next()),
+        Some("/model" | "/effort")
+    )
+}
+fn settled(row: &Value, b: &Value, success: bool, result: &Value) -> &'static str {
     if !success {
         return if b["regenerate"] == true || strict(row, b) {
             "withdrawn"
@@ -27,19 +35,17 @@ fn settled(row: &Value, b: &Value, success: bool, result: &Value, late: bool) ->
             "failed"
         };
     }
-    let codex = row["session_key"]
-        .as_str()
-        .and_then(session_key)
-        .is_some_and(|(_, r)| r.starts_with("codex:"));
-    if row["seq"] == 0
-        || (result["delivery"] == "confirmed"
-            && result["nativeQueued"] != true
-            && result["held"] != true
-            && (!late || codex))
+    // A successful device receipt is sufficient for engines which do not
+    // project clientMessageId into their transcript. Preserve explicit holds.
+    if row["seq"] != 0
+        && !hidden_command(b)
+        && (result["nativeQueued"] == true
+            || result["held"] == true
+            || result["delivery"] == "unconfirmed")
     {
-        "confirmed"
-    } else {
         "sent"
+    } else {
+        "confirmed"
     }
 }
 
@@ -115,10 +121,29 @@ impl PgWrite {
         Ok(true)
     }
     pub(super) async fn cli_pause_issue(&mut self, wb: &str, reason: &str) -> Result<()> {
-        sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1,pause_reason=$2,updated_at=$3 WHERE wid=app.current_wid() AND workbench_id=$1 AND coalesce(pause_reason,'') NOT IN ('stopped','switching','uncertain_retained') AND pause_reason IS DISTINCT FROM $2")
+        sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1,pause_reason=$2,updated_at=$3 WHERE wid=app.current_wid() AND workbench_id=$1 AND coalesce(pause_reason,'') NOT IN ('stopped','switching','uncertain_retained') AND pause_reason IS DISTINCT FROM $2
+        AND ($2 <> 'uncertain' OR EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='pending'))")
         .bind(wb).bind(reason).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
+    pub(super) async fn cli_mark_uncertain(&mut self, id: &str, code: Option<&str>) -> Result<()> {
+        let board: Option<String> = sqlx::query_scalar(
+            "UPDATE app.cli_agent_outbox SET status='uncertain',
+            error_code=coalesce($2,'unknown'),version=version+1,updated_at=$3
+            WHERE wid=app.current_wid() AND op_id=$1 AND status='claimed' RETURNING workbench_id",
+        )
+        .bind(id)
+        .bind(code)
+        .bind(now_ms())
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if let Some(wb) = board {
+            self.cli_pause_issue(&wb, "uncertain").await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn cli_settle_entry(
         &mut self,
         op_id: &str,
@@ -128,18 +153,13 @@ impl PgWrite {
         late: bool,
         c: &WorkspaceCipher,
     ) -> Result<()> {
+        if state == "unknown" {
+            return self.cli_mark_uncertain(op_id, code).await;
+        }
         let Some(row)=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND op_id=$1 AND status IN ('claimed','uncertain') FOR UPDATE")
         .bind(op_id).fetch_optional(self.connection()).await.map_err(db_error)? else{return Ok(())};
         let wb = field(&row, "workbench_id")?;
         let late = late || row["status"] == "uncertain";
-        if state == "unknown" {
-            if row["status"] != "uncertain" {
-                sqlx::query("UPDATE app.cli_agent_outbox SET status='uncertain',error_code=$2,version=version+1,updated_at=$3 WHERE wid=app.current_wid() AND id=$1")
-                .bind(field(&row,"id")?).bind(code).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-                self.cli_pause_issue(wb, "uncertain").await?;
-            }
-            return Ok(());
-        }
         let mut b: Value = c.decrypt_json(field(&row, "body")?)?;
         let interrupt = b["interruptWaiting"] == true;
         if interrupt
@@ -157,32 +177,25 @@ impl PgWrite {
         } else {
             code
         };
-        if !success && !late && b["regenerate"] != true && !strict(&row, &b) && row["seq"] != 0 {
-            let protected = field(&row, "session_key")?.contains(":codex:")
-                && (code == Some("read_only") || b["expectedTurnId"].is_string());
-            if !protected
-                && (b["fromQueue"] == true
-                    || (!interrupt
-                        && b.get("questionId").is_none()
-                        && (matches!(code, Some("device_offline" | "busy" | "paused"))
-                            || (row["delivery"] == "steer" && code == Some("turn_changed")))))
-            {
-                self.cli_return_entry(&row, &b, c).await?;
-                return Ok(());
-            }
+        if state == "failed"
+            && !late
+            && !strict(&row, &b)
+            && b["regenerate"] != true
+            && (matches!(
+                code,
+                Some("device_offline" | "busy" | "paused" | "turn_changed")
+            ) || b["fromQueue"] == true && code != Some("read_only"))
+        {
+            self.cli_return_entry(&row, &b, c).await?;
+            return Ok(());
         }
-        if success && !late {
+        if success && !late && !hidden_command(&b) {
             self.cli_wait_for_turn(field(&row, "session_key")?, op_id, result)
                 .await?;
         }
-        let status = settled(&row, &b, success, result, late);
+        let status = settled(&row, &b, success, result);
         let mut ack = None;
-        if status == "sent"
-            && (result["nativeQueued"] == true
-                || result["held"] == true
-                || result["delivery"] == "unconfirmed"
-                || (b["regenerate"] == true && result.is_null()))
-        {
+        if status == "sent" {
             b["delivery"] = json!("unconfirmed");
             for k in ["nativeQueued", "held"] {
                 if result[k] == true {
@@ -196,7 +209,7 @@ impl PgWrite {
         if success {
             self.cli_commit_first(&row, op_id, c).await?
         }
-        if status == "failed" && row["seq"] != 0 {
+        if status == "failed" && row["seq"] != 0 && !late {
             self.cli_pause_issue(wb, "failed").await?;
         } else if late {
             if status == "sent" && !human(b["actor"].as_str().unwrap_or("user")) {
@@ -207,7 +220,8 @@ impl PgWrite {
                     return Ok(());
                 }
             }
-            self.cli_clear_pause(wb, status == "sent").await?;
+            let retain = success && row["seq"] != 0 && result["delivery"] != "confirmed";
+            self.cli_clear_pause(wb, retain).await?;
         }
         Ok(())
     }
@@ -266,15 +280,19 @@ impl PgWrite {
         if restart {
             sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$1
             WHERE q.wid=app.current_wid() AND paused=1 AND (pause_reason='switching' OR (pause_reason IN ('uncertain','uncertain_retained','stopped','failed')
-            AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND (status IN ('pending','uncertain','claimed') OR (status='failed' AND seq<>0)))))")
+            AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND (status IN ('pending','claimed') OR (status='failed' AND seq<>0 AND q.pause_reason='failed')))))")
             .bind(now).execute(self.connection()).await.map_err(db_error)?;
         }
-        let n=sqlx::query("WITH expired AS (SELECT o.id FROM app.cli_agent_ops o LEFT JOIN app.cli_op_receipts r ON r.wid=o.wid AND r.op_id=o.id
+        let expired:Vec<Option<String>>=sqlx::query_scalar("WITH expired AS (SELECT o.id FROM app.cli_agent_ops o LEFT JOIN app.cli_op_receipts r ON r.wid=o.wid AND r.op_id=o.id
         WHERE o.wid=app.current_wid() AND ((o.status='sent' AND ($1 OR coalesce(r.deadline,o.created_at+300000)<=$2))
         OR ($1 AND o.status='failed' AND o.error_code='unknown'))
         ORDER BY o.created_at,o.id LIMIT 100 FOR UPDATE OF o SKIP LOCKED)
-        UPDATE app.cli_agent_ops SET status='unknown',finished_at=$2 WHERE wid=app.current_wid() AND id IN(SELECT id FROM expired)")
-        .bind(restart).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        UPDATE app.cli_agent_ops SET status='unknown',finished_at=$2 WHERE wid=app.current_wid() AND id IN(SELECT id FROM expired) RETURNING session_key")
+        .bind(restart).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        let n = expired.len();
+        for key in expired.into_iter().flatten() {
+            self.cli_unstop_empty(Some(&key)).await?;
+        }
         let lost:Vec<(String,Option<String>,Option<String>)>=sqlx::query_as("SELECT q.op_id,o.status,o.error_code FROM app.cli_agent_outbox q LEFT JOIN app.cli_agent_ops o ON o.wid=q.wid AND o.id=q.op_id
         WHERE q.wid=app.current_wid() AND q.op_id IS NOT NULL AND
         ((q.status='claimed' AND (o.status IS DISTINCT FROM 'sent')) OR
@@ -288,6 +306,9 @@ impl PgWrite {
             }
             self.cli_settle_entry(id, state, code.as_deref(), &Value::Null, true, c)
                 .await?;
+            if let Some(key) = self.cli_queue_key(id).await? {
+                self.cli_unstop_empty(Some(&key)).await?;
+            }
         }
         Ok(n == 100 || lost.len() == 50)
     }

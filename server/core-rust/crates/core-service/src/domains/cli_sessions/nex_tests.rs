@@ -155,7 +155,7 @@ fn session() -> Value {
     json!({"engine":"pi","nativeId":"n","state":"idle","cwd":"/code/project/sub","liveIn":"background","sendVia":"rpc","configDir":"","title":"synthetic","lastActivityAt":5,"repoRoot":"/code/project"})
 }
 fn link(socket: Uuid) -> Link {
-    let mut l=Link{socket,round:None,ready:true,cap:CliAgentsCapability::parse(&json!({"version":1,"terminal":{"name":"herdr-core","version":"1","ready":true},"engines":["pi"]})).unwrap(),tx:mpsc::channel(1).0,sessions:HashMap::new(),generations:HashMap::new()};
+    let mut l=Link{socket,round:None,installed:true,ready:true,cap:CliAgentsCapability::parse(&json!({"version":1,"terminal":{"name":"herdr-core","version":"1","ready":true},"engines":["pi"]})).unwrap(),tx:mpsc::channel(1).0,sessions:HashMap::new(),generations:HashMap::new()};
     l.observe(KEY, &session());
     l.sessions.insert(KEY.into(), session());
     l
@@ -183,6 +183,8 @@ async fn prepare(db: &Database) -> (Hub, Arc<Adapter>, WorkspaceContext, Uuid) {
     h.bind_nex_scope(handler.clone()).unwrap();
     let socket = Uuid::new_v4();
     h.links().unwrap().insert("d".into(), link(socket));
+    db.seed(&h.0.store,&h.0.job,&f,&format!("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+        VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,'{socket}')")).await;
     let mut tx = h.write(&h.0.job, &call()).await.unwrap();
     tx.cli_link("d", socket).await.unwrap();
     tx.cli_directory(
