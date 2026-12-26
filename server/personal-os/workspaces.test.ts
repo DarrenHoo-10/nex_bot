@@ -17,17 +17,32 @@ import { startFakeModel } from "../runtime/pi/p0/fake-model.ts";
 const cleanup: Array<() => Promise<void>> = [];
 interface FixtureBody {
   status?: string;
+  email?: string;
+  resendAfterSeconds?: number;
+  autoLoginFailed?: boolean;
+  needsNickname?: boolean;
+  suggestedNickname?: string;
   token: string; sessionId: string; coreId: string; id: string; taskId: string;
   deviceId: string; documentId: string; version: number; authenticated: boolean;
+  nickname?: string; isCustom?: boolean;
+  quota?: { used: number; limit: number; remaining: number; resetAt: number | null; window: "month" };
+  account?: {
+    displayName?: string;
+    nickname?: string;
+    nicknameIsCustom?: boolean;
+    needsNickname?: boolean;
+    suggestedNickname?: string;
+    nicknameQuota?: { used: number; limit: number; remaining: number; resetAt: number | null; window: "month" };
+  };
   bots: Array<{ id: string; name: string }>; connectors: unknown[];
   sync?: { coreId: string; workspaceCoreId?: string };
   node: { connected: boolean }; onlineDevices: string[];
 }
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
-async function fixture(githubOrigin?: string, extra: Pick<AppOptions, "maxWorkspaces" | "userServiceSecret"> = {}) {
+async function fixture(githubOrigin?: string, extra: Pick<AppOptions, "maxWorkspaces" | "userServiceSecret" | "phoneLoginEnabled"> = {}, identityOptions?: { displayName?: string }) {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-accounts-fixture-"));
   cleanup.push(async () => { rmSync(root, { recursive: true, force: true }); });
-  const provider = await startFakeIdentity(), model = await startFakeModel();
+  const provider = await startFakeIdentity(identityOptions), model = await startFakeModel();
   cleanup.push(() => provider.close(), () => model.close());
   const options = { ...(githubOrigin ? { github: { fixtureOrigin: githubOrigin }, publicOrigin: "https://nex.example.test" } : {}), dir: root, key: randomBytes(32), token: "synthetic-bootstrap", identity: { fixtureOrigin: provider.origin }, ...extra };
   const legacy = await createPersonalApp(options);
@@ -88,7 +103,7 @@ it("preserves the original owner, provisions only after verification, and keeps 
 
 it("gives a new phone number its own workspace and refuses new accounts beyond the configured limit", async () => {
   const userServiceSecret = randomBytes(32);
-  const f = await fixture(undefined, { maxWorkspaces: 1, userServiceSecret });
+  const f = await fixture(undefined, { maxWorkspaces: 1, userServiceSecret, phoneLoginEnabled: true });
   f.provider.state.nexbotSessions = true;
   f.provider.state.coreSecret = userServiceSecret;
   async function phone(account: string) {
@@ -118,9 +133,9 @@ it("gives a new phone number its own workspace and refuses new accounts beyond t
   expect(f.app.workspaces.size).toBe(1);
 });
 
-async function phoneFixture() {
+async function phoneFixture(identityOptions?: { displayName?: string }) {
   const userServiceSecret = randomBytes(32);
-  const f = await fixture(undefined, { userServiceSecret });
+  const f = await fixture(undefined, { userServiceSecret, phoneLoginEnabled: true }, identityOptions);
   f.provider.state.nexbotSessions = true;
   f.provider.state.coreSecret = userServiceSecret;
   async function phone(account: string) {
@@ -377,4 +392,139 @@ it("routes anonymous registration to primary even with a child workspace cookie 
   expect(signedIn.status).toBe(200);
   expect(f.app.workspaces.size).toBe(2);
   expect((await f.api("state", signedIn.data.token)).data.bots).toEqual([]);
+});
+
+it("supports email/continue and register autoLogin with deferred nickname onboarding and quota-free initial nickname", async () => {
+  const f = await fixture();
+  f.provider.state.nexbotSessions = true;
+  const other = (await f.login()).data;
+  expect(f.app.workspaces.size).toBe(1);
+  // Existing account never requires nickname onboarding.
+  expect((await f.api("auth/status", other.token)).data.account).toMatchObject({ needsNickname: false });
+  expect((await f.api("auth/status", other.token)).data.account).not.toHaveProperty("suggestedNickname");
+
+  // Unauthenticated email/continue routes to primary even when a child cookie is present.
+  const existingCont = await fetch(f.app.origin + "/api/auth/email/continue", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: "nex=" + other.token },
+    body: JSON.stringify({ email: "other@example.test" }),
+  });
+  expect(existingCont.status).toBe(200);
+  expect(await existingCont.json()).toEqual({ status: "login", email: "other@example.test" });
+
+  const newEmail = "autologin@example.test";
+  const newCont = await fetch(f.app.origin + "/api/auth/email/continue", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: "nex=" + other.token },
+    body: JSON.stringify({ email: newEmail }),
+  });
+  expect(newCont.status).toBe(200);
+  expect(await newCont.json()).toEqual({ status: "register", email: newEmail, resendAfterSeconds: 60 });
+  const code = f.provider.state.registerCodes.get(newEmail);
+  expect(code).toMatch(/^[0-9]{6}$/);
+
+  const regRes = await fetch(f.app.origin + "/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: "nex=" + other.token },
+    body: JSON.stringify({
+      email: newEmail,
+      code,
+      password: "auto-login-password",
+      passwordConfirm: "auto-login-password",
+      autoLogin: true,
+      name: "新设备",
+      clientInstanceId: "a1234567-1234-4234-8234-123456789012",
+    }),
+  });
+  expect(regRes.status).toBe(201);
+  expect(regRes.headers.get("set-cookie")).toMatch(/^nex=/);
+  const regBody = await regRes.json() as FixtureBody;
+  expect(regBody).toMatchObject({ status: "registered", needsNickname: true, coreId: f.owner.coreId, protocol: "native-v1" });
+  expect(regBody.token).toBeTruthy();
+  expect(f.app.workspaces.size).toBe(2);
+
+  // /api/auth/status reflects needsNickname: true without pre-filling email prefix as suggestedNickname.
+  const statusBefore = (await f.api("auth/status", regBody.token)).data;
+  expect(statusBefore.authenticated).toBe(true);
+  expect(statusBefore.account).toMatchObject({ needsNickname: true, nicknameIsCustom: false });
+  expect(statusBefore.account).not.toHaveProperty("suggestedNickname");
+
+  // Completing the initial nickname does not consume the 3/month quota.
+  const nick = await f.api("user/nickname", regBody.token, { nickname: "林舟" });
+  expect(nick.status).toBe(200);
+  expect(nick.data).toMatchObject({
+    nickname: "林舟",
+    isCustom: true,
+    needsNickname: false,
+    quota: { used: 0, limit: 3, remaining: 3, resetAt: null, window: "month" },
+  });
+  expect((await f.api("auth/status", regBody.token)).data.account).toMatchObject({
+    nickname: "林舟",
+    nicknameIsCustom: true,
+    needsNickname: false,
+  });
+});
+
+it("degrades gracefully with autoLoginFailed when post-register login or workspace provisioning fails", async () => {
+  const f = await fixture(undefined, { maxWorkspaces: 1 });
+  f.provider.state.nexbotSessions = true;
+
+  // 1. Upstream login fails right after register succeeds.
+  const email1 = "fail-login@example.test";
+  await f.api("auth/email/continue", "", { email: email1 });
+  const code1 = f.provider.state.registerCodes.get(email1);
+  f.provider.state.failNextLogin = true;
+  const reg1 = await fetch(f.app.origin + "/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: email1, code: code1, password: "valid-password-1", passwordConfirm: "valid-password-1", autoLogin: true }),
+  });
+  expect(reg1.status).toBe(201);
+  expect(reg1.headers.get("set-cookie")).toBeNull();
+  expect(await reg1.json()).toEqual({ status: "registered", autoLoginFailed: true });
+  // Account was created and can immediately sign in with password.
+  const manual = await f.login(email1, "valid-password-1");
+  expect(manual.status).toBe(200);
+  expect(f.app.workspaces.size).toBe(1);
+
+  // 2. Workspace limit reached during autoLogin -> revokes upstream session and returns autoLoginFailed.
+  const email2 = "fail-cap@example.test";
+  await f.api("auth/email/continue", "", { email: email2 });
+  const code2 = f.provider.state.registerCodes.get(email2);
+  const logoutsBefore = f.provider.state.logoutCount;
+  const reg2 = await fetch(f.app.origin + "/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: email2, code: code2, password: "valid-password-2", passwordConfirm: "valid-password-2", autoLogin: true }),
+  });
+  expect(reg2.status).toBe(201);
+  expect(reg2.headers.get("set-cookie")).toBeNull();
+  expect(await reg2.json()).toEqual({ status: "registered", autoLoginFailed: true });
+  expect(f.provider.state.logoutCount).toBe(logoutsBefore + 1);
+  expect(f.app.workspaces.size).toBe(1);
+});
+
+it("marks needsNickname with suggestedNickname on new choice=register accounts and allows confirming the same name quota-free", async () => {
+  const { f, phone } = await phoneFixture({ displayName: "Alex" });
+  const first = await phone("13800000009");
+  expect(first.status).toBe(200);
+
+  const status = (await f.api("auth/status", first.data.token)).data;
+  expect(status.account).toMatchObject({
+    nickname: "Alex",
+    nicknameIsCustom: false,
+    needsNickname: true,
+    suggestedNickname: "Alex",
+  });
+
+  // Accepting the pre-filled suggested name still persists users.nickname and clears onboarding without consuming quota.
+  const confirm = await f.api("user/nickname", first.data.token, { nickname: "Alex" });
+  expect(confirm.status).toBe(200);
+  expect(confirm.data).toMatchObject({
+    nickname: "Alex",
+    isCustom: true,
+    needsNickname: false,
+    quota: { used: 0, limit: 3, remaining: 3, resetAt: null, window: "month" },
+  });
+  expect(confirm.data).not.toHaveProperty("suggestedNickname");
 });
