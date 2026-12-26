@@ -19,6 +19,7 @@ use tower::ServiceExt;
 mod contention;
 mod csp;
 mod delivery;
+mod login_recovery;
 mod resolution;
 struct Dependencies;
 impl Devices for Dependencies {
@@ -151,6 +152,10 @@ struct Counters {
     public_account: std::sync::atomic::AtomicBool,
     resume: tokio::sync::Notify,
     status: AtomicUsize,
+    session_response: AtomicUsize,
+    password_exchanges: AtomicUsize,
+    apple_enabled: std::sync::atomic::AtomicBool,
+    apple_exchanges: AtomicUsize,
     logout: AtomicUsize,
     hold_logout: std::sync::atomic::AtomicBool,
     logout_started: tokio::sync::Notify,
@@ -281,7 +286,8 @@ async fn fixture_settings(
     use axum::{Extension, http::StatusCode, response::IntoResponse};
     type Stats = Extension<Arc<Counters>>;
     let server=Router::new()
-        .route(provider::PASSWORD,post(move |Json(v):Json<Value>|async move{
+        .route(provider::PASSWORD,post(move |Extension(stats):Stats,Json(v):Json<Value>|async move{
+            stats.password_exchanges.fetch_add(1,SeqCst);
             match v["email"].as_str() {
                 Some("badpassword@example.org")=>return StatusCode::UNAUTHORIZED.into_response(),
                 Some("new@example.org")=>login("new","4"),
@@ -296,7 +302,10 @@ async fn fixture_settings(
             let id=if cookie.ends_with('3'){"old"}else if cookie.ends_with('4'){"new"}else{"one"};
             stats.status.fetch_add(1,SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            Json(json!({"user":{"userId":id,"displayName":"Login name","isInternal":!stats.public_account.load(SeqCst)}}))
+            let status=stats.session_response.swap(0,SeqCst);
+            if status>=400 {return StatusCode::from_u16(status as u16).unwrap().into_response();}
+            let id=if status==1 {"different"}else{id};
+            Json(json!({"user":{"userId":id,"displayName":"Login name","isInternal":!stats.public_account.load(SeqCst)}})).into_response()
         }))
         .route("/v1/nexbot/logout",post(|Extension(c):Stats|async move{
             c.logout.fetch_add(1,SeqCst);
@@ -315,6 +324,10 @@ async fn fixture_settings(
             let status=c.delete.load(SeqCst) as u16;
             (StatusCode::from_u16(status).unwrap(),Json(json!({"error":"admin_cannot_delete"})))
         }))
+        .route(provider::APPLE,post(move|Extension(c):Stats|async move{
+            c.apple_exchanges.fetch_add(1,SeqCst);
+            login("one","1")
+        }))
         .route(provider::SMS,post(|Extension(c):Stats|async move{c.sms.fetch_add(1,SeqCst);Json(json!({}))}))
         .route(provider::SMS_LOGIN,post(|Extension(c):Stats|async move{
             c.code.fetch_add(1,SeqCst);
@@ -328,6 +341,10 @@ async fn fixture_settings(
         }))
         .route(provider::EXCHANGE,post(move |Extension(c):Stats,Json(v):Json<Value>|async move{
             c.exchange.fetch_add(1,SeqCst);
+            if v["code"]=="old-account-12345" {return login("old","3").into_response();}
+            if v["code"]=="choose-account-1234" {
+                return (StatusCode::ACCEPTED,Json(json!({"status":"choose_account","provider":"google","ticket":"g".repeat(43),"expiresAt":now()+60000}))).into_response();
+            }
             if v["code"]!="zyxwvutsrqponmlk" {return StatusCode::NOT_FOUND.into_response()}
             tokio::time::sleep(std::time::Duration::from_millis(70)).await;
             login("one","1").into_response()
@@ -344,7 +361,7 @@ async fn fixture_settings(
         .layer(Extension(counters))
         .route(
             "/v1/nexbot/providers",
-            get(|| async { Json(json!({"google":true,"phone":true})) }),
+            get(|Extension(c):Stats| async move { Json(json!({"google":true,"phone":true,"appleNative":c.apple_enabled.load(SeqCst)})) }).layer(Extension(counts.clone())),
         )
         .route(
             "/v1/nexbot/register/code",

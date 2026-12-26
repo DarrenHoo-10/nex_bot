@@ -92,7 +92,11 @@ impl PgWrite {
     // A new, user-initiated attempt supersedes only its own object. No worker
     // calls this method to replay requests. Never supersede an account deletion.
     pub async fn begin_interactive(&mut self, id: &str, kind: &str, object: &str) -> Result<()> {
-        self.supersede_interactive(id, kind, object).await?;
+        // A repeated N accept retrieves the same grant. It cannot settle
+        // the previous attempt until its receipt and locator commit.
+        if kind != "accept" {
+            self.supersede_interactive(id, kind, object).await?;
+        }
         if kind == LINK_START {
             self.supersede_interactive(id, LINK_CONFIRM, object).await?;
         }

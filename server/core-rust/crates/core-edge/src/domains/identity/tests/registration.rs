@@ -280,6 +280,44 @@ async fn new_email_auto_login_enrolls_in_node_and_sets_a_secure_cookie() {
 }
 
 #[tokio::test]
+async fn unconfirmed_legacy_auto_login_keeps_the_session_until_a_fresh_sign_in() {
+    async fn scenario(db: Database) {
+        let node = Router::new().route(
+            "/internal/legacy/accept",
+            post(|Json(grant): Json<Value>| async move {
+                if grant.get("options").is_some() {
+                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Ok(Json(json!({
+                    "coreId":"core", "protocol":"native-v1", "version":1,
+                    "sessionId":"fresh", "token":"fresh-login", "expiresAt":now()+60000
+                })))
+            }),
+        );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let mail = "refused@example.org";
+        let (h, body) = run(&f.public, req(REGISTER, "", Some(form(mail))), 201).await;
+        assert_eq!(body, json!({"status":"registered","autoLoginFailed":true}));
+        assert!(!h.contains_key("set-cookie"));
+        let attempts = || async {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT count(*) FILTER(WHERE state='unknown'), count(*) FILTER(WHERE state='closed')
+                 FROM control.identity_effect WHERE kind IN ('register_login','accept')",
+            ).fetch_one(&db.admin).await.unwrap()
+        };
+        assert_eq!(attempts().await, (2, 0));
+        assert_eq!(password_login(&f, mail, 200).await["token"], "fresh-login");
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.maintain_identity(false).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(attempts().await, (0, 2));
+        assert_eq!(f.counts.registrations.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn unsuccessful_auto_login_revokes_even_before_verification_and_retains_unknown() {
     async fn scenario(db: Database) {
         let f = fixture(&db).await;

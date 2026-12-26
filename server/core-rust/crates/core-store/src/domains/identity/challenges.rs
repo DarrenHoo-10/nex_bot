@@ -14,6 +14,28 @@ pub struct PendingLogin {
     pub version: i64,
 }
 impl<M: Send> PgTx<M> {
+    pub async fn login_exchange_saved(
+        &mut self,
+        effect: &str,
+        id: &str,
+        kind: &str,
+    ) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.identity_effect WHERE wid=$1 AND id=$2 AND ref=$3 AND kind=$4 AND state='done')")
+            .bind(self.context().wid()).bind(effect).bind(id).bind(kind).fetch_one(self.connection()).await.map_err(db_error)
+    }
+    pub async fn exchange_may_have_run(&mut self, id: &str, kind: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.identity_effect WHERE wid=$1 AND kind=$2 AND ref=$3
+            AND state IN ('sending','unknown','done'))",
+        )
+        .bind(self.context().wid())
+        .bind(kind)
+        .bind(id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     pub async fn pending_login(
         &mut self,
         id: Option<&str>,
@@ -186,14 +208,36 @@ impl PgWrite {
         Ok(())
     }
     pub async fn hold_login(&mut self, p: &PendingLogin, vault: &Vault) -> Result<()> {
+        self.store_login_secret(p, &p.secret, vault).await
+    }
+    pub async fn freeze_legacy_grant(
+        &mut self,
+        p: &PendingLogin,
+        upstream: &core_wire::domains::identity::Upstream,
+        vault: &Vault,
+    ) -> Result<()> {
+        let mut secret = p.secret.clone();
+        secret.upstream = Some(upstream.clone());
+        secret.legacy_grant = true;
+        self.store_login_secret(p, &secret, vault).await
+    }
+    async fn store_login_secret(
+        &mut self,
+        p: &PendingLogin,
+        secret: &Challenge,
+        vault: &Vault,
+    ) -> Result<()> {
         let sql = "UPDATE control.identity_secrets k SET ciphertext=$3 FROM control.login_transactions t
-                   WHERE t.wid=$1 AND k.wid=t.wid AND t.secret_ref=k.id AND t.id=$2 AND t.status='pending' AND t.expires_at>$4 AND t.attempts=1 AND t.version=$5";
+                   WHERE t.wid=$1 AND k.wid=t.wid AND t.secret_ref=k.id AND t.id=$2 AND t.status='pending'
+                   AND t.expires_at>$4 AND t.version=$5 AND t.attempts=$6 AND t.attempts>0 AND t.client_binding_hash=$7";
         let n = sqlx::query(sql)
             .bind(self.context().wid())
             .bind(&p.id)
-            .bind(vault.seal(&p.secret)?)
+            .bind(vault.seal(secret)?)
             .bind(now())
-            .bind(p.version + 1)
+            .bind(p.version)
+            .bind(p.attempts)
+            .bind(&p.binding)
             .execute(self.connection())
             .await
             .map_err(db_error)?
@@ -203,7 +247,7 @@ impl PgWrite {
         }
         Ok(())
     }
-    pub async fn confirm_browser_exchange(
+    pub async fn confirm_login_exchange(
         &mut self,
         id: &str,
         login: &str,
@@ -215,6 +259,15 @@ impl PgWrite {
         if changed != 1 {
             return Err(CoreError::Busy);
         }
+        Ok(())
+    }
+    pub async fn finish_legacy_grant(&mut self, effect: &str, grant: &str) -> Result<()> {
+        self.finish_identity_effect(effect, "done").await?;
+        // A matching response proves delivery of this exact grant even if
+        // a previous response was lost before the directory write.
+        sqlx::query("UPDATE control.identity_effect SET state='closed',updated_at=$3,resolution='grant_confirmed'
+            WHERE wid=$1 AND kind='accept' AND ref=$2 AND state IN ('unknown','sending')")
+            .bind(self.context().wid()).bind(grant).bind(now()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn close_login(&mut self, id: &str) -> Result<()> {
@@ -346,7 +399,7 @@ impl PgWrite {
             .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("DELETE FROM control.identity_nonce WHERE wid=$1 AND deadline<$2")
             .bind(w)
-            .bind(at)
+            .bind(at - 60_000)
             .execute(self.connection())
             .await
             .map_err(db_error)?;

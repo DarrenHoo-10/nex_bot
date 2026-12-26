@@ -14,19 +14,36 @@ use url::Url;
 #[derive(Clone)]
 pub(super) struct Exchanged {
     pub(super) expires: i64,
-    effect: String,
+    binding: String,
     version: i64,
-    secret: String,
+    route: &'static str,
+    saved: Option<(String, String)>,
 }
+pub(super) const MAX_EXCHANGES: usize = 1000;
 fn transient(e: &CoreError) -> bool {
     matches!(
         e,
-        CoreError::Busy | CoreError::StaleFence | CoreError::Timeout
+        CoreError::Busy
+            | CoreError::StaleFence
+            | CoreError::Timeout
+            | CoreError::UnknownEffect
+            | CoreError::Internal
     )
+}
+// A retryable issuance must keep both the challenge and the upstream session.
+fn retry_issuance(e: &CoreError) -> bool {
+    transient(e)
+        || matches!(
+            e,
+            CoreError::Identity {
+                status: 429 | 500..=599,
+                ..
+            }
+        )
 }
 enum Source {
     New(Option<String>),
-    Browser(String),
+    Previous(String),
 }
 
 fn instance_hash(data: &Value) -> Option<String> {
@@ -57,9 +74,7 @@ impl Authorization<'_> {
         match self {
             Self::Registration(id) => tx.finish_identity_effect(id, "done").await,
             Self::Challenge(p) => {
-                if p.kind == "browser" {
-                    tx.close_login(&p.id).await?;
-                }
+                tx.close_login(&p.id).await?;
                 if p.kind == "password" && email(&p.secret.account) {
                     // A successful explicit sign-in closes the previous
                     // attempt for this email without asserting its outcome.
@@ -148,7 +163,7 @@ impl Gateway {
             binding: hash(&binding),
             state: match &source {
                 Source::New(state) => state.clone(),
-                Source::Browser(_) => None,
+                Source::Previous(_) => None,
             },
             expires: now() + lifetime,
             secret,
@@ -156,7 +171,7 @@ impl Gateway {
             version: 1,
         };
         let mut tx = self.write(call).await?;
-        if let Source::Browser(id) = source {
+        if let Source::Previous(id) = source {
             tx.lock_owner().await?;
             tx.close_login(&id).await?;
             tx.consume_login(&id).await?;
@@ -181,6 +196,8 @@ impl Gateway {
             .filter(|s| matches!(*s, "apple" | "browser" | "sms"))
             .unwrap_or("password");
         let mut secret = Challenge {
+            response_digest: None,
+            legacy_grant: false,
             name: if data["name"].is_null() {
                 "这台设备"
             } else {
@@ -323,11 +340,8 @@ impl Gateway {
         p.secret.nonce = token()?;
         p.secret.verifier = None;
         p.secret.upstream = None;
-        let source = if p.kind == "browser" {
-            Source::Browser(p.id)
-        } else {
-            Source::New(None)
-        };
+        p.secret.response_digest = None;
+        let source = Source::Previous(p.id);
         let mut info = self
             .open("account_choice", p.secret, source, duration, ip, call)
             .await?;
@@ -337,33 +351,105 @@ impl Gateway {
     }
     async fn exchange_login(
         &self,
-        route: &str,
-        p: &PendingLogin,
+        route: &'static str,
+        p: &mut PendingLogin,
         payload: &Value,
         ip: Option<IpAddr>,
         call: &Call,
-    ) -> Result<Verified> {
-        let claim = match route {
-            SMS_LOGIN => Some((p, 5)),
-            CHOICE => Some((p, i64::MAX)),
-            _ => None,
+    ) -> Result<()> {
+        let max = match route {
+            SMS_LOGIN => 5,
+            CHOICE => i64::MAX,
+            _ => 1,
         };
-        let mut acquired = None;
-        let result = self
-            .external(route, &p.id, call, claim, async {
-                let v = self.provider.login(route, payload, ip).await?;
-                if let Verified::Session(s) = &v {
-                    acquired = Some(s.clone());
-                }
-                Ok(v)
-            })
-            .await;
-        if result.as_ref().is_err_and(|e| !transient(e))
-            && let Some(u) = acquired
+        // Reserve capacity before spending a one-time credential. Never
+        // evict a live result just because another client started a login.
+        let version = p.version + 1;
         {
-            let _ = self.provider.revoke(&u).await;
+            let mut cache = self.exchanged.lock().await;
+            let at = now();
+            cache.retain(|_, item| item.expires > at);
+            if cache.len() >= MAX_EXCHANGES && !cache.contains_key(&p.id) {
+                return Err(CoreError::Busy);
+            }
+            cache.insert(
+                p.id.clone(),
+                Exchanged {
+                    expires: p.expires,
+                    binding: p.binding.clone(),
+                    version,
+                    route,
+                    saved: None,
+                },
+            );
         }
-        result
+        let result = self
+            .send_interactive(
+                route,
+                &p.id,
+                call,
+                Some((p, max)),
+                self.provider.exchange(route, payload, ip),
+            )
+            .await;
+        let (effect, verified, _) = match result {
+            Ok(result) => result,
+            Err(e) => {
+                self.exchanged.lock().await.remove(&p.id);
+                if route == EXCHANGE {
+                    return Err(self.terminal(&p.id, e, true, call).await?);
+                }
+                let refused = matches!(
+                    &e,
+                    CoreError::Identity {
+                        status: 400..=499,
+                        ..
+                    }
+                );
+                if refused
+                    && (!matches!(route, SMS_LOGIN | CHOICE)
+                        || matches!(
+                            &e,
+                            CoreError::Identity {
+                                status: 409 | 410,
+                                ..
+                            }
+                        )
+                        || p.attempts >= max - 1)
+                {
+                    self.close(&p.id, call).await?;
+                }
+                return Err(e);
+            }
+        };
+        p.version = version;
+        p.attempts += 1;
+        match verified {
+            Verified::Choice(c) => p.secret.choice = Some(c),
+            Verified::Session(mut u) => {
+                if u.email.is_none() {
+                    u.email = payload["email"]
+                        .as_str()
+                        .filter(|mail| email(mail))
+                        .map(str::to_owned);
+                }
+                p.secret.upstream = Some(u);
+            }
+        }
+        if route != EXCHANGE {
+            p.secret.response_digest = Some(
+                self.bindings
+                    .index_key
+                    .routing_digest(&p.id, &payload.to_string()),
+            );
+        }
+        let secret = self.vault.seal(&p.secret)?;
+        {
+            let mut cache = self.exchanged.lock().await;
+            let slot = cache.get_mut(&p.id).ok_or(CoreError::Busy)?;
+            slot.saved = Some((effect, secret));
+        }
+        self.save_exchange(p, route, call).await
     }
     async fn finish(
         &self,
@@ -385,7 +471,7 @@ impl Gateway {
             .issue(request, &u, bootstrap, call)
             .await
             .and_then(|login| self.logged_in(login, origin));
-        if result.as_ref().is_err_and(|e| !transient(e)) {
+        if !p.secret.legacy_grant && result.as_ref().is_err_and(|e| !retry_issuance(e)) {
             let _ = self.provider.revoke(&u).await;
         }
         result
@@ -405,7 +491,7 @@ impl Gateway {
             .bindings
             .index_key
             .routing_digest("register_login", mail);
-        let (id, (mut upstream, invalid), _) = self
+        let (id, (mut upstream, invalid), fence) = self
             .send_interactive("register_login", &reference, call, None, async {
                 let mut acquired = None;
                 match self
@@ -445,7 +531,20 @@ impl Gateway {
             self.issue(request, &upstream, None, call).await
         }
         .await;
-        if result.is_err() {
+        if matches!(result, Err(CoreError::UnknownEffect)) {
+            self.store
+                .register_result(
+                    &self.ctx,
+                    &fence,
+                    &InteractiveReceipt {
+                        id: &id,
+                        kind: "register_login",
+                        state: "unknown",
+                        ticket: None,
+                    },
+                )
+                .await?;
+        } else if result.is_err() {
             self.revoke_registration(&id, &upstream).await;
         }
         result
@@ -587,6 +686,15 @@ impl Gateway {
                     )
                     .await?;
             }
+            if let Authorization::Challenge(p) = &request.auth
+                && !p.secret.legacy_grant
+            {
+                // N checks the full body digest when replaying a grant.
+                let mut tx = self.write(call).await?;
+                tx.lock_owner().await?;
+                tx.freeze_legacy_grant(p, u, &self.vault).await?;
+                tx.commit().await?;
+            }
             let grant = LegacyGrant {
                 id: grant_id,
                 target,
@@ -603,7 +711,14 @@ impl Gateway {
                     None,
                     self.bindings.legacy.accept(grant, call),
                 )
-                .await?;
+                .await
+                .map_err(|e| {
+                    if retry_issuance(&e) {
+                        CoreError::UnknownEffect
+                    } else {
+                        e
+                    }
+                })?;
             if login.core_id != self.core_id
                 || login.protocol != "native-v1"
                 || login.version != 1
@@ -612,7 +727,7 @@ impl Gateway {
                 || login.expires_at <= now()
                 || login.expires_at > u.expires_at
             {
-                return Err(CoreError::Busy);
+                return Err(CoreError::UnknownEffect);
             }
             let locator = Locator {
                 wid: target,
@@ -623,28 +738,48 @@ impl Gateway {
                 issuer: cfg.base,
                 subject: u.subject.clone(),
             };
-            let mut tx = self.write(call).await?;
-            tx.lock_owner().await?;
-            tx.require_available(target).await?;
-            let latest = tx.provider().await?;
-            if !latest.connected
-                || latest.version != cfg.version
-                || latest.base != locator.issuer
-                || tx
-                    .session_owner(&locator.issuer, &locator.subject, primary)
-                    .await?
-                    != target
-            {
-                return Err(error(409, "登录事务已失效，请重新登录"));
+            let recorded: Result<()> = async {
+                self.fault(18)?;
+                let mut tx = self.write(call).await?;
+                tx.lock_owner().await?;
+                tx.require_available(target).await?;
+                let latest = tx.provider().await?;
+                if !latest.connected
+                    || latest.version != cfg.version
+                    || latest.base != locator.issuer
+                    || tx
+                        .session_owner(&locator.issuer, &locator.subject, primary)
+                        .await?
+                        != target
+                {
+                    return Err(error(409, "登录事务已失效，请重新登录"));
+                }
+                request
+                    .auth
+                    .consume(&mut tx, &self.bindings.index_key)
+                    .await?;
+                tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
+                    .await?;
+                tx.finish_legacy_grant(&effect, grant_id).await?;
+                if tx.commit().await.is_err() || self.fault(19).is_err() {
+                    let found = self
+                        .read()
+                        .await?
+                        .legacy(&sha(login.token.as_bytes()))
+                        .await?;
+                    if !found.is_some_and(|l| {
+                        l.wid == target
+                            && l.session == locator.session
+                            && l.subject == locator.subject
+                            && l.issuer == locator.issuer
+                    }) {
+                        return Err(CoreError::UnknownEffect);
+                    }
+                }
+                Ok(())
             }
-            request
-                .auth
-                .consume(&mut tx, &self.bindings.index_key)
-                .await?;
-            tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
-                .await?;
-            tx.finish_identity_effect(&effect, "done").await?;
-            tx.commit().await?;
+            .await;
+            recorded.map_err(|_| CoreError::UnknownEffect)?;
             login
         };
         Ok(login)
@@ -671,174 +806,149 @@ impl Gateway {
         let id = text(&data["transactionId"], 100)?;
         let binding = text(&data["bindingToken"], 100)?;
         let poll = path.ends_with("/poll");
-        let _poll = if poll {
-            Some(
-                self.exchange_lock(id)
-                    .await
-                    .try_lock_owned()
-                    .map_err(|_| CoreError::Busy)?,
-            )
-        } else {
-            None
-        };
         let step = if poll {
             None
         } else {
             Some(text(&data["stepId"], 100)?)
         };
-        let mut p = self
-            .read()
-            .await?
-            .pending_login(
-                Some(id),
-                None,
-                &self.vault,
-                poll.then_some(hash(binding).as_str()),
-            )
-            .await?;
-        if p.secret.purpose == "link"
-            && (bootstrap.is_none()
-                || p.secret.operator.as_deref() != Some("desktop-owner")
-                || p.kind != "password"
-                || config.connected)
-        {
-            return Err(error(403, "关联操作的本机登录已失效"));
-        }
-        if hash(binding) != p.binding {
-            return Err(invalid_challenge());
-        }
-        if poll {
-            if p.state.is_none() || p.kind != "browser" {
+        let digest = hash(binding);
+        let load = || async {
+            let p = self
+                .read()
+                .await?
+                .pending_login(Some(id), None, &self.vault, poll.then_some(digest.as_str()))
+                .await?;
+            if p.binding != digest
+                || poll && (p.state.is_none() || p.kind != "browser")
+                || step.is_some_and(|id| id != p.step)
+            {
                 return Err(invalid_challenge());
             }
-            if p.attempts > 0 && p.secret.choice.is_none() && p.secret.upstream.is_none() {
-                self.save_exchange(&mut p, call).await?;
+            if p.secret.purpose == "link"
+                && (bootstrap.is_none()
+                    || p.secret.operator.as_deref() != Some("desktop-owner")
+                    || p.kind != "password"
+                    || config.connected)
+            {
+                return Err(error(403, "关联操作的本机登录已失效"));
             }
+            Ok(p)
+        };
+        // Reject unbound clients before acquiring a lock. The common case
+        // (browser still authorizing) does not contend with its callback.
+        let pending = || reply(202, json!({"status":"pending"}));
+        let initial = load().await?;
+        if poll
+            && initial.attempts == 0
+            && initial.secret.choice.is_none()
+            && initial.secret.upstream.is_none()
+        {
+            return Ok(pending());
+        }
+        let _guard = match self.exchange_lock(id).await.try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) if poll => return Ok(pending()),
+            Err(_) => {
+                return Err(error(
+                    429,
+                    if initial.kind == "account_choice" {
+                        "正在处理账号选择，请稍候"
+                    } else {
+                        "尝试次数过多，请稍后重试"
+                    },
+                ));
+            }
+        };
+        // A callback may have finished after our first read. Only this
+        // locked snapshot can prove the process has lost an exchange.
+        let mut p = load().await?;
+        let mut new_account = false;
+        if poll {
             if p.secret.choice.is_none() && p.secret.upstream.is_none() {
-                return Ok(reply(202, json!({"status":"pending"})));
-            }
-            let result = async {
-                if let Some(c) = p.secret.choice.take() {
-                    return self.offer_choice(p, c, ip, call).await;
+                if p.attempts == 0 {
+                    return Ok(pending());
                 }
-                let mut s = p.secret.upstream.take().ok_or_else(invalid_challenge)?;
+                self.save_exchange(&mut p, EXCHANGE, call).await?;
+            }
+        } else {
+            let (route, payload) = match p.kind.as_str() {
+                "password" => (
+                    PASSWORD,
+                    json!({"email":p.secret.account,"password":password(&data["password"])?}),
+                ),
+                "apple_id_token" => (APPLE, apple(&data, &p)?),
+                "account_choice" => (CHOICE, selection(&data, &p)?),
+                "sms_otp" => (
+                    SMS_LOGIN,
+                    json!({"phone":p.secret.account,"code":pin(&data)?}),
+                ),
+                _ => return Err(error(400, "该登录事务不接受这个步骤")),
+            };
+            new_account = route == CHOICE && payload["choice"] == "register";
+            if p.secret.response_digest.is_none() {
+                if p.attempts > 0 && self.read().await?.exchange_may_have_run(id, route).await? {
+                    self.save_exchange(&mut p, route, call).await?;
+                } else {
+                    if route == SMS_LOGIN && p.attempts >= 5 {
+                        self.close(id, call).await?;
+                        return Err(error(401, "验证码错误次数过多，请重新获取"));
+                    }
+                    self.exchange_login(route, &mut p, &payload, ip, call)
+                        .await?;
+                }
+            }
+            let expected = self
+                .bindings
+                .index_key
+                .routing_digest(id, &payload.to_string());
+            if p.secret.response_digest.as_deref() != Some(expected.as_str()) {
+                return Err(invalid_challenge());
+            }
+        }
+        if p.secret.upstream.is_some() || p.secret.choice.is_some() {
+            self.exchanged.lock().await.remove(id);
+        }
+        let result = async {
+            if let Some(mut s) = p.secret.upstream.clone() {
                 if !p.configuration_valid {
-                    let _ = self.provider.revoke(&s).await;
+                    if !p.secret.legacy_grant {
+                        let _ = self.provider.revoke(&s).await;
+                    }
                     return Err(error(409, "用户中心配置已变化，请重新登录"));
                 }
                 let user = match self.provider.status(&s).await {
                     Ok(user) if user.subject == s.subject => user,
-                    Err(e) if transient(&e) => return Err(e),
-                    other => {
+                    Ok(_) => {
                         let _ = self.provider.revoke(&s).await;
-                        return Err(other.err().unwrap_or(CoreError::Busy));
+                        return Err(error(409, "用户中心身份不一致，请重新登录"));
                     }
+                    Err(e @ CoreError::Identity { status: 401, .. }) => {
+                        let _ = self.provider.revoke(&s).await;
+                        return Err(e);
+                    }
+                    // An unavailable verifier is not a denial. Retain both
+                    // the upstream session and its pending challenge.
+                    Err(_) => return Err(CoreError::Busy),
                 };
-                s.display_name = user.display;
-                s.email = user.email.or(s.email);
-                s.is_internal = user.is_internal;
-                self.finish(p, s, client.origin, None, false, call).await
-            }
-            .await;
-            return match result {
-                Err(e) if transient(&e) => Err(e),
-                Err(e) => Err(self.terminal(id, e, false, call).await?),
-                ok => ok,
-            };
-        }
-        if step != Some(p.step.as_str()) {
-            return Err(invalid_challenge());
-        }
-        let (route, payload) = match p.kind.as_str() {
-            "password" => (
-                PASSWORD,
-                json!({"email":p.secret.account,"password":password(&data["password"])?}),
-            ),
-            "apple_id_token" => (APPLE, apple(&data, &p)?),
-            "account_choice" => (CHOICE, selection(&data, &p)?),
-            "sms_otp" => (
-                SMS_LOGIN,
-                json!({"phone":p.secret.account,"code":pin(&data)?}),
-            ),
-            _ => return Err(error(400, "该登录事务不接受这个步骤")),
-        };
-        // A choice can be retried after a definite refusal, but cannot be
-        // submitted twice while the first credential exchange is in flight.
-        let lock = if matches!(route, CHOICE | SMS_LOGIN) {
-            Some(self.exchange_lock(id).await)
-        } else {
-            None
-        };
-        let _guard = lock
-            .map(|m| {
-                m.try_lock_owned().map_err(|_| {
-                    error(
-                        429,
-                        if route == CHOICE {
-                            "正在处理账号选择，请稍候"
-                        } else {
-                            "尝试次数过多，请稍后重试"
-                        },
-                    )
-                })
-            })
-            .transpose()?;
-        let retryable = matches!(route, SMS_LOGIN | CHOICE);
-        if retryable {
-            if route == SMS_LOGIN && p.attempts >= 5 {
-                self.close(id, call).await?;
-                return Err(error(401, "验证码错误次数过多，请重新获取"));
-            }
-        } else {
-            self.close(id, call).await?
-        }
-        let result = self.exchange_login(route, &p, &payload, ip, call).await;
-        if retryable
-            && (result.is_ok()
-                || matches!(
-                    &result,
-                    Err(CoreError::Identity {
-                        status: 409 | 410,
-                        ..
-                    })
-                )
-                || (route == SMS_LOGIN
-                    && p.attempts >= 4
-                    && matches!(
-                        result,
-                        Err(CoreError::Identity {
-                            status: 400..=499,
-                            ..
-                        })
-                    )))
-            && let Err(e) = self.close(id, call).await
-        {
-            if !transient(&e)
-                && let Ok(Verified::Session(u)) = &result
-            {
-                let _ = self.provider.revoke(u).await;
-            }
-            return Err(e);
-        }
-        match result? {
-            Verified::Choice(c) => self.offer_choice(p, c, ip, call).await,
-            Verified::Session(mut u) => {
-                if u.email.is_none() {
-                    u.email = payload["email"]
-                        .as_str()
-                        .filter(|v| email(v))
-                        .map(str::to_owned)
+                // N hashes its complete grant body. Replay the exact payload
+                // frozen before the first dispatch even if the profile changed.
+                if !p.secret.legacy_grant {
+                    s.display_name = user.display;
+                    s.email = user.email.or(s.email);
+                    s.is_internal = user.is_internal;
                 }
-                self.finish(
-                    p,
-                    u,
-                    client.origin,
-                    bootstrap,
-                    route == CHOICE && payload["choice"] == "register",
-                    call,
-                )
-                .await
+                return self
+                    .finish(p, s, client.origin, bootstrap, new_account, call)
+                    .await;
             }
+            let choice = p.secret.choice.take().ok_or_else(invalid_challenge)?;
+            self.offer_choice(p, choice, ip, call).await
+        }
+        .await;
+        match result {
+            Err(e) if retry_issuance(&e) => Err(CoreError::Busy),
+            Err(e) => Err(self.terminal(id, e, false, call).await?),
+            ok => ok,
         }
     }
     // A browser client stops polling only on a terminal 4xx. Preserve
@@ -894,80 +1004,64 @@ impl Gateway {
         }
         if p.attempts == 0 {
             let payload = json!({"code":code,"codeVerifier":p.secret.verifier,"redirectUri":p.secret.redirect_uri});
-            let (effect, result, _) = match self
-                .send_interactive(
-                    EXCHANGE,
-                    &p.id,
-                    call,
-                    Some((&p, 1)),
-                    self.provider.login(EXCHANGE, &payload, ip),
-                )
+            self.exchange_login(EXCHANGE, &mut p, &payload, ip, call)
                 .await
-            {
-                Ok(verified) => verified,
-                Err(e) => return Err(self.terminal(&p.id, e, true, call).await?),
-            };
-            match result {
-                Verified::Choice(c) => p.secret.choice = Some(c),
-                Verified::Session(u) => p.secret.upstream = Some(u),
-            }
-            let secret = self.vault.seal(&p.secret)?;
-            self.exchanged.lock().await.insert(
-                p.id.clone(),
-                Exchanged {
-                    expires: p.expires,
-                    effect,
-                    version: p.version,
-                    secret,
-                },
-            );
-            p.version += 1;
+        } else {
+            self.save_exchange(&mut p, EXCHANGE, call).await
         }
-        self.save_exchange(&mut p, call).await
     }
-    async fn save_exchange(&self, p: &mut PendingLogin, call: &Call) -> Result<()> {
+    pub(super) async fn save_exchange(
+        &self,
+        p: &mut PendingLogin,
+        route: &str,
+        call: &Call,
+    ) -> Result<()> {
         let saved = self
             .exchanged
             .lock()
             .await
             .get(&p.id)
-            .cloned()
-            .ok_or(CoreError::Busy)?;
-        if p.version != saved.version + 1 || saved.expires <= now() {
-            return Err(CoreError::Busy);
-        }
-        p.secret = self.vault.open(&saved.secret)?;
-        p.version = saved.version;
-        let result = async {
-            let mut tx = self.write(call).await?;
-            tx.lock_owner().await?;
-            if let Some(u) = &p.secret.upstream {
-                match tx
-                    .session_owner(&self.provider.base, &u.subject, self.network.primary)
+            .filter(|item| {
+                item.binding == p.binding
+                    && item.version == p.version
+                    && item.expires == p.expires
+                    && item.expires > now()
+                    && item.route == route
+            })
+            .and_then(|item| item.saved.clone());
+        let Some((effect, secret)) = saved else {
+            self.exchanged.lock().await.remove(&p.id);
+            return Err(self
+                .terminal(&p.id, error(409, "登录状态已中断，请重新登录"), false, call)
+                .await?);
+        };
+        p.secret = self.vault.open(&secret)?;
+        self.fault(15)?;
+        let mut tx = self.write(call).await?;
+        tx.lock_owner().await?;
+        tx.hold_login(p, &self.vault).await?;
+        tx.confirm_login_exchange(&effect, &p.id, route).await?;
+        // Treat a lost COMMIT reply as uncertain. Check the exact exchange
+        // in a fresh snapshot before dropping the only cached credential.
+        if tx.commit().await.is_err() || self.fault(16).is_err() {
+            let mut read = self.read().await.map_err(|_| CoreError::Busy)?;
+            let current = read
+                .pending_login(Some(&p.id), None, &self.vault, None)
+                .await
+                .map_err(|_| CoreError::Busy)?;
+            if current.version != p.version
+                || current.binding != p.binding
+                || (current.secret.upstream.is_none() && current.secret.choice.is_none())
+                || !read
+                    .login_exchange_saved(&effect, &p.id, route)
                     .await
-                {
-                    Ok(wid) => tx.require_available(wid).await?,
-                    Err(CoreError::NotFound) => {}
-                    Err(e) => return Err(e),
-                }
+                    .map_err(|_| CoreError::Busy)?
+            {
+                return Err(CoreError::Busy);
             }
-            tx.hold_login(p, &self.vault).await?;
-            tx.confirm_browser_exchange(&saved.effect, &p.id, EXCHANGE)
-                .await?;
-            tx.commit().await?;
-            Ok(())
-        }
-        .await;
-        if result.as_ref().is_err_and(transient) {
-            return result;
+            *p = current;
         }
         self.exchanged.lock().await.remove(&p.id);
-        if let Err(e) = result {
-            if let Some(u) = &p.secret.upstream {
-                let _ = self.provider.revoke(u).await;
-            }
-            return Err(self.terminal(&p.id, e, true, call).await?);
-        }
         Ok(())
     }
     pub(super) async fn callback(
@@ -996,11 +1090,25 @@ impl Gateway {
                         Err(_) => return Ok((false, false)),
                     };
                     drop(read);
-                    let _guard = self
-                        .exchange_lock(&p.id)
+                    let deadline = call
+                        .deadline
+                        .min(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
+                    let lock = self.exchange_lock(&p.id).await;
+                    let _guard = tokio::time::timeout_at(deadline, lock.lock_owned())
                         .await
-                        .try_lock_owned()
                         .map_err(|_| CoreError::Busy)?;
+                    let p = match self
+                        .read()
+                        .await?
+                        .pending_login(None, Some(&key), &self.vault, None)
+                        .await
+                    {
+                        Ok(current) if current.binding == p.binding && current.id == p.id => {
+                            current
+                        }
+                        Err(e) if transient(&e) => return Err(e),
+                        _ => return Ok((false, false)),
+                    };
                     let app = p.secret.app_return;
                     let code = get("code")
                         .filter(|_| get("error").is_none())

@@ -439,7 +439,9 @@ impl Gateway {
                 self.vault
                     .open::<Challenge>(&cipher)
                     .ok()
-                    .map(|c| c.upstream)
+                    // A legacy grant may already own the upstream session.
+                    // Expiring its challenge cannot prove non-delivery.
+                    .map(|c| if c.legacy_grant { None } else { c.upstream })
             }
         });
         if stop.is_cancelled() {

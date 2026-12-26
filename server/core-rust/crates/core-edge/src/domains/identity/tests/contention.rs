@@ -1,6 +1,38 @@
 use super::*;
 
 #[tokio::test]
+async fn nonce_cleanup_keeps_the_clock_rollback_grace_window() {
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        let at = now();
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            &format!(
+                "INSERT INTO control.identity_nonce VALUES
+            (app.current_wid(),'recent',{}),(app.current_wid(),'old',{})",
+                at - 10_000,
+                at - 70_000
+            ),
+        )
+        .await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.maintain_identity(false).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = f.g.write(&call()).await.unwrap();
+        assert_eq!(
+            tx.consume_nonce("recent", now() + TTL).await,
+            Err(CoreError::Busy)
+        );
+        tx.consume_nonce("old", now() + TTL).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn busy_holding_an_exchanged_code_and_then_issuing_never_revokes_or_redeems_twice() {
     isolated(|db| async move {
         let f = fixture(&db).await;

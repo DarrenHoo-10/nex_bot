@@ -487,16 +487,16 @@ impl ProtectionLog {
                     .map_err(|_| CoreError::Busy)?;
                 state.repair = None;
             }
+            // records() already removed duplicates inside this batch.
+            // The journal lock serializes publishers. Drop the index lock
+            // before serializing or synchronizing any bytes.
+            let mut records = records;
+            {
+                let state = index.lock().map_err(|_| CoreError::Busy)?;
+                records.retain(|r| !state.events.contains(&r.event_id));
+            }
             let mut batch = Vec::new();
             for r in &records {
-                if index
-                    .lock()
-                    .map_err(|_| CoreError::Busy)?
-                    .events
-                    .contains(&r.event_id)
-                {
-                    continue;
-                }
                 let bytes = serde_json::to_vec(&r).map_err(|_| CoreError::Internal)?;
                 if bytes.len() > 4096 {
                     return Err(CoreError::Invalid);
