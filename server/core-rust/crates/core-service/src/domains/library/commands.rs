@@ -1,13 +1,33 @@
 //! The dispatcher supplies a verified device session and a receipt. The raw
 //! argument object never supplies authority, an approval or an idempotency key.
 use super::*;
-use core_domain::legacy_digest::canonical;
-use std::collections::BTreeSet;
+use crate::domains::cli_environment::dcp;
+pub(super) use calls::Preview;
+use core_domain::{
+    domains::cli_environment::{Pending, calls, parse_key},
+    legacy_digest::canonical,
+    ports::Call,
+};
+use std::{
+    collections::{BTreeSet, hash_map::Entry},
+    sync::Arc,
+};
 
-pub struct Commands;
+/// Install after library Services, before attaching the D24 router to AppState.
+pub fn register_commands(state: &AppState, router: &mut dcp::Router) -> Result<()> {
+    state.service::<Services>()?;
+    let Entry::Vacant(slot) = router.providers.entry(calls::Family::Kb) else {
+        return Err(CoreError::Conflict);
+    };
+    slot.insert(Arc::new(KbCommands(state.clone())));
+    Ok(())
+}
+
+struct KbCommands(AppState);
+pub(super) struct Commands;
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct CommandReply {
+pub(super) struct CommandReply {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -17,75 +37,139 @@ pub struct CommandReply {
     pub error: Option<String>,
 }
 
-fn read_only(op: &str) -> bool {
-    matches!(op, "list" | "read" | "search" | "toc" | "links")
+impl From<CommandReply> for calls::Reply {
+    fn from(reply: CommandReply) -> Self {
+        Self {
+            text: reply.text,
+            data: (!reply.data.is_null()).then_some(reply.data),
+            error: reply.error,
+            undelivered: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
-pub struct Approval<'a> {
+pub(super) struct Approval<'a> {
     pub id: &'a str,
     pub version: i64,
     pub snapshot: Option<&'a str>,
 }
 
-pub struct Preview {
-    pub id: String,
-    pub version: i64,
-    pub summary: String,
-    pub detail: String,
-    pub snapshot: Option<String>,
+#[derive(Clone, Copy)]
+pub(super) enum Binding<'a> {
+    D24 {
+        request: &'a calls::Request<'a>,
+        live: &'a calls::Live,
+        call: &'a Call,
+    },
+    #[cfg(test)]
+    Fixture {
+        event: Option<&'a str>,
+        prior: Option<&'a str>,
+    },
 }
 
 #[derive(Clone, Copy)]
-pub struct CommandRequest<'a> {
-    pub wire_name: &'a str,
+pub(super) struct CommandRequest<'a> {
+    pub command: calls::Command,
     pub session: &'a str,
     pub args: &'a Value,
-    /// Bound to D24's verified request. Never derived from wire arguments.
-    pub acceptance: &'a dyn CommandAcceptance<PgWrite>,
+    pub binding: Binding<'a>,
     pub receipt: &'a str,
     pub approved: Option<Approval<'a>>,
-    pub public_group: bool,
+    pub scope_error: Option<&'static str>,
 }
 
 struct Key {
     receipt: String,
     request: String,
 }
-impl CommandRequest<'_> {
-    fn command(&self, ctx: &WorkspaceContext) -> Result<&str> {
-        if !self.args.is_object() {
-            return Err(CoreError::Invalid);
-        }
-        if self.public_group {
-            return Err(error(403, "含外部 Bot 的群协作不能访问私人记忆和知识库"));
-        }
-        if !matches!(ctx.principal(), Principal::Device(_))
-            || self.session.trim().is_empty()
-            || self.session.contains('\0')
+impl<'a> CommandRequest<'a> {
+    fn bind(
+        ctx: &WorkspaceContext,
+        live: &'a calls::Live,
+        req: &'a calls::Request<'_>,
+        receipt: &'a str,
+        call: &'a Call,
+    ) -> Result<Self> {
+        call.check()?;
+        let (device, _, _) = parse_key(&req.key)?;
+        if !matches!(ctx.principal(), Principal::Device(id) if id == device)
+            && !matches!(ctx.principal(), Principal::Job(_))
         {
             return Err(CoreError::Forbidden);
         }
-        let raw = self
-            .wire_name
-            .strip_prefix("kb.")
-            .ok_or(CoreError::Invalid)?;
-        let op = match raw {
-            "show" | "get" => "read",
-            "link" => "links",
-            "add" => "create",
-            "rm" => "delete",
-            "list" | "toc" | "read" | "links" | "search" | "create-book" | "create" | "update"
-            | "delete" => raw,
-            _ => return Err(error(400, format!("未知的知识库子命令: {raw}"))),
-        };
+        if req.command.family() != calls::Family::Kb
+            || !req.allowed()
+            || !live.allows(&req.key, live.socket)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(Self {
+            command: req.command,
+            session: &req.key,
+            args: req.args,
+            binding: Binding::D24 {
+                request: req,
+                live,
+                call,
+            },
+            receipt,
+            approved: req.approved().map(|(id, version)| Approval {
+                id,
+                version,
+                snapshot: req.approved_snapshot(),
+            }),
+            scope_error: req.scope_error(live),
+        })
+    }
+
+    fn command(&self) -> Result<&'static str> {
+        if let Some(message) = self.scope_error {
+            return Err(error(403, message));
+        }
+        let op = self.command.wire_name();
         cli::validate(op, self.args)?;
         Ok(op)
     }
+
+    fn device<'b>(&'b self, ctx: &'b WorkspaceContext) -> Result<&'b str> {
+        match ctx.principal() {
+            Principal::Device(device) => Ok(device),
+            Principal::Job(_) => Ok(parse_key(self.session)?.0),
+            _ => Err(CoreError::Forbidden),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.binding {
+            Binding::D24 { call, .. } => call.check(),
+            #[cfg(test)]
+            Binding::Fixture { .. } => Ok(()),
+        }
+    }
+
+    async fn accept(&self, ctx: &WorkspaceContext, tx: &mut PgWrite) -> Result<Option<String>> {
+        match self.binding {
+            Binding::D24 {
+                request,
+                live,
+                call,
+            } => {
+                call.check()?;
+                tx.cli_environment_link(self.device(ctx)?, live.socket)
+                    .await?;
+                tx.cli_accept_command(request, self.receipt).await
+            }
+            #[cfg(test)]
+            Binding::Fixture { event, prior } => {
+                super::tests::accept_fixture(tx, self.receipt, event, prior).await
+            }
+        }
+    }
+
     fn key(&self, ctx: &WorkspaceContext, command: &str) -> Result<Key> {
-        let Principal::Device(device) = ctx.principal() else {
-            return Err(CoreError::Forbidden);
-        };
+        let device = self.device(ctx)?;
         if self.receipt.trim().is_empty() {
             return Err(CoreError::Invalid);
         }
@@ -196,7 +280,7 @@ impl Commands {
         ctx: &WorkspaceContext,
         req: CommandRequest<'_>,
     ) -> Result<Preview> {
-        if req.command(ctx)? != "delete" {
+        if req.command()? != "delete" {
             return Err(CoreError::Invalid);
         }
         let svc = state.service::<Services>()?;
@@ -210,9 +294,9 @@ impl Commands {
         ctx: &WorkspaceContext,
         req: CommandRequest<'_>,
     ) -> Result<CommandReply> {
-        let command = req.command(ctx)?;
+        let command = req.command()?;
         let svc = state.service::<Services>()?;
-        if read_only(command) {
+        if req.command.read_only() {
             return cli::query(state, &svc, ctx, command, req.args).await;
         }
         let key = req.key(ctx, command)?;
@@ -250,20 +334,16 @@ impl Commands {
         fence: Option<&WriteFence>,
         req: CommandRequest<'_>,
     ) -> Result<CommandReply> {
-        let command = req.command(ctx)?;
+        let command = req.command()?;
         let svc = state.service::<Services>()?;
-        if read_only(command) {
+        if req.command.read_only() {
             return cli::query(state, &svc, ctx, command, req.args).await;
         }
         let key = req.key(ctx, command)?;
         let fence = fence.ok_or(CoreError::StaleFence)?;
         let mut tx = state.store()?.write(ctx, fence).await?;
         tx.lock_workflow().await?;
-        if let Some(prior) = req
-            .acceptance
-            .cli_accept_command(&mut tx, req.receipt)
-            .await?
-        {
+        if let Some(prior) = req.accept(ctx, &mut tx).await? {
             // Release the writer, including its workflow lock, before replay.
             drop(tx);
             return self
@@ -278,6 +358,7 @@ impl Commands {
                 .await;
         }
         tx.library_lock().await?;
+        req.check()?;
         let at = now(state)?;
         let record = cli::mutate(
             &mut tx,
@@ -303,6 +384,7 @@ impl Commands {
             at,
         )
         .await?;
+        req.check()?;
         tx.commit().await?;
         if command != "delete" && (req.args["syncEmbed"] == true || req.args["sync"] == true) {
             let data = &record.response.data;
@@ -312,5 +394,56 @@ impl Commands {
             return self.replay(state, ctx, req).await;
         }
         Ok(record.response)
+    }
+}
+
+impl calls::Commands for KbCommands {
+    fn preview<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        live: &'a calls::Live,
+        req: &'a calls::Request<'_>,
+        call: &'a Call,
+    ) -> Pending<'a, Preview> {
+        Box::pin(async move {
+            let bound = CommandRequest::bind(ctx, live, req, "", call)?;
+            Commands.preview(&self.0, ctx, bound).await
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        live: &'a calls::Live,
+        req: &'a calls::Request<'_>,
+        receipt: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, calls::Reply> {
+        Box::pin(async move {
+            let bound = CommandRequest::bind(ctx, live, req, receipt, call)?;
+            let fence = if req.command.read_only() {
+                None
+            } else {
+                Some(ctx.claim(self.0.store()?, call).await?)
+            };
+            Commands
+                .execute(&self.0, ctx, fence.as_ref(), bound)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    fn replay<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        live: &'a calls::Live,
+        req: &'a calls::Request<'_>,
+        receipt: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, calls::Reply> {
+        Box::pin(async move {
+            let bound = CommandRequest::bind(ctx, live, req, receipt, call)?;
+            Commands.replay(&self.0, ctx, bound).await.map(Into::into)
+        })
     }
 }

@@ -386,7 +386,10 @@ async fn candidate_rollback_and_concurrent_retries_use_one_committed_result() {
         let (state, m, ctx, fence) = setup(&db).await;
         let args = json!({"title":"并发测试","slug":"retry"});
         let req = CommandRequest {
-            acceptance: &Dispatch(Some("stable-command")),
+            binding: Binding::Fixture {
+                event: Some("stable-command"),
+                prior: None,
+            },
             ..command("kb.create-book", "first", &args)
         };
         assert_eq!(
@@ -604,21 +607,6 @@ async fn legacy_delete_version_errors_are_public_before_confirmation() {
 
 #[tokio::test]
 async fn prior_replay_releases_writer_and_rolls_back_candidate() {
-    struct Prior;
-    impl CommandAcceptance<PgWrite> for Prior {
-        fn cli_accept_command<'a>(
-            &'a self,
-            tx: &'a mut PgWrite,
-            receipt: &'a str,
-        ) -> Reply<'a, Option<String>> {
-            Box::pin(async move {
-                // A sentinel in this transaction proves that accepting a
-                // prior result exits without committing even incidental writes.
-                Dispatch(None).cli_accept_command(tx, receipt).await?;
-                Ok(Some("initial".into()))
-            })
-        }
-    }
     isolated(|db| async move {
         let store = db.single_store().await;
         let ctx = trusted(db.wid, "CLI", "/kb").await;
@@ -637,7 +625,10 @@ async fn prior_replay_releases_writer_and_rolls_back_candidate() {
         let created = Commands.execute(&state, &ctx, &fence, first).await.unwrap();
         let retry = CommandRequest {
             receipt: "candidate",
-            acceptance: &Prior,
+            binding: Binding::Fixture {
+                event: None,
+                prior: Some("initial"),
+            },
             ..first
         };
         let replayed = Commands.execute(&state, &ctx, &fence, retry).await.unwrap();

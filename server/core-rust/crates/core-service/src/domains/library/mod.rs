@@ -29,7 +29,8 @@ mod cli;
 mod commands;
 mod regroup;
 mod worker;
-pub use commands::{Approval, CommandReply, CommandRequest, Commands, Preview};
+use commands::CommandReply;
+pub use commands::register_commands;
 pub use worker::{JOBS, Workers};
 
 pub struct Services {

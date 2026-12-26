@@ -759,33 +759,48 @@ async fn trusted(wid: Uuid, method: &str, path: &'static str) -> WorkspaceContex
         .await
         .unwrap()
 }
-// D24 is not in this baseline. Use a real transaction-bound delivery receipt
-// in the fixture so a rollback or takeover exercises PostgreSQL semantics.
-struct Dispatch(Option<&'static str>);
-impl CommandAcceptance<PgWrite> for Dispatch {
-    fn cli_accept_command<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        receipt: &'a str,
-    ) -> Reply<'a, Option<String>> {
-        use core_store::events::RequestHash;
-        Box::pin(tx.accept_delivery(
+use super::commands::{Approval, Binding, CommandRequest, Commands, Preview};
+use core_domain::domains::cli_environment::calls;
+
+// Unit tests can force a prior receipt, including a sentinel write which
+// must roll back before replay. The DCP tests always use D24 acceptance.
+pub(super) async fn accept_fixture(
+    tx: &mut PgWrite,
+    receipt: &str,
+    event: Option<&str>,
+    prior: Option<&str>,
+) -> Result<Option<String>> {
+    use core_store::events::RequestHash;
+    let accepted = tx
+        .accept_delivery(
             "d24-fixture",
-            self.0.unwrap_or(receipt),
+            event.unwrap_or(receipt),
             RequestHash::of(b"fixture"),
             receipt,
-        ))
-    }
+        )
+        .await?;
+    Ok(prior.map(str::to_owned).or(accepted))
 }
 
 fn command<'a>(wire_name: &'a str, receipt: &'a str, args: &'a Value) -> CommandRequest<'a> {
+    // Aliases are normalized by the device before the typed D24 boundary.
+    let wire = match wire_name.strip_prefix("kb.").unwrap() {
+        "show" | "get" => "read",
+        "link" => "links",
+        "add" => "create",
+        "rm" => "delete",
+        raw => raw,
+    };
     CommandRequest {
-        wire_name,
-        acceptance: &Dispatch(None),
+        command: calls::Command::parse(calls::Family::Kb, wire).unwrap(),
+        binding: Binding::Fixture {
+            event: None,
+            prior: None,
+        },
         receipt,
         args,
         session: "device:e:s",
-        public_group: false,
+        scope_error: None,
         approved: None,
     }
 }
@@ -864,7 +879,7 @@ async fn organizer_recovery_and_cli_confirmation() {
                 &device,
                 &fence,
                 CommandRequest {
-                    public_group: true,
+                    scope_error: Some("含外部 Bot 的群协作不能访问私人记忆和知识库"),
                     ..read_req
                 },
             )
@@ -1242,3 +1257,6 @@ async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
 
 #[path = "reconciliation_tests.rs"]
 mod reconciliation_tests;
+
+#[path = "dcp_tests.rs"]
+mod dcp_tests;

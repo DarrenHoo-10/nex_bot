@@ -7,15 +7,6 @@ use serde_json::Value;
 use std::{borrow::Cow, future::Future, pin::Pin};
 
 pub type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-/// The D24 adapter binds the native request, including its stable key and
-/// digest. Only D24 can decide which candidate owns the command.
-pub trait CommandAcceptance<T>: Send + Sync {
-    fn cli_accept_command<'a>(
-        &'a self,
-        tx: &'a mut T,
-        receipt: &'a str,
-    ) -> Reply<'a, Option<String>>;
-}
 
 pub struct Vector {
     pub model: String,
