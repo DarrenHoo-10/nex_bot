@@ -81,6 +81,11 @@ struct Socket {
     c: Arc<Connection>,
 }
 impl Socket {
+    fn changed(&self) {
+        if let Ok(sync) = self.app.service::<crate::domains::sync_push::Sync>() {
+            sync.streams.notify_change(self.ctx.wid())
+        }
+    }
     async fn tx(&self) -> Result<PgWrite> {
         self.app.store()?.write(&self.ctx, &self.fence).await
     }
@@ -101,6 +106,7 @@ impl Socket {
             }
         }
         drop(tx);
+        self.changed();
         Ok(())
     }
     async fn cleanup(&self) {
@@ -131,6 +137,7 @@ impl Socket {
             cli.offline(&l.device, l.socket)
         }
         self.g.preview.disconnect(&l.device, l.socket);
+        self.changed();
         if let Ok(mut tx) = self.tx().await
             && tx.device_disconnect(l).await == Ok(true)
             && tx
@@ -228,6 +235,7 @@ impl Socket {
                     cli.synced(&self.c.link.device, round.id)
                 }
                 self.g.online.send_modify(|n| *n = n.wrapping_add(1));
+                self.changed();
             }
         }
         Ok(())
@@ -284,6 +292,7 @@ impl Socket {
         if let Some(port) = &self.g.ports.cli {
             port.online(&link.device, link.socket, cli, round.as_ref().map(|r| r.id))
         }
+        self.changed();
         Ok(())
     }
     fn legacy_reconcile(&self, calls: Vec<Outstanding>) -> Result<()> {
