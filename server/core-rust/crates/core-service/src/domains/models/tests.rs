@@ -513,7 +513,7 @@ async fn revoked_during_listing_commits_only_the_receipt() {
         assert_eq!(post_json(&app,"owner","/api/config",config).await.0,200);
         let reply=post_json(&app,"owner","/api/models/list",json!({"connectionId":"default"})).await;
         assert_eq!(reply.0,403);
-        let names:i64=sqlx::query_scalar("SELECT count(*) FROM app.model_display_names WHERE wid=$1")
+        let names:i64=sqlx::query_scalar("SELECT count(*) FROM app.model_directory_names WHERE wid=$1")
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
         assert_eq!(names,0);
         let state:String=sqlx::query_scalar("SELECT state FROM app.outbox WHERE wid=$1 AND kind LIKE 'models.list:%'")
@@ -572,7 +572,7 @@ async fn refresh_and_usage_do_not_share_a_workspace_slot() {
         let req = Request {
             store,
             ctx: &ctx,
-            fence: &fence,
+            authority: Authority::Granted(&fence),
             models: &models,
         };
         store.revoke();
@@ -602,7 +602,7 @@ async fn uncertain_usage_and_image_have_owner_only_audited_exits_without_redeliv
         let request = Request {
             store,
             ctx: &ctx,
-            fence: &fence,
+            authority: Authority::Granted(&fence),
             models: &models,
         };
         let path = "/api/models/operations";
@@ -789,7 +789,7 @@ async fn late_invalid_counts_once_and_a_too_early_retry_is_busy() {
         let req = Request {
             store,
             ctx: &ctx,
-            fence: &fence,
+            authority: Authority::Granted(&fence),
             models: &models,
         };
         let mut tx = store.write(&ctx, &fence).await.unwrap();
@@ -880,5 +880,59 @@ async fn paid_images_survive_provider_rename_but_cannot_reappear_after_forget() 
             .fetch_all(&db.admin).await.unwrap();
         assert_eq!(outcomes,[("forget".into(),"unknown".into()),("rename".into(),"sent".into())]);
         server.abort();
+    }).await;
+}
+
+#[tokio::test]
+async fn full_and_partial_directories_publish_one_snapshot_and_keep_imported_names() {
+    isolated(|db|async move{
+        let (state,ctx,fence)=fixture(&db).await;
+        let models=Models::new(Arc::new(WorkspaceCipher::from_root(&[42;32],None).unwrap()),Arc::new(Adapters::default()),true);
+        let state=state.with_service(models);
+        let app=crate::http::router(&[ROUTES],state.clone());
+        let store=state.store().unwrap();
+        let endpoint="http://127.0.0.1:5001";
+        let config=json!({"provider":"openai","endpoint":endpoint,"model":"a","apiKey":"SYNTHETIC_KEY_16"});
+        assert_eq!(post_json(&app,"owner","/api/config",config).await.0,200);
+        db.seed(store,&ctx,&fence,"INSERT INTO app.model_display_names VALUES(app.current_wid(),'openai','http://127.0.0.1:5001','old','Old')").await;
+        let listing=Listing{provider:"openai".into(),endpoint:endpoint.into(),key:zeroize::Zeroizing::new(String::new())};
+        let mut directory=Directory{models:vec!["new".into()],names:[("new".into(),"New".into())].into(),has_more:true};
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.save_model_names(&listing,&DirectoryNames::prepare(&directory).unwrap()).await.unwrap();
+        let view=tx.model_book(None).await.unwrap().0[0].public_view();
+        assert_eq!(view["names"],json!({"new":"New","old":"Old"}));
+        tx.commit().await.unwrap();
+        directory.has_more=false;
+        directory.models=(0..10000).map(|n|n.to_string()).collect();
+        directory.names=directory.models.iter().map(|s|(s.clone(),format!("Name{s}"))).collect();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.save_model_names(&listing,&DirectoryNames::prepare(&directory).unwrap()).await.unwrap();
+        tx.commit().await.unwrap();
+        let view=store.read(&ctx).await.unwrap().model_book(None).await.unwrap().0[0].public_view();
+        assert_eq!(view["names"].as_object().unwrap().len(),10000);
+        assert_eq!(view["names"]["9999"],"Name9999");
+        assert!(view["names"].get("old").is_none());
+    }).await;
+}
+
+#[tokio::test]
+async fn read_only_model_requests_do_not_claim_the_writer() {
+    isolated(|db|async move{
+        let (state,ctx,fence)=fixture(&db).await;
+        let links=Arc::new(Adapters::default());
+        let mut models=Models::new(Arc::new(WorkspaceCipher::from_root(&[42;32],None).unwrap()),links.clone(),false);
+        models.disabled=false;
+        let store=state.store().unwrap();
+        let call=call();
+        let req=Request{store,ctx:&ctx,authority:Authority::Deferred(&call,Default::default()),models:&models};
+        let config=json!({"provider":"openai","endpoint":"https://api.example.com","model":"m"});
+        db.seed(store,&ctx,&fence,&format!("INSERT INTO app.model_catalog(wid,updated_at,providers) VALUES(app.current_wid(),{},'{{}}')",now())).await;
+        req.run(Action::Limits,&config).await.unwrap();
+        assert_eq!(req.run(Action::Refresh,&config).await.unwrap()["refresh"],"fresh");
+        assert!(matches!(req.run(Action::Retired,&config).await,Err(CoreError::Legacy{status:410,..})));
+        links.denied.store(true,Ordering::SeqCst);
+        assert!(matches!(req.run(Action::Refresh,&config).await,Err(CoreError::Forbidden)));
+        assert!(matches!(req.authority,Authority::Deferred(_,ref cell) if !cell.initialized()));
+        assert_eq!(links.writes.load(Ordering::Relaxed),0);
     }).await;
 }

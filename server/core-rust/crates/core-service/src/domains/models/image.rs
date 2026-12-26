@@ -55,12 +55,12 @@ impl Models {
         let request = Request {
             store,
             ctx,
-            fence,
+            authority: Authority::Granted(fence),
             models: self,
         };
         let mut tx = store.read(ctx).await?;
         let account = self.links.authorize_read(&mut tx, None).await?;
-        let book = tx.model_book(None).await?;
+        let book = tx.selection_book(None).await?;
         let (c, id, model) = select(&book, args.get("modelId"))?;
         let before = stamp(c);
         let prompt = text(&args["prompt"], 16000)?;
@@ -102,7 +102,7 @@ impl Models {
         if self.links.authorize(&mut tx, Some(&target.bot)).await? != account {
             return Err(CoreError::Conflict);
         }
-        let current = tx.model_book(None).await?;
+        let current = tx.selection_book(None).await?;
         if stamp(select(&current, Some(&json!(id)))?.0) != before {
             return Err(fail("模型连接或生图选择已变化，请重新生成"));
         }

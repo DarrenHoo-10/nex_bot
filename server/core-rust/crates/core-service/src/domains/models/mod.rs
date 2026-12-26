@@ -20,7 +20,7 @@ use core_domain::{
 };
 use core_store::{
     ReadTx, Store, WriteTx,
-    domains::models::{Listing, RECOVERY_PAGE},
+    domains::models::{DirectoryNames, Listing, RECOVERY_PAGE},
     postgres::{Attempt, Outcome, PgRead, PgStore, PgWrite},
 };
 use core_wire::public::LegacyResponse;
@@ -105,14 +105,17 @@ pub const ROUTES: &[Route] = &[
         on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::Options))
     }),
     Route::new("/api/models/list", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::List))
-    }),
+        on(MUTATION, |s, c, f, i| query(s, c, f, i, Action::List))
+    })
+    .authenticate_only(),
     Route::new("/api/models/limits", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::Limits))
-    }),
+        on(MUTATION, |s, c, f, i| query(s, c, f, i, Action::Limits))
+    })
+    .authenticate_only(),
     Route::new("/api/models/limits/refresh", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::Refresh))
-    }),
+        on(MUTATION, |s, c, f, i| query(s, c, f, i, Action::Refresh))
+    })
+    .authenticate_only(),
     Route::new("/api/models/visibility", Timeout::Normal, || {
         on(MUTATION, |s, c, f, i| {
             handle(s, c, f, i, Action::Visibility)
@@ -122,11 +125,13 @@ pub const ROUTES: &[Route] = &[
         on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::Images))
     }),
     Route::new("/api/image-models/save", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::Retired))
-    }),
+        on(MUTATION, |s, c, f, i| query(s, c, f, i, Action::Retired))
+    })
+    .authenticate_only(),
     Route::new("/api/image-models/delete", Timeout::Normal, || {
-        on(MUTATION, |s, c, f, i| handle(s, c, f, i, Action::Retired))
-    }),
+        on(MUTATION, |s, c, f, i| query(s, c, f, i, Action::Retired))
+    })
+    .authenticate_only(),
 ];
 async fn unknown(
     State(state): State<AppState>,
@@ -169,6 +174,35 @@ async fn close_unknown(
     }))
 }
 
+// A fresh catalog or an unsaved endpoint only needs a signed context.
+// Defer claiming the writer until a saved connection must actually change.
+async fn query(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    Required(call): Required<core_domain::ports::Call>,
+    body: LegacyJson<Value>,
+    action: Action,
+) -> std::result::Result<Response, ApiError> {
+    let models = state.service::<Models>()?;
+    let req = Request {
+        store: state.store()?,
+        ctx: &ctx,
+        authority: Authority::Deferred(&call, Default::default()),
+        models: &models,
+    };
+    let result = req.run(action, &body.value).await?;
+    Ok(legacy(LegacyResponse {
+        status: 200,
+        body: result,
+    }))
+}
+enum Authority<'a> {
+    Granted(&'a WriteFence),
+    Deferred(
+        &'a core_domain::ports::Call,
+        tokio::sync::OnceCell<WriteFence>,
+    ),
+}
 async fn handle(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
@@ -181,7 +215,7 @@ async fn handle(
     let req = Request {
         store,
         ctx: &ctx,
-        fence: &fence,
+        authority: Authority::Granted(&fence),
         models: &service,
     };
     let result = req.run(action, &body.value).await?;
@@ -193,7 +227,7 @@ async fn handle(
 struct Request<'a> {
     store: &'a PgStore,
     ctx: &'a WorkspaceContext,
-    fence: &'a WriteFence,
+    authority: Authority<'a>,
     models: &'a Models,
 }
 impl Request<'_> {
@@ -205,8 +239,18 @@ impl Request<'_> {
             value=work=>Ok(value)
         }
     }
+    async fn fence(&self) -> Result<&WriteFence> {
+        match &self.authority {
+            Authority::Granted(fence) => Ok(*fence),
+            Authority::Deferred(call, grant) => {
+                grant
+                    .get_or_try_init(|| self.ctx.claim(self.store, call))
+                    .await
+            }
+        }
+    }
     async fn write(&self) -> Result<PgWrite> {
-        self.store.write(self.ctx, self.fence).await
+        self.store.write(self.ctx, self.fence().await?).await
     }
     async fn authorized_read(&self, bot: Option<&str>, action: Action) -> Result<PgRead> {
         if self.ctx.session().is_none() || !matches!(self.ctx.principal(), Principal::User(_)) {
@@ -257,7 +301,7 @@ impl Request<'_> {
                     let mut read = self.store.read(self.ctx).await?;
                     let account = m.links.authorize_read(&mut read, bot).await?;
                     action.check(account.owner)?;
-                    let book = read.model_book(None).await?;
+                    let book = read.selection_book(None).await?;
                     let listing = Listing::new(&book, &m.cipher, v, &account.network)?;
                     if !book.0.iter().any(|c| {
                         c.provider_id == listing.provider && c.endpoint == listing.endpoint
@@ -272,16 +316,21 @@ impl Request<'_> {
                 }
                 let mut tx = self.write().await?;
                 let account = m.authorize(&mut tx, bot, action).await?;
-                let listing =
-                    Listing::new(&tx.model_book(None).await?, &m.cipher, v, &account.network)?;
+                let listing = Listing::new(
+                    &tx.selection_book(None).await?,
+                    &m.cipher,
+                    v,
+                    &account.network,
+                )?;
                 let attempt = self
                     .begin(tx, "models.list", &self.ctx.request_id().to_string(), 40)
                     .await?;
                 let res = self
                     .active(provider::list(&listing, &account.network))
                     .await?;
+                let names = res.as_ref().ok().map(DirectoryNames::prepare).transpose()?;
                 let mut tx = self.write().await?;
-                if res.is_ok() {
+                if names.is_some() {
                     tx.lock_workflow().await?;
                 }
                 tx.finish(
@@ -293,7 +342,7 @@ impl Request<'_> {
                     },
                 )
                 .await?;
-                if let Ok(items) = &res {
+                if let Some(items) = &names {
                     // The remote request completed even if the session or bot
                     // disappeared. Commit its receipt without changing names.
                     if let Err(error) = m.authorize(&mut tx, bot, action).await {
@@ -370,7 +419,7 @@ impl Request<'_> {
         tx.sending_for(&attempt, Duration::from_secs(seconds))
             .await?;
         tx.commit().await?;
-        if let Err(error) = self.store.validate(self.ctx, self.fence).await {
+        if let Err(error) = self.store.validate(self.ctx, self.fence().await?).await {
             if error != CoreError::StaleFence {
                 let mut undo = self.write().await?;
                 undo.finish(&attempt, Outcome::RetryNotExecuted).await?;

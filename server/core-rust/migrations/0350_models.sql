@@ -48,6 +48,17 @@ CREATE TABLE app.model_display_names (
 );
 SELECT control.protect('app.model_display_names'), control.guard('app.model_display_names');
 
+-- Imported names remain the fallback until the first live listing. Publish
+-- each provider's directory atomically without 10k guarded row writes.
+CREATE TABLE app.model_directory_names (
+  wid uuid NOT NULL REFERENCES control.workspace,
+  provider text NOT NULL,
+  endpoint text NOT NULL,
+  names jsonb NOT NULL CHECK(jsonb_typeof(names)='object'),
+  PRIMARY KEY(wid,provider,endpoint)
+);
+SELECT control.protect('app.model_directory_names'),control.guard('app.model_directory_names');
+
 CREATE TABLE app.model_limit_overrides (
   wid uuid NOT NULL REFERENCES control.workspace,
   provider text NOT NULL,
