@@ -10,6 +10,16 @@ ALTER TABLE app.identity_callbacks
 DROP INDEX control.identity_ready;
 CREATE INDEX identity_ready ON control.identity_effect(wid,queue_no)
   WHERE state='ready' AND NOT paused;
+-- Both legacy references are tuples whose first element is the destination.
+-- Historical invalid payloads stay individually rejectable by the decoder.
+ALTER TABLE control.identity_effect ADD COLUMN legacy_target uuid GENERATED ALWAYS AS (
+  CASE WHEN kind IN ('legacy_logout','legacy_hold') AND ref IS JSON ARRAY THEN
+    CASE WHEN (ref::jsonb->>0) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+         THEN (ref::jsonb->>0)::uuid END
+  END
+) STORED;
+CREATE INDEX legacy_delivery_head ON control.identity_effect(wid,legacy_target,queue_no)
+  WHERE legacy_target IS NOT NULL AND state IN ('ready','sending','unknown');
 DROP INDEX app.identity_pending;
 CREATE INDEX identity_pending ON app.identity_callbacks(wid,queue_no)
   WHERE pending AND failures<10;
