@@ -15,6 +15,7 @@ use core_domain::{
     legacy_digest::{canonical, hash},
 };
 mod delivery;
+mod inventory;
 pub use delivery::*;
 const APP: &str = "SELECT (to_jsonb(a)-'wid')||jsonb_build_object('version',c.version,'enabled',c.enabled=1,'bot_status',b.status,'bot_name',b.name) FROM app.personal_wecom_apps a JOIN app.personal_connectors c ON c.wid=a.wid AND c.id=a.connector_id JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id WHERE a.wid=$1 AND c.kind='wecom' AND c.owner_user_id='local-owner' AND c.workspace_id='personal' AND b.owner_user_id=c.owner_user_id AND b.workspace_id=c.workspace_id AND b.status<>'deleted'";
 impl<M: Send> PgTx<M> {
@@ -71,8 +72,19 @@ impl PgWrite {
         account: &str,
         id: &str,
     ) -> Result<()> {
+        self.require_wecom_account(target).await?;
         let at = now();
         match op{
+            "held" | "dial" => {
+                // Do not begin a ten-second connection attempt on an expiring
+                // provisional lease. Verified owners must already be seeded.
+                if one!(self, "SELECT to_jsonb(connector_id) FROM control.wecom_registry
+                    WHERE wid=$1 AND wecom_bot_id=$2 AND target_wid=$3 AND connector_id=$4
+                      AND (expires_at IS NULL OR ($5 AND expires_at>$6))",
+                    account,target,id,op=="dial",at+10000).is_none(){
+                    return Err(invalid(DUPLICATE))
+                }
+            }
             "claim"=>{
                 if run!(self,"INSERT INTO control.wecom_registry AS r(wid,wecom_bot_id,target_wid,connector_id,expires_at) VALUES($1,$2,$3,$4,$5)
                 ON CONFLICT(wid,wecom_bot_id) DO UPDATE SET target_wid=excluded.target_wid,connector_id=excluded.connector_id,

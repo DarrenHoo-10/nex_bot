@@ -4,11 +4,18 @@ use axum::{extract::State, response::Response, routing::post};
 use core_domain::{
     CoreError,
     access::{Principal, WorkspaceContext, WriteFence},
-    domains::wecom::text,
+    domains::wecom::{Inventory, text},
 };
 use core_store::{Store, WriteTx};
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
+/// Supplied by the trusted cutover coordinator, never by an HTTP caller.
+/// expected comes from the directory, independently of the snapshot files.
+pub struct Cutover {
+    pub expected: std::collections::BTreeSet<uuid::Uuid>,
+    pub inventory: Inventory,
+}
+
 pub const ROUTES: &[Route] = &[];
 pub const INTERNAL_ROUTES: &[Route] = &[Route::new(
     "/internal/wecom/registry",
@@ -50,6 +57,21 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     stop: jobs::Stop::Cancel,
     run: |run| {
         Box::pin(async move {
+            let store = run.state.store()?;
+            if matches!(run.phase, jobs::Phase::Recover)
+                && !store
+                    .read(&run.context)
+                    .await?
+                    .wecom_inventory_ready(run.fence.cut_id(), run.fence.cut_epoch())
+                    .await?
+            {
+                let bootstrap = run.state.service::<Cutover>()?;
+                store
+                    .write(&run.context, &run.fence)
+                    .await?
+                    .install_wecom_inventory(&bootstrap.expected, &bootstrap.inventory)
+                    .await?;
+            }
             loop {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 let more = tx.wecom_expire().await?;

@@ -22,7 +22,7 @@ pub enum Outcome {
     Unknown,
 }
 const ORIGIN: &str = "SELECT to_jsonb(o)-'wid' FROM app.personal_wecom_task_origins o WHERE o.wid=$1 AND o.task_id=$2";
-const APPROVAL: &str = "SELECT jsonb_build_object('id',a.id,'status',a.status,'expires',a.expires_at,'argument_hash',a.argument_hash,'task_id',t.task_id,'tool_name',t.tool_name,'arguments_json',t.arguments_json,'policy',t.authorization_snapshot_json::jsonb) FROM app.approvals a JOIN app.tool_calls t ON t.wid=a.wid AND t.id=a.tool_call_id WHERE a.wid=$1 AND a.id=$2";
+const APPROVAL: &str = "SELECT jsonb_build_object('id',a.id,'status',a.status,'expires',a.expires_at,'argument_hash',a.argument_hash,'task_id',t.task_id,'tool_name',t.tool_name,'arguments_json',t.arguments_json,'policy',t.authorization_snapshot_json) FROM app.approvals a JOIN app.tool_calls t ON t.wid=a.wid AND t.id=a.tool_call_id WHERE a.wid=$1 AND a.id=$2";
 impl<M: Send> PgTx<M> {
     pub async fn wecom_origin(&mut self, task: &str) -> Result<Option<Value>> {
         let mut pending = std::collections::VecDeque::from([task.to_string()]);
@@ -79,16 +79,13 @@ impl<M: Send> PgTx<M> {
     }
     pub async fn wecom_approval(&mut self, id: &str, key: &VaultKey) -> Result<(Value, Value)> {
         let row = one!(self, APPROVAL, id).ok_or(CoreError::NotFound)?;
-        let p = &row["policy"];
         let tool = s(&row["tool_name"]);
         let args = s(&row["arguments_json"]);
-        let local = tool.starts_with("plan.")
-            || tool.starts_with("secret.")
-            || p["secretOriginMismatch"] == true
-            || p["rememberDisabled"] == true
-            || args.contains("{{secret:");
-        let raw = format!("{tool} {args}");
-        let payload = approval(&row, self.vault_redact(key, &raw).await? != raw, local);
+        let masks = self.vault_masks(key).await?;
+        let payload = approval(
+            &row,
+            masks.redact(tool) != tool || masks.redact(args) != args,
+        );
         Ok((row, payload))
     }
     pub async fn wecom_answers(&mut self, id: &str, after: (i64, i64)) -> Result<Vec<Value>> {

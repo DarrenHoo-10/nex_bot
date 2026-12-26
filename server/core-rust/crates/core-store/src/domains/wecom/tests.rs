@@ -17,6 +17,36 @@ async fn global_registration() {
                 .fetch_one(&db.admin)
                 .await
                 .unwrap();
+        assert!(
+            !store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_inventory_ready(db.cut, 1)
+                .await
+                .unwrap()
+        );
+        let manifest = Inventory {
+            cut_id: db.cut,
+            cut_epoch: 1,
+            accounts: [(db.wid, vec![]), (other, vec![])].into(),
+        };
+        store
+            .write(&ctx, &fence)
+            .await
+            .unwrap()
+            .install_wecom_inventory(&[db.wid, other].into(), &manifest)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_inventory_ready(db.cut, 1)
+                .await
+                .unwrap()
+        );
         let register = |target, action| {
             let store = &store;
             let ctx = &ctx;
@@ -195,6 +225,40 @@ async fn generation_dedupe_recovery() {
             "DELETE FROM app.personal_wecom_apps WHERE connector_id='c'",
         )
         .await;
+        let releases = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .wecom_releases(now())
+            .await
+            .unwrap();
+        assert_eq!(releases, [("c".to_string(), "w".to_string())]);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.wecom_release_result("c", "other", true).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_releases(now())
+                .await
+                .unwrap(),
+            releases
+        );
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.wecom_release_result("c", "w", true).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_releases(now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let tomb = store
             .read(&ctx)
             .await
@@ -233,6 +297,132 @@ async fn registration_expiry_resumes_without_releasing_verified_bots() {
                 .await
                 .unwrap();
         assert_eq!(bots, ["verified"]);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn cutover_is_atomic_and_cannot_steal_another_accounts_connection() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.edge_store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let other: Uuid = sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        let expected = [db.wid, other].into();
+        let reg = |target, op, bot: &'static str, id: &'static str| {
+            let (store, ctx, fence) = (&store, &ctx, &fence);
+            async move {
+                let mut tx = store.write(ctx, fence).await?;
+                tx.wecom_registry(target, op, bot, id).await?;
+                tx.commit().await?;
+                Ok::<_, CoreError>(())
+            }
+        };
+        let item = |bot: &str, id: &str, created_at, verified| Registration {
+            bot: bot.into(),
+            connector: id.into(),
+            created_at,
+            verified,
+        };
+        let mut snapshot = Inventory {
+            cut_id: db.cut,
+            cut_epoch: 1,
+            accounts: [(db.wid, vec![])].into(),
+        };
+        assert!(reg(db.wid, "claim", "occupied", "primary").await.is_err());
+        assert!(
+            store
+                .write(&ctx, &fence)
+                .await
+                .unwrap()
+                .install_wecom_inventory(&expected, &snapshot)
+                .await
+                .is_err()
+        );
+
+        let created = now() - 5000;
+        snapshot.accounts.insert(
+            other,
+            vec![
+                item("occupied", "old", 1, true),
+                item("expired", "expired", 1, false),
+                item("recent", "temp", created, false),
+            ],
+        );
+        snapshot
+            .accounts
+            .insert(db.wid, vec![item("occupied", "primary", created, false)]);
+        assert!(
+            store
+                .write(&ctx, &fence)
+                .await
+                .unwrap()
+                .install_wecom_inventory(&expected, &snapshot)
+                .await
+                .is_err()
+        );
+        assert!(reg(other, "claim", "occupied", "old").await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM control.wecom_registry")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            0
+        );
+        snapshot.accounts.insert(db.wid, vec![]);
+        snapshot.cut_epoch = 2;
+        assert!(
+            store
+                .write(&ctx, &fence)
+                .await
+                .unwrap()
+                .install_wecom_inventory(&expected, &snapshot)
+                .await
+                .is_err()
+        );
+        snapshot.cut_epoch = 1;
+        let setup = || async {
+            store
+                .write(&ctx, &fence)
+                .await
+                .unwrap()
+                .install_wecom_inventory(&expected, &snapshot)
+                .await
+        };
+        let (first, second) = tokio::join!(setup(), setup());
+        first.unwrap();
+        second.unwrap();
+
+        assert!(reg(Uuid::new_v4(), "claim", "fresh", "bad").await.is_err());
+        reg(other, "held", "occupied", "old").await.unwrap();
+        reg(other, "dial", "recent", "temp").await.unwrap();
+        assert!(reg(other, "held", "recent", "temp").await.is_err());
+        assert!(reg(db.wid, "claim", "recent", "new").await.is_err());
+        let expiry = sqlx::query_scalar::<_, i64>(
+            "SELECT expires_at FROM control.wecom_registry WHERE wecom_bot_id='recent'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(expiry, created + WINDOW);
+        reg(db.wid, "claim", "expired", "new").await.unwrap();
+        for op in ["claim", "held", "dial", "verify"] {
+            assert!(reg(db.wid, op, "occupied", "primary").await.is_err());
+        }
+        reg(db.wid, "release", "occupied", "primary").await.unwrap();
+        reg(other, "held", "occupied", "old").await.unwrap();
+        reg(other, "release", "occupied", "old").await.unwrap();
+        setup().await.unwrap();
+        assert!(reg(other, "held", "occupied", "old").await.is_err());
+        reg(db.wid, "claim", "occupied", "primary").await.unwrap();
+        reg(db.wid, "verify", "occupied", "primary").await.unwrap();
+        reg(other, "release", "occupied", "old").await.unwrap();
+        assert!(reg(other, "verify", "occupied", "old").await.is_err());
+        reg(db.wid, "held", "occupied", "primary").await.unwrap();
     }
     isolated(scenario).await
 }

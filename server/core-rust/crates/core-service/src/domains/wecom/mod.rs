@@ -136,11 +136,8 @@ async fn change(
     };
     tx.commit().await?;
     api.changed.notify_one();
-    if op == "delete" {
-        api.registry
-            .update(ctx.wid(), "release", account, &id)
-            .await?
-    }
+    // Deletion enqueues a durable release. Only the supervisor knows
+    // when the socket and all of its in-flight work have been dropped.
     Ok(ok(value))
 }
 pub const JOBS: &[jobs::Job] = &[jobs::Job {
@@ -199,10 +196,13 @@ impl Channel {
                     .update(self.run.context.wid(), op, &self.r.account, &self.r.id)
             };
             let session = async {
-                reg("claim").await?;
                 if row["verified_at"].is_number() {
-                    reg("verify").await?
+                    reg("held").await?;
+                } else {
+                    reg("claim").await?;
+                    reg("dial").await?;
                 }
+                self.row().await?;
                 let secret = self.api.key.decrypt(s(&row["bot_secret"]))?;
                 let socket = transport::connect(ENDPOINT, &self.r.account, &secret).await?;
                 reg("verify").await?;
@@ -269,10 +269,7 @@ async fn supervise(run: jobs::Run) -> Result<Option<Instant>> {
                 // A disabled but verified BotID remains occupied after cutover.
                 if recover && row["verified_at"].is_number() {
                     api.registry
-                        .update(run.context.wid(), "claim", &r.account, &r.id)
-                        .await?;
-                    api.registry
-                        .update(run.context.wid(), "verify", &r.account, &r.id)
+                        .update(run.context.wid(), "held", &r.account, &r.id)
                         .await?;
                 }
                 if row["enabled"] != true {
@@ -303,18 +300,58 @@ async fn supervise(run: jobs::Run) -> Result<Option<Instant>> {
                 break;
             }
         }
+        let mut stopping = std::collections::HashSet::new();
+        active.retain(|id, (old, handle)| {
+            if handle.is_finished() {
+                return false;
+            }
+            if desired.get(id) == Some(old) {
+                return true;
+            }
+            stopping.insert(handle.id());
+            handle.abort();
+            false
+        });
+        // Aborting a task only schedules cancellation. Join it before another
+        // account can acquire its BotID or a replacement receiver can dial.
+        while !stopping.is_empty() {
+            let result = workers
+                .join_next_with_id()
+                .await
+                .ok_or(CoreError::Internal)?;
+            let id = match result {
+                Ok((id, _)) => id,
+                Err(e) => e.id(),
+            };
+            stopping.remove(&id);
+        }
+        while workers.try_join_next().is_some() {}
+        let through = now();
+        loop {
+            let batch = db.read(&run.context).await?.wecom_releases(through).await?;
+            for (id, bot) in &batch {
+                // A delete can commit between reading the desired page and
+                // reading releases. Retire that worker on the next iteration.
+                let acknowledged = !desired.contains_key(id)
+                    && matches!(
+                        timeout(
+                            Duration::from_secs(5),
+                            api.registry.update(run.context.wid(), "release", bot, id)
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    );
+                let mut tx = db.write(&run.context, &run.fence).await?;
+                tx.wecom_release_result(id, bot, acknowledged).await?;
+                tx.commit().await?;
+            }
+            if batch.len() < 32 {
+                break;
+            }
+        }
         if recover {
             return Ok(None);
         }
-        active.retain(|id, (old, handle)| {
-            if desired.get(id) == Some(old) && !handle.is_finished() {
-                true
-            } else {
-                handle.abort();
-                false
-            }
-        });
-        while workers.try_join_next().is_some() {}
         for (id, r) in desired {
             active.entry(id).or_insert_with(|| {
                 let c = Channel {

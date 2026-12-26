@@ -133,6 +133,26 @@ pub const TABLES: &[Mapping] = &[
     },
 ];
 
+/// Read only registration metadata from a frozen legacy database. Include
+/// disabled rows and accounts with no apps. Do not expose bot or owner secrets.
+pub fn registrations(
+    source: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<core_domain::domains::wecom::Registration>> {
+    let mut read = source.prepare(
+        "SELECT wecom_bot_id,connector_id,created_at,verified_at IS NOT NULL
+         FROM personal_wecom_apps ORDER BY wecom_bot_id",
+    )?;
+    read.query_map([], |r| {
+        Ok(core_domain::domains::wecom::Registration {
+            bot: r.get(0)?,
+            connector: r.get(1)?,
+            created_at: r.get(2)?,
+            verified: r.get(3)?,
+        })
+    })?
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +176,9 @@ INSERT INTO personal_wecom_messages VALUES('m','w','u','single',NULL,'u','t',3,2
 INSERT INTO personal_wecom_task_origins VALUES('t','c','b',2,'u','single','u');
 INSERT INTO personal_wecom_outbound VALUES('s','w','u',NULL,NULL,0,2,'sending',NULL);"#;
                 source.execute_batch(&ddl.replace("@cipher",&encrypted)).unwrap();
+                let rows = registrations(&source).unwrap();
+                assert_eq!(rows.len(),1);
+                assert_eq!((&*rows[0].bot,&*rows[0].connector,rows[0].created_at,rows[0].verified),("w","c",1,false));
             }
             db.phase("IMPORTING").await;
             let secrets=Secrets::from_root(&[7;32],None).unwrap();

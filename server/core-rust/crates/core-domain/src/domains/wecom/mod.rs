@@ -1,9 +1,12 @@
 //! D20 channel policy shared by the edge registry and workspace receiver.
 pub use crate::domains::identity::text;
 use crate::{CoreError, Result, legacy_digest::hash};
-use regex::Regex;
+mod card;
+mod inventory;
+pub use card::approval;
+pub use inventory::{Inventory, Registration};
 use serde_json::{Value, json};
-use std::{sync::LazyLock, time::Duration};
+use std::time::Duration;
 use uuid::Uuid;
 pub const ENDPOINT: &str = "wss://openws.work.weixin.qq.com";
 pub const DUPLICATE: &str = "此 BotID 已添加";
@@ -174,24 +177,6 @@ impl Incoming {
         format!("wecom:{}", hash(&json!([r.id, self.id]).to_string()))
     }
 }
-pub fn approval(row: &Value, redacted: bool, app_only: bool) -> Value {
-    static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[\p{Cc}\p{Cf}]|password|secret|token|api[_-]?key|private[_-]?key|authorization|credential|密码|密钥|bearer |sk-|gh[pousr]_"#).expect("sensitive")
-    });
-    let tool = s(&row["tool_name"]);
-    let args = s(&row["arguments_json"]);
-    if app_only
-        || redacted
-        || SENSITIVE.is_match(tool)
-        || SENSITIVE.is_match(args)
-        || tool.encode_utf16().count() > 30
-        || args.encode_utf16().count() > 112
-    {
-        return json!({"markdown":"请在 NexBot 中审批此操作"});
-    }
-    let digest = s(&row["argument_hash"]);
-    json!({"card":{"card_type":"button_interaction","task_id":row["id"],"main_title":{"title":"请求审批","desc":tool},"sub_title_text":args,"button_list":[{"text":"同意","style":1,"key":format!("allow:{digest}")},{"text":"拒绝","style":2,"key":format!("deny:{digest}")}]}})
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,15 +192,10 @@ mod tests {
         assert_eq!(msg.content, "hello");
         assert_eq!(msg.files.len(), 1);
         assert!(Incoming::parse(&v, "other", "").is_err());
-        assert!(
-            approval(&json!({"arguments_json":"{\"token\":1}"}), false, false)["card"].is_null()
-        );
+        assert!(approval(&json!({"arguments_json":"{\"token\":1}"}), false)["card"].is_null());
         assert_eq!(
-            approval(
-                &json!({"argument_hash":"h","arguments_json":"{}"}),
-                false,
-                false
-            )["card"]["button_list"][0]["key"],
+            approval(&json!({"argument_hash":"h","arguments_json":"{}"}), false)["card"]["button_list"]
+                [0]["key"],
             "allow:h"
         );
         assert_eq!(
