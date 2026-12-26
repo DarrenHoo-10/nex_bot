@@ -16,12 +16,19 @@ axum.workspace = true
 futures-util.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+
 uuid = { workspace = true, features = ["v4"] }
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
+md-5 = "0.10"
+httpdate = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg","png","webp"] }
+cap-std = "3"
+time = { workspace = true, features = ["formatting","macros"] }
+tokio-util = { workspace = true, features = ["io"] }
+regex.workspace = true
 ring.workspace = true
 zeroize.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","http2"] }
