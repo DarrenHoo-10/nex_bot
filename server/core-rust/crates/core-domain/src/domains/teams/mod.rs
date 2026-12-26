@@ -4,9 +4,10 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 pub const ENGINES: [&str; 4] = ["claude", "codex", "agy", "pi"];
 pub const TOPIC: &str = "cli.team";
+pub const DEFAULT_MAIL_PER_HOUR: i64 = 1_000;
 pub fn settings() -> Value {
     json!({"dispatchMode":"prompt","maxWorkers":5,"allowNexInAsk":true,"networkProxy":"system","enabledEngines":ENGINES,"installedEngines":ENGINES,
- "defaultPermissions":{"claude":"default","codex":"default","agy":"default","pi":"full"},"script":"","limits":{"mailPerHour":60,"idlePauseHours":24,"circuitBreakerFailures":3}})
+ "defaultPermissions":{"claude":"default","codex":"default","agy":"default","pi":"full"},"script":"","limits":{"mailPerHour":DEFAULT_MAIL_PER_HOUR,"idlePauseHours":24,"circuitBreakerFailures":3}})
 }
 pub fn clean_name(raw: &str) -> String {
     static INTERNAL: LazyLock<Regex> = LazyLock::new(|| {

@@ -195,3 +195,76 @@ async fn dispatch_replay_and_late_receipt() {
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn shared_hourly_allowance_uses_run_snapshot_and_inclusive_cutoff() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[3; 32]).unwrap();
+        let facts = Snapshot::default();
+        let frame: TeamCall = serde_json::from_value(json!({
+            "type":"cli.team.call","ref":"pi:lead","callId":"c","command":"send","args":{}
+        }))
+        .unwrap();
+        // Keep a stale settings cache distinct from the immutable per-run caps.
+        sqlx::query(
+            "INSERT INTO app.cli_team_settings(wid,id,settings_json,updated_at)
+                     VALUES(app.current_wid(),1,$1,0)",
+        )
+        .bind(json!({"limits":{"mailPerHour":60},"maxWorkers":8}).to_string())
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        let cfg = tx.team_settings().await.unwrap();
+        assert_eq!(cfg["limits"]["mailPerHour"], 1000);
+        assert_eq!(cfg["maxWorkers"], 8);
+        sqlx::query("INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                     VALUES(app.current_wid(),'r','dev:pi:lead','dev','test','/src',$1,'active',0,0),
+                           (app.current_wid(),'other','dev:pi:other','dev','test','/src','{}','active',0,0)")
+            .bind(cfg["limits"].to_string())
+            .execute(tx.connection()).await.unwrap();
+        let mut c = Command {
+            call: &frame,
+            key: "dev:pi:lead".into(),
+            device: "dev".into(),
+            request: "r1".into(),
+            retry: None,
+            worker: V::Null,
+            run: tx.team_run("dev:pi:lead").await.unwrap(),
+            now: 7_200_000,
+            cipher: &cipher,
+            facts: &facts,
+        };
+        sqlx::query("INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,status,created_at)
+           SELECT app.current_wid(),'m'||n,CASE WHEN n=1000 THEN 'other' ELSE 'r' END,n,
+                  CASE WHEN n=1 THEN 'lead' ELSE 'worker:w' END,
+                  CASE WHEN n=1 THEN 'worker:w' ELSE 'lead' END,
+                  CASE WHEN n=1 THEN 'task' ELSE 'message' END,'subject',$1,'read',
+                  CASE WHEN n=1 THEN 3600000 ELSE 7200000 END
+           FROM generate_series(1,1000) n")
+            .bind(cipher.encrypt("synthetic").unwrap()).execute(tx.connection()).await.unwrap();
+        assert!(tx.team_mail_budget(&c, false).await.unwrap().is_none());
+        tx.team_mail(&cipher,"r",json!({"sender":"lead","recipient":"lead","type":"message","subject":"1000","body":"last"}),c.now).await.unwrap();
+        let error = tx.team_mail_budget(&c, false).await.unwrap().unwrap();
+        assert_eq!(error["error"], "已达到每小时协作消息上限（1000 条）");
+        c.now += 1;
+        assert!(tx.team_mail_budget(&c, false).await.unwrap().is_none());
+        c.run["limits_json"] = json!({"mailPerHour":75}).to_string().into();
+        let error = tx.team_mail_budget(&c, false).await.unwrap().unwrap();
+        assert_eq!(error["error"], "已达到每小时协作消息上限（75 条）");
+        c.run["limits_json"] = "{}".into();
+        assert!(tx.team_mail_budget(&c, false).await.unwrap().is_none());
+    }
+    isolated(scenario).await
+}

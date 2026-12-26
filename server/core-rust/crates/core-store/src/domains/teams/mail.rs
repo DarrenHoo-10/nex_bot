@@ -12,16 +12,20 @@ impl PgWrite {
         c: &Command<'_>,
         lead: bool,
     ) -> Result<Option<V>> {
+        // Migration 143 ran on SQLite. Never rewrite an explicit imported limit.
         let cap = parse(&c.run, "limits_json")["mailPerHour"]
             .as_i64()
-            .unwrap_or(60);
-        let used = one!(
-            self,
-            "SELECT to_jsonb(count(*)) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND created_at>=$2",
-            c.run_id(),
-            c.now - 3600000
-        );
-        if used.as_i64().unwrap_or_default() >= cap {
+            .unwrap_or(DEFAULT_MAIL_PER_HOUR);
+        let used: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_team_mail
+             WHERE wid=app.current_wid() AND run_id=$1 AND created_at >= $2",
+        )
+        .bind(c.run_id())
+        .bind(c.now - 3_600_000)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if used >= cap {
             let reason = format!("已达到每小时协作消息上限（{cap} 条）");
             exec!(
                 self,

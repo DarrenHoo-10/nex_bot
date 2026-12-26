@@ -130,13 +130,15 @@ impl<M> PgTx<M> {
         ))
     }
     async fn team_settings(&mut self) -> Result<V> {
-        let saved = one!(
+        let mut saved = one!(
             self,
             "SELECT settings_json::jsonb FROM app.cli_team_settings WHERE wid=app.current_wid() AND id=1"
         );
         let mut v = settings();
-        if let (Some(dst), Some(src)) = (v.as_object_mut(), saved.as_object()) {
-            dst.extend(src.clone())
+        if let (Some(dst), Some(src)) = (v.as_object_mut(), saved.as_object_mut()) {
+            // New runs take the current defaults. Existing runs own their snapshots.
+            src.remove("limits");
+            dst.append(src);
         }
         Ok(v)
     }

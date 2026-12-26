@@ -32,7 +32,9 @@ CREATE TABLE bot_cli_dispatches(id TEXT PRIMARY KEY,bot_id,session_key,conversat
  shots_dir,shots_off,shots_tasks_json,shots_json,question_id,options_json,answered_id,answer_text,answer_at,
  answer_ref,relay_json,result_at);
 INSERT INTO cli_team_runs(rowid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
- VALUES(41,'r','dev:pi:lead','dev','synthetic','/src','{"maxWorkers":20}','paused',1,2);
+ VALUES(41,'r','dev:pi:lead','dev','synthetic','/src','{"maxWorkers":20,"mailPerHour":1000}','paused',1,2),
+       (42,'custom','dev:pi:custom','dev','custom','/src','{"mailPerHour":75}','active',1,2),
+       (43,'old','dev:pi:old','dev','history','/src','{"mailPerHour":60}','finished',1,2);
 INSERT INTO cli_team_workers(id,run_id,name,engine,device_id,session_key,cwd,title,permissions,status,created_at,updated_at)
  VALUES('w','r','pi-1','pi','dev','dev:pi:w','/src','worker','full','active',1,2);
 INSERT INTO cli_team_dispatches(id,task_id,worker_id,start_op_id,failures,status,created_at,updated_at)
@@ -66,9 +68,18 @@ async fn frozen_team_import_preserves_encrypted_content_and_start_identity() {
         }];
         for _ in 0..2 {
             let report = plan.run(&db.import, &files, |_| true).await.unwrap();
-            assert_eq!(report.checked, 6);
+            assert_eq!(report.checked, 8);
         }
         std::fs::remove_file(&path).unwrap();
+        let limits: Vec<i64> = sqlx::query_scalar(
+            "SELECT (limits_json::jsonb->>'mailPerHour')::bigint FROM app.cli_team_runs
+             WHERE wid=$1 ORDER BY legacy_seq",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(limits, [1000, 75, 60]);
         let (seq, status, op, body): (i64, String, String, String) = sqlx::query_as(
             "SELECT r.legacy_seq,r.status,d.start_op_id,m.body FROM app.cli_team_runs r
  JOIN app.cli_team_mail m ON (r.wid,r.id)=(m.wid,m.run_id)
