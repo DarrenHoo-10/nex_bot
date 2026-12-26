@@ -1,4 +1,9 @@
 use crate::import::{Column, Disposition, Error, Kind, Mapping, Value};
+mod snapshot;
+pub use snapshot::{MemoryPreparation, prepare_memory_snapshot};
+
+/// Use only with a snapshot prepared by prepare_memory_snapshot. The generic
+/// mapping filter can inspect one row, never its owner, journal or evidence.
 pub const TABLES: &[Mapping] = &[
     Mapping::copy(
         "memory_documents",
@@ -718,7 +723,7 @@ mod tests {
         isolated(|db|async move{
     let path=std::env::temp_dir().join(format!("test_memory_{}.sqlite",uuid::Uuid::new_v4()));
     {
-      let c=rusqlite::Connection::open(&path).unwrap();
+      let c=rusqlite::Connection::open_in_memory().unwrap();
       c.execute_batch(include_str!("../../../../../fixtures/D27/legacy.sql")).unwrap();
       c.execute_batch(r#"INSERT INTO memory_forget_rules VALUES('f','digest','{"documents":["d"],"messages":[],"tasks":[],"bots":[],"selectorHash":"digest","revision":"r"}','pending',1,NULL);
          INSERT INTO memory_forgotten_tasks VALUES('task');
@@ -726,13 +731,25 @@ mod tests {
          INSERT INTO memory_search VALUES('d','old','body');
          INSERT INTO memory_documents VALUES('d','personal','local-owner','workspace',NULL,'old','key',printf('%064d',0),'{}','active',1,1,1,NULL,NULL,0,'','L3');
          INSERT INTO memory_content VALUES('d','body');
+         INSERT INTO memory_vectors VALUES('document','d','test',1,x'0000803f','blocked',0);
+         INSERT INTO memory_documents VALUES('kept','personal','local-owner','workspace',NULL,'keep','k2',printf('%064d',0),'{}','active',1,1,1,NULL,NULL,0,'','L3');
+         INSERT INTO memory_content VALUES('kept','unchanged');
+         INSERT INTO memory_vectors VALUES('document','kept','test',1,x'0000803f','kept',0);
          INSERT INTO workspace_memory_settings VALUES(1,1,0,'','',NULL,NULL,NULL);"#).unwrap();
+      let mut staging=rusqlite::Connection::open(&path).unwrap();
+      let prep=prepare_memory_snapshot(&c,&mut staging,&[]).unwrap();
+      assert_eq!((prep.documents,prep.vectors),(1,2));
+      let original:String=c.query_row("SELECT content FROM memory_content WHERE document_id='d'",[],|r|r.get(0)).unwrap();
+      assert_eq!(original,"body");
     }
     db.phase("IMPORTING").await;
-    let plan=Plan{wid:db.wid,version:"memory.1",chunk_size:1,secrets:None,seal:false};
+    let plan=Plan{wid:db.wid,version:"memory.2",chunk_size:1,secrets:None,seal:false};
     for _ in 0..2{
        let result=plan.run(&db.import,&[Snapshot{path:&path,tables:TABLES}],|_|true).await.unwrap();
-       assert_eq!(result.checked,6);
+       assert_eq!(result.checked,8);
+       let rows:Vec<(String,String,Option<Vec<u8>>)>=sqlx::query_as("SELECT c.document_id,c.content,v.vector FROM app.memory_content c LEFT JOIN app.memory_vectors v ON v.wid=c.wid AND v.kind='document' AND v.ref_id=c.document_id WHERE c.wid=$1 ORDER BY c.document_id")
+          .bind(db.wid).fetch_all(&db.admin).await.unwrap();
+       assert_eq!(rows,vec![("d".into(),String::new(),None),("kept".into(),"unchanged".into(),Some(1f32.to_le_bytes().to_vec()))]);
     }
     std::fs::remove_file(path).unwrap();
    }).await;
