@@ -197,10 +197,17 @@ pub struct Flight {
     pub end: (i64, String),
     pub source_hash: String,
     pub pages: Vec<PageRef>,
+    /// First unvisited position in the immutable response.
     pub offset: usize,
+    /// Local lock conflicts are retried by original number after the first
+    /// pass. Keep no source or response material in this queue.
+    #[serde(skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub retry_pages: std::collections::VecDeque<usize>,
     pub errors: Option<String>,
     pub result_hash: String,
     pub groups_done: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub merge_after: String,
     pub merge: Option<(String, String, Vec<String>)>,
     pub last: bool,
     pub unknown: bool,
@@ -210,6 +217,42 @@ pub struct Flight {
     pub range_key: String,
 }
 impl Flight {
+    /// Take a snapshot so a blocked page never consumes two attempts in
+    /// one transaction. Untouched pages always precede the retry queue.
+    pub fn positions(&self, total: usize, limit: usize) -> Result<Vec<usize>> {
+        if self.offset > total || self.retry_pages.iter().any(|&i| i >= self.offset) {
+            return Err(CoreError::Invalid);
+        }
+        Ok(if self.offset < total {
+            (self.offset..total).take(limit).collect()
+        } else {
+            self.retry_pages.iter().copied().take(limit).collect()
+        })
+    }
+    pub fn visited(&mut self, index: usize, busy: bool) -> Result<()> {
+        if index == self.offset {
+            self.offset += 1;
+        } else if self.retry_pages.pop_front() != Some(index) {
+            return Err(CoreError::Invalid);
+        }
+        if busy {
+            self.retry_pages.push_back(index);
+        }
+        Ok(())
+    }
+    /// Allow other projects to run while a confirmed result waits for
+    /// local locks. A local conflict cannot turn a receipt into a failure.
+    pub fn retry_later(&mut self, at: i64) {
+        let deadline = self.started.saturating_add(1_800_000);
+        if at >= deadline {
+            self.park();
+        } else {
+            let delay = (2_000i64 << self.polls.min(7)).min(240_000);
+            self.next_at = at.saturating_add(delay).min(deadline);
+            self.polls = self.polls.saturating_add(1);
+        }
+    }
+
     /// Core wall clock only. Wait at most five minutes between lookups and
     /// stop after 30 minutes. A matching receipt or owner close can resume.
     pub fn defer(&mut self, at: i64) {

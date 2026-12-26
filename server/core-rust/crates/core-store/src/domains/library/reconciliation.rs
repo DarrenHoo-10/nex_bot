@@ -10,29 +10,14 @@ impl PgWrite {
     /// Polling never passes a prompt to the adapter. Isolate lookup errors
     /// so an unreachable adapter cannot roll back unrelated folders' work.
     pub async fn library_receipt(&mut self, w: &dyn Organizer<Self>, f: &Flight) -> Result<Answer> {
-        sqlx::query("SAVEPOINT library_receipt")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        let answer = match w.receipt_for(self, f).await {
-            Ok(Answer::Unavailable) => Answer::Pending,
-            Ok(v) => v,
-            Err(e @ (CoreError::StaleFence | CoreError::Unauthorized | CoreError::Forbidden)) => {
-                return Err(e);
-            }
-            Err(_) => {
-                sqlx::query("ROLLBACK TO SAVEPOINT library_receipt")
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-                Answer::Pending
-            }
-        };
-        sqlx::query("RELEASE SAVEPOINT library_receipt")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(answer)
+        self.begin_item().await?;
+        let result = w.receipt_for(self, f).await;
+        match self.end_item(result).await? {
+            Ok(Answer::Unavailable) => Ok(Answer::Pending),
+            Ok(answer) => Ok(answer),
+            Err(e @ (CoreError::Unauthorized | CoreError::Forbidden)) => Err(e),
+            Err(_) => Ok(Answer::Pending),
+        }
     }
 
     pub async fn library_drop_draft(&mut self, chapter: &str, ticket: Uuid, at: i64) -> Result<()> {
@@ -267,7 +252,8 @@ impl<M: Send> PgTx<M> {
     ) -> Result<Vec<Value>> {
         owner(self.context(), source)?;
         sqlx::query_scalar("SELECT jsonb_build_object('key',f->>'key','kind',kind,'startedAt',(f->>'started')::bigint,
-             'detached',detached,'appliedOffset',f->'offset','pageCount',jsonb_array_length(f->'pages'))
+             'detached',detached,'appliedOffset',(f->>'offset')::bigint-coalesce(jsonb_array_length(f->'retry_pages'),0),
+             'pageCount',jsonb_array_length(f->'pages'))
              FROM (
               SELECT inflight AS f,'matters' AS kind,false AS detached FROM app.matter_state WHERE wid=$1 AND inflight<>'{}'
               UNION ALL SELECT embedding,'index',false FROM app.library_work WHERE wid=$1 AND embedding IS NOT NULL

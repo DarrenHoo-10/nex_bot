@@ -1,0 +1,302 @@
+use super::*;
+use crate::http::jobs::{Phase, Run};
+use work::Flight;
+
+#[tokio::test]
+async fn twelve_locked_pages_commit_siblings_and_resume_from_the_same_receipt() {
+    isolated(|db| async move {
+        let ctx = trusted(db.wid, "JOB", "/recovery").await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let ticket = Uuid::new_v4();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                 INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,ticket,failures,next_at)
+                 SELECT app.current_wid(),'page-'||n,'f','{ticket}',0,0 FROM generate_series(0,14)n"
+            ),
+        )
+        .await;
+        let m = Memory::default();
+        m.6.lock().unwrap().page_locks = Some(ticket);
+        let model = Model::default();
+        let scheduler = JOBS
+            .iter()
+            .find(|j| j.name == "library.matters")
+            .unwrap()
+            .run;
+        let run = || Run {
+            state: command_tests::app(db.wid, store.clone(), &m)
+                .with_service(Workers(Box::new(model.clone()))),
+            context: ctx.clone(),
+            fence: fence.clone(),
+            phase: Phase::Recover,
+            stop: CancellationToken::new(),
+        };
+        let state = || {
+            sqlx::query_as::<_, (i64, Value, i64)>(
+                "SELECT covered_until,inflight,(SELECT count(*) FROM app.matter_pages)
+             FROM app.matter_state WHERE project_key='repo'",
+            )
+            .fetch_one(&db.admin)
+        };
+        scheduler(run()).await.unwrap();
+        let key = state().await.unwrap().1["key"].clone();
+        *model.ready.lock().unwrap() =
+            Some(json!({"pages":(0..15).map(synthetic_page).collect::<Vec<_>>()}));
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.matter_state SET next_at=0",
+        )
+        .await;
+        let mut first = db.admin.begin().await.unwrap();
+        let mut others = db.admin.begin().await.unwrap();
+        sqlx::query(
+            "SELECT chapter_id FROM app.library_drafts WHERE chapter_id='page-1' FOR UPDATE",
+        )
+        .execute(&mut *first)
+        .await
+        .unwrap();
+        sqlx::query(
+            "SELECT chapter_id FROM app.library_drafts WHERE chapter_id IN
+            (SELECT 'page-'||n FROM generate_series(2,12)n) FOR UPDATE",
+        )
+        .execute(&mut *others)
+        .await
+        .unwrap();
+        for (offset, count) in [(4, 1), (7, 1), (10, 1), (13, 1), (15, 3)] {
+            let start = std::time::Instant::now();
+            scheduler(run()).await.unwrap();
+            let (covered, flight, written) = state().await.unwrap();
+            eprintln!(
+                "D26 real locks: offset={offset} committed={written} elapsed={:?}",
+                start.elapsed()
+            );
+            assert_eq!((covered, written), (0, count));
+            assert_eq!(flight["key"], key);
+            assert_eq!(flight["offset"], offset);
+            assert_eq!(
+                flight["retry_pages"],
+                json!((1..offset.min(13)).collect::<Vec<_>>())
+            );
+            assert_eq!(string(&flight["result_hash"]).len(), 64);
+        }
+        others.rollback().await.unwrap();
+        for (written, retry) in [(10, vec![9, 10, 11, 12, 1]), (14, vec![1])] {
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                "UPDATE app.matter_state SET next_at=0",
+            )
+            .await;
+            scheduler(run()).await.unwrap();
+            let (covered, flight, n) = state().await.unwrap();
+            assert_eq!((covered, n), (0, written));
+            assert_eq!(flight["retry_pages"], json!(retry));
+        }
+        first.rollback().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.matter_state SET next_at=0",
+        )
+        .await;
+        scheduler(run()).await.unwrap();
+        assert_eq!(state().await.unwrap(), (123, json!({}), 15));
+        assert_eq!(model.inbox.load(Ordering::SeqCst), 1);
+        assert_eq!(model.model.load(Ordering::SeqCst), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_receipt_restores_pending_inputs_and_notifications() {
+    isolated(|db| async move {
+        let ctx = trusted(db.wid, "JOB", "/recovery").await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let model = Model::default();
+        model.error.store(true, Ordering::SeqCst);
+        let mut notices = store.subscribe();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        for n in 0..3 {
+            assert!(!tx.batch_full());
+            let f = Flight {
+                key: hash(&n.to_string()),
+                external: true,
+                ..Default::default()
+            };
+            assert!(matches!(
+                tx.library_receipt(&model, &f).await.unwrap(),
+                work::Answer::Pending
+            ));
+        }
+        assert!(tx.batch_full());
+        tx.commit().await.unwrap();
+        while let Ok(notice) = notices.try_recv() {
+            assert_ne!(notice.topic, "failed.lookup");
+        }
+        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM app.inbox")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(pending, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn regroup_and_local_moves_resume_past_busy_ids_without_losing_their_numbers() {
+    for local in [false, true] {
+        isolated(move |db| async move {
+            let ctx = trusted(db.wid, "JOB", "/recovery").await;
+            let store = db.store().await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
+                INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+                SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['src','target']) k;
+                INSERT INTO app.matter_pages SELECT app.current_wid(),'p'||n,'src','[]','',false,1,'[]','[]',1,'{}',1 FROM generate_series(0,5)n;").await;
+            let m=Memory::default();
+            m.0.lock().unwrap().push(("target".into(),Page{id:"idx".into(),slug:"index".into(),version:1,..Default::default()}));
+            m.0.lock().unwrap().extend((0..6).map(|i|("src".into(),Page{id:format!("p{i}"),version:1,slug:format!("item-{i}"),title:format!("测试{i}"),content:"示例".into(),..Default::default()})));
+            m.6.lock().unwrap().blocked_moves.extend((0..3).map(|i|format!("p{i}")));
+            let model = Model::default();
+            let workers = Workers(Box::new(model.clone()));
+            let svc = command_tests::app(db.wid,store.clone(),&m).service::<Services>().unwrap();
+            for pass in (if local {1} else {0})..=4 {
+                model.pending.store(pass==0,Ordering::SeqCst);
+                *model.ready.lock().unwrap()=Some(json!({"items":(1..=6).map(|i|json!({"id":i,"project":"target"})).collect::<Vec<_>>() }));
+                if pass==3 {
+                    m.6.lock().unwrap().blocked_moves.retain(|id|id=="p0");
+                } else if pass==4 {
+                    m.6.lock().unwrap().blocked_moves.clear();
+                }
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                tx.library_lock().await.unwrap();
+                let mut inv=tx.library_projects(&m).await.unwrap();
+                inv.source.compose_bot=Some("b".into());
+                if local {
+                    inv.source.folder_targets.insert("src".into(),vec!["target".into()]);
+                }
+                regroup::regroup(&mut tx,&svc,&workers,&mut inv,200+pass*300_000).await.unwrap();
+                tx.commit().await.unwrap();
+                let moved:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key='target'").fetch_one(&db.admin).await.unwrap();
+                assert_eq!(moved,[0,0,3,5,6][pass as usize],"local={local}, pass={pass}");
+            }
+            assert_eq!(model.inbox.load(Ordering::SeqCst),usize::from(!local));
+            let left:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM app.library_sort_wait)+(SELECT count(*) FROM app.library_batch_cursor)").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(left,0);
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn automatic_merge_keeps_history_until_the_last_locked_page_moves() {
+    isolated(|db| async move {
+        let ctx = trusted(db.wid, "JOB", "/recovery").await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+            SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['atlas','atlas-copy','other']) k").await;
+        let m = Memory::default();
+        for (key,count) in [("atlas",7),("atlas-copy",6),("other",1)] {
+            m.0.lock().unwrap().extend((0..count).map(|i|(key.into(),Page {
+                id:format!("{key}-{i}"),version:1,slug:format!("item-{i}"),
+                title:format!("测试{i}"),content:"示例".into(),..Default::default()
+            })));
+        }
+        m.6.lock().unwrap().blocked_moves.extend((0..3).map(|i|format!("atlas-copy-{i}")));
+        let model = Model::default();
+        *model.ready.lock().unwrap() = Some(json!({"items":[],"projects":[{"name":"atlas","keys":["atlas","atlas-copy","other"]}]}));
+        let workers = Workers(Box::new(model.clone()));
+        let svc = command_tests::app(db.wid,store.clone(),&m).service::<Services>().unwrap();
+        for pass in 0..4 {
+            if pass == 2 {
+                m.6.lock().unwrap().blocked_moves.retain(|id| id=="atlas-copy-0");
+            } else if pass == 3 {
+                m.6.lock().unwrap().blocked_moves.clear();
+            }
+            let mut tx = store.write(&ctx,&fence).await.unwrap();
+            tx.library_lock().await.unwrap();
+            let mut inv = tx.library_projects(&m).await.unwrap();
+            inv.source.compose_bot=Some("b".into());
+            regroup::regroup(&mut tx,&svc,&workers,&mut inv,200+pass*300_000).await.unwrap();
+            tx.commit().await.unwrap();
+            let (moved,aliases):(i64,i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM app.matter_pages WHERE project_key='atlas'),
+                    (SELECT count(*) FROM app.matter_aliases WHERE target='atlas')"
+            ).fetch_one(&db.admin).await.unwrap();
+            assert_eq!(moved,[0,3,5,6][pass as usize]);
+            assert_eq!(aliases,i64::from(pass==3));
+        }
+        let writes = m.1.lock().unwrap();
+        assert_eq!(writes.len(),1);
+        let docs = array(&writes[0][1]["documents"]);
+        assert_eq!(docs.len(),6);
+        for i in 0..6 {
+            assert!(docs.contains(&json!(format!("atlas-copy-{i}"))));
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn locked_folder_rows_keep_their_place_but_do_not_block_another_folder() {
+    isolated(|db| async move {
+        let ctx = trusted(db.wid, "JOB", "/recovery").await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let folders = (0..13)
+            .map(|i| (format!("f{i}"), "bot".to_owned()))
+            .collect::<Vec<_>>();
+        let legacy = (0, String::new());
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        tx.library_folders(&folders, &legacy, 0).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut locked = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT project_key FROM app.matter_state WHERE project_key<>'f12' FOR UPDATE")
+            .execute(&mut *locked)
+            .await
+            .unwrap();
+        let mut locked = Some(locked);
+        for pass in 0..2 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.library_lock().await.unwrap();
+            let cursors = tx.library_folders(&folders, &legacy, 0).await.unwrap();
+            assert_eq!(cursors.len(), 13);
+            for c in cursors {
+                assert_eq!(c.waiting, pass == 0 && c.key != "f12");
+            }
+            tx.commit().await.unwrap();
+            if let Some(locked) = locked.take() {
+                locked.rollback().await.unwrap();
+            }
+        }
+    })
+    .await;
+}

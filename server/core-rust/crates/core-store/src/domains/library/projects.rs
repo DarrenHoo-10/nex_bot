@@ -200,9 +200,9 @@ impl PgWrite {
         mem: &dyn MemoryWrite<Self>,
         key: &str,
         into: &str,
-        previous: Option<&mut Vec<String>>,
+        previous: Option<&[String]>,
         at: i64,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let existing = book_for(inv, key);
         let wid = self.context().wid();
         let mut docs: Vec<String> = vec![];
@@ -215,11 +215,10 @@ impl PgWrite {
                 .map(|p| p.id.clone())
                 .collect();
             if let Some(previous) = previous {
-                if docs.len() > work::WRITE_BATCH {
-                    docs.truncate(work::WRITE_BATCH);
-                    self.move_pages(inv, mem, b, &mut target, &docs, at).await?;
-                    previous.extend(docs);
-                    return Ok(false);
+                // The last automatic page and the alias/history must commit
+                // together. Earlier pages were already checkpointed.
+                if docs.len() > 1 {
+                    return Err(CoreError::Invalid);
                 }
                 self.move_pages(inv, mem, b, &mut target, &docs, at).await?;
                 docs.extend(
@@ -254,7 +253,7 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         sqlx::query("INSERT INTO app.matter_aliases(wid,project_key,target) VALUES($1,$2,$3) ON CONFLICT(wid,project_key) DO UPDATE SET target=$3").bind(wid).bind(key).bind(into).execute(self.connection()).await.map_err(db_error)?;
-        Ok(true)
+        Ok(())
     }
     pub async fn library_memory(
         &mut self,

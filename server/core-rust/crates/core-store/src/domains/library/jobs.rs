@@ -1,5 +1,32 @@
 use super::*;
-use core_domain::domains::library::reminders::Reminders;
+use core_domain::domains::library::{reminders::Reminders, shelf::Chapter, work::*};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageOutcome {
+    Applied,
+    Rejected,
+    Deferred,
+}
+
+impl PageOutcome {
+    fn failure(error: CoreError) -> Result<Self> {
+        match error {
+            CoreError::Busy | CoreError::Timeout | CoreError::Internal | CoreError::RateLimited => {
+                Ok(Self::Deferred)
+            }
+            CoreError::Legacy {
+                status: 400 | 404 | 409 | 422,
+                ..
+            }
+            | CoreError::Conflict
+            | CoreError::NotFound
+            | CoreError::Invalid
+            | CoreError::TooLarge => Ok(Self::Rejected),
+            other => Err(other),
+        }
+    }
+}
+
 impl<M: Send> PgTx<M> {
     pub async fn library_reminders(&mut self, cipher: &WorkspaceCipher) -> Result<Reminders> {
         let row=sqlx::query_as::<_,(i64,String)>("SELECT version,value_json FROM app.user_preferences WHERE wid=$1 AND key='memory.reminders'").bind(self.context().wid()).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -23,8 +50,39 @@ impl PgWrite {
         Ok(())
     }
 }
-use core_domain::domains::library::{shelf::Chapter, work::*};
 impl PgWrite {
+    /// The workflow lock serializes the local scans. An absent cursor
+    /// starts at the first ID. A delayed lane yields to other projects.
+    pub async fn library_batch_after(&mut self, lane: &str, at: i64) -> Result<Option<String>> {
+        let row = sqlx::query_as::<_, (String, i64)>(
+            "SELECT after_id,next_at FROM app.library_batch_cursor WHERE wid=$1 AND lane=$2",
+        )
+        .bind(self.context().wid())
+        .bind(lane)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(match row {
+            Some((id, due)) => (due <= at).then_some(id),
+            None => Some(String::new()),
+        })
+    }
+    pub async fn library_batch_mark(&mut self, lane: &str, after: &str, due: i64) -> Result<()> {
+        if after.is_empty() {
+            sqlx::query("DELETE FROM app.library_batch_cursor WHERE wid=$1 AND lane=$2")
+                .bind(self.context().wid())
+                .bind(lane)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        } else {
+            sqlx::query("INSERT INTO app.library_batch_cursor(wid,lane,after_id,next_at) VALUES($1,$2,$3,$4)
+                ON CONFLICT(wid,lane) DO UPDATE SET after_id=$3,next_at=$4")
+                .bind(self.context().wid()).bind(lane).bind(after).bind(due)
+                .execute(self.connection()).await.map_err(db_error)?;
+        }
+        Ok(())
+    }
     pub async fn library_idle(&mut self) -> Result<bool> {
         sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.tasks WHERE wid=$1 AND status='running' AND ended_at IS NULL)")
             .bind(self.context().wid()).fetch_one(self.connection()).await.map_err(db_error)
@@ -95,7 +153,17 @@ impl PgWrite {
         let keys = folders.iter().map(|v| &v.0).collect::<Vec<_>>();
         sqlx::query("INSERT INTO app.matter_state(wid,project_key,covered_until,covered_turn,failures,next_at,retry_until,retry_turn)
         SELECT $1,unnest($2::text[]),$3,$4,0,0,0,'' ON CONFLICT DO NOTHING").bind(wid).bind(&keys).bind(legacy.0).bind(&legacy.1).execute(self.connection()).await.map_err(db_error)?;
-        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64,i64,Value,bool)>("SELECT project_key,covered_until,covered_turn,retry_until,retry_turn,failures,coalesce(last_success,0),inflight,next_at>$3 FROM app.matter_state WHERE wid=$1 AND project_key=ANY($2) AND (next_at<=$3 OR inflight<>'{}') ORDER BY coalesce(last_success,0),project_key LIMIT 32 FOR UPDATE")
+        // A locked folder still reserves its own ordered lane. Do not wait
+        // on it, and do not remove it from the lane and overtake it either.
+        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64,i64,Value,bool)>(
+            "WITH available AS (
+                SELECT project_key FROM app.matter_state WHERE wid=$1 AND project_key=ANY($2)
+                AND (next_at<=$3 OR inflight<>'{}') ORDER BY project_key LIMIT 32 FOR UPDATE SKIP LOCKED)
+             SELECT m.project_key,covered_until,covered_turn,retry_until,retry_turn,failures,
+                    coalesce(last_success,0),inflight,next_at>$3 OR a.project_key IS NULL
+             FROM app.matter_state m LEFT JOIN available a USING(project_key)
+             WHERE m.wid=$1 AND m.project_key=ANY($2) AND (next_at<=$3 OR inflight<>'{}')
+             ORDER BY coalesce(last_success,0),m.project_key LIMIT 32")
          .bind(wid).bind(keys).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
         rows.into_iter()
             .map(
@@ -186,20 +254,30 @@ impl PgWrite {
         inv: &mut Inventory,
         batch: &Batch,
         available: &HashMap<String, (Page, bool)>,
-        changes: &[Value],
+        changes: &[&Value],
         at: i64,
-    ) -> Result<Vec<usize>> {
+    ) -> Result<Vec<PageOutcome>> {
         if changes.len() > WRITE_BATCH {
             return Err(CoreError::Invalid);
         }
-        let mut errors = vec![];
-        for (i, v) in changes.iter().enumerate() {
-            sqlx::query("SAVEPOINT library_page")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-            let result: Result<()> = async {
-                let (old, data) = matters::check(v, batch, available, mem)?;
+        // One outcome per attempted page. The suffix remains unvisited.
+        let mut outcomes = Vec::new();
+        for &v in changes {
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
+            let result: Result<Option<Book>> = async {
+                // The version lookup can itself time out. Keep it inside
+                // the same item as validation and the corresponding write.
+                let mut protected = HashMap::new();
+                let slug = slug(string(&v["slug"]), "item");
+                if !(batch.project.is_empty() && v["action"] == "create")
+                    && let Some((page, numbered)) = available.get(&slug)
+                {
+                    protected.insert(slug, (self.library_protected(mem, page).await?, *numbered));
+                }
+                let (old, data) = matters::check(v, batch, &protected, mem)?;
                 let mut key = batch.project.clone();
                 if let Some(p) = old {
                     let b = inv
@@ -220,7 +298,7 @@ impl PgWrite {
                             .iter()
                             .all(|k| data["meta"][*k] == meta[*k])
                     {
-                        return Ok(());
+                        return Ok(None);
                     }
                 } else if key.is_empty() {
                     key = core_domain::domains::library::projects::named(
@@ -234,33 +312,20 @@ impl PgWrite {
                 let (_, book) = self
                     .write_matter(inv, mem, &key, old, data, ("nexagent-matters", at))
                     .await?;
-                replace_book(inv, book);
-                Ok(())
+                Ok(Some(book))
             }
             .await;
-            if let Err(e) = result {
-                sqlx::query("ROLLBACK TO SAVEPOINT library_page")
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-                if matches!(
-                    e,
-                    CoreError::StaleFence
-                        | CoreError::Timeout
-                        | CoreError::Busy
-                        | CoreError::Forbidden
-                        | CoreError::Internal
-                ) {
-                    return Err(e);
+            outcomes.push(match self.end_item(result).await? {
+                Ok(book) => {
+                    if let Some(book) = book {
+                        replace_book(inv, book);
+                    }
+                    PageOutcome::Applied
                 }
-                errors.push(i)
-            }
-            sqlx::query("RELEASE SAVEPOINT library_page")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
+                Err(error) => PageOutcome::failure(error)?,
+            });
         }
-        Ok(errors)
+        Ok(outcomes)
     }
 }
 
@@ -284,7 +349,7 @@ pub struct Sorting {
 }
 impl PgWrite {
     pub async fn library_sorting(&mut self, at: i64) -> Result<Option<Sorting>> {
-        let deferred=sqlx::query_scalar::<_,Value>("SELECT inflight FROM app.library_sort_wait WHERE wid=$1 AND next_at<=$2 ORDER BY next_at,range_key LIMIT 1 FOR UPDATE")
+        let deferred=sqlx::query_scalar::<_,Value>("SELECT inflight FROM app.library_sort_wait WHERE wid=$1 AND next_at<=$2 ORDER BY next_at,range_key LIMIT 1 FOR UPDATE SKIP LOCKED")
             .bind(self.context().wid()).bind(at).fetch_optional(self.connection()).await.map_err(db_error)?;
         if let Some(raw) = deferred {
             let f = flight(raw)?.ok_or(CoreError::Internal)?;
@@ -297,7 +362,7 @@ impl PgWrite {
                 flight: Some(f),
             }));
         }
-        let row=sqlx::query_as::<_,(i64,i64,String,bool,bool,Value)>("SELECT since,failures,page_cursor,done_at IS NOT NULL,next_at<=$2,inflight FROM app.matter_sorting WHERE wid=$1 AND id=1 FOR UPDATE").bind(self.context().wid()).bind(at).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let row=sqlx::query_as::<_,(i64,i64,String,bool,bool,Value)>("SELECT since,failures,page_cursor,done_at IS NOT NULL,next_at<=$2,inflight FROM app.matter_sorting WHERE wid=$1 AND id=1 FOR UPDATE SKIP LOCKED").bind(self.context().wid()).bind(at).fetch_optional(self.connection()).await.map_err(db_error)?;
         row.map(|(since, failures, cursor, finished, due, raw)| {
             Ok(Sorting {
                 flight: flight(raw)?,
@@ -342,52 +407,35 @@ impl PgWrite {
         target: &str,
         name: &str,
         at: i64,
-    ) -> Result<bool> {
-        sqlx::query("SAVEPOINT sort_page")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+    ) -> Result<PageOutcome> {
+        self.begin_item().await?;
         let result = async {
             let Some(from) = inv
                 .books
                 .iter()
                 .find(|b| b.pages.iter().any(|p| p.id == id))
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if from.project_key.as_deref() == Some(target) {
-                return Ok(false);
+                return Ok(None);
             }
             let mut to = self.project_book(inv, target, name, mem, at).await?;
             let source = self
                 .move_pages(inv, mem, from, &mut to, &[id.into()], at)
                 .await?;
-            replace_book(inv, source);
-            replace_book(inv, to);
-            Ok(true)
+            Ok(Some((source, to)))
         }
         .await;
-        let moved = matches!(result, Ok(true));
-        if let Err(e) = result {
-            sqlx::query("ROLLBACK TO SAVEPOINT sort_page")
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-            if !matches!(
-                e,
-                CoreError::Legacy {
-                    status: 400 | 404 | 409,
-                    ..
-                } | CoreError::Conflict
-            ) {
-                return Err(e);
+        match self.end_item(result).await? {
+            Ok(Some((source, target))) => {
+                replace_book(inv, source);
+                replace_book(inv, target);
+                Ok(PageOutcome::Applied)
             }
+            Ok(None) => Ok(PageOutcome::Rejected),
+            Err(error) => PageOutcome::failure(error),
         }
-        sqlx::query("RELEASE SAVEPOINT sort_page")
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(moved)
     }
 }
 

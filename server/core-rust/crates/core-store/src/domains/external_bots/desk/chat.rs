@@ -69,21 +69,25 @@ impl Item {
         let owner = port
             .organizer(self.source.domain)
             .ok_or(CoreError::MissingService)?;
-        sqlx::query("SAVEPOINT organizer_apply")
-            .execute(tx.connection())
+        tx.begin_item().await?;
+        let mut rejection = None;
+        let result = owner
+            .apply(tx, &self.bot, &self.source, value)
             .await
-            .map_err(db_error)?;
-        let check = owner.apply(tx, &self.bot, &self.source, value).await?;
-        if !matches!(check, Check::Applied) {
-            sqlx::query("ROLLBACK TO SAVEPOINT organizer_apply")
-                .execute(tx.connection())
-                .await
-                .map_err(db_error)?;
-        }
-        sqlx::query("RELEASE SAVEPOINT organizer_apply")
-            .execute(tx.connection())
-            .await
-            .map_err(db_error)?;
+            .and_then(|check| {
+                if matches!(check, Check::Applied) {
+                    Ok(check)
+                } else {
+                    // Keep validation details in this response only. The owner
+                    // may have written rows or scheduled effects before rejecting.
+                    rejection = Some(check);
+                    Err(CoreError::Invalid)
+                }
+            });
+        let check = match tx.end_item(result).await? {
+            Ok(accepted) => accepted,
+            Err(error) => rejection.ok_or(error)?,
+        };
         match check {
             Check::Applied => {
                 self.save(tx, "accepted", Some(sha(&canonical(value))))
@@ -157,17 +161,29 @@ impl PgWrite {
             Answers::default()
         });
         let mut touched = false;
+        let mut partial = false;
         for (i, item) in items.iter_mut().enumerate() {
             if !item.open {
                 continue;
             }
             let number = i + 1;
-            if answers.skip.contains(&number) {
+            let answer = answers.take(number);
+            let skipped = answers.skip.contains(&number);
+            if !skipped && matches!(answer, Ok(None)) {
+                continue;
+            }
+            if self.batch_full() {
+                // The assistant receives the original outstanding numbers.
+                // No raw answer is retained for an automatic resubmission.
+                partial = true;
+                break;
+            }
+            if skipped {
                 item.save(self, "skipped", None).await?;
                 touched = true;
                 continue;
             }
-            let (code, detail) = match answers.take(number) {
+            let (code, detail) = match answer {
                 Ok(None) => continue,
                 Err(failure) => (failure.code, failure.detail()),
                 Ok(Some(value)) => match item.apply(self, port, &value).await? {
@@ -202,7 +218,7 @@ impl PgWrite {
         }
         // Legacy clients have no operation key: an unsuccessful correction is
         // a new try. Successful submissions and explicit keys are replayable.
-        if !key.is_empty() || touched && ack.issues.is_empty() {
+        if !key.is_empty() || !partial && touched && ack.issues.is_empty() {
             sqlx::query(
                 "INSERT INTO app.organizer_receipts(wid,task_id,request_hash,input_hash,ack)
                 VALUES($1,$2,$3,$4,$5)",

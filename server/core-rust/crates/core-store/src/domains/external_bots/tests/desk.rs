@@ -72,6 +72,9 @@ impl Sources<PgWrite> for Adapter {
             // before validation, without retaining any part of the answer.
             sqlx::query("UPDATE app.external_bots SET checkin_every_minutes=coalesce(checkin_every_minutes,0)+1 WHERE wid=$1 AND bot_id=$2")
                 .bind(tx.context().wid()).bind(bot).execute(tx.connection()).await.map_err(db_error)?;
+            if answer["slow"] == true {
+                tokio::time::sleep(std::time::Duration::from_millis(820)).await;
+            }
             if answer["retry"] == true {
                 return Err(CoreError::Busy);
             }
@@ -644,4 +647,26 @@ async fn source_withdrawn_during_validation_does_not_start_a_rest_period() {
         );
     })
     .await
+}
+
+#[tokio::test]
+async fn batch_ends_at_budget_and_unkeyed_continuation_skips_accepted_answers() {
+    isolated(|db| async move {
+        let key = VaultKey::from_root(&[6; 32], None).unwrap();
+        let t = Desk::setup(&db, &key).await;
+        t.enqueue(&["library", "two"]).await;
+        let chat = t.tick(true).await.unwrap();
+        let original = t.writes().await;
+        let answers = json!({"text":{"1":{"slow":true,"good":true},"2":{"good":true}}});
+        let partial = t.send(&chat, answers.clone()).await;
+        assert_eq!(partial["remaining"], json!([2]));
+        assert_eq!(t.writes().await, original + 1);
+        assert_eq!(t.status("library").await, Accepted);
+        assert_eq!(t.status("two").await, Pending);
+        let done = t.send(&chat, answers.clone()).await;
+        assert_eq!(done["done"], true);
+        assert_eq!(t.send(&chat, answers).await, done);
+        assert_eq!(t.writes().await, original + 2);
+    })
+    .await;
 }

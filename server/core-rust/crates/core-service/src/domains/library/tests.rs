@@ -118,6 +118,8 @@ struct IndexFixture {
     match_text: Option<String>,
     reads: usize,
     change_on_embed: Option<fn(&mut Vec<Value>)>,
+    page_locks: Option<Uuid>,
+    blocked_moves: std::collections::HashSet<String>,
 }
 
 #[derive(Default, Clone)]
@@ -334,12 +336,26 @@ impl MemoryWrite<PgWrite> for Memory {
     }
     fn change<'a>(
         &'a self,
-        _: &'a mut PgWrite,
+        tx: &'a mut PgWrite,
         change: Change<'a>,
         _: &'a str,
         _: i64,
     ) -> Reply<'a, ()> {
         Box::pin(async move {
+            // Stand in for D27's row lock using the same PgWrite and a
+            // real FOR UPDATE, before changing the fixture's in-memory copy.
+            let ticket = self.6.lock().unwrap().page_locks;
+            if let Some(ticket) = ticket
+                && let Change::Put { page, .. } = &change
+                && page.slug.starts_with("page-")
+            {
+                tx.library_draft_flight(&page.slug, ticket).await?;
+            }
+            if let Change::Move { page, .. } = &change
+                && self.6.lock().unwrap().blocked_moves.contains(&page.id)
+            {
+                return Err(CoreError::Busy);
+            }
             let mut docs = self.0.lock().unwrap();
             match change {
                 Change::Put {
@@ -760,7 +776,7 @@ impl work::Organizer<PgWrite> for Model {
     }
     fn receipt<'a>(
         &'a self,
-        _: &'a mut PgWrite,
+        tx: &'a mut PgWrite,
         key: &'a str,
         external: bool,
     ) -> Reply<'a, work::Answer> {
@@ -773,7 +789,16 @@ impl work::Organizer<PgWrite> for Model {
             return Box::pin(async { Ok(work::Answer::Unavailable) });
         }
         if self.error.load(Ordering::SeqCst) {
-            return Box::pin(async { Err(CoreError::Timeout) });
+            return Box::pin(async move {
+                use core_store::events::{InputKey, InputScope, RequestHash};
+                let input = InputKey {
+                    scope: InputScope::Conversation("test-receipt".into()),
+                    client_id: key.into(),
+                };
+                tx.reserve_input(input, RequestHash::of(b"lookup")).await?;
+                tx.notify_on_commit("failed.lookup");
+                Err(CoreError::Timeout)
+            });
         }
         assert_eq!(*self.saved.lock().unwrap(), key);
         let answer = if self.pending.load(Ordering::SeqCst) {
@@ -1305,8 +1330,8 @@ async fn ten_thousand_page_organizer_write_lock() {
         let mut inv=tx.library_projects(&m).await.unwrap();
         assert_eq!(inv.books[0].pages.len(),10000);
         let loaded=start.elapsed();
-        let errors=tx.library_apply_matters(&m,&mut inv,&batch,&HashMap::new(),&changes,200).await.unwrap();
-        assert!(errors.is_empty());
+        let outcomes=tx.library_apply_matters(&m,&mut inv,&batch,&HashMap::new(),&changes.iter().collect::<Vec<_>>(),200).await.unwrap();
+        assert_eq!(outcomes,vec![core_store::domains::library::PageOutcome::Applied;8]);
         assert_eq!(projects::existing(&inv,"repo").unwrap().pages.len(),9);
         tx.commit().await.unwrap();
         eprintln!("D26 10000 pages organizer lock through commit={:?}, headers={loaded:?}, 8 writes",start.elapsed());
@@ -1358,3 +1383,6 @@ mod dcp_tests;
 
 #[path = "index_tests.rs"]
 mod index_tests;
+
+#[path = "batch_tests.rs"]
+mod batch_tests;

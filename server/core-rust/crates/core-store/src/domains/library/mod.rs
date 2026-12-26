@@ -335,4 +335,5 @@ fn block_ids(c: &Value) -> String {
 }
 pub use embedding::EmbeddingResult;
 pub use index::{IndexView, StoredVector, Ticket};
+pub use jobs::PageOutcome;
 pub use mutations::{Edit, Mutation};

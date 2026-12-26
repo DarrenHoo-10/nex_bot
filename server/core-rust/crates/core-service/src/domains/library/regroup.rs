@@ -1,6 +1,7 @@
 use super::worker::{dispatch, poll};
 use super::*;
 use core_domain::domains::library::work::{Answer, Flight, PageRef, WRITE_BATCH};
+use core_store::domains::library::PageOutcome;
 /// Only imported books that still carry their folder name may be regrouped.
 /// Model requests expose titles and conclusions with transient numbered IDs.
 /// Any new project needs at least two votes from distinct live pages.
@@ -24,6 +25,9 @@ pub(super) async fn regroup(
     let held = |b: &Book| b.pages.iter().any(|p| reserved.contains(&p.id));
     if state.flight.as_ref().is_none_or(|f| f.pages.is_empty()) {
         for (folder, targets) in &inv.source.folder_targets.clone() {
+            if tx.batch_full() {
+                return Ok(true);
+            }
             let Some(target) = projects::repository(folder, targets).filter(|s| safe(s)) else {
                 continue;
             };
@@ -34,12 +38,12 @@ pub(super) async fn regroup(
             {
                 continue;
             }
-            if move_folder(tx, svc, inv, folder, target, None, at).await? {
+            if move_folder(tx, svc, inv, folder, target, None, at).await? == PageOutcome::Applied {
                 return Ok(true);
             }
         }
     }
-    if state.finished || !state.due {
+    if tx.batch_full() || state.finished || !state.due {
         return Ok(false);
     }
     for b in inv
@@ -283,14 +287,13 @@ pub(super) async fn regroup(
             {
                 continue;
             }
-            let (_, _, ids) = flight
-                .merge
-                .get_or_insert_with(|| (other.into(), first.into(), vec![]));
-            if tx
-                .library_merge(inv, &*svc.memory, other, first, Some(ids), at)
-                .await?
-            {
-                flight.merge = None;
+            let from = other.to_owned();
+            let to = first.to_owned();
+            flight.merge.get_or_insert_with(|| (from, to, vec![]));
+            if !merge_step(tx, svc, inv, &mut flight, at).await? {
+                flight.retry_later(at);
+                tx.library_defer_sort(&mut flight, at).await?;
+                return Ok(false);
             }
             tx.library_save_flight(None, &flight).await?;
             return Ok(true);
@@ -322,6 +325,10 @@ pub(super) async fn regroup(
             continue;
         }
         if projects::name(primary) == first && name != first && projects::copies(name, first) {
+            if tx.batch_full() {
+                tx.library_save_flight(None, &flight).await?;
+                return Ok(true);
+            }
             tx.library_memory(
                 inv,
                 &*svc.memory,
@@ -365,17 +372,16 @@ pub(super) async fn regroup(
         *counts.entry(key.clone()).or_insert(0) += 1;
         choice.insert(i, (key, name, exists));
     }
-    let end = (flight.offset + WRITE_BATCH).min(flight.pages.len());
-    for (i, p) in flight
-        .pages
-        .iter()
-        .enumerate()
-        .take(end)
-        .skip(flight.offset)
-    {
+    let total = flight.pages.len();
+    for i in flight.positions(total, WRITE_BATCH)? {
+        if tx.batch_full() {
+            break;
+        }
         if !eligible[i] {
+            flight.visited(i, false)?;
             continue;
         }
+        let p = &flight.pages[i];
         let loose = p.loose;
         let selected = choice
             .get(&i)
@@ -390,18 +396,26 @@ pub(super) async fn regroup(
                         .is_some_and(|t| projects::loose_targets(t))
             })
             .map(|(k, n, _)| (k.as_str(), n.as_str()));
-        let Some((target, name)) = selected.or(loose.then_some(("日常", "日常"))) else {
-            continue;
+        let deferred = if let Some((target, name)) = selected.or(loose.then_some(("日常", "日常")))
+        {
+            tx.library_sort_move(&*svc.memory, inv, &p.id, target, name, at)
+                .await?
+                == PageOutcome::Deferred
+        } else {
+            false
         };
-        tx.library_sort_move(&*svc.memory, inv, &p.id, target, name, at)
-            .await?;
+        flight.visited(i, deferred)?;
     }
-    if end < flight.pages.len() {
-        flight.offset = end;
+    if flight.offset < total {
         tx.library_save_flight(None, &flight).await?;
         return Ok(true);
     }
-    if flight.range_key.is_empty() && flight.last && end == 0 {
+    if !flight.retry_pages.is_empty() {
+        flight.retry_later(at);
+        tx.library_defer_sort(&mut flight, at).await?;
+        return Ok(false);
+    }
+    if flight.range_key.is_empty() && flight.last && total == 0 {
         return finish(tx, svc, inv, state.since, at, &reserved).await;
     }
     tx.library_finish_sort(&flight, at).await?;
@@ -416,7 +430,11 @@ async fn finish(
     at: i64,
     reserved: &std::collections::HashSet<String>,
 ) -> Result<bool> {
+    let mut pending = false;
     for (folder, targets) in &inv.source.folder_targets.clone() {
+        if tx.batch_full() {
+            return Ok(true);
+        }
         if folder == "日常" || !projects::loose_targets(targets) {
             continue;
         }
@@ -427,11 +445,13 @@ async fn finish(
         {
             continue;
         }
-        if move_folder(tx, svc, inv, folder, "日常", Some(since), at).await? {
-            return Ok(true);
+        match move_folder(tx, svc, inv, folder, "日常", Some(since), at).await? {
+            PageOutcome::Applied => return Ok(true),
+            PageOutcome::Deferred => pending = true,
+            PageOutcome::Rejected => {}
         }
     }
-    if !reserved.is_empty() {
+    if pending || !reserved.is_empty() {
         return Ok(false);
     }
     tx.library_sorted("", 0, true, at).await?;
@@ -445,23 +465,54 @@ async fn move_folder(
     target: &str,
     before: Option<i64>,
     at: i64,
-) -> Result<bool> {
+) -> Result<PageOutcome> {
     let mut moved = false;
     if let Some(b) = projects::existing(inv, folder) {
-        let ids = b
+        let mut ids = b
             .pages
             .iter()
             .filter(|p| p.slug != "index")
-            .take(WRITE_BATCH)
             .map(|p| p.id.clone())
             .collect::<Vec<_>>();
         if !ids.is_empty() {
-            for id in ids {
-                moved |= tx
-                    .library_sort_move(&*svc.memory, inv, &id, target, target, at)
+            // No model response here. Rebuild the live set and resume
+            // strictly after the last attempted ID, including busy rows.
+            let lane = hash(&format!("library.move:{}", b.id));
+            let Some(after) = tx.library_batch_after(&lane, at).await? else {
+                return Ok(PageOutcome::Deferred);
+            };
+            ids.sort_unstable();
+            let split = ids.partition_point(|id| id <= &after);
+            ids.rotate_left(split);
+            let mut last = None;
+            let mut completed = 0;
+            for id in ids.iter().take(WRITE_BATCH) {
+                if tx.batch_full() {
+                    break;
+                }
+                let result = tx
+                    .library_sort_move(&*svc.memory, inv, id, target, target, at)
                     .await?;
+                last = Some(id);
+                completed += usize::from(result == PageOutcome::Applied);
             }
-            return Ok(moved);
+            if completed == ids.len() {
+                if !after.is_empty() {
+                    tx.library_batch_mark(&lane, "", 0).await?;
+                }
+            } else if let Some(id) = last {
+                let due = if completed == 0 {
+                    at.saturating_add(30_000)
+                } else {
+                    0
+                };
+                tx.library_batch_mark(&lane, id, due).await?;
+            }
+            return Ok(if completed > 0 {
+                PageOutcome::Applied
+            } else {
+                PageOutcome::Deferred
+            });
         }
         if b.pages
             .iter()
@@ -481,7 +532,7 @@ async fn move_folder(
             tx.library_retire_folder(folder).await?;
             moved = true;
         } else if before.is_some() {
-            return Ok(moved);
+            return Ok(PageOutcome::Rejected);
         }
     }
     let notes = projects::notes(inv, folder, before);
@@ -491,5 +542,68 @@ async fn move_folder(
         svc.memory.write_memory(tx,"project-move-notes",&json!({"key":folder,"into":target,"before":before,"notes":notes,"scope":if target=="日常"{"workspace"}else{"project"}})).await?;
         moved = true;
     }
-    Ok(moved)
+    Ok(if moved {
+        PageOutcome::Applied
+    } else {
+        PageOutcome::Rejected
+    })
+}
+
+/// Background merges can be sliced. Keep one page in the source until
+/// recording the alias and undo history succeeds in the same item.
+async fn merge_step(
+    tx: &mut PgWrite,
+    svc: &Services,
+    inv: &mut Inventory,
+    flight: &mut Flight,
+    at: i64,
+) -> Result<bool> {
+    let (from, to, moved) = flight.merge.as_mut().ok_or(CoreError::Invalid)?;
+    let mut ids = projects::existing(inv, from)
+        .ok_or(CoreError::Conflict)?
+        .pages
+        .iter()
+        .filter(|p| p.slug != "index")
+        .map(|p| p.id.clone())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    let split = ids.partition_point(|id| id <= &flight.merge_after);
+    ids.rotate_left(split);
+    let mut remaining = ids.len();
+    let mut attempted = 0;
+    for id in ids.iter().take(WRITE_BATCH) {
+        if remaining <= 1 || tx.batch_full() {
+            break;
+        }
+        let result = tx
+            .library_sort_move(&*svc.memory, inv, id, to, to, at)
+            .await?;
+        flight.merge_after.clone_from(id);
+        attempted += 1;
+        if result == PageOutcome::Applied {
+            moved.push(id.clone());
+            remaining -= 1;
+        }
+    }
+    if remaining > 0 && attempted == ids.len() {
+        // The only pages still present were already attempted this pass.
+        return Ok(false);
+    }
+    if remaining > 1 || attempted == WRITE_BATCH || tx.batch_full() {
+        // Give the next IDs a turn even if every attempted page was busy.
+        return Ok(remaining < ids.len());
+    }
+    tx.begin_item().await?;
+    let result = tx
+        .library_merge(inv, &*svc.memory, from, to, Some(moved), at)
+        .await;
+    match tx.end_item(result).await? {
+        Ok(()) => {
+            flight.merge = None;
+            flight.merge_after.clear();
+            Ok(true)
+        }
+        Err(CoreError::Busy | CoreError::Timeout) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
