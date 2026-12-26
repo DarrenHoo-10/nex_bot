@@ -252,3 +252,27 @@ fn receipt_backoff_has_a_core_deadline() {
     assert!(f.unknown);
     assert_eq!(f.next_at, i64::MAX);
 }
+
+#[tokio::test]
+async fn dropped_external_input_releases_the_original_cursor_without_model_fallback() {
+    isolated(|db:Database|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())").await;
+        let model=Model::default();
+        let state=command_tests::app(db.wid,store.clone(),&Memory::default()).with_service(Workers(Box::new(model.clone())));
+        let scheduler=JOBS.iter().find(|j|j.name=="library.matters").unwrap().run;
+        let run=||Run{state:state.clone(),context:ctx.clone(),fence:fence.clone(),phase:Phase::Recover,stop:CancellationToken::new()};
+        scheduler(run()).await.unwrap();
+        let read=||sqlx::query_as::<_,(i64,Value,i64)>("SELECT covered_until,inflight,failures FROM app.matter_state WHERE project_key='repo'").fetch_one(&db.admin);
+        let (covered,before,n)=read().await.unwrap();
+        assert_eq!(before["external"],true);
+        model.dropped.store(true,Ordering::SeqCst);
+        db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET next_at=0").await;
+        scheduler(run()).await.unwrap();
+        assert_eq!(read().await.unwrap(),(covered,json!({}),n));
+        assert_eq!(model.inbox.load(Ordering::SeqCst),1);
+        assert_eq!(model.model.load(Ordering::SeqCst),0);
+    }).await;
+}

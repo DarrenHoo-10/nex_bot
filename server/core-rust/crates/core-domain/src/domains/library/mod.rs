@@ -17,6 +17,9 @@ pub struct Vector {
 pub trait Retrieval: Send + Sync {
     fn lexical(&self, query: &str, fields: &[(&str, &str)], title_weight: u8) -> Vec<usize>;
     fn similarity(&self, query: &Vector, stored: &[u8]) -> Option<f64>;
+    /// None means no provider accepted the batch. Report ambiguous transport
+    /// outcomes as UnknownEffect, Timeout or Internal. Other errors must be
+    /// definite pre-dispatch failures or explicit refusals.
     fn embed<'a>(&'a self, texts: &'a [String]) -> Reply<'a, Option<Vec<Vector>>>;
     fn rerank<'a>(&'a self, query: &'a str, texts: &'a [String]) -> Reply<'a, Option<Vec<f64>>>;
 }
@@ -57,10 +60,26 @@ pub trait Policy: Send + Sync {
     fn looks_secret(&self, text: &str) -> bool;
     fn permission_memory(&self, text: &str) -> bool;
 }
+/// Only the first line reaches the indexer. Do not put this in the catalog.
+pub struct NoteIndexInput {
+    pub id: String,
+    pub version: i64,
+    pub title: String,
+    pub first_line: String,
+    pub aliases: Vec<String>,
+    pub sensitivity: String,
+}
 /// The catalog query projects authorized headers only. Page bodies, historical
 /// versions and document vectors must use the same D27 visibility predicates.
 pub trait Sources<T>: Policy {
     fn catalog<'a>(&'a self, tx: &'a mut T) -> Reply<'a, Snapshot>;
+    /// Fetch one live note under the current workspace, owner, visibility and
+    /// forgetting rules. Return None for a retracted, forgotten or hidden ID.
+    fn note_index_input<'a>(
+        &'a self,
+        tx: &'a mut T,
+        id: &'a str,
+    ) -> Reply<'a, Option<NoteIndexInput>>;
     /// Only the requested live IDs. Readers cap each fetch at 32.
     fn pages<'a>(&'a self, tx: &'a mut T, ids: &'a [String]) -> Reply<'a, Vec<Document>>;
     /// D27's document index, ranked over all visible pages in scope. Apply
@@ -114,9 +133,18 @@ impl Change<'_> {
 }
 pub trait MemoryWrite<T>: Sources<T> {
     /// Scan ALL authorized D27 documents, including those without a catalog
-    /// entry or a first chunk. Return at most limit IDs in byte order after
-    /// the exclusive cursor. Use the source index, never the vector tables.
+    /// entry or a first chunk. Return the first limit IDs in byte order
+    /// after the exclusive cursor, fewer only at EOF. Use the source index.
+    /// Incomplete reads must fail, as absence authorizes projection cleanup.
     fn document_ids_after<'a>(
+        &'a self,
+        tx: &'a mut T,
+        after: &'a str,
+        limit: usize,
+    ) -> Reply<'a, Vec<String>>;
+    /// Same cursor and completeness requirements for notes. Include notes
+    /// that have no projection at all. Do not load the catalog or note bodies.
+    fn note_ids_after<'a>(
         &'a self,
         tx: &'a mut T,
         after: &'a str,

@@ -59,11 +59,10 @@ pub struct Started {
     pub message_id: String,
 }
 
-/// D07 returns only visible, non-topic DM rows. D15 provides the organization
-/// chat separately. Both use the current workspace and snapshot, including PgRead.
+/// D07 returns only visible, non-topic DM rows. D22 reads the organizer
+/// queue from the same snapshot, including PgRead.
 pub trait MailReader<T>: Send + Sync {
     fn unread<'a>(&'a self, tx: &'a mut T, bot: &'a str, after: i64) -> Pending<'a, Unread>;
-    fn organization_task<'a>(&'a self, tx: &'a mut T, bot: &'a str) -> Pending<'a, Option<String>>;
 }
 /// D07 authenticates the actor as ExternalBot, never as owner. All operations
 /// share the caller's transaction. No HTTP or other external I/O inside it.

@@ -59,13 +59,11 @@ async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
         .expect("authorized")
 }
 
+mod desk;
 struct Adapter;
 impl<T: Send> MailReader<T> for Adapter {
     fn unread<'a>(&'a self, _: &'a mut T, _: &'a str, _: i64) -> Pending<'a, Unread> {
         Box::pin(async { Ok(Unread { count: 0, seq: 0 }) })
-    }
-    fn organization_task<'a>(&'a self, _: &'a mut T, _: &'a str) -> Pending<'a, Option<String>> {
-        Box::pin(async { Ok(None) })
     }
 }
 impl Mail<PgWrite> for Adapter {
@@ -232,6 +230,9 @@ impl<T: Send> ExternalReader<T> for Adapter {
     }
 }
 impl Runtime<PgWrite> for Adapter {
+    fn organizer(&self, _domain: organizer::Domain) -> Option<&dyn organizer::Sources<PgWrite>> {
+        Some(self)
+    }
     fn directory<'a>(&'a self, _: &'a mut PgWrite, v: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
             match v {
@@ -276,16 +277,6 @@ impl Runtime<PgWrite> for Adapter {
             assert_eq!(hash, sha("test-device"));
             Ok(Some(("device".into(), "fixture".into())))
         })
-    }
-    fn organize<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a str,
-        _: i64,
-        _: Option<&'a Value>,
-    ) -> Pending<'a, Value> {
-        Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
 fn json_response(r: Response) -> Value {

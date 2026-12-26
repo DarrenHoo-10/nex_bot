@@ -147,11 +147,7 @@ fn reminder_three_calendar_days_and_encrypted_interests() {
     use reminders::Reminders;
     let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
     let mut r = Reminders::load(1, json!({}), &cipher).unwrap();
-    let at = chrono::DateTime::parse_from_rfc3339("2026-03-07T10:00:00-05:00")
-        .unwrap()
-        .timestamp_millis();
-    r.set_offset("Asia/Shanghai", at, 8 * 3600);
-    r.set_offset("America/New_York", at, -5 * 3600);
+    let at = 1_772_895_600_000; // New York, 2026-03-07 10:00
     let bots = [json!({"id":"b"})];
     r.update(&json!({"enabled":true,"botId":"b","hour":10,"timeZone":"America/New_York","days":7,"version":1,"focus":"读书"}),&r.view(&bots,&[],at).unwrap(),&Rules,at).unwrap();
     let items = [json!({"key":"a","kind":"chapter","title":"读书","high":true,"muted":false})];
@@ -166,10 +162,8 @@ fn reminder_three_calendar_days_and_encrypted_interests() {
     let raw = r.encode(&cipher).unwrap();
     assert!(!raw.contains("读书"));
     let mut r = Reminders::load(2, serde_json::from_str(&raw).unwrap(), &cipher).unwrap();
-    r.set_offset("America/New_York", at, -5 * 3600);
     assert!(r.digest(&items, false, at).unwrap().is_none());
     let later = at + 71 * 3600000;
-    r.set_offset("America/New_York", later, -4 * 3600);
     let (source, _) = r.digest(&items, false, later).unwrap().unwrap();
     assert!(r.can_notify("b", &source, &items, later).unwrap());
     assert!(!r.can_notify("b", &source, &[], later).unwrap());
@@ -431,17 +425,80 @@ fn private_notes_and_completed_reviews_do_not_leak_or_repeat() {
     )
     .unwrap();
     let at = 100 * 86400000 + 2 * 3600000;
-    r.set_offset("Asia/Shanghai", at, 28800);
     let day = r.review_day(at).unwrap().unwrap();
     r.state["reviewedDay"] = json!(day);
     r.state["lastDay"] = json!(day);
-    let mut saved = reminders::Reminders::load(
+    let saved = reminders::Reminders::load(
         2,
         serde_json::from_str(&r.encode(&cipher).unwrap()).unwrap(),
         &cipher,
     )
     .unwrap();
-    saved.set_offset("Asia/Shanghai", at + 60000, 28800);
     assert!(saved.review_day(at + 60000).unwrap().is_none());
     assert!(!saved.due(at + 60000).unwrap());
+}
+
+#[test]
+fn matter_dates_use_historical_shanghai_calendar() {
+    assert_eq!(matters::date(646_845_000_000).unwrap(), "07-02");
+    assert_eq!(matters::format_date(646_845_000_000), "1990-07-02 00:10");
+    assert_eq!(matters::format_date(1_798_732_799_999), "2026-12-31 23:59");
+    assert_eq!(matters::format_date(1_798_732_800_000), "2027-01-01 00:00");
+    assert!(matters::format_date(0).is_empty());
+    assert!(matters::format_date(i64::MAX).is_empty());
+}
+
+#[test]
+fn reminder_zone_changes_are_atomic_and_snooze_crosses_fall_back() {
+    let cipher = WorkspaceCipher::from_root(&[3; 32], None).unwrap();
+    let mut r = reminders::Reminders::load(1, json!({}), &cipher).unwrap();
+    let bots = [json!({"id":"b"})];
+    let items = [json!({"key":"k","kind":"chapter","high":true})];
+    let at = 1_793_455_200_000; // New York, 2026-10-31 10:00
+    let mut opts = json!({"enabled":true,"botId":"b","hour":10,"timeZone":"America/New_York","days":7,"version":1});
+    r.update(&opts, &r.view(&bots, &items, at).unwrap(), &Rules, at)
+        .unwrap();
+    assert!(r.due(at).unwrap());
+    opts["timeZone"] = json!("Invalid/Zone");
+    let e = r
+        .update(&opts, &r.view(&bots, &items, at).unwrap(), &Rules, at)
+        .unwrap_err();
+    assert_eq!(e.public().message, "提醒时区无效");
+    assert!(r.due(at).unwrap());
+    opts["timeZone"] = json!("+05:45");
+    opts["focus"] = json!("x");
+    assert!(
+        r.update(&opts, &r.view(&bots, &items, at).unwrap(), &Rules, at)
+            .is_err()
+    );
+    assert!(r.due(at).unwrap());
+    r.update(
+        &json!({"version":1,"key":"k","action":"later"}),
+        &r.view(&bots, &items, at).unwrap(),
+        &Rules,
+        at,
+    )
+    .unwrap();
+    assert_eq!(r.state["marks"]["k"]["later"], "2026-11-03");
+    assert!(
+        r.digest(&items, false, at + 72 * 3_600_000)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        r.digest(&items, false, at + 73 * 3_600_000)
+            .unwrap()
+            .unwrap()
+            .0,
+        "knowledge-reminder:2026-11-03"
+    );
+    opts["focus"] = json!("");
+    r.update(&opts, &r.view(&bots, &items, at).unwrap(), &Rules, at)
+        .unwrap();
+    assert!(!r.due(at + 97 * 3_600_000).unwrap());
+    let morning = crate::zone::Zone::parse("+05:45")
+        .unwrap()
+        .at("2026-11-05".parse().unwrap(), "10:00")
+        .unwrap();
+    assert!(r.due(morning).unwrap());
 }

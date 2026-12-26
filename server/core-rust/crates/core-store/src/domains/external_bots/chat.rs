@@ -105,10 +105,9 @@ impl<M: Send> PgTx<M> {
             )
         }
         let mut task = String::new();
-        let task_chat = port.organization_task(self, bot).await?;
-        if let Some(t) = task_chat.as_deref().and_then(|s| s.strip_prefix("task:")) {
+        if let Some(t) = self.organizer_unread(bot).await? {
             task = format!(":{t}");
-            chats.push(json!({"chatId":task_chat,"kind":"task","name":"后台整理任务","unread":1}))
+            chats.push(json!({"chatId":format!("task:{t}"),"kind":"task","name":"后台整理任务","unread":1}))
         }
         if signal {
             let wake = !chats.is_empty();
@@ -136,8 +135,8 @@ impl PgWrite {
         let bot = get(row, "bot_id")?;
         let wid = self.context().wid();
         let limit = limit.clamp(1, 100);
-        if chat.starts_with("task:") {
-            return svc.port.organize(self, bot, chat, limit, None).await;
+        if let Some(id) = chat.strip_prefix("task:") {
+            return self.read_organizer(svc.port, bot, id, limit as usize).await;
         }
         let mut messages = vec![];
         let mut view = json!({"chatId":chat,"kind":"dm"});
@@ -224,16 +223,11 @@ impl PgWrite {
         chat: &str,
         v: &Value,
     ) -> Result<Value> {
-        if chat.starts_with("task:") {
-            return svc
-                .port
-                .organize(
-                    self,
-                    &bot.id,
-                    chat,
-                    0,
-                    Some(v.get("text").filter(|t| !t.is_null()).unwrap_or(v)),
-                )
+        if let Some(id) = chat.strip_prefix("task:") {
+            let key = optional(&v["opKey"], 120)?;
+            let body = v.get("text").filter(|t| !t.is_null()).unwrap_or(v);
+            return self
+                .submit_organizer(svc.port, &bot.id, id, key, body)
                 .await;
         }
         let files = attachments(v)?;

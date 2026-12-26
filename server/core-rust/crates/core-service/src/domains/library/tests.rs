@@ -111,6 +111,17 @@ impl RequestAuth for Auth {
         })
     }
 }
+#[derive(Default)]
+struct IndexFixture {
+    notes: Vec<Value>,
+    embedded: Vec<String>,
+    match_text: Option<String>,
+    reads: usize,
+    change_on_embed: Option<fn(&mut Vec<Value>)>,
+    page_locks: Option<Uuid>,
+    blocked_moves: std::collections::HashSet<String>,
+}
+
 #[derive(Default, Clone)]
 struct Memory(
     Arc<std::sync::Mutex<Vec<(String, Page)>>>,
@@ -119,6 +130,7 @@ struct Memory(
     Arc<std::sync::atomic::AtomicBool>,
     Arc<std::sync::atomic::AtomicBool>,
     Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::Mutex<IndexFixture>>,
 );
 impl Policy for Memory {
     fn sensitive_words(&self, s: &str) -> Vec<String> {
@@ -142,7 +154,39 @@ impl<T: Send> Sources<T> for Memory {
             for d in &mut s.documents {
                 d.page.content = String::new();
             }
+            for n in &mut s.notes {
+                n.as_object_mut().unwrap().remove("content");
+            }
             Ok(s)
+        })
+    }
+    fn note_index_input<'a>(
+        &'a self,
+        _: &'a mut T,
+        id: &'a str,
+    ) -> Reply<'a, Option<NoteIndexInput>> {
+        Box::pin(async move {
+            let mut state = self.6.lock().unwrap();
+            state.reads += 1;
+            Ok(state
+                .notes
+                .iter()
+                .find(|n| n["id"] == id && n["hidden"] != true)
+                .map(|n| NoteIndexInput {
+                    id: id.into(),
+                    version: n["version"].as_i64().unwrap(),
+                    title: string(&n["title"]).into(),
+                    first_line: string(&n["content"])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .into(),
+                    aliases: array(&n["aliases"])
+                        .iter()
+                        .map(|v| string(v).to_owned())
+                        .collect(),
+                    sensitivity: string(&n["sensitivity"]).into(),
+                }))
         })
     }
     fn pages<'a>(&'a self, tx: &'a mut T, ids: &'a [String]) -> Reply<'a, Vec<Document>> {
@@ -222,6 +266,15 @@ impl<T: Send> Sources<T> for Memory {
                 enabled: true,
                 bots: vec![json!({"id":"b","name":"Bot"})],
                 documents,
+                notes: self
+                    .6
+                    .lock()
+                    .unwrap()
+                    .notes
+                    .iter()
+                    .filter(|n| n["hidden"] != true)
+                    .cloned()
+                    .collect(),
                 ..Default::default()
             })
         })
@@ -248,6 +301,27 @@ impl MemoryWrite<PgWrite> for Memory {
             Ok(ids)
         })
     }
+    fn note_ids_after<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        after: &'a str,
+        limit: usize,
+    ) -> Reply<'a, Vec<String>> {
+        Box::pin(async move {
+            let mut ids = self
+                .6
+                .lock()
+                .unwrap()
+                .notes
+                .iter()
+                .filter(|n| n["hidden"] != true && string(&n["id"]) > after)
+                .map(|n| string(&n["id"]).to_owned())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids.truncate(limit);
+            Ok(ids)
+        })
+    }
     fn lock_delete_target<'a>(&'a self, tx: &'a mut PgWrite, _: &'a str, _: bool) -> Reply<'a, ()> {
         // Fixture membership changes use the same workspace workflow lock.
         Box::pin(async move { tx.lock_workflow().await })
@@ -262,12 +336,26 @@ impl MemoryWrite<PgWrite> for Memory {
     }
     fn change<'a>(
         &'a self,
-        _: &'a mut PgWrite,
+        tx: &'a mut PgWrite,
         change: Change<'a>,
         _: &'a str,
         _: i64,
     ) -> Reply<'a, ()> {
         Box::pin(async move {
+            // Stand in for D27's row lock using the same PgWrite and a
+            // real FOR UPDATE, before changing the fixture's in-memory copy.
+            let ticket = self.6.lock().unwrap().page_locks;
+            if let Some(ticket) = ticket
+                && let Change::Put { page, .. } = &change
+                && page.slug.starts_with("page-")
+            {
+                tx.library_draft_flight(&page.slug, ticket).await?;
+            }
+            if let Change::Move { page, .. } = &change
+                && self.6.lock().unwrap().blocked_moves.contains(&page.id)
+            {
+                return Err(CoreError::Busy);
+            }
             let mut docs = self.0.lock().unwrap();
             match change {
                 Change::Put {
@@ -361,17 +449,36 @@ impl Retrieval for Memory {
     fn similarity(&self, _: &Vector, stored: &[u8]) -> Option<f64> {
         Some(f32::from_le_bytes(stored.try_into().ok()?) as f64)
     }
-    fn embed<'a>(&'a self, _: &'a [String]) -> Reply<'a, Option<Vec<Vector>>> {
+    fn embed<'a>(&'a self, texts: &'a [String]) -> Reply<'a, Option<Vec<Vector>>> {
         self.2.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut state = self.6.lock().unwrap();
+            state.embedded.extend_from_slice(texts);
+            if let Some(change) = state.change_on_embed.take() {
+                change(&mut state.notes);
+            }
+        }
         if self.5.load(Ordering::SeqCst) {
             return Box::pin(async { Err(CoreError::Timeout) });
         }
         if self.4.load(Ordering::SeqCst) {
-            return Box::pin(async {
-                Ok(Some(vec![Vector {
-                    model: "demo".into(),
-                    values: vec![1.0],
-                }]))
+            let match_text = self.6.lock().unwrap().match_text.clone();
+            return Box::pin(async move {
+                Ok(Some(
+                    texts
+                        .iter()
+                        .map(|text| Vector {
+                            model: "demo".into(),
+                            values: vec![
+                                if match_text.as_ref().is_none_or(|needle| needle == text) {
+                                    1.0
+                                } else {
+                                    0.1
+                                },
+                            ],
+                        })
+                        .collect(),
+                ))
             });
         }
         Box::pin(async {
@@ -620,6 +727,7 @@ struct Model {
     saved: Arc<std::sync::Mutex<String>>,
     second: Arc<std::sync::atomic::AtomicBool>,
     unavailable: Arc<std::sync::atomic::AtomicBool>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
     error: Arc<std::sync::atomic::AtomicBool>,
     lookups: Arc<std::sync::atomic::AtomicUsize>,
     pending: Arc<std::sync::atomic::AtomicBool>,
@@ -668,17 +776,29 @@ impl work::Organizer<PgWrite> for Model {
     }
     fn receipt<'a>(
         &'a self,
-        _: &'a mut PgWrite,
+        tx: &'a mut PgWrite,
         key: &'a str,
         external: bool,
     ) -> Reply<'a, work::Answer> {
         assert!(external);
         self.lookups.fetch_add(1, Ordering::SeqCst);
+        if self.dropped.load(Ordering::SeqCst) {
+            return Box::pin(async { Ok(work::Answer::Dropped) });
+        }
         if self.unavailable.load(Ordering::SeqCst) {
             return Box::pin(async { Ok(work::Answer::Unavailable) });
         }
         if self.error.load(Ordering::SeqCst) {
-            return Box::pin(async { Err(CoreError::Timeout) });
+            return Box::pin(async move {
+                use core_store::events::{InputKey, InputScope, RequestHash};
+                let input = InputKey {
+                    scope: InputScope::Conversation("test-receipt".into()),
+                    client_id: key.into(),
+                };
+                tx.reserve_input(input, RequestHash::of(b"lookup")).await?;
+                tx.notify_on_commit("failed.lookup");
+                Err(CoreError::Timeout)
+            });
         }
         assert_eq!(*self.saved.lock().unwrap(), key);
         let answer = if self.pending.load(Ordering::SeqCst) {
@@ -1210,8 +1330,8 @@ async fn ten_thousand_page_organizer_write_lock() {
         let mut inv=tx.library_projects(&m).await.unwrap();
         assert_eq!(inv.books[0].pages.len(),10000);
         let loaded=start.elapsed();
-        let errors=tx.library_apply_matters(&m,&mut inv,&batch,&HashMap::new(),&changes,200).await.unwrap();
-        assert!(errors.is_empty());
+        let outcomes=tx.library_apply_matters(&m,&mut inv,&batch,&HashMap::new(),&changes.iter().collect::<Vec<_>>(),200).await.unwrap();
+        assert_eq!(outcomes,vec![core_store::domains::library::PageOutcome::Applied;8]);
         assert_eq!(projects::existing(&inv,"repo").unwrap().pages.len(),9);
         tx.commit().await.unwrap();
         eprintln!("D26 10000 pages organizer lock through commit={:?}, headers={loaded:?}, 8 writes",start.elapsed());
@@ -1260,3 +1380,9 @@ mod reconciliation_tests;
 
 #[path = "dcp_tests.rs"]
 mod dcp_tests;
+
+#[path = "index_tests.rs"]
+mod index_tests;
+
+#[path = "batch_tests.rs"]
+mod batch_tests;

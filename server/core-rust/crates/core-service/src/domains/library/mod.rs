@@ -27,6 +27,7 @@ use std::{
 };
 mod cli;
 mod commands;
+mod organizer;
 mod regroup;
 mod worker;
 use commands::CommandReply;
@@ -210,7 +211,7 @@ async fn read(
                 "memories" => s.feed(&inv),
                 "reminders" => {
                     let at = now(&state)?;
-                    let prefs = tx.library_reminders(&svc.cipher, at).await?;
+                    let prefs = tx.library_reminders(&svc.cipher).await?;
                     let mut input = svc.reminders.inputs(&mut tx, &prefs.state, at).await?;
                     insights::evaluate(
                         &inv,
@@ -328,7 +329,7 @@ async fn write(
         }
         "shares" => tx.library_share(&inv, &*svc.memory, body, at).await?,
         "reminders" => {
-            let mut prefs = tx.library_reminders(&svc.cipher, at).await?;
+            let mut prefs = tx.library_reminders(&svc.cipher).await?;
             let s = inv.render(&*svc.memory);
             let mut before = svc.publisher.inputs(&mut tx, &prefs.state, at).await?;
             insights::evaluate(
@@ -340,12 +341,6 @@ async fn write(
                 at,
             );
             let view = prefs.view(&inv.source.bots, &prefs.candidates(&s, &before, at), at)?;
-            if let Some(zone) = body["timeZone"]
-                .as_str()
-                .filter(|s| s.len() <= 100 && *s != prefs.state["options"]["timeZone"])
-            {
-                tx.library_offset(&mut prefs, zone, at).await?;
-            }
             prefs.update(body, &view, &*svc.memory, at)?;
             tx.library_save_reminders(&mut prefs, &svc.cipher, at)
                 .await?;
@@ -650,7 +645,7 @@ pub async fn can_notify(
     if !inv.source.bots.iter().any(|b| b["id"] == bot) {
         return Ok(false);
     }
-    let prefs = tx.library_reminders(&svc.cipher, at).await?;
+    let prefs = tx.library_reminders(&svc.cipher).await?;
     let mut inputs = svc.reminders.inputs(&mut tx, &prefs.state, at).await?;
     let shelf = inv.render(&*svc.reader);
     insights::evaluate(

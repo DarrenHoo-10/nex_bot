@@ -52,16 +52,6 @@ impl<M: Send, A: MailQueries<PgTx<M>>> external::MailReader<PgTx<M>> for Bridge<
             Ok(Unread { count, seq })
         })
     }
-    fn organization_task<'a>(
-        &'a self,
-        tx: &'a mut PgTx<M>,
-        bot: &'a str,
-    ) -> Pending<'a, Option<String>> {
-        Box::pin(async move {
-            check_reader(tx, bot).await?;
-            self.adjacent.organization_task(tx, bot).await
-        })
-    }
 }
 
 impl<M: Send, A: MailQueries<PgTx<M>>> external::ExternalReader<PgTx<M>> for Bridge<A> {

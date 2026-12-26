@@ -2,10 +2,37 @@ use super::*;
 use core_domain::legacy_digest::hash;
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct Ticket {
     pub kind: String,
     pub id: String,
     pub token: Uuid,
+    pub step: i64,
+}
+pub struct IndexView {
+    pub version: i64,
+    pub lines: Vec<work::Line>,
+    pub document: Option<(Book, Page)>,
+}
+impl IndexView {
+    pub(super) fn document(book: Book, page: Page, policy: &dyn Policy) -> Self {
+        let aliases = page
+            .matter
+            .as_ref()
+            .map_or(&[][..], |m| array(&m["aliases"]));
+        let lines = work::lines(
+            &page.title,
+            &page.summary,
+            aliases,
+            Some(&page.content),
+            policy,
+        );
+        Self {
+            version: page.version,
+            lines,
+            document: Some((book, page)),
+        }
+    }
 }
 pub struct StoredVector {
     pub id: String,
@@ -15,15 +42,42 @@ pub struct StoredVector {
     pub bytes: Vec<u8>,
 }
 impl<M: Send> PgTx<M> {
+    pub(super) async fn library_note_view(
+        &mut self,
+        reader: &dyn Sources<Self>,
+        id: &str,
+    ) -> Result<Option<IndexView>> {
+        let Some(n) = reader.note_index_input(self, id).await? else {
+            return Ok(None);
+        };
+        if n.id != id || n.first_line.contains(['\r', '\n']) {
+            return Err(CoreError::Invalid);
+        }
+        if n.sensitivity != "normal" {
+            return Ok(None);
+        }
+        let aliases = n.aliases.into_iter().map(Value::String).collect::<Vec<_>>();
+        let lines = work::lines(&n.title, &n.first_line, &aliases, None, reader);
+        Ok(Some(IndexView {
+            version: n.version,
+            lines,
+            document: None,
+        }))
+    }
     pub async fn library_current(&mut self, t: &Ticket) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4)")
-            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).fetch_one(self.connection()).await.map_err(db_error)
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807)")
+            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(t.step).fetch_one(self.connection()).await.map_err(db_error)
     }
     pub async fn library_due(&mut self, now: i64) -> Result<Vec<Ticket>> {
-        let rows=sqlx::query_as::<_,(String,String,Uuid)>("SELECT kind,ref,ticket FROM app.library_work WHERE wid=$1 AND due_at<=$2 ORDER BY due_at,kind,ref LIMIT 16").bind(self.context().wid()).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        let rows=sqlx::query_as::<_,(String,String,Uuid,i64)>("SELECT kind,ref,ticket,step FROM app.library_work WHERE wid=$1 AND due_at<=$2 AND due_at<>9223372036854775807 ORDER BY due_at,kind,ref LIMIT 16").bind(self.context().wid()).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
         Ok(rows
             .into_iter()
-            .map(|(kind, id, token)| Ticket { kind, id, token })
+            .map(|(kind, id, token, step)| Ticket {
+                kind,
+                id,
+                token,
+                step,
+            })
             .collect())
     }
     pub async fn library_vectors(
@@ -62,8 +116,8 @@ impl<M: Send> PgTx<M> {
 }
 impl PgWrite {
     pub async fn library_current_locked(&mut self, t: &Ticket) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 FOR UPDATE)")
-            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).fetch_one(self.connection()).await.map_err(db_error)
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807 FOR UPDATE)")
+            .bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(t.step).fetch_one(self.connection()).await.map_err(db_error)
     }
     /// D27 can call this even before its migration has attached source triggers.
     pub async fn library_invalidate(&mut self, id: &str, deleted: bool) -> Result<()> {
@@ -106,24 +160,30 @@ impl PgWrite {
         Ok(())
     }
     pub async fn library_chunks(&mut self, page: &Page) -> Result<()> {
+        self.update_chunks(page).await.map(|_| ())
+    }
+    pub(super) async fn update_chunks(&mut self, page: &Page) -> Result<(i64, i64)> {
+        let mut written = 0;
         let wid = self.context().wid();
         let data=chunks::chunks(&page.content).into_iter().enumerate().map(|(i,c)|json!({"i":i,"h":c.heading,"s":c.start,"e":c.end,"body":c.content,"digest":c.digest})).collect::<Vec<_>>();
         for batch in data.chunks(256) {
-            sqlx::query("INSERT INTO app.document_chunks(wid,document_id,chunk_index,heading_path,start_line,end_line,content,content_hash,updated_at)
+            written+=sqlx::query("INSERT INTO app.document_chunks(wid,document_id,chunk_index,heading_path,start_line,end_line,content,content_hash,updated_at)
              SELECT $1,$2,i,h,s,e,body,digest,$3 FROM jsonb_to_recordset($4::jsonb) AS c(i bigint,h text,s bigint,e bigint,body text,digest text)
-             ON CONFLICT(wid,document_id,chunk_index) DO UPDATE SET heading_path=excluded.heading_path,start_line=excluded.start_line,end_line=excluded.end_line,content=excluded.content,content_hash=excluded.content_hash,updated_at=excluded.updated_at WHERE document_chunks.content_hash<>excluded.content_hash")
-             .bind(wid).bind(&page.id).bind(page.updated_at).bind(json!(batch)).execute(self.connection()).await.map_err(db_error)?;
+             ON CONFLICT(wid,document_id,chunk_index) DO UPDATE SET heading_path=excluded.heading_path,start_line=excluded.start_line,end_line=excluded.end_line,content=excluded.content,content_hash=excluded.content_hash,updated_at=excluded.updated_at
+             WHERE (document_chunks.heading_path,document_chunks.start_line,document_chunks.end_line,document_chunks.content,document_chunks.content_hash)
+                IS DISTINCT FROM (excluded.heading_path,excluded.start_line,excluded.end_line,excluded.content,excluded.content_hash)")
+             .bind(wid).bind(&page.id).bind(page.updated_at).bind(json!(batch)).execute(self.connection()).await.map_err(db_error)?.rows_affected() as i64;
         }
-        sqlx::query(
-            "DELETE FROM app.document_chunks WHERE wid=$1 AND document_id=$2 AND chunk_index >= $3",
+        let deleted=sqlx::query(
+            "DELETE FROM app.document_chunks WHERE wid=$1 AND document_id=$2 AND (chunk_index<0 OR chunk_index >= $3)",
         )
         .bind(wid)
         .bind(&page.id)
         .bind(data.len() as i64)
         .execute(self.connection())
         .await
-        .map_err(db_error)?;
-        Ok(())
+        .map_err(db_error)?.rows_affected() as i64;
+        Ok((written, deleted))
     }
     pub async fn library_finish_index(
         &mut self,
@@ -135,12 +195,14 @@ impl PgWrite {
     ) -> Result<bool> {
         let wid = self.context().wid();
         let n = sqlx::query(
-            "DELETE FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4",
+            "DELETE FROM app.library_work WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4
+               AND step=$5 AND embedding IS NULL AND due_at<>9223372036854775807",
         )
         .bind(wid)
         .bind(&t.kind)
         .bind(&t.id)
         .bind(t.token)
+        .bind(t.step)
         .execute(self.connection())
         .await
         .map_err(db_error)?
@@ -154,7 +216,18 @@ impl PgWrite {
             }
             self.library_chunks(p).await?
         }
-        if !vectors.is_empty() && vectors.len() != lines.len() {
+        self.library_write_vectors(t, lines, vectors, now).await?;
+        Ok(true)
+    }
+    pub(super) async fn library_write_vectors(
+        &mut self,
+        t: &Ticket,
+        lines: &[work::Line],
+        vectors: &[Vector],
+        now: i64,
+    ) -> Result<()> {
+        let wid = self.context().wid();
+        if vectors.len() != lines.len() {
             return Err(CoreError::Invalid);
         }
         for (line, v) in lines.iter().zip(vectors) {
@@ -180,24 +253,25 @@ impl PgWrite {
             };
             q.execute(self.connection()).await.map_err(db_error)?;
         }
-        Ok(true)
+        Ok(())
     }
     pub async fn library_retry(&mut self, t: &Ticket, now: i64) -> Result<()> {
-        sqlx::query("UPDATE app.library_work SET failures=failures+1,due_at=$5+least(3600000,1000*(1::bigint<<least(12,failures)::int)) WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4").bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE app.library_work SET failures=failures+1,due_at=$5+least(3600000,1000*(1::bigint<<least(12,failures)::int)) WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$6 AND embedding IS NULL AND due_at<>9223372036854775807").bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(now).bind(t.step).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
 }
 impl<M: Send> PgTx<M> {
     pub async fn library_ticket(&mut self, id: &str) -> Result<Option<Ticket>> {
-        Ok(sqlx::query_scalar(
-            "SELECT ticket FROM app.library_work WHERE wid=$1 AND ref=$2 AND kind='document'",
+        Ok(sqlx::query_as(
+            "SELECT ticket,step FROM app.library_work WHERE wid=$1 AND ref=$2 AND kind='document'",
         )
         .bind(self.context().wid())
         .bind(id)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?
-        .map(|token| Ticket {
+        .map(|(token, step)| Ticket {
+            step,
             kind: "document".into(),
             id: id.into(),
             token,
@@ -207,13 +281,11 @@ impl<M: Send> PgTx<M> {
 
 impl<M: Send> PgTx<M> {
     pub async fn library_needs_scan(&mut self) -> Result<bool> {
-        sqlx::query_scalar(
-            "SELECT NOT EXISTS(SELECT FROM app.library_vector_scan WHERE wid=$1 AND finished)",
-        )
-        .bind(self.context().wid())
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)
+        sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.library_index_audit WHERE wid=$1)")
+            .bind(self.context().wid())
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)
     }
 
     pub async fn library_missing_lines(
@@ -221,29 +293,32 @@ impl<M: Send> PgTx<M> {
         id: &str,
         lines: &mut Vec<work::Line>,
     ) -> Result<()> {
-        let mut after = (-1i64, -1i64);
+        // Backfill may encounter several models at one position. An older
+        // model must not hide a matching line committed before a restart.
+        let mut after = (-1i64, -1i64, String::new());
         let mut existing = std::collections::HashSet::new();
         loop {
             let rows = sqlx::query_as::<_, (i64, i64, String)>(
-                "SELECT DISTINCT ON (chunk_index,line_index) chunk_index,line_index,line_hash
+                "SELECT DISTINCT chunk_index,line_index,line_hash
                  FROM (
-                    SELECT chunk_index,line_index,line_hash,model FROM app.document_chunk_vectors
+                    SELECT chunk_index,line_index,line_hash FROM app.document_chunk_vectors
                     WHERE wid=$1 AND document_id=$2
-                    UNION ALL SELECT -1,piece,content_hash,model FROM app.matter_vectors
+                    UNION ALL SELECT -1,piece,content_hash FROM app.matter_vectors
                     WHERE wid=$1 AND document_id=$2
-                 ) v WHERE (chunk_index,line_index)>($3,$4)
-                 ORDER BY chunk_index,line_index,model LIMIT 256",
+                 ) v WHERE (chunk_index,line_index,line_hash)>($3,$4,$5)
+                 ORDER BY chunk_index,line_index,line_hash LIMIT 256",
             )
             .bind(self.context().wid())
             .bind(id)
             .bind(after.0)
             .bind(after.1)
+            .bind(&after.2)
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
             let done = rows.len() < 256;
             for (c, l, h) in rows {
-                after = (c, l);
+                after = (c, l, h.clone());
                 existing.insert((c, l, h));
             }
             if done {
@@ -251,71 +326,6 @@ impl<M: Send> PgTx<M> {
             }
         }
         lines.retain(|l| !existing.contains(&(l.chunk, l.line, hash(&l.text))));
-        Ok(())
-    }
-}
-impl PgWrite {
-    /// Run only when foreground indexing is idle. A restart resumes after
-    /// the last committed group. The job queue contains IDs, never text.
-    pub async fn library_scan_missing(&mut self, mem: &dyn MemoryWrite<Self>) -> Result<()> {
-        self.lock_workflow().await?;
-        let wid = self.context().wid();
-        let cursor: Option<String> = sqlx::query_scalar(
-            "SELECT after_id FROM app.library_vector_scan WHERE wid=$1 AND NOT finished FOR UPDATE",
-        )
-        .bind(wid)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?;
-        if cursor.is_none() && !self.library_needs_scan().await? {
-            return Ok(());
-        }
-        let after = cursor.as_deref().unwrap_or("");
-        let rows = mem.document_ids_after(self, after, 4).await?;
-        if rows.len() > 4
-            || rows.first().is_some_and(|k| k.as_str() <= after)
-            || rows.windows(2).any(|v| v[0] >= v[1])
-        {
-            return Err(CoreError::Invalid);
-        }
-        if !rows.is_empty() {
-            for d in mem.pages(self, &rows).await? {
-                let p = d.page;
-                if !rows.contains(&p.id) {
-                    return Err(CoreError::Forbidden);
-                }
-                let aliases: Option<String> = sqlx::query_scalar(
-                    "SELECT aliases_json FROM app.matter_pages WHERE wid=$1 AND document_id=$2",
-                )
-                .bind(wid)
-                .bind(&p.id)
-                .fetch_optional(self.connection())
-                .await
-                .map_err(db_error)?;
-                let aliases = parse(aliases.as_deref().unwrap_or("[]"))?;
-                let mut missing =
-                    work::lines(&p.title, &p.summary, array(&aliases), Some(&p.content), mem);
-                self.library_missing_lines(&p.id, &mut missing).await?;
-                let indexed:bool=sqlx::query_scalar("SELECT EXISTS (SELECT FROM app.library_page_catalog WHERE wid=$1 AND document_id=$2 AND version=$3) AND (NOT $4 OR EXISTS(SELECT FROM app.document_chunks WHERE wid=$1 AND document_id=$2 AND chunk_index=0))")
-                    .bind(wid).bind(&p.id).bind(p.version).bind(!p.content.is_empty()).fetch_one(self.connection()).await.map_err(db_error)?;
-                if !indexed || !missing.is_empty() {
-                    sqlx::query("INSERT INTO app.library_work(wid,kind,ref,due_at)
-                        SELECT $1,'backfill',$2,1 WHERE NOT EXISTS (SELECT FROM app.library_work WHERE wid=$1 AND kind='document' AND ref=$2)
-                        ON CONFLICT DO NOTHING")
-                        .bind(wid).bind(&p.id).execute(self.connection()).await.map_err(db_error)?;
-                }
-            }
-        }
-        sqlx::query(
-            "INSERT INTO app.library_vector_scan VALUES($1,$2,$3)
-            ON CONFLICT(wid) DO UPDATE SET after_id=$2,finished=$3",
-        )
-        .bind(wid)
-        .bind(rows.last().or(cursor.as_ref()).map_or("", String::as_str))
-        .bind(rows.len() < 4)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
         Ok(())
     }
 }

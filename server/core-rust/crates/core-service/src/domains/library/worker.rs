@@ -1,7 +1,7 @@
 use super::*;
 use crate::http::jobs::{Job, Owner, Run, Schedule, Stop};
 use core_domain::domains::library::work::*;
-use core_store::domains::library::Ticket;
+use core_store::domains::library::{EmbeddingResult, PageOutcome, Ticket};
 use tokio::time::Instant;
 pub struct Workers(pub Box<dyn Organizer<PgWrite>>);
 pub const JOBS: &[Job] = &[
@@ -9,7 +9,7 @@ pub const JOBS: &[Job] = &[
         name: "library.index",
         owner: Owner::Workspace,
         schedule: Schedule::Due,
-        stop: Stop::Cancel,
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(index(r)),
     },
     Job {
@@ -23,57 +23,19 @@ pub const JOBS: &[Job] = &[
         name: "library.drafts",
         owner: Owner::Workspace,
         schedule: Schedule::Every(Duration::from_secs(60)),
-        stop: Stop::Cancel,
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(compose(r)),
     },
     Job {
         name: "library.matters",
         owner: Owner::Workspace,
         schedule: Schedule::Due,
-        stop: Stop::Cancel,
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |r| Box::pin(matters_job(r)),
     },
 ];
 fn next(again: bool) -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(if again { 0 } else { 30 }))
-}
-fn input<'a>(
-    inv: &'a Inventory,
-    t: &Ticket,
-    policy: &dyn Policy,
-) -> Option<(Option<&'a Page>, Vec<Line>)> {
-    if t.kind == "note" {
-        let n = inv
-            .source
-            .notes
-            .iter()
-            .find(|n| n["id"] == t.id && n["sensitivity"] == "normal")?;
-        return Some((
-            None,
-            lines(
-                string(&n["title"]),
-                string(&n["content"]).lines().next().unwrap_or_default(),
-                array(&n["aliases"]),
-                None,
-                policy,
-            ),
-        ));
-    }
-    let p = inv
-        .books
-        .iter()
-        .flat_map(|b| &b.pages)
-        .find(|p| p.id == t.id)?;
-    Some((
-        Some(p),
-        lines(
-            &p.title,
-            &p.summary,
-            array(&p.matter.as_ref().unwrap_or(&Value::Null)["aliases"]),
-            Some(&p.content),
-            policy,
-        ),
-    ))
 }
 async fn process(
     state: &AppState,
@@ -81,18 +43,20 @@ async fn process(
     ctx: &WorkspaceContext,
     fence: &WriteFence,
     t: &Ticket,
+    stop: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    let mut tx = state.store()?.read(ctx).await?;
+    let store = state.store()?;
+    let mut tx = store.read(ctx).await?;
     if !tx.library_current(t).await? {
         return Ok(());
     }
     let source = tx.library_index_view(&*svc.reader, t).await?;
     drop(tx);
-    let Some((_, mut before)) = input(&source, t, &*svc.reader) else {
+    let Some(source) = source else {
         let mut tx = state.store()?.write(ctx, fence).await?;
         tx.library_lock().await?;
         let inv = tx.library_index_view(&*svc.memory, t).await?;
-        if input(&inv, t, &*svc.memory).is_none() {
+        if inv.is_none() {
             tx.library_finish_index(t, None, &[], &[], now(state)?)
                 .await?;
         }
@@ -101,73 +65,79 @@ async fn process(
     };
     // A ticket is invalidated by every document or ACL change. Publish the
     // catalog before the first external call, even if the provider is down.
-    if t.kind != "note"
-        && let Some((book, page)) = source
-            .books
-            .iter()
-            .find_map(|b| b.pages.iter().find(|p| p.id == t.id).map(|p| (b, p)))
-    {
+    if let Some((book, page)) = source.document {
         let mut writer = state.store()?.write(ctx, fence).await?;
         writer.library_lock().await?;
         if !writer.library_current_locked(t).await? {
             return Ok(());
         }
-        writer.library_chunks(page).await?;
+        writer.library_chunks(&page).await?;
         writer
-            .library_cache_pages(book, std::slice::from_ref(page))
+            .library_cache_pages(&book, std::slice::from_ref(&page))
             .await?;
         writer.commit().await?;
     }
-    let all_lines = (t.kind == "backfill").then(|| before.clone());
-    if all_lines.is_some() {
-        state
-            .store()?
-            .read(ctx)
-            .await?
-            .library_missing_lines(&t.id, &mut before)
+    // A foreground ticket can overlap recovery. Reuse every matching
+    // position, including other successful batches and imported note pieces.
+    let mut before = source.lines.clone();
+    store
+        .read(ctx)
+        .await?
+        .library_missing_lines(&t.id, &mut before)
+        .await?;
+    if before.is_empty() {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.library_lock().await?;
+        tx.library_finish_index(t, None, &[], &[], now(state)?)
             .await?;
+        tx.commit().await?;
+        return Ok(());
     }
-    let mut vectors = vec![];
-    for (index, batch) in before.chunks(64).enumerate() {
-        if index != 0 {
-            // Another update can retire this ticket between embedding calls.
-            let mut tx = state.store()?.read(ctx).await?;
-            if !tx.library_current(t).await? {
-                return Ok(());
-            }
-            let current = tx.library_index_view(&*svc.reader, t).await?;
-            if input(&current, t, &*svc.reader)
-                .is_none_or(|(_, lines)| &lines != all_lines.as_ref().unwrap_or(&before))
-            {
-                return Ok(());
-            }
-        }
+
+    let mut ticket = t.clone();
+    let batches = before.chunks(64);
+    let count = batches.len();
+    for (index, batch) in batches.enumerate() {
         let texts = batch.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
-        let Some(mut data) = svc.retrieval.embed(&texts).await? else {
-            // Metadata is already usable. Keep the outstanding embedding
-            // work retryable when a provider is not configured yet.
-            let mut tx = state.store()?.write(ctx, fence).await?;
-            tx.library_retry(t, now(state)?).await?;
-            tx.commit().await?;
+        let mut tx = store.write(ctx, fence).await?;
+        if !tx.library_begin_embedding(&ticket, now(state)?).await? || stop.is_cancelled() {
+            // No provider call has started. Dropping this transaction also
+            // releases the candidate on a shutdown before dispatch.
             return Ok(());
-        };
-        if data.len() != batch.len() || data.iter().any(|v| !v.valid()) {
-            return Err(CoreError::Invalid);
         }
-        vectors.append(&mut data)
+        tx.commit().await?;
+        let vectors = match svc.retrieval.embed(&texts).await {
+            Ok(Some(vectors)) => vectors,
+            Err(e @ (CoreError::UnknownEffect | CoreError::Timeout | CoreError::Internal)) => {
+                return Err(e);
+            }
+            not_sent => {
+                // No provider or a definite refusal. Only the reserved step
+                // is released. Earlier successful batches remain committed.
+                let mut tx = store.write(ctx, fence).await?;
+                tx.library_embedding_not_sent(&ticket, now(state)?).await?;
+                tx.commit().await?;
+                return not_sent.map(|_| ());
+            }
+        };
+        // Re-read authorized D27 lines after the wait. The ticket CAS inside
+        // registration protects the gap between this read and every retry.
+        let mut read = store.read(ctx).await?;
+        let current = read.library_index_view(&*svc.reader, &ticket).await?;
+        drop(read);
+        let stale =
+            current.is_none_or(|live| live.version != source.version || live.lines != source.lines);
+        let result =
+            EmbeddingResult::new(&ticket, batch, &vectors, now(state)?, index + 1 == count)?;
+        if stale {
+            // A definite response to a retired revision must not remain an
+            // uncertain charge. Discard only this batch, never its successor.
+            store.register_result(ctx, fence, &result.discard()).await?;
+            return Ok(());
+        }
+        store.register_result(ctx, fence, &result).await?;
+        ticket.step += 1;
     }
-    let mut tx = state.store()?.write(ctx, fence).await?;
-    tx.library_lock().await?;
-    let inv = tx.library_index_view(&*svc.memory, t).await?;
-    if let Some((page, latest)) = input(&inv, t, &*svc.memory)
-        && &latest == all_lines.as_ref().unwrap_or(&before)
-    {
-        tx.library_finish_index(t, page, &before, &vectors, now(state)?)
-            .await?;
-    } else {
-        tx.library_retry(t, now(state)?).await?
-    }
-    tx.commit().await?;
     Ok(())
 }
 pub(super) async fn sync_page(
@@ -179,7 +149,7 @@ pub(super) async fn sync_page(
 ) -> Result<()> {
     let ticket = state.store()?.read(ctx).await?.library_ticket(id).await?;
     if let Some(ticket) = ticket {
-        process(state, svc, ctx, fence, &ticket).await?
+        process(state, svc, ctx, fence, &ticket, &state.shutdown).await?
     }
     Ok(())
 }
@@ -191,26 +161,33 @@ async fn index(r: Run) -> Result<Option<Instant>> {
         .await?
         .library_due(now(&r.state)?)
         .await?;
-    if tickets.is_empty() && store.read(&r.context).await?.library_needs_scan().await? {
-        let mut tx = store.write(&r.context, &r.fence).await?;
-        tx.library_scan_missing(&*svc.memory).await?;
-        tx.commit().await?;
-    }
     for t in &tickets {
         if r.stop.is_cancelled() {
             break;
         }
         // Each ticket commits independently. Model latency holds no SQL locks.
-        if let Err(e) = process(&r.state, &svc, &r.context, &r.fence, t).await {
+        if let Err(e) = process(&r.state, &svc, &r.context, &r.fence, t, &r.stop).await {
             if matches!(e, CoreError::StaleFence | CoreError::Forbidden) {
                 return Err(e);
+            }
+            if matches!(e, CoreError::UnknownEffect | CoreError::Timeout) {
+                continue;
             }
             let mut tx = store.write(&r.context, &r.fence).await?;
             tx.library_retry(t, now(&r.state)?).await?;
             tx.commit().await?;
         }
     }
-    Ok(next(tickets.len() == 16))
+    // A failed comparison must not prevent unrelated foreground work.
+    // Advance one group even when there is a continuous stream of edits.
+    let scanning =
+        !r.stop.is_cancelled() && store.read(&r.context).await?.library_needs_scan().await?;
+    if scanning {
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        tx.library_scan_missing(&*svc.memory).await?;
+        tx.commit().await?;
+    }
+    Ok(next(scanning || tickets.len() == 16))
 }
 async fn remind(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
@@ -219,14 +196,14 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
     let prefs = store
         .read(&r.context)
         .await?
-        .library_reminders(&svc.cipher, at)
+        .library_reminders(&svc.cipher)
         .await?;
     if !prefs.due(at)? && prefs.review_day(at)?.is_none() {
         return Ok(None);
     }
     let mut tx = store.write(&r.context, &r.fence).await?;
     let inv = svc.write(&mut tx).await?;
-    let mut state = tx.library_reminders(&svc.cipher, at).await?;
+    let mut state = tx.library_reminders(&svc.cipher).await?;
     let bot = string(&state.state["options"]["botId"]).to_owned();
     if !inv.source.bots.iter().any(|v| v["id"] == bot) {
         return Ok(None);
@@ -327,6 +304,7 @@ pub(super) async fn draft_step(
             ..Default::default()
         });
         let req = || Request {
+            version: at,
             instruction: &instruction,
             purpose,
             bot,
@@ -344,6 +322,10 @@ pub(super) async fn draft_step(
         } else {
             delivery(w.0.model(tx, req()).await)?
         };
+        if matches!(answer, Answer::Dropped) {
+            tx.library_drop_draft(&c.id, ticket, at).await?;
+            return Ok(None);
+        }
         if f.external
             && !matches!(&answer, Answer::Pending)
             && !matches!(&answer,Answer::Ready(v) if valid(v))
@@ -383,10 +365,22 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
     let s = inv.render(&*svc.memory);
     let mut per_bot = HashMap::new();
     let mut model_busy = false;
-    for c in s.chapters.iter().filter(|c| eligible(c, &*svc.memory)) {
-        if r.stop.is_cancelled() {
+    let lane = hash("library.drafts");
+    let after = tx.library_batch_after(&lane, at).await?.unwrap_or_default();
+    let mut chapters = s
+        .chapters
+        .iter()
+        .filter(|c| eligible(c, &*svc.memory))
+        .collect::<Vec<_>>();
+    chapters.sort_by_key(|c| &c.id);
+    let split = chapters.partition_point(|c| c.id <= after);
+    chapters.rotate_left(split);
+    let mut last = after.as_str();
+    for c in chapters {
+        if r.stop.is_cancelled() || tx.batch_full() {
             break;
         }
+        last = &c.id;
         let bot = string(&c.material["composeBot"]);
         let organized = w.0.organized(&format!("library:{bot}"));
         let count = per_bot.entry(bot).or_insert(0);
@@ -397,8 +391,12 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
         if prompts::tokens(&data.to_string()) > w.0.window(bot).min(5000) {
             continue;
         }
-        let Some((n, ticket)) = tx.library_draft(c, bot, at).await? else {
-            continue;
+        tx.begin_item().await?;
+        let result = tx.library_draft(c, bot, at).await;
+        let (n, ticket) = match tx.end_item(result).await? {
+            Ok(Some(item)) => item,
+            Ok(None) | Err(CoreError::Busy | CoreError::Timeout) => continue,
+            Err(error) => return Err(error),
         };
         *count += 1;
         if !organized {
@@ -416,6 +414,9 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
             continue;
         };
         tx.library_edition(c, n, ticket, value, at).await?;
+    }
+    if last != after {
+        tx.library_batch_mark(&lane, last, 0).await?;
     }
     tx.commit().await?;
     Ok(None)
@@ -437,6 +438,7 @@ pub(super) async fn dispatch(
     let instruction = prompts::instruction(purpose, data);
     f.key = hash(&json!([purpose, bot, stamp, &instruction, data]).to_string());
     let request = || Request {
+        version: f.started,
         instruction: &instruction,
         purpose,
         bot,
@@ -446,6 +448,7 @@ pub(super) async fn dispatch(
     if f.external {
         match delivery(w.0.inbox(tx, request()).await)? {
             Answer::Pending => return Ok(Answer::Pending),
+            Answer::Dropped => return Ok(Answer::Dropped),
             Answer::Ready(v) if v[field].is_array() => return Ok(Answer::Ready(v)),
             _ => f.external = false,
         }
@@ -461,7 +464,7 @@ pub(super) async fn poll(tx: &mut PgWrite, w: &Workers, flight: &mut Flight) -> 
 
 enum Outcome {
     Idle,
-    Waiting,
+    Waiting(usize),
     Applied(usize),
     More,
 }
@@ -479,7 +482,10 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
         tx.commit().await?;
         return Ok(next(again));
     }
-    if super::regroup::regroup(&mut tx, &svc, &w, &mut inv, at).await? {
+    if tx.batch_full()
+        || super::regroup::regroup(&mut tx, &svc, &w, &mut inv, at).await?
+        || tx.batch_full()
+    {
         tx.commit().await?;
         return Ok(next(true));
     }
@@ -517,12 +523,21 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
                 continue;
             }
             for pass in 0..3 {
+                if tx.batch_full() {
+                    again = true;
+                    break 'jobs;
+                }
                 if r.stop.is_cancelled() {
                     break 'jobs;
                 }
                 match organize(&mut tx, &svc, &w, &mut inv, &c, at, budget).await? {
                     Outcome::Idle => break,
-                    Outcome::Waiting => {
+                    Outcome::Waiting(attempted) => {
+                        budget -= attempted;
+                        if tx.batch_full() || budget == 0 {
+                            again = true;
+                            break 'jobs;
+                        }
                         // Preserve ordering within a single project. Other
                         // folders in the serial scan are independent.
                         if i < n {
@@ -585,7 +600,11 @@ async fn organize(
         if matches!(answer, Answer::Pending) {
             flight.defer(at);
             tx.library_save_flight(Some(&c.key), &flight).await?;
-            return Ok(Outcome::Waiting);
+            return Ok(Outcome::Waiting(0));
+        }
+        if matches!(answer, Answer::Dropped) {
+            tx.library_drop_flight(&c.key, &flight, at).await?;
+            return Ok(Outcome::Idle);
         }
         reply = Some(answer);
     }
@@ -721,17 +740,18 @@ async fn organize(
         Answer::Pending => {
             flight.defer(at);
             tx.library_save_flight(Some(&c.key), &flight).await?;
-            Ok(Outcome::Waiting)
+            Ok(Outcome::Waiting(0))
         }
         Answer::Ready(v) if v["pages"].is_array() => {
             let changes = array(&v["pages"]);
-            let end = changes.len().min(flight.offset + budget);
+
             let digest = hash(&v.to_string());
-            if !flight.result_hash.is_empty() && flight.result_hash != digest || flight.offset > end
+            if !flight.result_hash.is_empty() && flight.result_hash != digest
+                || flight.offset > changes.len()
             {
                 flight.park();
                 tx.library_save_flight(Some(&c.key), &flight).await?;
-                return Ok(Outcome::Waiting);
+                return Ok(Outcome::Waiting(0));
             }
             let refs = flight
                 .pages
@@ -739,7 +759,9 @@ async fn organize(
                 .map(|r| (r.id.as_str(), r))
                 .collect::<HashMap<_, _>>();
             let mut available = HashMap::new();
-            let wanted = changes[flight.offset..end]
+            let positions = flight.positions(changes.len(), budget)?;
+            let selected = positions.iter().map(|&i| &changes[i]).collect::<Vec<_>>();
+            let wanted = selected
                 .iter()
                 .map(|v| slug(string(&v["slug"]), "item"))
                 .collect::<std::collections::HashSet<_>>();
@@ -753,53 +775,43 @@ async fn organize(
                     let Some(r) = refs.get(p.id.as_str()).filter(|r| r.matches(p, key)) else {
                         continue;
                     };
-                    match tx.library_protected(&*svc.memory, p).await {
-                        Ok(protected) => {
-                            available.insert(p.slug.clone(), (protected, r.numbered));
-                        }
-                        Err(CoreError::Legacy { status: 409, .. }) => continue,
-                        Err(e) => return Err(e),
-                    }
+                    available.insert(p.slug.clone(), (p.clone(), r.numbered));
                 }
             }
-            let applied = end - flight.offset;
-            let errors = tx
-                .library_apply_matters(
-                    &*svc.memory,
-                    fresh,
-                    &batch,
-                    &available,
-                    &changes[flight.offset..end],
-                    at,
-                )
+            let outcomes = tx
+                .library_apply_matters(&*svc.memory, fresh, &batch, &available, &selected, at)
                 .await?;
-            if !errors.is_empty() {
-                let err = errors
-                    .iter()
-                    .map(|n| format!("第{}页校验或版本冲突", flight.offset + n + 1))
-                    .collect::<Vec<_>>()
-                    .join("，");
-                flight.errors = Some(match flight.errors {
-                    Some(prev) => format!("{prev}，{err}"),
-                    None => err,
-                });
+            let attempted = outcomes.len();
+            for (i, outcome) in positions.into_iter().zip(outcomes) {
+                flight.visited(i, outcome == PageOutcome::Deferred)?;
+                if outcome == PageOutcome::Rejected {
+                    let err = format!("第{}页校验或版本冲突", i + 1);
+                    flight.errors = Some(match flight.errors {
+                        Some(prev) => format!("{prev}，{err}"),
+                        None => err,
+                    });
+                }
             }
-            if end < changes.len() {
-                flight.result_hash = digest;
-                flight.offset = end;
+            flight.result_hash = digest;
+            if flight.offset < changes.len() {
                 tx.library_save_flight(Some(&c.key), &flight).await?;
                 return Ok(Outcome::More);
             }
+            if !flight.retry_pages.is_empty() {
+                flight.retry_later(at);
+                tx.library_save_flight(Some(&c.key), &flight).await?;
+                return Ok(Outcome::Waiting(attempted));
+            }
             tx.library_progress(c, flight.end, at, false, flight.errors)
                 .await?;
-            Ok(Outcome::Applied(applied))
+            Ok(Outcome::Applied(attempted))
         }
         _ if !flight.result_hash.is_empty() => {
             // A missing receipt cannot authorize a second dispatch of pages
             // already committed. Keep the original key for reconciliation.
             flight.park();
             tx.library_save_flight(Some(&c.key), &flight).await?;
-            Ok(Outcome::Waiting)
+            Ok(Outcome::Waiting(0))
         }
         _ => {
             tx.library_progress(c, flight.end, at, true, None).await?;

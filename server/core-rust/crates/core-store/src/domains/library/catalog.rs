@@ -2,21 +2,26 @@ use super::*;
 use core_domain::domains::library::shelf::page_index;
 
 impl PgWrite {
-    /// D27 also calls this after importing documents, in batches, after
-    /// visibility has been resolved. A move must use the destination book.
+    /// Runtime writers only. Imported pages are checked after cutover.
     pub async fn library_cache_pages(&mut self, book: &Book, pages: &[Page]) -> Result<()> {
+        self.cache_pages(book, pages).await.map(|_| ())
+    }
+    pub(super) async fn cache_pages(&mut self, book: &Book, pages: &[Page]) -> Result<i64> {
+        let mut written = 0;
         for batch in pages.chunks(128) {
             let data = batch
                 .iter()
                 .map(|p| json!({"id":p.id,"v":p.version,"m":page_index(book,p)}))
                 .collect::<Vec<_>>();
-            sqlx::query("INSERT INTO app.library_page_catalog(wid,document_id,book_id,scope,version,meta)
+            written+=sqlx::query("INSERT INTO app.library_page_catalog(wid,document_id,book_id,scope,version,meta)
              SELECT $1,id,$2,$3,v,m FROM jsonb_to_recordset($4) AS h(id text,v bigint,m jsonb)
-             ON CONFLICT(wid,document_id) DO UPDATE SET book_id=$2,scope=$3,version=excluded.version,meta=excluded.meta")
+             ON CONFLICT(wid,document_id) DO UPDATE SET book_id=$2,scope=$3,version=excluded.version,meta=excluded.meta
+             WHERE (library_page_catalog.book_id,library_page_catalog.scope,library_page_catalog.version,library_page_catalog.meta)
+                IS DISTINCT FROM (excluded.book_id,excluded.scope,excluded.version,excluded.meta)")
                 .bind(self.context().wid()).bind(&book.id).bind(&book.scope).bind(json!(data))
-                .execute(self.connection()).await.map_err(db_error)?;
+                .execute(self.connection()).await.map_err(db_error)?.rows_affected() as i64;
         }
-        Ok(())
+        Ok(written)
     }
     pub async fn library_protected(
         &mut self,

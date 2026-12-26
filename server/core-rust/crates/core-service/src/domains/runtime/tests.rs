@@ -989,9 +989,6 @@ async fn bridge_round_and_routine_reads_scope_the_requested_transcript() {
 use contracts::external_bots as external;
 #[allow(unused_variables)]
 impl<T: Send> bridge::MailQueries<T> for Fake {
-    fn organization_task<'a>(&'a self, _: &'a mut T, _: &'a str) -> Pending<'a, Option<String>> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
     fn device<'a>(&'a self, tx: &'a mut T, id: &'a str) -> Pending<'a, Option<external::Device>> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
@@ -1012,6 +1009,12 @@ impl<T: Send> bridge::MailQueries<T> for Fake {
     }
 }
 impl bridge::MailServices for Fake {
+    fn organizer(
+        &self,
+        _: external::organizer::Domain,
+    ) -> Option<&dyn external::organizer::Sources<PgWrite>> {
+        None
+    }
     fn directory<'a>(&'a self, _: &'a mut PgWrite, _: external::Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
@@ -1027,16 +1030,6 @@ impl bridge::MailServices for Fake {
         _: &'a mut PgWrite,
         _: &'a str,
     ) -> Pending<'a, Option<(String, String)>> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn organize<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a str,
-        _: i64,
-        _: Option<&'a Value>,
-    ) -> Pending<'a, Value> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
 }

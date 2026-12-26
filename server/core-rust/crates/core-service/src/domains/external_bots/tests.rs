@@ -64,7 +64,9 @@ use axum::{
 };
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
-struct Fake;
+struct Fake {
+    connected: bool,
+}
 impl RequestAuth for Owner {
     fn authorize<'a>(
         &'a self,
@@ -78,9 +80,6 @@ impl RequestAuth for Owner {
 impl<T: Send> MailReader<T> for Fake {
     fn unread<'a>(&'a self, _: &'a mut T, _: &'a str, _: i64) -> Pending<'a, Unread> {
         Box::pin(async { Ok(Unread { count: 0, seq: 0 }) })
-    }
-    fn organization_task<'a>(&'a self, _: &'a mut T, _: &'a str) -> Pending<'a, Option<String>> {
-        Box::pin(async { Ok(None) })
     }
 }
 impl Mail<PgWrite> for Fake {
@@ -222,7 +221,11 @@ impl<T: Send> ExternalReader<T> for Fake {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
+mod organizer_flow;
 impl Runtime<PgWrite> for Fake {
+    fn organizer(&self, _: organizer::Domain) -> Option<&dyn organizer::Sources<PgWrite>> {
+        self.connected.then_some(self)
+    }
     fn directory<'a>(&'a self, _: &'a mut PgWrite, _: Directory<'a>) -> Pending<'a, ()> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
@@ -238,16 +241,6 @@ impl Runtime<PgWrite> for Fake {
         _: &'a mut PgWrite,
         _: &'a str,
     ) -> Pending<'a, Option<(String, String)>> {
-        Box::pin(async { Err(CoreError::Forbidden) })
-    }
-    fn organize<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a str,
-        _: i64,
-        _: Option<&'a Value>,
-    ) -> Pending<'a, Value> {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
 }
@@ -329,9 +322,9 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
         )
         .with_service(VaultKey::from_root(&[9; 32], None).expect("key"))
         .with_service(External {
-            port: Box::new(Fake),
-            reader: Box::new(Fake),
-            transport: Box::new(Fake),
+            port: Box::new(Fake { connected: true }),
+            reader: Box::new(Fake { connected: true }),
+            transport: Box::new(Fake { connected: true }),
             origin: "https://test.example".into(),
             groups: None,
             signals: Signals::default(),
@@ -375,7 +368,13 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
             stop: CancellationToken::new(),
             phase: jobs::Phase::Tick,
         };
-        (JOBS[2].run)(run).await.expect("mock webhook");
+        (JOBS
+            .iter()
+            .find(|job| job.name == WAKE)
+            .expect("wake worker")
+            .run)(run)
+        .await
+        .expect("mock webhook");
         let mut tx = store.write(&ctx, &f).await.expect("read");
         let response = tx
             .external_fetch_result(&ext.services(&key), &fetch_ticket, &sha("nbext_fixture"))
@@ -540,9 +539,9 @@ async fn policy_failure_is_terminal_bad_envelopes_are_isolated_and_literals_bypa
         )
         .with_service(VaultKey::from_root(&[9; 32], None).expect("key"))
         .with_service(External {
-            port: Box::new(Fake),
-            reader: Box::new(Fake),
-            transport: Box::new(Fake),
+            port: Box::new(Fake { connected: true }),
+            reader: Box::new(Fake { connected: true }),
+            transport: Box::new(Fake { connected: true }),
             origin: "https://test.example".into(),
             groups: None,
             signals: Signals::default(),

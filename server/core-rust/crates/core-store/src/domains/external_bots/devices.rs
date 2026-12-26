@@ -92,6 +92,7 @@ impl PgWrite {
         {
             return Ok(false);
         }
+        self.organizer_release(bot).await?;
         port.directory(self, Directory::Revoke(bot)).await?;
         sqlx::query("UPDATE app.external_bot_pairing_codes SET status='expired',expires_at=0 WHERE wid=$1 AND rebind_bot_id=$2 AND status='pending'").bind(wid).bind(bot).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("DELETE FROM app.external_bots WHERE wid=$1 AND bot_id=$2")

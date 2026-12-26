@@ -842,3 +842,123 @@ async fn offline_embedding_does_not_block_catalog_or_shadow_reads() {
     })
     .await
 }
+
+#[tokio::test]
+async fn embedding_registration_exhaustion_preserves_the_batch_for_owner_closure() {
+    isolated(|db| async move {
+        let (state,m,ctx,fence)=setup(&db).await;
+        let args=json!({"title":"一次","slug":"first","body":"合成测试"});
+        let created=Commands.execute(&state,&ctx,&fence,command("kb.create-book","first",&args)).await.unwrap();
+        let id=string(&created.data["indexPage"]["id"]);
+        let store=state.store().unwrap();
+        let svc=state.service::<Services>().unwrap();
+        m.4.store(true,Ordering::SeqCst);
+        // A real PostgreSQL lock error after the receipt and ticket writes.
+        // Every failed transaction must roll both changes back.
+        sqlx::raw_sql("CREATE FUNCTION app.fixture_busy_index() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'busy' USING ERRCODE='55P03'; END $$;
+          CREATE TRIGGER fixture_busy BEFORE INSERT ON app.matter_vectors FOR EACH ROW EXECUTE FUNCTION app.fixture_busy_index();")
+            .execute(&db.admin).await.unwrap();
+        let old=store.read(&ctx).await.unwrap().library_ticket(id).await.unwrap().unwrap();
+        assert_eq!(worker::sync_page(&state,&svc,&ctx,&fence,id).await,Err(CoreError::UnknownEffect));
+        assert_eq!(m.2.load(Ordering::SeqCst),1);
+        let counts=||sqlx::query_as::<_,(i64,i64,i64)>("SELECT
+            (SELECT count(*) FROM app.inbound_receipt WHERE source='library.index'),
+            (SELECT count(*) FROM app.library_work WHERE embedding IS NOT NULL),
+            (SELECT count(*) FROM app.library_closed WHERE kind='index')").fetch_one(&db.admin);
+        assert_eq!(counts().await.unwrap(),(0,1,0));
+        sqlx::query("DROP TRIGGER fixture_busy ON app.matter_vectors").execute(&db.admin).await.unwrap();
+        let restarted=app(db.wid,store.clone(),&m);
+        worker::sync_page(&restarted,&svc,&ctx,&fence,id).await.unwrap();
+        assert_eq!(m.2.load(Ordering::SeqCst),1);
+        let writer=crate::http::router(&[ROUTES],restarted);
+        assert_eq!(send(&writer,"owner","/unknown",Value::Null).await.1["items"],json!([]));
+        db.seed(store,&ctx,&fence,"UPDATE app.library_work SET embedding=jsonb_set(embedding,'{started}','1')").await;
+        let list=send(&writer,"owner","/unknown",Value::Null).await.1;
+        let item=&list["items"][0];
+        assert_eq!(item["kind"],"index","{list}");
+        assert!(!list.to_string().contains("合成测试"));
+        let args=json!({"title":"独立","slug":"second","body":"其他书"});
+        let other=Commands.execute(&state,&ctx,&fence,command("kb.create-book","second",&args)).await.unwrap();
+        let another=string(&other.data["indexPage"]["id"]);
+        let due=store.read(&ctx).await.unwrap().library_due(i64::MAX).await.unwrap();
+        assert_eq!(due.len(),1);
+        assert_eq!(due[0].id,another);
+        worker::sync_page(&state,&svc,&ctx,&fence,another).await.unwrap();
+        assert_eq!(counts().await.unwrap(),(1,1,0));
+        let close=json!({"key":item["key"],"confirmed":true});
+        for _ in 0..2 {
+            assert_eq!(send(&writer,"owner","/close-unknown",close.clone()).await.0,200);
+        }
+        assert_eq!(counts().await.unwrap(),(1,0,1));
+        worker::sync_page(&state,&svc,&ctx,&fence,id).await.unwrap();
+        assert_eq!(m.2.load(Ordering::SeqCst),2);
+        let lines=[work::Line{chunk:-1,line:0,text:"合成测试".into()}];
+        let vectors=[Vector{model:"m".into(),values:vec![1.0]}];
+        let late=core_store::domains::library::EmbeddingResult::new(&old,&lines,&vectors,1,true).unwrap();
+        assert_eq!(store.register_result(&ctx,&fence,&late).await,Err(CoreError::Conflict));
+        assert_eq!(counts().await.unwrap(),(1,0,1));
+    }).await
+}
+
+#[tokio::test]
+async fn embedding_batches_resume_only_missing_lines_and_release_unsent_claims() {
+    isolated(|db| async move {
+        let (state, m, ctx, fence) = setup(&db).await;
+        let body = (0..76)
+            .map(|n| format!("合成内容第{n}行"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let args = json!({"title":"多批","slug":"batches","body":body});
+        let created = Commands
+            .execute(
+                &state,
+                &ctx,
+                &fence,
+                command("kb.create-book", "create", &args),
+            )
+            .await
+            .unwrap();
+        let id = string(&created.data["indexPage"]["id"]);
+        let store = state.store().unwrap();
+        let svc = state.service::<Services>().unwrap();
+        let cancelled = app(db.wid, store.clone(), &m);
+        cancelled.shutdown.cancel();
+        worker::sync_page(&cancelled, &svc, &ctx, &fence, id)
+            .await
+            .unwrap();
+        assert_eq!(m.2.load(Ordering::SeqCst), 0);
+        worker::sync_page(&state, &svc, &ctx, &fence, id)
+            .await
+            .unwrap();
+        let pending: (bool, i64, i64) =
+            sqlx::query_as("SELECT embedding IS NULL,failures,step FROM app.library_work")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(pending, (true, 1, 1));
+        m.4.store(true, Ordering::SeqCst);
+        worker::sync_page(&state, &svc, &ctx, &fence, id)
+            .await
+            .unwrap();
+        let receipts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.inbound_receipt WHERE source='library.index'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(receipts >= 2);
+        assert_eq!(m.2.load(Ordering::SeqCst) as i64, receipts + 1);
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .library_ticket(id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    })
+    .await
+}
