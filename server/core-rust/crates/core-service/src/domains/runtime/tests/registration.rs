@@ -209,3 +209,40 @@ async fn exhausted_tool_recovers_in_same_epoch_and_accepts_a_late_device_receipt
     })
     .await;
 }
+
+#[tokio::test]
+async fn usage_exhaustion_then_expiry_keeps_billing_unknown_without_automatic_replay() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        let (run,_)=d.claim(false).await;
+        let mut tx=d.tx().await;
+        let mut receipts=Vec::new();
+        for key in ["accounted","lost"] {
+            let Message::ModelPermit{invoke_id,..}=tx.model_permit(&run,key,Purpose::Answer,"mock",128,&Fake).await.unwrap() else {panic!()};
+            receipts.push(Usage{invoke_id,purpose:Purpose::Answer,status:ModelStatus::Succeeded,
+                input_tokens:21,output_tokens:5,cache_read:9,cache_write:2,estimated_tokens:None});
+        }
+        tx.commit().await.unwrap();
+        d.store.register_result(&d.ctx,&d.fence,&UsageReceipt{run:&run,usage:&receipts[0]}).await.unwrap();
+        sqlx::raw_sql("CREATE FUNCTION app.usage_busy() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE SQLSTATE '55P03'; END $$;
+            CREATE TRIGGER usage_busy BEFORE UPDATE ON app.model_invocations
+            FOR EACH ROW WHEN(NEW.request_key='lost' AND NEW.status='succeeded') EXECUTE FUNCTION app.usage_busy()")
+            .execute(&db.admin).await.unwrap();
+        let lost=UsageReceipt{run:&run,usage:&receipts[1]};
+        assert_eq!(d.store.register_result(&d.ctx,&d.fence,&lost).await,Err(CoreError::UnknownEffect));
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.run_lease SET deadline_ms=1").await;
+        let mut tx=d.tx().await;
+        tx.reap_expired_runs(&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(d.store.register_result(&d.ctx,&d.fence,&lost).await,Err(CoreError::StaleFence));
+        let ok:bool=sqlx::query_scalar("SELECT (SELECT status='unknown' AND usage_known=0 AND finished_at IS NOT NULL
+            AND reserved_tokens=128 AND input_tokens IS NULL AND output_tokens IS NULL FROM app.model_invocations WHERE request_key='lost')
+            AND (SELECT count(*)=1 AND sum(input_tokens+output_tokens)=26 FROM app.model_invocations WHERE usage_known=1)
+            AND (SELECT count(*)=1 FROM app.runtime_receipt WHERE kind='usage')
+            AND (SELECT status='failed' FROM app.tasks) AND NOT EXISTS(SELECT FROM app.run_lease)")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(ok);
+        assert!(d.tx().await.claim_run(false,&Fake).await.unwrap().is_none());
+    }).await;
+}

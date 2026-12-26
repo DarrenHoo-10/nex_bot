@@ -195,7 +195,17 @@ impl Driver {
                 next=handle.events.recv()=>{
                     let Some(event)=next else{break};
                     let terminal=matches!(&event,RunEvent::Message(Frame{message:Message::Finish{..},..}));
-                    if let Some(command)=self.process(run,event,&call).await?{
+                    let response=match self.process(run,event,&call).await {
+                        Ok(response)=>response,
+                        Err(error)=>{
+                            // A failed registration cannot ACK the runner.
+                            // Cancel out of band and reap it before leaving work.
+                            handle.cancel.cancel();
+                            let _=handle.outcome.await;
+                            return Err(error);
+                        }
+                    };
+                    if let Some(command)=response{
                         if let Message::ToolPending{call_id,state}= &command.message{
                             pending.insert(call_id.clone(),command.request_id.clone().ok_or(CoreError::Invalid)?);
                             awaiting |= *state==PendingState::Approval;

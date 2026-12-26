@@ -82,7 +82,15 @@ impl PgWrite {
                 through,
             };
             self.begin_item().await?;
-            let result = self.interrupt_run(&run, RunOutcome::Cancelled, ports).await;
+            // A lease deadline is not a user cancellation. A model may have
+            // completed (and billed) even if its usage could not be recorded.
+            let result = self
+                .interrupt_run(
+                    &run,
+                    RunOutcome::Recoverable(FailureCode::ModelTimeout),
+                    ports,
+                )
+                .await;
             self.finish_runtime_item("expire", &run.id, now(), result.map(|_| true))
                 .await?;
         }
@@ -458,6 +466,7 @@ impl PgWrite {
                     task
                 );
             } else if code.transient()
+                && run.deadline > now()
                 && exec!(
                     self,
                     "UPDATE app.chat_dispatch SET retries=retries+1,due_ms=$2+1000::bigint*(1<<retries) WHERE task_id=$1 AND retries<3
