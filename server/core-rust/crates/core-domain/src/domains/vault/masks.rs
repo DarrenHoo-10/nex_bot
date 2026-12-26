@@ -20,8 +20,25 @@ pub struct MaskKeep<'a> {
 pub struct Masks {
     patterns: Vec<Zeroizing<String>>,
     order: OnceLock<Vec<usize>>,
+    replacement: Option<&'static str>,
 }
 impl Masks {
+    /// Protocol secrets also include short values. Match the original wire
+    /// strings literally and preserve the caller's existing replacement text.
+    pub(in crate::domains) fn literals<'a>(
+        values: impl IntoIterator<Item = &'a str>,
+        replacement: &'static str,
+    ) -> Self {
+        Self {
+            patterns: values
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| Zeroizing::new(s.to_owned()))
+                .collect(),
+            replacement: Some(replacement),
+            ..Self::default()
+        }
+    }
     /// Map only string leaves in a typed wire value. Protocol keys, booleans
     /// and numeric fields are never candidates. Avoid recursion on remote schemas.
     pub fn redact_strings(value: &mut Value, mut redact: impl FnMut(&str) -> String) {
@@ -122,7 +139,7 @@ impl Masks {
                 continue;
             }
             out.push_str(&text[start..pos]);
-            out.push_str(HIDDEN);
+            out.push_str(self.replacement.unwrap_or(HIDDEN));
             *count += 1;
             pos += n;
             start = pos;
